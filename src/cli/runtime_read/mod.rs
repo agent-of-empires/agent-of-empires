@@ -292,32 +292,29 @@ async fn bounded_notice(
 }
 
 /// The plugin notice of the Daemon this command read, not of this machine's files.
+/// A URL target reuses the read's normalized endpoint and, like it, no proxy.
 async fn plugin_notice(source: &ReadRequestSource) -> Option<String> {
-    use crate::daemon::{DaemonEndpoint, Source};
+    use crate::acp::client::HttpClient;
 
-    let url = source.explicit_url.as_deref().or_else(|| {
-        let url = source.env_url.as_deref()?.to_str()?.trim();
-        // A `?token=` in the environment URL is dropped, as the read does.
-        url.split('?').next().filter(|url| !url.is_empty())
-    });
-    let (endpoint, how) = match url {
-        // `aoe plugin outdated` checks this machine, so it is not named here.
-        Some(url) => {
-            let token = source.token.as_deref().and_then(|token| token.to_str());
-            let token = token.map(str::trim).filter(|token| !token.is_empty());
-            let url = url.trim_end_matches('/').to_string();
+    let (client, how) = match endpoint::select_endpoint(source).ok()? {
+        SelectedEndpoint::Local => (
+            HttpClient::new(crate::acp::client::locate_daemon().await.ok()?),
+            "run: aoe plugin outdated",
+        ),
+        SelectedEndpoint::Http { request } => {
+            let endpoint = crate::daemon::DaemonEndpoint::new(
+                endpoint::http_base(request.uri())?,
+                endpoint::bearer(&request),
+                crate::daemon::Source::Env,
+            );
+            // `aoe plugin outdated` checks this machine, so it is not named here.
             (
-                DaemonEndpoint::new(url, token.map(String::from), Source::Env),
+                HttpClient::direct(endpoint),
                 "review in that Daemon's dashboard",
             )
         }
-        None => (
-            crate::acp::client::locate_daemon().await.ok()?,
-            "run: aoe plugin outdated",
-        ),
     };
-    let client = crate::acp::client::HttpClient::new(endpoint).ok()?;
-    let pending = client.pending_plugin_updates().await.ok()?;
+    let pending = client.ok()?.pending_plugin_updates().await.ok()?;
     crate::plugin::update_check::notice(&pending, how)
 }
 
@@ -492,26 +489,16 @@ async fn upgrade_http(
     let had_bearer = request.headers().contains_key("Authorization");
     let auth = if std::env::var_os("AOE_DAEMON_PASSPHRASE").is_some() {
         let uri = request.uri();
-        let path = uri
-            .path()
-            .strip_suffix("/api/runtime/read/ws")
-            .ok_or_else(|| ReadFailure::pre("invalid_endpoint"))?;
         let base = if uri.scheme_str() == Some("wss") {
-            format!(
-                "https://{}{path}",
-                uri.authority()
-                    .ok_or_else(|| ReadFailure::pre("invalid_endpoint"))?
-            )
+            endpoint::http_base(uri)
         } else {
             // Login uses the connected loopback address, never a second localhost lookup.
-            format!("http://{peer}{path}")
-        };
-        let bearer = request
-            .headers()
-            .get("Authorization")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .map(str::to_string);
+            uri.path()
+                .strip_suffix("/api/runtime/read/ws")
+                .map(|path| format!("http://{peer}{path}"))
+        }
+        .ok_or_else(|| ReadFailure::pre("invalid_endpoint"))?;
+        let bearer = endpoint::bearer(&request);
         let endpoint = DaemonEndpoint::new(base, bearer, Source::Env);
         resolved_passphrase(&endpoint)
             .is_some()
@@ -1178,6 +1165,62 @@ mod plugin_notice_tests {
             explicit_profile: None,
             env_profile: None,
         }
+    }
+
+    #[test]
+    fn rest_calls_use_the_scheme_the_read_normalized() {
+        let request = "wss://example.com:9000/aoe/api/runtime/read/ws"
+            .into_client_request()
+            .unwrap();
+        assert_eq!(
+            endpoint::http_base(request.uri()).as_deref(),
+            Some("https://example.com:9000/aoe")
+        );
+        let source = ReadRequestSource {
+            explicit_url: Some("HTTPS://example.com".into()),
+            env_url: None,
+            token: None,
+            explicit_profile: None,
+            env_profile: None,
+        };
+        let Ok(SelectedEndpoint::Http { request }) = endpoint::select_endpoint(&source) else {
+            panic!("a URL selects HTTP");
+        };
+        assert_eq!(
+            endpoint::http_base(request.uri()).as_deref(),
+            Some("https://example.com")
+        );
+    }
+
+    /// The read never uses an environment proxy, so neither does its notice.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_plugin_notice_skips_an_environment_proxy() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let address = format!("http://{}", proxy.local_addr().unwrap());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HTTP_PROXY", address.as_str()),
+            ("http_proxy", address.as_str()),
+            ("NO_PROXY", ""),
+            ("no_proxy", ""),
+        ]);
+        let source = ReadRequestSource {
+            explicit_url: Some("http://daemon.invalid".into()),
+            env_url: None,
+            token: None,
+            explicit_profile: None,
+            env_profile: None,
+        };
+
+        let budget = std::time::Duration::from_secs(1);
+        assert_eq!(bounded_notice(budget, plugin_notice(&source)).await, None);
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "the notice went through the proxy"
+        );
     }
 
     #[tokio::test]

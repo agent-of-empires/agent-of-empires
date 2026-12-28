@@ -43,9 +43,12 @@ fn hosts() -> Vec<String> {
 
 /// Serve the router on an ephemeral loopback port until the test ends.
 async fn serve(state: Arc<AppState>) -> SocketAddr {
+    serve_router(build_router_for_test(state)).await
+}
+
+async fn serve_router(app: axum::Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("local addr");
-    let app = build_router_for_test(state);
     tokio::spawn(async move {
         let _ = axum::serve(
             listener,
@@ -244,6 +247,59 @@ async fn a_served_read_still_runs_the_shared_preflight() {
         served.stderr.contains("not_a_real_key"),
         "a served read must still report an unrecognized config key: {:?}",
         served.stderr
+    );
+}
+
+/// `list` asks the Daemon it read, with the same credential, for the plugin notice.
+#[tokio::test]
+#[serial_test::serial]
+async fn list_prints_the_plugin_notice_of_an_authenticated_daemon() {
+    use axum::response::IntoResponse;
+
+    let base = TempAppDir::new();
+    let home = std::path::PathBuf::from(base._dir.path());
+    let xdg = home.join(".config");
+    let app_dir = xdg.join(agent_of_empires::session::APP_DIR_NAME_XDG);
+    std::fs::create_dir_all(&app_dir).expect("app dir");
+    std::fs::write(
+        app_dir.join("config.toml"),
+        "[updates]\nupdate_check_mode = \"off\"\n",
+    )
+    .expect("config");
+    agent_of_empires::session::get_profile_dir("default").expect("profile dir");
+    let mut session = agent_of_empires::session::Instance::new("one", "/tmp/one");
+    session.source_profile = "default".into();
+    let state =
+        build_test_app_state_with_policy(vec![session], hosts(), Vec::new(), Some(TOKEN.into()));
+    // A canned cache: a real one needs an installed plugin with a newer release.
+    let app = build_router_for_test(state).layer(axum::middleware::from_fn(
+        |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            let expected = format!("Bearer {TOKEN}");
+            let authenticated = request
+                .headers()
+                .get("authorization")
+                .is_some_and(|value| value.as_bytes() == expected.as_bytes());
+            if request.uri().path() != "/api/plugins/updates/cached" || !authenticated {
+                return next.run(request).await;
+            }
+            axum::Json(serde_json::json!({
+                "pending": [{"id": "acme.kit", "source": "gh:acme/kit", "version": "2.0.0"}]
+            }))
+            .into_response()
+        },
+    ));
+    let address = serve_router(app).await;
+
+    let run = tokio::task::spawn_blocking(move || run_cli(&home, &xdg, address, &["list"]))
+        .await
+        .expect("the command task joins");
+
+    assert_eq!(run.exit, 0, "list failed: {}", run.stderr);
+    assert!(
+        run.stderr.contains("Plugin updates: acme.kit"),
+        "{:?} {:?}",
+        run.stdout,
+        run.stderr
     );
 }
 

@@ -285,10 +285,23 @@ impl From<reqwest::Error> for HttpError {
 
 impl HttpClient {
     pub fn new(endpoint: DaemonEndpoint) -> Result<Self, HttpError> {
+        Self::build(endpoint, false)
+    }
+
+    /// [`Self::new`] that never goes through an environment proxy.
+    pub fn direct(endpoint: DaemonEndpoint) -> Result<Self, HttpError> {
+        Self::build(endpoint, true)
+    }
+
+    fn build(endpoint: DaemonEndpoint, direct: bool) -> Result<Self, HttpError> {
         let url = crate::daemon::sessions_url(&endpoint.base_url)?;
         let token = endpoint.bearer_token();
         crate::daemon::authorization_header(token)?;
-        let http = crate::daemon::native_http_client(&url, token.is_some())?;
+        let mut builder = crate::daemon::native_http_client_builder(&url, token.is_some())?;
+        if direct {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build().map_err(|_| HttpError::Transport)?;
         Ok(Self {
             http,
             endpoint,
