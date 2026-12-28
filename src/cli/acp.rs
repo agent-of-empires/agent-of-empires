@@ -152,10 +152,11 @@ pub enum AcpCommands {
         /// Prompt text. Pass `-` to read from stdin.
         text: String,
     },
-    /// Set a config option (model, mode, effort, ...) on a running agent
-    /// session. The agent's own option id is the config id, e.g.
-    /// `reasoning_effort`. A rejection by the agent is reported in the
-    /// session's event stream, not here.
+    /// Set a config option (model, mode, effort, ...) on an agent session.
+    /// A stopped session takes a model or effort for its next start. The
+    /// agent's own option id is the config id, e.g. `reasoning_effort`. A
+    /// rejection by the agent is reported in the session's event stream, not
+    /// here.
     SetOption {
         /// Acp session id.
         session: String,

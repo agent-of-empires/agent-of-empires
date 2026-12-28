@@ -2,8 +2,8 @@
 
 use serde::Deserialize;
 
-use crate::acp::state::ConfigOptionCategory;
 use crate::acp::state::MODEL_CONFIG_CATEGORY;
+use crate::acp::state::{ConfigOptionCategory, ConfigOptionDescriptor, Event};
 
 use super::*;
 
@@ -144,24 +144,21 @@ async fn catalog_agent(state: &Arc<AppState>, id: &str) -> Option<String> {
     })
 }
 
-/// The category `config_id` has for this session. Its own advertised options
+/// The option `config_id` names for this session. Its own advertised options
 /// win because the agent-wide catalog is replaced by whichever session
 /// reported last; the catalog covers a session with no options yet.
-async fn config_option_category(
+async fn config_option(
     state: &Arc<AppState>,
     id: &str,
     config_id: &str,
-) -> Option<ConfigOptionCategory> {
+) -> Option<ConfigOptionDescriptor> {
     let own = state
         .session_service
         .fold_control_state(id)
         .await
         .config_options;
     if !own.is_empty() {
-        return own
-            .into_iter()
-            .find(|opt| opt.id == config_id)
-            .map(|opt| opt.category);
+        return own.into_iter().find(|opt| opt.id == config_id);
     }
     let agent = catalog_agent(state, id).await?;
     crate::acp::option_catalog::load()
@@ -170,25 +167,54 @@ async fn config_option_category(
         .into_iter()
         .flat_map(|entry| entry.options.iter())
         .find(|opt| opt.id == config_id)
-        .map(|opt| opt.category.clone())
+        .cloned()
 }
 
-/// Whether the session has no worker and its next one starts with the stored
-/// picks. A runner that a previous Daemon left is attached as it is.
-async fn next_worker_takes_picks(state: &AppState, id: &str) -> bool {
-    let instances = state.instances.read().await;
-    instances.iter().any(|i| i.id == id && i.is_structured())
+/// Whether the session has no worker, not even one starting, and its next one
+/// starts with the stored picks. A runner that a previous Daemon left is
+/// attached as it is, and an unfinished create overwrites the row.
+async fn next_worker_takes_picks(state: &Arc<AppState>, id: &str) -> bool {
+    super::super::find_instance(state, id)
+        .await
+        .is_some_and(|i| i.is_structured() && i.launch_is_finalized())
+        && state.acp_supervisor.worker_state(id).await == crate::daemon::AcpWorkerState::Absent
         && !state.acp_supervisor.has_unstopped_worker(id)
+}
+
+/// The refusal for a model that the next worker would replace with the pinned one.
+async fn pinned_model_refusal(state: &Arc<AppState>, id: &str, model: &str) -> Option<Response> {
+    let instance = super::super::find_instance(state, id).await?;
+    let (agent, config) = tokio::task::spawn_blocking(move || {
+        crate::server::session_spawn::spawn_defaults_agent(&instance)
+    })
+    .await
+    .ok()?;
+    let pinned = config.acp.pinned_model_for(&agent)?;
+    (pinned != model).then(|| {
+        super::super::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::ModelPinned,
+            format!("The model is pinned to {pinned} in Agent defaults; change it there."),
+        )
+    })
 }
 
 /// Show a pick that no worker is there to confirm.
 async fn show_pick(state: &AppState, id: &str, config_id: &str, value: &str) {
-    let fold = state.session_service.fold_control_state(id).await;
-    let mut options = fold.config_options;
-    if let Some(option) = options.iter_mut().find(|opt| opt.id == config_id) {
+    // An event that lands in between is folded on the next try.
+    for _ in 0..3 {
+        let seq = state.acp_supervisor.latest_seq(id);
+        let fold = state.session_service.fold_control_state(id).await;
+        let mut options = fold.config_options;
+        let Some(option) = options.iter_mut().find(|opt| opt.id == config_id) else {
+            return;
+        };
         option.current_value = value.to_string();
-        state.acp_supervisor.publish_config_options(id, options);
+        let event = Event::ConfigOptionsUpdated { options };
+        if state.acp_supervisor.publish_if_seq(id, &event, seq) {
+            return;
+        }
     }
+    tracing::warn!(target: "http.api.acp", session = %id, "saved pick not shown");
 }
 
 /// Set a selector via ACP `session/set_config_option` (#1403). Rejection
@@ -218,10 +244,11 @@ pub async fn acp_set_config_option(
     };
     // Respawns reuse persisted selector picks.
     let mut is_model_config = false;
+    let option = config_option(&state, &id, &req.config_id).await;
     let selector = if req.config_id == "model" {
         Some(PersistedSelector::Model)
     } else {
-        match config_option_category(&state, &id, &req.config_id).await {
+        match option.as_ref().map(|opt| opt.category.clone()) {
             Some(ConfigOptionCategory::Model) => Some(PersistedSelector::Model),
             Some(ConfigOptionCategory::Mode) => Some(PersistedSelector::Mode),
             Some(ConfigOptionCategory::ThoughtLevel) => Some(PersistedSelector::ThoughtLevel),
@@ -235,8 +262,12 @@ pub async fn acp_set_config_option(
     // The adapter rejects a bad effort only after the pick is stored, so an
     // unknown value must not get that far. No cached choices means accept.
     if selector == Some(PersistedSelector::ThoughtLevel) {
-        let agent = catalog_agent(&state, &id).await.unwrap_or_default();
-        let choices = crate::acp::option_catalog::thought_level_choices(&agent);
+        let offered = option.into_iter().flat_map(|opt| opt.options);
+        let mut choices: Vec<String> = offered.map(|choice| choice.value).collect();
+        if choices.is_empty() {
+            let agent = catalog_agent(&state, &id).await.unwrap_or_default();
+            choices = crate::acp::option_catalog::thought_level_choices(&agent);
+        }
         if !choices.is_empty() && !choices.contains(&req.value) {
             return super::super::api_error(
                 StatusCode::BAD_REQUEST,
@@ -265,9 +296,24 @@ pub async fn acp_set_config_option(
         if !waits_for_worker {
             return supervisor_error_response("set_config_option failed", &e);
         }
+        if selector == Some(PersistedSelector::Model) {
+            if let Some(refused) = pinned_model_refusal(&state, &id, &req.value).await {
+                return refused;
+            }
+        }
     }
     if let Some(selector) = selector {
         if let Err(e) = persist_selector(&state, &id, selector, &req.value).await {
+            if waits_for_worker {
+                return super::super::api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "persist_failed",
+                    format!(
+                        "Couldn't save your choice, so the Session keeps the one it had. \
+                         Try again. ({e:#})"
+                    ),
+                );
+            }
             return persist_failure_response(
                 &state,
                 &id,
@@ -329,6 +375,7 @@ pub async fn acp_set_config_option(
 mod tests {
     use super::*;
     use crate::acp::state::{ConfigOptionChoice, ConfigOptionDescriptor};
+    use crate::server::test_support as support;
     use crate::session::test_support::isolate_app_dir;
 
     /// The reconciler's per-process state across ticks.
@@ -456,7 +503,6 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_pick_write_failing_on_a_valid_row_recovers_on_retry() {
-        use crate::server::test_support as support;
         let _tmp = isolate_app_dir();
         let project = tempfile::tempdir().unwrap();
         let mut inst = crate::session::Instance::new("t", project.path().to_str().unwrap());
@@ -519,14 +565,8 @@ mod tests {
         );
     }
 
-    /// An unknown effort is refused before the worker or storage see it. A
-    /// known one, or any value with no cached choices, is stored and shown
-    /// while the session has no worker. A mode still needs one.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn unknown_effort_is_rejected_before_it_is_sent_or_stored() {
-        let _tmp = isolate_app_dir();
-        let option = |category, values: &[&str]| ConfigOptionDescriptor {
+    fn effort_option(category: ConfigOptionCategory, values: &[&str]) -> ConfigOptionDescriptor {
+        ConfigOptionDescriptor {
             id: "effort".to_string(),
             name: "effort".to_string(),
             description: None,
@@ -540,55 +580,91 @@ mod tests {
                     description: None,
                 })
                 .collect(),
-        };
-        crate::acp::option_catalog::record(
-            "codex",
-            &[option(ConfigOptionCategory::ThoughtLevel, &["low", "high"])],
-            "2026-07-24T00:00:00Z".to_string(),
-        )
-        .unwrap();
-        crate::acp::option_catalog::record(
-            "claude",
-            &[option(ConfigOptionCategory::ThoughtLevel, &[])],
-            "2026-07-24T00:00:00Z".to_string(),
-        )
-        .unwrap();
-
-        let thought_level = ConfigOptionCategory::ThoughtLevel;
-        for (agent, category, value, expected) in [
-            ("codex", &thought_level, "hgih", StatusCode::BAD_REQUEST),
-            ("codex", &thought_level, "high", StatusCode::ACCEPTED),
-            ("claude", &thought_level, "anything", StatusCode::ACCEPTED),
-            ("claude", &ConfigOptionCategory::Mode, "plan", StatusCode::NOT_FOUND),
-        ] {
-            let mut inst = crate::session::Instance::new(agent, "/tmp");
-            inst.agent_name = Some(agent.to_string());
-            inst.view = crate::session::View::Structured;
-            let id = inst.id.clone();
-            let state = crate::server::test_support::build_test_app_state(vec![inst]);
-            state
-                .acp_supervisor
-                .publish_config_options(&id, vec![option(category.clone(), &["low", "high"])]);
-            let resp = acp_set_config_option(
-                State(state.clone()),
-                Path(id.clone()),
-                Ok(Json(SetConfigOptionRequest {
-                    config_id: "effort".to_string(),
-                    value: value.to_string(),
-                })),
-            )
-            .await
-            .into_response();
-            assert_eq!(resp.status(), expected, "{agent} {value}");
-            let kept = (expected == StatusCode::ACCEPTED).then_some(value);
-            let stored = state.instances.read().await[0].acp_effort.clone();
-            assert_eq!(stored.as_deref(), kept, "{agent} {value}");
-            let shown = state.session_service.fold_control_state(&id).await;
-            assert_eq!(
-                shown.config_options[0].current_value,
-                kept.unwrap_or_default()
-            );
         }
+    }
+
+    async fn stopped_session(agent: &str, own: Vec<ConfigOptionDescriptor>) -> Arc<AppState> {
+        let mut inst = crate::session::Instance::new(agent, "/tmp");
+        inst.agent_name = Some(agent.to_string());
+        inst.view = crate::session::View::Structured;
+        let id = inst.id.clone();
+        let state = support::build_native_test_app_state(vec![inst]).await;
+        if !own.is_empty() {
+            let event = Event::ConfigOptionsUpdated { options: own };
+            assert!(state.acp_supervisor.publish_if_seq(&id, &event, 0));
+        }
+        state
+    }
+
+    async fn pick(state: &Arc<AppState>, config_id: &str, value: &str) -> StatusCode {
+        let id = state.instances.read().await[0].id.clone();
+        let req = SetConfigOptionRequest {
+            config_id: config_id.to_string(),
+            value: value.to_string(),
+        };
+        acp_set_config_option(State(state.clone()), Path(id), Ok(Json(req)))
+            .await
+            .into_response()
+            .status()
+    }
+
+    /// With no worker, a known effort, or any value with no known choices, is
+    /// stored and shown for the next one. An unknown effort is refused, by the
+    /// session's own choices first. A mode still needs a worker.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stopped_session_keeps_a_known_effort_for_its_next_worker() {
+        let _tmp = isolate_app_dir();
+        let effort = |values: &[&str]| effort_option(ConfigOptionCategory::ThoughtLevel, values);
+        for (agent, values) in [("codex", &["low", "high"][..]), ("claude", &[])] {
+            let now = "2026-07-24T00:00:00Z".to_string();
+            crate::acp::option_catalog::record(agent, &[effort(values)], now).unwrap();
+        }
+        let mode = effort_option(ConfigOptionCategory::Mode, &["plan"]);
+
+        for (agent, own, value, expected) in [
+            ("codex", None, "hgih", StatusCode::BAD_REQUEST),
+            ("codex", None, "high", StatusCode::ACCEPTED),
+            ("codex", Some(effort(&["max"])), "high", StatusCode::BAD_REQUEST),
+            ("codex", Some(effort(&["max"])), "max", StatusCode::ACCEPTED),
+            ("claude", Some(effort(&[])), "anything", StatusCode::ACCEPTED),
+            ("claude", Some(mode), "plan", StatusCode::NOT_FOUND),
+        ] {
+            let shows = own.is_some();
+            let state = stopped_session(agent, own.into_iter().collect()).await;
+            let answer = pick(&state, "effort", value).await;
+            assert_eq!(answer, expected, "{agent} {value}");
+
+            let kept = (expected == StatusCode::ACCEPTED).then_some(value);
+            let row = support::load_instances_from_disk_for_test("default").remove(0);
+            assert_eq!(row.acp_effort.as_deref(), kept, "{agent} {value}");
+            if shows {
+                let fold = state.session_service.fold_control_state(&row.id).await;
+                let shown = &fold.config_options[0].current_value;
+                assert_eq!(shown, kept.unwrap_or_default());
+            }
+        }
+    }
+
+    /// A pick that the next worker would not use is an error, and saving one
+    /// that fails starts no worker.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stopped_session_refuses_a_pinned_model_and_reports_a_failed_save() {
+        let _tmp = isolate_app_dir();
+        let state = stopped_session("claude", Vec::new()).await;
+        {
+            let _failure = support::fail_session_writes_for_test("default");
+            let failed = pick(&state, "model", "other").await;
+            assert_eq!(failed, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(state.acp_supervisor.take_respawn_requests().is_empty());
+        }
+        let path = crate::session::get_app_dir().unwrap().join("config.toml");
+        let config = "[acp.acp_defaults.claude]\nmodel = \"pinned\"\npin_model = true\n";
+        std::fs::write(path, config).unwrap();
+        assert_eq!(pick(&state, "model", "other").await, StatusCode::CONFLICT);
+        assert_eq!(state.instances.read().await[0].agent_model, None);
+        assert_eq!(pick(&state, "model", "pinned").await, StatusCode::ACCEPTED);
     }
 
     /// Only an option the catalog files under `model_config` is stored for

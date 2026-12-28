@@ -2172,7 +2172,7 @@ Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...)
 * `history` — Print the persisted transcript for an agent session
 * `status` — Print live status for an agent session: highest/lowest seq, and whether the on-disk retention window has truncated history
 * `prompt` — Send a prompt to an agent session's agent
-* `set-option` — Set a config option (model, mode, effort, ...) on a running agent session. The agent's own option id is the config id, e.g. `reasoning_effort`. A rejection by the agent is reported in the session's event stream, not here
+* `set-option` — Set a config option (model, mode, effort, ...) on an agent session. A stopped session takes a model or effort for its next start. The agent's own option id is the config id, e.g. `reasoning_effort`. A rejection by the agent is reported in the session's event stream, not here
 * `approve` — Resolve a pending approval (default: allow). Use --always for a session-scoped allow-list entry, --deny to refuse the request, and --option to answer a request that lists choices
 * `cancel` — Cancel the in-flight prompt for an agent session
 * `tail` — Stream the agent broadcast for a session to stdout as JSON lines (one frame per line). Press Ctrl-C to stop
@@ -2358,7 +2358,7 @@ Send a prompt to an agent session's agent
 
 ## `aoe acp set-option`
 
-Set a config option (model, mode, effort, ...) on a running agent session. The agent's own option id is the config id, e.g. `reasoning_effort`. A rejection by the agent is reported in the session's event stream, not here
+Set a config option (model, mode, effort, ...) on an agent session. A stopped session takes a model or effort for its next start. The agent's own option id is the config id, e.g. `reasoning_effort`. A rejection by the agent is reported in the session's event stream, not here
 
 **Usage:** `aoe acp set-option <SESSION> <CONFIG_ID> <VALUE>`
 
