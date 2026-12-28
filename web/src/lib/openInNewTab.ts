@@ -28,7 +28,8 @@ export async function openInNewTab(url: string, downloadName?: string, forceDown
     const blob = await r.blob();
     const objectUrl = URL.createObjectURL(blob);
     // A blob URL drops Content-Disposition, so save an attachment here under its own name instead of an anonymous blob.
-    if (forceDownload || r.headers.get("Content-Disposition")?.startsWith("attachment")) {
+    // The phone app, which has no tabs, saves every file.
+    if (forceDownload || isNativeApp() || r.headers.get("Content-Disposition")?.startsWith("attachment")) {
       tab?.close();
       const link = document.createElement("a");
       link.href = objectUrl;

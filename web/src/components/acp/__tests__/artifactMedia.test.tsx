@@ -94,4 +94,15 @@ describe("openInNewTab", () => {
     vi.runAllTimers();
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:mock-url");
   });
+
+  it("saves a file under its own name in the phone app, which has no tab to show it", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(APP);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("x")));
+    const open = vi.fn(() => null);
+    vi.stubGlobal("open", open);
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    expect(await openInNewTab("/api/sessions/s1/acp/attachments/7f3a", "plan.txt")).toEqual({ ok: true });
+    expect((click.mock.contexts[0] as HTMLAnchorElement).download).toBe("plan.txt");
+    expect(open.mock.calls).toEqual([["about:blank", "_blank"]]);
+  });
 });
