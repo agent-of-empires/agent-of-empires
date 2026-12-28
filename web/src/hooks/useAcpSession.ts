@@ -1204,8 +1204,9 @@ export function useAcpSession(
           return;
         }
         const result = await dispatchPromptNow(promptId, sent, attachments, undefined, afterEarlier);
-        // Not ready yet queues it again, from its entry. Any other answer is the last word on it.
-        if (result.kind !== "worker_not_ready") dropPendingRow(sessionId, promptId);
+        // Without a final answer the entry stays: a reload sends it again, under the same id.
+        if (!["worker_not_ready", "retryable_failure", "unconfirmed"].includes(result.kind))
+          dropPendingRow(sessionId, promptId);
         if (result.kind === "non_retryable_failure") {
           outcome = {
             kind: "unsent",

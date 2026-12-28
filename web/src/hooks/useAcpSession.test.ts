@@ -2463,7 +2463,8 @@ describe("server queue", () => {
     ["never sends a dropped", "drop"],
     ["never sends a cleared", "clear"],
     ["never sends a refused", "refusal"],
-    ["keeps an unanswered", "not ready"],
+    ["keeps an undeliverable", "not ready"],
+    ["keeps an unanswered", "network"],
   ])("%s waiting prompt after a page reload with full storage", async (_, how) => {
     serverBusy = true;
     const id = `sess-waiting-full-${how.replaceAll(" ", "-")}`;
@@ -2487,12 +2488,13 @@ describe("server queue", () => {
       else if (how === "clear") act(() => hook.result.current.clearQueue([rowId]));
       else {
         if (how === "refusal") promptFailures.set("second", 429);
+        else if (how === "network") promptFailures.set("second", "network");
         else {
           workerDown = true;
           queuePostUncommitted = fallback.promise;
         }
         await answerFirst();
-        await waitFor(() => expect(timesPosted("second")).toBeGreaterThan(0));
+        await waitFor(() => expect(timesPosted("second")).toBe(how === "refusal" ? 1 : 2));
         await flushAsync();
       }
       const posted = timesPosted("second");
@@ -2505,7 +2507,7 @@ describe("server queue", () => {
       closeReloaded = reloaded.unmount;
       await flushAsync();
       const shown = () => reloaded.result.current.state.queuedPrompts.map((q) => q.text);
-      if (how === "not ready") return expect(shown()).toEqual(["second"]);
+      if (how === "not ready" || how === "network") return expect(shown()).toEqual(["second"]);
       act(() => lastSocket().open());
       // The list follows the replay of stored rows.
       await waitFor(() => expect(lists()).toBeGreaterThan(listed));
