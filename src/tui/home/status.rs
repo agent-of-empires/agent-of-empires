@@ -1434,6 +1434,10 @@ impl HomeView {
         }
         let mut purge_notes: Vec<(String, String)> = Vec::new();
         for (id, outcome) in row_outcomes {
+            // A notice names the Session, never its ID.
+            let name = self
+                .get_instance(&id)
+                .map_or_else(|| "Session".to_owned(), |row| row.title.clone());
             match outcome {
                 SessionCommandOutcome::Trashed(receipt) => {
                     if self
@@ -1450,25 +1454,19 @@ impl HomeView {
                     match receipt.outcome.relocation {
                         crate::daemon::TrashRelocationOutcome::Failed { reason }
                         | crate::daemon::TrashRelocationOutcome::TeardownFailed { reason } => {
-                            let title = self
-                                .get_instance(&id)
-                                .map_or(id.as_str(), |row| row.title.as_str());
                             self.record_runtime_message(format!(
-                                "{title} is in the trash. {reason}"
+                                "{name} is in the trash. {reason}"
                             ));
                         }
                         crate::daemon::TrashRelocationOutcome::Relocated {
                             warning: Some(warning),
-                        } => self.record_runtime_message(format!("{id}: {warning}")),
+                        } => self.record_runtime_message(format!("{name}: {warning}")),
                         crate::daemon::TrashRelocationOutcome::Relocated { warning: None }
                         | crate::daemon::TrashRelocationOutcome::Skipped { reason: None } => {}
                         crate::daemon::TrashRelocationOutcome::Skipped {
                             reason: Some(reason),
                         } => {
-                            let title = self
-                                .get_instance(&id)
-                                .map_or(id.as_str(), |row| row.title.as_str());
-                            self.record_runtime_message(format!("{title}: {reason}"));
+                            self.record_runtime_message(format!("{name}: {reason}"));
                         }
                     }
                 }
@@ -1477,19 +1475,19 @@ impl HomeView {
                 }
                 SessionCommandOutcome::Renamed(receipt) => {
                     for warning in receipt.outcome.warnings {
-                        self.record_runtime_message(format!("{id}: {warning}"));
+                        self.record_runtime_message(format!("{name}: {warning}"));
                     }
                 }
                 SessionCommandOutcome::WorktreeEdited(receipt) => {
                     for warning in receipt.outcome.warnings {
-                        self.record_runtime_message(format!("{id}: {warning}"));
+                        self.record_runtime_message(format!("{name}: {warning}"));
                     }
                 }
                 SessionCommandOutcome::ProjectAttached(receipt) => {
                     self.close_attaching_dialog();
                     let attached = receipt.outcome.attached;
                     self.record_runtime_message(format!(
-                        "{id}: Attached '{}' at '{}' on branch '{}'{}{}.",
+                        "{name}: Attached '{}' at '{}' on branch '{}'{}{}.",
                         attached.name,
                         attached.worktree_path,
                         attached.branch,
@@ -1504,25 +1502,25 @@ impl HomeView {
                             .unwrap_or_default()
                     ));
                     for warning in receipt.outcome.warnings {
-                        self.record_runtime_message(format!("{id}: {warning}"));
+                        self.record_runtime_message(format!("{name}: {warning}"));
                     }
                     self.record_runtime_message(match receipt.outcome.worker {
-                        crate::daemon::AttachedWorkerOutcome::Restarted => format!("{id}: The agent restarted and sees the attached project."),
-                        crate::daemon::AttachedWorkerOutcome::NotRunning => format!("{id}: The stopped agent will see the project on its next start."),
-                        crate::daemon::AttachedWorkerOutcome::RestartFailed { message } => format!("{id}: Project attachment committed, but the agent restart failed: {message}"),
+                        crate::daemon::AttachedWorkerOutcome::Restarted => format!("{name}: The agent restarted and sees the attached project."),
+                        crate::daemon::AttachedWorkerOutcome::NotRunning => format!("{name}: The stopped agent will see the project on its next start."),
+                        crate::daemon::AttachedWorkerOutcome::RestartFailed { message } => format!("{name}: Project attachment committed, but the agent restart failed: {message}"),
                     });
                 }
                 SessionCommandOutcome::Restored(receipt) => match receipt.outcome {
                     crate::daemon::RestoreOutcome::Restored { warning } => {
                         if let Some(warning) = warning {
-                            self.record_runtime_message(format!("{id}: {warning}"));
+                            self.record_runtime_message(format!("{name}: {warning}"));
                         }
                         if self.selected_session.as_deref() == Some(id.as_str()) {
                             self.select_session_by_id(&id);
                         }
                     }
                     crate::daemon::RestoreOutcome::AlreadyRestored => self.record_runtime_message(
-                        format!("{id}: already restored; canonical state retained"),
+                        format!("{name}: already restored; canonical state retained"),
                     ),
                 },
             }

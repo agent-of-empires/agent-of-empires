@@ -886,17 +886,78 @@ mod tests {
         mut instance: Instance,
     ) -> (Instance, crate::containers::DockerContainer, bool) {
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let (container, created) = instance.ensure_container_with_hook_in(
-                &*store,
-                &tokio_util::sync::CancellationToken::new(),
-                None,
-                Instance::mint_before_start_env,
-            )?;
+            // As the launch of each view builds it: a Structured one records at publish.
+            let (container, created) = if instance.is_structured() {
+                instance.ensure_structured_agent_container_in(
+                    &*store,
+                    Instance::mint_before_start_env,
+                )?
+            } else {
+                instance.ensure_container_with_hook_in(
+                    &*store,
+                    &tokio_util::sync::CancellationToken::new(),
+                    None,
+                    Instance::mint_before_start_env,
+                )?
+            };
             Ok((instance, container, created))
         })
         .await
         .unwrap()
         .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_terminal_launch_keeps_the_pin_on_the_stored_row() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let (runtime, _path) = construction_runtime();
+        // The fake answers no `context inspect`, so the endpoint comes from here.
+        let _host =
+            crate::session::test_support::EnvGuard::set(&[("DOCKER_HOST", "fake://launch")]);
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut instance = construction_instance(&project);
+        instance.view = crate::session::View::Terminal;
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            "default",
+            vec![instance.clone()],
+        );
+
+        let reloaded = tokio::task::spawn_blocking(move || -> Result<_> {
+            let store = crate::session::Storage::new_unwatched("default")?;
+            let generation = instance.acquire_lifecycle_reservation(
+                &store,
+                crate::session::LifecycleOperation::Launch,
+                None,
+            )?;
+            instance.ensure_container_with_hook_in(
+                &store,
+                &tokio_util::sync::CancellationToken::new(),
+                Some(generation),
+                Instance::mint_before_start_env,
+            )?;
+            // What a launch does after its hooks: the stored row replaces its own.
+            instance.reconcile_from_store(&store)?;
+            Ok(instance)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        let container_id = reloaded.sandbox_info.unwrap().container_id;
+        assert!(container_id.is_some());
+        assert_eq!(
+            reloaded.sandbox_pin.map(|pin| pin.container_id),
+            container_id
+        );
     }
 
     #[cfg(unix)]

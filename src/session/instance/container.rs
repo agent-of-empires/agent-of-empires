@@ -538,7 +538,34 @@ impl Instance {
             _ if !structured => container.settle_aside(),
             _ => {}
         }
+        // Saved now: a launch reloads the row after its hooks. A replaced container still
+        // aside is not, since the next launch reads the recorded ID to choose between them.
+        if !container.has_aside() {
+            self.save_built_container(store)?;
+        }
         Ok((container, created))
+    }
+
+    fn save_built_container(&self, store: &dyn SessionStore) -> Result<()> {
+        let Some(built) = self.sandbox_info.as_ref() else {
+            return Ok(());
+        };
+        store.update(|rows, _| {
+            let row = rows.iter_mut().find(|row| {
+                row.id == self.id && row.lifecycle_generation == self.lifecycle_generation
+            });
+            if let Some(row) = row {
+                if let Some(sandbox) = row.sandbox_info.as_mut() {
+                    sandbox.container_id.clone_from(&built.container_id);
+                    sandbox
+                        .container_workdir
+                        .clone_from(&built.container_workdir);
+                    sandbox.workspace_root_identity = built.workspace_root_identity;
+                    row.sandbox_pin.clone_from(&self.sandbox_pin);
+                }
+            }
+            Ok(())
+        })
     }
 
     /// [`Self::ensure_container_with_hook_in`] for a structured agent's launch, which holds
