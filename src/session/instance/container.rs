@@ -1334,8 +1334,15 @@ impl Instance {
                     .is_some_and(|sandbox| sandbox.provider != self.agent_provider);
         let hook_due = self.before_start_hook_pending(&config, RESTART_RESOLUTION_MARGIN);
         let login = self.ensure_sandbox_launchable_strict(store);
-        if login.is_err() && !hook_due {
-            return login.map(|()| false);
+        if login.is_err() {
+            if !hook_due {
+                return login.map(|()| false);
+            }
+            // No runtime call before the hook gives a login: the check after the hook makes them.
+            // An attachment has no such check.
+            if self.moves_to.is_none() {
+                return self.ensure_launch_resolves(store, false).map(|()| true);
+            }
         }
         let observed = self.container_must_come_up(&config);
         let comes_up = replaces || matches!(observed, Ok(true));
@@ -1348,7 +1355,7 @@ impl Instance {
                 false => Ok(()),
             })
             .map_err(|error| super::LaunchSettingsRefused::of_check(&self.id, error))?;
-        Ok(login.is_err() || (comes_up && hook_due))
+        Ok(comes_up && hook_due)
     }
 
     /// Refuse a workspace mount an ACP launch would refuse. Any other error is left to it.

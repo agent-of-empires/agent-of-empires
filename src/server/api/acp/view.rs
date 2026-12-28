@@ -103,6 +103,12 @@ pub async fn acp_enable(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Some(resp) = read_only_block(&state) {
+        return resp;
+    }
+    if let Some(resp) = cityhall_block(&state) {
+        return resp;
+    }
     enable_structured_view(state, id, false).await
 }
 
@@ -128,12 +134,6 @@ async fn enable_after_hook(state: Arc<AppState>, mut switched: Instance) -> Resp
 }
 
 async fn enable_structured_view(state: Arc<AppState>, id: String, hook_resolved: bool) -> Response {
-    if let Some(resp) = read_only_block(&state) {
-        return resp;
-    }
-    if let Some(resp) = cityhall_block(&state) {
-        return resp;
-    }
     if !instance_exists(&state, &id).await {
         return session_not_found();
     }
