@@ -498,18 +498,18 @@ async fn check_version(
         });
         return (None, note.into_iter().collect());
     }
-    let probed = command_present
-        && row.spec.adapter_ref().is_none()
-        && required.is_some()
-        && !args_may_pick_adapter(row);
+    let pinned = row.spec.adapter_ref().is_some();
+    let probed = command_present && !pinned && required.is_some() && !args_may_pick_adapter(row);
     let probe = if probed {
         Some(crate::acp::version_probe::probe_binary_version(&row.spec.command).await)
     } else {
         None
     };
-    let overridden = !launched.iter().any(|spec| spec.command == row.spec.command);
-    let provisional = overridden
-        || row.spec.adapter_ref().is_none()
+    let runs_checked_copy = launched
+        .iter()
+        .any(|spec| spec.command == row.spec.command && (pinned || spec.args == row.spec.args));
+    let provisional = !runs_checked_copy
+        || !pinned
             && (config_may_change_copy(config, row.paired_tool.as_deref())
                 || probe_lacks_session_env(&row.spec));
     version_verdict(row, command_present, prebuilt, provisional, probe.as_ref())
@@ -1813,31 +1813,34 @@ mod tests {
                 format!("#!/bin/sh\necho \"${{GEMINI_API_KEY:-${{ACME_OPENCODE:-{host}}}}}\"\n");
             std::fs::write(&wrapper, script).unwrap();
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-            for (row, exported, overridden, deferred) in [
-                (opencode, "GEMINI_API_KEY", "", true),
-                (&forwards, "ACME_OPENCODE", "", true),
-                (&sets, "ACME_UNRELATED", "", true),
-                (opencode, "ACME_OPENCODE", "", false),
-                (&forwards, "GEMINI_API_KEY", "", false),
-                (opencode, "ACME_UNRELATED", "opencode", true),
-                (opencode, "ACME_UNRELATED", "claude", false),
+            let same = wrapper.to_str().unwrap();
+            let with_args = format!("{same} --profile modern");
+            for (row, exported, (tool, command), deferred) in [
+                (opencode, "GEMINI_API_KEY", ("", ""), true),
+                (&forwards, "ACME_OPENCODE", ("", ""), true),
+                (&sets, "ACME_UNRELATED", ("", ""), true),
+                (opencode, "ACME_OPENCODE", ("", ""), false),
+                (&forwards, "GEMINI_API_KEY", ("", ""), false),
+                (opencode, "ACME_UNRELATED", ("opencode", "/opt/oc"), true),
+                (opencode, "ACME_UNRELATED", ("claude", "/opt/oc"), false),
+                (opencode, "ACME_UNRELATED", ("opencode", &with_args), true),
+                (opencode, "ACME_UNRELATED", ("opencode", same), false),
             ] {
                 let builtin = crate::acp::install_hints::env_allowlist_for("opencode");
                 let _env = crate::session::test_support::EnvGuard::unset(builtin)
                     .and_set(exported, session);
                 let mut row = row.clone();
-                row.spec.command = wrapper.to_str().unwrap().into();
+                row.spec.command = same.into();
                 let mut config = crate::session::Config::default();
-                config.session.agent_command_override =
-                    [(overridden.into(), "/opt/oc".into())].into();
+                config.session.agent_command_override = [(tool.into(), command.into())].into();
                 let (issue, notes) = check_version(&reg, &config, &row, true, false).await;
                 assert_eq!(
                     issue.is_some(),
                     too_old && !deferred,
-                    "{exported} {overridden}: {issue:?}"
+                    "{exported} {tool} {command}: {issue:?}"
                 );
                 let noted = notes.iter().any(|note| note.contains(host));
-                assert_eq!(noted, deferred, "{exported} {overridden}: {notes:?}");
+                assert_eq!(noted, deferred, "{exported} {tool} {command}: {notes:?}");
             }
             let external = wrapper.with_file_name("wraptool");
             std::fs::copy(&wrapper, &external).unwrap();
