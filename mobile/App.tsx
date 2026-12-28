@@ -21,7 +21,7 @@ import { ScanScreen, type Found } from "./src/ScanScreen";
 import { ServerPage, type ServerPageHandle } from "./src/ServerPage";
 import { AddServer, Initial, ServerSheet, type Panel } from "./src/ServerSheet";
 import { keyboardState, type KeyboardState } from "./src/keyboard.ts";
-import { parseServer, readStoredServers, type Server } from "./src/servers.ts";
+import { parseServer, readPlaces, readStoredServers, type Server } from "./src/servers.ts";
 import type { ServerState } from "./src/sessions.ts";
 import { ColorsContext, DEFAULT_LOOK, readStoredLooks, type Colors, type Look } from "./src/theme.ts";
 import { UpdateWindow, VersionText } from "./src/UpdateWindow";
@@ -76,7 +76,7 @@ function Home() {
     ).then(([stored, used, looked, places]) => {
       if (places) {
         void AsyncStorage.removeItem(PLACES_KEY).catch(() => {});
-        setLinks(JSON.parse(places));
+        setLinks(readPlaces(places));
       }
       setLooks(readStoredLooks(looked ?? null));
       setLast(used ?? null);
@@ -158,13 +158,26 @@ function Home() {
     return null;
   };
 
-  const acceptScan = ({ server, known, firstUrl }: Found) => {
+  const mountAgain = (origin: string) => setScans((all) => ({ ...all, [origin]: (all[origin] ?? 0) + 1 }));
+
+  const acceptScan = async ({ server, known, firstUrl }: Found) => {
     setScanning(false);
     show(server.origin);
     if (states[server.origin]?.kind === "ready") return;
-    setLinks((all) => ({ ...all, [server.origin]: firstUrl }));
-    if (!known) save([...(servers ?? []), server]);
-    setScans((all) => ({ ...all, [server.origin]: (all[server.origin] ?? 0) + 1 }));
+    const signIn = () => {
+      setLinks((all) => ({ ...all, [server.origin]: firstUrl }));
+      if (!known) save([...(servers ?? []), server]);
+      mountAgain(server.origin);
+    };
+    if (!(await pages.current[server.origin]?.unsaved())) return signIn();
+    Alert.alert(
+      `Sign in to ${server.name} again?`,
+      "Something there may not be saved yet. Signing in with the code loads its page again, and that is lost.",
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Sign in", style: "destructive", onPress: signIn },
+      ],
+    );
   };
 
   /** The name of a server with something unsaved, or null when the app can restart. */
@@ -254,6 +267,7 @@ function Home() {
               inFront={server === current && !scanning}
               link={links[server.origin]}
               onLoaded={dropLink}
+              onAgain={mountAgain}
               onState={onState}
               onSwitcher={onSwitcher}
               onLook={onLook}

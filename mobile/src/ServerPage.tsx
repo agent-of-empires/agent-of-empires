@@ -25,6 +25,8 @@ export interface ServerPageHandle {
   closeKeyboard: () => void;
   /** Has the page store its drafts. Null when it does not answer, because it never loaded for example. */
   leave: () => Promise<Leaving | null>;
+  /** Whether loading the page again could lose something. A page that loaded but does not answer counts as yes. */
+  unsaved: () => Promise<boolean>;
 }
 
 export interface Leaving {
@@ -44,6 +46,8 @@ export function ServerPage(props: {
   /** May carry a code or a token; `onLoaded` tells when it can go. */
   link: string | undefined;
   onLoaded: (origin: string) => void;
+  /** Has this page made anew. */
+  onAgain: (origin: string) => void;
   onState: (origin: string, state: ServerState) => void;
   /** Whether the page has its own button for the list of servers. */
   onSwitcher: (origin: string, shown: boolean) => void;
@@ -62,12 +66,23 @@ export function ServerPage(props: {
   // Fixed for this mount: a changed source would load the page again.
   const [source] = useState({ uri: link ? origin + new URL(link).pathname : origin });
 
+  const loaded = useRef(false);
   const failed = useRef(false);
+  // A proxy or tunnel answers for a server that is off, which the web view does not count as an error.
+  const [refused, setRefused] = useState(false);
+  const fail = () => {
+    failed.current = true;
+    loaded.current = false;
+    onState(origin, { kind: "unreachable" });
+    props.onSwitcher(origin, false);
+  };
+  const reload = () => (link ? props.onAgain(origin) : web.current?.reload());
   const retry = () => {
-    if (!failed.current) return;
+    if (!failed.current && !refused) return;
     failed.current = false;
+    setRefused(false);
     onState(origin, { kind: "connecting" });
-    web.current?.reload();
+    reload();
   };
   useEffect(() => {
     const active = AppState.addEventListener("change", (state) => state === "active" && retry());
@@ -90,9 +105,12 @@ export function ServerPage(props: {
       web.current?.injectJavaScript(leaveScript);
     });
 
+  const unsaved = async () => loaded.current && (await leave())?.unsaved !== false;
+
   useImperativeHandle(props.ref, () => ({
     retry,
     leave,
+    unsaved,
     closeKeyboard: () => web.current?.injectJavaScript(closeKeyboardScript),
   }));
 
@@ -106,67 +124,82 @@ export function ServerPage(props: {
     else if (target === "switch") props.onSwitch(new URL(url).origin);
   };
 
+  const cannotReach = (
+    <View style={styles.failed}>
+      <Text style={styles.failedTitle}>{`Can't reach ${name}`}</Text>
+      <Text style={styles.failedText}>
+        Check that the computer is on, that aoe serve runs there, and that this phone can connect to it.
+      </Text>
+      <Pressable accessibilityRole="button" style={styles.again} onPress={retry}>
+        <Text style={styles.againText}>Try again</Text>
+      </Pressable>
+    </View>
+  );
+
   return (
-    <WebView<object>
-      ref={web}
-      source={source}
-      style={styles.page}
-      originWhitelist={["*"]}
-      injectedJavaScriptBeforeContentLoaded={
-        (link ? signInScript(link) : "") + hideInstallCardScript + bridgeScript(key, name)
-      }
-      onLoad={() => link && props.onLoaded(origin)}
-      onMessage={(event) => {
-        const message = readMessage(event.nativeEvent.data, key);
-        if (!message) return;
-        if (message.kind === "sessions") onState(origin, { kind: "ready", waiting: message.waiting });
-        else if (message.kind === "open-servers") {
-          if (inFront) props.onOpenServers();
-        } else if (message.kind === "switcher") props.onSwitcher(origin, message.shown);
-        else if (message.kind === "leave") left.current?.(message);
-        else if (message.kind === "look") props.onLook(origin, message.look);
-        else onState(origin, message);
-      }}
-      onError={() => {
-        failed.current = true;
-        onState(origin, { kind: "unreachable" });
-        props.onSwitcher(origin, false);
-      }}
-      renderError={() => (
-        <View style={styles.failed}>
-          <Text style={styles.failedTitle}>{`Can't reach ${name}`}</Text>
-          <Text style={styles.failedText}>
-            Check that the computer is on, that aoe serve runs there, and that this phone can connect to it.
-          </Text>
-          <Pressable accessibilityRole="button" style={styles.again} onPress={retry}>
-            <Text style={styles.againText}>Try again</Text>
-          </Pressable>
-        </View>
-      )}
-      onShouldStartLoadWithRequest={(request) => follow(request.url, request.isTopFrame ?? true)}
-      onOpenWindow={(event) => {
-        const url = event.nativeEvent.targetUrl;
-        const target = windowTarget(url, origin, props.servers, inFront);
-        if (target === "page") web.current?.injectJavaScript(`location.assign(${JSON.stringify(url)}); true;`);
-        else if (target === "save") web.current?.injectJavaScript(saveScript(url));
-        else leaveTo(target, url);
-      }}
-      // The dashboard opens a file only once it has it, which iOS does not count as part of the tap.
-      javaScriptCanOpenWindowsAutomatically
-      onContentProcessDidTerminate={() => web.current?.reload()}
-      onRenderProcessGone={() => web.current?.reload()}
-      // The dashboard looks for it (web/src/lib/phoneApp.ts).
-      applicationNameForUserAgent="AoEApp/1"
-      // Only the page in front may record. modules/page-top reads it too, for the dialogs of a page.
-      mediaCapturePermissionGrantType={inFront ? "grantIfSameHostElsePrompt" : "deny"}
-      // iOS lays its bar over the page without telling it, which hides the dashboard's Send button.
-      hideKeyboardAccessoryView
-      allowsInlineMediaPlayback
-      bounces={false}
-      overScrollMode="never"
-      contentInsetAdjustmentBehavior="never"
-      webviewDebuggingEnabled={__DEV__}
-    />
+    <>
+      <WebView<object>
+        ref={web}
+        source={source}
+        style={styles.page}
+        originWhitelist={["*"]}
+        injectedJavaScriptBeforeContentLoaded={
+          (link ? signInScript(link) : "") + hideInstallCardScript + bridgeScript(key, name)
+        }
+        // The answer of a proxy may try again by itself.
+        onLoadStart={() => (failed.current = false)}
+        onLoad={() => {
+          if (failed.current) return;
+          setRefused(false);
+          loaded.current = true;
+          if (link) props.onLoaded(origin);
+        }}
+        onMessage={(event) => {
+          const message = readMessage(event.nativeEvent.data, key);
+          if (!message) return;
+          if (message.kind === "sessions") onState(origin, { kind: "ready", waiting: message.waiting });
+          else if (message.kind === "open-servers") {
+            if (inFront) props.onOpenServers();
+          } else if (message.kind === "switcher") props.onSwitcher(origin, message.shown);
+          else if (message.kind === "leave") left.current?.(message);
+          else if (message.kind === "look") props.onLook(origin, message.look);
+          else onState(origin, message);
+        }}
+        onError={fail}
+        onHttpError={(event) => {
+          if (event.nativeEvent.statusCode < 500) return;
+          setRefused(true);
+          fail();
+        }}
+        renderError={() => cannotReach}
+        // The web view's own is white.
+        renderLoading={() => <View style={styles.failed} />}
+        onShouldStartLoadWithRequest={(request) => follow(request.url, request.isTopFrame ?? true)}
+        onOpenWindow={(event) => {
+          const url = event.nativeEvent.targetUrl;
+          const target = windowTarget(url, origin, props.servers, inFront);
+          if (target === "page") web.current?.injectJavaScript(`location.assign(${JSON.stringify(url)}); true;`);
+          else if (target === "save") web.current?.injectJavaScript(saveScript(url));
+          else leaveTo(target, url);
+        }}
+        // The dashboard opens a file only once it has it, which iOS does not count as part of the tap.
+        javaScriptCanOpenWindowsAutomatically
+        onContentProcessDidTerminate={reload}
+        onRenderProcessGone={reload}
+        // The dashboard looks for it (web/src/lib/phoneApp.ts).
+        applicationNameForUserAgent="AoEApp/1"
+        // Only the page in front may record. modules/page-top reads it too, for the dialogs of a page.
+        mediaCapturePermissionGrantType={inFront ? "grantIfSameHostElsePrompt" : "deny"}
+        // iOS lays its bar over the page without telling it, which hides the dashboard's Send button.
+        hideKeyboardAccessoryView
+        allowsInlineMediaPlayback
+        bounces={false}
+        overScrollMode="never"
+        contentInsetAdjustmentBehavior="never"
+        webviewDebuggingEnabled={__DEV__}
+      />
+      {refused && cannotReach}
+    </>
   );
 }
 

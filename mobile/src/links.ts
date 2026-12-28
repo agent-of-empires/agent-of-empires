@@ -13,13 +13,15 @@ export function linkTarget(
   inFront: boolean,
 ): "page" | "switch" | "browser" | "nowhere" {
   // Frames are the plugin pages; the dashboard's own policy decides what they may load.
-  if (!isTopFrame || url === "about:blank") return "page";
+  if (!isTopFrame) return "page";
   let target: URL;
   try {
     target = new URL(url);
   } catch {
     return "nowhere";
   }
+  // Either would replace the dashboard: an empty tab or a file it made. For those see windowTarget.
+  if (["about:", "blob:"].includes(target.protocol)) return "nowhere";
   if (target.origin === origin) return "page";
   if (!inFront) return "nowhere";
   if (target.href === `${target.origin}/` && servers.some((s) => s.origin === target.origin)) return "switch";

@@ -24,10 +24,20 @@ export function parseServer(address: string, name: string, existing: readonly Se
   if (existing.some((s) => new URL(s.origin).hostname === url.hostname)) {
     return { ok: false, error: "Another server in the list uses this host name. They would sign each other out." };
   }
-  const short = url.hostname.split(".")[0] || url.hostname;
+  // The first part of a name says enough, that of an address of numbers does not.
+  const isNumbers = /^[\d.]+$|^\[/.test(url.hostname);
+  const short = isNumbers ? url.host : url.hostname.split(".")[0] || url.hostname;
   const taken = existing.some((s) => s.name.toLowerCase() === short.toLowerCase());
   const label = name.trim() || (taken ? url.host : short);
   return { ok: true, server: { origin: url.origin, name: label }, firstUrl: url.href };
+}
+
+function isOrigin(text: string): boolean {
+  try {
+    return new URL(text).origin === text;
+  } catch {
+    return false;
+  }
 }
 
 export function readStoredServers(json: string | null): Server[] {
@@ -36,9 +46,21 @@ export function readStoredServers(json: string | null): Server[] {
     const data: unknown = JSON.parse(json);
     if (!Array.isArray(data)) return [];
     return data.flatMap((s: Partial<Server> | null) =>
-      typeof s?.origin === "string" && typeof s.name === "string" ? [{ origin: s.origin, name: s.name }] : [],
+      typeof s?.origin === "string" && typeof s.name === "string" && isOrigin(s.origin)
+        ? [{ origin: s.origin, name: s.name }]
+        : [],
     );
   } catch {
     return [];
+  }
+}
+
+/** Where each page was, or nothing when that is broken: the pages then start at the front. */
+export function readPlaces(json: string): Record<string, string> {
+  try {
+    const places = Object.entries(JSON.parse(json) as object);
+    return Object.fromEntries(places.filter(([origin, url]) => new URL(url).origin === origin));
+  } catch {
+    return {};
   }
 }

@@ -14,7 +14,7 @@ import {
 } from "./bridge.ts";
 import { keyboardState, type KeyboardState } from "./keyboard.ts";
 import { linkTarget, windowTarget } from "./links.ts";
-import { parseServer, readStoredServers } from "./servers.ts";
+import { parseServer, readPlaces, readStoredServers } from "./servers.ts";
 import { readScan } from "./scan.ts";
 import { countWaiting } from "./sessions.ts";
 import { PAGE_COLORS, readStoredLooks, type Look } from "./theme.ts";
@@ -45,6 +45,20 @@ test("a server whose short name is taken gets its whole address as its name", ()
   assert.equal(parsed.server.name, "mini.other.example");
 });
 
+test("a stored server without a valid address is left out, and an address of numbers is its own name", () => {
+  assert.deepEqual(readStoredServers(JSON.stringify([{ origin: "mini", name: "mini" }, HOME])), [HOME]);
+  for (const address of ["https://100.64.0.7", "https://[fd7a::7]:8443"]) {
+    const parsed = parseServer(address, "", []);
+    assert.equal(parsed.ok && parsed.server.name, new URL(address).host);
+  }
+});
+
+test("a broken place is none", () => {
+  const at = `${HOME.origin}/session/1`;
+  assert.deepEqual(readPlaces(JSON.stringify({ [HOME.origin]: at })), { [HOME.origin]: at });
+  assert.deepEqual([readPlaces("not json"), readPlaces('{"https://a.example":":abc"}')], [{}, {}]);
+});
+
 test("only the links aoe makes are read from a QR code", () => {
   const read = readScan("https://work.example.ts.net/login#code=BCDF-GHJK", [HOME]);
   assert.ok(read.ok && read.oneTime && !read.known);
@@ -73,6 +87,9 @@ test("another site never opens in the page that holds the sign-in, and a server 
     ["https://github.com/a/b", true, "browser"],
     ["https://github.com/a/b", false, "page"],
     ["tel:123", true, "nowhere"],
+    ["about:blank", true, "nowhere"],
+    ["about:blank", false, "page"],
+    [`blob:${HOME.origin}/1`, true, "nowhere"],
   ] as const;
   for (const [url, top, want] of cases) assert.equal(linkTarget(url, HOME.origin, top, [HOME, work], true), want, url);
   for (const [url, top, want] of cases)
@@ -109,19 +126,21 @@ test("a file that the page opens in a new tab keeps its name", async () => {
   }
 });
 
-test("the list counts the sessions that wait for an answer, quiet ones left out", () => {
+test("the list counts the sessions that need you, quiet ones left out", () => {
   const sessions = [
     { status: "Idle" },
     { status: "Waiting" },
+    { status: "Error" },
+    { status: "Idle", urgent: true },
     { status: "Waiting", archived_at: "2026-12-27T10:00:00Z" },
     { status: "Waiting", hidden: true },
   ];
-  assert.equal(countWaiting({ sessions }), 1);
+  assert.equal(countWaiting({ sessions }), 3);
   assert.equal(countWaiting({ error: "no" }), null);
 });
 
 /** Runs the script as the page would, with `answer` as the network. */
-function page(answer: () => Promise<Response>) {
+function page(answer: (path: string) => Promise<Response>) {
   const sent: string[] = [];
   const renamed: string[] = [];
   const window: Record<string, any> = {
@@ -152,8 +171,8 @@ function page(answer: () => Promise<Response>) {
 
 test("the bridge reports the dashboard's own reads and leaves the answer readable", async () => {
   let status = 200;
-  const { sent, fetch } = page(async () =>
-    Response.json({ sessions: [{ id: "1", title: "t", status: "Idle" }] }, { status }),
+  const { sent, fetch } = page(async (path) =>
+    Response.json({ sessions: path.endsWith("=trashed") ? [] : [{ status: "Waiting" }] }, { status }),
   );
   const read = async (path: string, init?: RequestInit) => {
     const res = await fetch(path, init);
@@ -162,8 +181,9 @@ test("the bridge reports the dashboard's own reads and leaves the answer readabl
   };
   await read("/api/sessions", { method: "POST" });
   assert.equal(sent.length, 0);
-  await read("/api/sessions");
-  await read("/api/sessions");
+  await read("/api/sessions?state=untrashed");
+  await read("/api/sessions?state=trashed");
+  await read("/api/sessions?state=untrashed");
   assert.equal(sent.length, 1, "an unchanged list is sent once");
   status = 401;
   await read("/api/about");

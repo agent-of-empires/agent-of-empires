@@ -68,7 +68,8 @@ export function bridgeScript(key: string, serverName: string): string {
       if (opens) keepName(url);
     } catch (e) {}
     var answer = original.apply(window, arguments);
-    var list = path === "/api/sessions" && method === "GET";
+    // Once Trash was open, the dashboard reads it from the same address after every list.
+    var list = path === "/api/sessions" && method === "GET" && url.searchParams.get("state") !== "trashed";
     // The page shows its sign-in after this, whatever the answer, and a 401 may never follow.
     if (path === "/api/logout") answer.then(signedOut, signedOut);
     if (path.indexOf("/api/") === 0) {
