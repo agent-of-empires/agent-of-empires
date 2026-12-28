@@ -2024,13 +2024,15 @@ function AppContent({
     supersedeSwitchView();
     // Keep the dialog mounted through the request so its "Switching..." spinner
     // shows; close it once the switch resolves.
-    const enabled = await acpEnable(switchViewTarget.sessionId);
-    setSwitchViewTarget(null);
-    if (!enabled) {
-      toastBus.handler?.error("Failed to switch to structured view");
-      return;
+    try {
+      await acpEnable(switchViewTarget.sessionId);
+      toastBus.handler?.info("Switched to structured view");
+    } catch (e) {
+      const reason = e instanceof Error ? `: ${e.message}` : "";
+      toastBus.handler?.error(`Failed to switch to structured view${reason}`);
+    } finally {
+      setSwitchViewTarget(null);
     }
-    toastBus.handler?.info("Switched to structured view");
   }, [switchViewTarget, supersedeSwitchView]);
 
   // The dialog runs the switch to terminal itself and stays open on a refusal.

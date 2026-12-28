@@ -171,6 +171,17 @@ pub async fn acp_enable(
     }
 
     let agent_name = pick_agent(&state, &instance, instance.agent_name.as_deref()).await;
+    let mut switched = instance.clone();
+    switched.view = View::Structured;
+    let refused = refuse_unlaunchable(
+        &state,
+        switched,
+        "The view was not switched, and nothing changed.",
+        "switch the view again",
+    );
+    if let Some(refused) = refused.await {
+        return refused;
+    }
     if let Err(resp) = commit_structured_view(
         &state,
         &mut instance,

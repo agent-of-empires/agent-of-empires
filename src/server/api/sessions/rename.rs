@@ -1591,6 +1591,20 @@ pub async fn attach_session_project(
                 {
                     StatusCode::SERVICE_UNAVAILABLE.into_response()
                 }
+                AttachError::Rejected(cause)
+                    if cause.is::<crate::session::LaunchSettingsRefused>() =>
+                {
+                    let refused = cause
+                        .downcast_ref::<crate::session::LaunchSettingsRefused>()
+                        .expect("launch settings refusal");
+                    api_error_with_code_header(
+                        ApiErrorCode::LaunchSettingsRefused,
+                        refused.explain(
+                            "The project was not attached, and nothing changed.",
+                            "attach the project again",
+                        ),
+                    )
+                }
                 AttachError::Rejected(cause) if strict => {
                     use crate::session::attach_project::{AttachBranchExists, AttachResumeBound};
                     let code = if cause.is::<AttachBranchExists>() {

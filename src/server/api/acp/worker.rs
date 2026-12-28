@@ -480,6 +480,15 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     {
         return response;
     }
+    let refused = refuse_unlaunchable(
+        &state,
+        preflight_instance.clone(),
+        "The session was not restarted, and nothing changed.",
+        "restart the session",
+    );
+    if let Some(refused) = refused.await {
+        return refused;
+    }
 
     let stop_request = state
         .acp_supervisor
@@ -707,6 +716,10 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
         Err((error, exclusion)) => {
+            let error = crate::session::LaunchSettingsRefused::of_restart(
+                error,
+                crate::session::RefusedLaunch::NotRestarted,
+            );
             match prepared {
                 Some(prepared) => prepared.fail_preparation(&agent, &error, exclusion),
                 None => publish_unreadable_config(&state, &instance, exclusion, &error).await,
@@ -1423,6 +1436,17 @@ pub async fn switch_acp_agent(
         Ok(agent) => agent,
         Err(resp) => return resp,
     };
+    let mut switched = instance.clone();
+    switched.agent_name = Some(target.clone());
+    let refused = refuse_unlaunchable(
+        &state,
+        switched,
+        "The agent was not switched, and nothing changed.",
+        "switch the agent again",
+    );
+    if let Some(refused) = refused.await {
+        return refused;
+    }
     let instance =
         match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
             Ok(instance) => instance,
@@ -1485,7 +1509,12 @@ pub async fn switch_acp_agent(
         .await
         {
             Ok(info) => info,
-            Err(e) => return launch_error_response("sandbox container ensure", &e),
+            Err(e) => {
+                return stopped_launch_error_response(
+                    &e,
+                    "The agent was not switched, and the session was stopped.",
+                )
+            }
         };
 
     let model = req.model.clone();
@@ -1726,6 +1755,17 @@ pub async fn switch_acp_provider(
             "the session is mid-turn; switch providers once it finishes",
         );
     }
+    let mut switched = instance.clone();
+    switched.agent_provider = Some(provider.clone());
+    let refused = refuse_unlaunchable(
+        &state,
+        switched,
+        "The provider was not switched, and nothing changed.",
+        "switch the provider again",
+    );
+    if let Some(refused) = refused.await {
+        return refused;
+    }
     let instance =
         match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
             Ok(instance) => instance,
@@ -1800,7 +1840,12 @@ pub async fn switch_acp_provider(
     .await
     {
         Ok(info) => info,
-        Err(e) => return launch_error_response("sandbox container ensure", &e),
+        Err(e) => {
+            return stopped_launch_error_response(
+                &e,
+                "The provider was switched, but the session was not restarted.",
+            )
+        }
     };
 
     let request = SpawnRequest {
@@ -4228,5 +4273,135 @@ mod tests {
             state.acp_supervisor.is_running(&id).await,
             "refused before the old worker was stopped"
         );
+    }
+
+    /// A launch the settings rule out is refused while the agent still runs. A `before_start`
+    /// hook could have brought another login, so that one is refused after the stop.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_refused_relaunch_says_what_became_of_the_agent() -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_app_state(|app| app.has_acknowledged_agent_hooks = true)?;
+        let (_runtime, calls) =
+            crate::session::test_support::removable_container_runtime(home.path(), "claude");
+        let project = home.path().join("project");
+        std::fs::create_dir(&project)?;
+        let shared = home.path().join("shared").display().to_string();
+        for (action, late, outcome) in [
+            (
+                "restart",
+                false,
+                "The session was not restarted, and nothing changed.",
+            ),
+            (
+                "agent",
+                false,
+                "The agent was not switched, and nothing changed.",
+            ),
+            (
+                "provider",
+                false,
+                "The provider was not switched, and nothing changed.",
+            ),
+            (
+                "view",
+                false,
+                "The view was not switched, and nothing changed.",
+            ),
+            ("restart", true, "The session was not restarted. "),
+            (
+                "agent",
+                true,
+                "The agent was not switched, and the session was stopped.",
+            ),
+            (
+                "provider",
+                true,
+                "The provider was switched, but the session was not restarted.",
+            ),
+        ] {
+            let case = format!("{action} late={late}");
+            std::fs::write(&calls, "")?;
+            let mut row = crate::session::Instance::new("refused", project.to_str().unwrap());
+            row.tool = "claude".into();
+            row.agent_name = Some(if action == "agent" { "codex" } else { "claude" }.into());
+            row.sandbox_store_generation = 2;
+            row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+                "enabled": true, "image": "ubuntu:latest", "container_name": "refused",
+            }))?);
+            if action != "view" {
+                row.view = crate::session::View::Structured;
+            }
+            crate::session::config::update_config(|config| {
+                config.host_hooks.before_start = late
+                    .then(|| "echo FOO=bar".to_owned())
+                    .into_iter()
+                    .collect();
+                config.session.agent_config_dir.clear();
+                for tool in ["claude", "antigravity"].iter().filter(|_| !late) {
+                    let dirs = &mut config.session.agent_config_dir;
+                    dirs.insert(tool.to_string(), shared.clone());
+                }
+            })?;
+            if late {
+                crate::session::test_support::admit_sandbox_store(&row);
+                let store = home.path().join(".claude/sandbox-v2").join(&row.id);
+                std::fs::write(store.join(".credentials.json"), "x".repeat((1 << 20) + 1))?;
+            }
+            let state = seeded_state(row.clone()).await;
+            state
+                .acp_supervisor
+                .test_insert_worker_cmd_recording(&row.id)
+                .await;
+            let (app, id) = (State(state.clone()), Path(row.id.clone()));
+            let response = match action {
+                "restart" => {
+                    restart_acp_inner(state.clone(), row.id.clone(), serde_json::from_str("{}")?)
+                        .await
+                }
+                "agent" => {
+                    let body = serde_json::from_value(serde_json::json!({"target": "claude"}))?;
+                    switch_acp_agent(app, id, Ok(Json(body)))
+                        .await
+                        .into_response()
+                }
+                "provider" => {
+                    let body = serde_json::from_value(serde_json::json!({"provider": "api"}))?;
+                    switch_acp_provider(app, id, Ok(Json(body)))
+                        .await
+                        .into_response()
+                }
+                _ => acp_enable(app, id).await.into_response(),
+            };
+
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+            let body: serde_json::Value = serde_json::from_slice(&body)
+                .unwrap_or_else(|_| String::from_utf8_lossy(&body).into());
+            let expected = if late {
+                (StatusCode::INTERNAL_SERVER_ERROR, "start_failed")
+            } else {
+                (StatusCode::CONFLICT, "launch_settings_refused")
+            };
+            assert_eq!(
+                (status, body["error"].as_str().unwrap_or("")),
+                expected,
+                "{case}: {body}"
+            );
+            let message = body["message"].as_str().unwrap();
+            assert!(message.starts_with(outcome), "{case}: {message}");
+            assert_eq!(
+                state.acp_supervisor.is_running(&row.id).await,
+                !late,
+                "{case}"
+            );
+            let stored = crate::server::test_support::load_instances_from_disk_for_test("default");
+            let provider = (action == "provider" && late).then_some("api");
+            assert_eq!(stored[0].agent_provider.as_deref(), provider, "{case}");
+            assert_eq!(stored[0].agent_name, row.agent_name, "{case}");
+            assert_eq!(stored[0].view, row.view, "{case}");
+        }
+        Ok(())
     }
 }

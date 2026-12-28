@@ -2339,14 +2339,11 @@ export async function switchAcpAgent(
   target: string,
   model?: string | null,
   reason?: string | null,
-): Promise<SwitchAgentResponse | null> {
+): Promise<SwitchAgentResponse> {
   const body: { target: string; model?: string; reason?: string } = { target };
   if (model) body.model = model;
   if (reason) body.reason = reason;
-  return fetchJson<SwitchAgentResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-agent`,
-    jsonInit("POST", body),
-  );
+  return fetchOrThrow(`/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-agent`, jsonInit("POST", body));
 }
 
 export interface SwitchProviderResponse {
@@ -2357,17 +2354,20 @@ export interface SwitchProviderResponse {
   status: string;
 }
 
-/** Re-route a Claude session to `provider`, keeping the transcript. Throws with
- *  the server's reason rather than collapsing to null: the refusals worth
- *  reading (an agent that does not route through a provider, a respawn that
- *  failed after the worker stopped) exist only in the body, and the second kind
- *  leaves the session changed, so the caller must not read a failure as a
- *  no-op. */
+/** Re-route a Claude session to `provider`, keeping the transcript. */
 export async function switchAcpProvider(sessionId: string, provider: string): Promise<SwitchProviderResponse> {
-  const res = await fetch(
+  return fetchOrThrow(
     `/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-provider`,
     jsonInit("POST", { provider }),
   );
+}
+
+/** Throws with the server's reason rather than collapsing to null: why a switch
+ *  was refused exists only in the body, and a respawn that failed after the
+ *  worker stopped leaves the session changed, so the caller must not read a
+ *  failure as a no-op. */
+async function fetchOrThrow<T>(url: string, init: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
   const body = await res.text();
   if (!res.ok) {
     // Structured refusals carry `message`; the respawn failures are plain text.
@@ -2379,7 +2379,7 @@ export async function switchAcpProvider(sessionId: string, provider: string): Pr
     }
     throw new Error(message || body.slice(0, 200) || `request failed (${res.status})`);
   }
-  return JSON.parse(body) as SwitchProviderResponse;
+  return JSON.parse(body) as T;
 }
 
 /** Response from the view-switch endpoints. `view` is the session's view
@@ -2391,9 +2391,9 @@ export interface ViewSwitchResponse {
 
 /** Switch a session into structured view (POST /acp/enable). For a claude
  *  session with a resumable transcript the conversation is carried over; other
- *  agents restart fresh. Resolves with the updated view or null on non-2xx. */
-export async function acpEnable(sessionId: string): Promise<ViewSwitchResponse | null> {
-  return fetchJson<ViewSwitchResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/acp/enable`, { method: "POST" });
+ *  agents restart fresh. */
+export async function acpEnable(sessionId: string): Promise<ViewSwitchResponse> {
+  return fetchOrThrow(`/api/sessions/${encodeURIComponent(sessionId)}/acp/enable`, { method: "POST" });
 }
 
 /** Mirrors `TerminalSwitchReason` in src/acp/protocol.rs. */

@@ -125,6 +125,11 @@ pub(crate) async fn attach_project(
             } else {
                 None
             };
+            let running = || was_running || instance.tmux_session().is_ok_and(|s| s.exists());
+            if restarts && running() {
+                // The conversion replaces the container.
+                instance.ensure_launch_resolves(storage, true)?;
+            }
             Ok((instance, plan, restarts, original_identity))
         })
         .await
@@ -524,6 +529,46 @@ mod tests {
             panic!("attachment was not refused");
         };
         assert!(error.is::<crate::session::config::SandboxRequired>());
+        assert!(state.acp_supervisor.is_running(&row.id).await);
+        let stored = crate::session::Storage::open_unwatched("default").unwrap();
+        assert!(stored.load().unwrap()[0].workspace_info.is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_attachment_whose_restart_the_settings_refuse_keeps_the_worker() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, _) = crate::git::test_support::init_repo();
+        let mut row = crate::session::Instance::new("Refused", main.path().to_str().unwrap());
+        row.view = crate::session::View::Structured;
+        row.sandbox_store_generation = 2;
+        row.sandbox_info = serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "ubuntu:latest", "container_name": "refused",
+        }))
+        .unwrap();
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = support::build_test_app_state(vec![row.clone()]);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        state.acp_supervisor.test_insert_worker(&row.id).await;
+        let shared = home.path().join("shared").display().to_string();
+        crate::session::update_config(|config| {
+            for tool in ["claude", "antigravity"] {
+                let dirs = &mut config.session.agent_config_dir;
+                dirs.insert(tool.to_string(), shared.clone());
+            }
+        })
+        .unwrap();
+
+        let result =
+            attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
+        let Err(AttachError::Rejected(error)) = result else {
+            panic!("attachment was not refused: {result:?}");
+        };
+        assert!(
+            error.is::<crate::session::LaunchSettingsRefused>(),
+            "{error:#}"
+        );
         assert!(state.acp_supervisor.is_running(&row.id).await);
         let stored = crate::session::Storage::open_unwatched("default").unwrap();
         assert!(stored.load().unwrap()[0].workspace_info.is_none());

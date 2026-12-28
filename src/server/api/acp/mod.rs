@@ -330,6 +330,52 @@ async fn launch_store_for(
     .map_err(|error| launch_error_response("session launch preflight", &error))
 }
 
+/// Refuse a change that stops the running agent for a launch its settings rule out, before it
+/// stops anything. `instance` is the row as that launch would read it.
+async fn refuse_unlaunchable(
+    state: &Arc<AppState>,
+    instance: crate::session::Instance,
+    outcome: &str,
+    next: &str,
+) -> Option<Response> {
+    let state = state.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        let store = crate::server::session_store::NativeSessionStore::open(
+            state,
+            &instance.source_profile,
+            Some(instance.id.clone()),
+        )?;
+        let replaces = instance
+            .sandbox_info
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
+        instance.ensure_launch_resolves(&store, replaces)
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
+    let error = checked.err()?;
+    Some(
+        match error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
+            Some(refused) => crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::LaunchSettingsRefused,
+                refused.explain(outcome, next),
+            ),
+            None => launch_error_response("launch settings check", &error),
+        },
+    )
+}
+
+/// The refusal of a launch whose agent was already stopped for it. `outcome` says what changed.
+fn stopped_launch_error_response(error: &anyhow::Error, outcome: &str) -> Response {
+    match error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
+        Some(refused) => crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::StartFailed,
+            refused.explain(outcome, "restart the session"),
+        ),
+        None => launch_error_response("sandbox container ensure", error),
+    }
+}
+
 fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         return crate::server::api::start_blocked_response(*blocked);
