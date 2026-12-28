@@ -573,30 +573,77 @@ fn main_repo_arg(inst: &Instance) -> String {
 
 /// The git commands that update the record of a checkout that left `holding` without git.
 pub(crate) fn settle_record(inst: &Instance, holding: &Path) -> String {
-    if let Err(error) = holding_record(inst) {
-        return format!(
-            "Git's worktree records in {} cannot be read ({error})",
-            main_repo_arg(inst)
-        );
+    match holding_record(inst) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return "Git no longer records a checkout there, so check the files before you delete them"
+                .to_string()
+        }
+        Err(error) => {
+            return format!(
+                "Git's worktree records in {} cannot be read ({error})",
+                main_repo_arg(inst)
+            )
+        }
     }
+    // Git would remove another worktree that is there now.
+    let first = if holding.exists() {
+        "move the files that are there now somewhere else and "
+    } else {
+        ""
+    };
     format!(
         "If you moved the checkout, run `git -C {} worktree repair '<new path>'`. If you deleted \
-         it, run `{}` to free the branch",
+         it, {first}run `{}` to free the branch",
         main_repo_arg(inst),
         remove_record(inst, holding)
     )
 }
 
-/// The holding path that git still records for a checkout that something other than git moved or
-/// deleted. After a crash lost the holding path, the row can name the place it was moved back to.
-pub(crate) fn left_holding_without_git(inst: &Instance) -> Option<PathBuf> {
-    let current = Path::new(&inst.project_path);
-    let left = if is_holding_path(current, &inst.id) {
-        matches!(current.try_exists(), Ok(false))
-    } else {
-        is_moved_back_by_hand(inst, current)
+/// Whether the files at `holding` are this session's checkout: git's record and their `.git` file name
+/// each other, or git has pruned the record that the file names (#3171).
+fn holds_own_checkout(inst: &Instance, holding: &Path) -> bool {
+    match holding_record(inst) {
+        Ok(Some(admin)) => checkout_record(inst, holding) == Some(admin),
+        Ok(None) => names_pruned_record(inst, holding),
+        Err(_) => false,
+    }
+}
+
+fn names_pruned_record(inst: &Instance, checkout: &Path) -> bool {
+    let Some(info) = inst.worktree_info.as_ref() else {
+        return false;
     };
-    if !left || !is_managed_single_worktree(inst) {
+    let Ok(repo) = git2::Repository::open(&info.main_repo_path) else {
+        // A purge fails without the repository, and removes nothing.
+        return true;
+    };
+    let Some(admin) = crate::git::cleanup::read_linked_worktree_gitdir(checkout) else {
+        return false;
+    };
+    // Git removes `worktrees` with its last record, so only the directory above it must exist.
+    let in_repo = admin.parent().is_some_and(|records| {
+        let named = records.parent().and_then(|git| git.canonicalize().ok());
+        records.ends_with("worktrees")
+            && named.is_some()
+            && named == repo.commondir().canonicalize().ok()
+    });
+    in_repo && matches!(admin.try_exists(), Ok(false))
+}
+
+/// The holding path of a checkout that something other than git moved or deleted, also when other
+/// files are there now. After a crash lost the holding path, the row can name the place it was moved
+/// back to.
+pub(crate) fn left_holding_without_git(inst: &Instance) -> Option<PathBuf> {
+    if !is_managed_single_worktree(inst) {
+        return None;
+    }
+    let current = Path::new(&inst.project_path);
+    if is_holding_path(current, &inst.id) {
+        if !matches!(current.try_exists(), Ok(false)) {
+            return (!holds_own_checkout(inst, current)).then(|| current.to_path_buf());
+        }
+    } else if !is_moved_back_by_hand(inst, current) {
         return None;
     }
     match holding_record(inst) {

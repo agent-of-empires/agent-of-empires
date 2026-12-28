@@ -12835,6 +12835,10 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         "unsaved move",
         "unsaved move, then moved out",
         "moved out",
+        "holding reused, checkout moved out",
+        "holding reused by a worktree, checkout moved out",
+        "holding reused, checkout repaired after it moved out",
+        "record pruned",
         "another checkout, first one moved out",
         "unsaved move, another checkout, first one moved out",
         "moved back",
@@ -12896,6 +12900,22 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
                 }
             }
             "moved out" => std::fs::rename(&holding, &moved_out)?,
+            _ if case.starts_with("holding reused") => {
+                std::fs::rename(&holding, &moved_out)?;
+                if case.contains("repaired") {
+                    let moved_out = moved_out.to_str().unwrap();
+                    run_git(&bare, &["worktree", "repair", moved_out]);
+                }
+                if case.contains("by a worktree") {
+                    let other = root.path().join("other");
+                    git.create_worktree("other", &other, true, None)?;
+                    std::fs::rename(&other, &holding)?;
+                } else {
+                    std::fs::create_dir(&holding)?;
+                }
+                std::fs::write(holding.join("sentinel"), b"keep me")?;
+            }
+            "record pruned" => std::fs::remove_dir_all(bare.join("worktrees"))?,
             _ if case.contains("another checkout") => {
                 if case.starts_with("unsaved move") {
                     row.project_path = row.pre_trash_project_path.take().unwrap();
@@ -12911,7 +12931,9 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
             }
             _ => {}
         }
-        let record = std::fs::read_dir(bare.join("worktrees"))?
+        let record = std::fs::read_dir(bare.join("worktrees"))
+            .into_iter()
+            .flatten()
             .map(|entry| entry.unwrap().path().join("gitdir"))
             .find(|record| std::fs::read_to_string(record).unwrap().contains(&row.id))
             .unwrap_or_default();
@@ -12999,9 +13021,15 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
             let body = String::from_utf8_lossy(&body);
             assert!(!body.contains("worktree remove"), "{case}: {body}");
         }
-        assert_eq!(holding.exists(), kept_in_trash, "{case}");
+        let reused = case.starts_with("holding reused");
+        assert_eq!(holding.join("sentinel").exists(), reused, "{case}");
+        assert_eq!(holding.exists(), kept_in_trash || reused, "{case}");
         assert_eq!(unrelated.exists(), case != "returned", "{case}");
-        assert!(git.branch_exists(branch)?, "{case}");
+        assert_eq!(
+            git.branch_exists(branch)?,
+            case != "record pruned",
+            "{case}"
+        );
         let moved_to = match case {
             _ if case.starts_with("moved back") => &original,
             _ if case.ends_with("moved out") => &moved_out,

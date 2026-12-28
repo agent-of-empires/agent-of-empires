@@ -2181,10 +2181,17 @@ fn stage_collect_preserved_worktrees(
         } else {
             // Pruning would cut off a checkout that the user moved, and any commit only its branch has.
             crate::session::trash::left_holding_without_git(instance).map(|holding| {
-                format!(
-                    "The checkout is no longer in the trash, so its branch was kept. {}",
-                    crate::session::trash::settle_record(instance, &holding)
-                )
+                let why = if holding.exists() {
+                    format!(
+                        "Files at {} and the branch were kept: git does not confirm that the files \
+                         are this session's checkout",
+                        holding.display()
+                    )
+                } else {
+                    "The checkout is no longer in the trash, so its branch was kept".to_string()
+                };
+                let settle = crate::session::trash::settle_record(instance, &holding);
+                format!("{why}. {settle}")
             })
         };
         if let Some(kept) = kept {
