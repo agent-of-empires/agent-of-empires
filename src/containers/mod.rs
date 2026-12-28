@@ -463,8 +463,18 @@ impl DockerContainer {
     }
 
     pub fn exec_command(&self, options: Option<&str>, cmd: &str, interactive: bool) -> String {
-        self.runtime
-            .exec_command(&self.name, options, cmd, interactive)
+        self.exec_command_in(&self.name, options, cmd, interactive)
+    }
+
+    /// [`Self::exec_command`] in the container `target` names, by ID or by name.
+    pub(crate) fn exec_command_in(
+        &self,
+        target: &str,
+        options: Option<&str>,
+        cmd: &str,
+        interactive: bool,
+    ) -> String {
+        self.runtime.exec_command(target, options, cmd, interactive)
     }
 
     /// Argv that runs `cmd` inside this container, for a caller that spawns and

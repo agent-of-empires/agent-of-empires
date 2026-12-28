@@ -504,9 +504,23 @@ fn ensure_container_blocking(
     }
     // The one place that decides whether the container is kept. A hook run gives the
     // guards up; taking them back refuses the launch if another one took the worker.
-    let (container, created) = instance
-        .ensure_structured_agent_container_in(&**store, exclusion.before_start_hook(store))
-        .context("ensuring sandbox container")?;
+    let hook = exclusion.before_start_hook(store);
+    let ensured = if coming_up {
+        // It may stop after the probe above, and must not be restarted or replaced.
+        instance
+            .preflight_running_container_in(&**store, hook)
+            .map(|container| (container, false))
+            .map_err(|error| {
+                if error.is::<crate::session::ContainerNotAttachable>() {
+                    AgentStarting.into()
+                } else {
+                    error
+                }
+            })
+    } else {
+        instance.ensure_structured_agent_container_in(&**store, hook)
+    };
+    let (container, created) = ensured.context("ensuring sandbox container")?;
     let unsaved = switch.filter(|_| provider.is_some() || container.has_aside());
     if let Some((_, unsaved)) = unsaved {
         let current = store
@@ -813,13 +827,16 @@ case "$1" in
                 '{{.State.Running}}')
                     cat "$resource/running"
                     # `stops` and `vanishes` count the probes still answered before that happens.
-                    for change in stops vanishes; do
+                    for change in stops vanishes replaced; do
                         [ -e "$resource/$change" ] || continue
                         left=$(cat "$resource/$change")
                         if [ "${left:-0}" -gt 0 ]; then
                             echo $((left - 1)) > "$resource/$change"
                         elif [ "$change" = stops ]; then
                             printf false > "$resource/running"
+                        elif [ "$change" = replaced ]; then
+                            rm "$resource/replaced"
+                            mv "$resource" "$resource-next"
                         else
                             rm -r "$resource"
                         fi
@@ -3112,7 +3129,16 @@ mod tests {
     async fn a_reservation_free_terminal_refuses_what_changed_under_it() {
         // The container exits after the first probe, or exits or vanishes after the attachment's
         // own with another one set aside; a Stop settles or the container exits during the hook.
-        for change in ["exit", "exit-aside", "gone-aside", "stop", "hook-exit"] {
+        let cases = [
+            "attach",
+            "exit",
+            "exit-aside",
+            "gone-aside",
+            "replaced",
+            "stop",
+            "hook-exit",
+        ];
+        for change in cases {
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|c| {
                 c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
@@ -3138,7 +3164,9 @@ mod tests {
             let aside = runtime.path().join("resources/built-aside");
             let mut aside_name = None;
             match change {
+                "attach" => {}
                 "exit" => std::fs::write(resource.join("stops"), "").unwrap(),
+                "replaced" => std::fs::write(resource.join("replaced"), "").unwrap(),
                 "exit-aside" | "gone-aside" => {
                     let name = &instance.sandbox_info.as_ref().unwrap().container_name;
                     // Replaced by an unsaved switch, or set aside as another agent's.
@@ -3213,13 +3241,32 @@ mod tests {
                         launch.mint_before_start_env(config)
                     },
                 );
+                if change == "attach" {
+                    let (pane, _) = opened.expect(change);
+                    let calls = runtime.path().join("calls");
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    let mut exec = None;
+                    while exec.is_none() && std::time::Instant::now() < deadline {
+                        let logged = std::fs::read_to_string(&calls).unwrap();
+                        let line = logged.lines().find(|line| line.starts_with("exec "));
+                        exec = line.map(str::to_string);
+                        std::thread::yield_now();
+                    }
+                    let _ = pane.kill();
+                    let name = &instance.sandbox_info.as_ref().unwrap().container_name;
+                    let exec = exec.expect("the pane runs the exec");
+                    let args: Vec<&str> = exec.split_whitespace().collect();
+                    assert!(args.contains(&"built-original"), "{args:?}");
+                    assert!(!args.contains(&name.as_str()), "{args:?}");
+                    return;
+                }
                 let error = opened.err().expect(change);
                 assert!(!terminal.has_container_terminal(), "{change}");
                 if change != "stop" {
                     let refused = error.is::<crate::session::ContainerNotAttachable>();
                     assert!(refused, "{change}: {error:#}");
                     assert_eq!(generation(), entry, "{change}");
-                    if change != "gone-aside" {
+                    if !["gone-aside", "replaced"].contains(&change) {
                         let running = std::fs::read_to_string(resource.join("running")).unwrap();
                         assert_eq!(running, "false", "{change}: not restarted");
                     }
@@ -3244,9 +3291,14 @@ mod tests {
     #[serial_test::serial(hook_base)]
     async fn a_terminal_preflight_leaves_another_workers_container() {
         use crate::session::DestinationContainerDeferred;
-        // (the worker is Running, else Starting; the pick changed)
-        for (running, swap) in [(true, true), (false, true), (false, false)] {
-            let case = format!("running={running} swap={swap}");
+        // (the worker is Running, else Starting; the pick changed; the container exits)
+        for (running, swap, exits) in [
+            (true, true, false),
+            (false, true, false),
+            (false, false, false),
+            (false, false, true),
+        ] {
+            let case = format!("running={running} swap={swap} exits={exits}");
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|c| {
                 c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
@@ -3260,8 +3312,14 @@ mod tests {
             let name = &instance.sandbox_info.as_ref().unwrap().container_name;
             seed_running_resource(runtime.path(), "old", name);
             let old = runtime.path().join("resources/old");
-            std::fs::write(old.join("agent"), "another-tool").unwrap();
-            std::fs::write(old.join("running"), "false").unwrap();
+            if exits {
+                let identity = instance.container_agent_identity().unwrap();
+                std::fs::write(old.join("agent"), identity).unwrap();
+                std::fs::write(old.join("stops"), "").unwrap();
+            } else {
+                std::fs::write(old.join("agent"), "another-tool").unwrap();
+                std::fs::write(old.join("running"), "false").unwrap();
+            }
             std::fs::write(old.join("layer"), "").unwrap();
             let (state, store) = native(&instance).await;
             let id = instance.id.clone();

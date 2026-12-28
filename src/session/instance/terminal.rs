@@ -446,9 +446,16 @@ impl Instance {
         let exists = existing.exists()?;
         // A running container of this tool is only attached to, with no reservation: one
         // would end a launch admitted after the caller looked for a worker.
-        let attach = exists
-            && existing.is_running()?
-            && existing.agent_tool_matches(&self.container_agent_identity()?)? != Some(false);
+        // Its ID, which a replacement under the same name does not have.
+        let admitted = if exists {
+            let id = existing.id()?;
+            (existing.is_running()?
+                && existing.agent_tool_matches(&self.container_agent_identity()?)? != Some(false))
+            .then_some(id)
+        } else {
+            None
+        };
+        let attach = admitted.is_some();
         // Refuse before the reservation, which ends the launch of a starting worker.
         anyhow::ensure!(
             !self.agent_starting || attach,
@@ -503,8 +510,13 @@ impl Instance {
             );
             // Attaching never touches the container's lifecycle, which may have changed since
             // the probe above.
-            let container = if attach {
-                self.attach_to_running_container_in(store, hook)?
+            let container = if let Some(id) = &admitted {
+                let container = self.attach_to_running_container_in(store, hook)?;
+                anyhow::ensure!(
+                    container.id()? == *id,
+                    crate::session::ContainerNotAttachable
+                );
+                container
             } else {
                 let cancel = tokio_util::sync::CancellationToken::new();
                 self.ensure_container_with_hook_in(store, &cancel, None, hook)?
@@ -539,7 +551,8 @@ impl Instance {
 
             let resolver_command =
                 container_terminal_autodetect_command("/etc/passwd", "/etc/shells");
-            let cmd = container.exec_command(
+            let cmd = container.exec_command_in(
+                admitted.as_deref().unwrap_or(&container.name),
                 Some(&container_terminal_exec_options(
                     &container_workdir,
                     &env_part,

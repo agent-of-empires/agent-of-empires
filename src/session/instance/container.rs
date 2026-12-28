@@ -574,6 +574,18 @@ impl Instance {
         self.ensure_container_guarded(store, &cancel, None, run_hook, true, false)
     }
 
+    /// [`Self::ensure_structured_agent_container_in`] for a Terminal preflight under a
+    /// coming worker: it only attaches to the running container.
+    pub fn preflight_running_container_in(
+        &mut self,
+        store: &dyn SessionStore,
+        run_hook: impl BeforeStartHook,
+    ) -> Result<containers::DockerContainer> {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.ensure_container_guarded(store, &cancel, None, run_hook, true, true)
+            .map(|(container, _)| container)
+    }
+
     /// Prepares the running container of this session's tool for another process in it.
     /// It never starts, replaces, creates or removes a container.
     pub fn attach_to_running_container_in(
@@ -728,13 +740,13 @@ impl Instance {
         if container.exists()? {
             let reloaded = self.try_reconcile_from_store(store);
             if self.built_for_other_tool(&container)? {
-                anyhow::ensure!(!attach_only, ContainerNotAttachable);
                 reloaded.context(
                     "cannot confirm the session's tool before removing its sandbox container",
                 )?;
                 if self.terminal_destination_preflight && container.is_running()? {
                     return Err(DestinationContainerDeferred.into());
                 }
+                anyhow::ensure!(!attach_only, ContainerNotAttachable);
                 container.ensure_replaceable()?;
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
