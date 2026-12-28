@@ -188,7 +188,8 @@ async fn send_now_with_a_blocked_receipt_save(
         unreachable!()
     };
     req.prompt_id = Some("stable".into());
-    let mut send = std::pin::pin!(acp_prompt(
+    // Boxed: on the stack it leaves the calling test almost no room.
+    let mut send = Box::pin(acp_prompt(
         State(state.clone()),
         Path(id.to_string()),
         dashboard_headers(),

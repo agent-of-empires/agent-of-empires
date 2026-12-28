@@ -2001,7 +2001,9 @@ impl SessionService {
             self.files_for_agent(id, attachments)?
         };
         // Saved first, because publishing the prompt opens a turn that only the agent ends.
-        let saved = match self.save_files(id, Arc::clone(&files)).await {
+        // Boxed: most prompts have no files, and this future is large.
+        let saving = Box::pin(self.save_files(id, Arc::clone(&files)));
+        let saved = match saving.await {
             // Nobody waits for the answer to this one, so it goes out without them.
             Err(SendTurnError::AttachmentNotSaved)
                 if resume_authority
