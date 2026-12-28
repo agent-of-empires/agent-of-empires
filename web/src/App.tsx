@@ -2682,6 +2682,11 @@ function AppContent({
             setShowSessionWizard(false);
             return;
           }
+          if (showAbout || tips.isOpen || showHelp) {
+            // A dialog drawn over these three, such as the snooze picker, takes Escape itself.
+            const top = shownModals().at(-1);
+            if (top && !/^(about|tips|help)-/.test(top.getAttribute("data-testid") ?? "")) return;
+          }
           if (showAbout) {
             setShowAbout(false);
             return;

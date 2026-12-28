@@ -18,10 +18,10 @@ export function appMenuItems(h: {
   const items: OverflowItem[] = [
     { label: "Help", onClick: h.onOpenHelp, opensDialog: true },
     { label: "Docs", onClick: () => void window.open(DOCS_URL, "_blank", "noopener,noreferrer") },
-    { label: "Tips", onClick: h.onOpenTips },
+    { label: "Tips", onClick: h.onOpenTips, opensDialog: true },
     { label: "About", onClick: h.onOpenAbout, opensDialog: true },
   ];
-  if (h.onAddDevice) items.push({ label: "Add a device", onClick: h.onAddDevice, separated: true });
+  if (h.onAddDevice) items.push({ label: "Add a device", onClick: h.onAddDevice, separated: true, opensDialog: true });
   if (h.loginRequired) items.push({ label: "Sign out", onClick: h.onLogout });
   return items;
 }
