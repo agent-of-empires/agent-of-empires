@@ -4102,6 +4102,10 @@ async fn finish_structured_restart(
                     drop(ownership);
                     let carry_failed =
                         error.is::<crate::session::conversation_carry::CarryFailed>();
+                    // A row archived meanwhile refuses first, which would drop the cause.
+                    if carry_failed {
+                        tracing::warn!(target: "session.restart", session = %started.id, error = %format_args!("{error:#}"), "account copy failed");
+                    }
                     let refusal = started
                         .reacquire_launch_locks_after_hooks(&native, generation, Err(error))
                         .err()
@@ -6237,6 +6241,10 @@ mod restart_reason_tests {
         let response = lifecycle_rejection(&state, &error).unwrap();
         let response = keep_carry_failure(&state, "gone", &error, response).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+            Some(crate::daemon::ApiErrorCode::SessionArchived)
+        );
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
