@@ -238,21 +238,17 @@ Publication is certified only after that declared projection has been staged,
 synced and atomically installed. The resulting physical-root certificate binds
 the store to its instance; an unproven store is never treated as disposable.
 
-When `session.agent_config_dir` points several agents at one directory, they
-share each session's store, so they must seed it the same way. An agent you never start counts when its
-default directory is the one you chose. If two of them
-treat a path differently (for example Claude keeps the sandbox's
-`settings.json` while another agent refreshes it at every start), AoE refuses
-to start the session. A file or directory that only an agent's configuration
-names, such as an import in `CLAUDE.md`, is copied once, so AoE also refuses
-when another agent refreshes that file at every start (for example Claude
-importing `AGENTS.md` from a directory Codex uses too). An agent added to an
-existing store is also compared with what agents that used the store before
-left in it. The error, which a remote dashboard leaves to the Daemon
-log, names both agents, the directory and the path. Give one of them its own
-directory. A store that already exists is left as it is,
-and a stopped one is still carried forward, but it does not start until the
-directories are separated.
+One config directory serves one agent. When `session.agent_config_dir` points two
+different agents at the same directory, only the first can use it in a sandbox:
+the agent whose default directory it is, or, for any other directory, the first
+by its built-in name (`antigravity` before `claude`). An agent you never start
+counts too. AoE refuses to start, restart or switch to the other agent in a
+sandbox before it stops or removes anything, and the message names both agents
+and the directory. Give the other agent its own directory in
+`session.agent_config_dir`. Two names for one agent, such as `claude` and a
+custom agent that runs Claude, can share a directory. A refused session keeps its
+files: AoE does not move, refresh or delete its store, and `aoe migrate` leaves
+it pending until the directories are separate.
 
 A session keeps the store it was given for as long as AoE can still prove it
 wrote that store. When it cannot, each of its content roots is moved intact

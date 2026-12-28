@@ -14079,8 +14079,8 @@ async fn a_launch_the_settings_refuse_names_the_cause() -> anyhow::Result<()> {
         config.display()
     );
     let root = format!(
-        "Claude Code and Antigravity CLI share the folder `{shared}` but need different files in it. \
-         Give one of them its own folder in `session.agent_config_dir`, then"
+        "Claude Code cannot use the folder `{shared}`, because Antigravity CLI is set to use it. \
+         Give Claude Code its own folder in `session.agent_config_dir`, then"
     );
     let login = "is too large for AoE to read, and there is no usable shared login. \
                  Delete that file, then";

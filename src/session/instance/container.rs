@@ -411,7 +411,7 @@ impl Instance {
                 if error.is::<crate::session::NativeStoreUnavailable>()
                     || error.is::<LifecycleReservationError>()
                     || error.is::<crate::migrations::SandboxMigrationError>()
-                    || error.is::<container_config::SeedConflict>()
+                    || error.is::<container_config::SharedConfigDir>()
                 {
                     error
                 } else {
@@ -619,7 +619,7 @@ impl Instance {
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
-                self.check_planned_seeds(&plan.declaration, &profile_config.session)?;
+                self.check_config_dirs(&plan.declaration, &profile_config.session)?;
                 // A switch to a tool without a store yet has nothing to move, so its
                 // container stays until the replacement is ready.
                 moves = !wrong_tool || self.store_must_move(&plan.declaration)?;
@@ -712,7 +712,7 @@ impl Instance {
         let command = selection.command.unwrap_or_default();
         // Before admission, which may already add an agent's files to the store.
         if !admitted {
-            self.check_planned_seeds(&declaration, &profile_config.session)?;
+            self.check_config_dirs(&declaration, &profile_config.session)?;
         }
         // Fence native content around runtime effects, not reentrant hooks.
         let mut content_admission = Some(
@@ -2049,7 +2049,7 @@ impl Instance {
         let config = store.launch_configuration(self.repo_config_path())?;
         let margin = RESTART_RESOLUTION_MARGIN;
         if !comes_up || self.before_start_hook_pending(&config, margin) {
-            return self.check_planned_seeds(&plan.declaration, &config.profile.session);
+            return self.check_config_dirs(&plan.declaration, &config.profile.session);
         }
         // The come-up's environment, which can supply another login route.
         let mut launched = self.clone();
@@ -2101,16 +2101,15 @@ impl Instance {
         .map(|_| ())
     }
 
-    fn check_planned_seeds(
+    fn check_config_dirs(
         &self,
         declaration: &container_config::LaunchDeclaration,
         session_config: &crate::session::config::SessionConfig,
     ) -> Result<()> {
-        container_config::check_sandbox_seeds(
+        container_config::check_config_dirs(
             container_config::ContainerAgentSelection::for_launch(declaration),
             session_config,
             &self.id,
-            Path::new(&self.container_workdir()),
         )
     }
 
@@ -3759,7 +3758,7 @@ sandbox = "always"
                     }
                 }
                 if case.ends_with("shared root") {
-                    // Bundled Claude and Antigravity seed one root differently.
+                    // Antigravity comes first by name, so Claude is refused.
                     for tool in ["claude", "antigravity"] {
                         let dir = path("shared").to_str().unwrap().to_owned();
                         config.session.agent_config_dir.insert(tool.into(), dir);
@@ -4014,7 +4013,7 @@ sandbox = "always"
             }
             let conflict = case.contains("shared root ");
             assert_eq!(
-                error.is::<container_config::SeedConflict>(),
+                error.is::<container_config::SharedConfigDir>(),
                 conflict,
                 "{case}"
             );

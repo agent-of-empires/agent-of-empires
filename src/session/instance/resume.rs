@@ -2058,7 +2058,7 @@ command = "prime-agent"
             ),
             ("start", "my-agent", "sleep 60", true, "Failed to parse"),
             ("discard", "my-agent", "sleep 60", true, "Failed to parse"),
-            ("discard root", "claude", "", true, "antigravity"),
+            ("discard root", "claude", "", true, "Antigravity CLI"),
             ("discard login", "claude", "", true, "byte cap"),
             ("discard hook login", "claude", "", true, "byte cap"),
             (
@@ -2133,7 +2133,7 @@ command = "prime-agent"
             });
             match case {
                 "discard root" => crate::session::config::update_config(|config| {
-                    // Bundled Claude and Antigravity seed one root differently.
+                    // Antigravity comes first by name, so Claude is refused.
                     for tool in ["claude", "antigravity"] {
                         let shared = path("shared").to_str().unwrap().to_owned();
                         config.session.agent_config_dir.insert(tool.into(), shared);
