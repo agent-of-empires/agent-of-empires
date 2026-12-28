@@ -246,10 +246,11 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
                     data-testid="sidebar-group-needs-you-badge"
                   >
                     {waitingCount > 0 ? (
-                      // The Waiting status glyph rows show, so a waiting count differs by more than colour.
+                      // The Waiting status glyph rows show, so a waiting count differs by more than colour. On the
+                      // rail it keeps its size as text grows, so three digits still fit beside it.
                       <span
                         aria-hidden="true"
-                        className="font-mono leading-none"
+                        className={`font-mono leading-none ${compact ? "text-[11px]" : ""}`}
                         data-testid="sidebar-group-waiting-mark"
                       >
                         <StatusGlyph status="Waiting" createdAt={null} />
