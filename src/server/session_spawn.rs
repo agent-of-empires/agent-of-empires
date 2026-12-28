@@ -511,7 +511,8 @@ pub(crate) async fn spawn_structured_session(
         instance.agent_name = agent_name;
         anyhow::ensure!(
             !instance.is_structured()
-                || fork_parents.iter().all(|parent| {
+                || fork_parents.is_empty()
+                || fork_parents.iter().any(|parent| {
                     crate::session::fork::structured_fork_profile_compatible(parent, instance)
                 }),
             crate::session::fork::ForkProfileMismatch

@@ -1210,6 +1210,7 @@ profiles run the same registry adapter. A sandboxed fork also needs the new prof
 to run the `tool` as that adapter's agent. A fork on the host also needs it to use
 the Claude folder recorded with the conversation. When none is recorded, the
 source's current settings stand in, so a folder changed since then isn't noticed.
+When several sessions record the `fork_from` conversation, one that fits is enough.
 Each side is judged by its profile, its repository's config and the checkout,
 workspace and command the new session will launch with, before any checkout is
 created. A host fork is refused when its profile has a `before_session` hook, which

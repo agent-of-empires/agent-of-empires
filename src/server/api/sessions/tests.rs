@@ -5187,25 +5187,31 @@ async fn assert_both_fork_routes(
     }
 }
 
+/// `aoe session import` can record one conversation in two profiles.
 #[tokio::test]
 #[serial_test::serial]
-async fn create_forks_across_profiles_only_into_the_folder_the_child_will_use() {
+async fn create_forks_a_conversation_two_profiles_record_from_either() {
     let _home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
-    let [project, elsewhere] = [(); 2].map(|()| tempfile::tempdir().unwrap());
-    let store = format!("{}/store", project.path().display());
-    save_claude_folder_profile("work", &store, serde_json::json!({}));
-    save_claude_folder_profile("test", "store", serde_json::json!({}));
-    let state = state_in_work(vec![fork_parent_in_work()]).await;
-    crate::git::test_support::run_git(project.path(), &["init", "-q"]);
-    let worktree = serde_json::json!({ "worktree_branch": "feature", "create_new_branch": true });
-    for (path, extra, allowed) in [
-        (&elsewhere, serde_json::json!({}), false),
-        (&project, worktree, false),
-        (&project, serde_json::json!({}), true),
+    for (profile, dir) in [("work", "/a"), ("test", "/b"), ("other", "/c")] {
+        save_claude_folder_profile(profile, dir, serde_json::json!({}));
+    }
+    let mut own = fork_parent_in_work();
+    (own.id, own.source_profile) = ("own".into(), "test".into());
+    let state = state_in_work(vec![fork_parent_in_work(), own]).await;
+    let project = tempfile::tempdir().unwrap();
+    for (profile, want) in [
+        ("work", StatusCode::CREATED),
+        ("test", StatusCode::CREATED),
+        ("other", StatusCode::BAD_REQUEST),
     ] {
-        assert_both_fork_routes(&state, path.path(), extra, allowed).await;
+        let request = serde_json::json!({
+            "path": project.path(), "tool": "claude", "view": "structured",
+            "profile": profile, "fork_from": FORK_PARENT_ACP_ID,
+        });
+        let (status, _, body) = post_create_raw(&state, request).await;
+        assert_eq!(status, want, "{profile}: {body}");
     }
 }
 
