@@ -2654,7 +2654,7 @@ describe("server queue", () => {
 
   // Send again takes its place at the click and reads its files; "second" is sent meanwhile.
   async function secondWaitsBehindPlace(hook: Awaited<ReturnType<typeof openSession>>, id: string) {
-    const place = reserveSendPlace(id, 60_000);
+    const place = reserveSendPlace(id, "p-resent", 60_000);
     const { send, settled } = sendingFrom(hook);
     send("second");
     await act(() => flushAsync());
@@ -2667,12 +2667,12 @@ describe("server queue", () => {
     const id = "sess-place-order";
     const hook = await openSession(id);
     const { place, settled } = await secondWaitsBehindPlace(hook, id);
-    expect(hook.result.current.resendHeld).toBe(true);
+    expect(hook.result.current.resending).toEqual(["p-resent"]);
     expect(place.claim()).toBe(true);
     act(() => void hook.result.current.sendPrompt("resent", undefined, place).catch(() => {}));
     await waitFor(() => expect(promptTexts()).toEqual(["resent", "second"]));
     expect(waitingTexts(hook)).toEqual([]);
-    await waitFor(() => expect(hook.result.current.resendHeld).toBe(false));
+    await waitFor(() => expect(hook.result.current.resending).toEqual([]));
     await settled();
   });
 
@@ -2720,8 +2720,8 @@ describe("server queue", () => {
     async (when) => {
       const id = `sess-place-middle-${when}`;
       const hook = await openSession(id);
-      const first = reserveSendPlace(id, 60_000);
-      const middle = reserveSendPlace(id, 60_000);
+      const first = reserveSendPlace(id, "p-first", 60_000);
+      const middle = reserveSendPlace(id, "p-middle", 60_000);
       const { send, settled } = sendingFrom(hook);
       if (when === "before") send("third");
       act(() => middle.release());
@@ -2745,7 +2745,7 @@ describe("server queue", () => {
     await flushAsync();
     lastSocket().open();
     await flushAsync();
-    const place = reserveSendPlace(id, 60_000);
+    const place = reserveSendPlace(id, "p-resent", 60_000);
     expect(place.claim()).toBe(true);
     const refused = await act(() => hook.result.current.sendPrompt("resent", undefined, place));
     expect(refused.kind).toBe("unsent");
@@ -2762,7 +2762,7 @@ describe("server queue", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     onTestFinished(() => void vi.useRealTimers());
     const expired = vi.fn();
-    const place = reserveSendPlace(id, 1_000, expired);
+    const place = reserveSendPlace(id, "p-resent", 1_000, expired);
     const { send, settled } = sendingFrom(hook);
     send("second");
     await act(() => vi.advanceTimersByTimeAsync(999));
@@ -2772,6 +2772,7 @@ describe("server queue", () => {
     await act(() => vi.advanceTimersByTimeAsync(1));
     vi.useRealTimers();
     await waitFor(() => expect(promptTexts()).toEqual(["second"]));
+    expect(hook.result.current.resending).toEqual([]);
     expect(place.claim()).toBe(false);
     place.release();
     expect(expired).toHaveBeenCalledOnce();

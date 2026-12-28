@@ -1,4 +1,4 @@
-import { createContext, Fragment, useContext, useMemo, useState } from "react";
+import { createContext, Fragment, useContext, useId, useMemo, useState } from "react";
 
 import { MessagePrimitive, useAui, useAuiState } from "@assistant-ui/react";
 import { FileText } from "lucide-react";
@@ -208,6 +208,8 @@ export function UserMessage() {
     );
   });
   const promptActions = useContext(PromptActionsContext);
+  const resending = !!promptActions?.resending.includes(messageId);
+  const resendingId = useId();
   const [editBusy, setEditBusy] = useState(false);
   const [, copy] = useCopy();
   const rows = messageActionRows({
@@ -215,6 +217,7 @@ export function UserMessage() {
     card,
     label: notSent === true ? "notSent" : labelled ? "unconfirmed" : null,
     canSend: !!promptActions && (notSent !== true || !!putBack),
+    resending,
   });
   const act = (action: MessageAction, root: HTMLElement, at: MessagePress | null) => {
     if (action === "copy") void copy(copyText);
@@ -231,10 +234,22 @@ export function UserMessage() {
     <MessagePrimitive.Root
       ref={rootRef}
       {...rootProps}
+      aria-describedby={resending ? resendingId : undefined}
       className={`group mt-4 flex flex-col items-end gap-1 ${PRESSING}`}
     >
       {menu}
       <MessageTime />
+      {!labelled && promptActions && (
+        // Mounted with the row, so a Send again starting is announced.
+        <div
+          id={resendingId}
+          data-testid="user-message-sending-again"
+          role="status"
+          className={resending ? "text-meta text-text-secondary text-right" : "sr-only"}
+        >
+          {resending && "Sending again"}
+        </div>
+      )}
       {labelled && (
         // Reversed so the label stays flush right with Dismiss before it, and is read first. A label too wide to share
         // its line wraps Dismiss under it, still at the right.

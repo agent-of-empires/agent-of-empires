@@ -34,7 +34,7 @@ const places = vi.hoisted(() => {
   const made: { claim: () => boolean; release: () => void; expire: () => void }[] = [];
   const state = {
     made,
-    reserve: vi.fn((_sessionId: string, _deadlineMs: number, onExpire?: () => void) => {
+    reserve: vi.fn((_sessionId: string, _forId: string, _deadlineMs: number, onExpire?: () => void) => {
       let held = true;
       const place = {
         claim: vi.fn(() => held && !(held = false)),
@@ -122,6 +122,7 @@ vi.mock("../../../hooks/useAcpSession", () => ({
       promptCapabilities: session.caps,
     },
     sendPrompt,
+    resending: [],
     ...unsentRows,
     forceEndTurn: async () => {},
   }),
@@ -829,7 +830,7 @@ describe("AcpRuntime", () => {
       await restored();
       await click(view, "resend");
       // The place is taken before its file is read.
-      expect(places.reserve).toHaveBeenCalledWith(id, WRITE_RECEIPT_DEADLINE_MS, expect.any(Function));
+      expect(places.reserve).toHaveBeenCalledWith(id, "row-1", WRITE_RECEIPT_DEADLINE_MS, expect.any(Function));
       expect(reads).toHaveLength(1);
       const [place] = places.made;
       if (expires) act(() => place!.expire());

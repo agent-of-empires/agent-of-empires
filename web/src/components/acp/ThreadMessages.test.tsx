@@ -21,6 +21,7 @@ import * as openInNewTabModule from "../../lib/openInNewTab";
 import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
 import { activityToThreadMessages, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
 import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
+import { PromptActionsContext } from "./messageActions";
 import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 
 vi.mock("../../lib/clipboard", () => ({ writeClipboard: vi.fn().mockResolvedValue(true) }));
@@ -223,6 +224,30 @@ describe("UserMessage send labels", () => {
     expect(status.textContent).toBe("Empty the message box to put this back");
     act(() => onFree());
     expect(status.textContent).toBe("");
+  });
+
+  it("marks the message being sent again, for screen readers too, and offers no second Send again on it", async () => {
+    const rows: ActivityRow[] = ["Check the logs", "Check the config"].map((text, i): ActivityRow => ({
+      id: `p${i}`,
+      kind: "user_prompt",
+      text,
+      at: `2026-10-06T00:00:0${i}Z`,
+    }));
+    const actions = { edit: vi.fn(() => "put" as const), resend: vi.fn(), resending: ["p1"] };
+    render(
+      <PromptActionsContext.Provider value={actions}>
+        <Harness messages={activityToThreadMessages(rows, false)} />
+      </PromptActionsContext.Provider>,
+    );
+    const marks = screen.getAllByTestId("user-message-sending-again");
+    expect(marks.map((m) => [m.textContent, m.getAttribute("role")])).toEqual([
+      ["", "status"],
+      ["Sending again", "status"],
+    ]);
+    expect(document.querySelector(`[aria-describedby="${marks[1]!.id}"]`)?.textContent).toContain("Check the config");
+    fireEvent.contextMenu(screen.getByText("Check the config"));
+    await screen.findByTestId("message-menu-edit");
+    expect(screen.queryByTestId("message-menu-resend")).toBeNull();
   });
 
   it.each([

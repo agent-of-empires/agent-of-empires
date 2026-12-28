@@ -94,8 +94,8 @@ export interface AcpContext {
   resolveElicitation: (nonce: string, resolution: ElicitationResolution) => Promise<void>;
   /** Any send but Send again; it cancels an Edit still reading its files. */
   sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<PromptSendOutcome>;
-  /** Send again holds its place in the send order: a send with files waits in the composer until it has gone. */
-  resendHeld: boolean;
+  /** The messages Send again holds a place in the send order for; a send with files waits in the composer meanwhile. */
+  resending: readonly string[];
   /** This Session's composer field, so a send that comes back unsent refills only its own Session's field. */
   composerFieldRef: RefObject<ComposerField | null>;
   queueClearState: Session["queueClearState"];
@@ -481,7 +481,7 @@ export function AcpRuntime({
         reportError(
           "Could not reload this prompt's attachments, so it was not resent. Copy its text to send it without them.",
         );
-      const place = reserveSendPlace(sessionId, WRITE_RECEIPT_DEADLINE_MS, notResent);
+      const place = reserveSendPlace(sessionId, id, WRITE_RECEIPT_DEADLINE_MS, notResent);
       void Promise.all(stored.map(loadStoredAttachment)).then((loaded) => {
         // Out of time: the deadline said so already.
         if (!place.claim()) return;
@@ -562,7 +562,7 @@ export function AcpRuntime({
         resolveApproval: acp.resolveApproval,
         resolveElicitation: acp.resolveElicitation,
         sendPrompt,
-        resendHeld: acp.resendHeld,
+        resending: acp.resending,
         composerFieldRef,
         queueClearState: acp.queueClearState,
         resumeAfterClear: acp.resumeAfterClear,
