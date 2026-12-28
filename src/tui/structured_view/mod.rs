@@ -30,11 +30,11 @@ use tokio::time::Instant;
 use self::dashboard_href::resolve_href;
 use self::input::{Focus, InputContext, Intent};
 use self::state::{
-    ChoicePicker, ChoicePurpose, FileIndex, MentionSession, PickerKind, StructuredViewState,
-    ToastBanner, ToastKind,
+    ChoicePicker, ChoicePurpose, FileIndex, MentionSession, PickerKind, ReconnectTask,
+    StructuredViewState, ToastBanner, ToastKind,
 };
 use crate::acp::client::{
-    ws_connect_with, HttpClient, HttpError, ManagerError, PluginCommandView, WsMessage,
+    ws_connect_with, HttpClient, HttpError, ManagerError, PluginCommandView, WsHandle, WsMessage,
     REPLAY_PAGE_SIZE,
 };
 use crate::acp::elicitations::ElicitationResolution;
@@ -42,7 +42,7 @@ use crate::acp::protocol::ApprovalDecisionWire;
 use crate::acp::state::ConfigOptionSwitchFailure;
 use crate::acp::transcript::TranscriptRow;
 use crate::cli::daemon_start::ensure_daemon;
-use crate::daemon::{DaemonEndpoint, QueuedPromptView, WsError};
+use crate::daemon::{DaemonClientError, DaemonEndpoint, QueuedPromptView, WsError};
 use crate::plugin::ui_state::{Tone, UiSnapshot};
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
 use crate::tui::styles::Theme;
@@ -428,21 +428,17 @@ pub async fn run_for_endpoint(
                 }
                 redraw(terminal, theme, &mut state)?;
             }
-            ws_msg = recv_ws(&mut state) => {
-                match ws_msg {
-                    Some(msg) => {
+            event = next_socket_event(&mut state) => {
+                match event {
+                    SocketEvent::Message(Some(msg)) => {
                         apply_ws_burst(&mut state, &mut toast_deadline, msg).await;
-                        redraw(terminal, theme, &mut state)?;
                     }
-                    // The channel closed: drop the handle so the arm pends. Turn
-                    // boundaries are unobservable now, so drop the lock too.
-                    None => {
-                        state.ws = None;
-                        state.snapshot_fresh = false;
-                        state.in_flight = false;
-                        redraw(terminal, theme, &mut state)?;
+                    SocketEvent::Message(None) => state.drop_socket(),
+                    SocketEvent::Reconnected(result) => {
+                        apply_reconnect(&mut state, &mut toast_deadline, result).await;
                     }
                 }
+                redraw(terminal, theme, &mut state)?;
             }
             Some(poll) = plugin_rx.recv() => {
                 if let Some(commands) = poll.commands {
@@ -496,8 +492,8 @@ pub(crate) fn apply_side_info(state: &mut StructuredViewState, side: ViewSideInf
 }
 
 /// Apply one WebSocket message to the view state: reduce a frame (with turn-edge
-/// queue draining), rehydrate from /replay on Lagged, or run the bounded-backoff
-/// reconnect. Shared with the embedded variant; callers redraw afterwards.
+/// queue draining), rehydrate from /replay on Lagged, or start the reconnect.
+/// Shared with the embedded variant; callers redraw afterwards.
 /// Returns true when the message ended a turn.
 async fn apply_ws_message(
     state: &mut StructuredViewState,
@@ -610,9 +606,6 @@ async fn apply_ws_message(
             refresh_queue(state).await;
         }
         Err(e) => {
-            // WS dropped; show a banner and reconnect from the held rows with
-            // bounded backoff, so a brief daemon bounce survives without paging
-            // the user and a dead daemon doesn't pin a worker retrying.
             tracing::warn!(target: "acp.tui.ws", "ws disconnect: {e}");
             set_toast(
                 state,
@@ -620,38 +613,47 @@ async fn apply_ws_message(
                 format!("ws disconnected: {e}; reconnecting…"),
                 ToastKind::Error,
             );
-            state.ws = None;
-            state.snapshot_fresh = false;
-            // Turn boundaries are unobservable while the socket is down: drop
-            // the lock so a stuck send doesn't wedge the composer, and queue new
-            // prompts (is_busy() is true while ws is None).
-            state.in_flight = false;
+            state.drop_socket();
+            let endpoint = state.endpoint.clone();
+            let session_id = state.session_id.clone();
             let since = state.transcript.rows_seq;
-            match reconnect_with_backoff(&state.endpoint, &state.session_id, since).await {
-                Ok(handle) => {
-                    state.ws = Some(handle);
-                    set_toast(
-                        state,
-                        toast_deadline,
-                        "ws reconnected".into(),
-                        ToastKind::Info,
-                    );
-                    // Resync the queue after the gap: the daemon may have
-                    // drained entries while the socket was down.
-                    refresh_queue(state).await;
-                }
-                Err(e) => {
-                    set_toast(
-                        state,
-                        toast_deadline,
-                        format!("ws reconnect failed: {e}"),
-                        ToastKind::Error,
-                    );
-                }
-            }
+            state.reconnect = Some(ReconnectTask(tokio::spawn(async move {
+                reconnect_with_backoff(&endpoint, &session_id, since).await
+            })));
         }
     }
     turn_ended
+}
+
+async fn apply_reconnect(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    result: Result<WsHandle, WsError>,
+) {
+    match result {
+        Ok(handle) => {
+            state.ws = Some(handle);
+            // A prompt sent while disconnected may have no turn edge left to
+            // release its lock.
+            state.in_flight = false;
+            set_toast(
+                state,
+                toast_deadline,
+                "ws reconnected".into(),
+                ToastKind::Info,
+            );
+            // The daemon may have drained entries while the socket was down.
+            refresh_queue(state).await;
+        }
+        Err(e) => {
+            set_toast(
+                state,
+                toast_deadline,
+                format!("ws reconnect failed: {e}"),
+                ToastKind::Error,
+            );
+        }
+    }
 }
 
 /// Show the next buffered plugin notification as a toast, but only when no toast
@@ -891,9 +893,9 @@ async fn handle_terminal_event(
                 }
                 return Ok(false);
             }
-            // Double-submit lock covering only the window between our POST and
-            // its response; the daemon decides send vs. steer vs. queue.
-            if state.in_flight {
+            // Double-submit lock; the daemon decides send vs. steer vs. queue.
+            // Without a socket no turn edge can release it.
+            if state.in_flight && state.ws.is_some() {
                 state.set_composer_text(&text);
                 return Ok(false);
             }
@@ -1299,9 +1301,7 @@ async fn apply_ready_ws_messages(
             Ok(msg) => msg,
             Err(TryRecvError::Empty) => return true,
             Err(TryRecvError::Disconnected) => {
-                state.ws = None;
-                state.snapshot_fresh = false;
-                state.in_flight = false;
+                state.drop_socket();
                 return true;
             }
         };
@@ -1312,29 +1312,46 @@ async fn apply_ready_ws_messages(
     false
 }
 
-/// Async pull from the structured view WebSocket. Pends forever with no ws
-/// handle attached, so only the other select arms wake the loop.
-async fn recv_ws(state: &mut StructuredViewState) -> Option<Result<WsMessage, WsError>> {
-    match state.ws.as_mut() {
-        Some(ws) => ws.recv().await,
-        None => std::future::pending().await,
-    }
+enum SocketEvent {
+    /// A WebSocket message, or `None` when the ws channel closed.
+    Message(Option<Result<WsMessage, WsError>>),
+    Reconnected(Result<WsHandle, WsError>),
 }
 
-/// Reconnect with three attempts and 250ms / 500ms / 1000ms backoff: enough for
-/// a local daemon restart, not enough to pin a worker on a dead remote one.
+/// Await the socket, or the reconnect replacing it. Pends forever with neither.
+/// Cancel-safe: the task's handle stays in the state until it has finished.
+async fn next_socket_event(state: &mut StructuredViewState) -> SocketEvent {
+    if let Some(ws) = state.ws.as_mut() {
+        return SocketEvent::Message(ws.recv().await);
+    }
+    let Some(task) = state.reconnect.as_mut() else {
+        return std::future::pending().await;
+    };
+    let result = (&mut task.0).await.unwrap_or_else(|e| {
+        tracing::warn!(target: "acp.tui.ws", "ws reconnect task failed: {e}");
+        Err(WsError::Transport)
+    });
+    state.reconnect = None;
+    SocketEvent::Reconnected(result)
+}
+
+/// Three attempts, 500ms and 1000ms apart: enough for a local daemon restart,
+/// not enough to pin a worker on a dead remote one.
 async fn reconnect_with_backoff(
     endpoint: &DaemonEndpoint,
     session_id: &str,
     since: u64,
-) -> Result<crate::acp::client::WsHandle, WsError> {
-    const BACKOFFS_MS: &[u64] = &[250, 500, 1000];
+) -> Result<WsHandle, WsError> {
+    const PAUSES_MS: &[u64] = &[0, 500, 1000];
+    const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
     let mut last_err: Option<WsError> = None;
-    for (i, &delay) in BACKOFFS_MS.iter().enumerate() {
-        if i > 0 {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-        }
-        match ws_connect_projections_only(endpoint, session_id, since).await {
+    for (i, &pause) in PAUSES_MS.iter().enumerate() {
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+        let attempt = ws_connect_projections_only(endpoint, session_id, since);
+        match tokio::time::timeout(ATTEMPT_TIMEOUT, attempt)
+            .await
+            .unwrap_or_else(|_| Err(WsError::Daemon(DaemonClientError::Timeout)))
+        {
             Ok(handle) => return Ok(handle),
             Err(e) => {
                 tracing::debug!(

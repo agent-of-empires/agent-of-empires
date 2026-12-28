@@ -16,8 +16,8 @@ use super::{slash, PromptDraft};
 use crate::acp::client::{HttpClient, PluginCommandView, WsHandle};
 use crate::acp::session_paths::SessionPathRoots;
 use crate::acp::state::{AvailableCommand, SessionNotice};
-use crate::daemon::DaemonEndpoint;
 use crate::daemon::QueuedPromptView;
+use crate::daemon::{DaemonEndpoint, WsError};
 use crate::plugin::ui_state::{Notification, UiSnapshot};
 use crate::session::config::NoticePolicy;
 use crate::tui::components::hover::HoverState;
@@ -52,6 +52,8 @@ pub struct StructuredViewState {
     /// make the highlighted request diverge from the request the keys resolve.
     pub selected_approval: Option<String>,
     pub ws: Option<WsHandle>,
+    /// Reconnect running off the UI loop; `Some` only while `ws` is `None`.
+    pub reconnect: Option<ReconnectTask>,
     /// True once a reduced state has arrived since the socket last dropped or
     /// lagged. Gates actions with side effects the Daemon may have outdated.
     pub snapshot_fresh: bool,
@@ -77,6 +79,7 @@ pub struct StructuredViewState {
     /// Optimistic in-flight lock: set when a prompt POST is sent, cleared when
     /// the daemon echoes the turn start / end (or the POST fails). Without it a
     /// second Enter in that window would fire a duplicate concurrent prompt.
+    /// Enter ignores it while `ws` is `None`, where no echo can arrive.
     pub in_flight: bool,
     /// Highlighted row in the slash-command picker. Meaningful only
     /// while the picker is open; clamped against the live match count.
@@ -178,6 +181,15 @@ pub struct StructuredViewState {
     /// state immutably.
     pub transcript_cache: RefCell<Option<TranscriptTextCache>>,
     pub(super) tool_diffs: RefCell<super::render::DiffMemo>,
+}
+
+/// The spawned reconnect, aborted when the view drops it.
+pub struct ReconnectTask(pub tokio::task::JoinHandle<Result<WsHandle, WsError>>);
+
+impl Drop for ReconnectTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// A wrapped transcript and the inputs it was built from. Any of them changing
@@ -496,6 +508,7 @@ impl StructuredViewState {
             scroll_anchor: RefCell::new(None),
             selected_approval: None,
             ws,
+            reconnect: None,
             snapshot_fresh: false,
             toast: None,
             dismissed_notices: HashSet::new(),
@@ -537,6 +550,14 @@ impl StructuredViewState {
             transcript_cache: RefCell::new(None),
             tool_diffs: RefCell::default(),
         }
+    }
+
+    /// Forget the socket. Turn edges are unobservable without one, so the
+    /// submit lock goes too.
+    pub fn drop_socket(&mut self) {
+        self.ws = None;
+        self.snapshot_fresh = false;
+        self.in_flight = false;
     }
 
     /// Drop the plugin pane overlay if up, returning focus to the transcript
