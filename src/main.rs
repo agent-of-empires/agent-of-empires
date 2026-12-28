@@ -78,6 +78,9 @@ fn main() -> Result<()> {
     if helper.as_deref() == Some("__opencode-yolo") {
         return agent_of_empires::process::exec_post_login_opencode_yolo();
     }
+    if helper.as_deref() == Some(cli::serve::APPLY_SERVE_SETTINGS_HELPER) {
+        return tokio::runtime::Runtime::new()?.block_on(cli::serve::finish_serve_settings());
+    }
     let mut a = args;
     if helper.as_deref() == Some("__vt-pipe") {
         let sock = a.next().unwrap_or_default();
@@ -483,7 +486,11 @@ async fn run(
     let serve_lock = match &mut cli.command {
         Some(Commands::Serve(args)) => {
             args.take_cli_secrets()?;
-            cli::serve::lock_for_startup(&profile, args, true).await?
+            let startup = cli::serve::lock_for_startup(&profile, args, true).await?;
+            if startup.is_none() {
+                return Ok(0);
+            }
+            startup
         }
         _ => None,
     };

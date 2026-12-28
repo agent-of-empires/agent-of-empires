@@ -30,7 +30,7 @@ mod recovery_tests;
 mod reset;
 mod resolve_command;
 mod runner;
-mod session_identity;
+pub(in crate::acp) mod session_identity;
 mod session_sandbox;
 mod spawn;
 mod steer;

@@ -1944,7 +1944,7 @@ function AppContent({
   const handleSwitchView = useCallback(
     async (sessionId: string, toStructured: boolean, expectedDeviceLocal?: boolean) => {
       const target: Surface = toStructured ? "structured" : "terminal";
-      const seq = beginSwitchView();
+      const seq = beginSwitchView(sessionId);
       let session = readSessions().find((s) => s.id === sessionId);
       if (!session) return;
       const preferenceAtStart = readSurfacePreference();
@@ -2044,7 +2044,7 @@ function AppContent({
   // A stale dialog's late success must not close a dialog retargeted to another session.
   const handleSwitchedToTerminal = useCallback(
     (sessionId: string, preferenceAtOpen: SurfacePreference) => {
-      supersedeSwitchView();
+      supersedeSwitchView(sessionId);
       if (readSurfacePreference() === preferenceAtOpen) {
         setSurfacePreference(preferenceFor("terminal", "terminal"));
       }
@@ -4075,6 +4075,8 @@ function AppContent({
                     : {
                         toStructured: false as const,
                         sessionId: switchViewTarget.sessionId,
+                        // Earlier switch clicks, on any Session, are now stale.
+                        onConfirm: () => supersedeSwitchView(),
                         onSwitched: () =>
                           handleSwitchedToTerminal(switchViewTarget.sessionId, switchViewTarget.preferenceAtOpen),
                       })}

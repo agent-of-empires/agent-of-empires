@@ -534,24 +534,26 @@ export function SettingsView({
         const patch = { [section]: { [field]: toSave } };
         return cityhall ? updateProfileSettings(selectedProfile, patch) : updateSettings(patch, selectedProfile);
       };
-      // The login row, the runtime badge and the agents' providers re-read once the change is on the server: when the
-      // save commits, or when a fetch confirms an uncertain one.
+      // The login row, the runtime badge, the agents' providers and the serve switch re-read once the change is on the
+      // server: when the save commits, or when a fetch confirms an uncertain one.
       const reread =
-        section === "session" && AGENT_ROUTING_FIELDS.has(field)
-          ? refreshAgents
-          : section !== "sandbox"
-            ? undefined
-            : field === "shared_credential"
-              ? () => setCredentialSaves((n) => n + 1)
-              : field === "container_runtime"
-                ? () => setRuntimeSaves((n) => n + 1)
-                : undefined;
+        section === "serve" && field === "enabled"
+          ? reloadSettings
+          : section === "session" && AGENT_ROUTING_FIELDS.has(field)
+            ? refreshAgents
+            : section !== "sandbox"
+              ? undefined
+              : field === "shared_credential"
+                ? () => setCredentialSaves((n) => n + 1)
+                : field === "container_runtime"
+                  ? () => setRuntimeSaves((n) => n + 1)
+                  : undefined;
       return saveField(selectedProfile, section, field, value, send, 0, reread).then((ok) => {
         if (ok) reread?.();
         return ok;
       });
     },
-    [selectedProfile, cityhall],
+    [selectedProfile, cityhall, reloadSettings],
   );
 
   const session = settings?.session ?? {};

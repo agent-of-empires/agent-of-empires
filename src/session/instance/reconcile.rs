@@ -45,6 +45,7 @@ impl Instance {
         let (keep_container, agent_starting) = (self.keep_container, self.agent_starting);
         let prior = std::mem::replace(self, disk);
         self.inherit_runtime(prior, preserve_errors);
+        self.apply_switch_provider();
         // Only the pre-flight's own reload keeps it; an adoption into the canonical row must not.
         self.terminal_destination_preflight = preflight;
         (self.keep_container, self.agent_starting) = (keep_container, agent_starting);

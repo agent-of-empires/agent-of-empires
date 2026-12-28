@@ -36,6 +36,8 @@ pub(crate) mod suggestions_tests;
 pub(crate) mod system;
 mod telemetry;
 
+#[cfg(test)]
+pub(crate) use acp::switch_for_test;
 pub(crate) use acp::PaneApprovals;
 pub use acp::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
@@ -141,6 +143,7 @@ pub use speech::{
     delete_speech, delete_speech_word, get_speech, get_speech_models, get_speech_words, put_speech,
     put_speech_word, transcribe_speech,
 };
+pub(crate) use system::update_serve_settings;
 pub use system::{
     apply_cityhall_bundle, browse_filesystem, create_profile, default_profile, delete_profile,
     dismiss_update, docker_status, filesystem_home, get_about, get_agent_default_model,
@@ -832,6 +835,7 @@ mod tests {
                 "set_agent_default_model",
                 "set_show_tips",
                 "update_profile_settings",
+                "update_serve_settings",
                 "update_settings",
                 "update_theme",
             ],
@@ -2069,6 +2073,7 @@ mod tests {
             ("POST", "/api/projects"),
             ("PATCH", "/api/projects/work"),
             ("PATCH", "/api/settings"),
+            ("PATCH", "/api/settings/serve"),
             ("POST", "/api/tips/show"),
             ("POST", "/api/app-state/tip-seen"),
             ("POST", "/api/suggestions/refresh"),
