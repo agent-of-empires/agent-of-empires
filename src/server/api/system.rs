@@ -805,7 +805,18 @@ fn apply_machine_patch(
                 targets.clone()
             };
         }
-        let updated: crate::session::Config = serde_json::from_value(current)?;
+        let mut updated: crate::session::Config = serde_json::from_value(current)?;
+        if patch.pointer("/serve/remote").is_some() {
+            updated.serve.tunnel_opt_in = updated.serve.remote;
+        }
+        if patch.pointer("/serve/enabled").is_some()
+            && !updated.serve.enabled
+            && updated.serve.bootstrap.take().is_some()
+            && patch.pointer("/serve/remote").is_none()
+        {
+            updated.serve.remote = false;
+            updated.serve.tunnel_opt_in = false;
+        }
         let logging_changed = config.logging.default_level != updated.logging.default_level
             || config.logging.targets != updated.logging.targets;
         *config = updated;
@@ -917,6 +928,47 @@ pub async fn update_settings(
         WriteStamp::from_headers(&headers),
     )
     .await
+}
+
+/// Stage an exposure change that must outlive the Daemon serving this request.
+pub(crate) async fn update_serve_settings(
+    State(state): State<Arc<AppState>>,
+    principal: Option<Extension<Principal>>,
+    Json(change): Json<crate::cli::serve::ServeSettingsChange>,
+) -> axum::response::Response {
+    use crate::daemon::{lifecycle::TransactionBusy, ApiErrorCode};
+
+    if let Some(response) = super::cityhall_block(&state) {
+        return response;
+    }
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if !principal.is_some_and(|Extension(principal)| principal.is_local_peer()) {
+        return super::api_error_with_code_header(
+            ApiErrorCode::LocalOwnerRequired,
+            "Web serving settings require the local Daemon owner",
+        );
+    }
+
+    match tokio::task::spawn_blocking(move || crate::cli::serve::stage_serve_settings(change)).await
+    {
+        Ok(Ok((id, child))) => {
+            tokio::spawn(crate::cli::serve::reap_serve_settings_helper(id, child));
+            (StatusCode::ACCEPTED, Json(id)).into_response()
+        }
+        Ok(Err(error)) if error.is::<TransactionBusy>() => {
+            super::api_error_with_code_header(ApiErrorCode::LifecycleLocked, error.to_string())
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(target: "http.api.system", "Web serving settings handoff refused: {error:#}");
+            super::api_error_with_code_header(ApiErrorCode::DaemonRestartFailed, error.to_string())
+        }
+        Err(error) => {
+            tracing::error!(target: "http.api.system", "Web serving settings handoff failed: {error}");
+            internal_error()
+        }
+    }
 }
 
 /// Removes `telemetry.enabled` from a machine patch, dropping an emptied section. A null

@@ -193,6 +193,7 @@ const CODEX_MODE_CHOICES = [
   },
 ];
 const modeBySession = new Map();
+const configValuesBySession = new Map();
 
 function modeFixture() {
   if (process.env.FAKE_ACP_MODE_VIA_CONFIG_OPTION === "codex") {
@@ -227,13 +228,14 @@ function makeModeOption(currentValue, fixture) {
 // FAKE_ACP_EMIT_CONFIG_OPTIONS is "0".
 function buildSessionConfigOptions(sessionId) {
   if (process.env.FAKE_ACP_EMIT_CONFIG_OPTIONS === "0") return undefined;
+  const values = configValuesBySession.get(sessionId);
   const configOptions = [
     {
       id: "model",
       name: "Model",
       category: "model",
       type: "select",
-      currentValue: "claude-opus-4-7",
+      currentValue: values?.get("model") ?? "claude-opus-4-7",
       options: [
         { value: "claude-opus-4-7", name: "Claude Opus 4.7" },
         { value: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
@@ -244,7 +246,7 @@ function buildSessionConfigOptions(sessionId) {
       name: "Reasoning Effort",
       category: "thought_level",
       type: "select",
-      currentValue: "default",
+      currentValue: values?.get("effort") ?? "default",
       options: [
         { value: "default", name: "Default" },
         { value: "low", name: "Low" },
@@ -649,52 +651,31 @@ async function handleRequest(msg) {
     }
 
     case "session/set_config_option": {
-      // Like claude-agent-acp, respond with the new configOptions and send no notification.
+      // ACP returns the full set of current options, not a delta; no notification is needed.
       // FAKE_ACP_REJECT_CONFIG_OPTION rejects instead.
-      const configId = params?.configId;
-      const value = params?.value;
+      const { sessionId, configId, value } = params ?? {};
       if (process.env.FAKE_ACP_REJECT_CONFIG_OPTION) {
         sendError(id, -32000, process.env.FAKE_ACP_REJECT_CONFIG_OPTION);
         return;
       }
-      const fixture = modeFixture();
-      if (fixture && configId === "mode") {
-        if (!fixture.choices.some((m) => m.value === value)) {
-          sendError(id, -32000, `mode not found: ${value}`);
-          return;
-        }
-        const sessionId = params?.sessionId;
-        if (sessionId) modeBySession.set(sessionId, value);
-        sendResult(id, { configOptions: [makeModeOption(value, fixture)] });
+      const configOptions = buildSessionConfigOptions(sessionId) ?? [];
+      const changed = configOptions.find((option) => option.id === configId);
+      if (!sessionId || !changed?.options.some((option) => option.value === value)) {
+        sendError(
+          id,
+          -32000,
+          configId === "mode" ? `mode not found: ${value}` : `config option not found: ${configId}=${value}`,
+        );
         return;
       }
-      const configOptions =
-        configId && value
-          ? [
-              {
-                id: configId,
-                name: configId === "model" ? "Model" : "Reasoning Effort",
-                category: configId === "model" ? "model" : "thought_level",
-                type: "select",
-                currentValue: value,
-                options:
-                  configId === "model"
-                    ? [
-                        { value: "claude-opus-4-7", name: "Claude Opus 4.7" },
-                        {
-                          value: "claude-sonnet-4-6",
-                          name: "Claude Sonnet 4.6",
-                        },
-                      ]
-                    : [
-                        { value: "default", name: "Default" },
-                        { value: "low", name: "Low" },
-                        { value: "medium", name: "Medium" },
-                        { value: "high", name: "High" },
-                      ],
-              },
-            ]
-          : [];
+      if (configId === "mode") {
+        modeBySession.set(sessionId, value);
+      } else {
+        const values = configValuesBySession.get(sessionId) ?? new Map();
+        values.set(configId, value);
+        configValuesBySession.set(sessionId, values);
+      }
+      changed.currentValue = value;
       sendResult(id, { configOptions });
       return;
     }

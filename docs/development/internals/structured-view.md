@@ -437,11 +437,13 @@ prefix for the composer's handshake state. Scrolling to the top prepends older
 history with the scroll position frozen. Each page fetches both frames and rows;
 failure on either leg abandons the page without advancing its cursor.
 
-The TUI loads only the newest page of rows (`before` past the head, 1,000
-events) on open and after a lag, and pages older rows in front of them when the
-reader scrolls to the top, keeping the row at the top of the pane in place. A
-`transcript_snapshot` whose `base_seq` is below the rows held puts its older
-rows in front of them. One with `has_more_history` merges when the rows held
+The TUI loads the newest page of rows (`before` past the head, 1,000 events) on
+open and after a lag. On open, up to five older pages follow within two seconds
+until one holds a prompt, so that a long answer comes with its own. The TUI pages
+older rows in front of them when the reader scrolls to the top, keeping the row
+at the top of the pane in place. A `transcript_snapshot` whose `base_seq` is
+below the rows held puts its older rows in front of them. One with
+`has_more_history` merges when the rows held
 reach its `base_seq`; otherwise the TUI drops them and loads the tail again.
 
 If context restoration fails (the agent's stored session is gone) the view falls back to a fresh session, renders a "Conversation context reset" callout, and offers `GET /api/sessions/{id}/acp/context-primer?before_seq=<reset-seq>`: a compact markdown recap of the last ~20 turns (capped ~24k chars, bulky tool I/O elided), pre-filled into the composer and never auto-sent.
