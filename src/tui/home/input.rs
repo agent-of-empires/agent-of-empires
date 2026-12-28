@@ -4182,7 +4182,12 @@ impl HomeView {
         // Mirrors the backend gate (agents::acp_transcript_cli_resumable). See #2252.
         let keeps_context = self.get_instance(&id).is_some_and(|inst| {
             let registry = crate::acp::AgentRegistry::with_defaults();
-            inst.acp_transcript_cli_resumable(&registry, &inst.effective_acp_agent())
+            let agent = inst.effective_acp_agent();
+            if to_structured {
+                inst.acp_transcript_cli_resumable(&registry, &agent)
+            } else {
+                inst.terminal_resumes_acp_transcript(&registry, &agent)
+            }
         });
         let (title, body) = if to_structured && keeps_context {
             (
