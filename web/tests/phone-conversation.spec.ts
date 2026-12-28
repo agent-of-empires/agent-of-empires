@@ -1,6 +1,6 @@
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped } from "./helpers/acpMock";
+import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped, toolCallStarted } from "./helpers/acpMock";
 import { iPhone13 } from "./helpers/viewports";
 
 // Requests through the service worker pass the mocks by in WebKit.
@@ -30,11 +30,12 @@ async function openConversation(page: Page, more: unknown[] = [], last = `Paragr
 const nextFrame = (page: Page) =>
   page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
 
-/** Scrolls as a reader does until `text` is just above the top edge. */
-async function readAt(page: Page, text: string) {
+/** Scrolls as a reader does until `reading` is just above the top edge. */
+async function readAt(page: Page, reading: string | Locator) {
+  const target = typeof reading === "string" ? page.getByText(reading) : reading;
   // A conversation that just opened still settles at its end, so one early scroll may not hold.
   await expect(async () => {
-    await page.getByText(text).evaluate((el) => {
+    await target.evaluate((el) => {
       const view = el.closest("[data-testid=acp-viewport]")!;
       view.dispatchEvent(new WheelEvent("wheel"));
       view.scrollTop += el.getBoundingClientRect().top - view.getBoundingClientRect().top + 5;
@@ -232,3 +233,22 @@ test("a turn keeps the list item being read, and goes to a summary that is folde
   await expect(page.getByText("Summary 10.")).toBeHidden();
   await expect(summary).toBeInViewport();
 });
+
+for (const reading of ["the text after it", "its last card"])
+  test(`a turn that closes a group of tool cards goes to the text after it for a reader at ${reading}`, async ({
+    page,
+  }) => {
+    const tools = ["t1", "t2", "t3", "t4"].flatMap((id) => [
+      toolCallStarted({ id, name: `Look up ${id}`, kind: "read", args_preview: "{}" }),
+      { ToolCallCompleted: { tool_call_id: id, is_error: false, content: "" } },
+    ]);
+    const answer = [agentMessageChunk("Before."), ...tools, agentMessageChunk(paragraphs("Step", 1, 12))];
+    await openConversation(page, [prompt(9), ...answer, stopped()], "Step 12.");
+    const cards = page.locator("[data-tool-id]");
+    await page.getByText("4 actions").evaluate((el: HTMLElement) => el.click());
+    await expect(cards).toHaveCount(4);
+    await readAt(page, reading === "its last card" ? cards.last() : "Step 1.");
+    await page.setViewportSize({ width: 844, height: 390 });
+    await expect(cards).toHaveCount(0);
+    await expect(page.getByText("Step 1.")).toBeInViewport();
+  });

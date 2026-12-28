@@ -5,7 +5,10 @@ import { firstReaching } from "./toolAnchor";
 /** The spot at the viewport's top edge, in terms that survive a rewrap and a rebuilt view. */
 export interface ReadingPlace {
   message: string;
-  /** Which of the message's blocks, or -1 for the message as a whole. */
+  /** The tool card at that spot. In a group that is closed again it is gone, and the text below stands in for it. */
+  tool?: string;
+  /** Which text part of the message, and which of its blocks; -1 for the message as a whole. */
+  part: number;
   block: number;
   /** How far into it, in pixels and as a share of its height. */
   offset: number;
@@ -14,14 +17,17 @@ export interface ReadingPlace {
   width: number;
 }
 
-const TEXT = ".acp-markdown-body > ";
+const PART = ".acp-markdown-body";
+const CARD = "[data-tool-id]";
 
-/** Top-level text blocks, list items and tool cards; what is inside a card depends on whether it is open. */
-function blocksOf(message: Element): Element[] {
-  return [...message.querySelectorAll(`${TEXT}:not(ul, ol), ${TEXT}:is(ul, ol) > li, [data-tool-id]`)].filter(
-    (el) => !el.parentElement?.closest("[data-tool-id]"),
-  );
-}
+/** What is inside a card depends on whether it is open. */
+const outsideCards = (root: Element, selector: string) =>
+  [...root.querySelectorAll(selector)].filter((el) => !el.parentElement?.closest(CARD));
+
+const partsOf = (message: Element) => outsideCards(message, PART);
+
+/** Top-level text blocks, list items and tool cards of a message or of one part. */
+const blocksOf = (root: Element) => outsideCards(root, `${PART} > :not(ul, ol), ${PART} > :is(ul, ol) > li, ${CARD}`);
 
 export function readingPlace(viewport: HTMLElement): ReadingPlace | null {
   const { top } = viewport.getBoundingClientRect();
@@ -31,9 +37,13 @@ export function readingPlace(viewport: HTMLElement): ReadingPlace | null {
   const blocks = blocksOf(message);
   const at = firstReaching(blocks, top);
   const rect = (blocks[at] ?? message).getBoundingClientRect();
+  const text = blocks.slice(at).find((el) => !el.matches(CARD));
+  const part = text?.closest(PART);
   return {
     message: message.dataset.messageId!,
-    block: at < blocks.length ? at : -1,
+    tool: blocks[at]?.getAttribute("data-tool-id") ?? undefined,
+    part: part ? partsOf(message).indexOf(part) : -1,
+    block: part ? blocksOf(part).indexOf(text!) : -1,
     offset: top - rect.top,
     ratio: (top - rect.top) / (rect.height || 1),
     width: viewport.clientWidth,
@@ -43,12 +53,17 @@ export function readingPlace(viewport: HTMLElement): ReadingPlace | null {
 /** Scroll delta that puts `place` back at the top edge, or null when it is not rendered. */
 export function readingPlaceDelta(viewport: HTMLElement, place: ReadingPlace): number | null {
   const message = viewport.querySelector(`[data-message-id="${CSS.escape(place.message)}"]`);
-  const el = message && (place.block < 0 ? message : blocksOf(message)[place.block]);
-  if (!el) return null;
+  if (!message) return null;
   const { top } = viewport.getBoundingClientRect();
+  const topOf = (el: Element) => el.getBoundingClientRect().top - top;
+  const card = place.tool && blocksOf(message).find((el) => el.getAttribute("data-tool-id") === place.tool);
+  const part = partsOf(message)[place.part];
+  const text = part && blocksOf(part)[place.block];
+  const el = card || text || (place.tool || place.part >= 0 ? null : message);
+  if (!el) return null;
+  if (place.tool && !card) return topOf(el);
   // In a summary that is folded again the block has no place of its own, so the summary stands in for it.
-  if (el.closest("details:not([open])")) return message.getBoundingClientRect().top - top;
-  const rect = el.getBoundingClientRect();
-  const into = viewport.clientWidth === place.width ? place.offset : place.ratio * rect.height;
-  return rect.top + into - top;
+  if (el.closest("details:not([open])")) return topOf(message);
+  const into = viewport.clientWidth === place.width ? place.offset : place.ratio * el.getBoundingClientRect().height;
+  return topOf(el) + into;
 }
