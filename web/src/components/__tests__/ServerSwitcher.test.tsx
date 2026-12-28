@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
-import { expect, it } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { parseServers, typedAddress } from "../../lib/servers";
 import { ServerSwitcher } from "../ServerSwitcher";
 
@@ -29,3 +29,21 @@ it.each([
   ["work.example.com:8443", "https://work.example.com:8443"],
   ["7.example.com", "https://7.example.com"],
 ])("reads %s as %s", (typed, address) => expect(typedAddress(typed)).toBe(address));
+
+it("in the phone app, shows the app's name for this server and opens the app's list", () => {
+  vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (iPhone) Mobile/15E148 AoEApp/1");
+  const app = { serverName: "Studio", openServers: vi.fn(), hasSwitcher: vi.fn() };
+  window.aoeApp = app;
+  render(<ServerSwitcher servers={parseServers({ web: { server_name: "Desk" } })} />);
+  fireEvent.click(screen.getByRole("button", { name: "Studio, switch server" }));
+  expect(app.openServers).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("menu")).toBeNull();
+
+  app.serverName = "Loft";
+  act(() => void window.dispatchEvent(new Event("aoe-app-renamed")));
+  expect(screen.getByRole("button").textContent).toContain("Loft");
+  expect(app.hasSwitcher).toHaveBeenCalledOnce();
+
+  delete window.aoeApp;
+  vi.restoreAllMocks();
+});
