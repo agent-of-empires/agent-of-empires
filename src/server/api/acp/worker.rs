@@ -4345,7 +4345,8 @@ mod tests {
                 }
             })?;
             if cause == "folder" {
-                crate::session::test_support::use_config_dir_first("antigravity");
+                let prior = &mut row.prior_tool_session_ids;
+                prior.insert("antigravity".into(), Default::default());
             }
             if login {
                 crate::session::test_support::admit_sandbox_store(&row);

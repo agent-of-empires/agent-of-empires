@@ -319,6 +319,7 @@ async fn refresh_sandbox_stores(state: &Arc<AppState>) {
             if worker_state.shutdown.is_cancelled() {
                 return Ok(());
             }
+            row.ensure_store_has_no_other_agent(&config)?;
             container_config::refresh_agent_configs_for_instance(
                 &config,
                 &id,

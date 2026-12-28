@@ -583,6 +583,8 @@ mod tests {
         let mut row = crate::session::Instance::new("Refused", main.path().to_str().unwrap());
         row.view = crate::session::View::Structured;
         row.sandbox_store_generation = 2;
+        let prior = &mut row.prior_tool_session_ids;
+        prior.insert("antigravity".into(), Default::default());
         row.sandbox_info = serde_json::from_value(serde_json::json!({
             "enabled": true, "image": "ubuntu:latest", "container_name": "refused",
         }))
@@ -599,7 +601,6 @@ mod tests {
             }
         })
         .unwrap();
-        crate::session::test_support::use_config_dir_first("antigravity");
 
         let result =
             attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;

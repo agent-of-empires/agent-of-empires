@@ -620,7 +620,7 @@ impl Instance {
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
-                self.check_config_dirs(&plan.declaration, &profile_config.session)?;
+                self.check_config_dirs(&plan.declaration, profile_config)?;
                 // A switch to a tool without a store yet has nothing to move, so its
                 // container stays until the replacement is ready.
                 moves = !wrong_tool || self.store_must_move(&plan.declaration)?;
@@ -650,7 +650,6 @@ impl Instance {
                     .transpose()?;
                 self.ensure_planned_agent(&plan)?;
                 checkpoint()?;
-                self.take_config_dirs(&plan.declaration, &profile_config.session)?;
                 // Only stopped: the move removes it once nothing defers the move.
                 if container.is_running()? && self.must_replace(&container)? {
                     container.stop()?;
@@ -714,7 +713,7 @@ impl Instance {
         let command = selection.command.unwrap_or_default();
         // Before admission, which may already add an agent's files to the store.
         if !admitted {
-            self.check_config_dirs(&declaration, &profile_config.session)?;
+            self.check_config_dirs(&declaration, profile_config)?;
         }
         // Fence native content around runtime effects, not reentrant hooks.
         let mut content_admission = Some(
@@ -817,7 +816,6 @@ impl Instance {
             );
             let config =
                 self.build_container_config_with(&launch_config, fold, Some(&declaration))?;
-            self.take_config_dirs(&declaration, &profile_config.session)?;
             self.finish_container_reuse(
                 &container,
                 &config,
@@ -873,7 +871,6 @@ impl Instance {
                 // launch must replace may be running here.
                 let force = wrong_tool && self.must_replace(&container)?;
                 checkpoint()?;
-                self.take_config_dirs(&declaration, &profile_config.session)?;
                 container.remove(force)?;
             } else {
                 if acp_workspace_guard {
@@ -893,7 +890,6 @@ impl Instance {
                     &self.container_workdir(),
                     self.is_yolo_mode(),
                 )?;
-                self.take_config_dirs(&declaration, &profile_config.session)?;
                 container.start()?;
                 self.finish_container_reuse(
                     &container,
@@ -971,7 +967,6 @@ impl Instance {
                 .and_then(|sandbox| sandbox.container_workdir.as_deref()),
         );
         checkpoint()?;
-        self.take_config_dirs(&declaration, &profile_config.session)?;
         container.remove_stranded_named_ignore_volumes(&self.id, &stranded);
         container_config::place_shadowed_credential_mountpoints(&config);
         checkpoint()?;
@@ -1930,6 +1925,13 @@ impl Instance {
                 container_config::ContainerAgentSelection::new(&self.tool, Some(&command))
             }
         };
+        if pass != container_config::ConfigPass::Admitted {
+            crate::migrations::v033_isolate_sandbox_content::check_launched_agent(
+                self,
+                selection,
+                &config.profile,
+            )?;
+        }
         container_config::build_container_config(
             &self.project_path,
             sandbox,
@@ -2096,7 +2098,7 @@ impl Instance {
         let config = store.launch_configuration(self.repo_config_path())?;
         let margin = RESTART_RESOLUTION_MARGIN;
         if !comes_up || self.before_start_hook_pending(&config, margin) {
-            return self.check_config_dirs(&plan.declaration, &config.profile.session);
+            return self.check_config_dirs(&plan.declaration, &config.profile);
         }
         // The come-up's environment, which can supply another login route.
         let mut launched = self.clone();
@@ -2143,30 +2145,25 @@ impl Instance {
         .map(|_| ())
     }
 
-    fn check_config_dirs(
-        &self,
-        declaration: &container_config::LaunchDeclaration,
-        session_config: &crate::session::config::SessionConfig,
-    ) -> Result<()> {
-        container_config::check_config_dirs(
-            container_config::ContainerAgentSelection::for_launch(declaration),
-            session_config,
-            &self.id,
+    /// Refuse to refresh a store this session already gave to another agent.
+    pub fn ensure_store_has_no_other_agent(&self, config: &crate::session::Config) -> Result<()> {
+        let command = self.get_tool_command();
+        crate::migrations::v033_isolate_sandbox_content::check_launched_agent(
+            self,
+            container_config::ContainerAgentSelection::new(&self.tool, Some(&command)),
+            config,
         )
     }
 
-    /// [`Self::check_config_dirs`], and keep the directories for this agent. Runs
-    /// once nothing else can refuse the launch, before it stops, removes, starts or
-    /// creates its container.
-    fn take_config_dirs(
+    fn check_config_dirs(
         &self,
         declaration: &container_config::LaunchDeclaration,
-        session_config: &crate::session::config::SessionConfig,
+        config: &crate::session::Config,
     ) -> Result<()> {
-        container_config::take_launch_config_dirs(
+        crate::migrations::v033_isolate_sandbox_content::check_launched_agent(
+            self,
             container_config::ContainerAgentSelection::for_launch(declaration),
-            session_config,
-            &self.id,
+            config,
         )
     }
 
@@ -3768,7 +3765,6 @@ sandbox = "always"
             for stale in ["calls", "removed", "no-image", "during"] {
                 let _ = std::fs::remove_file(path(stale));
             }
-            crate::session::test_support::forget_config_dir_uses();
             let recovery = path(crate::migrations::v033_isolate_sandbox_content::RECOVERY);
             for stale in [&path(".claude"), &recovery] {
                 let _ = std::fs::remove_dir_all(stale);
@@ -3822,9 +3818,6 @@ sandbox = "always"
                 }
             })
             .unwrap();
-            if case.ends_with("shared root") {
-                crate::session::test_support::use_config_dir_first("antigravity");
-            }
             let mut instance = Instance::new(case, path("project").to_str().unwrap());
             instance.sandbox_info = Some(super::test_helpers::test_sandbox("replaced", None));
             instance.sandbox_store_generation = container_config::CURRENT_SANDBOX_STORE_GENERATION;
@@ -3931,6 +3924,10 @@ sandbox = "always"
                 prior.insert("codex".into(), Default::default());
                 std::fs::create_dir_all(path(".codex/sandbox-v2").join(&instance.id)).unwrap();
             }
+            if case.ends_with(" root") {
+                let prior = &mut instance.prior_tool_session_ids;
+                prior.insert("antigravity".into(), Default::default());
+            }
             assert_eq!(instance.sandbox_store_move_pending(), !ready, "{case}");
             if case.contains("provider") {
                 // Built for Vertex, which needs no shared login; the pick now is the default.
@@ -4036,14 +4033,6 @@ sandbox = "always"
             assert_eq!(path("removed").exists(), removed || absent, "{case}");
             let created = calls.lines().any(|call| call.starts_with("run "));
             assert_eq!(created, removed, "{case}");
-            if instance.tool == "claude" {
-                // A refused launch does not take the folder.
-                use crate::migrations::v033_isolate_sandbox_content as content;
-                let host = content::instance_roots(&instance).unwrap().remove(0).host;
-                let app = crate::session::get_app_dir().unwrap();
-                let first = content::first_user(&app, &host).unwrap();
-                assert_eq!(first.as_deref() == Some("claude"), removed, "{case}");
-            }
             let stopped = calls.lines().any(|call| call.starts_with("stop"));
             assert!(removed || !stopped, "{case}");
             let deferred = ["legacy peer", "exposed ", "recovery ", "orphan "];

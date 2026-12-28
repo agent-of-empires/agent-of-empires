@@ -14321,9 +14321,12 @@ async fn a_launch_the_settings_refuse_names_the_cause() -> anyhow::Result<()> {
         config.display()
     );
     let root = format!(
-        "Claude Code cannot use the folder `{shared}`, because Antigravity CLI used it first. \
-         Give Claude Code its own folder in `session.agent_config_dir`, then"
+        "Claude Code cannot use the folder `{shared}` in this session, because the session keeps \
+         Antigravity CLI's files there. Give Claude Code its own folder in \
+         `session.agent_config_dir`, then"
     );
+    let cost = " Claude Code will not have this session's earlier conversation there. \
+                AoE keeps the old files.";
     let login = "is too large for AoE to read, and there is no usable shared login. \
                  Delete that file, then";
     let unchanged = "The session was not restarted, and nothing changed. ";
@@ -14363,7 +14366,8 @@ async fn a_launch_the_settings_refuse_names_the_cause() -> anyhow::Result<()> {
             }
         })?;
         if cause == "root" {
-            crate::session::test_support::use_config_dir_first("antigravity");
+            let prior = &mut row.prior_tool_session_ids;
+            prior.insert("antigravity".into(), Default::default());
         }
         if cause.ends_with("login") {
             let store = home.path().join(".claude/sandbox-v2").join(&row.id);
@@ -14428,7 +14432,8 @@ async fn a_launch_the_settings_refuse_names_the_cause() -> anyhow::Result<()> {
         assert_eq!(body["error"], refused, "{case}");
         let message = body["message"].as_str().unwrap();
         assert!(message.starts_with(outcome), "{case}: {message}");
-        let end = format!("{reason} {next} the session.");
+        let cost = if cause == "root" { cost } else { "" };
+        let end = format!("{reason} {next} the session.{cost}");
         assert!(message.ends_with(&end), "{case}: {message}");
         let log = std::fs::read_to_string(&calls).unwrap_or_default();
         assert!(!log.contains("rm "), "{case}: {log}");
