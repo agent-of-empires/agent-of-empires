@@ -828,6 +828,8 @@ pub struct PushState {
     auto_stops: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The devices each notification tag was sent to since the daemon started.
     shown: std::sync::Mutex<HashMap<String, Shown>>,
+    /// When each device's pushes that show nothing were sent, for `MAX_WITHDRAWALS`.
+    silent: std::sync::Mutex<HashMap<String, Vec<i64>>>,
 }
 
 #[derive(Default)]
@@ -847,6 +849,11 @@ impl Shown {
 
 /// How long a tag remembers its clear, for a sender that chose its `seq` before it.
 const CLEAR_REMEMBERED_MS: i64 = 60_000;
+
+/// Withdrawals per device in `WITHDRAWALS_MS`. Chrome shows a notice of its own and Firefox ends
+/// the subscription after too many pushes that show nothing.
+const MAX_WITHDRAWALS: usize = 5;
+const WITHDRAWALS_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// VAPID `sub` claim (RFC 8292). Spec requires a `mailto:` or `https://`
 /// URL but does not require deliverability; major push services do not
@@ -1037,6 +1044,7 @@ impl PushState {
             send_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(SEND_CONCURRENCY)),
             auto_stops: Default::default(),
             shown: Default::default(),
+            silent: Default::default(),
         })
     }
 
@@ -1083,6 +1091,31 @@ impl PushState {
     fn put_back_shown(&self, tag: &str, endpoint: &str, seq: i64) {
         let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
         shown.entry(tag.to_string()).or_default().add(endpoint, seq);
+    }
+
+    /// Counts a push that shows nothing. False, and not counted, when `limited` and the device
+    /// had its `MAX_WITHDRAWALS`.
+    pub(super) fn count_silent(&self, endpoint: &str, limited: bool) -> bool {
+        let now = Timestamp::now().as_millis();
+        let mut silent = self.silent.lock().unwrap_or_else(|e| e.into_inner());
+        silent.retain(|_, sent| {
+            sent.retain(|at| *at > now - WITHDRAWALS_MS);
+            !sent.is_empty()
+        });
+        let sent = silent.entry(endpoint.to_string()).or_default();
+        if limited && sent.len() >= MAX_WITHDRAWALS {
+            return false;
+        }
+        sent.push(now);
+        true
+    }
+
+    /// Takes back the count of a push that did not arrive.
+    fn uncount_silent(&self, endpoint: &str) {
+        let mut silent = self.silent.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sent) = silent.get_mut(endpoint) {
+            sent.pop();
+        }
     }
 }
 
@@ -2040,7 +2073,8 @@ pub async fn clear_sandbox_login_push(
 }
 
 /// Send a clear (retract) push for `tag` to the devices that got a notification of it up to `seq`,
-/// Apple's left out. Browsers limit pushes that show nothing, so no other device gets one.
+/// Apple's left out. Browsers limit pushes that show nothing, so no other device gets one, and a
+/// device that had its `MAX_WITHDRAWALS` keeps the notification.
 async fn fire_clear_push(
     state: &std::sync::Arc<super::AppState>,
     tag: &str,
@@ -2072,6 +2106,10 @@ async fn fire_clear_push(
         let Ok(permit) = permit else {
             return;
         };
+        // Before the send, since several clears run side by side.
+        if !push.count_silent(&sub.endpoint, true) {
+            continue;
+        }
         let payload = serde_json::json!({
             "kind": "clear",
             "tag": tag,
@@ -2088,6 +2126,9 @@ async fn fire_clear_push(
             PUSH_TTL_SECS,
         )
         .await;
+        if outcome != super::push_send::SendOutcome::Delivered {
+            push.uncount_silent(&sub.endpoint);
+        }
         if outcome == super::push_send::SendOutcome::Failed {
             push.put_back_shown(tag, &sub.endpoint, shown[&sub.endpoint]);
         }
@@ -4259,6 +4300,42 @@ mod tests {
             clear_session_pushes(&state, &id);
             assert_eq!(devices_sent(&state, &mut sent).await, want);
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_device_gets_at_most_five_withdrawals_a_day() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, mut sent, down) = state_with_two_devices(vec![]).await;
+        let push = state.push.clone().unwrap();
+        let subs = push.store.snapshot().await;
+        let answer = || super::super::acp_ws::trigger_approval_clear_push(&state, "s", "n", 1);
+        answer().await;
+        assert_eq!(devices_sent(&state, &mut sent).await.len(), 2);
+
+        // The answered approval counts, a refused withdrawal does not.
+        let cases = [
+            ("phone", true, true),
+            ("phone", false, true),
+            ("phone", false, true),
+            ("phone", false, true),
+            ("phone", false, true),
+            ("phone", false, false),
+            ("laptop", false, true),
+        ];
+        for (n, (device, refused, goes_out)) in cases.into_iter().enumerate() {
+            let session = n.to_string();
+            let sub = subs.iter().find(|sub| sub.endpoint.ends_with(device));
+            let sub = std::slice::from_ref(sub.unwrap());
+            assert!(push.note_shown(&session_tag(&session), 1, sub));
+            down.store(refused, Ordering::SeqCst);
+            clear_session_pushes(&state, &session);
+            let want = if goes_out { vec![device] } else { vec![] };
+            assert_eq!(devices_sent(&state, &mut sent).await, want, "{n}");
+        }
+        answer().await;
+        let both = devices_sent(&state, &mut sent).await;
+        assert_eq!(both.len(), 2, "an approval is never held back");
     }
 
     #[tokio::test]

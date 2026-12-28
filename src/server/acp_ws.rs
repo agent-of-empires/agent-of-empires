@@ -1794,7 +1794,11 @@ where
             continue;
         };
         let payload = make_payload(&sub, url);
-        super::push::deliver(push, &state.login_manager, &client, &sub, &payload, 60).await;
+        let outcome =
+            super::push::deliver(push, &state.login_manager, &client, &sub, &payload, 60).await;
+        if silent && outcome == super::push_send::SendOutcome::Delivered {
+            push.count_silent(&sub.endpoint, false);
+        }
     }
 }
 
