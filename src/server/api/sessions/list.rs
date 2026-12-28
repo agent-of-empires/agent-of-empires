@@ -214,13 +214,7 @@ pub(crate) async fn project_sessions(
             if !resp.acp_capable {
                 resp.acp_capable = custom_agent_acp_capable(&acp_registry, cfg, agent_key);
             }
-            let (tool, agent_name) = (inst.tool.as_str(), inst.agent_name.as_deref());
-            use crate::session::fork;
-            resp.acp_can_fork = inst.is_structured()
-                && (fork::structured_fork_capable(tool, agent_name)
-                    || fork::custom_structured_fork_capable(tool, agent_name, cfg))
-                && (!inst.is_sandboxed()
-                    || fork::sandbox_fork_refusal_for(tool, agent_name, cfg).is_none());
+            resp.acp_can_fork = crate::session::fork::offers_structured_fork(inst, cfg);
             resp.keeps_context =
                 inst.acp_transcript_cli_resumable_with(&inst.effective_acp_agent_with(|| cfg), cfg);
         }

@@ -316,6 +316,19 @@ pub fn structured_fork_profile_compatible(
             == crate::session::config::effective_profile(profile)
 }
 
+/// Whether Fork is offered on the Structured `instance`, on the terms the create guard sets.
+pub fn offers_structured_fork(
+    instance: &crate::session::Instance,
+    session: &crate::session::config::SessionConfig,
+) -> bool {
+    let (tool, agent_name) = (instance.tool.as_str(), instance.agent_name.as_deref());
+    instance.is_structured()
+        && (structured_fork_capable(tool, agent_name)
+            || custom_structured_fork_capable(tool, agent_name, session))
+        && (!instance.is_sandboxed()
+            || sandbox_fork_refusal_for(tool, agent_name, session).is_none())
+}
+
 /// Whether the agent can run a structured fork for `profile` and the project at
 /// `project_path`, reading config only when the agent is not a built-in.
 pub fn structured_fork_capable_in(
