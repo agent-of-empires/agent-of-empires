@@ -749,17 +749,41 @@ pub(crate) fn try_store_key(path: &Path) -> std::io::Result<String> {
 
 // One key per file: a symlinked config directory must not get a second snapshot.
 fn resolve_config_path(path: &Path, strict: bool) -> std::io::Result<PathBuf> {
-    if strict {
-        // Ask the OS about the path as written: following and the fallback below
-        // drop a trailing `/` or `.` and climb past errors.
-        if let Err(error) = path.metadata() {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                return Err(error);
-            }
+    // Ask the OS about the path as written: following and the fallback below
+    // drop a trailing `/` or `.` and climb past errors. A lenient caller keys a
+    // refused path as written.
+    match path.metadata() {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        // `NotFound` hides that requirement, and it must not block a migration.
+        Err(error) if links_to_a_directory(path) => {
+            return if strict {
+                Ok(path.to_path_buf())
+            } else {
+                Err(error)
+            };
         }
+        _ => {}
     }
     let followed = follow_links(path, strict)?;
     Ok(crate::session::capture::canonicalize_allowing_missing_leaf(&followed).unwrap_or(followed))
+}
+
+/// Whether the link chain at `path` names its target with a trailing `/` or `/.`,
+/// so it can never be the bare file.
+fn links_to_a_directory(path: &Path) -> bool {
+    let mut link = path.to_path_buf();
+    for _ in 0..32 {
+        let Ok(target) = std::fs::read_link(&link) else {
+            break;
+        };
+        let bytes = target.as_os_str().as_encoded_bytes();
+        if bytes.ends_with(b"/") || bytes.ends_with(b"/.") {
+            return true;
+        }
+        link.pop();
+        link.push(target);
+    }
+    false
 }
 
 fn encode_key(path: &Path) -> String {
@@ -1454,10 +1478,14 @@ mod tests {
             r#"{"mcpServers":{"fs":{"command":"c"}}}"#,
         );
         let link = tmp.path().join(".claude.json");
-        std::os::unix::fs::symlink("missing/../real.json", link).unwrap();
+        std::os::unix::fs::symlink("missing/../real.json", &link).unwrap();
         let read = read_native("claude", tmp.path(), None, None).unwrap();
         assert!(read.servers.is_empty());
         assert_ne!(read.store, store_key(&tmp.path().join("real.json")));
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("real.json/", &link).unwrap();
+        assert_ne!(store_key(&link), store_key(&tmp.path().join("real.json")));
     }
 
     #[cfg(unix)]

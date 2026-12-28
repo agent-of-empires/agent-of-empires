@@ -164,6 +164,7 @@ mod tests {
             ("e", Some("../file/"), None),
             ("f", Some("../file/."), None),
             ("d", Some("../away/x"), Some("away/x")),
+            ("g", Some("../away/x/"), Some("g/.claude.json")),
             ("missing", None, Some("missing/.claude.json")),
         ]
         .into_iter()
