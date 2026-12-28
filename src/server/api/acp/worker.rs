@@ -1284,9 +1284,11 @@ async fn current_is_noop(
                         })
                     {
                         anyhow::ensure!(
-                            owner
-                                .acp_control_cache
-                                .retry_same_load(row, storage, current.as_ref()),
+                            native.acp_control_cache().retry_same_load(
+                                row,
+                                storage,
+                                current.as_ref()
+                            ),
                             EstablishmentRefusal::Unconfirmed
                         );
                     }

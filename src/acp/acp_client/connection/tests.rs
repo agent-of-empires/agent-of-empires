@@ -1,8 +1,6 @@
-use super::{notifications::now_ms, *};
+use super::*;
 use crate::acp::{
-    acp_client::ProxyFailurePolicy,
-    agent_compat::ProxyCompat,
-    state::{IntegrationLostReason, StartupErrorDetail},
+    acp_client::ProxyFailurePolicy, agent_compat::ProxyCompat, state::StartupErrorDetail,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 type SharedWrite = Arc<Mutex<tokio::io::DuplexStream>>;

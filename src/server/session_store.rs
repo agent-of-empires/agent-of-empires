@@ -218,6 +218,10 @@ impl NativeSessionStore {
         }
     }
 
+    pub(crate) fn acp_control_cache(&self) -> &crate::acp::control_cache::ControlStateCache {
+        &self.state.acp_control_cache
+    }
+
     pub(crate) fn set_status_id(&mut self, id: String) {
         self.status_id = Some(id);
     }

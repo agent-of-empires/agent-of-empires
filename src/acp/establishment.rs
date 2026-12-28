@@ -2690,7 +2690,7 @@ impl Instance {
     }
 
     /// Start a Structured conversation without replacing the saved Terminal conversation.
-    pub(crate) fn arm_acp_establishment_for_view_switch(
+    pub fn arm_acp_establishment_for_view_switch(
         &mut self,
         storage: &Storage,
     ) -> anyhow::Result<()> {

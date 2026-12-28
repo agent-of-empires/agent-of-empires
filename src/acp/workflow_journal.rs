@@ -526,8 +526,3 @@ fn completed(
         ended_at: Timestamp::now(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

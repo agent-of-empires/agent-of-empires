@@ -1781,7 +1781,7 @@ async fn adopt_lifecycle_commit<R>(
     .await
 }
 
-fn structured_lifecycle_error(state: &AppState, error: anyhow::Error) -> axum::response::Response {
+fn structured_lifecycle_error(state: &AppState, error: &anyhow::Error) -> axum::response::Response {
     if error.is::<crate::process::worker_registry::StopSuperseded>() {
         let mut response = api_error(
             StatusCode::CONFLICT,
@@ -1805,7 +1805,7 @@ fn structured_lifecycle_error(state: &AppState, error: anyhow::Error) -> axum::r
             refusal.to_string(),
         );
     }
-    if let Some(response) = lifecycle_rejection(state, &error) {
+    if let Some(response) = lifecycle_rejection(state, error) {
         return response;
     }
     tracing::warn!(target: "http.api.sessions", %error, "structured lifecycle failed");
@@ -2140,7 +2140,7 @@ async fn finish_structured_user_stop(
                 message,
             ));
         }
-        publication.map_err(|error| structured_lifecycle_error(state, error))?;
+        publication.map_err(|error| structured_lifecycle_error(state, &error))?;
         return Err(api_error(StatusCode::CONFLICT, "teardown_pending", message));
     }
     let released = release_structured_stop(
@@ -2153,8 +2153,8 @@ async fn finish_structured_user_stop(
         worker_only,
     )
     .await;
-    publication.map_err(|error| structured_lifecycle_error(state, error))?;
-    released.map_err(|error| structured_lifecycle_error(state, error))
+    publication.map_err(|error| structured_lifecycle_error(state, &error))?;
+    released.map_err(|error| structured_lifecycle_error(state, &error))
 }
 
 async fn release_structured_stop(
@@ -2248,7 +2248,7 @@ pub(crate) async fn stop_structured_with_commit(
                 "The selected worker changed or its Session could not be verified; nothing changed",
             ));
         }
-        Err(error) => return Err(structured_lifecycle_error(state, error)),
+        Err(error) => return Err(structured_lifecycle_error(state, &error)),
     };
     finish_structured_user_stop(state, id, committed, initiator).await
 }
@@ -2370,7 +2370,7 @@ async fn begin_structured_resume(
     {
         return Err(structured_lifecycle_error(
             state,
-            crate::acp::establishment::EstablishmentRefusal::Unresolved.into(),
+            &crate::acp::establishment::EstablishmentRefusal::Unresolved.into(),
         ));
     }
     let resume_error = |error: anyhow::Error| {
@@ -2383,7 +2383,7 @@ async fn begin_structured_resume(
         {
             return crate::server::api::acp::restart_busy_response();
         }
-        structured_lifecycle_error(state, error)
+        structured_lifecycle_error(state, &error)
     };
     let stopped_or_dormant = expected.status == Status::Stopped || expected.is_idle_dormant();
     if !stopped_or_dormant && !retry_active {
@@ -5821,7 +5821,7 @@ async fn prepare_agent_session_inner(
         // The native reservation classifies the tool change before retiring the source.
         let may_park_conversation = explicit && changes_structured_tool(&instance, body);
         if let Err(error) = check_structured_restart_selection(&instance, may_park_conversation) {
-            return structured_lifecycle_error(&state, error.into());
+            return structured_lifecycle_error(&state, &error.into());
         }
     }
     let quota = if restart.as_ref().is_some_and(|body| {
@@ -5838,17 +5838,17 @@ async fn prepare_agent_session_inner(
             Ok(crate::acp::event_store::ControlKnowledge::Indeterminate) => {
                 return structured_lifecycle_error(
                     &state,
-                    crate::acp::supervisor::SupervisorError::ControlStateUnavailable.into(),
+                    &crate::acp::supervisor::SupervisorError::ControlStateUnavailable.into(),
                 )
             }
-            Err(error) => return structured_lifecycle_error(&state, error.into()),
+            Err(error) => return structured_lifecycle_error(&state, &error.into()),
         };
         match marker {
             Some((park_seq, resets_at)) => {
                 let continuation =
                     match crate::server::acp_reconciler::resolve_continuation(&state, &id).await {
                         Ok(prepared) => prepared,
-                        Err(error) => return structured_lifecycle_error(&state, error.into()),
+                        Err(error) => return structured_lifecycle_error(&state, &error.into()),
                     };
                 Some(PreparedQuotaRestart {
                     park_seq,
@@ -5914,7 +5914,7 @@ async fn prepare_agent_session_inner(
         let (native, reserved, binding) = match reserved {
             Ok(Ok(reserved)) => reserved,
             Ok(Err(error)) if error.is::<crate::acp::establishment::EstablishmentRefusal>() => {
-                return structured_lifecycle_error(&state, error);
+                return structured_lifecycle_error(&state, &error);
             }
             Ok(Err(error)) => {
                 return lifecycle_rejection(&state, &error)
@@ -5968,7 +5968,7 @@ async fn prepare_agent_session_inner(
             .map_err(anyhow::Error::from)
             .and_then(|result| result);
             if let Err(error) = released {
-                return structured_lifecycle_error(&state, error);
+                return structured_lifecycle_error(&state, &error);
             }
             return StatusCode::CONFLICT.into_response();
         }
@@ -6005,7 +6005,7 @@ async fn prepare_agent_session_inner(
         };
         if needs_retirement {
             if let Err(error) = state.acp_supervisor.acknowledge_retirement(&binding_target) {
-                return structured_lifecycle_error(&state, error.into());
+                return structured_lifecycle_error(&state, &error.into());
             }
         }
     }
@@ -6926,7 +6926,7 @@ async fn prepare_agent_session_inner(
                     error.to_string(),
                 )
             } else if error.is::<crate::acp::establishment::EstablishmentRefusal>() {
-                structured_lifecycle_error(&state, error)
+                structured_lifecycle_error(&state, &error)
             } else if let Some(response) =
                 launch_rejection(&state, &error, report_start || report_restart)
             {

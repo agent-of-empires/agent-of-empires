@@ -2002,9 +2002,3 @@ pub async fn runner_record(id: &str) -> Option<WorkerRecord> {
     .await
     .expect("fixture registry observation did not become readable")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::sync::oneshot;
-}

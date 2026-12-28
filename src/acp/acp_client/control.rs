@@ -2753,7 +2753,7 @@ mod tests {
 
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    use tokio::io::AsyncReadExt;
     use tokio::net::{UnixListener, UnixStream};
 
     fn bind(tmp: &tempfile::TempDir) -> (std::path::PathBuf, UnixListener) {

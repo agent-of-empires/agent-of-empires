@@ -2901,14 +2901,17 @@ mod tests {
         drop(shared);
         let mut ends = Vec::new();
         while let Some(event) = event_rx.recv().await {
+            let crate::acp::event_sender::SdkEvent::Data(data) = event else {
+                panic!("unexpected barrier")
+            };
             if let Event::BackgroundTaskFinished {
                 task_id,
                 status,
                 exit_code,
                 ..
-            } = event
+            } = data.event.as_ref()
             {
-                ends.push((task_id, status, exit_code));
+                ends.push((task_id.clone(), *status, *exit_code));
             }
         }
         assert_eq!(

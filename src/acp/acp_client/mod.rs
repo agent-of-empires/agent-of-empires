@@ -2622,7 +2622,6 @@ mod fs_roots_tests {
 #[cfg(all(test, unix))]
 mod runner_exit_tests {
     use super::*;
-    use std::time::Duration;
 
     #[tokio::test]
     #[serial_test::serial]
