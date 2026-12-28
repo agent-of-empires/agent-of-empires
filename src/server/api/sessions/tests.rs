@@ -5151,6 +5151,66 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
     );
 }
 
+fn save_claude_folder_profile(profile: &str, dir: &str, session: serde_json::Value) {
+    // A profile's list replaces the global one, which puts the adapter on PATH.
+    let mut environment = crate::session::config::Config::load().unwrap().environment;
+    environment.push(format!("CLAUDE_CONFIG_DIR={dir}"));
+    let config = serde_json::json!({ "environment": environment, "session": session });
+    crate::session::config::profile_config::save_profile_config(
+        profile,
+        &serde_json::from_value(config).unwrap(),
+    )
+    .unwrap();
+}
+
+const FORK_PARENT_ACP_ID: &str = "11111111-1111-4111-8111-111111111111";
+
+async fn state_with_fork_parent_in_work() -> std::sync::Arc<AppState> {
+    let mut parent = make_test_instance();
+    parent.id = "parent".into();
+    parent.source_profile = "work".into();
+    parent.view = crate::session::View::Structured;
+    parent.acp_session_id = Some(FORK_PARENT_ACP_ID.into());
+    crate::server::test_support::seed_instances_on_disk_for_test("work", vec![parent.clone()]);
+    let (launcher, _) = crate::server::test_support::counting_failing_launcher();
+    let state =
+        crate::server::test_support::build_test_app_state_with_launcher(vec![parent], launcher);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    state
+}
+
+/// Forks the parent through both create routes.
+async fn assert_both_fork_routes(
+    state: &std::sync::Arc<AppState>,
+    path: &std::path::Path,
+    extra: serde_json::Value,
+    allowed: bool,
+) {
+    for (field, source, refusal) in [
+        ("fork_from", FORK_PARENT_ACP_ID, StatusCode::BAD_REQUEST),
+        ("fork_session_id", "parent", StatusCode::CONFLICT),
+    ] {
+        let mut request = extra.clone();
+        request["path"] = path.to_str().unwrap().into();
+        request["tool"] = "claude".into();
+        request["view"] = "structured".into();
+        request[field] = source.into();
+        let (status, _, body) = post_create_raw(state, request).await;
+        let want = if allowed {
+            StatusCode::CREATED
+        } else {
+            refusal
+        };
+        assert_eq!(status, want, "{field} with {extra}: {body}");
+        if !allowed {
+            assert_eq!(
+                body["error"], "fork_unsupported",
+                "{field} with {extra}: {body}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn create_forks_across_profiles_only_into_the_folder_the_child_will_use() {
@@ -5159,75 +5219,41 @@ async fn create_forks_across_profiles_only_into_the_folder_the_child_will_use() 
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
     let [project, elsewhere] = [(); 2].map(|()| tempfile::tempdir().unwrap());
     let store = format!("{}/store", project.path().display());
-    let other = format!("{}/other", project.path().display());
-    for (profile, dir, alias_dir) in [
-        ("work", store.as_str(), None),
-        ("test", "store", None),
-        ("apart", store.as_str(), Some(&other)),
-        ("shared", other.as_str(), Some(&store)),
+    save_claude_folder_profile("work", &store, serde_json::json!({}));
+    save_claude_folder_profile("test", "store", serde_json::json!({}));
+    let state = state_with_fork_parent_in_work().await;
+    let worktree = serde_json::json!({ "worktree_branch": "feature" });
+    for (path, extra, allowed) in [
+        (&elsewhere, serde_json::json!({}), false),
+        (&project, worktree, false),
+        (&project, serde_json::json!({}), true),
     ] {
-        // A profile's list replaces the global one, which puts the adapter on PATH.
-        let mut environment = crate::session::config::Config::load().unwrap().environment;
-        environment.push(format!("CLAUDE_CONFIG_DIR={dir}"));
-        let config = serde_json::from_value(serde_json::json!({
-            "environment": environment,
-            "session": alias_dir.map_or(serde_json::json!({}), |dir| serde_json::json!({
-                "agent_detect_as": { "claude": "claude-code" },
-                "agent_config_dir": { "claude-code": dir },
-            })),
-        }));
-        crate::session::config::profile_config::save_profile_config(profile, &config.unwrap())
-            .unwrap();
+        assert_both_fork_routes(&state, path.path(), extra, allowed).await;
     }
-    let acp_id = "11111111-1111-4111-8111-111111111111";
-    let mut parent = make_test_instance();
-    parent.id = "parent".into();
-    parent.source_profile = "work".into();
-    parent.view = crate::session::View::Structured;
-    parent.acp_session_id = Some(acp_id.into());
-    crate::server::test_support::seed_instances_on_disk_for_test("work", vec![parent.clone()]);
-    let (launcher, _) = crate::server::test_support::counting_failing_launcher();
-    let state =
-        crate::server::test_support::build_test_app_state_with_launcher(vec![parent], launcher);
-    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    let (from, id) = (("fork_from", acp_id), ("fork_session_id", "parent"));
-    for ((field, source), path, branch, want) in [
-        (from, &elsewhere, None, StatusCode::BAD_REQUEST),
-        (id, &elsewhere, None, StatusCode::CONFLICT),
-        (from, &project, Some("feature"), StatusCode::BAD_REQUEST),
-        (id, &project, Some("feature"), StatusCode::CONFLICT),
-        (from, &project, None, StatusCode::CREATED),
-        (id, &project, None, StatusCode::CREATED),
-    ] {
-        let mut request = serde_json::json!({
-            "path": path.path(), "tool": "claude", "view": "structured",
-            "worktree_branch": branch,
-        });
-        request[field] = source.into();
-        let (status, _, body) = post_create_raw(&state, request).await;
-        assert_eq!(status, want, "{field}: {body}");
-        if want != StatusCode::CREATED {
-            assert_eq!(body["error"], "fork_unsupported", "{field}: {body}");
-        }
-    }
+}
 
+#[tokio::test]
+#[serial_test::serial]
+async fn create_forks_across_profiles_by_the_agent_name_the_launch_picks() {
     let _reload = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
     crate::session::test_support::take_over_claude();
-    for ((field, source), profile, want) in [
-        (from, "apart", StatusCode::BAD_REQUEST),
-        (id, "apart", StatusCode::CONFLICT),
-        (from, "shared", StatusCode::CREATED),
-        (id, "shared", StatusCode::CREATED),
-    ] {
-        let mut request = serde_json::json!({
-            "path": project.path(), "tool": "claude", "view": "structured", "profile": profile,
-        });
-        request[field] = source.into();
-        let (status, _, body) = post_create_raw(&state, request).await;
-        assert_eq!(status, want, "{field} into {profile}: {body}");
-        if want != StatusCode::CREATED {
-            assert_eq!(body["error"], "fork_unsupported", "{field}: {body}");
-        }
+    let project = tempfile::tempdir().unwrap();
+    let alias = |dir: &str| {
+        serde_json::json!({
+            "agent_detect_as": { "claude": "claude-code" },
+            "agent_config_dir": { "claude-code": dir },
+        })
+    };
+    save_claude_folder_profile("work", "/store", serde_json::json!({}));
+    save_claude_folder_profile("apart", "/store", alias("/other"));
+    save_claude_folder_profile("shared", "/other", alias("/store"));
+    let state = state_with_fork_parent_in_work().await;
+    for (profile, allowed) in [("apart", false), ("shared", true)] {
+        let extra = serde_json::json!({ "profile": profile });
+        assert_both_fork_routes(&state, project.path(), extra, allowed).await;
     }
 }
 

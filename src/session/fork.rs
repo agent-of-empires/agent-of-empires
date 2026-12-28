@@ -304,7 +304,9 @@ pub fn structured_fork_profile_compatible(
         let cfg = resolve_config_with_repo_or_warn(profile, project);
         let agent =
             crate::acp::pick_acp_agent_name(&registry, &cfg.session, &cfg.acp, tool, agent_name);
-        let row = registry.launched_row(&agent, &cfg.session)?;
+        let row = registry
+            .launched_row(&agent, &cfg.session)
+            .filter(|row| row.paired_tool.as_deref() == Some("claude"))?;
         let dir = crate::acp::supervisor::host_claude_config_dir(
             &registry, &row.spec, &cfg, tool, &agent, cwd,
         );
@@ -1034,25 +1036,18 @@ mod tests {
             ("command in one", "", command, b, false),
             ("command in both", command, command, b, false),
             ("another adapter", "", codex, b, false),
+            ("another adapter in both", codex, codex, b, false),
             ("same profile", command, "", side("a", "claude", None), true),
         ]);
         // The plugin's allowlist leaves `CLAUDE_CONFIG_DIR` out.
         let _daemon = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/x")]);
         let env = claude_dir_env;
         let default = env(&format!("{}/.claude", home.path().display()));
-        let alias = |dir: &str| {
-            format!(
-                "session.agent_detect_as.claude = \"claude-code\"\n\
-                 session.agent_config_dir.claude-code = \"{dir}\""
-            )
-        };
         let inherit = "session.inherit_host_environment = true";
         assert_forks_from_profile_a(&[
             ("daemon folder not forwarded", &env("/x"), "", b, false),
             ("default folder", &default, "", b, true),
             ("daemon folder inherited", &env("/x"), inherit, b, true),
-            ("folder of the mapped alias", "", &alias("/y"), b, false),
-            ("same alias folder", &env("/y"), &alias("/y"), b, true),
         ]);
     }
 }
