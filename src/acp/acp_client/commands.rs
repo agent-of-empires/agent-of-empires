@@ -11,6 +11,7 @@ use super::reset::ResetSessionOutcome;
 use super::turns::CancelOutcome;
 use super::AcpError;
 use crate::acp::state::TurnIdentity;
+use crate::session::capture::store::LostProof;
 
 /// A user prompt as `send_prompt` built it (#1000): the blocks the agent
 /// receives, and refs to the stored attachments among them, which a refusal
@@ -160,8 +161,8 @@ pub(super) enum ConnectMode {
         fork_check: Option<Box<ForkCheck>>,
         /// The conversation a fork made; a failed load of it fails the launch.
         fork_child: Option<String>,
-        /// The claude store that conversation was last used on, when this launch uses it too.
-        fork_store: Option<std::path::PathBuf>,
+        /// Lets a fork's conversation be replaced once it is certainly deleted.
+        fork_proof: Option<Box<LostProof>>,
         /// A conversation existed before this launch, even without a stored id.
         prior_conversation: bool,
         logged_subagents: std::collections::HashSet<String>,

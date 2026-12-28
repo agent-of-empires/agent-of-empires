@@ -7,7 +7,7 @@ use crate::acp::aoe_meta;
 use crate::acp::mcp_config;
 use crate::acp::state::{Event, StartupErrorDetail, TurnIdentity};
 use crate::acp::transcript::LOAD_FAILED_PREFIX;
-use crate::session::capture::claude_transcript_certainly_absent;
+use crate::session::capture::store::LostProof;
 use agent_client_protocol::v1::schema::{
     ForkSessionRequest, ForkSessionResponse, InitializeResponse, LoadSessionRequest,
     LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse, SessionConfigId,
@@ -372,7 +372,7 @@ pub(super) async fn establish(
             fork_from,
             fork_check,
             fork_child,
-            fork_store,
+            fork_proof,
             prior_conversation,
             logged_subagents,
         } => {
@@ -393,7 +393,7 @@ pub(super) async fn establish(
                     fork_capable,
                     load_session_capable,
                     fork_child,
-                    fork_store,
+                    fork_proof,
                     mcp_servers,
                     prior_conversation,
                 )
@@ -616,7 +616,7 @@ impl Session {
         fork_capable: bool,
         load_session_capable: bool,
         fork_child: Option<String>,
-        fork_store: Option<PathBuf>,
+        fork_proof: Option<Box<LostProof>>,
         mcp_servers: Vec<McpServer>,
         prior_conversation: bool,
     ) -> Result<SessionId, agent_client_protocol::Error> {
@@ -784,13 +784,8 @@ impl Session {
                             self.shared.aoe.set_loading_history(false);
                             return Err(e);
                         }
-                        // Only a transcript certainly gone from the folder the fork last used
-                        // leaves nothing to keep.
-                        let cwd = self.agent_cwd.to_string_lossy();
-                        let gone = fork_store.as_deref().is_some_and(|store| {
-                            claude_transcript_certainly_absent(store, &cwd, &stored)
-                        });
-                        if !gone {
+                        // Only a conversation certainly deleted leaves nothing to keep.
+                        if !fork_proof.is_some_and(|proof| proof.certainly_gone(&stored)) {
                             self.shared.aoe.set_loading_history(false);
                             return Err(fork_refusal(FORK_NOT_LOADED));
                         }

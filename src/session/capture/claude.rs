@@ -138,18 +138,6 @@ pub fn claude_transcript_lookup_in_store(
     agent_cwd: &str,
     session_id: &str,
 ) -> Option<bool> {
-    search_store(store, agent_cwd, session_id, false)
-}
-
-/// Whether the transcript is certainly gone, for a caller about to replace its id: every project
-/// directory, and `projects` itself, must be there and searchable.
-pub fn claude_transcript_certainly_absent(store: &Path, agent_cwd: &str, session_id: &str) -> bool {
-    // An unmounted or unlinked `projects` proves nothing.
-    store.join("projects").is_dir()
-        && search_store(store, agent_cwd, session_id, true) == Some(false)
-}
-
-fn search_store(store: &Path, agent_cwd: &str, session_id: &str, strict: bool) -> Option<bool> {
     use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
     if claude_transcript_lookup_in(store, agent_cwd, session_id) == Some(true) {
         return Some(true);
@@ -173,13 +161,8 @@ fn search_store(store: &Path, agent_cwd: &str, session_id: &str, strict: bool) -
             Ok(_) => {}
             Err(error) => {
                 unreadable |= match error.kind() {
-                    // A dangling link, folder or file, may point to an unmounted disk.
-                    NotFound => {
-                        strict
-                            && (!project.path().exists() || project.path().join(&leaf).is_symlink())
-                    }
-                    NotADirectory => false,
-                    PermissionDenied => strict || project.path() == launch_folder,
+                    NotFound | NotADirectory => false,
+                    PermissionDenied => project.path() == launch_folder,
                     _ => true,
                 }
             }
@@ -254,27 +237,8 @@ mod tests {
         mode(0o000);
         let elsewhere = in_store("/missing", missing);
         let launched_there = in_store("/denied", missing);
-        let gone = |sid| claude_transcript_certainly_absent(store.path(), "/missing", sid);
-        let gone_while_denied = gone(missing);
         let denies = std::fs::read_dir(dir("/denied")).is_err();
         mode(0o700);
-        assert_eq!(gone_while_denied, !denies);
-        assert!(gone(missing), "access restored");
-        assert!(!gone(sid));
-        std::os::unix::fs::symlink(store.path().join("unmounted"), dir("/dangling")).unwrap();
-        assert!(!gone(missing), "the dangling folder could hold it");
-        std::fs::remove_file(dir("/dangling")).unwrap();
-        std::fs::write(dir("/a-stray-file"), "").unwrap();
-        assert!(gone(missing));
-        std::os::unix::fs::symlink(
-            store.path().join("unmounted"),
-            dir("/denied").join(format!("{missing}.jsonl")),
-        )
-        .unwrap();
-        assert!(
-            !gone(missing),
-            "the dangling transcript is not a deleted one"
-        );
         assert_eq!(elsewhere, Some(false));
         assert_eq!(launched_there, if denies { None } else { Some(false) });
     }

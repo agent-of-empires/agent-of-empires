@@ -300,7 +300,6 @@ pub(crate) fn instance() -> Value {
         "acp_session_id": "acp",
         "import_pending": true,
         "fork_pending": "parent",
-        "acp_origin": {"session_id": "parent", "adapter": "adapter", "store": "/store", "other_stores": ["/store"]},
         "terminal_rebind_pending": true,
         "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
         "pi_session_path": "/pi",
@@ -308,6 +307,7 @@ pub(crate) fn instance() -> Value {
     });
     row["acp_fork_child"] = json!("child");
     row["fork_source_store"] = json!("/store");
+    row["acp_origin"] = json!({"session_id": "parent", "adapter": "adapter", "store": "/store", "other_stores": ["/store"], "transcripts": {"root": {"path": "/store", "dev": 1, "ino": 2}, "folder": ["project", {"path": "/store", "dev": 1, "ino": 3}]}});
     for part in [rest, rest2] {
         row.as_object_mut()
             .unwrap()

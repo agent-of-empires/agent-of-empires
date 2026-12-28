@@ -6,6 +6,8 @@ use crate::session::ConversationProvenance;
 use aoe_plugin_api::agent_integration::AgentStoreDeclaration;
 use std::path::{Path, PathBuf};
 
+use crate::session::capture::store::TranscriptDirs;
+
 /// The kind of one-shot fork a freshly-created session should perform on its first launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForkSeed {
@@ -48,9 +50,24 @@ pub struct AcpOrigin {
     /// On a pending fork, the other folders that rows agreeing with `store` recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_stores: Vec<PathBuf>,
+    /// Where `store` held this conversation's file, to tell a deleted one from a moved one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcripts: Option<Box<TranscriptDirs>>,
 }
 
 impl AcpOrigin {
+    /// Keeps what `previous` recorded of the same conversation and this worker could not see.
+    pub fn keeping(mut self, previous: Option<&Self>) -> Self {
+        if let Some(previous) = previous.filter(|p| p.session_id == self.session_id) {
+            self.adapter = self.adapter.or_else(|| previous.adapter.clone());
+            self.store = self.store.or_else(|| previous.store.clone());
+            if self.store == previous.store {
+                self.transcripts = self.transcripts.or_else(|| previous.transcripts.clone());
+            }
+        }
+        self
+    }
+
     /// Whether either record would admit the same launches, so a fork need not choose.
     pub fn agrees_with(&self, other: &Self) -> bool {
         self.session_id == other.session_id
@@ -686,6 +703,7 @@ mod tests {
                 adapter: adapter.map(Into::into),
                 store: recorded.map(dir),
                 other_stores: Vec::new(),
+                transcripts: None,
             };
             let message = origin.refusal(worker.0, worker.1.map(dir).as_deref(), false);
             assert_eq!(message.is_some(), refusal.is_some(), "{message:?}");
@@ -698,10 +716,12 @@ mod tests {
             adapter: None,
             store: Some(dir(folder)),
             other_stores: Vec::new(),
+            transcripts: None,
         };
         // A fork of two agreeing rows keeps both, so one folder's link may change later.
         let both = AcpOrigin {
             other_stores: vec![dir("shares")],
+            transcripts: None,
             ..record("other")
         };
         assert_eq!(both.refusal(None, Some(&dir("shares")), false), None);
@@ -944,5 +964,27 @@ mod tests {
                 "parent uuid"
             ]
         );
+    }
+
+    #[test]
+    fn a_weaker_record_of_a_conversation_keeps_the_stronger_one() {
+        let full = AcpOrigin {
+            session_id: "a".into(),
+            adapter: Some("adapter".into()),
+            store: Some("/store".into()),
+            other_stores: Vec::new(),
+            transcripts: None,
+        };
+        let bare = AcpOrigin {
+            adapter: None,
+            store: None,
+            ..full.clone()
+        };
+        assert_eq!(bare.clone().keeping(Some(&full)), full);
+        let other = AcpOrigin {
+            session_id: "b".into(),
+            ..bare
+        };
+        assert_eq!(other.clone().keeping(Some(&full)), other);
     }
 }

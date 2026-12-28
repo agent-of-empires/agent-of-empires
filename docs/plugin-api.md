@@ -426,7 +426,7 @@ conversation_files = "projects/*/{session_id}.jsonl"
 - `default_dir` is the store relative to the home directory, with no `.` or `..` segment.
 - `export_default` (default `false`) sets `config_dir_env` even for an implicit default store. Leave it off for an agent that reads other files from that directory once the variable is set.
 - `pin_per_conversation` (default `true`) must be `true`: a recorded conversation keeps its store when configuration later moves it.
-- `conversation_files` (optional) names a conversation's file relative to the store: exactly one `*`, as the folder that holds the file, and `{session_id}` once, in the file name. It requires `api_version >= 75`. A takeover that leaves it out keeps the bundled one. A Structured view fork in a sandbox copies the file it names into the new session's store.
+- `conversation_files` (optional) names a conversation's file relative to the store: exactly one `*`, as the folder that holds the file, and `{session_id}` once, in the file name. It requires `api_version >= 75`. A takeover that leaves it out keeps the bundled one. A Structured view fork in a sandbox copies the file it names into the new session's store. A forked session starts over only when no file it names can still be found.
 
 A host launch takes the store the conversation recorded, else `session.agent_config_dir`, else the ambient `config_dir_env`, else `<home>/<default_dir>`. The launch exports `config_dir_env` unless the store is the default one, left implicit, and `export_default` is off. A sandboxed launch always exports its isolated store.
 

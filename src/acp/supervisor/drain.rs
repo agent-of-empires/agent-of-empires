@@ -327,8 +327,12 @@ impl<S: BroadcastSink> Drain<S> {
                             {
                                 spawn_config.fork_child = Some(acp_session_id.clone());
                             }
-                            spawn_config.fork_origin =
-                                Some(handle.client.origin_of(acp_session_id));
+                            spawn_config.fork_origin = Some(
+                                handle
+                                    .client
+                                    .origin_of(acp_session_id)
+                                    .keeping(spawn_config.fork_origin.as_ref()),
+                            );
                         }
                         if self.clear_pending_context_reset() {
                             self.notify.notify_waiters();

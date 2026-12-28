@@ -440,7 +440,22 @@
           "string"
         ],
         "session_id": "string",
-        "store": "string"
+        "store": "string",
+        "transcripts": {
+          "folder": [
+            "string",
+            {
+              "dev": "number",
+              "ino": "number",
+              "path": "string"
+            }
+          ],
+          "root": {
+            "dev": "number",
+            "ino": "number",
+            "path": "string"
+          }
+        }
       },
       "acp_session_id": "string",
       "active_execution": {
@@ -1920,6 +1935,7 @@
       "agent_key": "string",
       "agent_name": "string",
       "build_version": "string",
+      "conversation_files": "string",
       "conversation_store": "string",
       "cwd": "string",
       "degraded": "string",

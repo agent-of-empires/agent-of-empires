@@ -5078,6 +5078,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
         adapter: Some("adapter".into()),
         store: Some("/store".into()),
         other_stores: Vec::new(),
+        transcripts: None,
     });
     parent.acp_origin.clone_from(&origin);
     parent.view = crate::session::View::Structured;
@@ -6010,6 +6011,7 @@ fn a_fork_takes_the_origin_that_duplicate_rows_agree_on() {
             adapter: None,
             store: Some(store.into()),
             other_stores: Vec::new(),
+            transcripts: None,
         });
         row
     };
@@ -15026,6 +15028,7 @@ async fn a_failed_failover_swap_leaves_the_row_on_its_account() {
         adapter: None,
         store: Some("/a".into()),
         other_stores: Vec::new(),
+        transcripts: None,
     });
     crate::server::test_support::seed_instances_on_disk_for_test(
         &row.source_profile,

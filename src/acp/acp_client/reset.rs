@@ -965,6 +965,7 @@ done
                 adapter: Some("adapter".into()),
                 store: Some(store),
                 other_stores: Vec::new(),
+                transcripts: None,
             };
             let mut config = reset_fake_spawn_config(&script, &home);
             config.host_environment =
@@ -1002,6 +1003,11 @@ done
         // Once forked, a load that fails must not become a new session; other sessions still do.
         std::fs::create_dir_all(used.join("projects/p")).unwrap();
         std::fs::write(used.join("projects/p/child.jsonl"), "").unwrap();
+        // Recorded while `deleted` had its file, which is then removed.
+        let files = crate::session::capture::store::conversation_files("claude").unwrap();
+        std::fs::write(used.join("projects/p/deleted.jsonl"), "").unwrap();
+        let seen = crate::session::capture::store::transcript_dirs(&used, &files, "deleted");
+        std::fs::remove_file(used.join("projects/p/deleted.jsonl")).unwrap();
         // `deleted` was last used on this store and its transcript is gone, so it starts over.
         for (case, stored, fork_child, expected) in [
             ("fork", "child", Some("child"), Err("could not load")),
@@ -1012,6 +1018,13 @@ done
                 Err("Authentication required"),
             ),
             ("deleted", "deleted", Some("deleted"), Ok("empty")),
+            // Not seen under any directory before, so not proven deleted.
+            (
+                "unrecorded",
+                "deleted",
+                Some("deleted"),
+                Err("could not load"),
+            ),
             ("plain", "child", None, Ok("empty")),
         ] {
             let mut config = reset_fake_spawn_config(&script, &home);
@@ -1019,12 +1032,14 @@ done
             config.fork_child = fork_child.map(Into::into);
             config.host_environment =
                 vec![("CLAUDE_CONFIG_DIR".into(), used.display().to_string())];
-            config.store_agent = "claude".into();
+            // The alias reads the same declared store.
+            config.store_agent = "claude-code".into();
             config.fork_origin = Some(crate::session::AcpOrigin {
                 session_id: stored.into(),
                 adapter: None,
                 store: Some(used.clone()),
                 other_stores: Vec::new(),
+                transcripts: seen.clone().filter(|_| case != "unrecorded").map(Box::new),
             });
             let mut client = AcpClient::spawn(config, AcpSessionId(case.into()))
                 .await

@@ -1422,6 +1422,7 @@ mod tests {
                 adapter: None,
                 store: Some("/store".into()),
                 other_stores: Vec::new(),
+                transcripts: None,
             });
             inst.swap_account_from(tool, launched);
             assert_eq!(inst.acp_origin.is_some(), kept, "{fork} {tool} {launched}");

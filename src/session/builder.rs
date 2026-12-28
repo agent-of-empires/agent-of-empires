@@ -2897,6 +2897,7 @@ mod tests {
             adapter: Some("adapter".into()),
             store: Some("/store".into()),
             other_stores: Vec::new(),
+            transcripts: None,
         };
         let params = InstanceParams {
             title: "Forked".into(),

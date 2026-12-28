@@ -1203,22 +1203,29 @@ async fn persist_assigned_observation(
                         Status::Idle
                     });
                 }
-                apply_acp_session_change(row, &id, Some(&change), correlated, true);
+                // A parked worker released its lease before this ran; its record still holds.
+                let parked =
+                    issuing_epoch.is_some() && owner.acp_supervisor.current_lease(&id).is_none();
+                // Its pending fork completes with the origin below, or the next launch forks again.
+                let parked_fork = parked
+                    && origin.is_some()
+                    && row.fork_pending.is_some()
+                    && row.terminal_handoff.is_none()
+                    && matches!(row.resume_intent, crate::session::ResumeIntent::Default);
+                let scoped = correlated || parked_fork;
+                apply_acp_session_change(row, &id, Some(&change), scoped, true);
                 if correlated {
                     row.attest_launch_default_store(observed.as_ref());
                     if let AcpSessionChange::Assigned(assigned) = &change {
                         row.record_observed_acp_store(assigned, observed.as_ref());
                     }
                 }
-                // A parked worker released its lease before this ran; its record still holds.
-                let parked =
-                    issuing_epoch.is_some() && owner.acp_supervisor.current_lease(&id).is_none();
                 if let Some(origin) = origin
                     .as_ref()
                     .filter(|origin| row.acp_session_id.as_deref() == Some(&origin.session_id))
                     .filter(|_| correlated || parked)
                 {
-                    row.acp_origin = Some(origin.clone());
+                    row.acp_origin = Some(origin.clone().keeping(row.acp_origin.as_ref()));
                 }
                 Ok(())
             })?;
@@ -3985,6 +3992,7 @@ mod tests {
             Lagged,
             Reconciled,
             Parked,
+            ParkedFork,
         }
         use Delivery::*;
         for (tagged, cached_status, stale, pinned, renamed, delivery) in [
@@ -4033,6 +4041,7 @@ mod tests {
             (true, Status::Starting, true, false, false, Lagged),
             (true, Status::Starting, false, false, false, Reconciled),
             (true, Status::Error, false, false, false, Parked),
+            (true, Status::Error, false, false, false, ParkedFork),
         ] {
             let case = (tagged, cached_status, stale, pinned, renamed, delivery);
             let replayed = matches!(delivery, Lagged | LaggedFailedPromptRecovery | Reconciled);
@@ -4079,6 +4088,12 @@ mod tests {
                 let mut pin = binding(None);
                 pin.provenance = crate::session::ConversationProvenance::Asserted;
                 inst.resume_binding = Some(pin);
+                inst.fork_pending = Some("original-parent".into());
+                inst.import_pending = Some(true);
+            }
+            let parked = matches!(delivery, Parked | ParkedFork);
+            if delivery == ParkedFork {
+                inst.acp_session_id = None;
                 inst.fork_pending = Some("original-parent".into());
                 inst.import_pending = Some(true);
             }
@@ -4208,7 +4223,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                if delivery == Parked {
+                if parked {
                     state.acp_supervisor.test_park_worker(&id).await;
                 }
                 if renamed {
@@ -4308,7 +4323,7 @@ mod tests {
             }
             assert_eq!(
                 attested_marker(&durable),
-                tagged && !stale && delivery != Parked,
+                tagged && !stale && !parked,
                 "{case:?}: only a scoped current observation may attest the store"
             );
             for candidate in [&row, &durable] {
@@ -4319,6 +4334,16 @@ mod tests {
                     (tagged && !stale).then_some(&store),
                     "{case:?}: the same observation records what made the conversation"
                 );
+            }
+            if delivery == ParkedFork {
+                for candidate in [&row, &durable] {
+                    assert_eq!(candidate.fork_pending, None, "{case:?}");
+                    assert_eq!(
+                        candidate.acp_fork_child.as_deref(),
+                        Some("attested-acp-id"),
+                        "{case:?}"
+                    );
+                }
             }
             if pinned {
                 for candidate in [&row, &durable] {

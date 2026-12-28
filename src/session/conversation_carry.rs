@@ -1233,7 +1233,7 @@ fn claude_pattern() -> Result<&'static str> {
 }
 
 /// The folder before `pattern`'s `*`, and the file name it gives `session_id`.
-fn split_pattern(pattern: &str, session_id: &str) -> Result<(PathBuf, String)> {
+pub(crate) fn split_pattern(pattern: &str, session_id: &str) -> Result<(PathBuf, String)> {
     anyhow::ensure!(
         is_valid_session_id(session_id),
         "invalid conversation id {session_id:?}"
