@@ -112,8 +112,15 @@ test("Escape closes only the top dialog, whichever one Help is stacked with", as
   await page.keyboard.press("Escape");
   await expect(help).toBeHidden();
 
-  // About gives the focus back to ⋯, behind Help; Help takes it, and returns it there.
   const more = page.getByRole("button", { name: "More options" });
+  await more.click();
+  await page.getByRole("menuitem", { name: "Tips" }).click();
+  await expect(tips).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(tips).toBeHidden();
+  await expect(more).toBeFocused();
+
+  // About gives the focus back to ⋯, behind Help; Help takes it, and returns it there.
   await more.click();
   await page.getByRole("menuitem", { name: "About" }).click();
   await expect(about).toBeVisible();
