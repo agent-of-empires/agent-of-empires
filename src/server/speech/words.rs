@@ -45,7 +45,8 @@ struct Save {
     word: Option<String>,
     added: Vec<String>,
     removed: Vec<String>,
-    /// It made the word, or left it without texts, as a hint. Without such a save, the word goes with its last text.
+    /// It made or renamed the word, or left it without texts, as a hint. Without such a save, the word goes with its
+    /// last text.
     keeps: bool,
 }
 
@@ -78,6 +79,16 @@ impl Word {
             }
         }
         self.heard.retain(|text| *text != self.word);
+    }
+
+    /// Whether its saves still give its name and texts. The file can be from before Undo, or edited by hand.
+    fn fits(&self) -> bool {
+        let mut again = self.clone();
+        again.replay();
+        !self.saves.is_empty()
+            && again.word == self.word
+            && again.heard.len() == self.heard.len()
+            && again.heard.iter().all(|text| has(&self.heard, text))
     }
 }
 
@@ -276,8 +287,11 @@ impl MyWords {
                     .ok_or_else(|| format!("“{old}” is no longer in the list"))
             })
             .transpose()?;
+        // Another Client can have added the same meanwhile, and Undo there must leave it.
+        let mut typed = Vec::new();
         if let (Some(index), Some(was)) = (old, request.was) {
             let now = &self.words[index].heard;
+            typed.extend(texts.iter().filter(|text| !has(&was, text)).cloned());
             texts.retain(|text| has(now, text) || !has(&was, text));
             texts.extend(now.iter().filter(|text| !has(&was, text)).cloned());
         }
@@ -309,23 +323,23 @@ impl MyWords {
             return Ok(Some(Saved { id, new: true }));
         };
         let known = &mut self.words[index];
-        let missing = |from: &[String], texts: &[String]| -> Vec<String> {
-            let gone = texts.iter().filter(|text| !has(from, text));
-            gone.cloned().collect()
-        };
+        let is_new = |text: &&String| !has(&known.heard, text);
+        let is_gone = |text: &&String| !has(&heard, text);
+        let added = heard
+            .iter()
+            .filter(|text| is_new(text) || has(&typed, text));
+        let renames = known.word != word;
         let save = Save {
             id,
-            word: (known.word != word).then(|| word.clone()),
-            added: missing(&known.heard, &heard),
-            removed: missing(&heard, &known.heard),
-            keeps: heard.is_empty(),
+            word: renames.then(|| word.clone()),
+            added: added.cloned().collect(),
+            removed: known.heard.iter().filter(is_gone).cloned().collect(),
+            keeps: renames || heard.is_empty(),
         };
-        let changed = save.word.is_some() || !save.added.is_empty() || !save.removed.is_empty();
-        if changed {
-            if known.saves.is_empty() {
-                // From a file of before Undo.
-                let before = Save::whole(known.word.clone(), known.heard.clone());
-                known.saves.push(before);
+        let changed = renames || !save.removed.is_empty() || heard.iter().any(|text| is_new(&text));
+        if changed || !save.added.is_empty() {
+            if !known.fits() {
+                known.saves = vec![Save::whole(known.word.clone(), known.heard.clone())];
             }
             known.saves.push(save);
         }
@@ -391,12 +405,17 @@ impl MyWords {
 
     /// Takes one save back. It is gone then, so a repeat does nothing, and neither does a word made again know it.
     pub fn undo(&mut self, id: Uuid) -> Result<(), String> {
-        let made = |word: &Word| word.saves.iter().any(|save| save.id == id);
+        let made = |word: &Word| word.saves.iter().any(|save| save.id == id) && word.fits();
         let Some(index) = self.words.iter().position(made) else {
             return Ok(());
         };
         let mut word = self.words[index].clone();
+        let name = word.saves[0].word.take();
         word.saves.retain(|save| save.id != id);
+        // The first one always has a name, for when a later name is taken back.
+        if let Some(first) = word.saves.first_mut() {
+            first.word = first.word.take().or(name);
+        }
         word.replay();
         if word.heard.is_empty() && !word.saves.iter().any(|save| save.keeps) {
             self.words.remove(index);
@@ -564,12 +583,15 @@ mod tests {
     fn undo_takes_back_only_what_its_own_save_made() {
         enum Step {
             Save(&'static [&'static str]),
+            /// Its form was opened when the word had the first texts.
+            Late(&'static [&'static str], &'static [&'static str]),
+            InFile(&'static str),
             Undo(usize),
             Delete,
         }
         use Step::*;
         type Texts = &'static [&'static str];
-        let cases: [(Option<Texts>, &[Step], Option<Texts>); 11] = [
+        let cases: [(Option<Texts>, &[Step], Option<Texts>); 15] = [
             (None, &[Save(&["a"]), Undo(0)], None),
             // The older text goes elsewhere. The word was there before, or only as long as its saves.
             (
@@ -627,6 +649,27 @@ mod tests {
                 &[Save(&["a"]), Delete, Save(&["a"]), Undo(0)],
                 Some(&["a"]),
             ),
+            // Two browsers typed "b".
+            (
+                Some(&["a"]),
+                &[Save(&["a", "b"]), Late(&["a"], &["a", "b", "c"]), Undo(0)],
+                Some(&["a", "b", "c"]),
+            ),
+            (
+                Some(&["a"]),
+                &[Save(&["a", "b"]), Late(&["a"], &["a", "b"]), Undo(0)],
+                Some(&["a", "b"]),
+            ),
+            (
+                None,
+                &[Save(&["a"]), InFile("b"), Undo(0)],
+                Some(&["a", "b"]),
+            ),
+            (
+                None,
+                &[Save(&["a"]), InFile("b"), Save(&["a", "b", "c"]), Undo(1)],
+                Some(&["a", "b"]),
+            ),
         ];
         for (index, (before, steps, left)) in cases.into_iter().enumerate() {
             // As a file of before Undo has it.
@@ -636,20 +679,49 @@ mod tests {
             let mut ids = Vec::new();
             for step in steps {
                 match step {
-                    Save(heard) => {
+                    Save(heard) | Late(_, heard) => {
                         let replaces = list.words.first().map(|known| known.word.clone());
-                        let request =
-                            json!({ "word": "Ratatui", "heard": heard, "replaces": replaces });
+                        let was = if let Late(was, _) = step {
+                            Some(was)
+                        } else {
+                            None
+                        };
+                        let request = json!({ "word": "Ratatui", "heard": heard, "replaces": replaces, "was": was });
                         let saved = list.set(serde_json::from_value(request).unwrap());
-                        ids.push(saved.unwrap().unwrap().id);
+                        ids.push(saved.unwrap().map(|saved| saved.id));
                     }
-                    Undo(save) => list.undo(ids[*save]).unwrap(),
+                    InFile(text) => list.words[0].heard.push(text.to_string()),
+                    Undo(save) => list.undo(ids[*save].unwrap()).unwrap(),
                     Delete => list.remove("Ratatui"),
                 }
             }
             let now = list.words.first().map(|word| word.heard.clone());
             assert_eq!(json!(now), json!(left), "case {index}");
         }
+    }
+
+    #[test]
+    fn undo_keeps_a_new_name_from_elsewhere_and_takes_back_only_its_own() {
+        let mut list = MyWords::default();
+        let save = |list: &mut MyWords, word: &str, heard: &[&str]| {
+            let replaces = list.words.first().map(|known| known.word.clone());
+            let request = json!({ "word": word, "heard": heard, "replaces": replaces });
+            let saved = list.set(serde_json::from_value(request).unwrap());
+            saved.unwrap().unwrap().id
+        };
+        let made = save(&mut list, "ratatui", &["ratty"]);
+        save(&mut list, "ratatui", &["ratty", "rat tui"]);
+        list.undo(made).unwrap();
+        let capitals = save(&mut list, "Ratatui", &["rat tui"]);
+        list.undo(capitals).unwrap();
+        assert_eq!(list.words[0].word, "ratatui");
+
+        list.remove("ratatui");
+        let made = save(&mut list, "Ratatui", &["ratty"]);
+        save(&mut list, "Ratatouille", &["ratty"]);
+        list.undo(made).unwrap();
+        assert_eq!(list.words[0].word, "Ratatouille");
+        assert!(list.words[0].heard.is_empty());
     }
 
     #[test]

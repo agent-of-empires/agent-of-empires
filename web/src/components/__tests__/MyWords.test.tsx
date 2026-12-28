@@ -498,6 +498,8 @@ it("takes back every save of a row, and has no Undo for a word that was made aga
   // Each form is closed and opened again before its answer.
   for (const word of ["Ratatui", "Tatami"]) {
     openAs(word);
+    // The Daemon keeps a text for one word only.
+    if (word === "Tatami") fireEvent.change(heardField(), { target: { value: "tata me" } });
     press("Add");
     fireEvent.keyDown(screen.getByLabelText("Word"), { key: "Escape" });
   }
@@ -509,8 +511,8 @@ it("takes back every save of a row, and has no Undo for a word that was made aga
   await screen.findByRole("button", { name: "Add Ratatui" });
   // The row made Tatami itself, so another name for it is a new name.
   expect(sent.slice(-2)).toEqual([
-    { word: "Tatamy", heard: ["tat"], replaces: "Tatami", was: ["tat"] },
-    { undo: ["Ratatui, tat", "Tatami, tat", "Tatamy, tat"] },
+    { word: "Tatamy", heard: ["tata me"], replaces: "Tatami", was: ["tata me"] },
+    { undo: ["Ratatui, tat", "Tatami, tata me", "Tatamy, tata me"] },
   ]);
 
   press("Add Ratatui");
