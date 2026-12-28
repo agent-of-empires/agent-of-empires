@@ -438,6 +438,15 @@ pub(super) async fn spawn_runner_detached(
         cmd.arg("--lifecycle-generation")
             .arg(admission.generation.to_string());
     }
+    if let Some(from) = config
+        .launch_lease
+        .as_ref()
+        .and_then(|lease| lease.switched_from())
+    {
+        let encoded = serde_json::to_string(&from)
+            .map_err(|e| AcpError::Spawn(format!("encode the switch: {e}")))?;
+        cmd.arg("--switched-from").arg(encoded);
+    }
     if let crate::process::worker_registry::ScopeOwnership::Owned { unit } = &scope {
         cmd.arg("--systemd-scope").arg(unit);
     }

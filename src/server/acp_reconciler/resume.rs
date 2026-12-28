@@ -75,6 +75,9 @@ enum AdoptDecision {
     /// Build-stale worker mid-turn: adopt until the turn drains (#1754).
     AdoptStaleForDrain,
     ReplaceIncompatibleRunner,
+    /// The Daemon ended before it saved the switch that started this runner: the session goes
+    /// back to what its row names.
+    EndUnsavedSwitch,
 }
 
 /// A build-stale runner still speaks the protocol, so its turn may drain; a
@@ -84,7 +87,11 @@ fn adopt_decision(
     build_current: bool,
     runner_current: bool,
     holds_live_work: bool,
+    unsaved_switch: bool,
 ) -> AdoptDecision {
+    if live && unsaved_switch {
+        return AdoptDecision::EndUnsavedSwitch;
+    }
     match (live, runner_current, build_current, holds_live_work) {
         (false, ..) => AdoptDecision::FreshSpawn,
         (true, false, ..) => AdoptDecision::ReplaceIncompatibleRunner,
@@ -186,12 +193,14 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
         tracing::warn!(target: "acp.supervisor", session = %id, %error, "resume: worker record unreadable, treating as absent");
         None
     });
-    let sandboxed = state
-        .instances
-        .read()
-        .await
-        .iter()
-        .any(|i| i.id == id && i.is_sandboxed());
+    let (sandboxed, names) = {
+        let instances = state.instances.read().await;
+        let row = instances.iter().find(|i| i.id == id);
+        (
+            row.is_some_and(Instance::is_sandboxed),
+            row.map(worker_registry::SwitchedFrom::of),
+        )
+    };
     let decision = record.as_ref().map_or(AdoptDecision::FreshSpawn, |r| {
         adopt_decision(
             worker_registry::is_record_live(r),
@@ -200,6 +209,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                 || crate::session::config::enforce_sandbox(sandboxed).is_err(),
             worker_registry::is_runner_current(r),
             target.holds_live_work,
+            r.switched_from.is_some() && r.switched_from == names,
         )
     });
     let kind = match decision {
@@ -325,6 +335,20 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                     old_runner_version = record.runner_version,
                     new_runner_version = worker_registry::RUNNER_VERSION,
                     "replacing incompatible structured view runner"
+                );
+                if worker_registry::terminate_record_and_wait(record, ())
+                    .await
+                    .is_err()
+                {
+                    return ResumeOutcome::Retry;
+                }
+            }
+            AdoptDecision::EndUnsavedSwitch => {
+                tracing::warn!(
+                    target: "acp.supervisor",
+                    session = %id,
+                    pid = record.pid,
+                    "a switch of agent or provider was cut off before it was saved; stopping its agent"
                 );
                 if worker_registry::terminate_record_and_wait(record, ())
                     .await
@@ -1076,10 +1100,66 @@ mod tests {
         ];
         for ((live, build, runner, holds_live_work), expected) in cases {
             assert_eq!(
-                adopt_decision(live, build, runner, holds_live_work),
+                adopt_decision(live, build, runner, holds_live_work, false),
                 expected,
                 "live={live} build={build} runner={runner} holds_live_work={holds_live_work}"
             );
+            let unsaved = adopt_decision(live, build, runner, holds_live_work, true);
+            let ends = if live { EndUnsavedSwitch } else { FreshSpawn };
+            assert_eq!(unsaved, ends, "live={live} build={build} runner={runner}");
+        }
+    }
+
+    /// A Daemon that ended before it saved a switch leaves its runner behind. The next one must
+    /// not take that runner for the agent and provider the row still names.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_runner_of_a_switch_that_was_not_saved_is_not_reattached() {
+        use super::super::test_fixtures::Tick;
+        use crate::acp::supervisor::test_support::HeldAttachRunner;
+        for (what, saved) in [
+            ("agent", false),
+            ("agent", true),
+            ("provider", false),
+            ("provider", true),
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let project = tempfile::tempdir().unwrap();
+            let id = "reconciler-unsaved-switch";
+            let mut row = structured_instance(id, project.path().to_str().unwrap());
+            row.agent_name = Some("claude".into());
+            row.agent_provider = Some("vertex".into());
+            let mut runner = HeldAttachRunner::ready(id, project.path(), 17, Some("default"));
+            runner.record.switched_from = Some(worker_registry::SwitchedFrom::of(&row));
+            runner.record.scope = worker_registry::ScopeOwnership::Unscoped;
+            worker_registry::save(&runner.record).unwrap();
+            match what {
+                _ if !saved => {}
+                "agent" => row.agent_name = Some("codex".into()),
+                _ => row.agent_provider = Some("api".into()),
+            }
+            let rows = vec![row];
+            crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+            let launcher = crate::server::test_support::succeeding_launcher();
+            let state =
+                crate::server::test_support::build_test_app_state_with_launcher(rows, launcher);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+            Tick::default().run(&state).await;
+
+            let running = state.acp_supervisor.running_identity(id);
+            let reattached = running.as_ref() == Some(&runner.identity);
+            assert_eq!(reattached, saved, "{what}, saved: {saved}");
+            assert!(
+                state.acp_supervisor.is_running(id).await,
+                "{what}, saved: {saved}"
+            );
+            assert_eq!(
+                worker_registry::is_record_executing(&runner.record),
+                saved,
+                "{what}, saved: {saved}"
+            );
+            state.acp_supervisor.detach_all().await;
         }
     }
 

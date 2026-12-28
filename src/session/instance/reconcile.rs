@@ -44,6 +44,7 @@ impl Instance {
         let preflight = self.terminal_destination_preflight;
         let prior = std::mem::replace(self, disk);
         self.inherit_runtime(prior, preserve_errors);
+        self.apply_switch_provider();
         // Only the pre-flight's own reload keeps it; an adoption into the canonical row must not.
         self.terminal_destination_preflight = preflight;
         if preflight {

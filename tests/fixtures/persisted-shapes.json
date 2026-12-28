@@ -1993,7 +1993,11 @@
       "socket_path": "string",
       "source_profile": "string",
       "started_at": "number",
-      "stored_acp_session_id": "string"
+      "stored_acp_session_id": "string",
+      "switched_from": {
+        "agent": "string",
+        "provider": "string"
+      }
     }
   }
 }

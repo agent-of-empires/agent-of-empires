@@ -53,6 +53,8 @@ pub(crate) use view::{
     HandoffRecovery,
 };
 pub(in crate::server::api) use worker::rate_limit_resume_probe;
+#[cfg(test)]
+pub(crate) use worker::switch_for_test;
 pub use worker::{
     get_option_catalog, list_acp_agents, restart_acp, shutdown_acp, spawn_acp, stop_acp_worker,
     switch_acp_agent, switch_acp_provider,
@@ -213,15 +215,6 @@ fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
         ),
     };
     (status, body).into_response()
-}
-
-/// Whether a launch error is a failed storage write rather than one of the
-/// typed refusals `launch_error_response` maps.
-fn is_store_write_failure(error: &anyhow::Error) -> bool {
-    !(error.is::<crate::session::StartBlocked>()
-        || error.is::<crate::session::SessionGone>()
-        || error.is::<crate::session::LifecycleReservationError>()
-        || error.is::<crate::session::NativeStoreUnavailable>())
 }
 
 /// A durable write failed after the worker had taken the change. Stop the worker

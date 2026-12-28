@@ -146,7 +146,7 @@ pub(crate) struct NativeSessionStore {
     state: Arc<AppState>,
     runtime: tokio::runtime::Handle,
     status_id: Option<String>,
-    launch_identity: Option<(String, String, u64, Option<String>)>,
+    launch_identity: Option<(String, String, u64, Vec<Option<String>>)>,
     local_resume_repair: bool,
 }
 
@@ -182,14 +182,25 @@ impl NativeSessionStore {
                     && row.launch_is_finalized(),
                 crate::session::LifecycleReservationError::Superseded
             );
-            store.launch_identity = Some((id, title, generation, provider));
+            store.launch_identity = Some((id, title, generation, vec![provider]));
             Ok((Arc::new(store), exclusion))
         })
         .await?
     }
 
+    /// The store of a launch that switches to `provider`. The row names it once the switch is
+    /// saved, and a restart after a crash still uses this store then.
+    pub(crate) fn switching_to(self: Arc<Self>, provider: &str) -> Arc<Self> {
+        let mut store = self;
+        let fresh = Arc::get_mut(&mut store).expect("a store just opened for this switch");
+        if let Some((.., providers)) = &mut fresh.launch_identity {
+            providers.push(Some(provider.to_owned()));
+        }
+        store
+    }
+
     fn validate_launch_identity(&self, rows: &[Instance]) -> Result<()> {
-        let Some((id, title, generation, provider)) = &self.launch_identity else {
+        let Some((id, title, generation, providers)) = &self.launch_identity else {
             return Ok(());
         };
         let row = rows
@@ -200,7 +211,7 @@ impl NativeSessionStore {
         anyhow::ensure!(
             &row.title == title
                 && row.lifecycle_generation == *generation
-                && &row.agent_provider == provider
+                && providers.contains(&row.agent_provider)
                 && row.is_structured()
                 && row.terminal_handoff.is_none()
                 && row.launch_is_finalized(),

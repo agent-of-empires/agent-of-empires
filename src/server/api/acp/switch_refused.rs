@@ -27,7 +27,7 @@ impl Left<'_> {
         match self {
             Self::On(_) => ("because", "switch again"),
             Self::MovedTo(..) => (
-                "but its agent did not start, because",
+                "but its agent is not running, because",
                 "restart the session",
             ),
         }
@@ -352,41 +352,35 @@ impl SwitchRefused {
     }
 
     /// The answer to a switch whose new agent, or whose agent on the new provider, did not
-    /// start.
-    pub(super) fn start_failed(id: &str, left: Left<'_>, error: &SupervisorError) -> Self {
+    /// start. The session keeps the one it had.
+    pub(super) fn start_failed(id: &str, what: &str, error: &SupervisorError) -> Self {
         use SupervisorError::*;
-        let why = match (error, left) {
-            (Blocked(blocked), _) => return Self::blocked(left, *blocked),
-            (SandboxRequired(required), _) => {
+        let left = Left::On(what);
+        let provider = what == "provider";
+        let why = match error {
+            Blocked(blocked) => return Self::blocked(left, *blocked),
+            SandboxRequired(required) => {
                 return Self::sandbox_policy(id, left, &(*required).into())
             }
-            (SessionGone(_) | UnknownSession(_), _) => return Self::gone(),
-            (NativeStoreUnavailable, _) => return Self::store_unavailable(id, left, error),
-            (RestartInProgress(_), Left::On(_)) => return Self::restarting(left),
-            (Acp(AcpError::RateLimited(_)), Left::On(_)) => {
+            SessionGone(_) | UnknownSession(_) => return Self::gone(),
+            NativeStoreUnavailable => return Self::store_unavailable(id, left, error),
+            RestartInProgress(_) => return Self::restarting(left),
+            Acp(AcpError::RateLimited(_)) => {
                 "because the new one has reached its usage limit. Switch again once the limit \
                  resets."
             }
-            (Acp(AcpError::RateLimited(_)), Left::MovedTo(..)) => {
-                "but its agent has reached the usage limit there. Restart the session once the \
-                 limit resets, or switch to another provider."
-            }
-            (CapacityFull { .. }, Left::On(_)) => {
+            CapacityFull { .. } => {
                 "because too many agents are running. Stop another session, then switch again."
             }
-            (CapacityFull { .. }, Left::MovedTo(..)) => {
-                "but its agent did not start, because too many agents are running. Stop another \
-                 session, then restart this one."
+            Acp(AcpError::AuthRequired(_)) if provider => {
+                "because its agent has no login on the new one. Set the provider's credentials \
+                 where the Daemon runs, then switch again."
             }
-            (Acp(AcpError::AuthRequired(_)), Left::On(_)) => {
+            Acp(AcpError::AuthRequired(_)) => {
                 "because the new one is not signed in. Sign in to it, then switch again."
             }
-            (Acp(AcpError::AuthRequired(_)), Left::MovedTo(..)) => {
-                "but its agent has no login there. Set the provider's credentials where the \
-                 Daemon runs, then restart the session, or switch to another provider."
-            }
-            (_, Left::On(_)) => "because the new one could not start.",
-            (_, Left::MovedTo(..)) => "but its agent could not start.",
+            _ if provider => "because its agent could not start on the new one.",
+            _ => "because the new one could not start.",
         };
         let code = match error {
             Acp(AcpError::RateLimited(_)) => crate::server::api::sessions::AGENT_RATE_LIMITED,
@@ -404,9 +398,9 @@ impl SwitchRefused {
         };
         // A cause that names the id is about AoE's own files, such as an unreadable worker record.
         let Some(detail) = detail.filter(|detail| !detail.contains(id)) else {
-            let step = match left {
-                Left::On(_) => "start the new one",
-                Left::MovedTo(..) => "start its agent",
+            let step = match provider {
+                true => "start its agent on the new one",
+                false => "start the new one",
             };
             return Self::failed(id, left, status, code, step, error);
         };
@@ -436,6 +430,10 @@ mod tests {
                 "The session stays on its current agent, ",
             ),
             (
+                Left::On("provider"),
+                "The session stays on its current provider, ",
+            ),
+            (
                 Left::MovedTo("provider", "vertex"),
                 "The session is now on vertex, but ",
             ),
@@ -456,25 +454,25 @@ mod tests {
                 messages.push(message(SwitchRefused::unfinished(ID, left, &error)).await);
             }
             use SupervisorError::*;
-            for error in [
-                AlreadyRunning(ID.into()),
-                RestartInProgress(ID.into()),
-                SpawnCancelled(ID.into()),
-                PurgeInProgress(ID.into()),
-                TeardownPending(ID.into()),
-                EventStoreUnavailable(ID.into()),
-                NativeStoreUnavailable,
-                CapacityFull {
-                    current: 1,
-                    limit: 1,
-                },
-                Acp(AcpError::Spawn("no such binary".into())),
-                Acp(AcpError::AuthRequired("log in first".into())),
-                Acp(AcpError::Spawn(format!("unreadable, run recover {ID}"))),
-            ] {
-                messages.push(message(SwitchRefused::start_failed(ID, left, &error)).await);
-            }
             if let Left::On(what) = left {
+                for error in [
+                    AlreadyRunning(ID.into()),
+                    RestartInProgress(ID.into()),
+                    SpawnCancelled(ID.into()),
+                    PurgeInProgress(ID.into()),
+                    TeardownPending(ID.into()),
+                    EventStoreUnavailable(ID.into()),
+                    NativeStoreUnavailable,
+                    CapacityFull {
+                        current: 1,
+                        limit: 1,
+                    },
+                    Acp(AcpError::Spawn("no such binary".into())),
+                    Acp(AcpError::AuthRequired("log in first".into())),
+                    Acp(AcpError::Spawn(format!("unreadable, run recover {ID}"))),
+                ] {
+                    messages.push(message(SwitchRefused::start_failed(ID, what, &error)).await);
+                }
                 for refused in [
                     ResumeRefused::StillStopping(TeardownPending(ID.into())),
                     ResumeRefused::StillStopping(Acp(AcpError::Spawn(ID.into()))),
