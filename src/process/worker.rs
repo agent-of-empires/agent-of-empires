@@ -230,8 +230,9 @@ pub fn kill_own_process_group_if_leader(_own_pid: u32) -> bool {
     false
 }
 
-/// SIGTERM the worker's group, then SIGKILL it only if it is still alive after
-/// `grace`: the id of a group that is gone may be reused. See #1921.
+/// SIGTERM the worker's group, then SIGKILL it once it looks empty or `grace` ends.
+/// An empty scan can miss a member forked while it ran, so the SIGKILL is always sent.
+/// See #1921.
 #[cfg(unix)]
 pub async fn reap_group_escalating(pid: u32, grace: std::time::Duration) {
     terminate_process_group(pid);
@@ -243,9 +244,8 @@ pub async fn reap_group_escalating(pid: u32, grace: std::time::Duration) {
             tokio::time::sleep(crate::process::WAIT_POLL_INTERVAL).await;
         }
     };
-    if tokio::time::timeout(grace, exited).await.is_err() {
-        kill_process_group(pid);
-    }
+    let _ = tokio::time::timeout(grace, exited).await;
+    kill_process_group(pid);
 }
 
 /// Defense-in-depth check on a worker id before it is interpolated into
