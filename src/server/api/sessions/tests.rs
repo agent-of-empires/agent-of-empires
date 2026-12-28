@@ -5197,9 +5197,12 @@ async fn create_forks_a_conversation_two_profiles_record_from_either() {
     for (profile, dir) in [("work", "/a"), ("test", "/b"), ("other", "/c")] {
         save_claude_folder_profile(profile, dir, serde_json::json!({}));
     }
-    let mut own = fork_parent_in_work();
-    (own.id, own.source_profile) = ("own".into(), "test".into());
-    let state = state_in_work(vec![fork_parent_in_work(), own]).await;
+    let mut rows = vec![fork_parent_in_work(), fork_parent_in_work()];
+    (rows[1].id, rows[1].source_profile) = ("own".into(), "test".into());
+    for row in &mut rows {
+        row.mcp_toggles = [(row.source_profile.clone(), false)].into();
+    }
+    let state = state_in_work(rows).await;
     let project = tempfile::tempdir().unwrap();
     for (profile, want) in [
         ("work", StatusCode::CREATED),
@@ -5212,6 +5215,11 @@ async fn create_forks_a_conversation_two_profiles_record_from_either() {
         });
         let (status, _, body) = post_create_raw(&state, request).await;
         assert_eq!(status, want, "{profile}: {body}");
+        if want == StatusCode::CREATED {
+            let rows = state.instances.read().await;
+            let fork = rows.iter().find(|row| body["id"] == *row.id).unwrap();
+            assert!(fork.mcp_toggles.contains_key(profile), "{profile}");
+        }
     }
 }
 

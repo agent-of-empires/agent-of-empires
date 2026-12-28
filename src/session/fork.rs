@@ -1048,8 +1048,7 @@ mod tests {
         ]);
     }
 
-    /// A linked worktree of a repository whose `.git` is a link reads its config from the git
-    /// directory, and so does a checkout still to be created.
+    /// Where `.git` is a link, a checkout still to be created reads its config from the git directory.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]

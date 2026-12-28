@@ -2228,7 +2228,8 @@ pub(crate) async fn create_session_with(
             // A host fork reads the host's copy, so sandboxed rows of the conversation don't count.
             fork_parents = rows;
             fork_parents.retain(|row| sandbox || !row.is_sandboxed());
-            fork_parents.sort_by(|a, b| a.id.cmp(&b.id));
+            let own = crate::session::config::effective_profile(validation_profile);
+            fork_parents.sort_by_key(|row| (row.effective_profile() != own, row.id.clone()));
         }
     }
 
