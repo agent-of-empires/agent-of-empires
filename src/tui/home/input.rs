@@ -5206,6 +5206,14 @@ impl HomeView {
             modifiers |= KeyModifiers::SHIFT;
         }
         let key = KeyEvent::new(chord.code, modifiers);
+        // Strict mode keeps a bare lowercase letter for typing: the guard at the end
+        // of the key dispatch opens the compose dialog for it.
+        if self.strict_hotkeys
+            && modifiers == KeyModifiers::NONE
+            && matches!(chord.code, KeyCode::Char(c) if c.is_ascii_lowercase())
+        {
+            return false;
+        }
         // `App` probes Quit with modifiers stripped and consumes the key before Home
         // sees it, so Alt or Ctrl on Quit's key does not make it reachable.
         if bindings::is_bound(

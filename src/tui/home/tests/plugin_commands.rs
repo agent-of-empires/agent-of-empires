@@ -418,6 +418,26 @@ fn a_long_link_label_keeps_its_tail_in_the_picker_detail() {
 
 #[test]
 #[serial]
+fn strict_mode_keeps_a_bare_lowercase_letter_for_typing() {
+    let mut env = create_test_env_with_sessions(1);
+    env.view.strict_hotkeys = true;
+    let seam = std::sync::Arc::new(InvokeSeam::new(true));
+    env.view.plugin_ui.invoke_seam = Some(seam.clone());
+    env.view
+        .plugin_ui
+        .commands
+        .push(command("plugin.acme.desks.open", "Open desks", Some("x")));
+
+    // `x` is not a strict binding, so the letter reaches the typing guard.
+    env.view.handle_key(key(KeyCode::Char('x')), None);
+
+    assert!(seam.calls().is_empty());
+    // No live session, so the guard stashes the letter for the next compose.
+    assert_eq!(env.view.pending_paste.as_deref(), Some("x"));
+}
+
+#[test]
+#[serial]
 fn a_keybind_opens_a_single_resolved_link() {
     let mut env = create_test_env_with_sessions(1);
     let selected = env.view.selected_session.clone().expect("session selected");
