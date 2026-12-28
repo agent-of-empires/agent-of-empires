@@ -287,19 +287,13 @@ pub fn dismiss(updates: &[PendingUpdate]) -> anyhow::Result<()> {
 }
 
 /// The line a CLI command appends after its output, like the AoE update notice.
-pub fn update_notice() -> Option<String> {
-    notice(&pending())
-}
-
-fn notice(pending: &[PendingUpdate]) -> Option<String> {
+/// `how` names where to act, which depends on the Daemon the command used.
+pub fn notice(pending: &[PendingUpdate], how: &str) -> Option<String> {
     if pending.is_empty() {
         return None;
     }
     let ids: Vec<&str> = pending.iter().map(|u| u.id.as_str()).collect();
-    Some(format!(
-        "\n💡 Plugin updates: {} (run: aoe plugin outdated)\n",
-        ids.join(", ")
-    ))
+    Some(format!("\n💡 Plugin updates: {} ({how})\n", ids.join(", ")))
 }
 
 impl Entry {
@@ -662,7 +656,7 @@ mod tests {
         ]);
         let pending = announce(statuses, &dismissed);
         assert_eq!(
-            notice(&pending).unwrap(),
+            notice(&pending, "run: aoe plugin outdated").unwrap(),
             "\n💡 Plugin updates: newer (run: aoe plugin outdated)\n"
         );
     }

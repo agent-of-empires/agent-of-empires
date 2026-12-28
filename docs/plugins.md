@@ -289,7 +289,7 @@ remains disabled and does not need repair.
 `aoe plugin list` and `aoe plugin info <id>` show each plugin's validation (`builtin`, `featured`, `community`, `local`, or `dev`) and whether it is granted.
 
 The Daemon checks installed plugins every 24 hours and announces new versions in
-the terminal app, the dashboard and after `aoe list` and `aoe status`, unless
+the terminal app, the dashboard and after `aoe list` and `aoe status` (from the Daemon that command reads), unless
 `updates.update_check_mode` is `off`. A read-only
 Daemon runs no scheduled check. Dismissing hides a version; nothing installs.
 While a check is talking to GitHub, another plugin operation can be refused with

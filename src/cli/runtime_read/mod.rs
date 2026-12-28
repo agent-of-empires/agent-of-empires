@@ -291,6 +291,36 @@ async fn bounded_notice(
     tokio::time::timeout(budget, notice).await.ok().flatten()
 }
 
+/// The plugin notice of the Daemon this command read, not of this machine's files.
+async fn plugin_notice(source: &ReadRequestSource) -> Option<String> {
+    use crate::daemon::{DaemonEndpoint, Source};
+
+    let url = source.explicit_url.as_deref().or_else(|| {
+        let url = source.env_url.as_deref()?.to_str()?.trim();
+        // A `?token=` in the environment URL is dropped, as the read does.
+        url.split('?').next().filter(|url| !url.is_empty())
+    });
+    let (endpoint, how) = match url {
+        // `aoe plugin outdated` checks this machine, so it is not named here.
+        Some(url) => {
+            let token = source.token.as_deref().and_then(|token| token.to_str());
+            let token = token.map(str::trim).filter(|token| !token.is_empty());
+            let url = url.trim_end_matches('/').to_string();
+            (
+                DaemonEndpoint::new(url, token.map(String::from), Source::Env),
+                "review in that Daemon's dashboard",
+            )
+        }
+        None => (
+            crate::acp::client::locate_daemon().await.ok()?,
+            "run: aoe plugin outdated",
+        ),
+    };
+    let client = crate::acp::client::HttpClient::new(endpoint).ok()?;
+    let pending = client.pending_plugin_updates().await.ok()?;
+    crate::plugin::update_check::notice(&pending, how)
+}
+
 async fn finish(
     result: Result<render::Projection, ReadFailure>,
     source: &ReadRequestSource,
@@ -298,12 +328,10 @@ async fn finish(
     match result {
         Ok(projection) => {
             let notice = if projection.session_table {
-                let core =
-                    bounded_notice(UPDATE_NOTICE_BUDGET, crate::update::update_notice()).await;
-                // The plugin cache describes this machine, not a remote Daemon's.
-                let plugins = (source.explicit_url.is_none() && !source.env_url_is_set())
-                    .then(crate::plugin::update_check::update_notice)
-                    .flatten();
+                let (core, plugins) = tokio::join!(
+                    bounded_notice(UPDATE_NOTICE_BUDGET, crate::update::update_notice()),
+                    bounded_notice(UPDATE_NOTICE_BUDGET, plugin_notice(source)),
+                );
                 (core.is_some() || plugins.is_some())
                     .then(|| core.into_iter().chain(plugins).collect::<String>())
             } else {
@@ -1131,5 +1159,44 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod plugin_notice_tests {
+    use super::*;
+
+    async fn serve(app: axum::Router) -> ReadRequestSource {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        ReadRequestSource {
+            explicit_url: Some(format!("http://{address}")),
+            env_url: None,
+            token: None,
+            explicit_profile: None,
+            env_profile: None,
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_plugin_notice_comes_from_the_selected_daemon() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let cached = axum::routing::get(|| async {
+            axum::Json(serde_json::json!({
+                "pending": [{"id": "acme.kit", "source": "gh:acme/kit", "version": "2.0.0"}]
+            }))
+        });
+        let remote = serve(axum::Router::new().route("/api/plugins/updates/cached", cached)).await;
+        assert_eq!(
+            plugin_notice(&remote).await.as_deref(),
+            Some("\n💡 Plugin updates: acme.kit (review in that Daemon's dashboard)\n")
+        );
+
+        let state = crate::server::test_support::build_test_app_state_cityhall(Vec::new());
+        let cityhall = serve(crate::server::test_support::build_router_for_test(state)).await;
+        assert_eq!(plugin_notice(&cityhall).await, None);
     }
 }
