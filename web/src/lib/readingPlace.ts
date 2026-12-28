@@ -5,7 +5,7 @@ import { firstReaching } from "./toolAnchor";
 /** The spot at the viewport's top edge, in terms that survive a rewrap and a rebuilt view. */
 export interface ReadingPlace {
   message: string;
-  /** The tool card at that spot. In a group that is closed again it is gone, and the text below stands in for it. */
+  /** The tool card at that spot. In a group that is closed again it is gone, and the nearest text stands in for it. */
   tool?: string;
   /** Which text part of the message, and which of its blocks; -1 for the message as a whole. */
   part: number;
@@ -56,12 +56,17 @@ export function readingPlaceDelta(viewport: HTMLElement, place: ReadingPlace): n
   if (!message) return null;
   const { top } = viewport.getBoundingClientRect();
   const topOf = (el: Element) => el.getBoundingClientRect().top - top;
-  const card = place.tool && blocksOf(message).find((el) => el.getAttribute("data-tool-id") === place.tool);
+  const blocks = blocksOf(message);
+  const card = place.tool && blocks.find((el) => el.getAttribute("data-tool-id") === place.tool);
   const part = partsOf(message)[place.part];
   const text = part && blocksOf(part)[place.block];
-  const el = card || text || (place.tool || place.part >= 0 ? null : message);
+  if (place.tool && !card) {
+    if (text) return topOf(text);
+    const above = blocks.filter((el) => !el.matches(CARD)).at(-1);
+    return above ? above.getBoundingClientRect().bottom - top : topOf(message);
+  }
+  const el = card || text || (place.part < 0 ? message : null);
   if (!el) return null;
-  if (place.tool && !card) return topOf(el);
   // In a summary that is folded again the block has no place of its own, so the summary stands in for it.
   if (el.closest("details:not([open])")) return topOf(message);
   const into = viewport.clientWidth === place.width ? place.offset : place.ratio * el.getBoundingClientRect().height;

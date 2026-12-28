@@ -234,21 +234,24 @@ test("a turn keeps the list item being read, and goes to a summary that is folde
   await expect(summary).toBeInViewport();
 });
 
-for (const reading of ["the text after it", "its last card"])
-  test(`a turn that closes a group of tool cards goes to the text after it for a reader at ${reading}`, async ({
-    page,
-  }) => {
+for (const [reading, kept] of [
+  ["the text after it", "Step 1."],
+  ["its last card", "Step 1."],
+  ["its last card, with no text after it", "4 actions"],
+] as const)
+  test(`a turn that closes a group of tool cards shows ${kept} to a reader at ${reading}`, async ({ page }) => {
     const tools = ["t1", "t2", "t3", "t4"].flatMap((id) => [
       toolCallStarted({ id, name: `Look up ${id}`, kind: "read", args_preview: "{}" }),
       { ToolCallCompleted: { tool_call_id: id, is_error: false, content: "" } },
     ]);
-    const answer = [agentMessageChunk("Before."), ...tools, agentMessageChunk(paragraphs("Step", 1, 12))];
+    const next = kept === "Step 1." ? [] : [stopped(), prompt(10)];
+    const answer = [agentMessageChunk("Before."), ...tools, ...next, agentMessageChunk(paragraphs("Step", 1, 12))];
     await openConversation(page, [prompt(9), ...answer, stopped()], "Step 12.");
     const cards = page.locator("[data-tool-id]");
     await page.getByText("4 actions").evaluate((el: HTMLElement) => el.click());
     await expect(cards).toHaveCount(4);
-    await readAt(page, reading === "its last card" ? cards.last() : "Step 1.");
+    await readAt(page, reading === "the text after it" ? "Step 1." : cards.last());
     await page.setViewportSize({ width: 844, height: 390 });
     await expect(cards).toHaveCount(0);
-    await expect(page.getByText("Step 1.")).toBeInViewport();
+    await expect(page.getByText(kept)).toBeInViewport();
   });
