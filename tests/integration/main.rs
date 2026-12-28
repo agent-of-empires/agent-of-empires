@@ -73,6 +73,8 @@ mod acp_silent_orphan;
 #[cfg(unix)]
 mod acp_proxy_launch;
 #[cfg(debug_assertions)]
+mod acp_proxy_sign_in;
+#[cfg(debug_assertions)]
 mod acp_runner_control;
 mod acp_runner_orphan;
 mod agent_lifecycle_cli;
