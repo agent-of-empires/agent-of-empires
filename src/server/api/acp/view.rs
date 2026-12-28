@@ -495,6 +495,10 @@ async fn deferred_enable_request(
     // The container may have corrected the workdir that locates the transcript.
     if sandbox_info.is_some() {
         instance.sandbox_info.clone_from(&sandbox_info);
+        // A model or effort may have been picked while a hook had the locks.
+        let live = find_instance(state, session_id).await?;
+        instance.agent_model = live.agent_model;
+        instance.acp_effort = live.acp_effort;
     }
     let resume_sid = selected_conversation
         .as_ref()

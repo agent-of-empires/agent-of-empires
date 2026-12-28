@@ -1361,6 +1361,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         })
     }
 
+    /// Whether a requested spawn, switch or restart is under way, also before it holds a lease.
+    pub fn launch_requested(&self, session_id: &str) -> bool {
+        let requested = {
+            let requests = lock_recover(&self.spawn_requests);
+            requests.pending.contains_key(session_id) || requests.switches.contains_key(session_id)
+        };
+        requested || self.restart_in_progress(session_id)
+    }
+
     pub fn restart_in_progress(&self, session_id: &str) -> bool {
         lock_recover(&self.restart_requests).contains_key(session_id)
     }

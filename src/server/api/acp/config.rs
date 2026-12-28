@@ -172,13 +172,15 @@ async fn config_option(
 
 /// Whether the session has no worker, not even one starting, and its next one
 /// starts with the stored picks. A runner that a previous Daemon left is
-/// attached as it is, and an unfinished create overwrites the row.
+/// attached as it is, an unfinished create overwrites the row, and a requested
+/// launch may have read the picks before a hook of its own.
 async fn next_worker_takes_picks(state: &Arc<AppState>, id: &str) -> bool {
     super::super::find_instance(state, id)
         .await
         .is_some_and(|i| i.is_structured() && i.launch_is_finalized())
         && state.acp_supervisor.worker_state(id).await == crate::daemon::AcpWorkerState::Absent
         && !state.acp_supervisor.has_unstopped_worker(id)
+        && !state.acp_supervisor.launch_requested(id)
 }
 
 /// The refusal for a model that the next worker would replace with the pinned one.
@@ -203,10 +205,6 @@ async fn show_pick(state: &Arc<AppState>, id: &str, config_id: &str, value: &str
     let supervisor = &state.acp_supervisor;
     // An event that lands in between is folded on the next try.
     for _ in 0..5 {
-        // A worker that starts lists the pick itself.
-        if supervisor.worker_state(id).await != crate::daemon::AcpWorkerState::Absent {
-            return true;
-        }
         let Some(seq) = supervisor.settled_seq(id) else {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             continue;
@@ -667,8 +665,8 @@ mod tests {
         }
     }
 
-    /// A pick that the next worker would not use is an error, and saving one
-    /// that fails starts no worker.
+    /// A pick that the next worker would not use is an error, also while a
+    /// requested launch may have read the old one. A failed save starts none.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_stopped_session_refuses_a_pinned_model_and_reports_a_failed_save() {
@@ -685,6 +683,11 @@ mod tests {
         std::fs::write(path, config).unwrap();
         assert_eq!(pick(&state, "model", "other").await, StatusCode::CONFLICT);
         assert_eq!(state.instances.read().await[0].agent_model, None);
+
+        let id = state.instances.read().await[0].id.clone();
+        let launch = state.acp_supervisor.begin_spawn_request(&id);
+        assert_eq!(pick(&state, "model", "pinned").await, StatusCode::NOT_FOUND);
+        drop(launch);
         assert_eq!(pick(&state, "model", "pinned").await, StatusCode::ACCEPTED);
     }
 
