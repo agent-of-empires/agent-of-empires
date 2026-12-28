@@ -218,6 +218,16 @@ pub enum SupervisorError {
     EventStoreUnavailable(String),
 }
 
+impl SupervisorError {
+    /// See [`AcpError::startup_cause`].
+    pub fn startup_cause(&self) -> Option<crate::acp::state::StartupCause> {
+        match self {
+            Self::Acp(error) => error.startup_cause(),
+            _ => None,
+        }
+    }
+}
+
 /// What the caller does with prompt text after it was published.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptDisposition {
@@ -1028,6 +1038,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         handle.client.native_store.clone()
     }
 
+    /// Whether the running worker's proxy claims `rate_limit` and has not lost it.
+    pub async fn proxy_handles_rate_limit(&self, session_id: &str) -> bool {
+        let workers = self.workers.lock().await;
+        workers.get(session_id).is_some_and(|handle| {
+            lock_recover(&self.lifecycle).is_running(session_id)
+                && handle.client.handles_rate_limit()
+        })
+    }
+
     /// Whether this daemon holds the session's lease in any phase, including stopping.
     pub async fn is_owned(&self, session_id: &str) -> bool {
         lock_recover(&self.lifecycle).is_owned(session_id)
@@ -1078,6 +1097,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             session_id: session_id.to_string(),
             requests: Arc::clone(&self.spawn_requests),
         })
+    }
+
+    /// Whether a switch of this session is under way, which decides what runs next.
+    pub fn is_switching(&self, session_id: &str) -> bool {
+        lock_recover(&self.spawn_requests)
+            .switches
+            .contains_key(session_id)
     }
 
     /// Fence replacement admission and cancel every spawn that has not yet

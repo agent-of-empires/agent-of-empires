@@ -57,6 +57,89 @@ async fn settle_deferred_release<F>(
     }
 }
 
+/// Stops a session again that was `stopped` until a failed operation resumed it at
+/// `generation`, unless something else has the session since. Retried until it is stored.
+pub(crate) async fn put_stop_back(
+    state: &Arc<AppState>,
+    stopped: Instance,
+    generation: u64,
+    intent: Option<crate::process::worker_registry::StopIntent>,
+) {
+    let id = stopped.id.clone();
+    let attempt = {
+        let (state, stopped) = (state.clone(), Arc::new(stopped));
+        move || {
+            let (state, stopped, intent) = (state.clone(), stopped.clone(), intent.clone());
+            async move {
+                use crate::daemon::AcpWorkerState::{Resuming, Running};
+                let exclusion = match super::acp_sandbox::LaunchExclusion::acquire(
+                    state.clone(),
+                    &stopped.id,
+                    true,
+                )
+                .await
+                {
+                    Ok(exclusion) => exclusion,
+                    // Deleted meanwhile.
+                    Err(_) => return Ok(Ok(())),
+                };
+                let worker = state.acp_supervisor.worker_state(&stopped.id).await;
+                if matches!(worker, Running | Resuming) {
+                    return Ok(Ok(()));
+                }
+                if let Some(row) = state
+                    .instances
+                    .write()
+                    .await
+                    .iter_mut()
+                    .find(|row| row.id == stopped.id)
+                {
+                    // Holds the reconciler off even when the write below fails.
+                    stop_again(row, &stopped, generation);
+                }
+                tokio::task::spawn_blocking(move || {
+                    let _exclusion = exclusion;
+                    let storage = Storage::open(&stopped.source_profile, state.file_watch.clone())?;
+                    NativeSessionStore::with_storage(state, storage, None).settle_lifecycle_row(
+                        &stopped.id,
+                        None,
+                        |row| {
+                            if !stop_again(row, &stopped, generation) {
+                                tracing::warn!(target: "session.lifecycle", session = %stopped.id, "the session changed meanwhile, its stop is not put back");
+                            } else if let Some(intent) = &intent {
+                                crate::process::worker_registry::restore_stop(&stopped.id, intent)?;
+                            }
+                            Ok(false)
+                        },
+                    )
+                })
+                .await
+            }
+        }
+    };
+    if matches!(attempt().await, Ok(Ok(()))) {
+        return;
+    }
+    tracing::warn!(target: "session.lifecycle", session = %id, "could not store the stop of a session again, retrying");
+    let work = state.runtime.work.clone();
+    let shutdown = work.shutdown.clone();
+    work.spawn("session stop", async move {
+        settle_deferred_release(true, &shutdown, attempt).await;
+    });
+}
+
+fn stop_again(row: &mut Instance, stopped: &Instance, generation: u64) -> bool {
+    let unchanged = row.lifecycle_generation == generation
+        && row.lifecycle_reservation.is_none()
+        && row.terminal_handoff.is_none();
+    if unchanged {
+        row.status = stopped.status;
+        row.idle_dormant_since = stopped.idle_dormant_since;
+        row.set_idle_entry(stopped.idle_entered_at);
+    }
+    unchanged
+}
+
 // The caller retains namespace and operation exclusion on a blocking worker.
 pub(crate) struct NativeSessionStore {
     storage: Storage,
@@ -64,6 +147,7 @@ pub(crate) struct NativeSessionStore {
     runtime: tokio::runtime::Handle,
     status_id: Option<String>,
     launch_identity: Option<(String, String, u64, Option<String>)>,
+    local_resume_repair: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -126,7 +210,7 @@ impl NativeSessionStore {
     }
 
     fn check_source(&self) -> Result<()> {
-        ensure_healthy(&self.state)?;
+        self.check_write_health()?;
         if let Some((id, _, _, _)) = &self.launch_identity {
             let rows = self.state.instances.blocking_read();
             self.validate_launch_identity(&rows)?;
@@ -148,7 +232,24 @@ impl NativeSessionStore {
         profile: &str,
         status_id: Option<String>,
     ) -> Result<Self> {
-        ensure_healthy(&state)?;
+        Self::open_with_health_scope(state, profile, status_id, false)
+    }
+
+    pub(crate) fn open_for_resume_target(
+        state: Arc<AppState>,
+        profile: &str,
+        local_peer: bool,
+    ) -> Result<Self> {
+        Self::open_with_health_scope(state, profile, None, local_peer)
+    }
+
+    fn open_with_health_scope(
+        state: Arc<AppState>,
+        profile: &str,
+        status_id: Option<String>,
+        local_resume_repair: bool,
+    ) -> Result<Self> {
+        ensure_profile_health(&state, local_resume_repair.then_some(profile))?;
         let storage = match Storage::open(profile, state.file_watch.clone()) {
             Ok(storage) => storage,
             Err(error) => {
@@ -157,7 +258,15 @@ impl NativeSessionStore {
                 return Err(error);
             }
         };
-        Ok(Self::with_storage(state, storage, status_id))
+        let mut store = Self::with_storage(state, storage, status_id);
+        store.local_resume_repair = local_resume_repair;
+        store.check_write_health()?;
+        Ok(store)
+    }
+
+    fn check_write_health(&self) -> Result<()> {
+        let repair = self.local_resume_repair && !self.storage.has_data_file_aliases();
+        ensure_profile_health(&self.state, repair.then(|| self.storage.profile()))
     }
 
     pub(crate) fn from_bound_storage(
@@ -176,6 +285,7 @@ impl NativeSessionStore {
             runtime: tokio::runtime::Handle::current(),
             status_id,
             launch_identity: None,
+            local_resume_repair: false,
         }
     }
 
@@ -435,7 +545,7 @@ impl NativeSessionStore {
             .block_on(self.state.session_service.disk_reload_guard());
         let transition = self.storage.acquire_write_transition();
         let publication = self.state.publication.blocking_write();
-        ensure_healthy(&self.state)?;
+        self.check_write_health()?;
         let transition = match transition {
             Ok(transition) => transition,
             Err(error) => {
@@ -443,6 +553,15 @@ impl NativeSessionStore {
                 return Err(error);
             }
         };
+        if self.local_resume_repair
+            && *self.state.canonical_health.blocking_read() != crate::daemon::RuntimeHealth::Healthy
+        {
+            self.storage
+                .verify_exclusive_profile_data()
+                .context(NativeStoreUnavailable)?;
+            super::reload::load_profile_details(self.storage.profile())
+                .context(NativeStoreUnavailable)?;
+        }
         let mut rejected = false;
         let mut staged = false;
         let mut commit = || {
@@ -995,11 +1114,33 @@ impl SessionStore for NativeSessionStore {
 }
 
 fn ensure_healthy(state: &AppState) -> Result<()> {
-    anyhow::ensure!(
-        *state.canonical_health.blocking_read() == crate::daemon::RuntimeHealth::Healthy,
-        NativeStoreUnavailable
-    );
-    Ok(())
+    ensure_profile_health(state, None)
+}
+
+fn ensure_profile_health(state: &AppState, repair: Option<&str>) -> Result<()> {
+    use crate::daemon::{ReloadFailureCode, RuntimeHealth};
+
+    match &*state.canonical_health.blocking_read() {
+        RuntimeHealth::Healthy => Ok(()),
+        RuntimeHealth::Degraded {
+            code: ReloadFailureCode::ProfileData,
+            profiles,
+        } if !profiles.is_empty()
+            && repair.is_some_and(|profile| !profiles.iter().any(|failed| failed == profile)) =>
+        {
+            anyhow::ensure!(
+                state
+                    .canonical_metadata
+                    .blocking_read()
+                    .profiles
+                    .iter()
+                    .any(|entry| Some(entry.name.as_str()) == repair),
+                NativeStoreUnavailable
+            );
+            Ok(())
+        }
+        _ => Err(NativeStoreUnavailable.into()),
+    }
 }
 
 fn mark_profile_failure(
@@ -1008,7 +1149,7 @@ fn mark_profile_failure(
     error: &anyhow::Error,
     _publication: &tokio::sync::RwLockWriteGuard<'_, ()>,
 ) {
-    tracing::warn!(target: "server.session_store", profile, %error, "session store unavailable");
+    tracing::warn!(target: "server.session_store", profile, error = %format_args!("{error:#}"), "session store unavailable");
     *state.canonical_health.blocking_write() = crate::daemon::RuntimeHealth::Degraded {
         code: crate::daemon::ReloadFailureCode::ProfileData,
         profiles: vec![profile.to_owned()],
@@ -1025,7 +1166,7 @@ fn mark_checkpoint_failure(
     if let Some(failure) = error
         .downcast_ref::<crate::migrations::v027_isolate_sandbox_stores::SandboxCheckpointFailure>(
     ) {
-        tracing::warn!(target: "server.session_store", %error, "sandbox registry unavailable");
+        tracing::warn!(target: "server.session_store", error = %format_args!("{error:#}"), "sandbox registry unavailable");
         *state.canonical_health.blocking_write() = crate::daemon::RuntimeHealth::Degraded {
             code: if failure.profile.is_some() {
                 crate::daemon::ReloadFailureCode::ProfileData

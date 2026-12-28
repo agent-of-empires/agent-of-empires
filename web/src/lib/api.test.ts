@@ -873,6 +873,14 @@ describe("request shapes", () => {
       vi.fn(async () => json({ error: "start_failed", message }, 500)),
     );
     await expect(call()).rejects.toThrow(message);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("<html>Bad gateway</html>", { status: 502 })),
+    );
+    await expect(call()).rejects.toThrow("did not say what became of the switch (HTTP 502)");
+    offline();
+    vi.stubGlobal("fetch", fetchSpy);
+    await expect(call()).rejects.toThrow("may or may not have happened");
   });
 
   it.each(requestCases)("%s", async (route, call, { body, respond, result } = {}) => {
@@ -1557,6 +1565,26 @@ describe("createSession errors", () => {
     const result = await api.reviewCreationTrust({ path: "/repo" });
     expect(result).toEqual({ ok: false, error: "Invalid creation trust review" });
     expect(JSON.stringify(result)).not.toContain(secret);
+  });
+
+  it("preserves the failed image-pull stage from the Daemon", async () => {
+    const message = "Couldn't download the sandbox image: no network connection.";
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: "sandbox_image_update_failed",
+          message,
+          stage: "pulling_image",
+          reference: "creation-ref",
+        }),
+        { status: 400 },
+      ),
+    );
+    expect(await api.createSession(body)).toEqual({
+      ok: false,
+      error: message,
+      failure: { code: "sandbox_image_update_failed", message, stage: "pulling_image", reference: "creation-ref" },
+    });
   });
 
   it("maps plain JSON, text, and network errors", async () => {

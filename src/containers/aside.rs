@@ -84,28 +84,27 @@ pub(crate) fn plainly(text: &'static str) -> impl FnOnce(DockerError) -> DockerE
 
 pub(crate) const NOT_STOPPED: &str =
     "AoE could not stop the old sandbox container, so it kept it and did not start a new one. \
-     Try again. If it fails again, check that the container runtime is running";
+     Run `aoe logs` for the cause";
 
 const NOT_SET_ASIDE: &str =
     "AoE could not set the old sandbox container aside, so it kept it and did not start a new \
-     one. Try again. If it fails again, check that the container runtime is running";
+     one. Run `aoe logs` for the cause";
 
 const NOT_NAMED_BACK: &str =
     "AoE could not give the session's old sandbox container its name back. The container and \
-     its files are kept. Try again. If it fails again, check that the container runtime is \
-     running";
+     its files are kept. Run `aoe logs` for the cause";
 
 const NOT_CREATED: &str =
     "The new sandbox container could not be started. AoE kept the old container and its files. \
-     Check the sandbox image and settings, then try again";
+     Run `aoe logs` for the cause";
 
 const STOPPED_AT_ONCE: &str =
     "The new sandbox container stopped right after it started. AoE kept the old container and \
-     its files. Check the sandbox image and settings, then try again";
+     its files. Run `aoe logs` for what to do";
 
 const NOT_CHECKED: &str =
     "AoE could not check that the new sandbox container runs. AoE kept the old container and its \
-     files. Try again. If it fails again, check that the container runtime is running";
+     files. Run `aoe logs` for the cause";
 
 pub(super) fn two_containers(container: &str, asides: &[String]) -> DockerError {
     DockerError::ContainerKept(format!(
@@ -348,8 +347,39 @@ impl DockerContainer {
         self.restore_aside()
     }
 
-    /// Whether a container is still set aside, as this launch last saw it.
-    pub(crate) fn has_aside(&self) -> bool {
+    /// Takes the replaced container back when the session's row still names it (`recorded`): a
+    /// structured agent switch was cut off before it was saved, and the container in its place
+    /// ran only that agent. The caller knows that no worker runs.
+    pub fn undo_unsaved(&self, recorded: Option<&str>) -> Result<()> {
+        if !self.replaced_is(recorded)? {
+            return Ok(());
+        }
+        if self.exists()? {
+            self.remove(true).map_err(plainly(NOT_NAMED_BACK))?;
+        }
+        self.take_back(&Aside::Replaced)
+    }
+
+    /// Whether `recorded`, the container id the session's row holds, is the replaced one.
+    pub fn replaced_is(&self, recorded: Option<&str>) -> Result<bool> {
+        let old = Aside::Replaced.name(&self.name);
+        Ok(recorded.is_some()
+            && self.asides()?.contains(&old)
+            && recorded == Some(self.runtime.inspect_container_id(&old)?.as_str()))
+    }
+
+    /// Leaves the replaced container alone when the row still names it (`recorded`): whoever
+    /// built the one in its place has yet to record that one, so this launch may only use it.
+    pub(crate) fn leave_unsaved(&mut self, recorded: Option<&str>) -> Result<bool> {
+        let unsaved = self.aside && self.replaced_is(recorded)?;
+        if unsaved {
+            self.aside = false;
+        }
+        Ok(unsaved)
+    }
+
+    /// Whether this launch has a container that is set aside to settle.
+    pub fn has_aside(&self) -> bool {
         self.aside
     }
 
@@ -440,6 +470,8 @@ impl DockerContainer {
                             "could not remove the new container, which stopped right away");
                     }
                 }
+                tracing::warn!(target: "containers.runtime", name = %self.name, image = %self.image,
+                    "the new container stopped right after it started; run its image by hand to see why");
                 DockerError::ContainerKept(STOPPED_AT_ONCE.into())
             }
             Err(error) => plainly(NOT_CREATED)(error),

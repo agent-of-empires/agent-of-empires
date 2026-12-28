@@ -23,6 +23,7 @@ mod install;
 mod pane;
 mod prompt;
 mod quickstart;
+mod switch_refused;
 mod view;
 mod worker;
 
@@ -232,6 +233,27 @@ async fn persist_failure_response(
     what: &str,
     err: &anyhow::Error,
 ) -> Response {
+    let outcome = if stop_unsaved_worker(state, id, what, err, true).await {
+        "the worker was stopped and the stored value is unchanged; retry"
+    } else {
+        "the worker may still be running the unsaved change"
+    };
+    super::api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "persist_failed",
+        format!("failed to save the {what} ({err:#}); {outcome}"),
+    )
+}
+
+/// Stops a worker whose change could not be saved, and asks for its stored agent with
+/// `respawn`. Whether the worker is stopped.
+async fn stop_unsaved_worker(
+    state: &AppState,
+    id: &str,
+    what: &str,
+    err: &anyhow::Error,
+    respawn: bool,
+) -> bool {
     tracing::error!(
         target: "http.api.acp",
         session = %id,
@@ -242,29 +264,24 @@ async fn persist_failure_response(
         .acp_supervisor
         .shutdown_and_wait(id, std::time::Duration::from_secs(5))
         .await
+        .inspect_err(|error| {
+            tracing::warn!(target: "http.api.acp", session = %id, %error, "could not stop the worker after a failed save");
+        })
         .is_ok();
     let worker_state = state.acp_supervisor.worker_state(id).await;
     let stopped = shutdown_ok && worker_state == crate::daemon::AcpWorkerState::Absent;
     // The reconciler skips a session it already attempted unless asked, and a
     // teardown still in flight settles after this returns.
-    if stopped
-        || matches!(
-            worker_state,
-            crate::daemon::AcpWorkerState::Resuming | crate::daemon::AcpWorkerState::Stopping
-        )
+    if respawn
+        && (stopped
+            || matches!(
+                worker_state,
+                crate::daemon::AcpWorkerState::Resuming | crate::daemon::AcpWorkerState::Stopping
+            ))
     {
         state.acp_supervisor.request_respawn(id);
     }
-    let outcome = if stopped {
-        "the worker was stopped and the stored value is unchanged; retry"
-    } else {
-        "the worker may still be running the unsaved change"
-    };
-    super::api_error(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "persist_failed",
-        format!("failed to save the {what} ({err:#}); {outcome}"),
-    )
+    stopped
 }
 
 /// A spawn request carrying the instance's persisted worker settings.
@@ -377,18 +394,6 @@ fn typed_launch_error_response(context: &str, error: &anyhow::Error) -> Option<R
         return Some((StatusCode::SERVICE_UNAVAILABLE, "native_store_unavailable").into_response());
     }
     None
-}
-
-/// The answer to a switch that failed at its sandbox container and was undone.
-fn switch_undone_response(id: &str, what: &str, error: &anyhow::Error) -> Response {
-    if let Some(response) = typed_launch_error_response("sandbox container ensure", error) {
-        return response;
-    }
-    tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"), "the sandbox container stopped a switch");
-    crate::server::api::api_error_with_code_header(
-        crate::daemon::ApiErrorCode::StartFailed,
-        crate::server::api::switch_undone_text(id, what, error),
-    )
 }
 
 async fn pick_agent(

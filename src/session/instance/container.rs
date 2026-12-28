@@ -457,23 +457,27 @@ impl Instance {
 
     fn finish_container_reuse(
         &mut self,
-        container: &containers::DockerContainer,
+        container: &mut containers::DockerContainer,
         config: &crate::containers::ContainerConfig,
         command: &str,
         session_config: &crate::session::config::SessionConfig,
+        launch_generation: Option<u64>,
     ) -> Result<()> {
         self.identity_publisher_launched = self.identity_publisher_launched_from(
             config.identity_publisher_installed,
             identity_publisher_mount_matches(container, config)?,
             || hook_runtime_available(container),
         );
-        self.refresh_container_id(container)?;
-        let id = self
-            .sandbox_info
-            .as_ref()
-            .and_then(|s| s.container_id.clone());
-        if let Some(id) = id {
-            self.sandbox_pin = container.pin(&id, self.sandbox_pin.as_ref(), None);
+        let recorded_id = |this: &Self| {
+            (this.sandbox_info.as_ref()).and_then(|sandbox| sandbox.container_id.clone())
+        };
+        // A Terminal launch owns what it reuses. Any other one keeps naming the old container
+        // until the agent switch that replaced it is saved.
+        if launch_generation.is_some() || !container.leave_unsaved(recorded_id(self).as_deref())? {
+            self.refresh_container_id(container)?;
+            if let Some(id) = recorded_id(self) {
+                self.sandbox_pin = container.pin(&id, self.sandbox_pin.as_ref(), None);
+            }
         }
         self.reconcile_container_workdir(container);
         container_config::ensure_folder_trust_config_for_active_agent(
@@ -588,6 +592,11 @@ impl Instance {
             .as_ref()
             .and_then(|sandbox| sandbox.container_id.clone());
         container.recover_aside(recorded.as_deref())?;
+        // Nothing runs in the container of an agent switch that was cut off.
+        if container.has_aside() && self.is_structured() && !container.is_running()? {
+            container.undo_unsaved(recorded.as_deref())?;
+            container.recover_aside(recorded.as_deref())?;
+        }
         // The image a new container runs: the automatic one may fall back to its minor tag.
         // Pulls only a missing one, aborting when the start is cancelled. A create that asks for
         // the latest image force-pulls earlier, before its hooks.
@@ -807,10 +816,11 @@ impl Instance {
             }
             if reused {
                 self.finish_container_reuse(
-                    &container,
+                    &mut container,
                     &config,
                     &command,
                     &profile_config.session,
+                    launch_generation,
                 )?;
                 return Ok((container, false));
             }
@@ -888,10 +898,11 @@ impl Instance {
                     container.start()?;
                     container.ensure_up_over_aside()?;
                     self.finish_container_reuse(
-                        &container,
+                        &mut container,
                         &config,
                         &command,
                         &profile_config.session,
+                        launch_generation,
                     )?;
                     return Ok((container, false));
                 }

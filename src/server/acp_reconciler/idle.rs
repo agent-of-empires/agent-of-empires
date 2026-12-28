@@ -19,7 +19,8 @@ const TERMINAL_REPAIR_GRACE_SECS: u32 = 60;
 
 /// Publishes the `Stopped` an agent-initiated turn never got, inferred from the
 /// adapter's end-of-turn marker being latest, never from silence alone. A turn
-/// that ended on the usage limit is parked instead, which stops its worker.
+/// that ended on the usage limit is parked instead, which stops its worker,
+/// unless its proxy owns the limit.
 pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
     // `Waiting` is excluded: an approval is legitimately silent.
     let candidates: Vec<String> = {
@@ -105,8 +106,10 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
         )
         .await
         .flatten();
+        let claimed = state.acp_supervisor.proxy_handles_rate_limit(&id).await;
         if let Some(info) = sole_text
             .as_deref()
+            .filter(|_| !claimed)
             .and_then(crate::acp::state::rate_limit_from_agent_text)
         {
             park_limited_agent_turn(state, &id, info, latest.latest_seq, observed).await;
@@ -1131,16 +1134,20 @@ mod tests {
 
     /// The production shape: a live worker is stopped with a `rate_limited`
     /// terminal, leaving a workerless park for the reaper (#5990). A prompt
-    /// admitted but not yet stored keeps the worker, however long it takes.
+    /// admitted but not yet stored keeps the worker, however long it takes. A
+    /// proxy that claims `rate_limit` leaves the text unread (#7630).
     #[tokio::test]
     #[serial_test::serial]
     async fn terminal_repair_stops_the_worker_of_a_limited_agent_turn() {
-        for admitted_unstored in [false, true] {
+        for (admitted_unstored, claimed) in [(false, false), (true, false), (false, true)] {
             let id = "acp-limited-live";
             let (_home, state, _project) = super::super::test_fixtures::test_state(id);
             state.instances.write().await[0].status = crate::session::Status::Running;
             let sup = &state.acp_supervisor;
             sup.test_insert_worker(id).await;
+            if claimed {
+                sup.test_claim_rate_limit(id).await;
+            }
             let lease = sup.running_lease(id).unwrap();
             // Backdated after the admission, so only its unsettled publication protects the worker.
             let _admission = admitted_unstored.then(|| sup.test_note_admission(id));
@@ -1183,6 +1190,15 @@ mod tests {
             if admitted_unstored {
                 assert!(sup.is_running(id).await);
                 assert_eq!(tail, 0);
+                continue;
+            }
+            if claimed {
+                assert!(sup.is_running(id).await);
+                assert!(store.rate_limit_park(id).is_none());
+                assert!(matches!(
+                    &store.replay_from(id, last_seq)[..],
+                    [(_, Event::Stopped { reason, .. })] if reason == "inferred_prompt_complete"
+                ));
                 continue;
             }
             assert!(!sup.is_running(id).await);

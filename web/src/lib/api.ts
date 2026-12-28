@@ -1180,6 +1180,7 @@ export interface PluginAcpDeclaration {
     binary?: { assets: Record<string, string>; digests: "sha256_asset" | "release_api" };
   };
   adapter_args?: string[];
+  provider_switch_model?: string;
   env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
   compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
   profile?: { modes?: { id: string; approval_class: string }[]; initial_mode?: string };
@@ -2376,17 +2377,30 @@ export async function switchAcpProvider(sessionId: string, provider: string): Pr
 /** Throws with the server's reason rather than collapsing to null: what became of the
  *  session and what to do next exist only in the body. */
 async function postSwitch<T>(sessionId: string, action: string, payload: unknown): Promise<T> {
-  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${action}`, jsonInit("POST", payload));
-  const body = await res.text();
+  let res: Response;
+  let body: string;
+  try {
+    res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${action}`, jsonInit("POST", payload));
+    body = await res.text();
+  } catch {
+    throw new Error(
+      "The connection to the Daemon was lost, so the switch may or may not have happened. " +
+        "Check the session before you switch again.",
+    );
+  }
   if (!res.ok) {
-    // Structured refusals carry `message`; the respawn failures are plain text.
     let message: string | undefined;
     try {
       message = stringField(JSON.parse(body) as Payload, "message");
     } catch {
       message = undefined;
     }
-    throw new Error(message || body.slice(0, 200) || `request failed (${res.status})`);
+    // Without one the answer is not a switch handler's, such as a proxy's error page.
+    throw new Error(
+      message ||
+        `The Daemon did not say what became of the switch (HTTP ${res.status}). ` +
+          "Check the session before you switch again.",
+    );
   }
   return JSON.parse(body) as T;
 }
@@ -3196,7 +3210,13 @@ export async function decideAgentExtension(
 }
 
 // The Daemon's create stages; anything else from the wire is no stage.
-const CREATE_STAGES: readonly CreateStage[] = ["preparing", "starting_container", "running_hooks", "starting"];
+const CREATE_STAGES: readonly CreateStage[] = [
+  "preparing",
+  "pulling_image",
+  "starting_container",
+  "running_hooks",
+  "starting",
+];
 
 export async function createSession(body: CreateSessionRequest): Promise<{
   ok: boolean;

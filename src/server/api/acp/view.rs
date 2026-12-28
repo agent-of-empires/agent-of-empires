@@ -400,8 +400,9 @@ fn spawn_enabled_worker(
         {
             let message = structured_spawn_error_message(&e, &agent_name);
             tracing::warn!(target: "acp.switch", session = %session_id, "spawn after enable: {message}");
-            publish_startup_error_if_current(&state, &session_id, &expected.source_profile,
-                expected.lifecycle_generation, message).await;
+            publish_startup_error_with_cause_if_current(&state, &session_id,
+                &expected.source_profile, expected.lifecycle_generation, message,
+                e.startup_cause(), false).await;
         }
     });
 }
@@ -4209,12 +4210,6 @@ mod tests {
             assert_eq!(crate::process::process_birth_identity(pid)?, Some(birth));
             recovered.runtime.work.drain().await;
         } else {
-            use clap::Parser;
-            #[derive(Parser)]
-            struct SessionCli {
-                #[command(subcommand)]
-                command: crate::cli::session::SessionCommands,
-            }
             state.runtime.work.drain().await;
             let storage = crate::session::Storage::open_unwatched("default")?;
             let old_key = handoff_key(&durable)?;
@@ -4259,17 +4254,8 @@ mod tests {
                     );
                     Ok(())
                 } else {
-                    crate::cli::session::run(
-                        "default",
-                        SessionCli::try_parse_from([
-                            "aoe-session",
-                            "set-session-id",
-                            source.id.as_str(),
-                            "",
-                        ])?
-                        .command,
-                    )
-                    .await
+                    crate::server::api::set_session_id_for_test("default", &source.id, "", None)
+                        .await
                 }
             };
             assert!(select_fresh().await.is_err());
@@ -4431,15 +4417,9 @@ mod tests {
     #[cfg(unix)]
     async fn durable_handoff_reconstruction_preserves_launch_and_checked_cleanup(
     ) -> anyhow::Result<()> {
-        use clap::Parser;
         use futures_util::FutureExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
-        #[derive(Parser)]
-        struct SessionCli {
-            #[command(subcommand)]
-            command: crate::cli::session::SessionCommands,
-        }
         fn projection_counts(db: &rusqlite::Connection, id: &str) -> anyhow::Result<[i64; 4]> {
             let mut result = [0; 4];
             for (index, table) in [
@@ -4588,14 +4568,36 @@ mod tests {
                         recover_pending_terminal_handoffs(&state, HandoffRecovery::Maintenance),
                         recover_pending_terminal_handoffs(&state, HandoffRecovery::Startup),
                     );
-                    let parsed = SessionCli::try_parse_from([
-                        "aoe-session",
-                        "set-session-id",
-                        &source.id,
-                        "manual-native-id",
-                    ])?;
-                    let result = crate::cli::session::run("default", parsed.command).await;
-                    anyhow::ensure!(result.is_err(), "CLI mutation bypassed the live handoff");
+                    use crate::daemon::{ApiErrorCode, SetSessionIdBody, RUNTIME_EPOCH_HEADER};
+                    let mut headers = axum::http::HeaderMap::new();
+                    headers.insert(
+                        RUNTIME_EPOCH_HEADER,
+                        axum::http::HeaderValue::from_static("test"),
+                    );
+                    let response = crate::server::api::set_resume_target(
+                        State(state.clone()),
+                        Path(source.id.clone()),
+                        headers,
+                        Some(axum::Extension(
+                            crate::server::principal::Principal::LocalPeer { uid: 0 },
+                        )),
+                        None,
+                        None,
+                        Json(SetSessionIdBody {
+                            expected_profile: "default".into(),
+                            expected_title: before.title.clone(),
+                            expected_created_at: before.created_at.to_rfc3339(),
+                            expected_generation: before.lifecycle_generation,
+                            expected_view: before.view,
+                            session_id: "manual-native-id".into(),
+                            store: None,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(
+                        ApiErrorCode::from_headers(response.status(), response.headers(), false),
+                        Some(ApiErrorCode::LifecycleLocked),
+                    );
                     Ok::<_, anyhow::Error>(())
                 })
                 .await??;

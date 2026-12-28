@@ -138,6 +138,11 @@ pub struct AcpDeclaration {
     /// Requires API 42: the adapter command's arguments, passed verbatim with no shell.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adapter_args: Vec<String>,
+    /// Requires API 75: the model id the adapter always lists and resolves to the current
+    /// provider's own default. A provider switch picks it; without one it clears the model.
+    /// A takeover without its own `adapter` inherits the bundled one's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_switch_model: Option<String>,
     #[serde(default, skip_serializing_if = "AcpEnv::is_empty")]
     pub env: AcpEnv,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -13,6 +13,7 @@ import {
 import { parseTerminalTabId, terminalTabId, TERMINAL_DOCK, type TerminalRef } from "../lib/panes";
 import type { ShellMode } from "../components/PairedTerminal";
 import { dispatchFocusTerminal, setPendingTerminalFocus } from "../lib/terminalFocus";
+import { useLatestReader } from "./useLatestRef";
 
 /**
  * Shows and focuses the active Session's paired shell, never toggling back to the Agent; returns the terminal it
@@ -25,6 +26,8 @@ export type RevealPairedTerminal = (prepare?: (terminalIndex: number) => boolean
 export type RevealShell = (shell: TerminalRef, prepare?: () => boolean) => boolean;
 
 interface Args {
+  /** False while create progress owns the main pane. */
+  enabled?: boolean;
   singlePane: boolean;
   activeSessionId: string | null;
   layout: DockLayout;
@@ -35,6 +38,7 @@ interface Args {
 }
 
 export function usePairedTerminalReveal({
+  enabled = true,
   singlePane,
   activeSessionId,
   layout,
@@ -42,6 +46,7 @@ export function usePairedTerminalReveal({
   activateTab,
   showMobileShell,
 }: Args): { revealActive: RevealPairedTerminal; revealShell: RevealShell } {
+  const readEnabled = useLatestReader(enabled);
   const shown = useCallback(
     (id: string) => {
       const dock = dockOf(layout, id);
@@ -85,7 +90,7 @@ export function usePairedTerminalReveal({
   const revealActive = useCallback<RevealPairedTerminal>(
     (prepare) => {
       // The mobile paired view replaces the main view, which may hold an unsaved edit.
-      if (!activeSessionId || (singlePane && !confirmFileEditPanes([null]))) return null;
+      if (!readEnabled() || !activeSessionId || (singlePane && !confirmFileEditPanes([null]))) return null;
       // The mobile view shows the primary shell; a dock prefers a visible tab, then an active one, then the first.
       const tabs = singlePane ? [] : sessionTerminals(layout, activeSessionId).map((t) => t.id);
       const tabId =
@@ -94,16 +99,16 @@ export function usePairedTerminalReveal({
       reveal(tabId, shell, prepare?.(shell.index) ?? false);
       return shell.index;
     },
-    [activeSessionId, singlePane, layout, shown, reveal],
+    [readEnabled, activeSessionId, singlePane, layout, shown, reveal],
   );
 
   const revealShell = useCallback<RevealShell>(
     (shell, prepare) => {
-      if (singlePane && !confirmFileEditPanes([null])) return false;
+      if (!readEnabled() || (singlePane && !confirmFileEditPanes([null]))) return false;
       reveal(terminalTabId(shell.sessionId, shell.index), shell, prepare?.() ?? false);
       return true;
     },
-    [singlePane, reveal],
+    [readEnabled, singlePane, reveal],
   );
 
   return { revealActive, revealShell };

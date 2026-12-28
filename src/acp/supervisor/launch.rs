@@ -129,7 +129,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let observed_stop = match observed_stop {
             Some(observed) => observed,
             None => worker_registry::stop_intent(session_id)
-                .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?,
+                .map_err(|error| SupervisorError::Acp(AcpError::Spawn(format!("{error:#}"))))?,
         };
         // Hold the worker gate while claiming the matching durable stop token.
         let _workers = self.workers.lock().await;
@@ -166,14 +166,14 @@ impl<S: BroadcastSink> Supervisor<S> {
             if error.is::<worker_registry::StopSuperseded>() {
                 SupervisorError::StopSuperseded(session_id.to_string())
             } else {
-                SupervisorError::Acp(AcpError::Spawn(error.to_string()))
+                SupervisorError::Acp(AcpError::Spawn(format!("{error:#}")))
             }
         })?;
         // Freeze the observed runner under the same gate as stop and installation.
         // Later registry contents may describe a replacement, not this attach.
         let attach_record = if kind == ResumeKind::Attach {
             worker_registry::load_strict(session_id)
-                .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?
+                .map_err(|error| SupervisorError::Acp(AcpError::Spawn(format!("{error:#}"))))?
                 .map(Box::new)
         } else {
             None
@@ -1384,6 +1384,7 @@ fn is_proxy_failure(err: &AcpError) -> bool {
             matches!(error.detail, StartupErrorDetail::InvalidProxyHello { .. })
         }
         AcpError::Spawn(_)
+        | AcpError::AuthRequired(_)
         | AcpError::Transport(_)
         | AcpError::Protocol(_)
         | AcpError::AgentExited => true,
@@ -1864,35 +1865,11 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             });
             publish(Event::startup_error(payload.message.clone()));
         }
-        AcpError::AgentCliMissing { agent, .. } => publish(Event::AgentStartupError {
+        AcpError::AgentCliMissing { .. }
+        | AcpError::AdapterUnavailable { .. }
+        | AcpError::AdapterSetup { .. } => publish(Event::AgentStartupError {
             message: err.to_string(),
-            cause: Some(crate::acp::state::StartupCause::AgentCliMissing {
-                agent: agent.clone(),
-            }),
-            scheduled_wake: false,
-        }),
-        AcpError::AdapterUnavailable {
-            adapter,
-            reason,
-            repair,
-            ..
-        } => publish(Event::AgentStartupError {
-            message: err.to_string(),
-            cause: Some(crate::acp::state::StartupCause::AdapterUnavailable {
-                adapter: adapter.clone(),
-                reason: *reason,
-                repair: repair.clone(),
-            }),
-            scheduled_wake: false,
-        }),
-        AcpError::AdapterSetup {
-            adapter, repair, ..
-        } => publish(Event::AgentStartupError {
-            message: err.to_string(),
-            cause: Some(crate::acp::state::StartupCause::AdapterSetupFailed {
-                adapter: adapter.clone(),
-                repair: Some(repair.clone()),
-            }),
+            cause: err.startup_cause(),
             scheduled_wake: false,
         }),
         // The provider limit parks the session rather than reporting a crash.
@@ -2013,6 +1990,7 @@ fn admission_error(error: anyhow::Error, session_id: &str) -> SupervisorError {
     } else if error.is::<crate::session::LifecycleReservationError>() {
         SupervisorError::spawn_cancelled(session_id)
     } else if error.is::<crate::session::NativeStoreUnavailable>() {
+        warn!(target: "acp.supervisor", session = %session_id, error = %format_args!("{error:#}"), "session store unavailable for a launch");
         SupervisorError::NativeStoreUnavailable
     } else {
         SupervisorError::Acp(AcpError::Spawn(format!("launch admission: {error:#}")))

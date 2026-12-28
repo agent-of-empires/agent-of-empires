@@ -239,7 +239,7 @@ pub fn request_stop(selected: &WorkerRecord) -> Result<StopIntent> {
 /// An explicit resume was refused because the stop fence is not the one it observed.
 #[derive(Debug, thiserror::Error)]
 #[error("worker stop intent fences automatic or superseded resume")]
-pub(crate) struct StopSuperseded;
+pub struct StopSuperseded;
 
 pub fn admit_resume(
     session_id: &str,
@@ -263,6 +263,16 @@ pub fn admit_resume(
         std::fs::remove_file(stop_path(session_id)?)?;
         std::fs::File::open(workers_dir()?)?.sync_all()?;
         Ok(())
+    })
+}
+
+/// Puts back a stop that [`admit_resume`] consumed, unless there is a newer one.
+pub fn restore_stop(session_id: &str, consumed: &StopIntent) -> Result<()> {
+    with_registry_lock(session_id, || {
+        if stop_intent(session_id)?.is_some() {
+            return Ok(());
+        }
+        crate::session::atomic_write(&stop_path(session_id)?, &serde_json::to_vec(consumed)?)
     })
 }
 

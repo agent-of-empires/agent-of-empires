@@ -1549,6 +1549,7 @@ fn escape_acp(acp: &mut AcpDeclaration) {
     acp.proxy.command = esc(&acp.proxy.command);
     escape_all(&mut acp.aliases);
     escape_all(&mut acp.adapter_args);
+    acp.provider_switch_model = acp.provider_switch_model.as_deref().map(esc);
     escape_all(&mut acp.env.allowlist);
     escape_all(&mut acp.env.host_only);
     acp.env.defaults = std::mem::take(&mut acp.env.defaults)
@@ -5187,6 +5188,7 @@ mod tests {
                     agent_cli: None,
                 }),
                 adapter_args: Vec::new(),
+                provider_switch_model: None,
                 env: AcpEnv {
                     allowlist: vec!["HELPER_KEY".into()],
                     ..AcpEnv::default()

@@ -33,7 +33,7 @@ describe("useProviderSwitch", () => {
 
     await act(() => result.current.set!("vertex"));
 
-    expect(reportError).toHaveBeenCalledWith("Provider switch failed: the session is mid-turn");
+    expect(reportError).toHaveBeenCalledWith("the session is mid-turn");
     expect(result.current).toMatchObject({ current: "api", pending: null });
   });
 });

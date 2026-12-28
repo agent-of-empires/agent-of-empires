@@ -1499,7 +1499,7 @@ pub async fn summarize_session(
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum LifecycleTargetError {
+pub(in crate::server::api) enum LifecycleTargetError {
     #[error("session not found")]
     Missing,
     #[error("session is not writable in CityHall mode")]
@@ -2098,9 +2098,37 @@ pub(crate) async fn resume_structured_stop(
     state: &Arc<AppState>,
     expected: Instance,
 ) -> Result<Instance, axum::response::Response> {
+    try_resume_structured_stop(state, expected)
+        .await
+        .map_err(|refused| refused.into_response(state))
+}
+
+/// [`resume_structured_stop`] for a caller with its own words for a refusal.
+pub(in crate::server::api) async fn try_resume_structured_stop(
+    state: &Arc<AppState>,
+    expected: Instance,
+) -> Result<Instance, ResumeRefused> {
     begin_structured_resume(state, expected, None)
         .await
         .map(|(row, _)| row)
+}
+
+pub(in crate::server::api) enum ResumeRefused {
+    StillStopping(crate::acp::supervisor::SupervisorError),
+    Failed(anyhow::Error),
+}
+
+impl ResumeRefused {
+    fn into_response(self, state: &AppState) -> axum::response::Response {
+        match self {
+            Self::StillStopping(_) => api_error(
+                StatusCode::CONFLICT,
+                "teardown_pending",
+                "The original structured worker is still stopping",
+            ),
+            Self::Failed(error) => structured_lifecycle_error(state, error),
+        }
+    }
 }
 
 /// With `restart`, the stop is left for the restart reservation to consume.
@@ -2108,7 +2136,7 @@ async fn begin_structured_resume(
     state: &Arc<AppState>,
     expected: Instance,
     restart: Option<Arc<crate::daemon::RestartSessionBody>>,
-) -> Result<(Instance, Option<PendingResume>), axum::response::Response> {
+) -> Result<(Instance, Option<PendingResume>), ResumeRefused> {
     use crate::process::worker_registry::{self, ResumeAuthority};
     use crate::session::SessionStore;
     if expected.status != Status::Stopped && !expected.is_idle_dormant() {
@@ -2158,11 +2186,11 @@ async fn begin_structured_resume(
     .await
     .map_err(anyhow::Error::from)
     .and_then(|result| result)
-    .map_err(|error| structured_lifecycle_error(state, error))?;
+    .map_err(ResumeRefused::Failed)?;
     let target = state
         .acp_supervisor
         .capture_retirement(&expected.id)
-        .map_err(|error| structured_lifecycle_error(state, error.into()))?;
+        .map_err(|error| ResumeRefused::Failed(error.into()))?;
     state.acp_supervisor.retire_captured_and_wait(
         &expected.id,
         &target,
@@ -2170,7 +2198,7 @@ async fn begin_structured_resume(
         false,
     ).await.map_err(|error| {
         tracing::warn!(target: "http.api.sessions", session = %expected.id, %error, "resume requires original retirement");
-        api_error(StatusCode::CONFLICT, "teardown_pending", "The original structured worker is still stopping")
+        ResumeRefused::StillStopping(error)
     })?;
     #[cfg(test)]
     launch_hook_gate::pause(&expected.id, launch_hook_gate::Stage::AfterResumeRetirement).await;
@@ -2202,7 +2230,7 @@ async fn begin_structured_resume(
     .await
     .map_err(anyhow::Error::from)
     .and_then(|result| result)
-    .map_err(|error| structured_lifecycle_error(state, error))
+    .map_err(ResumeRefused::Failed)
 }
 
 /// Refuses a host-only destination before a resume changes anything.
@@ -2722,6 +2750,7 @@ pub async fn start_session(
                 }
                 let guarded_start = GuardedStart {
                     profile,
+                    import: None,
                     local_owner: crate::server::principal::authorize(
                         principal.as_deref(),
                         crate::server::principal::Capability::OwnerDiagnostics,
@@ -4275,7 +4304,7 @@ async fn finish_structured_restart(
             if let Some(crate::acp::supervisor::SupervisorError::Acp(failure)) =
                 error.downcast_ref::<crate::acp::supervisor::SupervisorError>()
             {
-                if failure.is_authentication_failure() {
+                if matches!(failure, crate::acp::acp_client::AcpError::AuthRequired(_)) {
                     tracing::warn!(target: "http.api.sessions", session = %id, %error, "structured restart failed: the agent is not logged in");
                     return api_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -4397,7 +4426,7 @@ pub(super) async fn prepare_agent_session_for_send(
 const AGENT_AUTH_FAILED: &str = "agent_auth_failed";
 
 /// Error code of a restart whose agent refused to start on a rate limit.
-const AGENT_RATE_LIMITED: &str = "agent_rate_limited";
+pub(in crate::server::api) const AGENT_RATE_LIMITED: &str = "agent_rate_limited";
 
 fn rate_limit_of(body: &serde_json::Value) -> Option<crate::acp::state::RateLimitInfo> {
     Some(crate::acp::state::RateLimitInfo {
@@ -4697,6 +4726,85 @@ fn check_restart_batch_admission(row: &Instance, generation: Option<u64>) -> any
 struct GuardedStart {
     profile: String,
     local_owner: bool,
+    import: Option<Arc<ImportLaunchIdentity>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ImportLaunchIdentity {
+    profile: super::maintenance::BoundProfile,
+    generation: u64,
+    fingerprint: [u8; 32],
+}
+
+impl ImportLaunchIdentity {
+    pub(super) fn new(
+        row: &Instance,
+        profile: super::maintenance::BoundProfile,
+    ) -> serde_json::Result<Self> {
+        Ok(Self {
+            profile,
+            generation: row.lifecycle_generation,
+            fingerprint: Self::fingerprint(row)?,
+        })
+    }
+
+    fn fingerprint(row: &Instance) -> serde_json::Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
+        // Carry the selection without repeating potentially long paths in the request.
+        let encoded = serde_json::to_vec(&(
+            row.created_at,
+            &row.title,
+            &row.project_path,
+            row.conversation_state(),
+        ))?;
+        Ok(Sha256::digest(encoded).into())
+    }
+
+    fn check(
+        &self,
+        store: &dyn crate::session::SessionStore,
+        row: &Instance,
+        generation: u64,
+    ) -> Result<(), LifecycleTargetError> {
+        if self.profile.verify(store.storage()).is_err()
+            || row.lifecycle_generation != generation
+            || row.is_structured()
+            || Self::fingerprint(row).ok() != Some(self.fingerprint)
+        {
+            return Err(LifecycleTargetError::TerminalTargetStale);
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn start_imported_session(
+    state: Arc<AppState>,
+    id: String,
+    profile: String,
+    target: ImportLaunchIdentity,
+    size: Option<crate::daemon::TerminalSize>,
+) -> axum::response::Response {
+    Box::pin(prepare_agent_session_inner(
+        state,
+        id,
+        Ok(Some(Json(crate::daemon::StartSessionBody {
+            size,
+            ..Default::default()
+        }))),
+        Some(GuardedStart {
+            profile,
+            local_owner: true,
+            import: Some(Arc::new(target)),
+        }),
+        AgentPreparation::Start,
+        None,
+        None,
+        RestartOrigin::Explicit,
+        None,
+        None,
+    ))
+    .await
 }
 
 fn managed_resume_refusal(cause: crate::session::ManagedResumeCause) -> axum::response::Response {
@@ -4755,9 +4863,10 @@ async fn prepare_agent_session_inner(
         .and_then(|body| body.expected_terminal_profile.as_ref());
     let report_restart = guarded_restart.is_some();
     let batch_generation = expected_generation.filter(|_| report_restart);
-    let expected_terminal_profile = guarded_start
-        .map(|start| start.profile)
-        .or_else(|| guarded_restart.cloned());
+    let (start_profile, imported) = guarded_start
+        .map(|start| (Some(start.profile), start.import))
+        .unwrap_or_default();
+    let expected_terminal_profile = start_profile.or_else(|| guarded_restart.cloned());
     if let Some(body) = restart
         .as_deref()
         .filter(|_| matches!(restart_origin, RestartOrigin::Explicit))
@@ -4939,7 +5048,7 @@ async fn prepare_agent_session_inner(
         (instance, pending_resume) =
             match begin_structured_resume(&state, instance, restart.clone()).await {
                 Ok(resumed) => resumed,
-                Err(response) => return response,
+                Err(refused) => return refused.into_response(&state),
             };
     }
     let structured = instance.is_structured();
@@ -5032,6 +5141,7 @@ async fn prepare_agent_session_inner(
     let worker_state = state.clone();
     let worker_claim = failover_claim.clone();
     let worker_send = send_admission.clone();
+    let worker_import = imported.clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         use crate::session::SessionStore;
         // A dropped request must not release ownership during a shell move.
@@ -5307,6 +5417,9 @@ async fn prepare_agent_session_inner(
                         expected_terminal_profile.as_deref(),
                     )?;
                 }
+                if let Some(target) = &worker_import {
+                    target.check(store, &snapshot, target.generation)?;
+                }
                 let observed = if !snapshot.is_structured()
                     && !worker_state.cityhall_mode
                     && snapshot.ensure_startable().is_ok()
@@ -5367,6 +5480,9 @@ async fn prepare_agent_session_inner(
                             expected_terminal_profile.as_deref(),
                         )?;
                         check_preparation_observation(&current, &snapshot)?;
+                        if let Some(target) = &worker_import {
+                            target.check(store, &current, target.generation)?;
+                        }
                         anyhow::ensure!(
                             !current.is_structured(),
                             crate::session::LifecycleReservationError::Superseded
@@ -5419,6 +5535,9 @@ async fn prepare_agent_session_inner(
                 }
                 check_agent_preparation_row(row, now)?;
                 check_terminal_launch_target(row, &profile, expected_terminal_profile.as_deref())?;
+                if let Some(target) = &worker_import {
+                    target.check(store, row, target.generation)?;
+                }
                 if preparation == AgentPreparation::Start {
                     anyhow::ensure!(
                         row.is_structured() == instance.is_structured(),
@@ -5675,6 +5794,12 @@ async fn prepare_agent_session_inner(
                 } else if report_start {
                     started.finish_reserved_terminal_start(
                         &native, size, options, reservation, hooks, &mut prior_session_id,
+                        |row| {
+                            if let Some(target) = &imported {
+                                target.check(&native, row, generation)?;
+                            }
+                            Ok(())
+                        },
                     ).map(|outcome| (outcome, None))
                 } else {
                     started.finish_reserved_launch(&native, size, options, reservation, hooks)
