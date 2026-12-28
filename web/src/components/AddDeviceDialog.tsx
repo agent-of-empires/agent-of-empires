@@ -106,10 +106,14 @@ export function AddDeviceDialog({ onClose, opener }: Props) {
     if (result.ok) after = { kind: "signing_in", id, device };
     else if (result.code === "elevation_required") after = { ...claimed, confirm: true };
     else if (result.code === null) after = { ...claimed, lost: true };
-    else if (asked.lost && result.code === "device_code_ended") after = ended(true);
+    else if (result.code === "device_code_ended") after = ended(asked.lost);
     else after = { kind: "refused", code: result.code, message: result.error };
-    // A poll may have seen the outcome first.
-    setPhase((now) => (now.kind === "claimed" && now.id === id ? after : now));
+    // A poll may have seen the outcome first. But only this answer can tell that no Allow reached the code in time.
+    const unused = !result.ok && result.code === "device_code_ended" && !asked.lost && openCode.current === id;
+    setPhase((now) => {
+      if (now.kind === "refused" && now.code === "device_code_ended") return unused ? after : now;
+      return now.kind === "claimed" && now.id === id ? after : now;
+    });
   }, []);
 
   useEffect(() => {
@@ -126,14 +130,14 @@ export function AddDeviceDialog({ onClose, opener }: Props) {
     if (!watched) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
-    /** When the Daemon last answered "allowed", unless an answer was missed since. */
-    let allowedAt = -Infinity;
+    /** When the Daemon last knew the code as claimed or allowed, unless an answer was missed since. */
+    let unusedAt = -Infinity;
     const poll = async () => {
       const seen = await fetchDeviceCodeStatus(watched);
       if (!live) return;
       if (seen.ok && (seen.value.state === "allowed" || seen.value.state === "signed_in")) openCode.current = null;
-      const unused = Date.now() - allowedAt < MISSED_MS;
-      allowedAt = seen.ok && seen.value.state === "allowed" ? Date.now() : -Infinity;
+      const unused = Date.now() - unusedAt < MISSED_MS;
+      unusedAt = seen.ok && (seen.value.state === "claimed" || seen.value.state === "allowed") ? Date.now() : -Infinity;
       setPhase((now) => next(now, seen, unused));
       timer = setTimeout(() => void poll(), POLL_MS);
     };
@@ -210,10 +214,11 @@ const ended = (maybeSignedIn: boolean): Phase => ({
 });
 
 /** What a poll changes. A failed poll changes nothing unless the Daemon says the code has ended. `unused` says that the
- *  code was allowed a moment ago: the Daemon shows a sign-in for minutes, so none happened. */
+ *  code was claimed or allowed a moment ago: the Daemon shows a sign-in for minutes, so none happened. */
 function next(now: Phase, seen: Awaited<ReturnType<typeof fetchDeviceCodeStatus>>, unused: boolean): Phase {
   if (!seen.ok && seen.code !== "device_code_ended") return now;
-  if (!seen.ok) return ended(now.kind === "signing_in" ? !unused : now.kind === "claimed" && (now.busy || now.lost));
+  if (!seen.ok)
+    return ended(!unused && (now.kind === "signing_in" || (now.kind === "claimed" && (now.busy || now.lost))));
   const status = seen.value;
   if (status.state === "open") return now.kind === "code" ? { ...now, secsLeft: status.expires_in_secs } : now;
   if (status.state === "claimed")

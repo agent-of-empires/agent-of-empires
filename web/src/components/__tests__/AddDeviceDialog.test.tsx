@@ -168,8 +168,9 @@ it.each([
   ["it ends right after it was allowed", [OK], [ALLOWED], 0, false],
   ["an answer was missed after Allow", [OK], [ALLOWED, NO_ANSWER], 0, true],
   ["the next answer comes late, as after a retry or sleep", [OK], [ALLOWED], READ_RETRY_PAUSE_MS, true],
-  ["Allow is still on its way", [new Promise<never>(() => {})], [CLAIMED_NOW], 0, true],
-  ["Allow had no answer", [NO_ANSWER], [CLAIMED_NOW], 0, true],
+  ["Allow is still on its way", [new Promise<never>(() => {})], [NO_ANSWER], 0, true],
+  ["Allow had no answer, and the code runs out later", [NO_ANSWER], [CLAIMED_NOW], 0, false],
+  ["Allow and the next poll had no answer", [NO_ANSWER], [NO_ANSWER], 0, true],
   ["a second Allow finds it gone after a lost one", [NO_ANSWER, ENDED], [], 0, true],
 ])("tells a code that ended from a device that may be signed in: %s", async (_, allows, polls, late, maybe) => {
   render(<AddDeviceDialog onClose={() => {}} />);
@@ -180,6 +181,7 @@ it.each([
     fireEvent.click(screen.getByRole("button", { name: "Allow" }));
     await tick();
   }
+  expect(allowDevice).toHaveBeenCalledTimes(allows.length);
   for (const answer of polls) {
     vi.mocked(fetchDeviceCodeStatus).mockResolvedValueOnce(answer);
     await tick(1000);
@@ -189,4 +191,20 @@ it.each([
   await tick(1000);
   screen.getByText(maybe ? /may be signed in\. Look in Settings/ : "This code has ended.");
   screen.getByRole("button", { name: "Get a new code" });
+});
+
+it("goes by the answer to a first Allow that came too late, also when a poll saw the end first", async () => {
+  let answer = (_: Awaited<ReturnType<typeof allowDevice>>) => {};
+  vi.mocked(allowDevice).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+  render(<AddDeviceDialog onClose={() => {}} />);
+  await tick();
+  await tick(1000);
+  vi.setSystemTime(Date.now() + 150_000);
+  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  vi.mocked(fetchDeviceCodeStatus).mockResolvedValue(ENDED);
+  await tick(1000);
+  screen.getByText(/may be signed in/);
+  answer(ENDED);
+  await tick();
+  screen.getByText("This code has ended.");
 });
