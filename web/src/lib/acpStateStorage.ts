@@ -4,11 +4,9 @@
 import type { AcpState } from "./acpTypes";
 
 export const STORAGE_KEY_PREFIX = "aoe:acp-state:v1:";
-// A second copy of what a replay can't bring back. Eviction never looks here, so it can't remove one that another tab
-// saves meanwhile.
-export const KEPT_STATE_KEY_PREFIX = "aoe:acp-kept:v1:";
 export const PENDING_KEY_PREFIX = "aoe:acp-pending:v1:";
 export const PENDING_DONE_KEY_PREFIX = "aoe:acp-pending-done:v1:";
+export const REJECTED_KEY_PREFIX = "aoe:acp-rejected:v1:";
 export const UNSENT_KEY_PREFIX = "aoe:acp-unsent:v1:";
 // A Clear's replay pause has its own key so another tab's draft edit cannot release it.
 export const QUEUE_CLEAR_PAUSE_KEY_PREFIX = "aoe:acp-queue-clear:v1:";

@@ -13,15 +13,16 @@ import {
   type BackgroundAgent,
   type BackgroundTask,
   type QueuedPrompt,
+  type RejectedPrompt,
   type SubagentRecord,
   type LifecycleRun,
   type WorkflowRun,
 } from "../../lib/acpTypes";
 import {
-  KEPT_STATE_KEY_PREFIX,
   PENDING_DONE_KEY_PREFIX,
   PENDING_KEY_PREFIX,
   QUEUE_CLEAR_PAUSE_KEY_PREFIX,
+  REJECTED_KEY_PREFIX,
   STORAGE_KEY_PREFIX,
   STATE_TTL_MS,
   UNSENT_KEY_PREFIX,
@@ -29,7 +30,7 @@ import {
 } from "../../lib/acpStateStorage";
 import { newRandomId } from "../../lib/randomId";
 import { SCROLL_KEY_PREFIX } from "../../lib/acpScrollState";
-import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
+import { safeSetItem } from "../../lib/safeStorage";
 
 const STATE_CACHE_CAP = 32;
 const stateCache = new Map<string, AcpState>();
@@ -59,52 +60,22 @@ function keysWithPrefix(prefix: string): string[] {
   return keys;
 }
 
-const persistedKeys = () => [STORAGE_KEY_PREFIX, KEPT_STATE_KEY_PREFIX].flatMap(keysWithPrefix);
-const keptKey = (sessionId: string) => KEPT_STATE_KEY_PREFIX + sessionId;
+/** Not those of a Session whose id continues this one after a colon. */
+const keysOf = (prefix: string) => keysWithPrefix(prefix).filter((k) => !k.slice(prefix.length).includes(":"));
 
-type OnlyCopies = Pick<AcpState, "queuedPrompts" | "rejectedPrompts" | "dismissedLabels">;
+const persistedKeys = () => keysWithPrefix(STORAGE_KEY_PREFIX);
 
-/** What a replay can't bring back: pending rows without an entry of their own, rejected prompts (it reads only the
- *  latest events) and dismissed labels (their markers may expire before the transcript). */
-function onlyCopies(sessionId: string, state: AcpState): OnlyCopies | null {
-  const queuedPrompts = state.queuedPrompts.filter((q) => q.pending && !isDurable(sessionId, q.id));
-  const { rejectedPrompts, dismissedLabels = [] } = state;
-  if (queuedPrompts.length + rejectedPrompts.length + dismissedLabels.length === 0) return null;
-  return { queuedPrompts, rejectedPrompts, dismissedLabels };
-}
-
-function keptCopies(sessionId: string) {
-  return parseEntry<{ savedAt: number; state: OnlyCopies }>(safeGetItem(keptKey(sessionId)));
-}
-
-/** Makes room by dropping a kept row that this tab removed; false when there is none. */
-function dropKeptRow(sessionId: string, id: string): boolean {
-  const kept = keptCopies(sessionId);
-  if (!kept?.state.queuedPrompts.some((q) => q.id === id)) return false;
-  const queuedPrompts = kept.state.queuedPrompts.filter((q) => q.id !== id);
-  return safeSetItem(keptKey(sessionId), JSON.stringify({ ...kept, state: { ...kept.state, queuedPrompts } }));
-}
-
-/** The saved transcript, with the kept copies unless it is newer than those. */
-function storedEntry(sessionId: string): PersistedEntry | null {
-  const entry = parseEntry(window.localStorage.getItem(storageKey(sessionId)));
-  const kept = keptCopies(sessionId);
-  if (!kept || (entry && entry.savedAt > kept.savedAt)) return entry;
-  const state = entry?.state ?? emptyAcpState();
-  const queuedPrompts = [...state.queuedPrompts.filter((q) => !q.pending), ...kept.state.queuedPrompts];
-  return { savedAt: kept.savedAt, state: { ...state, ...kept.state, queuedPrompts } };
-}
-
-/** Whether evicting a transcript would lose something, because no kept copies are as new, or bring back a kept
- *  row that was removed since. */
+/** Whether a transcript has something that neither a replay nor an entry of its own can bring back. */
 function holdsOnlyCopy(sessionId: string, { savedAt, state }: PersistedEntry): boolean {
   // Too old to load again; the next sweep removes it.
   if (Date.now() - savedAt > STATE_TTL_MS) return false;
-  const kept = keptCopies(sessionId);
-  if (kept && kept.savedAt >= savedAt) return false;
   try {
-    if (kept?.state.queuedPrompts.some((q) => !isDurable(sessionId, q.id))) return true;
-    return onlyCopies(sessionId, state) !== null;
+    const { queuedPrompts, rejectedPrompts = [], dismissedLabels = [] } = state;
+    return (
+      queuedPrompts.some((q) => q.pending && !isDurable(sessionId, q.id)) ||
+      rejectedPrompts.some((p) => !hasStored(rejectedPrefix(sessionId) + p.id)) ||
+      dismissedLabels.some((l) => !hasStored(labelledKey(sessionId, l)))
+    );
   } catch {
     // Malformed, so it doesn't load either.
     return false;
@@ -118,7 +89,7 @@ export function evictOldestPersistedAcpState(currentKey: string): boolean {
     let oldestKey: string | null = null;
     let oldestTime = Infinity;
     let firstCorruptKey: string | null = null;
-    for (const k of keysWithPrefix(STORAGE_KEY_PREFIX)) {
+    for (const k of persistedKeys()) {
       if (k === currentKey) continue;
       const raw = window.localStorage.getItem(k);
       if (raw === null) continue;
@@ -138,10 +109,10 @@ export function evictOldestPersistedAcpState(currentKey: string): boolean {
   }
 }
 
-/** Evicts saved transcripts but `spared`, oldest first, until the write fits: the Daemon has those conversations. */
-export function storeWithEviction(key: string, value: string, spared = key): boolean {
+/** Evicts saved transcripts, oldest first, until the write fits: the Daemon has those conversations. */
+export function storeWithEviction(key: string, value: string): boolean {
   while (!safeSetItem(key, value)) {
-    if (!evictOldestPersistedAcpState(spared)) return false;
+    if (!evictOldestPersistedAcpState(key)) return false;
   }
   return true;
 }
@@ -310,7 +281,8 @@ const writtenPendingText = new Map<string, Map<string, string>>();
 function writePendingRow(sessionId: string, row: QueuedPrompt): boolean {
   const key = pendingPrefix(sessionId) + row.id;
   const body = JSON.stringify({ savedAt: Date.now(), row } satisfies PendingEntry);
-  const ok = safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body));
+  // Also in place of this Session's own transcript: with an entry, no tab that evicts one can take the row along.
+  const ok = storeWithEviction(key, body);
   if (ok) {
     const written = writtenPendingText.get(sessionId) ?? new Map<string, string>();
     written.set(row.id, row.text);
@@ -336,7 +308,7 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
     for (const id of knownPendingIds.get(sessionId) ?? []) {
       if (ids.has(id)) continue;
       // The terminal mark goes first; until it is stored the row stays tracked and its entry stays, so this retries.
-      if (!writeDoneMark(sessionId, id) && !(dropKeptRow(sessionId, id) && writeDoneMark(sessionId, id))) {
+      if (!writeDoneMark(sessionId, id)) {
         known.add(id);
         continue;
       }
@@ -388,6 +360,47 @@ function adoptPendingRows(sessionId: string, state: AcpState): AcpState {
   return live;
 }
 
+// A replay reads only the latest events, so a rejected prompt has its own entry too, and leaves the transcript once that
+// is stored. Retry and Dismiss remove only that entry.
+interface RejectedEntry {
+  savedAt: number;
+  prompt: RejectedPrompt;
+}
+
+const rejectedPrefix = (sessionId: string) => `${REJECTED_KEY_PREFIX}${sessionId}:`;
+// Per session, the ids this tab has stored or read, so it removes only those, and doesn't write one again that another
+// tab removed.
+const storedRejected = new Map<string, ReadonlySet<string>>();
+
+function syncRejectedPrompts(sessionId: string, prompts: readonly RejectedPrompt[]): void {
+  const before = storedRejected.get(sessionId);
+  if (prompts.length === 0 && !before?.size) return;
+  const prefix = rejectedPrefix(sessionId);
+  // Left untracked when the write fails, so the next sync retries it.
+  const stored = prompts.filter(
+    (prompt) =>
+      before?.has(prompt.id) ||
+      storeWithEviction(prefix + prompt.id, JSON.stringify({ savedAt: Date.now(), prompt } satisfies RejectedEntry)),
+  );
+  const ids = new Set(stored.map((p) => p.id));
+  removePersisted(() => [...(before ?? [])].filter((id) => !ids.has(id)).map((id) => prefix + id));
+  storedRejected.set(sessionId, ids);
+}
+
+function withStoredRejectedPrompts(sessionId: string, state: AcpState): AcpState {
+  const stored = keysOf(rejectedPrefix(sessionId))
+    .map((k) => parseEntry<RejectedEntry>(window.localStorage.getItem(k)))
+    .flatMap((entry) => (entry?.prompt && Date.now() - entry.savedAt <= STATE_TTL_MS ? [entry.prompt] : []));
+  const ids = new Set(stored.map((p) => p.id));
+  storedRejected.set(sessionId, ids);
+  const rejectedPrompts = [...state.rejectedPrompts.filter((p) => !ids.has(p.id)), ...stored].sort((a, b) =>
+    a.rejectedAt.localeCompare(b.rejectedAt),
+  );
+  // Those an older bundle left only in the transcript get their own entry.
+  syncRejectedPrompts(sessionId, rejectedPrompts);
+  return { ...state, rejectedPrompts };
+}
+
 // A Not sent or Not confirmed row (for a Not sent one, the only copy of its text) has its own entry like an unconfirmed
 // queued prompt, so a reload keeps it. Its attachments keep only their count: their bytes would blow the quota.
 interface LabelledEntry {
@@ -399,9 +412,7 @@ interface LabelledEntry {
 const labelledPrefix = (sessionId: string) => `${UNSENT_KEY_PREFIX}${sessionId}:`;
 // An API prompt id may hold a colon, which would read as part of the Session id.
 const labelledKey = (sessionId: string, id: string) => labelledPrefix(sessionId) + encodeURIComponent(id);
-// Not those of a Session whose id continues this one after a colon.
-const labelledKeys = (sessionId: string) =>
-  keysWithPrefix(labelledPrefix(sessionId)).filter((k) => !k.slice(labelledPrefix(sessionId).length).includes(":"));
+const labelledKeys = (sessionId: string) => keysOf(labelledPrefix(sessionId));
 const isDismissal = (key: string) =>
   parseEntry<{ savedAt: number; dismissed?: true }>(window.localStorage.getItem(key))?.dismissed === true;
 const LABELLED_ROWS_CAP = 20;
@@ -521,9 +532,15 @@ function readDismissedLabels(sessionId: string): string[] {
 export function storedAcpSessionIds(): string[] {
   const ids: string[] = [];
   try {
-    for (const prefix of [STORAGE_KEY_PREFIX, KEPT_STATE_KEY_PREFIX, SCROLL_KEY_PREFIX])
+    for (const prefix of [STORAGE_KEY_PREFIX, SCROLL_KEY_PREFIX])
       for (const key of keysWithPrefix(prefix)) ids.push(key.slice(prefix.length));
-    for (const prefix of [PENDING_KEY_PREFIX, PENDING_DONE_KEY_PREFIX, UNSENT_KEY_PREFIX, QUEUE_CLEAR_PAUSE_KEY_PREFIX])
+    for (const prefix of [
+      PENDING_KEY_PREFIX,
+      PENDING_DONE_KEY_PREFIX,
+      REJECTED_KEY_PREFIX,
+      UNSENT_KEY_PREFIX,
+      QUEUE_CLEAR_PAUSE_KEY_PREFIX,
+    ])
       // Row ids hold no colon; a Session id may.
       for (const key of keysWithPrefix(prefix)) ids.push(key.slice(prefix.length, key.lastIndexOf(":")));
   } catch {
@@ -566,24 +583,17 @@ function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
 }
 
 export function persistState(sessionId: string, state: AcpState, savedAt = Date.now()): void {
-  const persisted = toPersistedState(state, (id) => isDurable(sessionId, id));
-  const [key, kept] = [storageKey(sessionId), keptKey(sessionId)];
-  const copies = onlyCopies(sessionId, persisted);
-  // Newer than the copies they replace, in case only the transcript has room for them. `flushPersist` ignores the
-  // fraction.
-  if (copies) savedAt = Math.max(savedAt, (keptCopies(sessionId)?.savedAt ?? 0) + 0.001);
-  const body = (saved: Partial<AcpState>) => JSON.stringify({ savedAt, state: saved });
-  // The copies go first, because another tab may be evicting this transcript. Without room for them the transcript
-  // shrinks to them in place, so that one copy always stays. No save removes them: another tab may just have written
-  // newer ones, and a newer transcript overrides them anyway.
-  if (
-    copies &&
-    !storeWithEviction(kept, body(copies), key) &&
-    safeSetItem(key, body({ lastSeq: 0, activity: [], ...copies }))
-  )
-    safeSetItem(kept, body(copies));
+  const key = storageKey(sessionId);
+  const stored = storedRejected.get(sessionId);
+  const persisted = {
+    ...toPersistedState(state, (id) => isDurable(sessionId, id)),
+    rejectedPrompts: state.rejectedPrompts.filter((p) => !stored?.has(p.id)),
+  };
+  const body = JSON.stringify({ savedAt, state: persisted } satisfies PersistedEntry);
+  // As reading does, so that a dismissal outlasts this transcript even when that is evicted.
+  for (const label of state.dismissedLabels) storeDismissal(labelledKey(sessionId, label));
   // On a quota failure evict one entry and retry once; the cache is best effort.
-  if (!safeSetItem(key, body(persisted)) && evictOldestPersistedAcpState(key)) safeSetItem(key, body(persisted));
+  if (!safeSetItem(key, body) && evictOldestPersistedAcpState(key)) safeSetItem(key, body);
 }
 
 // Rows with no user prompt and older history pending would open mid-turn. Drop the rows and cursor so replay
@@ -602,7 +612,7 @@ function isTaskRecord(t: unknown): boolean {
 export function loadPersistedState(sessionId: string): AcpState | undefined {
   if (typeof window === "undefined") return undefined;
   try {
-    const parsed = storedEntry(sessionId);
+    const parsed = parseEntry(window.localStorage.getItem(storageKey(sessionId)));
     let base: AcpState | undefined;
     if (parsed && typeof parsed.state === "object" && parsed.state !== null) {
       const state = parsed.state as Partial<AcpState>;
@@ -613,7 +623,6 @@ export function loadPersistedState(sessionId: string): AcpState | undefined {
         !Array.isArray(state.queuedPrompts)
       ) {
         window.localStorage.removeItem(storageKey(sessionId));
-        window.localStorage.removeItem(keptKey(sessionId));
       } else {
         // Merge over defaults so entries from an older bundle gain newly added fields.
         base = { ...emptyAcpState(), ...(state as AcpState) };
@@ -623,14 +632,16 @@ export function loadPersistedState(sessionId: string): AcpState | undefined {
         base.pendingElicitations = base.pendingElicitations.map(withElicitationMode);
       }
     }
-    // Unconfirmed rows and dismissed labels outlive a missing or evicted transcript.
+    // Unconfirmed rows, rejected prompts and dismissed labels outlive a missing or evicted transcript.
     // The transcript's own list covers a marker that expired while the Session stayed open.
     const dismissedLabels = [...new Set([...(base?.dismissedLabels ?? []), ...readDismissedLabels(sessionId)])];
+    const rejected = withStoredRejectedPrompts(sessionId, { ...(base ?? emptyAcpState()), dismissedLabels });
     const loaded = withStoredLabelledRows(
       sessionId,
-      adoptPendingRows(sessionId, withStoredPendingRows(sessionId, { ...(base ?? emptyAcpState()), dismissedLabels })),
+      adoptPendingRows(sessionId, withStoredPendingRows(sessionId, rejected)),
     );
-    const kept = loaded.queuedPrompts.length + loaded.optimisticRows.length + dismissedLabels.length;
+    const { queuedPrompts, rejectedPrompts, optimisticRows } = loaded;
+    const kept = queuedPrompts.length + rejectedPrompts.length + optimisticRows.length + dismissedLabels.length;
     if (!base && kept === 0) return undefined;
     return reopenState(normaliseTurnState(loaded));
   } catch {
@@ -656,6 +667,7 @@ export function sweepExpiredStorage(): void {
     persistedKeys,
     () => keysWithPrefix(PENDING_KEY_PREFIX),
     () => keysWithPrefix(PENDING_DONE_KEY_PREFIX),
+    () => keysWithPrefix(REJECTED_KEY_PREFIX),
     () => keysWithPrefix(UNSENT_KEY_PREFIX),
   ]) {
     removePersisted(() =>
@@ -671,7 +683,7 @@ export function sweepExpiredStorage(): void {
       if (!pause) return true;
       if (now - pause.savedAt <= STATE_TTL_MS) return false;
       const sessionId = key.slice(QUEUE_CLEAR_PAUSE_KEY_PREFIX.length, key.lastIndexOf(":"));
-      const cachedRows = storedEntry(sessionId)?.state?.queuedPrompts;
+      const cachedRows = parseEntry(window.localStorage.getItem(storageKey(sessionId)))?.state?.queuedPrompts;
       // A draft edit can outlive the original pause, including when the transcript holds the only copy.
       return pause.ids.every(
         (id) =>
@@ -721,7 +733,7 @@ function schedulePersist(sessionId: string, state: AcpState): void {
 
 function storedSavedAt(sessionId: string): number {
   try {
-    return storedEntry(sessionId)?.savedAt ?? -Infinity;
+    return parseEntry(window.localStorage.getItem(storageKey(sessionId)))?.savedAt ?? -Infinity;
   } catch {
     return -Infinity;
   }
@@ -735,7 +747,7 @@ export function flushPersist(sessionId?: string): void {
     clearTimeout(pending.timer);
     pendingPersist.delete(id);
     // Entries carry capture time, so the newer capture wins whichever tab flushes first.
-    if (Math.floor(storedSavedAt(id)) > pending.at) continue;
+    if (storedSavedAt(id) > pending.at) continue;
     persistState(id, pending.state, pending.at);
   }
 }
@@ -751,6 +763,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 export function cacheSet(sessionId: string, value: AcpState): void {
   lruInsert(sessionId, value);
   syncPendingRows(sessionId, value);
+  syncRejectedPrompts(sessionId, value.rejectedPrompts);
   syncLabelledRows(sessionId, value);
   syncDismissedLabels(sessionId, value.dismissedLabels);
   schedulePersist(sessionId, value);
@@ -838,12 +851,14 @@ export function clearAcpCache(sessionId?: string): void {
     stateCache.clear();
     knownPendingIds.clear();
     writtenPendingText.clear();
+    storedRejected.clear();
     storedLabels.clear();
     storedDismissals.clear();
     pageQueueClearPauses.clear();
     removePersisted(persistedKeys);
     removePersisted(() => keysWithPrefix(PENDING_KEY_PREFIX));
     removePersisted(() => keysWithPrefix(PENDING_DONE_KEY_PREFIX));
+    removePersisted(() => keysWithPrefix(REJECTED_KEY_PREFIX));
     removePersisted(() => keysWithPrefix(UNSENT_KEY_PREFIX));
     removePersisted(() => keysWithPrefix(QUEUE_CLEAR_PAUSE_KEY_PREFIX));
     removePersisted(() => keysWithPrefix(SCROLL_KEY_PREFIX));
@@ -851,13 +866,14 @@ export function clearAcpCache(sessionId?: string): void {
     stateCache.delete(sessionId);
     knownPendingIds.delete(sessionId);
     writtenPendingText.delete(sessionId);
+    storedRejected.delete(sessionId);
     storedLabels.delete(sessionId);
     storedDismissals.delete(sessionId);
     pageQueueClearPauses.delete(sessionId);
     removePersisted(() => [
       storageKey(sessionId),
-      keptKey(sessionId),
       ...keysWithPrefix(pendingPrefix(sessionId)),
+      ...keysOf(rejectedPrefix(sessionId)),
       ...labelledKeys(sessionId),
       ...keysWithPrefix(donePrefix(sessionId)),
       ...keysWithPrefix(clearPausePrefix(sessionId)),
