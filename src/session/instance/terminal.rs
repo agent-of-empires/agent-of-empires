@@ -446,12 +446,14 @@ impl Instance {
         let exists = existing.exists()?;
         // A running container of this tool is only attached to, with no reservation: one
         // would end a launch admitted after the caller looked for a worker.
-        // Its ID, which a replacement under the same name does not have.
+        // Its ID, which a replacement under the same name does not have. Read before the
+        // checks, and needed only to attach.
         let admitted = if exists {
-            let id = existing.id()?;
+            let id = existing.id();
             (existing.is_running()?
                 && existing.agent_tool_matches(&self.container_agent_identity()?)? != Some(false))
             .then_some(id)
+            .transpose()?
         } else {
             None
         };
