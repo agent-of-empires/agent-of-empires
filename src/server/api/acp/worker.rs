@@ -4069,6 +4069,9 @@ mod tests {
             state.instances.write().await.clone_from(&rows);
             crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
             crate::server::test_support::seed_instances_on_disk_for_test("other", vec![]);
+            // Without it a profile rename fails before it moves anything.
+            let app_dir = crate::session::get_app_dir().unwrap();
+            crate::session::purge_owners::initialize(&app_dir).unwrap();
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             let switch = tokio::spawn(switch_to_codex(state.clone(), id.clone()));
             within("target launch starts", entered.notified()).await;
