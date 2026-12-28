@@ -1048,6 +1048,64 @@ fn row_roots(
     container_config::sandbox_content_roots(tool, Some(command), &config.session, home, id)
 }
 
+/// The agent of the conversation `tool` has in the `launched` stores, and those
+/// stores.
+fn recorded_agent(
+    row: &Value,
+    tool: &str,
+    launched: &[ContentRoot],
+) -> Result<Option<(&'static str, Vec<PathBuf>)>> {
+    let conversation = match row.get("tool").and_then(Value::as_str) {
+        Some(current) if current == tool => Some(row),
+        _ => row
+            .get("prior_tool_session_ids")
+            .and_then(|prior| prior.get(tool)),
+    };
+    let execution = conversation
+        .and_then(|slot| slot.pointer("/agent_session_binding/execution"))
+        .filter(|execution| !execution.is_null())
+        .map(crate::session::ExecutionBinding::deserialize)
+        .transpose()?
+        .filter(|execution| execution.filesystem == "host");
+    let Some(execution) = execution else {
+        return Ok(None);
+    };
+    let holds = |path: &PathBuf| execution.stores.iter().any(|store| store.starts_with(path));
+    let paths: Vec<_> = launched.iter().map(|root| root.path.clone()).collect();
+    let paths: Vec<_> = paths.into_iter().filter(holds).collect();
+    let ran = crate::agents::native_definition(&execution.agent);
+    Ok(ran
+        .filter(|_| !paths.is_empty())
+        .map(|ran| (ran.name, paths)))
+}
+
+/// The agent `receipt` ran, and whether that is proven rather than read from the
+/// settings. A custom agent may run another agent by now, so the conversation in
+/// the store comes first.
+fn receipt_agent(
+    row: &Value,
+    receipt: &Receipt,
+    launched: &[ContentRoot],
+    home: &Path,
+    config: &crate::session::Config,
+) -> Result<(Option<&'static str>, bool)> {
+    if let Some((ran, _)) = recorded_agent(row, &receipt.tool, launched)? {
+        return Ok((Some(ran), true));
+    }
+    let planned = &receipt.retired_identity;
+    let mut then = config.clone();
+    if let Some(detected) = planned.get("detect_as").and_then(Value::as_str) {
+        if planned.get("tool").and_then(Value::as_str) == Some(&receipt.tool) {
+            let detect_as = &mut then.session.agent_detect_as;
+            detect_as.insert(receipt.tool.clone(), detected.to_owned());
+        }
+    }
+    let roots = row_roots(planned, &receipt.tool, home, &then)?;
+    let resolved = roots.first().and_then(container_config::root_agent);
+    let native = crate::agents::native_definition(&receipt.tool).is_some();
+    Ok((resolved, native))
+}
+
 /// Refuse `launched`, the roots of one agent, when the session `row` already
 /// has another agent in one of them. Its history is the finished transactions
 /// of the stores still in place, which also know an agent that left no
@@ -1057,9 +1115,9 @@ fn row_roots(
 /// An agent with its own transaction in a store may stay: v1.31.0 let two share
 /// one, and an agent refused here never gets a transaction.
 ///
-/// A custom agent may run another agent by now, so what was recorded decides:
-/// the agent a transaction names, else that of the conversation in the store. A
-/// transaction of v1.31.0 can name several, which proves none of them.
+/// What was recorded decides: the agent a transaction names, else
+/// [`receipt_agent`]. A transaction of v1.31.0 can name several, which proves
+/// none of them.
 fn refuse_second_agent(
     app: &Path,
     row: &Value,
@@ -1072,52 +1130,13 @@ fn refuse_second_agent(
     let Some(agent) = agent_of(launched) else {
         return Ok(());
     };
-    // The agent of the conversation `tool` has in the launched stores.
-    let recorded = |tool: &str| -> Result<Option<(&'static str, Vec<PathBuf>)>> {
-        let conversation = match row.get("tool").and_then(Value::as_str) {
-            Some(current) if current == tool => Some(row),
-            _ => row
-                .get("prior_tool_session_ids")
-                .and_then(|prior| prior.get(tool)),
-        };
-        let execution = conversation
-            .and_then(|slot| slot.pointer("/agent_session_binding/execution"))
-            .filter(|execution| !execution.is_null())
-            .map(crate::session::ExecutionBinding::deserialize)
-            .transpose()?
-            .filter(|execution| execution.filesystem == "host");
-        let Some(execution) = execution else {
-            return Ok(None);
-        };
-        let holds = |path: &PathBuf| execution.stores.iter().any(|store| store.starts_with(path));
-        let paths: Vec<_> = launched.iter().map(|root| root.path.clone()).collect();
-        let paths: Vec<_> = paths.into_iter().filter(holds).collect();
-        let ran = crate::agents::native_definition(&execution.agent);
-        Ok(ran
-            .filter(|_| !paths.is_empty())
-            .map(|ran| (ran.name, paths)))
-    };
     let mut earlier = Vec::new();
     let mut published = Vec::new();
     let mut finished = BTreeSet::new();
     let mut own = Vec::new();
     let id = row.get("id").and_then(Value::as_str);
     for receipt in committed_receipts(app, id.context("sandbox row has no id")?)? {
-        let planned = &receipt.retired_identity;
-        let mut then = config.clone();
-        if let Some(detected) = planned.get("detect_as").and_then(Value::as_str) {
-            if planned.get("tool").and_then(Value::as_str) == Some(&receipt.tool) {
-                let detect_as = &mut then.session.agent_detect_as;
-                detect_as.insert(receipt.tool.clone(), detected.to_owned());
-            }
-        }
-        let conversation = recorded(&receipt.tool)?.map(|(ran, _)| ran);
-        let resolved = match conversation {
-            Some(ran) => Some(ran),
-            None => agent_of(&row_roots(planned, &receipt.tool, home, &then)?),
-        };
-        let certain =
-            conversation.is_some() || crate::agents::native_definition(&receipt.tool).is_some();
+        let (resolved, certain) = receipt_agent(row, &receipt, launched, home, config)?;
         for part in receipt.roots {
             if part.published.is_none() {
                 continue;
@@ -1141,7 +1160,7 @@ fn refuse_second_agent(
         }
     }
     for tool in row_tools(row) {
-        if let Some((ran, paths)) = recorded(&tool)? {
+        if let Some((ran, paths)) = recorded_agent(row, &tool, launched)? {
             earlier.extend(paths.into_iter().map(|path| (ran, path)));
             continue;
         }
