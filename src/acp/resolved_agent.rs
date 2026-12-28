@@ -264,6 +264,17 @@ impl ResolvedAcpAgent {
         (self.proxy.is_none() && self.unavailable.is_none()).then_some(&self.spec)
     }
 
+    /// Whether the adapter behind this row is the bundled one: a takeover may put a proxy in
+    /// front of it, but not change its command, arguments or install.
+    pub(crate) fn runs_bundled_adapter(&self) -> bool {
+        self.proxy.as_ref().is_none_or(|proxy| {
+            self.spec.plugin_adapter.is_none()
+                && proxy.bundled.as_ref().is_some_and(|bundled| {
+                    (&bundled.command, &bundled.args) == (&self.spec.command, &self.spec.args)
+                })
+        })
+    }
+
     pub fn answers_to(&self, name: &str) -> bool {
         self.id == name || self.aliases.iter().any(|alias| alias == name)
     }

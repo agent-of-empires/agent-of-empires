@@ -2516,6 +2516,36 @@ pub(crate) async fn create_session_with(
             .unwrap_or_default();
     }
 
+    // The source passed under its own profile; the fork launches under this one.
+    if sandboxed_source.is_some() {
+        let profile = validation_profile.to_string();
+        let path = std::path::PathBuf::from(&body.path);
+        let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
+        let refusal = tokio::task::spawn_blocking(move || {
+            crate::session::fork::sandbox_fork_refusal_in(
+                &profile,
+                &path,
+                &tool,
+                agent_name.as_deref(),
+            )
+        })
+        .await;
+        match refusal {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                return api_error(StatusCode::BAD_REQUEST, "fork_unsupported", reason);
+            }
+            Err(error) => {
+                tracing::error!(target: "http.api.sessions", %error, "fork check failed");
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "Internal server error",
+                );
+            }
+        }
+    }
+
     if let Some(crate::session::ForkSeed::Structured { source_store, .. }) = &mut fork_seed {
         if let Some((store, toggles, workspace)) = sandboxed_source {
             *source_store = Some(store);

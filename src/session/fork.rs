@@ -45,25 +45,44 @@ pub fn sandbox_fork_refusal(store: Option<&AgentStoreDeclaration>) -> Option<&'s
         .then_some("This agent doesn't say which file holds its conversation, so a sandboxed session of it can't be forked. Nothing was created. Start a new session instead.")
 }
 
+const REPLACED_ADAPTER_SANDBOXED_FORK: &str = "A plugin changes how this agent runs, so AoE can't tell where its conversation is kept and can't fork it from a sandbox. Nothing was created. Start a new session instead.";
+
+const UNMOUNTED_SANDBOXED_FORK: &str = "This session's sandbox has no folder for this agent's conversations, so it can't be forked. Nothing was created. Start a new session instead.";
+
 /// [`sandbox_fork_refusal`] for the store of the agent a structured fork of
 /// `tool`/`agent_name` runs, which the sandbox only has when `tool` is that agent.
 pub fn sandbox_fork_refusal_for(
+    registry: &crate::acp::AgentRegistry,
     tool: &str,
     agent_name: Option<&str>,
     session: &crate::session::config::SessionConfig,
 ) -> Option<&'static str> {
     let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
-    // Only a bundled name or the user's own wrapper says which store a plugin's adapter uses.
-    if crate::agents::terminal_tool_for_acp_agent(resolved).is_none()
-        && !session.agent_acp_cmd.contains_key(resolved)
-    {
-        return sandbox_fork_refusal(None);
+    // Only the bundled adapter or the user's own wrapper says which store a fork reads.
+    if !session.agent_acp_cmd.contains_key(resolved) {
+        if crate::agents::terminal_tool_for_acp_agent(resolved).is_none() {
+            return sandbox_fork_refusal(None);
+        }
+        if registry
+            .launched_row(resolved, session)
+            .is_some_and(|row| !row.runs_bundled_adapter())
+        {
+            return Some(REPLACED_ADAPTER_SANDBOXED_FORK);
+        }
     }
-    let agent = structured_fork_native_agent(tool, agent_name, session);
+    let agent = structured_fork_native_agent(registry, tool, agent_name, session);
     let mounted =
         crate::session::config::container_config::resolve_active_agent(tool, None, session);
     if agent.map(|agent| agent.name) != mounted.map(|agent| agent.name) {
-        return Some(SWITCHED_AGENT_SANDBOXED_FORK);
+        // An agent paired to `tool` is its own, so nothing was switched.
+        let own = registry
+            .resolved(resolved)
+            .is_some_and(|row| row.paired_tool.as_deref() == Some(tool));
+        return Some(if own {
+            UNMOUNTED_SANDBOXED_FORK
+        } else {
+            SWITCHED_AGENT_SANDBOXED_FORK
+        });
     }
     sandbox_fork_refusal(agent.and_then(|agent| agent.native_store))
 }
@@ -76,6 +95,7 @@ pub fn sandbox_fork_refusal_in(
     agent_name: Option<&str>,
 ) -> Option<&'static str> {
     sandbox_fork_refusal_for(
+        &crate::acp::AgentRegistry::with_defaults(),
         tool,
         agent_name,
         &crate::session::config::repo_config::resolve_config_with_repo_or_warn(
@@ -278,14 +298,18 @@ fn native_structured_fork(agent: &str) -> bool {
 }
 
 /// The native agent whose store a structured fork of `tool`/`agent_name` uses: the built-in
-/// behind the adapter, or the one a custom agent declares it executes as.
+/// behind the adapter, or the one a custom agent or the user's own wrapper declares it executes
+/// as. A plugin's own adapter borrows none.
 pub fn structured_fork_native_agent(
+    registry: &crate::acp::AgentRegistry,
     tool: &str,
     agent_name: Option<&str>,
     session: &crate::session::config::SessionConfig,
 ) -> Option<&'static crate::agents::AgentDef<'static>> {
     let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
-    let base = if builtin_acp_registry().get(resolved).is_some() {
+    let base = if crate::agents::terminal_tool_for_acp_agent(resolved).is_some()
+        || (registry.get(resolved).is_some() && !session.agent_acp_cmd.contains_key(resolved))
+    {
         resolved
     } else {
         session.agent_execution_as.get(resolved)?
@@ -368,7 +392,7 @@ pub fn offers_structured_fork(
     instance.is_structured()
         && row_structured_fork_capable(registry, tool, agent_name, session)
         && (!instance.is_sandboxed()
-            || sandbox_fork_refusal_for(tool, agent_name, session).is_none())
+            || sandbox_fork_refusal_for(registry, tool, agent_name, session).is_none())
 }
 
 /// Whether the agent can run a structured fork for `profile` and the project at
@@ -735,7 +759,8 @@ mod tests {
         session
             .agent_execution_as
             .insert("from-plugin".into(), "claude".into());
-        assert!(sandbox_fork_refusal_for("from-plugin", None, &session).is_some());
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        assert!(sandbox_fork_refusal_for(&registry, "from-plugin", None, &session).is_some());
         let silent = serde_json::json!({"config_dir_env": "X_HOME", "default_dir": ".x"});
         let silent: AgentStoreDeclaration = serde_json::from_value(silent).unwrap();
         let claude = crate::session::capture::store::declared_store("claude");
@@ -743,6 +768,99 @@ mod tests {
             let reason = sandbox_fork_refusal(store);
             assert_eq!(reason.is_some(), refused, "{store:?}: {reason:?}");
             assert!(reason.is_none_or(|reason| reason.contains("conversation")));
+        }
+    }
+
+    #[test]
+    fn a_sandboxed_fork_needs_the_bundled_adapter_or_the_users_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("proxy"), "").unwrap();
+        let registry = |tool: &str, extra: &str| {
+            let namespace = if tool == "claude" { "aoe" } else { "acme" };
+            let manifest = format!(
+                "id = \"{namespace}.{tool}\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 75\n\
+                 capabilities = [\"acp.agent.provide\"]\n[[agent_integrations]]\ntool = \"{tool}\"\n\
+                 [agent_integrations.acp]\nid = \"{tool}\"\ndisplay_name = \"P\"\n\
+                 failure_policy = \"refuse\"\nstructured_fork = true\n{extra}\
+                 [agent_integrations.acp.proxy]\ncommand = \"proxy\"\n\
+                 protocol_version = 2\nprimitive_schema_version = 4\n"
+            );
+            let plugin = crate::plugin::LoadedPlugin {
+                manifest: toml::from_str(&manifest).unwrap(),
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: Some(dir.path().into()),
+                manifest_hash: String::new(),
+                granted: true,
+            };
+            crate::acp::AgentRegistry::with_snapshot(
+                &crate::plugin::PluginRegistry::from_test_plugins(vec![plugin]),
+            )
+        };
+        let adapter = "[agent_integrations.acp.adapter]\nupstream_package = \"other-acp\"\n\
+            upstream_pin = \"1.0.0\"\npackage_dir = \"adapter\"\n";
+        let plain = Default::default();
+        let mut wrapped = crate::session::config::SessionConfig::default();
+        let mut lent = crate::session::config::SessionConfig::default();
+        for name in ["claude", "zzzeta"] {
+            wrapped.agent_acp_cmd.insert(name.into(), "wrapper".into());
+        }
+        for session in [&mut wrapped, &mut lent] {
+            for name in ["claude", "zzzeta"] {
+                session
+                    .agent_execution_as
+                    .insert(name.into(), "claude".into());
+                session
+                    .agent_config_dir
+                    .insert(name.into(), "~/.claude-zeta".into());
+            }
+        }
+        let zeta = registry("zzzeta", "");
+        for (session, native) in [(&lent, None), (&wrapped, Some("claude"))] {
+            let agent = structured_fork_native_agent(&zeta, "zzzeta", None, session);
+            assert_eq!(agent.map(|agent| agent.name), native);
+        }
+        for (tool, extra, session, forks) in [
+            ("claude", "", &plain, true),
+            ("claude", "adapter_args = [\"--x\"]\n", &plain, false),
+            ("claude", adapter, &plain, false),
+            ("claude", adapter, &wrapped, true),
+            ("zzzeta", "", &plain, false),
+            ("zzzeta", "", &lent, false),
+            ("zzzeta", "", &wrapped, true),
+        ] {
+            let reason = sandbox_fork_refusal_for(&registry(tool, extra), tool, None, session);
+            assert_eq!(reason.is_none(), forks, "{tool} {extra}: {reason:?}");
+        }
+        // An id that differs from its tool: the sandbox is mounted for the tool.
+        let zeta = registry("zzzeta", "");
+        let renamed = crate::acp::AgentRegistry {
+            agents: zeta
+                .agents
+                .into_values()
+                .map(|mut row| {
+                    if row.id == "zzzeta" {
+                        row.id = "zeta-acp".into();
+                    }
+                    (row.id.clone(), row)
+                })
+                .collect(),
+        };
+        let mut by_id = crate::session::config::SessionConfig::default();
+        by_id
+            .agent_acp_cmd
+            .insert("zeta-acp".into(), "wrapper".into());
+        by_id
+            .agent_execution_as
+            .insert("zeta-acp".into(), "claude".into());
+        for (tool, reason) in [
+            ("zzzeta", UNMOUNTED_SANDBOXED_FORK),
+            ("codex", SWITCHED_AGENT_SANDBOXED_FORK),
+        ] {
+            let got = sandbox_fork_refusal_for(&renamed, tool, Some("zeta-acp"), &by_id);
+            assert_eq!(got, Some(reason), "{tool}");
         }
     }
 

@@ -835,6 +835,7 @@ enum ForkCopyRefusal {
 fn fork_store(instance: &Instance) -> Option<(&'static AgentDef<'static>, PathBuf)> {
     let profile = instance.effective_profile();
     let agent = crate::session::fork::structured_fork_native_agent(
+        &crate::acp::AgentRegistry::with_defaults(),
         &instance.tool,
         instance.agent_name.as_deref(),
         &resolve_config_or_warn(&profile).session,
