@@ -3480,15 +3480,7 @@ pub(crate) async fn stop_daemon() -> Result<()> {
 
 /// Stops a Daemon that is still starting, whose start holds the lifecycle lock.
 async fn stop_starting_daemon() -> Result<Option<u32>> {
-    let Some(pid) = crate::daemon::lifecycle::starting_pid() else {
-        return Ok(None);
-    };
-    // Capture before inspecting, so a reused PID is never signalled. One that now belongs to
-    // another user cannot be captured on macOS, and is not a Daemon to stop.
-    let Ok(Some(birth)) = crate::process::process_birth_identity(pid) else {
-        return Ok(None);
-    };
-    let Ok(Some(process)) = crate::process::CapturedProcess::capture(pid, &birth) else {
+    let Some((pid, process)) = crate::daemon::lifecycle::starting_process() else {
         return Ok(None);
     };
     let ours = tokio::task::spawn_blocking(move || {

@@ -3,10 +3,13 @@ use std::future::Future;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use fs2::FileExt;
+
+use crate::process::{CapturedProcess, ProcessBirthIdentity};
 
 pub struct Transaction(File);
 
@@ -66,12 +69,15 @@ pub fn startup_row() {
 fn report_progress() {
     static STEP: AtomicU64 = AtomicU64::new(1);
     let step = STEP.fetch_add(1, Ordering::Relaxed);
-    let written = lock_path(PROGRESS_FILE).and_then(|path| {
-        Ok(std::fs::write(
-            path,
-            format!("{} {step}", std::process::id()),
-        )?)
+    static REPORTER: LazyLock<String> = LazyLock::new(|| {
+        let pid = std::process::id();
+        match crate::process::process_birth_identity(pid) {
+            Ok(Some(birth)) => format!("{pid} {} {}", birth.start_id, birth.boot_id),
+            _ => pid.to_string(),
+        }
     });
+    let written = lock_path(PROGRESS_FILE)
+        .and_then(|path| Ok(std::fs::write(path, format!("{} {step}", *REPORTER))?));
     if let Err(error) = written {
         tracing::debug!(target: "serve.lifecycle", %error, "could not report startup progress");
     }
@@ -81,9 +87,17 @@ pub fn startup_progress() -> Option<String> {
     std::fs::read_to_string(lock_path(PROGRESS_FILE).ok()?).ok()
 }
 
-/// The Daemon that last reported startup progress. A killed one leaves its report behind.
-pub fn starting_pid() -> Option<u32> {
-    startup_progress()?.split_whitespace().next()?.parse().ok()
+/// The process that last reported startup progress, if it still runs. A killed one leaves its
+/// report behind, and its PID can then belong to any process.
+pub fn starting_process() -> Option<(u32, CapturedProcess)> {
+    let report = startup_progress()?;
+    let mut fields = report.split_whitespace();
+    let pid = fields.next()?.parse().ok()?;
+    let birth = ProcessBirthIdentity {
+        start_id: fields.next()?.to_owned(),
+        boot_id: fields.next()?.to_owned(),
+    };
+    Some((pid, CapturedProcess::capture(pid, &birth).ok()??))
 }
 
 /// Resolves once `progress` has not changed for `limit`.
