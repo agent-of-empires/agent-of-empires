@@ -46,6 +46,13 @@ impl BranchPickerMouse {
     }
 }
 
+pub(crate) struct ScanResult {
+    pub(crate) base: String,
+    pub(crate) warning: Option<String>,
+    pub(crate) files: Vec<DiffFile>,
+    pub(crate) selected_diff: Option<(PathBuf, FileDiff)>,
+}
+
 pub struct DiffView {
     pub(crate) repo_path: PathBuf,
 
@@ -121,6 +128,10 @@ pub struct DiffView {
     /// Keeps keyboard selection and mouse clicks aligned when the file list is
     /// taller than the visible panel.
     pub(crate) file_list_scroll_offset: usize,
+
+    pub(crate) scan: Option<std::sync::mpsc::Receiver<Result<ScanResult, String>>>,
+    pub(crate) rescan: bool,
+    pub(crate) scan_failed: bool,
 }
 
 impl DiffView {
@@ -205,6 +216,9 @@ impl DiffView {
             base_unsaved: false,
             file_list_inner: ratatui::layout::Rect::default(),
             file_list_scroll_offset: 0,
+            scan: None,
+            rescan: false,
+            scan_failed: false,
         };
 
         view.refresh_files()?;
@@ -227,6 +241,11 @@ impl DiffView {
         }
         self.scroll_offset = 0;
         Ok(())
+    }
+
+    /// Applies a finished scan, waiting at most `wait`. True means redraw.
+    pub(crate) fn land_scan(&mut self, _wait: std::time::Duration) -> bool {
+        false
     }
 
     pub fn selected_file(&self) -> Option<&DiffFile> {
@@ -606,6 +625,9 @@ impl DiffView {
             base_unsaved: false,
             file_list_inner: ratatui::layout::Rect::default(),
             file_list_scroll_offset: 0,
+            scan: None,
+            rescan: false,
+            scan_failed: false,
         }
     }
 }
@@ -614,6 +636,127 @@ impl DiffView {
 mod tests {
     use super::*;
     use crate::git::diff::FileStatus;
+    use crate::tui::dialogs::test_render::{draw, text};
+    use crossterm::event::KeyCode;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn pending_scan(view: &mut DiffView) -> mpsc::Sender<Result<ScanResult, String>> {
+        let (tx, rx) = mpsc::channel();
+        view.scan = Some(rx);
+        tx
+    }
+
+    fn scanned(base: &str, paths: &[&str]) -> ScanResult {
+        let files = paths.iter().map(|path| DiffFile {
+            path: path.into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 0,
+            deletions: 0,
+        });
+        ScanResult {
+            base: base.to_string(),
+            warning: None,
+            files: files.collect(),
+            selected_diff: None,
+        }
+    }
+
+    fn screen(view: &mut DiffView) -> String {
+        text(&draw(100, 30, |f, theme| view.render(f, f.area(), theme)))
+    }
+
+    fn paths(view: &DiffView) -> Vec<&str> {
+        view.files.iter().filter_map(|f| f.path.to_str()).collect()
+    }
+
+    #[test]
+    fn scan_lands_without_blocking_and_keeps_the_selected_file() {
+        let mut view = DiffView::test_default();
+        view.base_branch.clear();
+        view.saved_base_branch.clear();
+        let tx = pending_scan(&mut view);
+
+        let shown = screen(&mut view);
+        assert!(shown.contains("Scanning for changes..."), "{shown}");
+        assert!(!shown.contains("No changes"), "{shown}");
+        view.handle_key(KeyCode::Char('?').into());
+        assert!(view.show_help);
+        view.handle_key(KeyCode::Esc.into());
+
+        tx.send(Ok(scanned("develop", &["b.txt", "c.txt"])))
+            .unwrap();
+        assert!(view.land_scan(Duration::ZERO));
+        let shown = screen(&mut view);
+        assert!(shown.contains("vs develop"), "{shown}");
+        assert!(
+            shown.contains("b.txt") && shown.contains("c.txt"),
+            "{shown}"
+        );
+        assert_eq!(view.saved_base_branch, "develop");
+
+        let tx = pending_scan(&mut view);
+        let shown = screen(&mut view);
+        assert!(shown.contains("b.txt"), "{shown}");
+        assert!(shown.contains("scanning"), "{shown}");
+        assert!(!shown.contains("Scanning for changes..."), "{shown}");
+        view.handle_key(KeyCode::Char('j').into());
+        assert_eq!(view.selected_path_string().as_deref(), Some("c.txt"));
+
+        tx.send(Ok(scanned("develop", &["a.txt", "b.txt", "c.txt"])))
+            .unwrap();
+        assert!(view.land_scan(Duration::ZERO));
+        assert_eq!(paths(&view), ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(view.selected_path_string().as_deref(), Some("c.txt"));
+    }
+
+    #[test]
+    fn picking_a_base_drops_the_running_scan() {
+        let (dir, repo) = crate::git::test_support::init_repo();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("review", &head, false).unwrap();
+        std::fs::write(dir.path().join("real.txt"), "new\n").unwrap();
+        let mut view = DiffView::test_default();
+        view.repo_path = dir.path().to_path_buf();
+        let tx = pending_scan(&mut view);
+        tx.send(Ok(scanned("main", &["stale.txt"]))).unwrap();
+
+        view.select_branch("review".into());
+        assert!(!paths(&view).contains(&"stale.txt"));
+        view.land_scan(Duration::from_secs(10));
+
+        assert!(view.scan.is_none(), "the old base's scan is still pending");
+        assert_eq!(paths(&view), ["real.txt"]);
+        assert_eq!(view.base_branch, "review");
+    }
+
+    #[test]
+    fn a_failed_scan_says_so_and_r_scans_again() {
+        for (case, failure) in [("failed scan", Some("boom")), ("dead thread", None)] {
+            let mut view = DiffView::test_default();
+            let tx = pending_scan(&mut view);
+            if let Some(failure) = failure {
+                tx.send(Err(failure.to_string())).unwrap();
+            }
+            drop(tx);
+
+            assert!(view.land_scan(Duration::ZERO), "{case}");
+            assert!(view.scan.is_none(), "{case}");
+            assert!(view.scan_failed, "{case}");
+            assert!(view.error_message.is_some(), "{case}");
+            let shown = screen(&mut view);
+            assert!(
+                !shown.to_lowercase().contains("scanning"),
+                "{case}: {shown}"
+            );
+            assert!(shown.contains("Could not list changes"), "{case}: {shown}");
+
+            view.handle_key(KeyCode::Char('r').into());
+            assert!(view.scan.is_some(), "{case}");
+            assert!(view.error_message.is_none(), "{case}");
+        }
+    }
 
     #[test]
     fn failed_diff_is_cached_and_not_recomputed() {
