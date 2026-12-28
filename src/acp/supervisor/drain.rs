@@ -334,18 +334,23 @@ impl<S: BroadcastSink> Drain<S> {
             if matches!(event, Event::AcpSessionAssigned { .. }) {
                 lock_recover(&self.assigned_origins).remove(&self.session_id);
             }
+            // A replaced worker did not make this conversation; a stopped one, with no
+            // handle left, still did.
+            let origin = origin
+                .filter(|(client, _)| {
+                    workers
+                        .get(&self.session_id)
+                        .is_none_or(|handle| Arc::ptr_eq(client, &handle.client))
+                })
+                .map(|(_, origin)| origin);
+            if let Some(origin) = &origin {
+                lock_recover(&self.assigned_origins)
+                    .insert(self.session_id.clone(), origin.clone());
+            }
             if let Some(handle) = workers.get_mut(&self.session_id) {
                 match event {
                     Event::AcpSessionAssigned { acp_session_id } => {
                         handle.native_session_id = Some(acp_session_id.clone());
-                        // Only the worker still installed made this conversation.
-                        let origin = origin
-                            .filter(|(client, _)| Arc::ptr_eq(client, &handle.client))
-                            .map(|(_, origin)| origin);
-                        if let Some(origin) = &origin {
-                            lock_recover(&self.assigned_origins)
-                                .insert(self.session_id.clone(), origin.clone());
-                        }
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.stored_acp_session_id = Some(acp_session_id.clone());
                             spawn_config.seed_history_replay = false;
