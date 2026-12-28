@@ -368,10 +368,8 @@ pub struct AppState {
     /// clients can filter by session. Empty when no clients are
     /// connected; senders never need to check before emitting.
     pub acp_events_tx: broadcast::Sender<AcpBroadcastFrame>,
-    /// Sessions whose row may trail their events; see `acp_events::missed_identity`.
-    pub(crate) acp_identity_missed: std::sync::Mutex<
-        std::collections::HashMap<String, crate::server::acp_events::MissedIdentity>,
-    >,
+    /// Updates the event listener missed; see `acp_events::listener_lags`.
+    pub acp_listener_lags: std::sync::atomic::AtomicU64,
     /// Set by the event listener; see `acp_events::listener_catch_up`.
     pub acp_listener_barrier:
         std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>,

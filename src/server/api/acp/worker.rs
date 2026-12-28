@@ -1333,10 +1333,6 @@ async fn persist_agent_switch(
     from: &str,
     target: &str,
     model: Option<&str>,
-    missed: Option<(
-        Vec<crate::server::acp_events::IdentityRow>,
-        crate::server::acp_events::AcpSessionChange,
-    )>,
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
 ) -> anyhow::Result<(SwitchCommit, crate::server::acp_sandbox::LaunchExclusion)> {
     use crate::session::SessionStore;
@@ -1351,9 +1347,6 @@ async fn persist_agent_switch(
                 .iter_mut()
                 .find(|row| row.id == id)
                 .ok_or(crate::session::SessionGone)?;
-            if let Some(missed) = &missed {
-                crate::server::acp_events::repair_identity(instance, missed)?;
-            }
             let older = instance.agent_switch_undo.take();
             let previous = AgentSwitchUndo::capture(instance, &from);
             let link = older.as_ref().filter(|link| link.agent == target);
@@ -1599,6 +1592,7 @@ async fn switch_acp_agent_inner(
         return refused;
     }
 
+    let lags = crate::server::acp_events::listener_lags(&state);
     if let Err(e) = state
         .acp_supervisor
         .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
@@ -1613,18 +1607,11 @@ async fn switch_acp_agent_inner(
     // The old worker's last frames must reach the row before it is saved. The listener takes
     // the session lock to apply them.
     drop(exclusion);
-    let caught_up = match crate::server::acp_events::listener_catch_up(&state).await {
-        Ok(()) => crate::server::acp_events::missed_identity(&state, &id).await,
-        Err(error) => Err(error),
-    };
-    let missed = match caught_up {
-        Ok(missed) => missed,
-        Err(error) => {
-            tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"),
-                "the old agent's events are not applied yet");
-            return events_pending_response();
-        }
-    };
+    if let Err(error) = crate::server::acp_events::listener_catch_up(&state, lags).await {
+        tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"),
+            "the old agent's events are not applied yet");
+        return events_pending_response();
+    }
     let exclusion = match crate::server::acp_sandbox::LaunchExclusion::acquire(
         state.clone(),
         &id,
@@ -1719,24 +1706,13 @@ async fn switch_acp_agent_inner(
         &from_agent,
         &target,
         model.as_deref(),
-        missed,
         exclusion,
     )
     .await
     {
-        Ok(saved) => {
-            crate::server::acp_events::clear_missed_identity(&state, &id);
-            saved
-        }
+        Ok(saved) => saved,
         Err(error) => {
             drop(reservation);
-            if error.is::<crate::server::acp_events::MissedIdentityContradicted>() {
-                tracing::warn!(target: "acp.switch", session = %id,
-                    "dropped a missed identity change that contradicts the conversation choice");
-                // A retry keeps the choice.
-                crate::server::acp_events::clear_missed_identity(&state, &id);
-                return events_pending_response();
-            }
             if error.is::<crate::session::SessionCommitApplied>() {
                 state.acp_supervisor.request_respawn(&id);
                 let outcome = format!(
@@ -3794,7 +3770,7 @@ mod tests {
                 .await
                 .unwrap();
             let _exclusion =
-                persist_agent_switch(native, &id, "claude", "codex", requested, None, exclusion)
+                persist_agent_switch(native, &id, "claude", "codex", requested, exclusion)
                     .await
                     .unwrap();
 
@@ -4351,131 +4327,6 @@ mod tests {
                 message,
                 format!("{outcome} Check which agent the session uses before you retry.")
             );
-        }
-    }
-
-    /// An identity update the listener missed, by a failed save or a lag, is repaired before
-    /// a later switch saves what the row holds.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_later_agent_switch_repairs_an_identity_the_listener_missed() {
-        // `pinned`: the first switch is refused, the next one keeps the chosen conversation.
-        // `rebound`: something else rewrites the row after one miss, then another follows.
-        // `chosen`: a conversation is chosen after the miss, then a lag sees that choice.
-        for (lagged, pinned, rebound, chosen) in [
-            (false, false, false, false),
-            (true, false, false, false),
-            (true, true, false, false),
-            (true, false, true, false),
-            (true, false, false, true),
-        ] {
-            let _tmp = crate::session::test_support::isolate_app_dir();
-            let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _id| {
-                Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
-            });
-            let (_project, state, id) = switch_fixture(launcher).await;
-            if pinned {
-                let intent = crate::session::ResumeIntent::Use("acp-pinned".into());
-                state.instances.write().await[0].resume_intent = intent;
-                crate::server::test_support::seed_instances_on_disk_for_test(
-                    "default",
-                    state.instances.read().await.clone(),
-                );
-            }
-            let listener = crate::server::acp_events::acp_event_listener(state.clone());
-            let failure = (!lagged)
-                .then(|| crate::server::test_support::fail_session_writes_for_test("default"));
-            let assigned = crate::acp::Event::AcpSessionAssigned {
-                acp_session_id: "acp-new".into(),
-            };
-            // The test channel holds 8, so ten frames skip the oldest.
-            for seq in 1..=if lagged { 10 } else { 1 } {
-                let event = if seq == 1 {
-                    assigned.clone()
-                } else {
-                    crate::acp::Event::ThinkingStarted
-                };
-                state.acp_event_store.record(&id, seq, &event).unwrap();
-                let frame = crate::acp::protocol::AcpBroadcastFrame {
-                    session_id: id.clone(),
-                    seq,
-                    event: Arc::new(event),
-                    worker_generation: None,
-                    sidebar_status: None,
-                    recorded_at: None,
-                };
-                state.acp_events_tx.send(frame).unwrap();
-            }
-            let listener = tokio::spawn(listener);
-            let _ = crate::server::acp_events::listener_catch_up(&state).await;
-            drop(failure);
-            assert_eq!(stored_pick(), pick("claude", Some("acp-old")), "missed");
-            let mut latest = "acp-new";
-            if chosen {
-                let intent = crate::session::ResumeIntent::Use("acp-old".into());
-                state.instances.write().await[0].resume_intent = intent;
-                crate::server::test_support::seed_instances_on_disk_for_test(
-                    "default",
-                    state.instances.read().await.clone(),
-                );
-                latest = "acp-old";
-            }
-            if rebound {
-                state.instances.write().await[0].acp_session_id = Some("acp-rebound".into());
-                crate::server::test_support::seed_instances_on_disk_for_test(
-                    "default",
-                    state.instances.read().await.clone(),
-                );
-                latest = "acp-newer";
-            }
-            if rebound || chosen {
-                for seq in 11..=20 {
-                    let event = if rebound && seq == 11 {
-                        crate::acp::Event::AcpSessionAssigned {
-                            acp_session_id: latest.into(),
-                        }
-                    } else {
-                        crate::acp::Event::ThinkingStarted
-                    };
-                    state.acp_event_store.record(&id, seq, &event).unwrap();
-                    let frame = crate::acp::protocol::AcpBroadcastFrame {
-                        session_id: id.clone(),
-                        seq,
-                        event: Arc::new(event),
-                        worker_generation: None,
-                        sidebar_status: None,
-                        recorded_at: None,
-                    };
-                    state.acp_events_tx.send(frame).unwrap();
-                }
-                let _ = crate::server::acp_events::listener_catch_up(&state).await;
-            }
-            // The failed write left the profile degraded until a reload succeeds.
-            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
-
-            if pinned {
-                let refused = switch_to_codex(state.clone(), id.clone()).await;
-                assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-                let body = axum::body::to_bytes(refused.into_body(), 4096);
-                let body: serde_json::Value = serde_json::from_slice(&body.await.unwrap()).unwrap();
-                assert_eq!(body["error"], "events_pending");
-                assert_eq!(stored_pick(), pick("claude", Some("acp-old")), "refused");
-                let rows =
-                    crate::server::test_support::load_instances_from_disk_for_test("default");
-                let pin = crate::session::ResumeIntent::Use("acp-pinned".into());
-                assert_eq!(rows[0].resume_intent, pin);
-                latest = "acp-old";
-            }
-
-            let switched = switch_to_codex(state, id).await;
-
-            assert_ne!(switched.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(
-                stored_pick(),
-                pick("claude", Some(latest)),
-                "lagged={lagged} pinned={pinned} rebound={rebound} chosen={chosen}"
-            );
-            listener.abort();
         }
     }
 
