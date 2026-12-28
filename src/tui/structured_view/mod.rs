@@ -1321,7 +1321,8 @@ pub enum SocketEvent {
     Queue(Vec<QueuedPromptView>),
 }
 
-/// Await the socket, or the reconnect replacing it, and a queue refresh. Pends forever with none of them. Cancel-safe.
+/// Await the socket, the reconnect replacing it, or a queue refresh. Pends
+/// forever with none of them. Cancel-safe.
 async fn next_socket_event(state: &mut StructuredViewState) -> SocketEvent {
     let StructuredViewState {
         ws,

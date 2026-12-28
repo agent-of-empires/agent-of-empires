@@ -55,7 +55,7 @@ pub struct StructuredViewState {
     pub ws: Option<WsHandle>,
     /// The reconnect running off the UI loop, if any.
     pub reconnect: JoinSet<Result<WsHandle, WsError>>,
-    /// The queue refresh after a reconnect. A newer queue change replaces it, so
+    /// The queue refresh running off the UI loop. A newer queue change replaces it, so
     /// its older answer is never applied.
     pub queue_refresh: JoinSet<Result<Vec<QueuedPromptView>, HttpError>>,
     /// True once a reduced state has arrived since the socket last dropped or
