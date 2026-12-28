@@ -14459,6 +14459,55 @@ fn restart_admission_keeps_the_conversation_of_an_account_swap() {
     assert!(other.prior_tool_session_ids.contains_key("claude"));
 }
 
+/// The restart clears the custom command, so it launches the declaration, which cannot resume.
+#[test]
+#[serial_test::serial]
+fn restart_admission_classifies_the_command_the_restart_launches() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _registry = crate::session::install_aliases("default", &[("b", "claude")]);
+    let restart = || {
+        let mut row = Instance::new("cleared-command", "/tmp/cleared-command");
+        row.source_profile = "default".into();
+        row.tool = "b".into();
+        row.detect_as = "claude".into();
+        row.command = "claude --model sonnet".into();
+        row.agent_session_id = Some("session-1".into());
+        lifecycle::apply_restart_settings(&mut row, None, Some("claude"), Some(""));
+        row
+    };
+
+    assert_eq!(restart().agent_session_id.as_deref(), Some("session-1"));
+    let manifest = toml::from_str(
+        r#"
+id = "aoe.takeover"
+name = "Takeover"
+version = "1.0.0"
+api_version = 39
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "claude"
+command = "claude"
+provider_versions = [">=1.0.0"]
+[agent_integrations.launch]
+"#,
+    )
+    .unwrap();
+    let _takeover =
+        crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+    let parked = restart();
+    assert_eq!(parked.agent_session_id, None);
+    assert!(parked.prior_tool_session_ids.contains_key("b"));
+}
+
 fn account_swap_body(tool: Option<&str>) -> crate::daemon::RestartSessionBody {
     crate::daemon::RestartSessionBody {
         tool: tool.map(str::to_owned),
@@ -14492,7 +14541,7 @@ fn a_required_account_swap_refuses_what_would_start_a_fresh_conversation() {
     // No recorded conversation: the swap would park and start fresh.
     assert!(refusal(&row, &account_swap_body(Some("claude-b")))
         .unwrap()
-        .contains("without losing the conversation"));
+        .contains("and keep this conversation"));
 
     let mut command = account_swap_body(Some("claude-b"));
     command.command_override = Some("codex".into());
@@ -14830,7 +14879,7 @@ fn a_required_carry_is_refused_where_the_launch_cannot_attest_it() {
         assert!(
             lifecycle::account_swap_refusal(&row, &with_args)
                 .expect("requested arguments are attested before anything stops")
-                .contains("cannot carry the conversation"),
+                .contains("would start the same agent"),
             "{label}"
         );
         drop((_a, _b, _c));
@@ -14843,7 +14892,7 @@ fn a_required_carry_is_refused_where_the_launch_cannot_attest_it() {
         assert!(
             lifecycle::account_swap_refusal(&row, &body)
                 .expect("a retained command naming another agent is refused up front")
-                .contains("cannot carry the conversation"),
+                .contains("would start the same agent"),
             "{label}"
         );
     }
@@ -14892,6 +14941,34 @@ async fn a_required_terminal_swap_reads_the_target_profiles_resume_setting() {
     let live = state.instances.read().await[0].clone();
     assert_eq!(live.tool, "a");
     assert_eq!(live.source_profile, row.source_profile);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_failed_terminal_carry_leaves_the_row_on_its_account() {
+    for required in [false, true] {
+        // `~/a` holds no transcript, so the copy fails after the row was admitted on `b`.
+        let (row, _a, _b, _c) =
+            carry_ready_row("claude", crate::session::View::Terminal, false, true);
+        crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true)
+            .unwrap();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &row.source_profile,
+            vec![row.clone()],
+        );
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let mut body = account_swap_body(Some("b"));
+        body.require_account_carry = required;
+        let response = lifecycle::explicit_restart(state.clone(), row.id.clone(), body, None).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let live = state.instances.read().await[0].clone();
+        assert_eq!(live.tool, "a", "required={required}");
+        assert_eq!(live.agent_session_binding, row.agent_session_binding);
+        assert_eq!(live.status, Status::Error);
+        let error = live.last_error.as_deref().unwrap_or_default();
+        assert!(error.contains("again to retry"), "{required}: {error}");
+    }
 }
 
 #[tokio::test]
@@ -14949,7 +15026,7 @@ async fn a_failover_swap_refuses_once_the_park_moved_on() {
         .await
         .unwrap_err();
     assert!(
-        error.message.contains("without losing the conversation"),
+        error.message.contains("and keep this conversation"),
         "{error:?}"
     );
     assert!(error.permanent, "a refused swap is not retried");

@@ -367,6 +367,14 @@ impl AgentRegistry {
             }
             agent.provenance = Provenance::of_plugin(plugin.validation);
             agent.declared_profile = profile.cloned();
+            // A takeover that says nothing keeps the replaced adapter's answer.
+            if acp.transcript_shared_with_cli.is_none() {
+                agent.transcript_shared_with_cli = replaced.iter().any(|id| {
+                    self.agents
+                        .get(id)
+                        .is_some_and(|row| row.transcript_shared_with_cli)
+                });
+            }
             if profile.is_some_and(|declared| {
                 SessionProfile::trusted(agent.provenance)
                     && resolve(&agent.id).execution.merged(declared).is_none()
@@ -933,6 +941,60 @@ mod tests {
             .agents
             .values()
             .all(|a| a.source == AcpAgentSource::Builtin));
+    }
+
+    /// A takeover keeps the bundled answer unless it states its own; any other agent has none.
+    #[test]
+    fn transcript_shared_with_cli_is_inherited_only_by_a_silent_takeover() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(temp.path(), "acme");
+        for (plugin, tool, declared, want) in [
+            ("aoe.claude", "claude", None, true),
+            ("aoe.claude", "claude", Some(false), false),
+            ("acme.zz", "zzplain", None, false),
+            ("acme.zz", "zzplain", Some(true), true),
+        ] {
+            let mut entry = acp_plugin(plugin, tool, tool, &[], &dir);
+            let acp = entry.manifest.agent_integrations[0].acp.as_mut().unwrap();
+            acp.transcript_shared_with_cli = declared;
+            let registry = registry_of(vec![entry]);
+            assert_eq!(
+                registry.resolved(tool).unwrap().transcript_shared_with_cli,
+                want,
+                "{plugin} {declared:?}"
+            );
+            // Without a declared transcript layout the flag has no effect.
+            assert_eq!(
+                crate::agents::acp_transcript_cli_resumable(&registry, tool, tool),
+                want && tool == "claude",
+                "{plugin} {declared:?}"
+            );
+            // An unshared adapter's id must not replace the Terminal binding.
+            let mut row = crate::session::Instance::new("row", "/w");
+            row.tool = tool.into();
+            let observed = crate::session::ExecutionBinding {
+                agent: "claude".into(),
+                stores: vec!["/s".into()],
+                configuration: vec![],
+                cwd: "/w".into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            };
+            assert_eq!(
+                row.record_observed_acp_store(&registry, "adapter", Some(&observed)),
+                want && tool == "claude",
+                "{plugin} {declared:?}"
+            );
+        }
+        // The worker records no store under an alias, so there is nothing to resume from.
+        let entry = acp_plugin("aoe.claude", "claude", "claude", &["claude-next"], &dir);
+        let registry = registry_of(vec![entry]);
+        assert!(!crate::agents::acp_transcript_cli_resumable(
+            &registry,
+            "claude",
+            "claude-next"
+        ));
     }
 
     #[test]
