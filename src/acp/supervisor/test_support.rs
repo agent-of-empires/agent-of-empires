@@ -745,6 +745,8 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
         stored_acp_session_id: None,
         fork_from: None,
         fork_origin: None,
+        sandbox_store: None,
+        fork_source_store: None,
         fork_child: None,
         store_agent: "claude".into(),
         seed_history_replay: false,

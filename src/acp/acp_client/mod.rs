@@ -791,10 +791,24 @@ impl AcpClient {
                     .fork_origin
                     .clone()
                     .filter(|parent| Some(&parent.session_id) == config.fork_from.as_ref())
-                    .map(|parent| {
+                    .map(|mut parent| {
+                        let sandboxed = config.sandbox_info.is_some();
+                        let store = if sandboxed {
+                            let source = config.fork_source_store.as_deref().and_then(
+                                crate::session::capture::canonicalize_allowing_missing_leaf,
+                            );
+                            // With no copy source on record, only the adapter can be compared.
+                            if source.is_none() {
+                                parent.store = None;
+                            }
+                            source
+                        } else {
+                            launched_store.conversation.clone()
+                        };
                         Box::new(ForkCheck {
                             parent,
-                            store: launched_store.conversation.clone(),
+                            store,
+                            sandboxed,
                         })
                     }),
                 fork_child: config.fork_child.clone(),

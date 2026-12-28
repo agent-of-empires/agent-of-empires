@@ -12,10 +12,10 @@ use tracing::{debug, info, warn};
 use super::agents::{launch_keys, log_wrapper_substitution};
 use super::launch::{
     admit_stored_row, apply_claude_store_pin, apply_declared_config_dir,
-    await_resume_to_completion, before_session_env, conversation_store_agent, discovery_key,
-    fall_back_after_failure, overlay_env, proxy_degraded_notice, publish_rejection,
-    refresh_spawn_model_effort, resolve_mcp_servers, set_up_current, AdapterSetup, McpAgent,
-    McpHostEnv, McpPaths, McpSandboxScope, Readmission,
+    await_resume_to_completion, before_session_env, conversation_sandbox_store,
+    conversation_store_agent, discovery_key, fall_back_after_failure, overlay_env,
+    proxy_degraded_notice, publish_rejection, refresh_spawn_model_effort, resolve_mcp_servers,
+    set_up_current, AdapterSetup, McpAgent, McpHostEnv, McpPaths, McpSandboxScope, Readmission,
 };
 use super::sink::DrainWriteError;
 use super::teardown::{
@@ -1677,6 +1677,10 @@ impl<S: BroadcastSink> Drain<S> {
         config.mcp_credentials = resolved_mcp.credentials;
         if let Some(store_agent) = store_agent {
             config.store_agent = store_agent;
+        }
+        if let (true, Ok(cfg)) = (config.sandbox_info.is_some(), resolved.as_ref()) {
+            config.sandbox_store =
+                conversation_sandbox_store(cfg, &config.tool, &config.store_agent, session_id);
         }
         notices
     }

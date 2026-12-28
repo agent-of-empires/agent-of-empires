@@ -60,6 +60,8 @@ fn spawn_config(
         stored_acp_session_id,
         fork_from: None,
         fork_origin: None,
+        sandbox_store: None,
+        fork_source_store: None,
         fork_child: None,
         store_agent: Default::default(),
         seed_history_replay: false,

@@ -179,6 +179,8 @@ pub(super) enum ConnectMode {
 #[derive(Debug, Clone)]
 pub(super) struct ForkCheck {
     pub(super) parent: crate::session::AcpOrigin,
-    /// The store this process was launched with.
+    /// The store the parent conversation is read from: this launch's, or the one a sandboxed
+    /// fork was copied from.
     pub(super) store: Option<std::path::PathBuf>,
+    pub(super) sandboxed: bool,
 }

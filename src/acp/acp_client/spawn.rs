@@ -87,6 +87,10 @@ pub struct SpawnConfig {
     pub fork_child: Option<String>,
     /// The agent whose native store the launch uses, which a custom `agent_key` does not name.
     pub store_agent: String,
+    /// The host folder of this sandbox's `store_agent` store.
+    pub sandbox_store: Option<std::path::PathBuf>,
+    /// The store a sandboxed fork's parent conversation was copied from.
+    pub fork_source_store: Option<std::path::PathBuf>,
     pub sandbox_info: Option<SandboxInfo>,
     /// Selects the workspace mount layout when re-resolving MCP servers on respawn.
     pub workspace_info: Option<crate::session::WorkspaceInfo>,
@@ -437,11 +441,16 @@ impl LaunchedStore {
         config: &SpawnConfig,
         command: &std::process::Command,
         overrides: &[(String, String)],
+        sandbox: Option<&super::session_sandbox::SandboxArgv>,
     ) -> Self {
         Self {
             native: native_store_snapshot(config, &config.agent_key, command, overrides),
-            conversation: native_store_snapshot(config, &config.store_agent, command, overrides)
-                .and_then(|binding| binding.stores.into_iter().next()),
+            conversation: if config.sandbox_info.is_some() {
+                sandbox.and_then(|argv| argv.conversation_store.clone())
+            } else {
+                native_store_snapshot(config, &config.store_agent, command, overrides)
+                    .and_then(|binding| binding.stores.into_iter().next())
+            },
         }
     }
 }
@@ -673,7 +682,7 @@ pub(super) fn spawn_subprocess(
         "spawning ACP agent subprocess"
     );
 
-    let launched_store = LaunchedStore::of(config, cmd.as_std(), &[]);
+    let launched_store = LaunchedStore::of(config, cmd.as_std(), &[], None);
     let prime_runtime = prime_runtime_for_spawn(config, &spawn_command, cmd.as_std(), &[], None)?;
     if let Some(runtime) = &prime_runtime {
         let environment: Vec<_> = cmd

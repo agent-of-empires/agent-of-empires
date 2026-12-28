@@ -467,7 +467,12 @@ pub(super) async fn spawn_runner_detached(
     cmd.env_clear();
     apply_env_filter(cmd.as_std_mut(), config, &[]);
     apply_claude_store_route(cmd.as_std_mut(), config);
-    let launched_store = LaunchedStore::of(config, cmd.as_std(), &host_environment);
+    let launched_store = LaunchedStore::of(
+        config,
+        cmd.as_std(),
+        &host_environment,
+        sandbox_argv.as_ref(),
+    );
     if let Some(store) = &launched_store.conversation {
         cmd.arg("--conversation-store").arg(store);
     }

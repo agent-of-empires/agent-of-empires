@@ -135,6 +135,8 @@ pub(crate) fn known_container_workdir(sandbox: &SandboxInfo) -> Option<String> {
 /// `docker_binary` is `argv[0]` (docker/podman). Export `inherit_env` so the
 /// `-e KEY` flags in `docker_args` forward those values into the container.
 pub(super) struct SandboxArgv {
+    /// `SpawnConfig::sandbox_store`, while the agent in the container still writes to it.
+    pub(super) conversation_store: Option<PathBuf>,
     pub(super) docker_binary: String,
     pub(super) docker_args: Vec<String>,
     pub(super) exec_prefix_len: usize,
@@ -238,12 +240,32 @@ pub(super) fn build_sandbox_docker_argv(
         docker_args.push(a.clone());
     }
 
+    let conversation_store = config.sandbox_store.clone().filter(|_| {
+        crate::session::capture::store::declared_store(&config.store_agent).is_some_and(|store| {
+            // Claimed host-only paths are dropped, so only the sandbox environment can move it.
+            !env_entries
+                .iter()
+                .any(|entry| entry.key() == store.config_dir_env || entry.key() == "HOME")
+                && !volume_hides_store(&sandbox_config.extra_volumes, &store.default_dir)
+        })
+    });
+
     Ok(SandboxArgv {
+        conversation_store,
         docker_binary,
         docker_args,
         exec_prefix_len,
         inherit_env,
         target_env,
+    })
+}
+
+/// Whether one of `extra_volumes` mounts over the agent's store or its conversations.
+fn volume_hides_store(extra_volumes: &[String], store_dir: &str) -> bool {
+    let store = Path::new(crate::session::config::container_config::CONTAINER_HOME).join(store_dir);
+    extra_volumes.iter().any(|volume| {
+        let target = volume.split(':').nth(1).map(Path::new);
+        target.is_some_and(|target| target == store || target.starts_with(store.join("projects")))
     })
 }
 
@@ -356,6 +378,39 @@ mod tests {
         let mut config = env_test_spawn_config(cwd.to_path_buf());
         config.sandbox_info = Some(info.clone());
         config
+    }
+
+    /// A sandbox records its own store, unless the container is made to use another one.
+    #[test]
+    fn a_sandbox_store_is_recorded_only_while_the_agent_writes_to_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (entry, recorded) in [
+            ("OTHER=/x", true),
+            ("CLAUDE_CONFIG_DIR=/x", false),
+            ("CLAUDE_CONFIG_DIR", false),
+            ("HOME=/x", false),
+        ] {
+            let _env = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/h")]);
+            let mut info = sandbox("aoe-sandbox-store", None);
+            info.extra_env = Some(vec![entry.into()]);
+            let mut config = sandbox_config(tmp.path(), &info);
+            config.sandbox_store = Some("/sandbox/store".into());
+            let argv = build_sandbox_docker_argv(&config, &info, "/workspace").unwrap();
+            assert_eq!(argv.conversation_store.is_some(), recorded, "{entry}");
+        }
+        for (volume, hidden) in [
+            ("/h:/root", false),
+            ("/h:/root/.claude/skills", false),
+            ("/h:/root/.claude", true),
+            ("/h:/root/.claude/projects", true),
+            ("/h:/root/.claude/projects/-workspace:ro", true),
+        ] {
+            assert_eq!(
+                volume_hides_store(&[volume.into()], ".claude"),
+                hidden,
+                "{volume}"
+            );
+        }
     }
 
     /// #2414: the create-time pin must beat a live recompute, which collapses

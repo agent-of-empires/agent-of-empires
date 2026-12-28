@@ -782,6 +782,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             ..
         } = resolved_mcp;
 
+        let mut fork_source_store = None;
         let (stored_acp_session_id, fork_from, seed_history_replay, context_reset, source_profile) =
             if req.sandbox_info.as_ref().is_some_and(|info| info.enabled) {
                 let native_key = wrapper_substitution
@@ -817,6 +818,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 if let (Some((source_store, child)), Some(parent)) =
                     (context.fork_copy, context.fork_from.clone())
                 {
+                    fork_source_store = Some(source_store.clone());
                     tokio::task::spawn_blocking(move || {
                         crate::session::conversation_carry::copy_fork_conversation(
                             &source_store,
@@ -885,6 +887,19 @@ impl<S: BroadcastSink> Supervisor<S> {
                 fork_from,
                 fork_origin: req.fork_origin.clone(),
                 fork_child: req.fork_child.clone(),
+                sandbox_store: req
+                    .sandbox_info
+                    .is_some()
+                    .then(|| {
+                        conversation_sandbox_store(
+                            &resolved_cfg,
+                            &req.tool,
+                            &store_agent,
+                            &req.session_id,
+                        )
+                    })
+                    .flatten(),
+                fork_source_store,
                 store_agent,
                 sandbox_info: req.sandbox_info.clone(),
                 workspace_info: req.workspace_info.clone(),
@@ -2228,6 +2243,27 @@ pub(super) fn apply_declared_config_dir(
     matches!(variable, "CLAUDE_CONFIG_DIR" | "CODEX_HOME").then_some(dir)
 }
 
+/// The host folder a sandboxed session's `store_agent` conversations are kept in.
+pub(super) fn conversation_sandbox_store(
+    cfg: &crate::session::config::Config,
+    tool: &str,
+    store_agent: &str,
+    session_id: &str,
+) -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let declared = cfg.session.agent_config_dir_for(tool, &home);
+    let store = crate::session::config::container_config::sandbox_store_dir(
+        crate::acp::agent_profiles::resolve(store_agent)
+            .native_config_agent
+            .unwrap_or(store_agent),
+        &home,
+        declared.as_deref(),
+        session_id,
+    )
+    .ok()??;
+    crate::session::capture::canonicalize_allowing_missing_leaf(&store)
+}
+
 /// The agent whose native store a launch uses: what `agent_execution_as` declares for it, else
 /// the backend it resolves to.
 pub(super) fn native_store_agent<'a>(
@@ -3126,6 +3162,12 @@ time.sleep(60)
         let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
 
         assert_eq!(config.fork_from.as_deref(), Some(FORK_SID));
+        // The record compares against the copy source; this launch writes to its own store.
+        assert_eq!(config.fork_source_store.as_deref(), Some(source.as_path()));
+        assert_eq!(
+            config.sandbox_store,
+            crate::session::capture::canonicalize_allowing_missing_leaf(&child)
+        );
         let read = |path: PathBuf| std::fs::read_to_string(path).ok();
         assert_eq!(read(child.join(&newer)).as_deref(), Some("new\n"));
         assert_eq!(read(child.join(&older)), None);

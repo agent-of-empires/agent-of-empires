@@ -63,7 +63,13 @@ impl AcpOrigin {
 
     /// Why a worker on `adapter` and `store` cannot fork this conversation, for the user. What
     /// was not recorded is not compared; what this worker cannot show counts as different.
-    pub fn refusal(&self, adapter: Option<&str>, store: Option<&Path>) -> Option<String> {
+    /// A `sandboxed` fork's `store` is the one its copy was taken from, fixed when it was made.
+    pub fn refusal(
+        &self,
+        adapter: Option<&str>,
+        store: Option<&Path>,
+        sandboxed: bool,
+    ) -> Option<String> {
         if let Some(recorded) = self
             .adapter
             .as_deref()
@@ -85,13 +91,22 @@ impl AcpOrigin {
         (!may_hold_conversation(folders, store)).then(|| {
             let used = store.map_or_else(
                 || "its folder is unknown".to_owned(),
-                |store| format!("it uses {}", store.display()),
+                |store| match sandboxed {
+                    true => format!("this fork was copied from {}", store.display()),
+                    false => format!("it uses {}", store.display()),
+                },
             );
+            let remedy = if sandboxed {
+                "If the agent's folder changed, set it back to the original one. Then delete this \
+                 fork and fork it again."
+            } else {
+                "If the original session moved to another account since, delete this fork and fork \
+                 it again. Otherwise set the agent's folder back to the original one, then start \
+                 this session again."
+            };
             format!(
                 "This fork did not start because the original conversation is stored in {}, but \
-                 {used}. The original session is unchanged. If the original session moved to \
-                 another account since, delete this fork and fork it again. Otherwise set the \
-                 agent's folder back to the original one, then start this session again.",
+                 {used}. The original session is unchanged. {remedy}",
                 recorded.display()
             )
         })
@@ -672,7 +687,7 @@ mod tests {
                 store: recorded.map(dir),
                 other_stores: Vec::new(),
             };
-            let message = origin.refusal(worker.0, worker.1.map(dir).as_deref());
+            let message = origin.refusal(worker.0, worker.1.map(dir).as_deref(), false);
             assert_eq!(message.is_some(), refusal.is_some(), "{message:?}");
             assert!(message
                 .unwrap_or_default()
@@ -689,8 +704,8 @@ mod tests {
             other_stores: vec![dir("shares")],
             ..record("other")
         };
-        assert_eq!(both.refusal(None, Some(&dir("shares"))), None);
-        assert!(both.refusal(None, Some(&dir("third"))).is_some());
+        assert_eq!(both.refusal(None, Some(&dir("shares")), false), None);
+        assert!(both.refusal(None, Some(&dir("third")), false).is_some());
         assert!(record("store").agrees_with(&record("shares")));
         assert!(!record("store").agrees_with(&record("other")));
     }
