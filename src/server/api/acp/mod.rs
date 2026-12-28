@@ -332,8 +332,8 @@ async fn launch_store_for(
 
 /// Refuse a change that stops the running agent for a launch that cannot follow, before it
 /// stops anything. `launched` is the row as that launch would read it. A caller whose locks
-/// must stay passes `None` for `current`: no hook runs, and what waits for one is left to the
-/// launch.
+/// must stay passes `None` for `current`: no hook runs, and `true` comes back when one decides
+/// the rest.
 async fn refuse_unlaunchable(
     state: &Arc<AppState>,
     current: Option<&crate::session::Instance>,
@@ -341,7 +341,7 @@ async fn refuse_unlaunchable(
     mut exclusion: Option<crate::server::acp_sandbox::LaunchExclusion>,
     outcome: &str,
     next: &str,
-) -> Result<Option<crate::server::acp_sandbox::LaunchExclusion>, Response> {
+) -> Result<(Option<crate::server::acp_sandbox::LaunchExclusion>, bool), Response> {
     let state = state.clone();
     let current = current.cloned();
     let checked = tokio::task::spawn_blocking(move || {
@@ -350,22 +350,23 @@ async fn refuse_unlaunchable(
             &launched.source_profile,
             Some(launched.id.clone()),
         )?;
-        match current {
-            Some(mut current) => crate::server::acp_sandbox::admit_relaunch(
-                &store,
-                &mut current,
-                &launched,
-                exclusion.as_mut(),
-            )?,
+        let hook_due = match current {
+            Some(mut current) => {
+                crate::server::acp_sandbox::admit_relaunch(
+                    &store,
+                    &mut current,
+                    &launched,
+                    exclusion.as_mut(),
+                )?;
+                false
+            }
             None => match launched.preflight_relaunch(&store, false) {
                 // The launch is held and starts after the login.
-                Err(error) if error.is::<crate::session::SandboxLoginRequired>() => {}
-                checked => {
-                    checked?;
-                }
+                Err(error) if error.is::<crate::session::SandboxLoginRequired>() => false,
+                checked => checked?,
             },
-        }
-        Ok(exclusion)
+        };
+        Ok((exclusion, hook_due))
     })
     .await
     .unwrap_or_else(|error| Err(error.into()));

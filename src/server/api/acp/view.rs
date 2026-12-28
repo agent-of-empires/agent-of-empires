@@ -103,6 +103,31 @@ pub async fn acp_enable(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    enable_structured_view(state, id, false).await
+}
+
+/// Run the `before_start` hook the switch to `switched` waits for, then the switch again. The
+/// caller holds no lock.
+async fn enable_after_hook(state: Arc<AppState>, mut switched: Instance) -> Response {
+    let id = switched.id.clone();
+    let hook_state = state.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let store = crate::server::session_store::NativeSessionStore::open(
+            hook_state,
+            &switched.source_profile,
+            Some(switched.id.clone()),
+        )?;
+        switched.resolve_due_before_start(&store, &mut Instance::mint_before_start_env)
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
+    match resolved {
+        Ok(()) => Box::pin(enable_structured_view(state, id, true)).await,
+        Err(error) => launch_error_response("before_start hook", &error),
+    }
+}
+
+async fn enable_structured_view(state: Arc<AppState>, id: String, hook_resolved: bool) -> Response {
     if let Some(resp) = read_only_block(&state) {
         return resp;
     }
@@ -115,7 +140,7 @@ pub async fn acp_enable(
     let namespace = state.profile_namespace.clone().read_owned().await;
     // Serializes the transition with disable and with the deferred spawn.
     let inst_lock = state.instance_lock(&id).await;
-    let _transition_guard = inst_lock.lock().await;
+    let transition_guard = inst_lock.lock().await;
     let Some(mut instance) = find_instance(&state, &id).await else {
         return session_not_found();
     };
@@ -176,13 +201,19 @@ pub async fn acp_enable(
     let admitted = refuse_unlaunchable(
         &state,
         None,
-        switched,
+        switched.clone(),
         None,
         "The view was not switched, and nothing changed.",
         "switch the view again",
     );
-    if let Err(refused) = admitted.await {
-        return refused;
+    match admitted.await {
+        Ok((_, true)) if !hook_resolved => {
+            // The hook may call `aoe` on this session.
+            drop((transition_guard, namespace));
+            return enable_after_hook(state.clone(), switched).await;
+        }
+        Ok(_) => {}
+        Err(refused) => return refused,
     }
     if let Err(resp) = commit_structured_view(
         &state,
