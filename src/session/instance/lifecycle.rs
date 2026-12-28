@@ -1026,6 +1026,15 @@ mod tests {
         assert!(row.restore_refused_restart_fields(&before, &admitted, Status::Starting));
         assert_eq!(row.unwritten_pin, before.unwritten_pin);
         assert_eq!(row.launch_declaration, before.launch_declaration);
+
+        // A failed copy gets its account back although a capture holds the group.
+        let mut admitted = admitted;
+        admitted.tool = "b".into();
+        let mut row = admitted.clone();
+        row.agent_session_id = Some("captured".into());
+        assert!(row.restore_failed_carry_fields(&before, &admitted));
+        assert_eq!(row.tool, before.tool);
+        assert_eq!(row.agent_session_id.as_deref(), Some("captured"));
     }
 
     #[test]

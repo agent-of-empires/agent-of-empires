@@ -14725,10 +14725,7 @@ async fn a_failed_terminal_carry_leaves_the_row_on_its_account() {
         assert_eq!(live.agent_session_binding, row.agent_session_binding);
         assert_eq!(live.status, Status::Error);
         let error = live.last_error.as_deref().unwrap_or_default();
-        assert!(
-            error.contains("conversation is safe"),
-            "{required}: {error}"
-        );
+        assert!(error.contains("again to retry"), "{required}: {error}");
     }
 }
 

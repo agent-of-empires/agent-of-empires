@@ -3566,11 +3566,25 @@ fn restore_failed_carry(
         tracing::warn!(target: "session.restart", session = %admitted.id, ?restored, "could not restore the account after a failed copy");
     }
     // `last_error` is not stored, and a Terminal row adopts none from the launched copy.
-    let message = crate::session::conversation_carry::CarryFailed.to_string();
+    let next = if matches!(restored, Ok(Some(_))) {
+        "Switch to that account again to retry."
+    } else {
+        "The session still shows the new account. Switch back to the previous one, then try again."
+    };
+    let message = format!("{} {next}", crate::session::conversation_carry::CarryFailed);
     if let Err(error) = native.adopt_last_error(started, message) {
         tracing::warn!(target: "session.restart", session = %admitted.id, %error, "could not publish the failed copy");
     }
     restored.ok().flatten()
+}
+
+/// What [`restore_failed_carry`] published on the row, which says what to do next.
+async fn carry_failure_message(state: &AppState, id: &str) -> String {
+    let rows = state.instances.read().await;
+    rows.iter()
+        .find(|row| row.id == id)
+        .and_then(|row| row.last_error.as_deref().map(str::to_owned))
+        .unwrap_or_else(|| crate::session::conversation_carry::CarryFailed.to_string())
 }
 
 /// Whether a restart into `tool` (under `target`, when it moves profile) swaps the account of
@@ -4121,14 +4135,12 @@ async fn finish_structured_restart(
             if let Some(response) = lifecycle_rejection(state, &error) {
                 return response;
             }
-            if let Some(failure) =
-                error.downcast_ref::<crate::session::conversation_carry::CarryFailed>()
-            {
+            if error.is::<crate::session::conversation_carry::CarryFailed>() {
                 tracing::warn!(target: "http.api.sessions", session = %id, error = %format_args!("{error:#}"), "structured restart failed");
                 return api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "start_failed",
-                    failure.to_string(),
+                    carry_failure_message(state, id).await,
                 );
             }
             if let Some(response) = sandbox_migration_response(state, id, &error).await {
@@ -5819,12 +5831,10 @@ async fn prepare_agent_session_inner(
                 launch_rejection(&state, &error, report_start || report_restart)
             {
                 response
-            } else if let Some(failure) =
-                error.downcast_ref::<crate::session::conversation_carry::CarryFailed>()
-            {
+            } else if error.is::<crate::session::conversation_carry::CarryFailed>() {
                 crate::server::api::api_error_with_code_header(
                     ApiErrorCode::StartFailed,
-                    failure.to_string(),
+                    carry_failure_message(&state, &id).await,
                 )
             } else if error.is::<crate::session::NativeStoreUnavailable>()
                 || error.is::<crate::session::LaunchFinalizationPending>()

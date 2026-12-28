@@ -892,7 +892,7 @@ fn carry_refuses_unproven_destination_before_writing() {
 
 /// A restart's copy to the new account failed, so its row goes back to the account it was on.
 #[derive(Debug, thiserror::Error)]
-#[error("Could not copy your conversation to the new account. Your conversation is safe. Switch to that account again to retry.")]
+#[error("Could not copy your conversation to the new account. Your conversation is safe.")]
 pub struct CarryFailed;
 
 impl ConversationCarry {
