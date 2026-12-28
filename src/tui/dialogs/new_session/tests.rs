@@ -1922,6 +1922,8 @@ fn a_refresh_closes_a_confirmation_when_only_the_structured_adapter_changed() {
     let mut dialog = NewSessionDialog::new_with_tools(vec!["mine"], missing);
     dialog.set_structured_capable(true);
     dialog.set_structured(true);
+    // The test constructor skips the config prefill a first refresh brings.
+    dialog.refresh_available_tools(AvailableTools::with_tools(&["mine"]));
     dialog.handle_key(key(KeyCode::Enter));
     for (command, open) in [("mine-acp", true), ("mine-acp --new", false)] {
         adapter(command);
