@@ -19,6 +19,7 @@ import { TerminalSettings } from "./TerminalSettings";
 import { FontSettings } from "./settings/FontSettings";
 import {
   fetchDevices,
+  fetchSpeech,
   fetchProfiles,
   fetchThemes,
   getSettingsSchema,
@@ -32,7 +33,7 @@ import {
 } from "../lib/api";
 import { claimThemeWrite, confirmThemeWrite, isLatestThemeWrite } from "../lib/themeWrites";
 import { dispatchThemePickerChanged } from "../hooks/useResolvedTheme";
-import { loadSettings, saveField, useProfileSettings } from "../lib/settingsStore";
+import { loadSettings, saveField, trackSave, useProfileSettings } from "../lib/settingsStore";
 import type { ProfileInfo, SettingsFieldDescriptor } from "../lib/types";
 import { refreshAgents } from "../lib/agentDisplayName";
 import { SchemaSection } from "./settings/SchemaSection";
@@ -57,7 +58,7 @@ import { ProfileSelector } from "./settings/ProfileSelector";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import type { SettingsSearchHit } from "./settings/settingsSearchIndex";
 import { groupSidebar, type SidebarItem, type SidebarTab } from "./settings/settingsSidebar";
-import { revealSettingsAnchor } from "./settings/settingsSearchRows";
+import { revealSettingsAnchor, SETTINGS_SEARCH_ROWS, SUGGEST_WORDS_ROW } from "./settings/settingsSearchRows";
 import { WorktreePathPreview } from "./settings/WorktreePathPreview";
 import {
   CITYHALL_TAB_IDS,
@@ -387,6 +388,17 @@ export function SettingsView({
     const nav = phoneList ? sectionListRef.current : sidebarRef.current;
     nav?.querySelector<HTMLElement>(`[data-settings-tab="${activeTab}"]`)?.focus();
   }, [hasSuggestionProviders, phoneList, activeTab]);
+  /** Null while nothing is suggested, as with a cloud provider. */
+  const [suggestedWords, setSuggestedWords] = useState<number | null>(null);
+  const searchRows = useMemo(
+    () => SETTINGS_SEARCH_ROWS.filter((row) => row !== SUGGEST_WORDS_ROW || suggestedWords !== null),
+    [suggestedWords],
+  );
+  const countSuggestedWords = () =>
+    void fetchSpeech().then((status) => {
+      if (status && status !== "refused") setSuggestedWords(status.suggestions?.waiting ?? null);
+    });
+  useEffect(countSuggestedWords, []);
   const [deviceCount, setDeviceCount] = useState<number | null>(null);
   const [themeLabels, setThemeLabels] = useState<ReadonlyMap<string, string> | null>(null);
   const [wasPhoneList, setWasPhoneList] = useState(phoneList);
@@ -997,7 +1009,7 @@ export function SettingsView({
               description="What sends a push notification, for every browser."
               section="web"
               values={web}
-              hideFields={[...fieldsOnTab(schema, "web", "layout"), ...fieldsOnTab(schema, "web", "web-terminal")]}
+              onlyFields={fieldsOnTab(schema, "web", "notifications")}
               loaded={!!settings}
             />
             <SchemaSection
@@ -1029,7 +1041,26 @@ export function SettingsView({
           </div>
         );
       case "security":
-        return <SecuritySettings />;
+        return (
+          <>
+            <SecuritySettings />
+            <SchemaSection
+              {...common}
+              title="Servers"
+              description="Other computers where you run AoE."
+              section="web"
+              values={web}
+              onlyFields={fieldsOnTab(schema, "web", "security")}
+              // Drawn by the servers row, so a jump to it goes there.
+              hideFields={["server_name"]}
+              focusRequest={
+                focusRequest?.field === "server_name" ? { ...focusRequest, field: "servers" } : focusRequest
+              }
+              loaded={!!settings}
+              guard={schemaGuard()}
+            />
+          </>
+        );
       case "devices":
         return (
           <>
@@ -1059,7 +1090,13 @@ export function SettingsView({
       case "skills":
         return <SkillsManager readOnly={readOnly || cityhall} />;
       case "speech":
-        return <SpeechSetup readOnly={readOnly} />;
+        return (
+          <SpeechSetup
+            readOnly={readOnly}
+            onSuggested={countSuggestedWords}
+            showSuggested={anchorRequest?.id === SUGGEST_WORDS_ROW.id ? anchorRequest : null}
+          />
+        );
       case "suggestions":
         return (
           <SuggestionsSettings
@@ -1081,6 +1118,7 @@ export function SettingsView({
     theme: typeof themeName === "string" ? themeLabels?.get(themeName) : undefined,
     profiles: profiles.length > 0 ? String(profiles.length) : undefined,
     devices: deviceCount === null ? undefined : String(deviceCount),
+    speech: suggestedWords ? String(suggestedWords) : undefined,
   };
   const showProfilePicker = !cityhall && profileScopedTabs.includes(activeTab);
   const showEveryProfile = !cityhall && showsEveryProfile(searchSchema, activeTab);
@@ -1104,6 +1142,7 @@ export function SettingsView({
         schema={searchSchema}
         sidebar={sidebar}
         plugins={plugins}
+        searchRows={searchRows}
         schemaLoading={schemaLoading}
         onSearchJump={handleSearchJump}
         onBackToList={showList ? undefined : pluginId !== null ? onClosePlugin : onShowList}
@@ -1185,6 +1224,12 @@ export function SettingsView({
               >
                 {item.icon}
                 {item.label}
+                {item.id === "speech" && listValues.speech && (
+                  <span className="ml-auto text-meta tabular-nums text-text-secondary">
+                    <span className="sr-only">, suggested words: </span>
+                    {listValues.speech}
+                  </span>
+                )}
               </button>
             ),
           )}
@@ -1251,7 +1296,14 @@ export function SettingsView({
               disabled={offline}
               className="space-y-5 disabled:opacity-50 border-0 m-0 p-0 min-w-0"
             >
-              <SettingsPageContext.Provider value={{ profilePage: showProfilePicker, allWeb }}>
+              <SettingsPageContext.Provider
+                value={{
+                  profilePage: showProfilePicker,
+                  allWeb,
+                  readOnly,
+                  trackSave: (save) => trackSave(selectedProfile, save),
+                }}
+              >
                 <SettingsFolds>{renderTabContent()}</SettingsFolds>
               </SettingsPageContext.Provider>
             </fieldset>

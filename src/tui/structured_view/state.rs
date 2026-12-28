@@ -8,16 +8,17 @@ use std::time::Instant;
 
 use ratatui::layout::Rect;
 use ratatui_textarea::TextArea;
+use tokio::task::JoinSet;
 
 use super::input::{Focus, Intent};
 use super::queue::QueueMirror;
 use super::reducer::AcpTranscript;
 use super::{slash, PromptDraft};
-use crate::acp::client::{HttpClient, PluginCommandView, WsHandle};
+use crate::acp::client::{HttpClient, HttpError, PluginCommandView, WsHandle};
 use crate::acp::session_paths::SessionPathRoots;
 use crate::acp::state::{AvailableCommand, SessionNotice};
-use crate::daemon::DaemonEndpoint;
 use crate::daemon::QueuedPromptView;
+use crate::daemon::{DaemonEndpoint, WsError};
 use crate::plugin::ui_state::{Notification, UiSnapshot};
 use crate::session::config::NoticePolicy;
 use crate::tui::components::hover::HoverState;
@@ -52,6 +53,11 @@ pub struct StructuredViewState {
     /// make the highlighted request diverge from the request the keys resolve.
     pub selected_approval: Option<String>,
     pub ws: Option<WsHandle>,
+    /// The reconnect running off the UI loop, if any.
+    pub reconnect: JoinSet<Result<WsHandle, WsError>>,
+    /// The queue refresh after a reconnect. A newer queue change replaces it, so
+    /// its older answer is never applied.
+    pub queue_refresh: JoinSet<Result<Vec<QueuedPromptView>, HttpError>>,
     /// True once a reduced state has arrived since the socket last dropped or
     /// lagged. Gates actions with side effects the Daemon may have outdated.
     pub snapshot_fresh: bool,
@@ -496,6 +502,8 @@ impl StructuredViewState {
             scroll_anchor: RefCell::new(None),
             selected_approval: None,
             ws,
+            reconnect: JoinSet::new(),
+            queue_refresh: JoinSet::new(),
             snapshot_fresh: false,
             toast: None,
             dismissed_notices: HashSet::new(),
@@ -537,6 +545,14 @@ impl StructuredViewState {
             transcript_cache: RefCell::new(None),
             tool_diffs: RefCell::default(),
         }
+    }
+
+    /// Forget the socket. Turn edges are unobservable without one, so the
+    /// submit lock goes too.
+    pub fn drop_socket(&mut self) {
+        self.ws = None;
+        self.snapshot_fresh = false;
+        self.in_flight = false;
     }
 
     /// Drop the plugin pane overlay if up, returning focus to the transcript

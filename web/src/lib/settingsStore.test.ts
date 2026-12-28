@@ -6,7 +6,14 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 vi.mock("./api", () => ({ fetchSettings: vi.fn() }));
 
 import { fetchSettings, type SaveOutcome } from "./api";
-import { loadSettings, resetSettingsStore, saveField, useProfileSettings, type SettingsView } from "./settingsStore";
+import {
+  loadSettings,
+  resetSettingsStore,
+  saveField,
+  trackSave,
+  useProfileSettings,
+  type SettingsView,
+} from "./settingsStore";
 
 function deferred<T>() {
   let resolve: (value: T) => void = () => {};
@@ -342,5 +349,27 @@ describe("settings store", () => {
 
     await waitFor(() => expect(pluginList(b)).toEqual(["b", "c"]));
     expect(vi.mocked(fetchSettings).mock.calls.length).toBeGreaterThan(before);
+  });
+
+  it("shows a failed save's error while the refresh stalls", async () => {
+    const a = await seed("A", ["a"]);
+    act(() => void trackSave("A", async () => "Not removed"));
+    await waitFor(() => expect(a.result.current.error).toBe("Not removed"));
+  });
+
+  it("drops a failed save's error once a newer save went through", async () => {
+    const a = await seed("A", ["a"]);
+    vi.mocked(fetchSettings).mockResolvedValue(plugins([]));
+    const first = deferred<string | null>();
+    const second = deferred<string | null>();
+    const saves = [trackSave("A", () => first.promise), trackSave("A", () => second.promise)];
+    await act(async () => {
+      first.resolve("Not removed");
+      await Promise.resolve();
+      second.resolve(null);
+      await Promise.all(saves);
+    });
+    expect(a.result.current.error).toBeNull();
+    expect(listOf(a)).toEqual([]);
   });
 });

@@ -113,6 +113,7 @@ You can browse tips from **Ctrl+K > Show tips** even with the bar hidden.
 | `row_tag` | `"branch"` | Controls the compact metadata shown next to each TUI session title: `none` shows nothing; `auto` shows the profile tag only in all-profiles view; `profile` always shows the profile tag; `sandbox` shows `sb` on sandboxed sessions; `branch` shows a compact worktree or workspace branch tag. The profile tag comes before the title and stays when the title is cut. It is one letter when every profile starts with a different letter, and a short code otherwise. The other tags come after the title. |
 | `show_activity_age` | `true` | Show the age column at the right edge of each TUI session row: time since the agent stopped on `Idle` rows, time since last access on `Unknown` rows, and remaining snooze time on snoozed rows. |
 | `show_structured_badge` | `true` | Show the `[structured]` badge on Structured view rows in the TUI session list. Hiding it returns the width to the title and plugin row badges; the row still opens the Structured view. TUI only; the web session list never shows the badge. |
+| `show_terminal_row` | `false` | List the [home terminal](web/terminal.md#home-terminal) as the last row of the TUI session list, above the system-health strip. The command palette opens it either way. TUI only. |
 | `hide_snoozed_with_stopped` | `false` | Count snoozed sessions among the rows the TUI's `y` filter hides, so a group's header counts them in its `shown/total` figure. Only applies while stopped sessions are hidden. Under Groups grouping a session outside every Group stays visible, as stopped ones do; Repository grouping places every session in a group. TUI only. |
 | `sidebar_position` | `"left"` | Places the TUI session list on the left or right. Narrower than `narrow_breakpoint` columns the layout follows `narrow_layout` instead. Global only. |
 | `narrow_layout` | `"stacked"` | How the TUI lays out the session list and preview once the terminal is too narrow for them side by side (narrower than `narrow_breakpoint`). `stacked` puts the list above the preview; `one_pane` shows only one pane at a time, the list normally and the preview while it is the pane being worked in (live mode relaying keys, an interactive structured transcript, a retained trashed transcript, or System Health), then Esc or Ctrl+Q returns to the list; `big_preview` keeps the stack but squeezes the list to its minimum while the preview is that active pane, giving the preview most of the height. Global only, under Settings > Global > Defaults. |
@@ -315,7 +316,7 @@ Give the agent an ACP launch command; it must speak the [Agent Client Protocol](
 
 The value is split into argv and executed with no shell, so wrap explicitly for shell features (`sh -lc '...'`). A matching `custom_agents` entry is needed only for the agent picker, not for an explicit ACP switch target. Built-in names take precedence.
 
-A structured session of such an agent can be forked when the agent also declares `agent_execution_as` and `agent_config_dir` for a built-in whose adapter forks (currently `claude`) and the session isn't sandboxed. The fork runs `session/fork` through the agent's own command and stays in the parent's profile, since another profile can give the same name another command and store. It fails, rather than starting an empty session, when that command's adapter does not advertise `session/fork`. `agent_detect_as` alone does not enable it.
+A structured session of such an agent can be forked when the agent also declares `agent_execution_as` and `agent_config_dir` for a built-in whose adapter forks (currently `claude`). The fork runs `session/fork` through the agent's own command and stays in the parent's profile, since another profile can give the same name another command and store. It fails, rather than starting an empty session, when that command's adapter does not advertise `session/fork`. `agent_detect_as` alone does not enable it.
 
 A wrapper around a supported agent needs no `agent_acp_cmd` at all: map it with `agent_detect_as` and it inherits the base agent's ACP adapter, which also lights up **Switch to structured view** on an existing terminal session. **The wrapper binary is never executed** in that case, so anything it does outside the CLI (selecting an account, gateway, or profile by setting env) does not apply. Inheritance works for bases with a built-in adapter (`claude`, `codex`, `opencode`, `gemini`, `vibe`, `pi`, `omp`, `kimi`, `prime-agent`) and for ACP agents an approved plugin provides, which keep their proxy, declared compatibility and failure policy.
 
@@ -567,6 +568,15 @@ The daemon reports `STATUS=<n> running, <n> waiting, <n> idle` to systemd, visib
 default_branch = "main"   # auto-detected when unset
 context_lines = 3
 ```
+
+## Speech
+
+```toml
+[speech]
+suggest_words = true   # suggest a word you fixed in two dictated messages for My words
+```
+
+Only with your own Speech server, see [Dictation](../structured-view/interface.md#dictation). It is the switch **Suggest words I fix twice** under **Settings > Speech**. Global only. The connection to the server is not in this file.
 
 ## Updates
 

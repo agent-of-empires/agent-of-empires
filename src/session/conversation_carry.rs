@@ -13,11 +13,20 @@
 //! `Instance::swap_tool` already parks the outgoing ids for it.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{Read, Seek};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use nix::errno::Errno;
 
 use crate::agents::{AgentDef, SessionCaptureBackend};
+use crate::session::anchored_fs::missing_or_hostile;
 use crate::session::capture::is_valid_session_id;
 use crate::session::config::container_config;
 use crate::session::config::profile_config::resolve_config_or_warn;
@@ -30,6 +39,42 @@ const TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 /// Encoded-cwd directories scanned under `projects/`. One entry per directory
 /// an account has ever run the agent in.
 const PROJECT_DIR_SCAN_MAX: usize = 4096;
+
+const HELPER_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+const HELPER_MOUNT: &str = "/aoe-source";
+/// Arguments: the mounted store, the pattern's folder, the file name and the size limit.
+/// Exits 10 with no file, 11 for one that is not regular and 12 for one over the limit.
+/// The path is checked on the opened descriptor, since the source's sandbox can swap it.
+/// Opening a pipe swapped in there would block, so a signal ends it.
+const HELPER_SCRIPT: &str = r#"
+root=$1 prefix=$2 leaf=$3 max=$4
+base=$root${prefix:+/$prefix}
+best= odd=
+if [ ! -L "$base" ]; then
+  for dir in "$base"/* "$base"/.[!.]* "$base"/..?*; do
+    [ -L "$dir" ] && continue
+    file=$dir/$leaf
+    if [ -L "$file" ]; then odd=1; continue; fi
+    [ -e "$file" ] || continue
+    if [ ! -f "$file" ]; then odd=1; continue; fi
+    if [ -z "$best" ] || [ "$file" -nt "$best" ]; then best=$file; fi
+  done
+fi
+if [ -z "$best" ]; then
+  [ -n "$odd" ] && exit 11
+  exit 10
+fi
+trap 'exit 1' TERM
+(sleep 3; kill -TERM $$) >/dev/null 2>&1 &
+exec 3<"$best" || exit 1
+kill $! 2>/dev/null
+trap - TERM
+[ -f /proc/self/fd/3 ] && [ "$(readlink /proc/self/fd/3)" = "$best" ] || exit 11
+size=$(stat -L -c %s /proc/self/fd/3) || exit 1
+[ "$size" -le "$max" ] || exit 12
+printf '\0%s\0%s\0' "${best#"$root"/}" "$size" >&2
+exec head -c "$size" <&3
+"#;
 
 /// A planned copy of one session's transcript from the outgoing account's
 /// agent config root into the incoming account's.
@@ -562,7 +607,8 @@ impl ConversationCarry {
             .with_context(|| format!("opening {}", self.target_root.display()))?;
         let mut confirmed = HashSet::new();
         for session_id in &self.session_ids {
-            let (relatives, capped) = claude_transcripts_for(&source, session_id)?;
+            let (found, capped) = claude_transcripts_for(&source, claude_pattern()?, session_id)?;
+            let relatives = matched(found);
             if relatives.is_empty() {
                 anyhow::ensure!(
                     !(self.required && capped),
@@ -702,7 +748,8 @@ fn relocate_known_bindings(
         // the binding carries the physical host cwd while Claude wrote
         // the transcript under the container's cwd namespace, so a
         // cwd-derived path would miss the very file the store holds.
-        let (relatives, _) = claude_transcripts_for(&source, &binding.session_id)?;
+        let (found, _) = claude_transcripts_for(&source, claude_pattern()?, &binding.session_id)?;
+        let relatives = matched(found);
         anyhow::ensure!(
             !relatives.is_empty(),
             "could not carry conversation {}: no transcript in {}",
@@ -758,6 +805,305 @@ pub(crate) fn carry_fork_parent(instance: &mut Instance) -> Result<()> {
         instance.resume_binding = resume;
     }
     Ok(())
+}
+
+/// Why a sandboxed fork did not get its parent's conversation, in the user's words.
+#[derive(Debug, thiserror::Error)]
+enum ForkCopyRefusal {
+    #[error("This fork didn't start, because the source session's conversation folder no longer exists. Delete this fork and fork a session that still has the conversation.")]
+    StoreGone,
+    #[error("This fork didn't start, because the source session's sandbox has no file for this conversation. Delete this fork and fork a session that still has the conversation.")]
+    Missing,
+    #[error("This fork didn't start, because the source session's conversation file is a link or not a regular file, so it wasn't copied. Delete this fork and start a new session.")]
+    NotRegular,
+    #[error("This fork didn't start, because the source session's conversation is over the 2 GiB copy limit. Delete this fork and start a new session.")]
+    TooBig,
+    #[error("This fork didn't start, because the source session's conversation has no complete line yet. The fork is kept, so start it again after the source session replies.")]
+    NoCompleteLine,
+    #[error("This fork didn't start, because {0} couldn't read the source session's conversation. The fork is kept. Check that {0} is running and has the sandbox image, then start it again.")]
+    Helper(&'static str),
+    #[error("This fork didn't start, because only the sandbox can read the source session's conversation, and AoE can't do that with {0}. Delete this fork and start a new session.")]
+    NoHelper(&'static str),
+    #[error("This fork didn't start, because the source session's folder has ':' in its path, so its conversation can't be read. Delete this fork and start a new session.")]
+    ColonInPath,
+    #[error("This fork didn't start, because the source session's conversation couldn't be copied. The fork is kept, so you can start it again.")]
+    Failed,
+}
+
+/// The native agent whose store a structured fork of the sandboxed `instance` reads or writes,
+/// and that store.
+fn fork_store(instance: &Instance) -> Option<(&'static AgentDef<'static>, PathBuf)> {
+    let profile = instance.effective_profile();
+    let agent = crate::session::fork::structured_fork_native_agent(
+        &instance.tool,
+        instance.agent_name.as_deref(),
+        &resolve_config_or_warn(&profile).session,
+    )?;
+    let home = dirs::home_dir()?;
+    let store = config_root(instance, &profile, &instance.tool, agent, &home)?;
+    Some((agent, store))
+}
+
+/// The store a structured fork of the sandboxed `source` copies from, or why it can't be forked,
+/// in the user's words.
+pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
+    const NOT_MOVED: &str = "This fork wasn't created, because the source session's sandbox hasn't moved to its own folder yet. Stop the other sandboxed sessions of this agent, run `aoe migrate`, then fork again.";
+    const UNCHECKED: &str = "This fork wasn't created, because AoE couldn't check the source session's sandbox. The Daemon's log says why.";
+    let profile = source.effective_profile();
+    let agent_name = source.agent_name.as_deref();
+    let path = source.repo_config_path();
+    if !crate::session::fork::structured_fork_capable_in(&profile, path, &source.tool, agent_name) {
+        return Err(crate::session::fork::STRUCTURED_FORK_NEEDS_FORKING_AGENT);
+    }
+    if let Some(reason) =
+        crate::session::fork::sandbox_fork_refusal_in(&profile, path, &source.tool, agent_name)
+    {
+        return Err(reason);
+    }
+    let ready = crate::migrations::v033_isolate_sandbox_content::instance_ready(source)
+        .map_err(|error| {
+            tracing::warn!(target: "session.store", session = %source.id, error = %format_args!("{error:#}"), "could not check the fork source's store");
+            UNCHECKED
+        })?;
+    if !ready {
+        return Err(NOT_MOVED);
+    }
+    let (agent, store) = fork_store(source).ok_or(UNCHECKED)?;
+    if crate::migrations::v033_isolate_sandbox_content::structured_reset_pending(source, agent.name)
+    {
+        return Err("This fork wasn't created, because the source session's conversation is waiting to be reset. Start the source session once, then fork it again.");
+    }
+    Ok(store)
+}
+
+/// Put the newest file the agent keeps for `session_id` in `source_store` at the same path in
+/// the sandboxed fork `child`'s store, up to its last complete line.
+pub fn copy_fork_conversation(
+    source_store: &Path,
+    child: &Instance,
+    session_id: &str,
+) -> Result<()> {
+    try_copy_fork_conversation(source_store, child, session_id).map_err(|error| {
+        if error.downcast_ref::<ForkCopyRefusal>().is_some() {
+            error
+        } else {
+            error.context(ForkCopyRefusal::Failed)
+        }
+    })
+}
+
+fn try_copy_fork_conversation(
+    source_store: &Path,
+    child: &Instance,
+    session_id: &str,
+) -> Result<()> {
+    let (agent, child_store) = fork_store(child).context("the fork has no sandbox store")?;
+    let pattern = agent
+        .native_store
+        .and_then(|store| store.conversation_files.as_deref())
+        .context("the fork's agent names no conversation file")?;
+    let target = AnchoredDir::open(&child_store)?;
+    let (kept, _) = claude_transcripts_for(&target, pattern, session_id)?;
+    if !matched(kept).is_empty() {
+        return Ok(());
+    }
+
+    let (relative, file, len) = match read_directly(source_store, pattern, session_id) {
+        Err(error) if is_errno(&error, &[Errno::EACCES, Errno::EPERM]) => {
+            read_through_helper(source_store, child, &child_store, pattern, session_id)?
+        }
+        read => read?,
+    };
+    anyhow::ensure!(len <= TRANSCRIPT_MAX_BYTES as u64, ForkCopyRefusal::TooBig);
+    let mut lines = complete_lines(file, len)?;
+    if let Some(folder) = relative.parent() {
+        target.ensure_dir(folder)?;
+    }
+    let published = target.publish_file(
+        &relative,
+        &mut std::io::BufReader::with_capacity(1 << 20, &mut lines),
+        std::fs::Permissions::from_mode(0o600),
+        false,
+        None,
+    )?;
+    anyhow::ensure!(published, "the fork's store already has {relative:?}");
+    Ok(())
+}
+
+fn is_errno(error: &anyhow::Error, any: &[Errno]) -> bool {
+    error
+        .downcast_ref::<Errno>()
+        .is_some_and(|errno| any.contains(errno))
+}
+
+/// The newest regular file `pattern` names for `session_id` in `store`, with its path there
+/// and its size when opened. No link below `store` is followed.
+fn read_directly(store: &Path, pattern: &str, session_id: &str) -> Result<(PathBuf, File, u64)> {
+    let root = match AnchoredDir::open(store) {
+        Err(error) if is_errno(&error, &[Errno::ENOENT]) => {
+            return Err(error.context(ForkCopyRefusal::StoreGone))
+        }
+        root => root?,
+    };
+    let (found, _) = claude_transcripts_for(&root, pattern, session_id)?;
+    let mut newest: Option<(std::time::SystemTime, PathBuf, File)> = None;
+    let mut irregular = false;
+    for (relative, lookup) in found {
+        match lookup {
+            Ok(Some(true)) => {
+                let Some(file) = root.open_regular(&relative, usize::MAX)? else {
+                    continue;
+                };
+                let modified = file.metadata()?.modified()?;
+                if newest.as_ref().is_none_or(|(at, ..)| modified > *at) {
+                    newest = Some((modified, relative, file));
+                }
+            }
+            Ok(Some(false)) => irregular = true,
+            Ok(None) => {}
+            Err(error) if missing_or_hostile(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((_, relative, file)) = newest else {
+        anyhow::bail!(if irregular {
+            ForkCopyRefusal::NotRegular
+        } else {
+            ForkCopyRefusal::Missing
+        });
+    };
+    let len = file.metadata()?.len();
+    Ok((relative, file, len))
+}
+
+/// [`read_directly`] for a store AoE is denied: a one-shot container finds and reads the file
+/// as root, into an unnamed file beside the copy's destination.
+fn read_through_helper(
+    store: &Path,
+    child: &Instance,
+    child_store: &Path,
+    pattern: &str,
+    session_id: &str,
+) -> Result<(PathBuf, File, u64)> {
+    let runtime = crate::containers::get_container_runtime();
+    let runtime_name = runtime.display_name();
+    anyhow::ensure!(
+        crate::session::sandbox_login::helper::supports_runtime(runtime.kind),
+        ForkCopyRefusal::NoHelper(runtime_name)
+    );
+    anyhow::ensure!(
+        !store.as_os_str().as_bytes().contains(&b':'),
+        ForkCopyRefusal::ColonInPath
+    );
+    let image = &child
+        .sandbox_info
+        .as_ref()
+        .context("the fork has no sandbox")?
+        .image;
+    anyhow::ensure!(!image.starts_with('-'), "invalid sandbox image {image:?}");
+    let relabel = resolve_config_or_warn(&child.effective_profile())
+        .sandbox
+        .selinux_relabel
+        && runtime.base.supports_selinux_relabel;
+    let mut mount = store.as_os_str().to_os_string();
+    mount.push(format!(
+        ":{HELPER_MOUNT}:ro{}",
+        if relabel { ",z" } else { "" }
+    ));
+    let (folder, leaf) = split_pattern(pattern, session_id)?;
+    let name = format!("aoe-fork-copy-{}", uuid::Uuid::new_v4().simple());
+
+    let mut content = tempfile::tempfile_in(child_store)?;
+    let mut report = tempfile::tempfile()?;
+    let mut helper = runtime
+        .base
+        .command()
+        .args(["run", "--rm", "--name", &name, "--network", "none"])
+        // The conversation goes to stdout, and a log could outlive the container.
+        .args(["--log-driver", "none"])
+        .args(["--user", "0", "--pull", "never", "--entrypoint", "sh", "-v"])
+        .arg(mount)
+        .arg(image)
+        .args(["-c", HELPER_SCRIPT, "sh", HELPER_MOUNT])
+        .arg(&folder)
+        .arg(&leaf)
+        .arg(TRANSCRIPT_MAX_BYTES.to_string())
+        .stdin(Stdio::null())
+        .stdout(content.try_clone()?)
+        .stderr(report.try_clone()?)
+        .spawn()
+        .context(ForkCopyRefusal::Helper(runtime_name))?;
+    let Some(status) = crate::process::wait_with_timeout(&mut helper, HELPER_TIMEOUT)? else {
+        // Killing the client leaves the container running.
+        if let Err(error) = runtime.remove(&name, true) {
+            tracing::warn!(target: "session.store", %name, %error, "could not remove the fork helper");
+        }
+        return Err(anyhow::anyhow!("the fork helper timed out")
+            .context(ForkCopyRefusal::Helper(runtime_name)));
+    };
+
+    let mut stderr = Vec::new();
+    report.rewind()?;
+    report.take(64 * 1024).read_to_end(&mut stderr)?;
+    match status.code() {
+        Some(0) => {}
+        Some(10) => anyhow::bail!(ForkCopyRefusal::Missing),
+        Some(11) => anyhow::bail!(ForkCopyRefusal::NotRegular),
+        Some(12) => anyhow::bail!(ForkCopyRefusal::TooBig),
+        _ => {
+            return Err(anyhow::anyhow!(
+                "the fork helper ended with {status}: {}",
+                String::from_utf8_lossy(&stderr)
+            )
+            .context(ForkCopyRefusal::Helper(runtime_name)))
+        }
+    }
+    // The source's sandbox names the folder, so only a path the pattern names is used.
+    let mut reported = stderr.split(|byte| *byte == 0).skip(1);
+    let relative = reported
+        .next()
+        .map(|reported| Path::new(OsStr::from_bytes(reported)))
+        .filter(|path| {
+            path.components()
+                .all(|part| matches!(part, Component::Normal(_)))
+                && path.file_name() == Some(OsStr::new(&leaf))
+                && path.parent().and_then(Path::parent) == Some(&folder)
+        })
+        .context("the fork helper reported no path the pattern names")?
+        .to_path_buf();
+    // The size before the read, so a file cut during it is refused like a direct read's.
+    let len = std::str::from_utf8(reported.next().unwrap_or_default())?.parse()?;
+    content.rewind()?;
+    Ok((relative, content, len))
+}
+
+/// Fails when the file ends before the limit, so a file cut mid-copy is never published.
+struct WholeTake(std::io::Take<File>);
+
+impl Read for WholeTake {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.0.read(buffer)?;
+        if read == 0 && !buffer.is_empty() && self.0.limit() > 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(read)
+    }
+}
+
+/// `file` up to and including the last newline within its first `len` bytes.
+fn complete_lines(file: File, len: u64) -> Result<WholeTake> {
+    let mut buffer = vec![0; 64 * 1024];
+    let mut end = len;
+    while end > 0 {
+        let start = end.saturating_sub(buffer.len() as u64);
+        let chunk = &mut buffer[..(end - start) as usize];
+        file.read_exact_at(chunk, start)?;
+        if let Some(newline) = chunk.iter().rposition(|byte| *byte == b'\n') {
+            return Ok(WholeTake(file.take(start + newline as u64 + 1)));
+        }
+        end = start;
+    }
+    anyhow::bail!(ForkCopyRefusal::NoCompleteLine)
 }
 
 /// Whether AoE knows where this agent keeps one conversation inside its config
@@ -880,21 +1226,57 @@ pub fn launched_account(instance: &Instance) -> Option<&str> {
     (key == name).then_some(name)
 }
 
-/// Every `projects/<encoded-cwd>/<sid>.jsonl` under `root`.
+fn claude_pattern() -> Result<&'static str> {
+    crate::session::capture::store::declared_store("claude")
+        .and_then(|store| store.conversation_files.as_deref())
+        .context("Claude declares no conversation file")
+}
+
+/// The folder before `pattern`'s `*`, and the file name it gives `session_id`.
+fn split_pattern(pattern: &str, session_id: &str) -> Result<(PathBuf, String)> {
+    anyhow::ensure!(
+        is_valid_session_id(session_id),
+        "invalid conversation id {session_id:?}"
+    );
+    let (folder, name) = pattern
+        .split_once("*/")
+        .context("the conversation file pattern has no `*` folder")?;
+    Ok((
+        PathBuf::from(folder.trim_end_matches('/')),
+        name.replace("{session_id}", session_id),
+    ))
+}
+
+/// Each folder's path to the conversation file, and what is there, as
+/// [`AnchoredDir::regular_lookup`] answers it.
+type Transcripts = Vec<(PathBuf, Result<Option<bool>>)>;
+
+fn matched(found: Transcripts) -> Vec<PathBuf> {
+    found
+        .into_iter()
+        .filter(|(_, lookup)| matches!(lookup, Ok(Some(true))))
+        .map(|(relative, _)| relative)
+        .collect()
+}
+
+/// Every file `pattern` can name for `session_id` under `root`.
 ///
-/// The encoded directory is derived from the cwd the agent ran in, which for a
+/// The `*` folder is derived from the cwd the agent ran in, which for a
 /// sandboxed session is the container's workspace path rather than the host's,
-/// so this scans `projects/` instead of recomputing it. A session that moved
+/// so this scans for it instead of recomputing it. A session that moved
 /// between directories has one transcript per cwd it spoke in.
 /// The second value says the scan stopped at [`PROJECT_DIR_SCAN_MAX`], so a transcript may
 /// exist beyond it.
-fn claude_transcripts_for(root: &AnchoredDir, session_id: &str) -> Result<(Vec<PathBuf>, bool)> {
-    let projects = Path::new("projects");
-    if root.directory_modified(projects)?.is_none() {
+fn claude_transcripts_for(
+    root: &AnchoredDir,
+    pattern: &str,
+    session_id: &str,
+) -> Result<(Transcripts, bool)> {
+    let (projects, leaf) = split_pattern(pattern, session_id)?;
+    if root.directory_modified(&projects)?.is_none() {
         return Ok((Vec::new(), false));
     }
-    let leaf = format!("{session_id}.jsonl");
-    let encoded_dirs = root.read_dir(projects, PROJECT_DIR_SCAN_MAX)?;
+    let encoded_dirs = root.read_dir(&projects, PROJECT_DIR_SCAN_MAX)?;
     let capped = encoded_dirs.len() == PROJECT_DIR_SCAN_MAX;
     if capped {
         tracing::warn!(
@@ -905,13 +1287,14 @@ fn claude_transcripts_for(root: &AnchoredDir, session_id: &str) -> Result<(Vec<P
              beyond it will not be carried"
         );
     }
-    let mut found = Vec::new();
-    for encoded in encoded_dirs {
-        let relative = projects.join(encoded).join(&leaf);
-        if root.regular_exists(&relative) {
-            found.push(relative);
-        }
-    }
+    let found = encoded_dirs
+        .into_iter()
+        .map(|encoded| {
+            let relative = projects.join(encoded).join(&leaf);
+            let lookup = root.regular_lookup(&relative);
+            (relative, lookup)
+        })
+        .collect();
     Ok((found, capped))
 }
 
@@ -1157,5 +1540,295 @@ mod tests {
         set_age(&on_b, 60);
         carry(&account_b, &account_a, &["sid-a"]).run();
         assert_eq!(std::fs::read_to_string(&on_a).unwrap(), "first\nsecond\n");
+    }
+
+    /// A `docker` that runs the helper's script with the local `sh` on the mounted folder,
+    /// reading through mode bits as container root would.
+    #[cfg(unix)]
+    const FAKE_DOCKER: &str = r#"#!/bin/bash
+dir="$(dirname "$0")"
+case "$1" in
+  rm) echo "$*" >> "$dir/rm" ;;
+  run)
+    printf '%s\0' "$@" > "$dir/run"
+    [ -e "$dir/broken" ] && exit 125
+    [ -e "$dir/stuck" ] && exec sleep 600
+    while [ $# -gt 0 ] && [ "$1" != aoe-sandbox:test ]; do
+      case "$1" in -v|--volume) mount=$2 ;; esac
+      shift
+    done
+    shift
+    src=${mount%%:*} rest=${mount#*:}
+    args=()
+    for arg; do args+=("${arg//"${rest%%:*}"/"$src"}"); done
+    locked="$(cat "$dir/locked")"
+    mode="$(stat -c %a "$locked" 2>/dev/null || stat -f %Lp "$locked")"
+    chmod u+rwx "$locked"
+    sh "${args[@]}"
+    status=$?
+    chmod "$mode" "$locked"
+    exit $status ;;
+esac
+"#;
+
+    const FORK_SID: &str = "11111111-2222-3333-4444-555555555555";
+
+    fn unfinished_last_line(store: &Path) {
+        set_age(&seed_transcript(store, "stale", FORK_SID, "stale\n"), 3600);
+        seed_transcript(store, "real", FORK_SID, "a\nb\n{\"cut");
+    }
+
+    fn a_long_unfinished_last_line(store: &Path) {
+        let body = format!("\n{}", "x".repeat(64 * 1024));
+        seed_transcript(store, "real", FORK_SID, &body);
+    }
+
+    fn no_complete_line(store: &Path) {
+        seed_transcript(store, "real", FORK_SID, "{\"cut");
+    }
+
+    fn no_file(store: &Path) {
+        seed_transcript(store, "real", "another-id", "a\n");
+    }
+
+    fn no_store(_: &Path) {}
+
+    fn over_the_size_limit(store: &Path) {
+        let path = seed_transcript(store, "real", FORK_SID, "a\n");
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_len(TRANSCRIPT_MAX_BYTES as u64 + 1).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn only_skipped_entries(store: &Path) {
+        use std::os::unix::fs::symlink;
+        let outside = store.with_file_name("outside");
+        let secret = seed_transcript(&outside, "real", FORK_SID, "SECRET\n");
+        let projects = store.join("projects");
+        for name in ["linked-file", "folder/x", "pipe"] {
+            std::fs::create_dir_all(projects.join(name)).unwrap();
+        }
+        let leaf = format!("{FORK_SID}.jsonl");
+        symlink(&secret, projects.join("linked-file").join(&leaf)).unwrap();
+        symlink(secret.parent().unwrap(), projects.join("linked-dir")).unwrap();
+        std::fs::create_dir(projects.join("folder").join(&leaf)).unwrap();
+        let fifo = projects.join("pipe").join(&leaf);
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn skipped_entries_beside_a_regular_file(store: &Path) {
+        set_age(&seed_transcript(store, "real", FORK_SID, "a\nb\n"), 3600);
+        only_skipped_entries(store);
+    }
+
+    fn entries(root: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(root).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            let meta = path.symlink_metadata().unwrap();
+            if meta.is_dir() {
+                found.extend(entries(&path));
+            } else {
+                found.push((path, meta.len(), meta.modified().unwrap()));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    fn helper_argv_problems(argv: &str, source: &Path) -> Vec<String> {
+        let args: Vec<&str> = argv.split('\0').collect();
+        let pair = |flag: &str, value: &str| args.windows(2).any(|w| w == [flag, value]);
+        let mounts: Vec<&str> = args
+            .windows(2)
+            .filter(|w| ["-v", "--volume", "--mount"].contains(&w[0]))
+            .map(|w| w[1])
+            .collect();
+        let prefix = format!("{}:", source.display());
+        let mut problems = Vec::new();
+        if !pair("--network", "none") || !pair("--user", "0") {
+            problems.push("helper needs `--network none --user 0`".to_string());
+        }
+        if !pair("--log-driver", "none") {
+            problems.push("the runtime would log the conversation".to_string());
+        }
+        let read_only = |m: &str| m.ends_with(":ro") || m.ends_with(":ro,z");
+        if !matches!(mounts[..], [m] if m.starts_with(&prefix) && read_only(m)) {
+            problems.push(format!("helper mounts {mounts:?}"));
+        }
+        if !args.iter().any(|a| a.contains("/proc/self/fd/3")) {
+            problems.push("helper script does not check the file it opened".to_string());
+        }
+        problems
+    }
+
+    type Plant = fn(&Path);
+    /// What is planted, the folder AoE is denied, the copied text or part of the reason, and
+    /// the helper's fault.
+    type Row<'a> = (Plant, Option<&'a str>, Result<&'a str, &'a str>, &'a str);
+
+    #[cfg(unix)]
+    fn lock(bin: &Path, path: PathBuf) -> crate::session::test_support::BlockedFolder {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(bin.join("locked"), path.to_str().unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        crate::session::test_support::BlockedFolder(path)
+    }
+
+    fn fork_child() -> (Instance, PathBuf) {
+        let mut child = Instance::new("child", "/tmp");
+        child.tool = "claude".into();
+        child.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+        child.sandbox_info.as_mut().unwrap().image = "aoe-sandbox:test".into();
+        let home = dirs::home_dir().unwrap();
+        let store = container_config::sandbox_store_dir("claude", &home, None, &child.id);
+        let store = store.unwrap().unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        (child, store)
+    }
+
+    fn contents(root: &Path) -> Vec<(PathBuf, String)> {
+        entries(root)
+            .into_iter()
+            .map(|(path, ..)| {
+                let body = std::fs::read_to_string(&path).unwrap();
+                (path.strip_prefix(root).unwrap().to_path_buf(), body)
+            })
+            .collect()
+    }
+
+    fn stuck_helper_problem(bin: &Path, argv: &str) -> Option<String> {
+        let args: Vec<&str> = argv.split('\0').collect();
+        let name = args.windows(2).find(|w| w[0] == "--name").map(|w| w[1]);
+        let removed = std::fs::read_to_string(bin.join("rm")).unwrap_or_default();
+        (!name.is_some_and(|name| removed.contains(name)))
+            .then(|| format!("stuck helper {name:?} not removed: {removed:?}"))
+    }
+
+    #[cfg(unix)]
+    fn fork_row_problems(bin: &Path, (plant, locked, expected, fault): Row) -> Vec<String> {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().canonicalize().unwrap().join("source");
+        plant(&source);
+        let before = entries(&source);
+        for name in ["run", "rm", "broken", "stuck", "locked"] {
+            let _ = std::fs::remove_file(bin.join(name));
+        }
+        if !fault.is_empty() {
+            std::fs::write(bin.join(fault), "").unwrap();
+        }
+        let restore = locked.map(|relative| lock(bin, source.join(relative)));
+        let (child, store) = fork_child();
+        let result = copy_fork_conversation(&source, &child, FORK_SID);
+        drop(restore);
+
+        let mut wrong = Vec::new();
+        match (result.err().map(|error| format!("{error:#}")), expected) {
+            (None, Ok(_)) => {}
+            (Some(error), Err(reason)) if error.contains(reason) => {}
+            (error, _) => wrong.push(format!("returned {error:?}")),
+        }
+        let file = PathBuf::from(format!("projects/real/{FORK_SID}.jsonl"));
+        let wanted: Vec<_> = expected
+            .ok()
+            .map(|body| (file, body.to_string()))
+            .into_iter()
+            .collect();
+        let copied = contents(&store);
+        if copied != wanted {
+            wrong.push(format!("child store holds {copied:?}"));
+        }
+        if entries(&source) != before {
+            wrong.push("source store changed".to_string());
+        }
+        let argv = std::fs::read_to_string(bin.join("run")).ok();
+        match (&argv, locked) {
+            (Some(argv), Some(_)) => wrong.extend(helper_argv_problems(argv, &source)),
+            (None, None) => {}
+            _ => wrong.push(format!("helper ran: {}", argv.is_some())),
+        }
+        if fault == "stuck" {
+            wrong.extend(stuck_helper_problem(bin, argv.as_deref().unwrap_or("")));
+        }
+        wrong
+    }
+
+    #[test]
+    fn a_source_cut_while_it_is_copied_fails_the_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = seed_transcript(temp.path(), "real", FORK_SID, "a\nb\n");
+        let mut lines = complete_lines(File::open(&path).unwrap(), 4).unwrap();
+        let source = File::options().write(true).open(&path).unwrap();
+        source.set_len(3).unwrap();
+
+        assert_eq!(lines.read(&mut [0]).unwrap(), 1);
+        let error = lines.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_link_at_the_copys_destination_refuses_the_fork() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().canonicalize().unwrap();
+        seed_transcript(&source, "real", FORK_SID, "a\n");
+        let (child, store) = fork_child();
+        let link = seed_transcript(&store, "real", FORK_SID, "");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("elsewhere", &link).unwrap();
+
+        let error = copy_fork_conversation(&source, &child, FORK_SID).unwrap_err();
+        assert!(format!("{error:#}").contains("already has"), "{error:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_fork_copies_complete_lines_of_a_regular_file_or_refuses() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let _app = crate::session::test_support::isolate_app_dir();
+        let bin = tempfile::tempdir().unwrap();
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            bin.path(),
+            "docker",
+            FAKE_DOCKER,
+        );
+        let file = format!("projects/real/{FORK_SID}.jsonl");
+        let (direct, denied, copy) = (None, Some("projects"), Ok("a\nb\n"));
+        let mut rows: Vec<Row> = Vec::new();
+        for locked in [direct, denied] {
+            rows.push((unfinished_last_line, locked, copy, ""));
+            rows.push((skipped_entries_beside_a_regular_file, locked, copy, ""));
+            rows.push((a_long_unfinished_last_line, locked, Ok("\n"), ""));
+            rows.push((no_complete_line, locked, Err("no complete line"), ""));
+            rows.push((no_file, locked, Err("no file for this"), ""));
+            rows.push((over_the_size_limit, locked, Err("2 GiB copy limit"), ""));
+            rows.push((only_skipped_entries, locked, Err("not a regular file"), ""));
+        }
+        rows.push((unfinished_last_line, Some("projects/real"), copy, ""));
+        rows.push((unfinished_last_line, Some(&file), copy, ""));
+        rows.push((no_store, direct, Err("folder no longer exists"), ""));
+        let unread = Err("has the sandbox image");
+        rows.push((unfinished_last_line, denied, unread, "broken"));
+        rows.push((unfinished_last_line, denied, unread, "stuck"));
+        // The helper's script reads /proc, which only its Linux container has.
+        rows.retain(|row| cfg!(target_os = "linux") || row.1.is_none());
+
+        let problems: Vec<String> = rows
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let (locked, fault) = (row.1, row.3);
+                let wrong = fork_row_problems(&bin.path().join("bin"), row);
+                (!wrong.is_empty())
+                    .then(|| format!("row {index} {locked:?} {fault}: {}", wrong.join("; ")))
+            })
+            .collect();
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 }

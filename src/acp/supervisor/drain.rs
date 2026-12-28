@@ -64,6 +64,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             context_reset,
             respawned_in_place: Arc::clone(&self.respawned_in_place),
             recovery: None,
+            startup_error: None,
             #[cfg(test)]
             respawn_published_gate: None,
             #[cfg(test)]
@@ -97,6 +98,8 @@ pub(super) struct Drain<S> {
     context_reset: Option<PendingContextReset>,
     respawned_in_place: SharedSet,
     recovery: Option<Recovery>,
+    /// Why the agent ended before it had a session, for the switch that started it.
+    startup_error: Option<AcpError>,
     #[cfg(test)]
     respawn_published_gate: Option<Arc<tokio::sync::Barrier>>,
     #[cfg(test)]
@@ -160,7 +163,14 @@ impl<S: BroadcastSink> Drain<S> {
         );
     }
 
-    async fn run(mut self, mut lease: Lease, mut inbound: mpsc::Receiver<Event>) {
+    async fn run(mut self, lease: Lease, inbound: mpsc::Receiver<Event>) {
+        self.run_to_the_end(lease.clone(), inbound).await;
+        // Nothing is left that could still start the agent. A stop has answered already.
+        let error = self.startup_error.take().unwrap_or(AcpError::AgentExited);
+        lease.answer_switch(Err(Some(error)));
+    }
+
+    async fn run_to_the_end(&mut self, mut lease: Lease, mut inbound: mpsc::Receiver<Event>) {
         loop {
             let (end, rate_limit_write) = self.pump(&mut inbound, &lease).await;
             if end.superseded
@@ -169,6 +179,7 @@ impl<S: BroadcastSink> Drain<S> {
                     .detaching
                     .load(std::sync::atomic::Ordering::Acquire)
             {
+                lease.answer_switch(Err(None));
                 return;
             }
             warn!(
@@ -244,6 +255,8 @@ impl<S: BroadcastSink> Drain<S> {
                     session = %self.session_id,
                     "sandbox container is gone; parking session instead of respawning"
                 );
+                // The stop below would answer that the user ended it.
+                lease.answer_switch(Err(Some(AcpError::AgentExited)));
                 self.drop_handle(&lease, Some("user_stopped"), Some(container_gone_error()))
                     .await;
                 return;
@@ -463,6 +476,22 @@ impl<S: BroadcastSink> Drain<S> {
                 end.startup_failed = true;
                 continue;
             }
+            // The limit is the switch's to report: parking the session on it would hold back the
+            // agent it had.
+            if lease.switch_awaits_start() {
+                match &event {
+                    Event::RateLimit { info } => {
+                        end.startup_failed = true;
+                        self.startup_error = Some(AcpError::RateLimited(Box::new(info.clone())));
+                        continue;
+                    }
+                    Event::Stopped { reason, .. } if reason == "rate_limited" => {
+                        end.startup_failed = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if let Event::AcpSessionAssigned { acp_session_id } = &event {
                 if let Some(pending) = self.context_reset.take() {
                     let mut reset = Event::SessionContextReset {
@@ -530,12 +559,21 @@ impl<S: BroadcastSink> Drain<S> {
                     "stored_session_rejected" => end.startup_failed = true,
                     _ => {}
                 },
-                Event::AgentStartupError { cause, .. } => {
+                Event::AgentStartupError { cause, message, .. } => {
                     end.startup_failed |= !established;
+                    if !established {
+                        self.startup_error = Some(match cause {
+                            Some(StartupCause::AuthRequired) => {
+                                AcpError::AuthRequired(message.clone())
+                            }
+                            _ => AcpError::Spawn(message.clone()),
+                        });
+                    }
                     end.auth_required |= *cause == Some(StartupCause::AuthRequired);
                 }
-                Event::AcpSessionAssigned { .. } => {
+                Event::AcpSessionAssigned { acp_session_id } => {
                     established = true;
+                    lease.answer_switch(Ok(acp_session_id.clone()));
                     self.recovery = None;
                     // A new connection retires the degraded notice, so a degraded worker re-asserts it.
                     let degraded = worker_registry::load(&self.session_id)
@@ -4828,6 +4866,7 @@ exit 0
             context_reset: None,
             respawned_in_place: Arc::clone(&supervisor.respawned_in_place),
             recovery: None,
+            startup_error: None,
             #[cfg(test)]
             respawn_published_gate: None,
             respawn_lease_hook: None,

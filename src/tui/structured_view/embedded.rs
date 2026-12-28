@@ -5,12 +5,11 @@
 //! stays visible, the way live-send drives a terminal agent.
 //!
 //! [`EmbeddedView::next_event`] is the cancel-safe await the App's `select!`
-//! races: it only awaits channel receives, so dropping the future loses nothing.
+//! races: dropping the future loses nothing.
 //! [`EmbeddedView::apply_event`] runs in the winning arm's body and may do HTTP
-//! work (replay rehydration, queue drains, reconnect). Terminal input routes
-//! through [`EmbeddedView::handle_event`], sharing the parent module's intent
-//! dispatcher so keybindings cannot drift.
-//!   cannot drift from the full-screen view.
+//! work (replay rehydration, queue drains). Terminal input routes through
+//! [`EmbeddedView::handle_event`], sharing the parent module's intent dispatcher
+//! so keybindings cannot drift from the full-screen view.
 
 use anyhow::Result;
 use crossterm::event::Event as CrosstermEvent;
@@ -20,20 +19,17 @@ use tokio::time::Instant;
 
 use super::state::{StructuredViewState, ToastKind};
 use super::{
-    apply_ws_burst, drain_plugin_toast, handle_terminal_event, render, set_toast, setup_view,
-    PluginPoll, PromptDraft, ViewSetup,
+    apply_reconnect, apply_ws_burst, drain_plugin_toast, handle_terminal_event, next_socket_event,
+    render, set_toast, setup_view, PluginPoll, PromptDraft, SocketEvent, ViewSetup,
 };
-use crate::acp::client::WsMessage;
 use crate::daemon::DaemonEndpoint;
-use crate::daemon::WsError;
 use crate::tui::styles::Theme;
 
 /// One event surfaced by [`EmbeddedView::next_event`], applied by
 /// [`EmbeddedView::apply_event`]. The two-phase shape exists for
 /// cancellation safety; see the module docs.
 pub enum EmbeddedEvent {
-    /// A WebSocket message, or `None` when the ws channel closed.
-    Ws(Option<Result<WsMessage, WsError>>),
+    Socket(SocketEvent),
     Plugin(PluginPoll),
     SessionInfo(super::ViewSideInfo),
 }
@@ -460,18 +456,28 @@ impl EmbeddedView {
         );
         let http =
             crate::acp::client::HttpClient::new(endpoint.clone()).expect("fake endpoint client");
+        Self::over(StructuredViewState::new(
+            session_id.into(),
+            endpoint,
+            http,
+            None,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn over(state: StructuredViewState) -> Self {
         Self {
-            state: crate::tui::structured_view::StructuredViewState::new(
-                session_id.into(),
-                endpoint,
-                http,
-                None,
-            ),
+            state,
             toast_deadline: None,
             plugin_rx: tokio::sync::mpsc::channel(1).1,
             session_info_rx: tokio::sync::mpsc::channel(1).1,
             active: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn state(&self) -> &StructuredViewState {
+        &self.state
     }
 
     /// Toast the view is showing, for the paste handoff's submit assertion.
@@ -613,42 +619,38 @@ impl EmbeddedView {
         self.state.close_plugin_pane();
     }
 
-    /// Await the next daemon-side event. Cancel-safe: only channel receives are
-    /// awaited. With no live WebSocket that arm pends forever and only the side
-    /// channels wake us, mirroring the full-screen loop.
+    /// Await the next daemon-side event. Cancel-safe.
     pub async fn next_event(&mut self) -> EmbeddedEvent {
-        let ws = self.state.ws.as_mut();
         tokio::select! {
-            msg = async {
-                match ws {
-                    Some(handle) => handle.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => EmbeddedEvent::Ws(msg),
+            event = next_socket_event(&mut self.state) => EmbeddedEvent::Socket(event),
             Some(poll) = self.plugin_rx.recv() => EmbeddedEvent::Plugin(poll),
             Some(side) = self.session_info_rx.recv() => EmbeddedEvent::SessionInfo(side),
         }
     }
 
     /// Apply an event from [`Self::next_event`]. May perform HTTP work
-    /// (replay, drain, reconnect); do not race this against other futures.
+    /// (replay, queue refresh); do not race this against other futures.
     pub async fn apply_event(&mut self, event: EmbeddedEvent) {
         match event {
-            EmbeddedEvent::Ws(Some(msg)) => {
+            EmbeddedEvent::Socket(SocketEvent::Message(Some(msg))) => {
                 apply_ws_burst(&mut self.state, &mut self.toast_deadline, msg).await;
             }
-            EmbeddedEvent::Ws(None) => {
+            EmbeddedEvent::Socket(SocketEvent::Message(None)) => {
                 // Channel closed without an error frame: treat as a disconnect so
                 // `next_event` stops polling the dead handle.
-                self.state.ws = None;
-                self.state.snapshot_fresh = false;
-                self.state.in_flight = false;
+                self.state.drop_socket();
                 set_toast(
                     &mut self.state,
                     &mut self.toast_deadline,
                     "ws closed".into(),
                     ToastKind::Error,
                 );
+            }
+            EmbeddedEvent::Socket(SocketEvent::Reconnected(result)) => {
+                apply_reconnect(&mut self.state, &mut self.toast_deadline, result);
+            }
+            EmbeddedEvent::Socket(SocketEvent::Queue(entries)) => {
+                self.state.set_queue_snapshot(entries);
             }
             EmbeddedEvent::Plugin(poll) => {
                 if let Some(commands) = poll.commands {

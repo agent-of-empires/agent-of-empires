@@ -1,5 +1,5 @@
 {
-  "current_version": 88,
+  "current_version": 89,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -315,6 +315,7 @@
         "show_diagnostics_pane": "boolean",
         "show_shortcut_bar": "boolean",
         "show_structured_badge": "boolean",
+        "show_terminal_row": "boolean",
         "show_tips": "boolean",
         "sidebar_position": "string",
         "smart_rename": "boolean",
@@ -351,6 +352,9 @@
         "server_start_enabled": "boolean",
         "server_volume": "number",
         "server_waiting_enabled": "boolean"
+      },
+      "speech": {
+        "suggest_words": "boolean"
       },
       "status_hooks": {
         "enabled": "boolean",
@@ -411,6 +415,10 @@
         "notify_on_wake_fire": "boolean",
         "notify_show_request_details": "boolean",
         "notify_wait_for_response_secs": "number",
+        "server_name": "string",
+        "servers": [
+          "string"
+        ],
         "show_sidebar_counts": "boolean"
       },
       "worktree": {
@@ -546,6 +554,7 @@
       },
       "first_launch_names_agent": "boolean",
       "fork_pending": "string",
+      "fork_source_store": "string",
       "group_path": "string",
       "hidden_at": "string",
       "host_terminal_takeover_owner": "string",
