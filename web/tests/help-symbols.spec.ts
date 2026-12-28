@@ -184,6 +184,21 @@ for (const { name, opener, key, item } of [
   });
 }
 
+test("New group is in front of Help, and the command palette in front of New group", async ({ page }) => {
+  await installSidebarMocks(page, { sessions: [] });
+  await page.goto("/");
+  await page.getByTestId("sidebar-view-toggle").click();
+  await page.getByTestId("sidebar-view-new-group").click();
+  const cancel = page.getByRole("dialog", { name: "New group" }).getByRole("button", { name: "Cancel" });
+  await cancel.focus();
+  await page.keyboard.press("?");
+  await expect(page.getByTestId("help-symbols")).toBeVisible();
+  // A trial click fails while something covers the control.
+  await cancel.click({ trial: true, timeout: 5000 });
+  await pressShortcut(page, "ControlOrMeta+k");
+  await page.getByPlaceholder("Search actions, sessions, settings…").click({ trial: true, timeout: 5000 });
+});
+
 test.describe("on a phone", () => {
   test.use(iPhone13);
 
