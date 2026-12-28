@@ -22,18 +22,14 @@ use super::{
     apply_reconnect, apply_ws_burst, drain_plugin_toast, handle_terminal_event, next_socket_event,
     render, set_toast, setup_view, PluginPoll, PromptDraft, SocketEvent, ViewSetup,
 };
-use crate::acp::client::{WsHandle, WsMessage};
 use crate::daemon::DaemonEndpoint;
-use crate::daemon::WsError;
 use crate::tui::styles::Theme;
 
 /// One event surfaced by [`EmbeddedView::next_event`], applied by
 /// [`EmbeddedView::apply_event`]. The two-phase shape exists for
 /// cancellation safety; see the module docs.
 pub enum EmbeddedEvent {
-    /// A WebSocket message, or `None` when the ws channel closed.
-    Ws(Option<Result<WsMessage, WsError>>),
-    Reconnected(Result<WsHandle, WsError>),
+    Socket(SocketEvent),
     Plugin(PluginPoll),
     SessionInfo(super::ViewSideInfo),
 }
@@ -626,10 +622,7 @@ impl EmbeddedView {
     /// Await the next daemon-side event. Cancel-safe.
     pub async fn next_event(&mut self) -> EmbeddedEvent {
         tokio::select! {
-            event = next_socket_event(&mut self.state) => match event {
-                SocketEvent::Message(msg) => EmbeddedEvent::Ws(msg),
-                SocketEvent::Reconnected(result) => EmbeddedEvent::Reconnected(result),
-            },
+            event = next_socket_event(&mut self.state) => EmbeddedEvent::Socket(event),
             Some(poll) = self.plugin_rx.recv() => EmbeddedEvent::Plugin(poll),
             Some(side) = self.session_info_rx.recv() => EmbeddedEvent::SessionInfo(side),
         }
@@ -639,10 +632,10 @@ impl EmbeddedView {
     /// (replay, queue refresh); do not race this against other futures.
     pub async fn apply_event(&mut self, event: EmbeddedEvent) {
         match event {
-            EmbeddedEvent::Ws(Some(msg)) => {
+            EmbeddedEvent::Socket(SocketEvent::Message(Some(msg))) => {
                 apply_ws_burst(&mut self.state, &mut self.toast_deadline, msg).await;
             }
-            EmbeddedEvent::Ws(None) => {
+            EmbeddedEvent::Socket(SocketEvent::Message(None)) => {
                 // Channel closed without an error frame: treat as a disconnect so
                 // `next_event` stops polling the dead handle.
                 self.state.drop_socket();
@@ -653,7 +646,7 @@ impl EmbeddedView {
                     ToastKind::Error,
                 );
             }
-            EmbeddedEvent::Reconnected(result) => {
+            EmbeddedEvent::Socket(SocketEvent::Reconnected(result)) => {
                 apply_reconnect(&mut self.state, &mut self.toast_deadline, result).await;
             }
             EmbeddedEvent::Plugin(poll) => {

@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use ratatui::layout::Rect;
 use ratatui_textarea::TextArea;
+use tokio::task::JoinSet;
 
 use super::input::{Focus, Intent};
 use super::queue::QueueMirror;
@@ -52,8 +53,8 @@ pub struct StructuredViewState {
     /// make the highlighted request diverge from the request the keys resolve.
     pub selected_approval: Option<String>,
     pub ws: Option<WsHandle>,
-    /// Reconnect running off the UI loop; `Some` only while `ws` is `None`.
-    pub reconnect: Option<ReconnectTask>,
+    /// The reconnect running off the UI loop, if any.
+    pub reconnect: JoinSet<Result<WsHandle, WsError>>,
     /// True once a reduced state has arrived since the socket last dropped or
     /// lagged. Gates actions with side effects the Daemon may have outdated.
     pub snapshot_fresh: bool,
@@ -79,7 +80,6 @@ pub struct StructuredViewState {
     /// Optimistic in-flight lock: set when a prompt POST is sent, cleared when
     /// the daemon echoes the turn start / end (or the POST fails). Without it a
     /// second Enter in that window would fire a duplicate concurrent prompt.
-    /// Enter ignores it while `ws` is `None`, where no echo can arrive.
     pub in_flight: bool,
     /// Highlighted row in the slash-command picker. Meaningful only
     /// while the picker is open; clamped against the live match count.
@@ -181,15 +181,6 @@ pub struct StructuredViewState {
     /// state immutably.
     pub transcript_cache: RefCell<Option<TranscriptTextCache>>,
     pub(super) tool_diffs: RefCell<super::render::DiffMemo>,
-}
-
-/// The spawned reconnect, aborted when the view drops it.
-pub struct ReconnectTask(pub tokio::task::JoinHandle<Result<WsHandle, WsError>>);
-
-impl Drop for ReconnectTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 /// A wrapped transcript and the inputs it was built from. Any of them changing
@@ -508,7 +499,7 @@ impl StructuredViewState {
             scroll_anchor: RefCell::new(None),
             selected_approval: None,
             ws,
-            reconnect: None,
+            reconnect: JoinSet::new(),
             snapshot_fresh: false,
             toast: None,
             dismissed_notices: HashSet::new(),

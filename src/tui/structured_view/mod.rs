@@ -30,8 +30,8 @@ use tokio::time::Instant;
 use self::dashboard_href::resolve_href;
 use self::input::{Focus, InputContext, Intent};
 use self::state::{
-    ChoicePicker, ChoicePurpose, FileIndex, MentionSession, PickerKind, ReconnectTask,
-    StructuredViewState, ToastBanner, ToastKind,
+    ChoicePicker, ChoicePurpose, FileIndex, MentionSession, PickerKind, StructuredViewState,
+    ToastBanner, ToastKind,
 };
 use crate::acp::client::{
     ws_connect_with, HttpClient, HttpError, ManagerError, PluginCommandView, WsHandle, WsMessage,
@@ -617,9 +617,9 @@ async fn apply_ws_message(
             let endpoint = state.endpoint.clone();
             let session_id = state.session_id.clone();
             let since = state.transcript.rows_seq;
-            state.reconnect = Some(ReconnectTask(tokio::spawn(async move {
-                reconnect_with_backoff(&endpoint, &session_id, since).await
-            })));
+            state
+                .reconnect
+                .spawn(async move { reconnect_with_backoff(&endpoint, &session_id, since).await });
         }
     }
     turn_ended
@@ -636,6 +636,10 @@ async fn apply_reconnect(
             // A prompt sent while disconnected may have no turn edge left to
             // release its lock.
             state.in_flight = false;
+            // An `@` typed while disconnected may have failed to list files.
+            if matches!(state.file_index, FileIndex::Failed(_)) {
+                state.file_index = FileIndex::Unloaded;
+            }
             set_toast(
                 state,
                 toast_deadline,
@@ -646,10 +650,14 @@ async fn apply_reconnect(
             refresh_queue(state).await;
         }
         Err(e) => {
+            let reason = match e {
+                WsError::Daemon(DaemonClientError::Timeout) => "the Daemon did not answer".into(),
+                e => e.to_string(),
+            };
             set_toast(
                 state,
                 toast_deadline,
-                format!("ws reconnect failed: {e}"),
+                format!("ws reconnect failed: {reason}"),
                 ToastKind::Error,
             );
         }
@@ -1312,27 +1320,25 @@ async fn apply_ready_ws_messages(
     false
 }
 
-enum SocketEvent {
+pub enum SocketEvent {
     /// A WebSocket message, or `None` when the ws channel closed.
     Message(Option<Result<WsMessage, WsError>>),
     Reconnected(Result<WsHandle, WsError>),
 }
 
 /// Await the socket, or the reconnect replacing it. Pends forever with neither.
-/// Cancel-safe: the task's handle stays in the state until it has finished.
+/// Cancel-safe.
 async fn next_socket_event(state: &mut StructuredViewState) -> SocketEvent {
     if let Some(ws) = state.ws.as_mut() {
         return SocketEvent::Message(ws.recv().await);
     }
-    let Some(task) = state.reconnect.as_mut() else {
+    let Some(result) = state.reconnect.join_next().await else {
         return std::future::pending().await;
     };
-    let result = (&mut task.0).await.unwrap_or_else(|e| {
+    SocketEvent::Reconnected(result.unwrap_or_else(|e| {
         tracing::warn!(target: "acp.tui.ws", "ws reconnect task failed: {e}");
         Err(WsError::Transport)
-    });
-    state.reconnect = None;
-    SocketEvent::Reconnected(result)
+    }))
 }
 
 /// Three attempts, 500ms and 1000ms apart: enough for a local daemon restart,
@@ -2589,6 +2595,7 @@ mod tests {
     use crate::acp::state::{ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor};
     use crate::daemon::Source;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use futures_util::FutureExt;
     use state::ScrollAnchor;
 
     fn test_state() -> StructuredViewState {
@@ -2827,6 +2834,15 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(observed.try_recv().ok().as_deref(), Some("second"));
+
+        let (_socket, rx) = tokio::sync::mpsc::channel(1);
+        state.ws = Some(WsHandle::for_test_with(rx));
+        state.set_composer_text("third");
+        handle_terminal_event(&mut state, key(KeyCode::Enter), &mut deadline)
+            .await
+            .unwrap();
+        assert!(observed.try_recv().is_err());
+        assert_eq!(composer_text(&state), "third");
         server.abort();
     }
 
@@ -3253,7 +3269,6 @@ mod tests {
     /// Spends tokio's per-poll budget without yielding, so a ready `recv()`
     /// polled once reports pending, as it can mid-burst.
     async fn exhaust_coop_budget() {
-        use futures_util::FutureExt;
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         // try_send spends no budget; the awaited recv does.
         tx.try_send(()).unwrap();
@@ -3590,19 +3605,8 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = DaemonEndpoint::new(
-            format!("http://{}", listener.local_addr().unwrap()),
-            None,
-            Source::Env,
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let http = HttpClient::new(endpoint.clone()).unwrap();
-        (
-            StructuredViewState::new("s-1".into(), endpoint, http, None),
-            queries,
-            server,
-        )
+        let (state, server) = served_state(app).await;
+        (state, queries, server)
     }
 
     fn row_ids(state: &StructuredViewState) -> Vec<String> {
@@ -3811,15 +3815,7 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = DaemonEndpoint::new(
-            format!("http://{}", listener.local_addr().unwrap()),
-            None,
-            Source::Env,
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let http = HttpClient::new(endpoint.clone()).unwrap();
-        let mut state = StructuredViewState::new("s-1".into(), endpoint, http, None);
+        let (mut state, server) = served_state(app).await;
         state.transcript.oldest_seq = 1;
 
         let mut model = TranscriptModel::new();
@@ -3840,7 +3836,9 @@ mod tests {
         apply_ws_message(&mut state, &mut None, Err(WsError::Transport)).await;
         assert!(state.ws.is_none(), "the drop waited for the reconnect");
         state.in_flight = true;
+        state.file_index = FileIndex::Failed("connection refused".into());
         let mut view = EmbeddedView::over(state);
+        assert!(view.next_event().now_or_never().is_none());
         turn_until(&mut view, |state| {
             state.transcript.rows()[0].prompt_seq == Some(3)
         })
@@ -3849,6 +3847,7 @@ mod tests {
         let state = view.state();
         assert!(state.ws.is_some());
         assert!(!state.in_flight);
+        assert!(matches!(state.file_index, FileIndex::Unloaded));
         assert_eq!(row_ids(state), ["p1"]);
         assert_eq!(state.transcript.rows()[0].prompt_seq, Some(3));
         assert_eq!(state.transcript.rows()[0].handoff_failure, None);
@@ -3878,8 +3877,10 @@ mod tests {
         let mut view = EmbeddedView::over(state);
 
         let dropped = Instant::now();
-        view.apply_event(EmbeddedEvent::Ws(Some(Err(WsError::Transport))))
-            .await;
+        view.apply_event(EmbeddedEvent::Socket(SocketEvent::Message(Some(Err(
+            WsError::Transport,
+        )))))
+        .await;
         turn_until(&mut view, |state| {
             state
                 .toast
@@ -3890,6 +3891,7 @@ mod tests {
 
         let elapsed = dropped.elapsed();
         assert!(view.state().ws.is_none());
+        assert!(view.next_event().now_or_never().is_none());
         assert!(
             (Duration::from_secs(16)..Duration::from_secs(20)).contains(&elapsed),
             "gave up after {elapsed:?}"
