@@ -667,10 +667,10 @@ impl Instance {
         Ok(true)
     }
 
-    /// Checks again once an account carry has moved the binding. The earlier result stays if
-    /// this fails, or if `before_session` moved the environment's hook path: the moved store may
-    /// come from that redirect, which no check has compared. Nothing is refused.
-    pub(super) fn recheck_hook_path_after_carry(&mut self) {
+    /// Checks again after preparation, which can move the binding (account carry, unwritten
+    /// fork). The earlier result stays if this finds no store, fails, or `before_session` moved
+    /// the environment's hook path: no check has compared that redirect. Nothing is refused.
+    pub(super) fn recheck_hook_path_before_install(&mut self) {
         let checked = self.checked_hook_root.clone();
         let rechecked = self.with_hook_agent(|this, agent| {
             if let Some(agent) = agent {
@@ -683,9 +683,9 @@ impl Instance {
         });
         if let Err(error) = rechecked {
             tracing::warn!(target: "hooks.install", instance = %self.id,
-                error = %format_args!("{error:#}"), "could not check the carried hook path");
-            self.checked_hook_root = checked;
+                error = %format_args!("{error:#}"), "could not recheck the hook path");
         }
+        self.checked_hook_root = self.checked_hook_root.take().or(checked);
     }
 
     /// Refuses when `before_session` changed which file the hooks go to.

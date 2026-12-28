@@ -811,6 +811,7 @@ impl Instance {
                     .execution
                     .as_ref()
                     .map(|execution| &execution.binding);
+                self.recheck_hook_path_before_install();
                 self.with_hook_agent(|this, agent| this.install_agent_hooks(agent, launch));
                 // A plugin-declared tool's extension ships with the plugin, so core
                 // installs no hook file that would mark it launched.
@@ -2823,6 +2824,36 @@ mod tests {
         };
         let hooked = hooked_by_launch(&mut row, [&redirect, &old], redirected, || {});
         assert_eq!(hooked, [false, false], "[unchecked redirect, old store]");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_unwritten_fork_restart_hooks_the_store_its_parent_runs_in() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let Some(_tmux) = hook_launch_env(directory.path()) else {
+            return;
+        };
+        let [parent, configured] = ["parent", "configured"].map(|name| {
+            let store = directory.path().join(name);
+            std::fs::create_dir(&store).unwrap();
+            store.canonicalize().unwrap()
+        });
+        let recorded =
+            crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", parent.clone())]);
+        super::super::test_helpers::seed_claude_transcript(&mut row, FORK_PARENT);
+        seed_pending_fork(&mut row);
+        // The first fork launch consumes the intent and never writes its child.
+        let (_, mut row) = launch_and_reload(&mut row);
+        drop(recorded);
+        let _store = crate::session::test_support::EnvGuard::set(&[(
+            "CLAUDE_CONFIG_DIR",
+            configured.clone(),
+        )]);
+
+        let hooked = hooked_by_launch(&mut row, [&parent, &configured], |_| {}, || {});
+        assert_eq!(hooked, [true, false], "[parent store, configured store]");
+        assert!(row.identity_publisher_launched);
     }
 
     #[test]
