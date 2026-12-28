@@ -254,6 +254,8 @@ Two tool names can also point at the same agent on different accounts, through `
 
 The carry applies only when the new tool resolves to the same built-in agent, the session has a conversation to carry, the agent declares a transcript layout (Claude Code among the bundled agents), and the incoming launch can resume it: a [takeover](../plugin-api.md) that declares no `launch.resume` resumes only in the structured view. A conversation bound to a launch that recorded no store also parks until a launch records one. Anything else takes the parking swap above.
 
+When a restart fails because it couldn't copy the conversation, the session stays on the account it was on. Pick the new account again to retry.
+
 The CLI reaches this swap with `aoe session restart <session> --tool <tool>`, and a terminal session's **Switch agent** row menu item in the web dashboard does the same. For a structured session, `aoe acp switch-account <session> <tool>` does the same but refuses instead of parking when the carry does not apply. A structured session parked on a rate limit continues with the interrupted prompt; see [Switching accounts manually](../structured-view/troubleshooting.md#switching-accounts-manually).
 
 The outgoing account keeps its own copy, so swapping accounts back and forth stays continuous: the account you swap away from is the one that was just running, so on the way back its transcript replaces the older copy the earlier swap left behind. A copy the incoming account wrote more recently than the outgoing one is left alone.
