@@ -29,7 +29,8 @@ const HELPER_CALLS: [RegExp, string][] = [
   [/acpUrl\(\s*\w+,\s*["`]([^"`]+)["`]/g, "/api/sessions/{}/acp/"],
   [/mcpPath\(\s*\w+,\s*"([^"]+)"/g, "/api/mcp/servers/{}/"],
   [/postPush\(\s*"([^"]+)"/g, "/api/push/"],
-  [/wsPath: "([^"]+)"/g, "/sessions/{}/"],
+  // An absolute one, as the home terminal's, is already among the literals.
+  [/wsPath: "([^"/][^"]*)"/g, "/sessions/{}/"],
   [/container \? "([^"]+)" : "[^"]+"/g, "/api/sessions/{}/"],
   [/container \? "[^"]+" : "([^"]+)"/g, "/api/sessions/{}/"],
 ];

@@ -30,7 +30,7 @@ mod recovery_tests;
 mod reset;
 mod resolve_command;
 mod runner;
-mod session_identity;
+pub(in crate::acp) mod session_identity;
 mod session_sandbox;
 mod spawn;
 mod steer;
@@ -57,8 +57,9 @@ pub use reset::ResetSessionOutcome;
 #[cfg(any(test, debug_assertions))]
 pub use resolve_command::skip_fixed_search_dirs;
 pub use resolve_command::{
-    adapter_needing_setup, find_agent_binary, inject_agent_cli_env, install_pinned_adapter,
-    is_bare_command, on_agent_path, resolve_agent_command, ResolvedAgentCommand, Unresolved,
+    adapter_needing_setup, check_admitted_plugin_adapter, derived_agent_cli_env, find_agent_binary,
+    inject_agent_cli_env, install_pinned_adapter, is_bare_command, on_agent_path,
+    resolve_agent_command, ResolvedAgentCommand, Unresolved,
 };
 pub(crate) use runner::wrap_in_scope;
 pub use session_sandbox::{effective_launch_env, SessionSandbox};
@@ -147,6 +148,7 @@ pub struct AcpClient {
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
     turns: Arc<TurnTracker>,
+    claims: Arc<aoe_ingress::Claims>,
     /// Prompts accepted before the session exists.
     pre_assignment: Arc<PreAssignment>,
     /// Shared with the connection; `send_prompt` queues behind it during an adopted turn.
@@ -188,8 +190,13 @@ struct SessionState {
     terminals: TerminalManager,
     terminal_claim: Arc<TerminalClaim>,
     cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
-    rate_limit_rejections: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    rate_limit_rejections: Arc<rate_limit::CapturedWindows>,
+    /// Deadline per window that has no reset and no turn yet.
+    unowned_windows: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    /// When the report that last set each window's state was received, in epoch ms.
+    window_set_at: Arc<std::sync::Mutex<HashMap<String, i64>>>,
     turns: Arc<TurnTracker>,
+    claims: Arc<aoe_ingress::Claims>,
     /// The pinned execution's card headers; unset falls back to the profile's.
     tool_presentations: std::sync::OnceLock<Arc<agent_profiles::ToolPresentations>>,
     /// Holding its write lock stalls every cancel send.
@@ -254,7 +261,10 @@ impl Default for SessionState {
             terminal_claim: Arc::new(TerminalClaim::new()),
             cancel_deadline: Arc::default(),
             rate_limit_rejections: Arc::default(),
+            unowned_windows: Arc::default(),
+            window_set_at: Arc::default(),
             turns: Arc::default(),
+            claims: Arc::default(),
             tool_presentations: std::sync::OnceLock::new(),
             #[cfg(test)]
             cancel_send_gate: Arc::default(),
@@ -436,6 +446,7 @@ impl Launch {
             control_loss: None,
             reattach: None,
             turns: self.state.turns.clone(),
+            claims: self.state.claims.clone(),
             pre_assignment,
             carried_prompts: self.carried_prompts,
         };
@@ -464,6 +475,7 @@ impl AcpClient {
             control_loss: None,
             reattach: None,
             turns: Arc::default(),
+            claims: Arc::default(),
             pre_assignment: Arc::new(PreAssignment::new(true)),
             carried_prompts: CarriedPrompts::default(),
         };
@@ -530,6 +542,18 @@ impl AcpClient {
             .await
             .expect("recorder drain")
             .expect("recorder acknowledgement");
+    }
+
+    /// Whether the proxy owns the usage limit, so core must not read it from text.
+    pub(crate) fn handles_rate_limit(&self) -> bool {
+        self.claims
+            .handles(crate::acp::aoe_meta::Primitive::RateLimit)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn test_claim_rate_limit(&self) {
+        let claimed = [crate::acp::aoe_meta::Primitive::RateLimit];
+        self.claims.claim(claimed.into_iter().collect());
     }
 
     /// Attached and stdio clients have none.
@@ -706,6 +730,7 @@ impl AcpClient {
         if let Some(path) = config.additional_dirs.iter().find(|dir| !dir.exists()) {
             return Err(AcpError::ProjectPathMissing { path: path.clone() });
         }
+        check_admitted_plugin_adapter(&mut config)?;
         inject_agent_cli_env(&mut config)?;
         let state = Arc::<SessionState>::default();
         state.pin_presentations(config.execution.as_ref());

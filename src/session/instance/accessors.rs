@@ -129,6 +129,8 @@ impl Instance {
             resume_binding: None,
             active_execution: None,
             sandbox_launch: None,
+            minted_launch: None,
+            unwritten_pin: None,
             omp_capture_generation: None,
             lifecycle_generation: 0,
             resume_probe_failed_sid: None,
@@ -159,6 +161,7 @@ impl Instance {
             acp_session_id: None,
             import_pending: None,
             fork_pending: None,
+            fork_source_store: None,
             terminal_rebind_pending: false,
             acp_load_session_capable: None,
             last_error_check: None,
@@ -290,6 +293,39 @@ impl Instance {
         self.execution_agent().ok()
     }
 
+    /// The declaration whose reply keys fit this pane: the one that owns it, or
+    /// the one whose program this row launches directly, with flags or through a
+    /// command override.
+    pub fn reply_declaration(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        self.declared_agent().or_else(|| {
+            let native = self.directly_launched_native_agent()?;
+            let config = self.declaration_config()?;
+            self.claiming_declaration(&config.session)
+                .filter(|agent| agent.contribution().command.as_deref() == Some(native.binary))
+        })
+    }
+
+    /// The native agent whose quick permission keys fit this pane, when no
+    /// declaration supplies them. A takeover keeps them for a direct launch of
+    /// the native program, flags included; a wrapper gets none.
+    pub fn quick_response_agent(&self) -> Option<&'static crate::agents::AgentDef<'static>> {
+        if self.reply_config_unreadable() || self.reply_declaration().is_some() {
+            return None;
+        }
+        crate::agents::execution_definition(&self.tool, &self.command)
+            .or_else(|| self.directly_launched_native_agent())
+    }
+
+    /// A plugin claims this tool, but the config saying who answers it cannot be read.
+    pub fn reply_config_unreadable(&self) -> bool {
+        self.may_be_declared() && self.declaration_config().is_none()
+    }
+
+    fn directly_launched_native_agent(&self) -> Option<&'static crate::agents::AgentDef<'static>> {
+        crate::agents::native_definition(&self.tool)
+            .filter(|agent| self.launch_invokes_resolved_agent_directly(agent))
+    }
+
     /// Whether structured view can carry this terminal transcript to `acp_agent`.
     /// Resolves config only for a non-claude tool paired with a claude agent.
     pub fn acp_transcript_cli_resumable(&self, acp_agent: &str) -> bool {
@@ -382,15 +418,20 @@ impl Instance {
     }
 
     fn tool_declaration(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        let config = self.declaration_config()?;
+        self.tool_declaration_in(&config.session)
+    }
+
+    /// The config a declaration lookup reads; `None` when no plugin declares this tool.
+    fn declaration_config(&self) -> Option<crate::session::config::Config> {
         if !self.may_be_declared() {
             return None;
         }
-        let config = crate::session::config::repo_config::resolve_config_with_repo(
+        crate::session::config::repo_config::resolve_config_with_repo(
             &self.effective_profile(),
             Path::new(&self.project_path),
         )
-        .ok()?;
-        self.tool_declaration_in(&config.session)
+        .ok()
     }
 
     /// The in-agent command that reopens prior conversation `sid`, resolved through the
@@ -435,6 +476,14 @@ impl Instance {
         {
             return None;
         }
+        self.claiming_declaration(config)
+    }
+
+    /// The registry's claim on this tool, whether or not an override hides it.
+    fn claiming_declaration(
+        &self,
+        config: &crate::session::config::SessionConfig,
+    ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         crate::plugin::agent_integration::declared_agent(
             crate::plugin::registry(),
             &self.tool,
@@ -1263,6 +1312,7 @@ impl Instance {
             resume_binding: Some(binding),
             active: None,
             pi_session_path: None,
+            minted_launch: None,
         })
     }
 
@@ -1478,6 +1528,7 @@ mod tests {
         instance.tool = "omp".into();
         instance.command = "omp-next".into();
         instance.active_execution = Some(crate::session::instance::execution::ActiveExecution {
+            capture_plugin: None,
             launch_id: "fixture-launch".into(),
             binding: crate::session::instance::execution::ExecutionBinding {
                 agent: "omp".into(),

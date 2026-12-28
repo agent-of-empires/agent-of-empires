@@ -56,7 +56,7 @@ pub struct ToolCall {
     /// ACP `ToolKind`, lowercased.
     #[serde(default)]
     pub kind: String,
-    /// Capped at 16 KB at ingest, control chars stripped.
+    /// Capped at 16 KB at ingest; removed control characters mark it truncated.
     pub args_preview: String,
     /// The `prompt` argument in full, set only when `args_preview` was cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,15 +406,30 @@ pub enum StartupCause {
     },
     /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
     SandboxLoginUnsupported,
-    /// aoe could not install its pinned copy of the adapter.
-    AdapterSetupFailed { adapter: String },
+    /// The Daemon's user can't open `path`, a folder of the sandbox's config.
+    SandboxConfigUnreadable {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair: Option<String>,
+    },
+    /// aoe could not install its pinned copy of the adapter. `repair` is the Daemon's
+    /// `doctor --fix` line for it; a cause stored before it existed has none.
+    AdapterSetupFailed {
+        adapter: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair: Option<String>,
+    },
     /// The agent CLI the adapter drives, named by `agent`, isn't installed where the Daemon runs.
     AgentCliMissing { agent: String },
     /// aoe's copy of `adapter` can't start until the user acts on `reason`.
     AdapterUnavailable {
         adapter: String,
         reason: AdapterUnavailable,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair: Option<String>,
     },
+    /// The agent refused to start or to answer a prompt for want of a login.
+    AuthRequired,
     /// A cause a newer daemon wrote that this reader does not know.
     #[serde(other)]
     Unknown,
@@ -436,7 +451,33 @@ pub enum AdapterUnavailable {
     Unknown,
 }
 
+/// The Daemon's repair line, else the one for core's copy of `adapter`.
+fn repair_command(adapter: &str, repair: Option<&str>) -> String {
+    repair.map_or_else(
+        || {
+            format!(
+                "aoe acp doctor --fix --adapter {}{adapter}",
+                crate::acp::adapters::CORE_SELECTOR_PREFIX
+            )
+        },
+        str::to_string,
+    )
+}
+
 impl StartupCause {
+    /// The cause a launch error carries to clients that act on it, if it has one.
+    pub fn of_launch_error(error: &anyhow::Error) -> Option<Self> {
+        if error.is::<crate::session::SandboxLoginUnsupported>() {
+            return Some(Self::SandboxLoginUnsupported);
+        }
+        error
+            .downcast_ref::<crate::session::SandboxConfigUnreadable>()
+            .map(|unreadable| Self::SandboxConfigUnreadable {
+                path: unreadable.path.to_string_lossy().into_owned(),
+                repair: unreadable.repair.clone(),
+            })
+    }
+
     /// How to fix this cause, usually a command, if aoe knows one.
     pub fn hint(&self) -> Option<String> {
         match self {
@@ -449,14 +490,22 @@ impl StartupCause {
                 tool,
                 command.as_deref(),
             )),
-            Self::AdapterSetupFailed { adapter } => Some(format!(
-                "Retry; if it fails again, run `aoe acp doctor --fix --adapter {adapter}`"
+            Self::AdapterSetupFailed { adapter, repair } => Some(format!(
+                "Retry; if it fails again, run `{}`",
+                repair_command(adapter, repair.as_deref())
             )),
             Self::AgentCliMissing { agent } => Some(format!("Install {agent}, then Retry")),
-            Self::AdapterUnavailable { adapter, reason } => match reason {
-                AdapterUnavailable::AutoInstallOff | AdapterUnavailable::NodeTooOld => Some(
-                    format!("Run `aoe acp doctor --fix --adapter {adapter}`, then Retry"),
-                ),
+            Self::AdapterUnavailable {
+                adapter,
+                reason,
+                repair,
+            } => match reason {
+                AdapterUnavailable::AutoInstallOff | AdapterUnavailable::NodeTooOld => {
+                    Some(format!(
+                        "Run `{}`, then Retry",
+                        repair_command(adapter, repair.as_deref())
+                    ))
+                }
                 AdapterUnavailable::NotInAdaptersDir => Some(format!(
                     "Add `{adapter}` to AOE_ACP_ADAPTERS_DIR, then Retry"
                 )),
@@ -465,6 +514,14 @@ impl StartupCause {
                 }
                 AdapterUnavailable::Unknown => None,
             },
+            Self::SandboxConfigUnreadable {
+                repair: Some(repair),
+                ..
+            } => Some(format!("Run `{repair}` where the Daemon runs, then Retry")),
+            Self::SandboxConfigUnreadable { path, repair: None } => Some(format!(
+                "Give the Daemon's user access to {path}, then Retry"
+            )),
+            Self::AuthRequired => Some("Sign in to the agent where it runs, then Retry".into()),
             Self::SandboxLoginRequired { tool: None, .. }
             | Self::ContainerMissing
             | Self::SandboxLoginUnsupported
@@ -509,6 +566,8 @@ pub enum StartupErrorDetail {
     },
     MissingAgentInfo {
         expected_package: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required: Option<String>,
         install_command: String,
         #[serde(default)]
         auto_install: bool,
@@ -590,6 +649,13 @@ pub struct BackgroundTaskLaunch {
     /// What the log already recorded for the workflow's agents, so a resumed
     /// journal read neither repeats nor misses an event.
     pub workflow_agents: WorkflowAgents,
+    /// Set for a `Monitor`, which holds an idle worker but no turn.
+    pub monitor: Option<MonitorTask>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorTask {
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1465,6 +1531,9 @@ pub enum Event {
     MonitorTaskStarted {
         tool_call_id: String,
         task_id: String,
+        /// `None` keeps the limit the arm had.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     /// The conversation was cleared (`/clear` or a driven reset).
     SessionCleared,
@@ -3058,6 +3127,7 @@ mod tests {
                 vec![Event::IncompatibleAgent {
                     detail: StartupErrorDetail::MissingAgentInfo {
                         expected_package: "pkg".into(),
+                        required: Some("1.0.0".into()),
                         install_command: "install".into(),
                         auto_install: false,
                     },

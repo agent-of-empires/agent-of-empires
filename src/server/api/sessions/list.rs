@@ -145,8 +145,18 @@ pub(crate) async fn project_sessions(
                         tool_name: approval.tool_call.name,
                         destructive: approval.destructive,
                         choice: approval.choice,
+                        accepted_decision: None,
+                        retry: false,
                     })
                     .collect();
+            } else if !inst.is_archived() && !inst.is_trashed() {
+                // A pane runtime answers through its plugin, so its pending prompt is
+                // published here for whichever Client is attached, not only the one
+                // that read the snapshot file.
+                session.pending_approvals =
+                    crate::server::api::acp::pane_published_approval(inst, &state.pane_approvals)
+                        .into_iter()
+                        .collect();
             }
             session
         })
@@ -203,9 +213,8 @@ pub(crate) async fn project_sessions(
             );
             if !resp.acp_capable {
                 resp.acp_capable = custom_agent_acp_capable(&acp_registry, cfg, agent_key);
-                resp.acp_can_fork = inst.is_structured()
-                    && crate::session::fork::custom_structured_fork_capable(agent_key, None, cfg);
             }
+            resp.acp_can_fork = crate::session::fork::offers_structured_fork(inst, cfg);
             resp.keeps_context =
                 inst.acp_transcript_cli_resumable_with(&inst.effective_acp_agent_with(|| cfg), cfg);
         }

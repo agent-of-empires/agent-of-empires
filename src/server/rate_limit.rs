@@ -26,6 +26,8 @@ pub enum AuthBudget {
     Passphrase,
     /// Rejected passkey credential.
     Passkey,
+    /// Rejected one-time code for a new device.
+    DeviceCode,
 }
 
 struct FailureRecord {
@@ -69,13 +71,16 @@ impl RateLimiter {
     }
 
     /// Check every budget this IP spends: a request authenticated by
-    /// neither credential is rejected once either budget is exhausted.
+    /// neither credential is rejected once either budget is exhausted. All but the one for device
+    /// codes: any stranger can spend that, and no signed-in browser's request clears it.
     pub async fn check_locked_any(&self, ip: IpAddr) -> Option<u64> {
         let failures = self.failures.read().await;
         let now = Instant::now();
         failures
             .iter()
-            .filter(|((budget_ip, _), _)| *budget_ip == ip)
+            .filter(|((budget_ip, budget), _)| {
+                *budget_ip == ip && *budget != AuthBudget::DeviceCode
+            })
             .filter_map(|(_, record)| record.locked_until)
             .filter(|locked_until| now < *locked_until)
             .map(|locked_until| locked_until.duration_since(now).as_secs().max(1))

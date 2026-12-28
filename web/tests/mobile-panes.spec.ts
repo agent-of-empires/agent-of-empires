@@ -3,6 +3,15 @@
 import { test, expect } from "./helpers/mockedTest";
 import type { Page } from "@playwright/test";
 import { iPhone13 } from "./helpers/viewports";
+import {
+  agentMessageChunk,
+  mockAcpSession,
+  openStructuredSession,
+  stopped,
+  toolCallStarted,
+  waitForComposerConnected,
+} from "./helpers/acpMock";
+import { diffFileResponse, diffFilesResponse, mockDiffFiles, openDiffFile } from "./helpers/diffMocks";
 import { expectPhoneView, pickPhoneView } from "./helpers/phoneViews";
 import { liveContent, openLiveTerminal } from "./helpers/liveTerminal";
 
@@ -145,5 +154,51 @@ test.describe("Mobile session view tabs (#1452)", () => {
     await expectPhoneView(page, "Agent");
     await expect(paired).toHaveCount(1);
     await expect(liveTerminal(page)).toBeVisible();
+  });
+
+  test("a file opened from the conversation closes back to it, one from the Diff list to that list", async ({
+    page,
+  }) => {
+    const filler = Array.from({ length: 40 }, (_, i) => `Filler paragraph ${i + 1}.`).join("\n\n");
+    const mock = await mockAcpSession(page, {
+      title: "notes",
+      initialEvents: [
+        agentMessageChunk(`See [notes.md](/tmp/notes/docs/notes.md:3).\n\n${filler}`),
+        toolCallStarted({ id: "r", name: "Read", kind: "read", args_preview: '{"file_path":"/elsewhere/plan.txt"}' }),
+        { ToolCallCompleted: { tool_call_id: "r", content: "read" } },
+        stopped(),
+      ],
+    });
+    await mockDiffFiles(page, diffFilesResponse([{ path: "docs/notes.md" }, { path: "docs/log.md" }]));
+    await page.route(/\/sessions\/[^/]+\/diff\/file\?/, (r) => {
+      const path = new URL(r.request().url()).searchParams.get("path")!;
+      return r.fulfill({ json: diffFileResponse({ path }, "", `Text of ${path}\n`) });
+    });
+    await page.route(/\/sessions\/[^/]+\/file\?/, (r) =>
+      r.fulfill({ json: { content: "Outside the repo", is_binary: false, truncated: false } }),
+    );
+    await openStructuredSession(page, mock);
+    await waitForComposerConnected(page);
+
+    const link = page.getByRole("link", { name: "notes.md" });
+    const path = page.getByRole("button", { name: "/elsewhere/plan.txt", exact: true });
+    for (const [opener, text, close] of [
+      [path, "Outside the repo", "Back to files"],
+      [link, "Text of docs/notes.md", "Back to terminal"],
+    ] as const) {
+      await opener.tap();
+      await expectPhoneView(page, "Diff");
+      await expect(page.getByText(text)).toBeVisible();
+      await page.getByRole("button", { name: close }).tap();
+      await expectPhoneView(page, "Agent");
+      await expect(opener).toBeInViewport();
+    }
+
+    await pickPhoneView(page, "Diff");
+    await openDiffFile(page, "log.md");
+    await expect(page.getByText("Text of docs/log.md")).toBeVisible();
+    await page.getByRole("button", { name: "Back to terminal" }).tap();
+    await expect(page.getByRole("button", { name: "log.md" })).toBeVisible();
+    await expectPhoneView(page, "Diff");
   });
 });

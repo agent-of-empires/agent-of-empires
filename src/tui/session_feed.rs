@@ -14,6 +14,7 @@ use crate::daemon::{
     StartSessionBody, TerminalSize, TerminalTarget,
 };
 use crate::daemon::{RuntimeConnection, RuntimeCursor, RuntimeSnapshot, SessionMutation};
+use crate::plugin::ui_state::TerminalPage;
 use crate::session::AuxiliaryTarget;
 
 #[derive(Debug, Clone)]
@@ -622,6 +623,12 @@ impl PendingCommand {
         }
     }
 
+    /// Whether `failure` leaves a change someone asked for in doubt. A lost "last used" or read stamp
+    /// does not: the next snapshot shows the row as it is.
+    fn in_doubt(&self, failure: &CommandFailure) -> bool {
+        matches!(failure, CommandFailure::Unknown(_)) && !self.is_engagement
+    }
+
     /// The pane request waiting behind a superseded one, if `failure` is a known refusal: that is
     /// about the pane left behind, not the next one.
     fn successor(&mut self, failure: &CommandFailure) -> Option<Box<DeferredNativePreparation>> {
@@ -649,6 +656,9 @@ impl PendingCommand {
             // queued error is the only path to that prompt. A native command
             // carrying a terminal must queue it too, or the row stays blocked
             // with nothing to unblock it.
+        }
+        if unknown && self.is_engagement {
+            return;
         }
         errors.push(SessionCommandError {
             id: id.into(),
@@ -2178,12 +2188,11 @@ impl SessionFeed {
         Ok(NativePreparation { lease, result })
     }
 
-    /// Start a plugin page's terminal view, or find the running one. It belongs to no session, so
-    /// it doesn't wait in a session's queue.
+    /// Start the program of a plugin page or the home terminal, or find the running one. It
+    /// belongs to no session, so it doesn't wait in a session's queue.
     pub(crate) fn open_plugin_page(
         &self,
-        plugin_id: String,
-        page_id: String,
+        page: TerminalPage,
         size: Option<(u16, u16)>,
         restart: bool,
         only_if_running: bool,
@@ -2208,22 +2217,33 @@ impl SessionFeed {
             })
         });
         let (ready, result) = tokio::sync::oneshot::channel();
-        let body = crate::daemon::PluginPageTerminalBody {
-            size,
-            restart,
-            only_if_running,
-        };
         tokio::spawn(crate::task_util::supervise(
             "tui.plugin_page",
             crate::task_util::PanicPolicy::Log,
             async move {
-                let opened = client
-                    .open_plugin_page_terminal(&plugin_id, &page_id, &body)
-                    .await
-                    .map(|view| PreparedTerminal {
-                        tmux_name: view.tmux_session,
+                let opened = if page.is_home_terminal() {
+                    let body = crate::daemon::HomeTerminalBody {
+                        size,
+                        only_if_running,
+                    };
+                    let shell = client.open_home_terminal(&body).await;
+                    shell.map(|shell| (shell.tmux_session, shell.input_pane))
+                } else {
+                    let body = crate::daemon::PluginPageTerminalBody {
+                        size,
+                        restart,
+                        only_if_running,
+                    };
+                    let view = client
+                        .open_plugin_page_terminal(&page.plugin_id, &page.id, &body)
+                        .await;
+                    view.map(|view| (view.tmux_session, view.input_pane))
+                };
+                let opened = opened
+                    .map(|(tmux_name, input_pane)| PreparedTerminal {
+                        tmux_name,
                         recovery: None,
-                        input_pane: view.input_pane,
+                        input_pane,
                     })
                     .map_err(|error| error.to_string());
                 let _ = ready.send(opened);
@@ -2420,7 +2440,7 @@ impl SessionFeed {
                 match pending.result.try_recv() {
                     Ok(Ok(reply)) => pending.reply = Some(reply),
                     Ok(Err(error)) => {
-                        if matches!(&error, CommandFailure::Unknown(_)) {
+                        if pending.in_doubt(&error) {
                             unknown_ids.push(id.clone());
                         }
                         deferred.extend(pending.successor(&error).map(|child| (id.clone(), child)));
@@ -2429,7 +2449,7 @@ impl SessionFeed {
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                         let failure = pending.interrupted("runtime request interrupted");
-                        if matches!(&failure, CommandFailure::Unknown(_)) {
+                        if pending.in_doubt(&failure) {
                             unknown_ids.push(id.clone());
                         }
                         pending.fail(id, failure, &mut errors);
@@ -2440,7 +2460,7 @@ impl SessionFeed {
             }
             if pending.grant.load(Ordering::SeqCst) != pending.lease {
                 let failure = pending.interrupted("runtime permission changed before confirmation");
-                if matches!(&failure, CommandFailure::Unknown(_)) {
+                if pending.in_doubt(&failure) {
                     unknown_ids.push(id.clone());
                 }
                 pending.fail(id, failure, &mut errors);
@@ -2455,7 +2475,7 @@ impl SessionFeed {
                         let Some(CommandReply::CommittedFailure { failure, .. }) = pending.reply.take() else {
                             unreachable!();
                         };
-                        if matches!(&failure, CommandFailure::Unknown(_)) {
+                        if pending.in_doubt(&failure) {
                             unknown_ids.push(id.clone());
                         }
                         deferred.extend(pending.successor(&failure).map(|child| (id.clone(), child)));
@@ -3714,14 +3734,15 @@ mod tests {
             }
             feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
             feed.mark_snapshot_applied(next);
-            feed.drain_command_errors();
+            let errors = feed.drain_command_errors();
             assert!(matches!(prepared.result.try_recv(), Ok(Err(_))), "{change}");
             assert!(
                 requests.try_recv().is_err(),
                 "{change}: no native request may be sent"
             );
             if matches!(change, "unknown" | "closed" | "epoch") {
-                assert!(feed.quarantined.contains("session"));
+                assert!(errors.is_empty(), "{change}: nobody asked for the stamp");
+                assert!(!feed.quarantined.contains("session"), "{change}");
             }
             feed.namespace_quarantined = false;
             let restored = native_identity_snapshot(3);

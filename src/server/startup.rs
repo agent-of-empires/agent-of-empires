@@ -180,6 +180,11 @@ impl RemoteServeUrl {
             .map_or(self.healthy, |reach| *reach.borrow())
     }
 
+    /// The public URL without the token, while other devices can open it.
+    pub(super) fn advertised(&self) -> Option<&str> {
+        advertises_url(self.reach()).then_some(self.base_url.as_str())
+    }
+
     fn contents(&self, reach: FunnelReach, token: Option<&str>) -> String {
         if advertises_url(reach) {
             return remote_serve_url_contents(&self.base_url, self.local_port, token);
@@ -399,6 +404,9 @@ pub(crate) struct ServerConfig<'a> {
     /// Operator-supplied `--allowed-origin` entries (normalized to the browser
     /// `Origin` form), for reverse proxies on nonstandard ports. See #2735.
     pub extra_allowed_origins: Vec<String>,
+    /// Plugin sources from the startup CityHall bundle, provisioned as a tracked plugin job
+    /// after readiness so a slow first install does not block startup.
+    pub cityhall_plugins: Vec<crate::session::cityhall_bundle::BundlePlugin>,
 }
 
 /// Resolve the coarse auth-mode label the same way `/api/about` reports it, so
@@ -589,6 +597,7 @@ pub(crate) async fn start_server(
         open_browser,
         extra_allowed_hosts,
         extra_allowed_origins,
+        cityhall_plugins,
     } = config;
 
     // Before anything can create a session scope.
@@ -1182,6 +1191,8 @@ pub(crate) async fn start_server(
         cityhall_mode,
         instances,
         profile_namespace: Arc::new(RwLock::new(())),
+        profile_retirements: Default::default(),
+        aliased_worker_stores: Default::default(),
         publication: Arc::new(RwLock::new(())),
         reload_lane: tokio::sync::Mutex::new(()),
         sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),
@@ -1217,6 +1228,10 @@ pub(crate) async fn start_server(
         access_requests: Default::default(),
         plugin_prompts: Default::default(),
         create_progress: Default::default(),
+        pane_approvals: match crate::session::get_app_dir() {
+            Ok(dir) => super::api::PaneApprovals::with_store(dir.join("pane_approvals.json")),
+            Err(_) => Default::default(),
+        },
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),
         smart_rename_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1261,8 +1276,10 @@ pub(crate) async fn start_server(
             listener.as_ref().map(|_| local_port),
             behind_proxy,
         ),
+        remote_serve_url: remote_serve_url.clone(),
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: push_state,
+        push_login_gate: tokio::sync::Mutex::new(()),
         push_enabled,
         web_config: config.web.clone(),
         mcp_config: config.mcp.clone(),
@@ -1281,6 +1298,9 @@ pub(crate) async fn start_server(
         disk_watch_handles: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
     });
     state.session_service.bind_native_state(&state);
+    if let Some(host) = &plugin_host {
+        host.set_suggestions_rpc(Arc::new(api::SuggestionRpc::new(Arc::downgrade(&state))));
+    }
 
     let app = build_router(state.clone());
 
@@ -1553,6 +1573,9 @@ pub(crate) async fn start_server(
     }
 
     // Opt-in clean-only plugin auto-update sweep (off by default).
+    // Signal completion so bundle provisioning can wait out the sweep before taking the
+    // plugin storage lock.
+    let (auto_update_complete_tx, auto_update_complete_rx) = tokio::sync::oneshot::channel::<()>();
     let update_notifier = state
         .plugin_host
         .clone()
@@ -1561,11 +1584,12 @@ pub(crate) async fn start_server(
         .runtime
         .work
         .spawn("server.plugin_auto_update", async move {
-            crate::plugin::auto_update::run_if_enabled(
+            let _ = crate::plugin::auto_update::run_if_enabled(
                 &crate::session::Config::load_or_warn(),
                 update_notifier,
             )
             .await;
+            let _ = auto_update_complete_tx.send(());
         });
 
     rate_limiter.spawn_cleanup_task(state.shutdown.clone());
@@ -1643,6 +1667,25 @@ pub(crate) async fn start_server(
         "daemon ready"
     );
     notify_ready("daemon ready").await;
+    // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
+    // slow first install never holds the readiness deadline. The job waits out the auto-update
+    // sweep itself, so the daemon is not blocked while plugins download/build.
+    if !cityhall_plugins.is_empty() {
+        let started = super::api::plugins::start_bundle_plugins_job(
+            state.clone(),
+            cityhall_plugins,
+            crate::session::cityhall_bundle::PluginApproval::Publisher,
+            crate::session::cityhall_bundle::ApplyReport::default(),
+            None,
+            Some(auto_update_complete_rx),
+        );
+        if !started {
+            tracing::warn!(
+                target: "serve.cityhall",
+                "another plugin operation is running; CityHall bundle plugins were not provisioned"
+            );
+        }
+    }
     // Publish counts after readiness so its initial status cannot overwrite them.
     super::systemd_reconcile::push_status(&state).await;
 
@@ -1650,12 +1693,12 @@ pub(crate) async fn start_server(
     let signal_task = tokio::spawn(shutdown_signal);
     let unix_shutdown = state.shutdown.clone();
     let tcp_shutdown = state.shutdown.clone();
-    let tcp_app = app.clone();
+    let unix_app = app.clone();
     let serve_result = tokio::try_join!(
         async {
             axum::serve(
                 unix_listener,
-                app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
+                unix_app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
             )
             .with_graceful_shutdown(unix_shutdown.cancelled_owned())
             .await
@@ -1664,7 +1707,7 @@ pub(crate) async fn start_server(
             if let Some(listener) = listener {
                 axum::serve(
                     listener,
-                    tcp_app.into_make_service_with_connect_info::<SocketAddr>(),
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
                 )
                 .with_graceful_shutdown(tcp_shutdown.cancelled_owned())
                 .await
@@ -2777,6 +2820,8 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 generation: 0,
                 origin: "https://aoe.example.test".into(),
+                login: None,
+                registration: String::new(),
                 client: None,
             })
             .await

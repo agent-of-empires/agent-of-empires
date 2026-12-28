@@ -165,6 +165,13 @@ pub struct SessionCaptureSpec {
 }
 
 impl SessionCaptureSpec {
+    /// Whether a fresh launch in this context mints its own id: `preassign` holds only where
+    /// the id is read from the pane.
+    pub(crate) fn preassigns_in(&self, sandboxed: bool) -> bool {
+        let context = if sandboxed { self.sandbox } else { self.host };
+        self.preassign && context == SessionCaptureContext::PaneScoped
+    }
+
     /// Whether, in `context`, the pane's conversation id is published into the AoE hook sidecar
     /// under this pane's own `AOE_INSTANCE_ID`.
     ///
@@ -410,6 +417,17 @@ pub enum SidecarFormat {
     KimiToml,
 }
 
+/// How a built-in definition reads pane status, independent of the callback it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneDetection {
+    /// `detect_status` parses the pane through a compiled manifest.
+    Manifest,
+    /// `detect_status` reads no pane; hooks alone report status.
+    HookOnly,
+    /// `detect_status` reads no pane; a plugin report alone owns status.
+    NativeOnly,
+}
+
 /// The native argv a managed conversation may carry. Backend rules in
 /// `validate_managed_arguments` still constrain what these lists admit.
 #[derive(Clone, Copy, Debug)]
@@ -517,6 +535,7 @@ pub struct AgentDef<'a> {
     pub argv_grammar: Option<SessionCaptureBackend>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
+    pub pane_detection: PaneDetection,
     pub container_env: &'a [(&'a str, &'a str)],
     /// Declared `launch.env` templates, rendered per launch.
     pub launch_env: &'a [(&'a str, &'a str)],
@@ -726,6 +745,7 @@ pub(crate) const fn agent(
         argv_grammar: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
+        pane_detection: PaneDetection::HookOnly,
         container_env: &[],
         launch_env: &[],
         hook_config: None,
@@ -759,6 +779,7 @@ static AGENTS: &[AgentDef<'static>] = &[
         }),
         set_default_command: true,
         detect_status: status_detection::detect_opencode_status,
+        pane_detection: PaneDetection::Manifest,
         session_support: session_support(
             ResumeStrategy::Flag("--session"),
             SessionCaptureBackend::OpenCode,
@@ -807,6 +828,7 @@ static AGENTS: &[AgentDef<'static>] = &[
         detection: DetectionMethod::RunWithArg("vibe", "--version"),
         yolo: Some(YoloMode::CliFlag("--agent auto-approve")),
         detect_status: status_detection::detect_vibe_status,
+        pane_detection: PaneDetection::Manifest,
         session_support: resume_only(ResumeStrategy::Flag("--resume")),
         display_name: "Mistral Vibe",
         ..agent("vibe", "vibe", "pip install mistral-vibe")
@@ -819,6 +841,7 @@ static AGENTS: &[AgentDef<'static>] = &[
         instruction_flag: Some("--config developer_instructions={}"),
         set_default_command: true,
         detect_status: status_detection::detect_codex_status,
+        pane_detection: PaneDetection::Manifest,
         hook_config: json_hooks(
             ".codex/hooks.json",
             CODEX_HOOK_EVENTS,
@@ -886,6 +909,7 @@ static AGENTS: &[AgentDef<'static>] = &[
         oneshot_flag: Some("-p"),
         yolo: Some(YoloMode::CliFlag("--approval-mode yolo")),
         detect_status: status_detection::detect_gemini_status,
+        pane_detection: PaneDetection::Manifest,
         hook_config: json_hooks(
             ".gemini/settings.json",
             GEMINI_HOOK_EVENTS,
@@ -909,6 +933,7 @@ static AGENTS: &[AgentDef<'static>] = &[
         aliases: &["agent"],
         yolo: Some(YoloMode::CliFlag("--yolo")),
         detect_status: status_detection::detect_cursor_status,
+        pane_detection: PaneDetection::Manifest,
         container_env: &[("CURSOR_CONFIG_DIR", "/root/.cursor")],
         sidecar_hooks: Some(SidecarHooks {
             host_config_subpath: ".cursor/hooks.json",
@@ -938,6 +963,7 @@ static AGENTS: &[AgentDef<'static>] = &[
         aliases: &["github-copilot"],
         yolo: Some(YoloMode::CliFlag("--yolo")),
         detect_status: status_detection::detect_copilot_status,
+        pane_detection: PaneDetection::Manifest,
         container_env: &[("COPILOT_CONFIG_DIR", "/root/.copilot")],
         session_support: resume_only(ResumeStrategy::Flag("--session-id")),
         display_name: "Copilot CLI",
@@ -950,6 +976,7 @@ static AGENTS: &[AgentDef<'static>] = &[
     AgentDef {
         yolo: Some(YoloMode::AlwaysYolo),
         detect_status: status_detection::detect_pi_status,
+        pane_detection: PaneDetection::Manifest,
         container_env: &[("PI_CODING_AGENT_DIR", "/root/.pi/agent")],
         // `--session-id` pins a new id; `--session` only resumes an existing one.
         session_support: session_support(
@@ -992,12 +1019,14 @@ static AGENTS: &[AgentDef<'static>] = &[
         aliases: &["factory-droid"],
         yolo: Some(YoloMode::CliFlag("--skip-permissions-unsafe")),
         detect_status: status_detection::detect_droid_status,
+        pane_detection: PaneDetection::Manifest,
         display_name: "Factory Droid",
         ..agent("droid", "droid", "npm install -g droid")
     },
     AgentDef {
         yolo: Some(YoloMode::CliFlag("--yolo")),
         detect_status: status_detection::detect_hermes_status,
+        pane_detection: PaneDetection::Manifest,
         container_env: &[("HERMES_ACCEPT_HOOKS", "1")],
         sidecar_hooks: Some(SidecarHooks {
             host_config_subpath: ".hermes/config.yaml",
@@ -1058,6 +1087,7 @@ static AGENTS: &[AgentDef<'static>] = &[
         yolo: Some(YoloMode::CliFlag("--yolo")),
         instruction_flag: Some("--append-system-prompt {}"),
         detect_status: status_detection::detect_qwen_status,
+        pane_detection: PaneDetection::Manifest,
         hook_config: json_hooks(
             ".qwen/settings.json",
             QWEN_HOOK_EVENTS,
@@ -1099,6 +1129,7 @@ static AGENTS: &[AgentDef<'static>] = &[
     AgentDef {
         oneshot_flag: Some("-p"),
         detect_status: status_detection::detect_native_only_status,
+        pane_detection: PaneDetection::NativeOnly,
         yolo: Some(YoloMode::AlwaysYolo),
         instruction_flag: Some("--append-system-prompt {}"),
         container_env: &[(
@@ -1141,6 +1172,7 @@ static AGENTS: &[AgentDef<'static>] = &[
     #[cfg(debug_assertions)]
     AgentDef {
         host_only: true,
+        fork_strategy: ForkStrategy::ClaudeFork,
         display_name: "Fake Agent",
         ..agent("fake-agent", "fake-agent", "test-only agent, nothing to install")
     },
@@ -2300,6 +2332,90 @@ pub fn resolve_default_tool(
         })
 }
 
+#[derive(Debug)]
+pub enum DefaultToolError {
+    Unresolved { name: String, held: Option<String> },
+    NoneAvailable(anyhow::Error),
+}
+
+/// The agent session create launches for the configured default. A name that matches no
+/// agent comes back, trimmed, in the error, with the remote-hold reason when one applies.
+pub fn resolve_session_default(
+    session: &crate::session::config::SessionConfig,
+    available: &[String],
+) -> Result<String, DefaultToolError> {
+    let named = session
+        .default_tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| named_default(session, available, name))
+        .transpose()?;
+    let tool = resolve_default_tool(named, available).map_err(DefaultToolError::NoneAvailable)?;
+    Ok(canonical_tool(session, tool))
+}
+
+fn named_default(
+    session: &crate::session::config::SessionConfig,
+    available: &[String],
+    name: &str,
+) -> Result<String, DefaultToolError> {
+    let has_command = |command: &String| !command.trim().is_empty();
+    if session.custom_agents.get(name).is_some_and(has_command)
+        || available.iter().any(|tool| tool == name)
+    {
+        return Ok(name.to_owned());
+    }
+    // Exact names and aliases only: substring matching is for commands, so a default of
+    // "retired-agent" must not launch Cursor.
+    if let Some(agent) = canonical_agent_name(name).and_then(get_agent) {
+        return Ok(agent.name.to_owned());
+    }
+    let custom_names = session
+        .custom_agents
+        .iter()
+        .filter(|(_, command)| has_command(command))
+        .map(|(custom, _)| custom.as_str());
+    crate::plugin::agent_integration::resolve_declared_name(
+        &crate::plugin::registry(),
+        name,
+        custom_names,
+    )
+    .map_err(|held| DefaultToolError::Unresolved {
+        name: name.to_owned(),
+        held,
+    })
+}
+
+/// The agent a session inherits from its parent. Unlike a default, an unknown name is kept.
+pub fn resolve_inherited_tool(
+    session: &crate::session::config::SessionConfig,
+    tool: String,
+    available: &[String],
+) -> anyhow::Result<String> {
+    resolve_default_tool(Some(tool), available).map(|tool| canonical_tool(session, tool))
+}
+
+/// The bundled agent `tool` names exactly, by name or alias; any custom agent keeps its name.
+fn canonical_tool(session: &crate::session::config::SessionConfig, tool: String) -> String {
+    if session.custom_agents.contains_key(&tool) {
+        return tool;
+    }
+    canonical_agent_name(tool.trim())
+        .and_then(get_agent)
+        .map_or(tool, |agent| agent.name.to_owned())
+}
+
+/// The default agent for a client that only shows it: an unresolved name stays as configured.
+pub fn session_default_or_configured(session: &crate::session::config::SessionConfig) -> String {
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents(session);
+    match resolve_session_default(session, available.available_list()) {
+        Ok(tool) => tool,
+        Err(DefaultToolError::Unresolved { name, .. }) => name,
+        Err(DefaultToolError::NoneAvailable(_)) => String::new(),
+    }
+}
+
 pub fn install_hint(name: &str) -> Option<&'static str> {
     get_agent(name).map(|a| a.install_hint)
 }
@@ -2314,6 +2430,34 @@ pub fn oneshot_capable_names() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A preassigning spec mints in the context in use, and only where that context is pane scoped.
+    #[test]
+    fn preassign_mints_only_in_a_pane_scoped_context_in_use() {
+        use SessionCaptureContext::{ManagedExclusiveStore, PaneScoped, Preassigned, Unsupported};
+        let spec = |host, sandbox, preassign| SessionCaptureSpec {
+            backend: SessionCaptureBackend::ExtensionSidecar,
+            host,
+            sandbox,
+            preassign,
+        };
+        for (host, sandbox, preassign, sandboxed, mints) in [
+            (PaneScoped, Unsupported, true, false, true),
+            (PaneScoped, Unsupported, true, true, false),
+            (Unsupported, PaneScoped, true, true, true),
+            (Unsupported, PaneScoped, true, false, false),
+            (PaneScoped, PaneScoped, true, true, true),
+            (Preassigned, ManagedExclusiveStore, true, false, false),
+            (Preassigned, ManagedExclusiveStore, true, true, false),
+            (PaneScoped, PaneScoped, false, false, false),
+        ] {
+            assert_eq!(
+                spec(host, sandbox, preassign).preassigns_in(sandboxed),
+                mints,
+                "{host:?} {sandbox:?} preassign={preassign} sandboxed={sandboxed}"
+            );
+        }
+    }
 
     #[test]
     #[serial_test::serial]
@@ -2342,6 +2486,73 @@ mod tests {
             resolve_default_tool(None, &available).unwrap(),
             "antigravity"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_session_default_resolves_to_the_agent_session_create_picks() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_agent_plugin(
+            "acme.zz",
+            "id = \"acme.zz\"\nname = \"Z\"\nversion = \"0.1.0\"\napi_version = 21\n\
+             [[agent_integrations]]\ntool = \"zz\"\ncommand = \"zz\"\n\
+             [agent_integrations.launch]\naliases = [\"zz-helper\"]\n",
+        );
+        let available = vec!["first".to_string(), "second".to_string()];
+        let unresolved = |name: &str| Err((name.to_string(), None));
+        let custom_claude = Some(("Claude", "my-claude"));
+        let cases = [
+            (Some("Claude"), None, Ok("claude".into())),
+            (Some("open-code"), None, Ok("opencode".into())),
+            (Some(" my-agent "), None, Ok("my-agent".into())),
+            (Some("Claude"), custom_claude, Ok("Claude".into())),
+            (Some("zz-helper"), None, Ok("zz".into())),
+            (Some("second"), None, Ok("second".into())),
+            (Some(" "), None, Ok("first".into())),
+            (None, None, Ok("first".into())),
+            (Some(" nope "), None, unresolved("nope")),
+            (Some("empty-agent"), None, unresolved("empty-agent")),
+        ];
+        let mut mismatches = Vec::new();
+        for (default, extra, expected) in cases {
+            let mut session = crate::session::config::SessionConfig::default();
+            let base = [("my-agent", "my-agent --run"), ("empty-agent", " ")];
+            for (name, command) in base.into_iter().chain(extra) {
+                session.custom_agents.insert(name.into(), command.into());
+            }
+            session.default_tool = default.map(String::from);
+            let got = match resolve_session_default(&session, &available) {
+                Ok(tool) => Ok(tool),
+                Err(DefaultToolError::Unresolved { name, held }) => Err((name, held)),
+                Err(DefaultToolError::NoneAvailable(err)) => Err((format!("none: {err}"), None)),
+            };
+            if got != expected {
+                mismatches.push(format!("{default:?}: got {got:?}, want {expected:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_default_shown_to_clients_is_the_agent_session_create_picks() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        let mut mismatches = Vec::new();
+        for (default, expected) in [("Claude", "claude"), ("nope", "nope")] {
+            let session = crate::session::config::SessionConfig {
+                default_tool: Some(default.into()),
+                ..Default::default()
+            };
+            let got = session_default_or_configured(&session);
+            if got != expected {
+                mismatches.push(format!("{default}: got {got:?}, want {expected:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 
     /// Debug builds contain the Fake Agent, but only the e2e harness may see it.

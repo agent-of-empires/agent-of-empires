@@ -48,7 +48,7 @@ impl HomeView {
             DefaultTerminalMode::Container => TerminalMode::Container,
         };
         let strict_hotkeys = resolved.session.strict_hotkeys;
-        let sandbox_by_default = resolved.sandbox.enabled_by_default;
+        let sandbox_by_default = resolved.sandbox.on_by_default();
         let confirm_before_quit = resolved.session.confirm_before_quit;
         let host_tab_title = resolved.session.host_tab_title;
         let idle_decay_window =
@@ -278,9 +278,11 @@ impl HomeView {
             search_match_index: 0,
             available_tools,
             plugin_ui: crate::tui::plugin_ui_poller::PluginUiState::default(),
+            command_palette_target_session: None,
             suggestion_provider_names: HashMap::new(),
             show_diagnostics: resolved.session.show_diagnostics_pane,
             show_shortcut_bar: resolved.session.show_shortcut_bar,
+            show_terminal_row: resolved.session.show_terminal_row,
             preview_link_prefixes: resolved.session.preview_link_prefixes.clone(),
             metrics_poller: crate::tui::metrics_poller::MetricsPoller::new(),
             pending_metrics_refresh: false,
@@ -297,6 +299,7 @@ impl HomeView {
                 .as_ref()
                 .is_some_and(|config| config.app_state.used_system_health),
             structured_pending_approvals: HashMap::new(),
+            integration_pending_approvals: HashMap::new(),
             structured_subagents: HashMap::new(),
             structured_approval_poller: crate::tui::approval_poller::StructuredApprovalPoller::new(
             ),
@@ -429,6 +432,7 @@ impl HomeView {
             session_filter_dialog: None,
             needs_you_kept: None,
             sessions_filter_kept: None,
+            home_terminal_kept: false,
             group_totals: HashMap::new(),
             opener_exits: Vec::new(),
             restart_cooldown_at: std::collections::HashMap::new(),

@@ -11,7 +11,7 @@ The server is off by default. Turn on **Let other apps control AoE** in Settings
 enabled = true
 ```
 
-The daemon reads this global setting at startup. With it enabled, a fresh CLI or TUI acquisition opens the existing TCP API on loopback with token authentication, unless the registered `aoe.web` plugin is disabled. This includes MCP over Streamable HTTP at `/mcp`. Builds with the `web` Cargo feature also serve the dashboard. It does not request a LAN bind, and it opens a tunnel only when `[serve] remote` is on (see the [`[serve]` settings](configuration.md#serve)). Passphrase and CityHall protections still apply.
+The Daemon reads this global setting at startup. It opts fresh CLI and TUI acquisitions into TCP, unless the registered `aoe.web` plugin is disabled. The listener serves MCP over Streamable HTTP at `/mcp` and, with the `web` Cargo feature, the dashboard. Turning off Web dashboard autostart leaves the separate MCP TCP opt-in in place but stops replaying the saved Web launch. The [global Serve settings](configuration.md#serve) control the bind and tunnel. Passphrase and CityHall protections still apply.
 
 The private local runtime and `aoe plugin enable aoe.web` remain available while that plugin is disabled. Re-enabling it does not promote an existing private daemon. With readable global configuration, explicit TCP starts remain rejected until the plugin is enabled.
 

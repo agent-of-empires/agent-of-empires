@@ -248,6 +248,8 @@ fn ensure_claude_store_root(
 /// transcript. Existence uses the same probe as the `--resume` arm.
 ///
 /// `container_cwd` is the cwd a sandboxed agent sees, under which it names its project.
+///
+/// Not for a launch whose plugin captures: that plugin answers for its conversations.
 pub(super) fn transcript_confirms_reserved_claude_conversation(
     binding: &ConversationBinding,
     container_cwd: Option<&str>,
@@ -298,14 +300,26 @@ pub(super) struct ReservedClaudeConfirmation {
 
 impl ReservedClaudeConfirmation {
     pub(super) fn for_instance(instance: &Instance) -> Option<Self> {
-        if !matches!(instance.resume_intent, ResumeIntent::Default) {
+        // A plugin that captures confirms its own launches with `session.capture.exists`.
+        let plugin_captures = instance.launch_declaration.is_some()
+            && instance.declared_agent().is_some_and(|agent| {
+                agent
+                    .with_definition(|agent| {
+                        agent
+                            .session_support
+                            .and_then(|support| support.capture)
+                            .is_some()
+                    })
+                    .unwrap_or(false)
+            });
+        if !matches!(instance.resume_intent, ResumeIntent::Default) || plugin_captures {
             return None;
         }
         let active = instance.active_execution.as_ref()?;
         let binding = instance.agent_session_binding.as_ref().filter(|binding| {
             instance.agent_session_id.as_deref() == Some(binding.session_id.as_str())
                 && binding.provenance == ConversationProvenance::Preallocated
-                && binding.execution.as_ref() == Some(&active.binding)
+                && Instance::same_execution(binding.execution.as_ref(), Some(&active.binding))
         })?;
         Some(Self {
             binding: binding.clone(),
@@ -401,6 +415,28 @@ pub struct ActiveExecution {
     /// before it was kept have none and fall back to the configured workdir.
     #[serde(default)]
     pub container_cwd: Option<String>,
+    /// The plugin whose declared capture this launch ran under.
+    #[serde(default)]
+    pub capture_plugin: Option<String>,
+}
+
+/// A plugin's report that the conversation a launch minted was never written, so
+/// the next launch of `launch_id` starts it fresh under the same id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnwrittenPin {
+    pub session_id: String,
+    pub launch_id: String,
+}
+
+/// The launch that minted an unconfirmed conversation id, and whether a plugin report has
+/// since confirmed the conversation exists. Only an unconfirmed id from its minting launch
+/// can be reported absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintedLaunch {
+    pub session_id: String,
+    pub launch_id: String,
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 /// A sandboxed launch that resolved no native execution: the launch id its exec exported as
@@ -2205,24 +2241,7 @@ impl Instance {
         }) {
             return Ok(None);
         }
-        let entry = declared.contribution();
-        let launch = entry
-            .launch
-            .as_ref()
-            .expect("selected host Terminal declaration");
-        anyhow::ensure!(
-            entry.detection.is_none()
-                && launch.ready_markers.is_empty()
-                && launch.blocked_markers.is_empty()
-                && launch.send_keys_enter_delay_ms.is_none(),
-            "a Prime host Terminal takeover cannot replace native pane detection or input readiness"
-        );
-        if launch.managed_argv.is_some() && !self.extra_args.is_empty() {
-            let native = crate::agents::get_agent(&self.tool).expect("host Terminal fallback");
-            self.managed_user_argv(native)
-                .context("saved launch arguments must remain usable by native Prime")?;
-        }
-        let selected = entry.command.as_deref();
+        let selected = declared.contribution().command.as_deref();
         let execution = declared
             .with_definition(|agent| {
                 anyhow::ensure!(
@@ -2258,11 +2277,6 @@ impl Instance {
         let parsed =
             super::launch_command::parse_launch_command(&self.tool_command_from(selected_command))
                 .context("native program is missing")?;
-        if selected_command.is_some()
-            && agent.argv_grammar() == Some(crate::agents::SessionCaptureBackend::PrimeAgent)
-        {
-            super::prime_capture::validate_prime_takeover_namespace(&parsed, agent.launch_env)?;
-        }
         inputs.environment.extend(parsed.assignments);
         anyhow::ensure!(
             inputs.container.as_ref().is_none_or(|container| {
@@ -2329,13 +2343,12 @@ impl Instance {
             .and_then(|support| support.capture)
             .map(|capture| capture.backend);
         let omp_backend = capture_backend == Some(crate::agents::SessionCaptureBackend::Omp);
-        // A declared sidecar has no conversation store of its own: the provider's
-        // extension publishes identity through the hook directory. It therefore
-        // skips the per-agent namespace dispatch, which has no entry for a
-        // plugin-provided tool.
         let sidecar_backend =
             capture_backend == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar);
-        let mut roots = if omp_backend || sidecar_backend {
+        // The per-agent namespace dispatch below has no entry for a plugin-provided
+        // tool, so a sidecar without a store skips it.
+        let storeless_sidecar = sidecar_backend && agent.native_store.is_none();
+        let mut roots = if omp_backend || storeless_sidecar {
             Vec::new()
         } else if let Some(store) = agent.native_store {
             let recorded_execution = (inputs.container.is_none())
@@ -3053,6 +3066,18 @@ impl Instance {
         identity(left) == identity(right)
     }
 
+    /// [`Self::execution_identity_matches`] over optional executions; two absent ones match.
+    pub(crate) fn same_execution(
+        left: Option<&ExecutionBinding>,
+        right: Option<&ExecutionBinding>,
+    ) -> bool {
+        match (left, right) {
+            (Some(left), Some(right)) => Self::execution_identity_matches(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     /// Whether two executions describe one context.
     pub(super) fn execution_identity_matches(
         left: &ExecutionBinding,
@@ -3071,14 +3096,17 @@ impl Instance {
             && left.cwd_filesystem == right.cwd_filesystem
             && paths_match(&left.cwd, &right.cwd, &left.cwd_filesystem)
             && locations_match(&left.configuration, &right.configuration)
-            && left.stores.len() == right.stores.len()
-            && left
-                .stores
-                .iter()
-                .zip(&right.stores)
-                .all(|(left_store, right_store)| {
-                    paths_match(left_store, right_store, &left.filesystem)
-                })
+            // `left` is the recorded side. A sidecar launch recorded before its store was
+            // routed has none to compare.
+            && (left.stores.is_empty()
+                || (left.stores.len() == right.stores.len()
+                    && left
+                        .stores
+                        .iter()
+                        .zip(&right.stores)
+                        .all(|(left_store, right_store)| {
+                            paths_match(left_store, right_store, &left.filesystem)
+                        })))
     }
 
     pub(super) fn validate_conversation_target(
@@ -3169,9 +3197,11 @@ pub(super) fn follows_omp_argv_contract(agent: &AgentDef<'_>) -> bool {
 }
 
 /// The resume contract a recorded binding answers to: whether its identity
-/// declares resume, and the capture backend that identity names.
+/// declares resume, and the capture backend that identity names. `plugin_launch`
+/// says a declaration, not the built-in identity, produced the binding.
 fn resume_contract(
     execution: &ExecutionBinding,
+    plugin_launch: bool,
     own_tool: &str,
     declared: Option<crate::plugin::agent_integration::DeclaredAgent>,
 ) -> (bool, Option<crate::agents::SessionCaptureBackend>) {
@@ -3185,17 +3215,16 @@ fn resume_contract(
         )
     };
     let builtin = crate::agents::native_definition(&execution.agent);
-    // A declaration that speaks for this pane's tool is what launched it, so it
-    // names the backend even where a retained built-in identity still answers: a
-    // declared sidecar has no store for the built-in reader to consult. A binding
-    // that has stores launched under the built-in reader, and a store-bearing
-    // declaration answers it only by resolving that same route, so the reader and
-    // its backend stay.
+    // A binding without a store is always a declaration's. One with a store stays with
+    // the built-in reader unless a declaration that resumes its own launches made it.
     if execution.agent == own_tool {
-        if let Some(declared) =
-            declared.filter(|_| builtin.is_none() || execution.stores.is_empty())
+        if let Some(answer) = declared
+            .map(|declared| declared.with_definition(contract).unwrap_or((false, None)))
+            .filter(|(resumes, _)| {
+                builtin.is_none() || execution.stores.is_empty() || (plugin_launch && *resumes)
+            })
         {
-            return declared.with_definition(contract).unwrap_or((false, None));
+            return answer;
         }
     }
     builtin.map_or((false, None), contract)
@@ -3397,6 +3426,8 @@ pub struct ConversationState {
     pub resume_binding: Option<ConversationBinding>,
     pub active: Option<ActiveExecution>,
     pub pi_session_path: Option<String>,
+    #[serde(default)]
+    pub minted_launch: Option<MintedLaunch>,
 }
 
 impl ConversationState {
@@ -3407,12 +3438,39 @@ impl ConversationState {
         matches!(self.intent, ResumeIntent::Fork { .. }) && self.session_id.is_none()
     }
 
-    /// Whether a launch spends this intent, so the durable state falls back to
-    /// `Default`.
-    pub(crate) fn promotes_on_launch(&self, has_publisher: bool) -> bool {
-        matches!(self.intent, ResumeIntent::Cleared)
-            || (matches!(self.intent, ResumeIntent::Fork { .. }) && !self.awaits_fork_child())
-            || (matches!(self.intent, ResumeIntent::Use(_)) && has_publisher)
+    /// Falls back to `Default` if a launch spends this intent; returns whether it did.
+    pub(crate) fn promote_on_launch(&mut self, has_publisher: bool) -> bool {
+        let is_fork = matches!(self.intent, ResumeIntent::Fork { .. });
+        let promotes = matches!(self.intent, ResumeIntent::Cleared)
+            || (is_fork && !self.awaits_fork_child())
+            || (matches!(self.intent, ResumeIntent::Use(_)) && has_publisher);
+        if promotes {
+            // Claude writes a fork's child only on its first prompt, so the parent outlives the launch.
+            if !is_fork || self.pending_fork_parent().is_none() {
+                self.resume_binding = None;
+            }
+            self.intent = ResumeIntent::Default;
+        }
+        promotes
+    }
+
+    pub(crate) fn pending_fork_parent(&self) -> Option<&ConversationBinding> {
+        let child = self.session_id.as_deref()?;
+        let binding = self.binding.as_ref()?;
+        let execution = binding.execution.as_ref()?;
+        let seeded = binding.session_id == child
+            && self
+                .minted_launch
+                .as_ref()
+                .is_some_and(|minted| minted.session_id == child)
+            && crate::agents::native_definition(&execution.agent).is_some_and(|agent| {
+                agent.fork_strategy == crate::agents::ForkStrategy::ClaudeFork
+            })
+            && execution.filesystem == "host"
+            && execution.cwd_filesystem == "host";
+        self.resume_binding
+            .as_ref()
+            .filter(|parent| seeded && parent.session_id != child)
     }
 
     pub fn matches(&self, instance: &Instance) -> bool {
@@ -3447,6 +3505,7 @@ impl ConversationState {
             && self.resume_binding == instance.resume_binding
             && self.active == instance.active_execution
             && self.pi_session_path == instance.pi_session_path
+            && self.minted_launch == instance.minted_launch
     }
 
     /// Whether a launch from this state resumes a conversation, as `Instance::conversation_target` decides.
@@ -3476,6 +3535,7 @@ impl Instance {
             resume_binding: self.resume_binding.clone(),
             active: self.active_execution.clone(),
             pi_session_path: self.pi_session_path.clone(),
+            minted_launch: self.minted_launch.clone(),
         }
     }
 
@@ -3571,8 +3631,9 @@ impl Instance {
     fn binding_resume_contract(
         &self,
         execution: &ExecutionBinding,
+        plugin_launch: bool,
     ) -> (bool, Option<crate::agents::SessionCaptureBackend>) {
-        resume_contract(execution, &self.tool, self.declared_agent())
+        resume_contract(execution, plugin_launch, &self.tool, self.declared_agent())
     }
 
     pub fn asserted_resume_binding(
@@ -3584,17 +3645,24 @@ impl Instance {
             crate::session::capture::is_valid_session_id(sid),
             "invalid conversation ID"
         );
-        let mut execution = if store.is_none() {
+        anyhow::ensure!(
+            store.is_none() || !self.is_sandboxed(),
+            "sandbox recovery must use its managed mounted store"
+        );
+        let (mut execution, plugin_launch) = if store.is_none() {
             self.active_execution
                 .as_ref()
-                .map(|active| active.binding.clone())
+                .map(|active| (active.binding.clone(), self.launch_declaration.is_some()))
         } else {
             None
         }
         .map(Ok)
         .unwrap_or_else(|| {
             self.resolve_native_execution(None)
-                .map(|execution| execution.binding)
+                .map(|execution| {
+                    let plugin_launch = matches!(execution.agent, NativeAgent::Declared(_));
+                    (execution.binding, plugin_launch)
+                })
                 .map_err(|error| {
                     let context = if error.is::<UnattestedCodexPolicy>() {
                         "aoe session set-session-id cannot bind a Codex conversation in this context; clear it with set-session-id <session> \"\", restart, and run /resume <native-id> in Codex"
@@ -3604,7 +3672,8 @@ impl Instance {
                     error.context(context)
                 })
         })?;
-        let (supports_resume, capture_backend) = self.binding_resume_contract(&execution);
+        let (supports_resume, capture_backend) =
+            self.binding_resume_contract(&execution, plugin_launch);
         anyhow::ensure!(
             supports_resume,
             "agent does not support exact native resume"
@@ -3619,7 +3688,7 @@ impl Instance {
         ) {
             let file = store.context("recovery requires --store with the exact transcript file")?;
             anyhow::ensure!(
-                !self.is_sandboxed() && file.is_absolute(),
+                file.is_absolute(),
                 "recovery requires an absolute host transcript path"
             );
             let file = file.canonicalize().context("transcript is unavailable")?;
@@ -3646,10 +3715,6 @@ impl Instance {
             anyhow::ensure!(
                 capture_backend == Some(crate::agents::SessionCaptureBackend::Claude),
                 "--store routing is only supported for Claude; other agents resolve their store from configuration"
-            );
-            anyhow::ensure!(
-                !self.is_sandboxed(),
-                "sandbox recovery must use its managed mounted store"
             );
             let primary = execution
                 .stores
@@ -3686,6 +3751,7 @@ impl Instance {
         self.resume_intent = state.intent;
         self.resume_binding = state.resume_binding;
         self.active_execution = state.active;
+        self.minted_launch = state.minted_launch;
     }
 
     /// Take on the execution `src` launched, settling the session-id poller with it.
@@ -3721,6 +3787,30 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reloaded_conversation_state_restores_the_mint_record() {
+        let mut launched = Instance::new("session", "/tmp/project");
+        launched.agent_session_id = Some("sid".into());
+        launched.minted_launch = Some(MintedLaunch {
+            session_id: "sid".into(),
+            launch_id: "fresh".into(),
+            confirmed: false,
+        });
+        let reloaded: ConversationState =
+            serde_json::from_str(&serde_json::to_string(&launched.conversation_state()).unwrap())
+                .unwrap();
+
+        let mut recovered = Instance::new("session", "/tmp/project");
+        recovered.minted_launch = Some(MintedLaunch {
+            session_id: "sid".into(),
+            launch_id: "older".into(),
+            confirmed: true,
+        });
+        recovered.adopt_conversation_state(reloaded);
+
+        assert_eq!(recovered.minted_launch, launched.minted_launch);
+    }
 
     /// The session-id hook finds a nested agent by this path, so a wrapper must not be named, and no
     /// configured value may stand in for it.
@@ -4240,8 +4330,10 @@ mod tests {
     /// An extension-sidecar declaration for `tool`, as `plugin-omp` will publish.
     /// A bundled fallback is only replaced from the reserved namespace.
     fn declared_sidecar_fixture(tool: &str) -> crate::plugin::agent_integration::DeclaredAgent {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(&format!(
-            r#"
+        declared_fixture(
+            tool,
+            &format!(
+                r#"
 id = "aoe.sidecar"
 name = "Sidecar"
 version = "1.0.0"
@@ -4257,8 +4349,16 @@ backend = "extension_sidecar"
 host = "pane_scoped"
 sandbox = "pane_scoped"
 "#
-        ))
-        .unwrap();
+            ),
+        )
+    }
+
+    /// The declared agent a manifest contributes for `tool`.
+    fn declared_fixture(
+        tool: &str,
+        manifest: &str,
+    ) -> crate::plugin::agent_integration::DeclaredAgent {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(manifest).unwrap();
         let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
             crate::plugin::LoadedPlugin {
                 manifest,
@@ -4277,7 +4377,8 @@ sandbox = "pane_scoped"
 
     /// An OMP-backed declaration whose tool label matches no built-in agent.
     fn declared_omp_fixture() -> crate::plugin::agent_integration::DeclaredAgent {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+        declared_fixture(
+            "example-helper",
             r#"
 id = "acme.capture"
 name = "Capture"
@@ -4295,31 +4396,17 @@ host = "pane_scoped"
 sandbox = "unsupported"
 "#,
         )
-        .unwrap();
-        let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
-            crate::plugin::LoadedPlugin {
-                manifest,
-                enabled: true,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: crate::plugin::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            },
-        ]));
-        crate::plugin::agent_integration::declared_agent(
-            registry,
-            "example-helper",
-            std::iter::empty(),
-        )
-        .unwrap()
     }
 
-    #[test]
-    fn declared_preassigned_capture_mints_then_resumes_with_existing() {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
-            r#"
+    /// A preassigning declaration whose capture reads from `host` and `sandbox`.
+    fn declared_preassign_fixture(
+        host: &str,
+        sandbox: &str,
+    ) -> crate::plugin::agent_integration::DeclaredAgent {
+        declared_fixture(
+            "example-helper",
+            &format!(
+                r#"
 id = "acme.pre"
 name = "Pre"
 version = "1.0.0"
@@ -4333,32 +4420,19 @@ existing = "--resume"
 new_session = "--session-id"
 [agent_integrations.launch.capture]
 backend = "extension_sidecar"
-host = "pane_scoped"
-sandbox = "unsupported"
+host = "{host}"
+sandbox = "{sandbox}"
 preassign = true
-"#,
+"#
+            ),
         )
-        .unwrap();
-        let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
-            crate::plugin::LoadedPlugin {
-                manifest,
-                enabled: true,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: crate::plugin::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            },
-        ]));
-        let declared = crate::plugin::agent_integration::declared_agent(
-            registry,
-            "example-helper",
-            std::iter::empty(),
-        )
-        .unwrap();
+    }
+
+    fn host_execution(
+        declared: crate::plugin::agent_integration::DeclaredAgent,
+    ) -> NativeExecution {
         let cwd = PathBuf::from("/tmp/x");
-        let execution = NativeExecution {
+        NativeExecution {
             agent: NativeAgent::Declared(declared),
             binding: ExecutionBinding {
                 agent: "example-helper".into(),
@@ -4393,7 +4467,33 @@ preassign = true
             opencode_preassign: false,
             opencode_schema: None,
             store_override: None,
-        };
+        }
+    }
+
+    /// A host launch mints only where the host context is pane scoped, so a sandbox-only
+    /// declaration mints nothing for it.
+    #[test]
+    fn a_host_launch_mints_only_where_its_context_is_pane_scoped() {
+        for (host, sandbox, mints) in [
+            ("pane_scoped", "unsupported", true),
+            ("pane_scoped", "pane_scoped", true),
+            ("unsupported", "pane_scoped", false),
+        ] {
+            let execution = host_execution(declared_preassign_fixture(host, sandbox));
+            let mut inst = Instance::new("pre", "/tmp/x");
+            inst.tool = "example-helper".into();
+            let (fresh, resumes) = inst.acquire_session_id_with(Some(&execution), &|_| None);
+            assert_eq!(
+                (fresh.is_some(), resumes),
+                (mints, false),
+                "{host} {sandbox}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_preassigned_capture_mints_then_resumes_with_existing() {
+        let execution = host_execution(declared_preassign_fixture("pane_scoped", "unsupported"));
         let mut inst = Instance::new("pre", "/tmp/x");
         inst.tool = "example-helper".into();
         let (fresh, resumes) = inst.acquire_session_id_with(Some(&execution), &|_| None);
@@ -4406,6 +4506,39 @@ preassign = true
             inst.acquire_session_id_with(Some(&execution), &|_| None),
             (Some("stored-id".into()), true)
         );
+
+        // An absence report starts the id fresh only for the launch and store it covered.
+        let mut container = execution.binding.clone();
+        container.filesystem = "container".into();
+        let mut moved = execution.binding.clone();
+        moved.stores = vec!["/tmp/other-store".into()];
+        for (pin, reported, fresh) in [
+            (Some(("stored-id", "last")), &moved, false),
+            (Some(("stored-id", "last")), &execution.binding, true),
+            (Some(("stored-id", "last")), &container, false),
+            (Some(("stored-id", "earlier")), &execution.binding, false),
+            (Some(("other-id", "last")), &execution.binding, false),
+            (None, &execution.binding, false),
+        ] {
+            inst.active_execution = Some(ActiveExecution {
+                capture_plugin: None,
+                launch_id: "last".into(),
+                binding: reported.clone(),
+                capture: None,
+                container: None,
+                container_cwd: None,
+            });
+            inst.unwritten_pin = pin.map(|(session_id, launch_id)| super::UnwrittenPin {
+                session_id: session_id.into(),
+                launch_id: launch_id.into(),
+            });
+            assert_eq!(
+                inst.acquire_session_id_with(Some(&execution), &|_| None),
+                (Some("stored-id".into()), !fresh),
+                "{pin:?} {}",
+                reported.filesystem
+            );
+        }
     }
 
     #[test]
@@ -4425,6 +4558,7 @@ preassign = true
         assert_eq!(
             resume_contract(
                 &binding("example-helper", store),
+                false,
                 "example-helper",
                 Some(declared)
             ),
@@ -4433,14 +4567,14 @@ preassign = true
         // The bundled identity answers even while a declaration hides it from
         // listings, so recovery does not depend on which plugin provides OMP.
         assert_eq!(
-            resume_contract(&binding("omp", store), "omp", None),
+            resume_contract(&binding("omp", store), false, "omp", None),
             (true, omp)
         );
-        // A sidecar launch records no store, so it answers with the
-        // declaration's backend: there is nothing for the built-in reader.
+        // Without a recorded store there is nothing for the built-in reader.
         assert_eq!(
             resume_contract(
                 &binding("omp", &[]),
+                false,
                 "omp",
                 Some(declared_sidecar_fixture("omp"))
             ),
@@ -4454,15 +4588,30 @@ preassign = true
         assert_eq!(
             resume_contract(
                 &binding("omp", store),
+                false,
                 "omp",
                 Some(declared_sidecar_fixture("omp"))
             ),
             (true, omp)
         );
+        // The same binding from the declaration's own launch answers to the declaration.
+        assert_eq!(
+            resume_contract(
+                &binding("claude", store),
+                true,
+                "claude",
+                Some(declared_sidecar_fixture("claude"))
+            ),
+            (
+                true,
+                Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+            )
+        );
         // Another tool's binding never inherits this pane's declaration.
         assert_eq!(
             resume_contract(
                 &binding("other-helper", store),
+                false,
                 "example-helper",
                 Some(declared_omp_fixture())
             ),
@@ -4471,6 +4620,7 @@ preassign = true
         assert_eq!(
             resume_contract(
                 &binding("claude", store),
+                false,
                 "example-helper",
                 Some(declared_omp_fixture())
             ),
@@ -4525,6 +4675,7 @@ sandbox = "pane_scoped"
                         env_policy: None,
                         run_files: Default::default(),
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -4795,6 +4946,7 @@ sandbox = "unsupported"
                         env_policy: None,
                         run_files: Default::default(),
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -4907,6 +5059,13 @@ sandbox = "unsupported"
         assert!(
             !Instance::execution_identity_matches(&host, &binding(&twin)),
             "a same-named directory elsewhere is a different execution context"
+        );
+
+        let mut other_agent = host.clone();
+        other_agent.agent = "codex".into();
+        assert!(
+            !Instance::execution_identity_matches(&host, &other_agent),
+            "a fork child on another agent is a different execution context"
         );
 
         let mut runtime_cwd = host.clone();

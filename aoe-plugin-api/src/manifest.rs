@@ -969,6 +969,18 @@ fn declaration_rel_path_ok(path: &str) -> bool {
             .all(|component| matches!(component, Component::Normal(_)))
 }
 
+/// `[<folders>/]*/<name holding {session_id}>`.
+fn conversation_files_ok(pattern: &str) -> bool {
+    let mut parts = pattern.rsplit('/');
+    declaration_rel_path_ok(pattern)
+        && parts
+            .next()
+            .is_some_and(|file| file.contains("{session_id}"))
+        && parts.next() == Some("*")
+        && pattern.matches('*').count() == 1
+        && pattern.matches("{session_id}").count() == 1
+}
+
 /// A config-directory variable: a launch environment name that is not
 /// credential-shaped, since the host reads its value as a directory.
 fn declaration_config_dir_var_ok(name: &str) -> bool {
@@ -1774,6 +1786,17 @@ fn acp_env_name_ok(name: &str) -> bool {
         && !crate::agent_integration::acp_env_denied(name)
 }
 
+/// A command looked up on PATH: no path separator, placeholder, whitespace or leading `-`.
+fn acp_cli_binary_ok(binary: &str) -> bool {
+    (1..=128).contains(&binary.len())
+        && !binary.starts_with('-')
+        && !binary.contains(['/', '\\'])
+        && !binary.contains("${")
+        && binary
+            .chars()
+            .all(|c| !c.is_whitespace() && declaration_character_ok(c))
+}
+
 /// An npm package name: an optional `@scope/` then a name, each made of URL-safe characters
 /// and not starting with `.` or `_`.
 fn acp_package_name_ok(package: &str) -> bool {
@@ -1882,6 +1905,29 @@ fn validate_acp_declaration(
             declaration_rel_path_ok(&adapter.package_dir),
             format!("{at}.adapter.package_dir must be a plugin-relative path without `..`"),
         );
+        if let Some(cli) = &adapter.agent_cli {
+            check(
+                acp_cli_binary_ok(&cli.binary),
+                format!("{at}.adapter.agent_cli.binary must be a bare command name"),
+            );
+            check(
+                acp_env_name_ok(&cli.env),
+                format!(
+                    "{at}.adapter.agent_cli.env must be a valid variable name that the host does not reserve"
+                ),
+            );
+            check(
+                cli.display_name.as_deref().is_none_or(|n| {
+                    !n.is_empty()
+                        && n.chars().count() <= AGENT_DISPLAY_NAME_MAX
+                        && n.trim() == n
+                        && n.chars().all(declaration_character_ok)
+                }),
+                format!(
+                    "{at}.adapter.agent_cli.display_name must be 1..={AGENT_DISPLAY_NAME_MAX} printable characters without surrounding whitespace"
+                ),
+            );
+        }
         if let Some(binary) = &adapter.binary {
             check(
                 !binary.assets.is_empty()
@@ -2052,6 +2098,15 @@ fn validate_agent_store(
         store.pin_per_conversation,
         format!(
             "agent_integrations[{i}].store.pin_per_conversation must be true; the host has no unpinned store route"
+        ),
+    );
+    check(
+        store
+            .conversation_files
+            .as_deref()
+            .is_none_or(conversation_files_ok),
+        format!(
+            "agent_integrations[{i}].store.conversation_files must be a relative path with `*` as the folder that holds the file and `{{session_id}}` once in the file name"
         ),
     );
 }
@@ -3021,6 +3076,16 @@ impl PluginManifest {
                 self.api_version >= 68 || integration.store.is_none(),
                 format!("agent_integrations[{i}].store requires api_version >= 68"),
             );
+            check(
+                self.api_version >= 75
+                    || integration
+                        .store
+                        .as_ref()
+                        .is_none_or(|store| store.conversation_files.is_none()),
+                format!(
+                    "agent_integrations[{i}].store.conversation_files requires api_version >= 75"
+                ),
+            );
             if let Some(profile) = &integration.profile {
                 check(
                     integration.command.is_some(),
@@ -3091,6 +3156,16 @@ impl PluginManifest {
                         .any(|capability| capability.as_str() == "acp.agent.provide"),
                     format!(
                         "agent_integrations[{i}].acp requires the acp.agent.provide capability"
+                    ),
+                );
+                check(
+                    self.api_version >= 75
+                        || acp
+                            .adapter
+                            .as_ref()
+                            .is_none_or(|adapter| adapter.agent_cli.is_none()),
+                    format!(
+                        "agent_integrations[{i}].acp.adapter.agent_cli requires api_version >= 75"
                     ),
                 );
                 check(
@@ -3729,6 +3804,14 @@ impl PluginManifest {
                 "the speech.input capability requires api_version >= 74".into(),
             );
         }
+        for cap in ["suggestions.read", "suggestions.write"] {
+            if self.capabilities.iter().any(|c| c.as_str() == cap) {
+                check(
+                    self.api_version >= 75,
+                    format!("the {cap} capability requires api_version >= 75"),
+                );
+            }
+        }
         if self.api_version < 29 {
             check(
                 self.ui.iter().all(|u| !u.lazy),
@@ -3865,6 +3948,23 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "id = \"a.b\"\nname = \"B\"\nversion = \"1.0.0\"\napi_version = ";
+
+    #[test]
+    fn suggestion_capabilities_need_api_75() {
+        for cap in ["suggestions.read", "suggestions.write"] {
+            let manifest = format!(
+                "{HEAD}74\ncapabilities = [\"{cap}\"]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"sleep\", \"1\"]\n"
+            );
+            let error = PluginManifest::from_toml_str(&manifest)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("requires api_version >= 75"), "{error}");
+            let manifest = format!(
+                "{HEAD}75\ncapabilities = [\"runtime.worker\", \"{cap}\"]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"sleep\", \"1\"]\n"
+            );
+            PluginManifest::from_toml_str(&manifest).expect("API 75 accepts the capability");
+        }
+    }
 
     #[test]
     fn declared_pane_rules_need_api_39_and_one_matcher_each() {

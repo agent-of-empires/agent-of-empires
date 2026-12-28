@@ -136,6 +136,9 @@ fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
     };
     let ok = body("EXAMPLE_HOME", ".example", true);
     assert!(parse(68, &ok).agent_integrations[0].store.is_some());
+    let files = |pattern: &str| format!("{ok}conversation_files = \"{pattern}\"\n");
+    let named = files("chats/*/{session_id}.jsonl");
+    assert!(parse(75, &named).agent_integrations[0].store.is_some());
     for (api, text, expected) in [
         (67, ok.clone(), "store requires api_version >= 68"),
         (
@@ -154,6 +157,15 @@ fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
             body("EXAMPLE_HOME", ".example", false),
             "store.pin_per_conversation",
         ),
+        (74, named, "store.conversation_files requires"),
+        (75, files("chats/{session_id}"), "store.conversation_files"),
+        (75, files("*/../*/{session_id}"), "store.conversation_files"),
+        (
+            75,
+            files("/chats/*/{session_id}"),
+            "store.conversation_files",
+        ),
+        (75, files("chats/*/latest"), "store.conversation_files"),
     ] {
         let errors = invalid(api, &text);
         assert!(
@@ -2259,6 +2271,53 @@ fn acp_declaration_rejects_bad_fields() {
 }
 
 #[test]
+fn acp_agent_cli_needs_api_75_and_a_bare_binary_and_allowed_env() {
+    let body = |binary: &str, env: &str| {
+        acp_body(&ACP.replace(
+            "[agent_integrations.acp.adapter.binary]\n",
+            &format!(
+                "[agent_integrations.acp.adapter.agent_cli]\nbinary = \"{binary}\"\nenv = \"{env}\"\n[agent_integrations.acp.adapter.binary]\n"
+            ),
+        ))
+    };
+    let ok = body("example", "EXAMPLE_CLI_PATH");
+    let parsed = parse(75, &ok);
+    let adapter = parsed.agent_integrations[0].acp.as_ref().unwrap();
+    assert_eq!(
+        adapter
+            .adapter
+            .as_ref()
+            .unwrap()
+            .agent_cli
+            .as_ref()
+            .unwrap()
+            .binary,
+        "example"
+    );
+    for (api, text, want) in [
+        (74, ok, "agent_cli requires api_version >= 75"),
+        (
+            75,
+            body("bin/example", "EXAMPLE_CLI_PATH"),
+            "agent_cli.binary",
+        ),
+        (
+            75,
+            body("--example", "EXAMPLE_CLI_PATH"),
+            "agent_cli.binary",
+        ),
+        (75, body("example", "NODE_OPTIONS"), "agent_cli.env"),
+        (75, body("example", "AOE_CLI_PATH"), "agent_cli.env"),
+    ] {
+        let errors = invalid(api, &text);
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{want}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn acp_initial_mode_requires_api_60() {
     let body = acp_body(&ACP.replace(
         "[[agent_integrations.acp.profile.modes]]",
@@ -2273,7 +2332,12 @@ fn acp_initial_mode_requires_api_60() {
 
 #[test]
 fn a_capability_is_gated_on_its_version() {
-    for (capability, version) in [("session.transcript.provide", 47), ("speech.input", 74)] {
+    for (capability, version) in [
+        ("session.transcript.provide", 47),
+        ("speech.input", 74),
+        ("suggestions.read", 75),
+        ("suggestions.write", 75),
+    ] {
         let body = format!("capabilities = [\"{capability}\"]\n");
         let errors = invalid(version - 1, &body);
         let want = format!("the {capability} capability requires api_version >= {version}");

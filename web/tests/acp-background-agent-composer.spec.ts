@@ -16,6 +16,7 @@ import { mockAcpSession, openStructuredSession, backgroundAgentLaunched, stopped
 // vanished with no POST, no queue entry, nothing.
 test("Enter still submits a prompt while a background agent runs and the main turn is idle", async ({ page }) => {
   const mock = await mockAcpSession(page, {
+    agent: "claude",
     title: "story-bg-agent-composer",
     initialEvents: [
       backgroundAgentLaunched({

@@ -114,7 +114,11 @@ pub async fn run(args: SetupArgs) -> Result<()> {
     let mut adapter_ready = plan.adapter_ready;
     let mut install_failed = false;
     if let (Some(binary), Some(app_dir)) = (plan.install, app_dir.as_deref()) {
-        let installed = crate::cli::acp::install_adapters(app_dir, &[binary]).await;
+        let installed = crate::cli::acp::install_adapters(
+            app_dir,
+            &[crate::acp::adapters::AdapterRef::Core(binary)],
+        )
+        .await;
         adapter_ready = installed && quickstart::pi_adapter_ready(Some(app_dir));
         install_failed = !adapter_ready;
     }
@@ -149,10 +153,9 @@ pub async fn run(args: SetupArgs) -> Result<()> {
     if plan.default_agent && !adapter_ready {
         println!();
         println!(
-            "The bundled {} adapter cannot start yet. Install or repair it with:\n  \
-             aoe acp doctor --fix --adapter {}",
+            "The bundled {} adapter cannot start yet. Install or repair it with:\n  {}",
             quickstart::PI_ADAPTER,
-            quickstart::PI_ADAPTER
+            crate::acp::adapters::AdapterRef::Core(quickstart::PI_ADAPTER).install_command()
         );
     }
     if plan.default_agent && !detection.pi_installed {
@@ -185,10 +188,9 @@ pub async fn run(args: SetupArgs) -> Result<()> {
 
     let install_error = install_failed.then(|| {
         anyhow::anyhow!(
-            "the bundled {} adapter could not be installed; run `aoe acp doctor --fix \
-             --adapter {}` and re-run setup",
+            "the bundled {} adapter could not be installed; run `{}` and re-run setup",
             quickstart::PI_ADAPTER,
-            quickstart::PI_ADAPTER
+            crate::acp::adapters::AdapterRef::Core(quickstart::PI_ADAPTER).install_command()
         )
     });
     match (write_error, install_error) {

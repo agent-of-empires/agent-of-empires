@@ -18,7 +18,7 @@ use aoe_plugin_api::UiSlot;
 use ansi_to_tui::IntoText;
 use rattles::presets::prelude as spinners;
 
-use super::input::{Focus, Intent};
+use super::input::{Focus, Intent, PAGE_SCROLL_LINES};
 use super::reducer::{
     AcpTranscript, NoteKind, PendingApproval, ToolCallRow, ToolCompletion, ToolOutcome,
 };
@@ -34,6 +34,7 @@ use crate::acp::state::{
 };
 use crate::acp::transcript::{TranscriptRow, TranscriptRowKind};
 use crate::tui::components::hover::paint_hover_bg;
+use crate::tui::components::text::truncate_to_width;
 use crate::tui::message_time::MessageClock;
 use crate::tui::plugin_ui;
 use crate::tui::styles::Theme;
@@ -536,10 +537,7 @@ fn integration_lost_lines(
             .map(|span| span.content.as_ref())
             .collect();
         lines.truncate(INTEGRATION_LOST_MAX_ROWS);
-        let clipped = crate::tui::components::text::truncate_to_width(
-            &format!("{last}\u{2026}"),
-            width as usize,
-        );
+        let clipped = truncate_to_width(&format!("{last}\u{2026}"), width as usize);
         lines[INTEGRATION_LOST_MAX_ROWS - 1] = Line::from(Span::styled(clipped, hint));
     }
     lines
@@ -1045,7 +1043,8 @@ fn render_mention_picker(
     let mut first = 0;
     let mut rows = 0;
     let lines = match &state.file_index {
-        FileIndex::Unloaded | FileIndex::Loading => placeholder("  loading files…".into(), dim),
+        FileIndex::Unloaded => placeholder("  keep typing to list files".into(), dim),
+        FileIndex::Loading => placeholder("  loading files…".into(), dim),
         FileIndex::Failed(err) => placeholder(
             format!("  file list unavailable: {err}"),
             Style::default().fg(theme.error),
@@ -1145,7 +1144,8 @@ fn render_transcript(
         }
     };
 
-    let (plan_area, text_area) = if state.transcript.current_plan.is_empty() || body.height < 2 {
+    let (plan_area, mut text_area) = if state.transcript.current_plan.is_empty() || body.height < 2
+    {
         (Rect::default(), body)
     } else {
         let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(body);
@@ -1179,6 +1179,31 @@ fn render_transcript(
         pane_top_row(&text.lines, &groups, first as usize, height),
         pane_top_row(&text.lines, &groups, 0, height),
     );
+    // In a lower pane, a page scrolls by more lines than would show below the prompt.
+    let prompt = prompt_above(state.transcript.rows(), &text.lines, &groups, first)
+        .filter(|_| i32::from(text_area.height) > PAGE_SCROLL_LINES);
+    state
+        .prompt_above
+        .set(prompt.as_ref().map(|(line, _)| *line));
+    if let Some((_, prompt)) = prompt {
+        let row = Rect {
+            height: 1,
+            ..text_area
+        };
+        let marker = Style::default()
+            .fg(theme.title)
+            .add_modifier(Modifier::BOLD);
+        let prompt = truncate_to_width(&prompt, row.width.saturating_sub(2) as usize);
+        let line = Line::from(vec![
+            Span::styled("› ", marker),
+            Span::styled(prompt, Style::default().fg(theme.hint)),
+        ]);
+        frame.render_widget(Paragraph::new(line), row);
+        // It covers a line, so that no other one moves when it comes or goes.
+        text_area.y += 1;
+        text_area.height -= 1;
+        first += 1;
+    }
     let para = Paragraph::new(text).scroll((first, 0));
     frame.render_widget(para, text_area);
     TranscriptGeometry {
@@ -1186,6 +1211,59 @@ fn render_transcript(
         first_line: first as usize,
         total_lines: total as usize,
     }
+}
+
+/// The prompt of the Turn being read, while all of it is above the pane that starts at `first`:
+/// the line where it starts, and its first line of text.
+fn prompt_above(
+    rows: &[TranscriptRow],
+    lines: &[Line<'static>],
+    groups: &[Option<String>],
+    first: u16,
+) -> Option<(u16, String)> {
+    let covered = groups.get(first as usize)?.as_deref();
+    let mut prompts: HashMap<String, &TranscriptRow> = HashMap::new();
+    for row in rows.iter().filter(|row| is_prompt(row)) {
+        let key = group_key(row);
+        if !was_refused(row) {
+            prompts.insert(key, row);
+        } else if covered == Some(key.as_str()) {
+            // The rest of it would seem to belong to the prompt in the row.
+            let (start, end) = group_bounds(groups, &key)?;
+            if last_content_row(lines, start, end) >= first as usize {
+                return None;
+            }
+        }
+    }
+    // The prompt's row covers the line at `first`, so the next one says which Turn that is.
+    let key = groups
+        .iter()
+        .take(first as usize + 2)
+        .rev()
+        .flatten()
+        .find(|key| prompts.contains_key(key.as_str()))?;
+    let (start, end) = group_bounds(groups, key)?;
+    if last_content_row(lines, start, end) >= first as usize {
+        return None;
+    }
+    let text = prompt_text(prompts[key.as_str()]);
+    let text = text.trim_start().lines().next().unwrap_or_default();
+    Some((start as u16, text.to_string()))
+}
+
+/// A prompt, but not an answer to the agent's own question.
+pub(super) fn is_prompt(row: &TranscriptRow) -> bool {
+    matches!(
+        row.kind,
+        TranscriptRowKind::UserPrompt | TranscriptRowKind::UserDiffComments
+    )
+}
+
+/// Whether the agent never got the prompt.
+fn was_refused(row: &TranscriptRow) -> bool {
+    row.handoff_failure
+        .as_ref()
+        .is_some_and(|failure| failure.outcome == PromptHandoffOutcome::Refused)
 }
 
 /// The topmost row with content in a pane starting at `first`: a blank separator
@@ -2077,6 +2155,7 @@ fn render_status(
             state.focus,
             selected_approval_is_choice(state),
             state.visible_notices().next().is_some(),
+            state.prompt_above.get().is_some(),
         )
     } else {
         " Enter reply · wheel history "
@@ -2273,6 +2352,23 @@ fn render_composer(
     }
 }
 
+/// A prompt's text, with where it came from.
+fn prompt_text(row: &TranscriptRow) -> String {
+    let text = match (&row.origin_plugin, &row.origin_session) {
+        (Some(plugin), _) => format!("[plugin {plugin}] {}", row.text),
+        (None, Some(session)) => {
+            let short: String = session.chars().take(8).collect();
+            format!("[session {short}] {}", row.text)
+        }
+        (None, None) => row.text.clone(),
+    };
+    if row.attachments.is_empty() {
+        return text;
+    }
+    // So an image-only prompt doesn't look empty.
+    format!("{text} [{} attachment(s)]", row.attachments.len())
+}
+
 fn user_message_lines<'a>(text: &str, theme: &Theme) -> Vec<Line<'a>> {
     text.split('\n')
         .enumerate()
@@ -2463,19 +2559,7 @@ fn transcript_lines(
                 continue;
             }
             TranscriptRowKind::UserPrompt => {
-                // Note attachments so an image-only prompt doesn't look empty.
-                let mut text = match (&row.origin_plugin, &row.origin_session) {
-                    (Some(plugin), _) => format!("[plugin {plugin}] {}", row.text),
-                    (None, Some(session)) => {
-                        let short: String = session.chars().take(8).collect();
-                        format!("[session {short}] {}", row.text)
-                    }
-                    (None, None) => row.text.clone(),
-                };
-                if !row.attachments.is_empty() {
-                    text = format!("{text} [{} attachment(s)]", row.attachments.len());
-                }
-                out.extend(user_message_lines(&text, theme));
+                out.extend(user_message_lines(&prompt_text(row), theme));
                 if let Some(failure) = &row.handoff_failure {
                     let (label, color) = match failure.outcome {
                         PromptHandoffOutcome::Refused => ("Not sent", theme.error),
@@ -2572,11 +2656,13 @@ fn transcript_lines(
 }
 
 /// The identity a transcript row's lines belong to: the group its chunks share,
-/// so one bubble stays one anchor, or the row's own id.
+/// so one bubble stays one anchor, or the row's own id, which a Client may have chosen.
 fn group_key(row: &TranscriptRow) -> String {
     match row.kind {
-        TranscriptRowKind::Message | TranscriptRowKind::Thinking => row.group_id.clone(),
-        _ => row.id.clone(),
+        TranscriptRowKind::Message | TranscriptRowKind::Thinking => {
+            format!("group {}", row.group_id)
+        }
+        _ => format!("row {}", row.id),
     }
 }
 
@@ -3330,12 +3416,18 @@ fn selected_approval_is_choice(state: &StructuredViewState) -> bool {
         .any(|pending| pending.nonce == selected && pending.choice && !pending.options.is_empty())
 }
 
-fn help_hint(focus: Focus, approval_is_choice: bool, has_notices: bool) -> &'static str {
+fn help_hint(
+    focus: Focus,
+    approval_is_choice: bool,
+    has_notices: bool,
+    prompt_above: bool,
+) -> &'static str {
     match focus {
         Focus::Composer => " Enter to send · Ctrl+Q to exit ",
         // `render_status` drops the hint unless it has `len + 24` spare columns,
         // so keep these short.
         Focus::Transcript if has_notices => " x dismiss · scroll · p pane · Ctrl+Q exit ",
+        Focus::Transcript if prompt_above => " u prompt · p pane · Ctrl+Q exit ",
         Focus::Transcript => " scroll · p pane · Ctrl+Q exit ",
         Focus::Approval if approval_is_choice => " a answer · d deny · Esc stop ",
         Focus::Approval => " a allow · A always · d deny · Esc stop ",
@@ -3437,6 +3529,69 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_prompt_being_answered_stays_in_view() {
+        use crate::acp::state::{test_support::prompt, PromptHandoffFailure};
+        use crossterm::event::{Event as TerminalEvent, KeyCode};
+        let answer = |id: &str| Event::AgentMessageChunk {
+            text: "Working on it.\n\n".repeat(10),
+            message_id: Some(id.into()),
+        };
+        let row_id = "user-seq-3".to_string();
+        let failure = PromptHandoffFailure {
+            outcome: PromptHandoffOutcome::Refused,
+            reason: "worker gone".into(),
+            attempt: 3,
+        };
+        let mut state = test_state();
+        state.transcript.set_rows(server_rows(&[
+            prompt("Fix the build\nand the tests"),
+            answer("a-1"),
+            prompt("Never sent"),
+            Event::PromptHandoffFailed { row_id, failure },
+            answer("a-2"),
+            prompt("Write it down"),
+            answer("a-3"),
+        ]));
+
+        // The row right above the transcript, each time that it changes on the way down.
+        let mut above = Vec::new();
+        render_geometry(&state, 60, 24);
+        for line in 0..=state.last_scroll_max.get() {
+            state.scroll_offset.set(line);
+            let view = render_geometry(&state, 60, 24);
+            let top = view.text_area.y as usize;
+            assert_eq!(view.first_line - line as usize, top - 7, "a line moved");
+            let row = render_rows(&state, 60, 24, true).swap_remove(top - 1);
+            if above.last().is_none_or(|(_, last)| *last != row) {
+                above.push((line, row));
+            }
+        }
+        let above = above.iter().map(|(line, row)| (*line, row.trim()));
+        let want = [
+            (0, ""),
+            (2, "› Fix the build"),
+            // Else "Not sent" would stand below that.
+            (23, ""),
+            (25, "› Fix the build"),
+            (45, ""),
+            (47, "› Write it down"),
+        ];
+        assert_eq!(above.collect::<Vec<_>>(), want);
+
+        state.focus = Focus::Transcript;
+        let key = TerminalEvent::Key(KeyCode::Char('u').into());
+        super::super::handle_terminal_event(&mut state, key, &mut None)
+            .await
+            .unwrap();
+        assert_eq!(state.scroll_offset.get(), 46);
+
+        // A page of a lower pane would skip the line under the row.
+        state.scroll_offset.set(10);
+        render_geometry(&state, 60, 20);
+        assert_eq!(state.prompt_above.get(), None);
+    }
+
     #[test]
     fn a_held_queue_shows_the_recovery_hint() {
         let mut state = test_state();
@@ -3501,9 +3656,9 @@ mod tests {
         assert!(approval_actions_line(&Theme::default(), false, false)
             .1
             .is_empty());
-        assert!(help_hint(Focus::Approval, true, false).contains("a answer"));
-        assert!(!help_hint(Focus::Approval, true, false).contains("always"));
-        assert!(help_hint(Focus::Approval, false, false).contains("A always"));
+        assert!(help_hint(Focus::Approval, true, false, false).contains("a answer"));
+        assert!(!help_hint(Focus::Approval, true, false, false).contains("always"));
+        assert!(help_hint(Focus::Approval, false, false, false).contains("A always"));
     }
 
     /// The wrapped transcript is cached across frames, so it must never serve

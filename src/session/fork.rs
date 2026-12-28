@@ -3,6 +3,7 @@
 
 use crate::agents::{native_definition, ForkStrategy};
 use crate::session::ConversationProvenance;
+use aoe_plugin_api::agent_integration::AgentStoreDeclaration;
 
 /// The kind of one-shot fork a freshly-created session should perform on its first launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,7 +22,61 @@ pub enum ForkSeed {
     },
     /// Structured fork: send ACP `session/fork` against
     /// `parent_acp_session_id`; the adapter mints the child id.
-    Structured { parent_acp_session_id: String },
+    Structured {
+        parent_acp_session_id: String,
+        /// The sandboxed source's agent store, which only the Daemon sets.
+        source_store: Option<std::path::PathBuf>,
+    },
+}
+
+// Each sandbox has its own agent store, so a conversation is only copied from one into another.
+pub const SANDBOXED_CHILD_STRUCTURED_FORK: &str = "A Structured view fork runs in a sandbox only when the session it forks does, because otherwise the new sandbox wouldn't have the conversation. Fork without a sandbox, or start a new session instead.";
+
+pub const STRUCTURED_FORK_NEEDS_FORKING_AGENT: &str =
+    "A structured fork requires an ACP agent that supports forking";
+
+const SWITCHED_AGENT_SANDBOXED_FORK: &str = "This session was switched to another agent, and its sandbox has no folder for that agent's conversations, so it can't be forked. Nothing was created. Start a new session instead.";
+
+/// Why `store`'s agent can't fork from a sandbox, if it can't.
+pub fn sandbox_fork_refusal(store: Option<&AgentStoreDeclaration>) -> Option<&'static str> {
+    store
+        .and_then(|store| store.conversation_files.as_ref())
+        .is_none()
+        .then_some("This agent doesn't say which file holds its conversation, so a sandboxed session of it can't be forked. Nothing was created. Start a new session instead.")
+}
+
+/// [`sandbox_fork_refusal`] for the store of the agent a structured fork of
+/// `tool`/`agent_name` runs, which the sandbox only has when `tool` is that agent.
+pub fn sandbox_fork_refusal_for(
+    tool: &str,
+    agent_name: Option<&str>,
+    session: &crate::session::config::SessionConfig,
+) -> Option<&'static str> {
+    let agent = structured_fork_native_agent(tool, agent_name, session);
+    let mounted =
+        crate::session::config::container_config::resolve_active_agent(tool, None, session);
+    if agent.map(|agent| agent.name) != mounted.map(|agent| agent.name) {
+        return Some(SWITCHED_AGENT_SANDBOXED_FORK);
+    }
+    sandbox_fork_refusal(agent.and_then(|agent| agent.native_store))
+}
+
+/// [`sandbox_fork_refusal_for`] for `profile` and the project at `project_path`.
+pub fn sandbox_fork_refusal_in(
+    profile: &str,
+    project_path: &std::path::Path,
+    tool: &str,
+    agent_name: Option<&str>,
+) -> Option<&'static str> {
+    sandbox_fork_refusal_for(
+        tool,
+        agent_name,
+        &crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            profile,
+            project_path,
+        )
+        .session,
+    )
 }
 
 /// Why a fork was refused, for a user-facing message.
@@ -203,6 +258,22 @@ pub fn structured_fork_capable(tool: &str, agent_name: Option<&str>) -> bool {
             })
 }
 
+/// The native agent whose store a structured fork of `tool`/`agent_name` uses: the built-in
+/// behind the adapter, or the one a custom agent declares it executes as.
+pub fn structured_fork_native_agent(
+    tool: &str,
+    agent_name: Option<&str>,
+    session: &crate::session::config::SessionConfig,
+) -> Option<&'static crate::agents::AgentDef<'static>> {
+    let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
+    let base = if builtin_acp_registry().get(resolved).is_some() {
+        resolved
+    } else {
+        session.agent_execution_as.get(resolved)?
+    };
+    crate::agents::terminal_tool_for_acp_agent(base).and_then(native_definition)
+}
+
 /// True when a custom agent's own `agent_acp_cmd` can run `session/fork`: the
 /// wrapper declares the `agent_execution_as` and `agent_config_dir` contract for
 /// a native agent whose adapter forks. `agent_detect_as` proves nothing about
@@ -243,6 +314,19 @@ pub fn structured_fork_profile_compatible(
     structured_fork_capable(tool, agent_name)
         || crate::session::config::effective_profile(parent_profile)
             == crate::session::config::effective_profile(profile)
+}
+
+/// Whether Fork is offered on the Structured `instance`, on the terms the create guard sets.
+pub fn offers_structured_fork(
+    instance: &crate::session::Instance,
+    session: &crate::session::config::SessionConfig,
+) -> bool {
+    let (tool, agent_name) = (instance.tool.as_str(), instance.agent_name.as_deref());
+    instance.is_structured()
+        && (structured_fork_capable(tool, agent_name)
+            || custom_structured_fork_capable(tool, agent_name, session))
+        && (!instance.is_sandboxed()
+            || sandbox_fork_refusal_for(tool, agent_name, session).is_none())
 }
 
 /// Whether the agent can run a structured fork for `profile` and the project at
@@ -300,6 +384,15 @@ pub struct ForkAgentMismatch {
     pub launched: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Nothing to fork: the new session would run in a sandbox, and AoE can't copy a conversation \
+     from agent '{agent}' into one yet."
+)]
+pub struct ForkIntoSandboxUnsupported {
+    pub agent: String,
+}
+
 /// Hold a fork child to the parent's identity when the parent is an
 /// unattributed id, which the launch cannot identity-check. `launched` is the
 /// agent the child's own command and profile actually resolve to, not the
@@ -333,6 +426,26 @@ pub(crate) fn apply_terminal_fork_seed(
     child_session_id: String,
     unattributed_parent_agent: Option<&str>,
 ) -> anyhow::Result<()> {
+    if instance.is_sandboxed() {
+        let recorded = parent
+            .execution
+            .as_ref()
+            .map(|execution| execution.agent.as_str());
+        // Each sandbox has its own store, and only Prime's conversation is handed off into it.
+        let handed_off = recorded
+            .and_then(native_definition)
+            .and_then(|def| def.session_support?.capture)
+            .is_some_and(|capture| {
+                capture.backend == crate::agents::SessionCaptureBackend::PrimeAgent
+            });
+        if !handed_off {
+            let agent = unattributed_parent_agent.or(recorded).unwrap_or("unknown");
+            return Err(ForkIntoSandboxUnsupported {
+                agent: agent.to_owned(),
+            }
+            .into());
+        }
+    }
     // Only an unattributed parent needs this: the launch identity-checks a
     // qualified one itself. The parent's capability came from its own row's
     // agent, so the child must actually launch that same agent.
@@ -512,6 +625,18 @@ mod tests {
     }
 
     #[test]
+    fn a_store_that_names_no_conversation_file_refuses_a_sandboxed_fork() {
+        let silent = serde_json::json!({"config_dir_env": "X_HOME", "default_dir": ".x"});
+        let silent: AgentStoreDeclaration = serde_json::from_value(silent).unwrap();
+        let claude = crate::session::capture::store::declared_store("claude");
+        for (store, refused) in [(claude, false), (Some(&silent), true)] {
+            let reason = sandbox_fork_refusal(store);
+            assert_eq!(reason.is_some(), refused, "{store:?}: {reason:?}");
+            assert!(reason.is_none_or(|reason| reason.contains("conversation")));
+        }
+    }
+
+    #[test]
     #[serial_test::serial]
     fn structured_fork_capable_in_reads_the_custom_agent_from_config() {
         let _home = crate::session::test_support::isolate_app_dir();
@@ -569,6 +694,52 @@ mod tests {
         );
         assert!(!terminal_agent_can_fork_in("omp", true));
         assert!(matches!(seed(false), Ok(ForkSeed::Terminal { .. })));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_fork_into_a_sandbox_is_refused_unless_the_conversation_can_be_copied_there() {
+        use ConversationProvenance::{Observed, Unknown};
+        let home = crate::session::test_support::isolate_app_dir();
+        // Keeps a regression off the host's container runtime.
+        let _runtime = crate::session::test_support::failing_container_runtime(home.path());
+        let sandbox = serde_json::json!({"enabled": true, "image": "i", "container_name": "c"});
+        let unattributed = ConversationBinding::unknown("parent-uuid");
+        for (agent, sandboxed, mut parent, parent_agent, refused) in [
+            ("claude", true, bound(Observed), None, true),
+            ("codex", true, bound(Observed), None, true),
+            ("pi", true, bound(Observed), None, true),
+            ("opencode", true, bound(Observed), None, true),
+            ("omp", true, bound(Observed), None, true),
+            ("claude", true, unattributed.clone(), Some("claude"), true),
+            ("prime-agent", true, unattributed, Some("prime-agent"), true),
+            ("prime-agent", true, bound(Observed), None, false),
+            // Unqualified, so the carry leaves the host's Claude alone.
+            ("claude", false, bound(Unknown), None, false),
+        ] {
+            if let Some(execution) = parent.execution.as_mut() {
+                execution.agent = agent.into();
+            }
+            let mut child = crate::session::Instance::new("child", "/work");
+            child.tool = agent.into();
+            child.sandbox_info =
+                sandboxed.then(|| serde_json::from_value(sandbox.clone()).unwrap());
+            let session = Default::default();
+            let id = "child-uuid".into();
+            let result =
+                apply_terminal_fork_seed(&mut child, &session, "default", parent, id, parent_agent);
+            if refused {
+                let error = result.expect_err(agent).to_string();
+                assert!(
+                    error.contains("sandbox") && error.contains(agent),
+                    "{error}"
+                );
+                assert_eq!(child.resume_binding, None, "{agent}");
+            } else {
+                result.expect(agent);
+            }
+        }
     }
 
     /// A printed remedy has to reach the shell as one command line, so both

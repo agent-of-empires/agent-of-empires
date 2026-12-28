@@ -3,8 +3,8 @@
 use super::FieldDescriptor;
 use crate::session::config::{
     AcpConfig, AuthConfig, DiffConfig, LoggingConfig, McpConfig, SandboxConfig, ServeConfig,
-    SessionConfig, SkillsConfig, SystemdSettings, TelemetryConfig, ThemeConfig, TmuxConfig,
-    UpdatesConfig, WebConfig, WorktreeConfig,
+    SessionConfig, SkillsConfig, SpeechConfig, SystemdSettings, TelemetryConfig, ThemeConfig,
+    TmuxConfig, UpdatesConfig, WebConfig, WorktreeConfig,
 };
 use crate::sound::SoundConfig;
 use crate::status_hooks::StatusHookConfig;
@@ -39,6 +39,7 @@ fn build_schema() -> Vec<FieldDescriptor> {
     out.extend(AcpConfig::settings_descriptors());
     out.extend(DiffConfig::settings_descriptors());
     out.extend(SkillsConfig::settings_descriptors());
+    out.extend(SpeechConfig::settings_descriptors());
     out.extend(LoggingConfig::settings_descriptors());
     out
 }
@@ -265,6 +266,7 @@ mod tests {
         use super::super::{RepoPolicy, ValidationKind, WebWritePolicy};
         for (field, validation) in [
             ("privileged", ValidationKind::None),
+            ("required", ValidationKind::None),
             ("cap_add", ValidationKind::CapabilityList),
             ("cap_drop", ValidationKind::CapabilityList),
             ("security_opt", ValidationKind::SecurityOptList),

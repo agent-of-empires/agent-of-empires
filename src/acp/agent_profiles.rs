@@ -11,6 +11,7 @@ use aoe_plugin_api::agent_integration::{
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use crate::acp::resolved_agent::Provenance;
 use crate::json_probe::JsonProbe;
@@ -265,6 +266,9 @@ pub struct AgentProfile {
     /// The adapter accepts `mcpServers` but never connects them, so withholding plugin
     /// entries loses nothing and needs no notice.
     pub ignores_mcp_servers: bool,
+    /// The adapter loads the agent's own MCP config and reports a forwarded server that
+    /// config already defines as a failed startup.
+    pub loads_native_mcp_servers: bool,
     /// The agent's todo tool is trusted, so title heuristics may render a todo card.
     pub todos: bool,
     /// The agent has a Skill tool, so title heuristics may render a skill card.
@@ -294,6 +298,9 @@ pub struct AgentProfile {
     pub oneshot_gate: Option<&'static str>,
     /// Case-insensitive line regexes of the startup banner dropped from a one-shot capture.
     pub oneshot_strip_patterns: &'static [&'static str],
+    /// Shortest silent-orphan grace, for an agent that can work for minutes without reporting
+    /// anything. Zero leaves the configured grace alone. Never sent to clients.
+    pub silent_orphan_grace_floor: Duration,
     /// Core has reviewed the agent's mode taxonomy. Read only through
     /// [`SessionProfile::reviewed`], which also requires a trusted provenance.
     taxonomy_reviewed: bool,
@@ -456,6 +463,7 @@ impl AgentProfile {
             supports_subagents: false,
             expands_mcp_env_refs: false,
             ignores_mcp_servers: false,
+            loads_native_mcp_servers: false,
             todos: false,
             skills: false,
             subagent_tool_names: Vec::new(),
@@ -473,6 +481,7 @@ impl AgentProfile {
             fullscreen_probe: None,
             oneshot_gate: None,
             oneshot_strip_patterns: &[],
+            silent_orphan_grace_floor: Duration::ZERO,
             taxonomy_reviewed: false,
         }
     }
@@ -649,6 +658,14 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
                 header("SendMessage", "send", "send message", &["to"], "agent"),
                 |d| d.primary_templates = strs(&["{to}: {summary}", "agent: {summary}"]),
             ),
+            (
+                "advisor".into(),
+                AgentToolPresentationDeclaration {
+                    icon: Some("sparkles".into()),
+                    label: Some("Advisor".into()),
+                    ..Default::default()
+                },
+            ),
             role("TodoWrite", AgentToolRole::TodoList),
             role("Workflow", AgentToolRole::Workflow),
         ]);
@@ -692,6 +709,8 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
             .into();
         p.oneshot_gate = Some("claude code");
         p.oneshot_strip_patterns = CLAUDE_BANNER_PATTERNS;
+        // Some models send thinking only once it ends; the longest block timed took 444s (#7378).
+        p.silent_orphan_grace_floor = Duration::from_secs(480);
         p.taxonomy_reviewed = true;
     })
 });
@@ -739,12 +758,15 @@ pub static CODEX: CoreProfile = LazyLock::new(|| {
             sandbox_command: Some("codex login --device-auth".into()),
         });
         p.supports_subagents = true;
+        p.loads_native_mcp_servers = true;
         p.card_aliases = CardAliases {
             execute: strs(&["shell", "bash"]),
             edit: strs(&["apply_patch"]),
             read: strs(&["view_file", "read_file", "read"]),
             ..CardAliases::default()
         };
+        // Sends a tool call only once it is written; the longest wait for one was 194s (#7378).
+        p.silent_orphan_grace_floor = Duration::from_secs(300);
         p.taxonomy_reviewed = true;
     })
 });

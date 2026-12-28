@@ -95,10 +95,13 @@ pub use instance::resume_profile_config;
 pub use instance::test_helpers::publish_host_pi_transcript;
 #[cfg(any(test, debug_assertions))]
 pub use instance::ActiveExecution;
+pub(crate) use instance::CaptureContext;
 pub use instance::DestinationContainerDeferred;
 pub use instance::FirstTurnHandoff;
 pub use instance::LastError;
+pub use instance::MintedLaunch;
 pub use instance::ScheduledPrompt;
+pub use instance::UnwrittenPin;
 pub use instance::{
     compose_initial_prompt, initial_prompt_title_text, sandbox_login_command, AuxiliaryObservation,
     AuxiliaryTarget, ConversationBinding, ConversationProvenance, DetectionState,
@@ -106,10 +109,11 @@ pub use instance::{
     Instance, LaunchDeclaration, LaunchIndeterminateCause, LaunchSidOutcome, LegacyToolAdoption,
     LegacyToolIdentity, LegacyToolObservation, LifecycleOperation, LifecycleReservation,
     LifecycleReservationError, ManagedResumeCause, PaneObservation, PanePresence,
-    PendingInitialTurn, PluginCreateIdempotency, PollerStart, SandboxInfo, SandboxLoginRequired,
-    SandboxLoginUnsupported, SessionBucket, SessionGone, StartBlocked, StartOutcome, Status,
-    SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View, WorkspaceInfo, WorkspaceRepo,
-    WorktreeInfo, MAX_INITIAL_PROMPT_BYTES, TMUX_SERVER_UNREACHABLE_ERROR, TMUX_SESSION_GONE_ERROR,
+    PendingInitialTurn, PluginCreateIdempotency, PollerStart, SandboxConfigUnreadable, SandboxInfo,
+    SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket, SessionGone, StartBlocked,
+    StartOutcome, Status, SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View, WorkspaceInfo,
+    WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES, TMUX_SERVER_UNREACHABLE_ERROR,
+    TMUX_SESSION_GONE_ERROR,
 };
 pub use instance::{
     duplicate_session_error, is_duplicate_session, persist_session_with_storage,
@@ -201,8 +205,8 @@ pub use config::profile_config::{
     load_profile_config, merge_configs, resolve_config, resolve_config_or_warn,
     save_profile_config, update_profile_config, validate_capability_format,
     validate_check_interval, validate_env_format, validate_memory_limit, validate_network_format,
-    validate_port_mapping_format, validate_security_opt_format, validate_systemd_slice,
-    validate_volume_format, validate_volume_ignore_format, ProfileConfig,
+    validate_port_mapping_format, validate_security_opt_format, validate_server_format,
+    validate_systemd_slice, validate_volume_format, validate_volume_ignore_format, ProfileConfig,
 };
 pub use config::repo_config::{
     check_repo_trust, execute_hooks, execute_hooks_in_container, load_repo_config,

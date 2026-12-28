@@ -48,6 +48,7 @@ pub(crate) fn instance() -> Value {
         "capture": {"Omp": omp},
         "container": container,
         "container_cwd": "/workspace",
+        "capture_plugin": "p",
     });
     let state = json!({
         "tool": "claude",
@@ -57,6 +58,7 @@ pub(crate) fn instance() -> Value {
         "resume_binding": conversation,
         "active": active,
         "pi_session_path": "/pi",
+        "minted_launch": {"session_id": "sid", "launch_id": "l", "confirmed": true},
     });
     let scopes = json!([{"state": "owned", "unit": "u"}, {"state": "unscoped"}]);
     let prime = json!({"state": "owned", "runtime": crate::process::prime::persisted_sample()});
@@ -256,6 +258,8 @@ pub(crate) fn instance() -> Value {
         "active_execution": active,
         "sandbox_launch": {"launch_id": "l", "container": container},
         "launch_declaration": {"plugin": "agent-of-empires.claude", "command": "claude"},
+        "minted_launch": {"session_id": "sid", "launch_id": "l", "confirmed": true},
+        "unwritten_pin": {"session_id": "sid", "launch_id": "l"},
         "host_terminal_takeover_owner": "agent-of-empires.prime-agent",
         "omp_capture_generation": "g",
         "lifecycle_generation": 5_000_000_000_u64,
@@ -296,6 +300,7 @@ pub(crate) fn instance() -> Value {
         "acp_session_id": "acp",
         "import_pending": true,
         "fork_pending": "parent",
+        "fork_source_store": "/store",
         "terminal_rebind_pending": true,
         "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
         "pi_session_path": "/pi",

@@ -66,13 +66,18 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// A test's home is deleted under a running `npm ci`, which then fills it again.
     pub fn without_adapter_installs(mut self) -> Self {
-        self.installs_adapters = false;
+        self.adapter_installer = None;
         self
     }
 
     pub fn with_launcher(mut self, launcher: Launcher) -> Self {
         self.launcher = launcher;
-        self.installs_adapters = false;
+        self.adapter_installer = None;
+        self
+    }
+
+    pub fn with_adapter_installer(mut self, installer: super::AdapterInstaller) -> Self {
+        self.adapter_installer = Some(installer);
         self
     }
 
@@ -161,6 +166,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
             .await
             .epoch()
+    }
+
+    /// Make an installed fake worker's proxy claim `rate_limit`.
+    #[cfg(any(test, debug_assertions))]
+    pub async fn test_claim_rate_limit(&self, session_id: &str) {
+        self.client_for_session(session_id)
+            .await
+            .expect("worker installed")
+            .test_claim_rate_limit();
     }
 
     /// The turn tracker of an installed fake worker.
@@ -703,6 +717,7 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
             description: "test fixture".into(),
             env_allowlist: None,
             plugin_env: None,
+            plugin_adapter: None,
         },
         cwd: std::env::temp_dir(),
         config_path: std::env::temp_dir(),
@@ -725,6 +740,8 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
         degraded: None,
         execution: None,
         adapter_compat: None,
+        admitted: None,
+        command_override: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,
@@ -769,6 +786,31 @@ pub fn save_agent_record(
         ))
         .unwrap()
     })
+}
+
+/// A `sleep` child recorded as the session's runner, in its own process group so stopping the
+/// runner signals only the child. Dropping it reaps the child.
+pub struct RecordedChild(pub std::process::Child);
+
+impl Drop for RecordedChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub fn save_child_record(session_id: &str) -> RecordedChild {
+    use std::os::unix::process::CommandExt;
+    let child = std::process::Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let socket = worker_registry::socket_path_for(session_id).unwrap();
+    let mut record = worker_record(session_id, child.id(), socket);
+    record.runner_identity = None;
+    worker_registry::save(&record).unwrap();
+    RecordedChild(child)
 }
 
 #[cfg(test)]

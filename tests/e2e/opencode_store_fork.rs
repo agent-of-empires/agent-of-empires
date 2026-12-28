@@ -80,9 +80,11 @@ class Handler(BaseHTTPRequestHandler):
         self.reply_body()
 
 if __name__ == '__main__':
-    body = json.loads(sys.argv[2])
+    body = json.loads(sys.argv[1])
     mode = os.environ.get('AOE_FORK_FIXTURE_ROW', 'persisted')
-    HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
+    server = HTTPServer(('127.0.0.1', 0), Handler)
+    print('server listening on http://127.0.0.1:%d' % server.server_port, flush=True)
+    server.serve_forever()
 "#.to_string()
 }
 
@@ -112,11 +114,8 @@ fn fake_script(
     s.push_str("  printf 'FLAGS\\n  --auto  approve\\n  --session, -s string  Session ID\\n'\n  exit 0\nfi\n");
     if let Some(listener) = listener {
         s.push_str("if [ \"$1\" = \"serve\" ]; then\n");
-        // AoE names the endpoint with `--port N`; nothing else carries it.
-        s.push_str("  port=''; while [ $# -gt 0 ]; do\n    if [ \"$1\" = \"--port\" ]; then port=\"$2\"; fi\n    shift\n  done\n");
-        s.push_str("  [ -z \"$port\" ] && exit 1\n");
         s.push_str(&format!(
-            "  exec '{}' '{}' \"$port\" '{}' >> \"$log.err\" 2>&1\n",
+            "  exec '{}' '{}' '{}' 2>> \"$log.err\"\n",
             python,
             listener.display(),
             body

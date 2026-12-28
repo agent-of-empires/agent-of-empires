@@ -305,6 +305,8 @@ pub enum ValidationKind {
     EnvList,
     /// `host:container` numeric port entries.
     PortMappingList,
+    /// `Name=https://host` entries, without a path, query or credentials, each on its own host name.
+    ServerList,
     /// Relative workspace paths or globs: no `:`, `..`, absolute paths, or NUL.
     VolumeIgnoreList,
     CapabilityList,

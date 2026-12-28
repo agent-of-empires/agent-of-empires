@@ -563,8 +563,16 @@ impl Session {
         profile: &str,
         extra_env: &[PaneEnvMutation],
     ) -> Result<()> {
-        self.create_with_size_env_inner(working_dir, command, size, profile, extra_env, &[], None)
-            .map(|_| ())
+        self.create_with_size_env_and_container_env(
+            working_dir,
+            command,
+            size,
+            profile,
+            extra_env,
+            &[],
+            None,
+        )
+        .map(|_| ())
     }
 
     /// Create a pane whose container runtime reads target environment values
@@ -581,7 +589,7 @@ impl Session {
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
     ) -> Result<Option<crate::session::LegacyToolObservation>> {
-        self.create_with_size_env_inner(
+        self.create_with_pane_spawn(
             working_dir,
             command,
             size,
@@ -589,12 +597,13 @@ impl Session {
             extra_env,
             container_env,
             scope,
+            std::process::Command::spawn,
         )
     }
 
     /// The scope is frozen and durably recorded by the caller before physical pane birth.
     #[allow(clippy::too_many_arguments)]
-    fn create_with_size_env_inner(
+    pub(crate) fn create_with_pane_spawn(
         &self,
         working_dir: &str,
         command: Option<&str>,
@@ -603,6 +612,7 @@ impl Session {
         extra_env: &[PaneEnvMutation],
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
+        spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<std::process::Child>,
     ) -> Result<Option<crate::session::LegacyToolObservation>> {
         if self.exists_live() {
             return Ok(None);
@@ -700,8 +710,10 @@ impl Session {
             ]);
         }
 
-        let output =
-            crate::tmux::run_new_session(crate::tmux::tmux_command().arg("-u").args(&args))?;
+        let output = super::run_new_session_with_spawn(
+            crate::tmux::tmux_command().arg("-u").args(&args),
+            spawn,
+        )?;
 
         // Never log argv: the pane command can contain legacy credentials.
         tracing::debug!(
@@ -844,6 +856,11 @@ impl Session {
     }
 
     pub fn attach(&self) -> Result<()> {
+        self.attach_if(|| Ok(()))
+    }
+
+    /// [`Self::attach`], unless `check` fails. It runs right before the client starts.
+    pub fn attach_if(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
         if !self.exists() {
             bail!("Session does not exist: {}", self.name);
         }
@@ -869,6 +886,7 @@ impl Session {
                 .env_remove("TMUX")
                 .env_remove("TMUX_PANE");
         }
+        check()?;
         let status = command.status()?;
         if !status.success() {
             let diag = self.diagnose_attach_failure();
@@ -975,12 +993,16 @@ impl Session {
     /// The pane's last `lines` of history, or `""` when the session is gone or tmux could not
     /// capture it. Use [`Self::try_capture_pane`] where that failure must not read as a blank pane.
     pub fn capture_pane(&self, lines: usize) -> Result<String> {
-        Ok(self.capture(lines)?.unwrap_or_default())
+        Ok(self
+            .capture_pane_with_id(lines)?
+            .map(|(_, text)| text)
+            .unwrap_or_default())
     }
 
     /// Like [`Self::capture_pane`], but a missing session or a failed `capture-pane` is an error.
     pub fn try_capture_pane(&self, lines: usize) -> Result<String> {
-        self.capture(lines)?
+        self.capture_pane_with_id(lines)?
+            .map(|(_, text)| text)
             .ok_or_else(|| anyhow::anyhow!("could not capture tmux session '{}'", self.name))
     }
 
@@ -1000,8 +1022,8 @@ impl Session {
             .ok_or_else(|| anyhow::anyhow!("could not capture tmux pane '{pane}'"))
     }
 
-    /// `None` when the session is gone or `capture-pane` failed; `Err` when tmux could not run.
-    fn capture(&self, lines: usize) -> Result<Option<String>> {
+    /// The pane id and its capture, or `None` if the session is gone or capture failed.
+    pub fn capture_pane_with_id(&self, lines: usize) -> Result<Option<(String, String)>> {
         self.capture_with(lines, &crate::tmux::TmuxCommandDeadline::new())
     }
 
@@ -1009,14 +1031,16 @@ impl Session {
         &self,
         lines: usize,
         deadline: &crate::tmux::TmuxCommandDeadline,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(String, String)>> {
         if crate::tmux::session_exists_from_cache(&self.name) != Some(true)
             && !self.exists_with_deadline(deadline)
         {
             return Ok(None);
         }
         let target = self.live_pane_target_with_deadline(deadline)?;
-        self.capture_target(&target, lines, deadline)
+        Ok(self
+            .capture_target(&target, lines, deadline)?
+            .map(|text| (target, text)))
     }
 
     /// `None` when the capture failed or `deadline` cut it off, as a wedged server would.
@@ -1043,16 +1067,6 @@ impl Session {
             .flatten()
     }
 
-    /// Capture this session's first agent pane, ignoring any VT channel. For callers whose channel
-    /// pane was just rejected, so the same pane is never re-selected.
-    pub(crate) fn capture_first_pane(&self, lines: usize) -> Option<String> {
-        let pane_id = super::utils::first_pane_id_with_deadline(
-            &self.name,
-            &crate::tmux::TmuxCommandDeadline::new(),
-        )?;
-        self.capture_pane_at(&pane_id, lines)
-    }
-
     /// Wait for any known marker, or for two stable captures when no marker exists.
     /// Each capture is cut off at the budget, so a wedged tmux server can't hold the wait past it.
     /// Returns false when the budget ran out first.
@@ -1075,7 +1089,11 @@ impl Session {
     ) -> Result<bool, B> {
         let deadline = std::time::Instant::now() + max_wait;
         Self::poll_until_ready(deadline, ready_markers, blocked, |deadline| {
-            Ok(self.capture_with(0, deadline).ok().flatten())
+            Ok(self
+                .capture_with(0, deadline)
+                .ok()
+                .flatten()
+                .map(|(_, text)| text))
         })
     }
 
@@ -1130,8 +1148,9 @@ impl Session {
             .map(|marker| marker.as_ref().to_lowercase())
             .collect();
         let mut last: Option<String> = None;
+        let mut pause = std::time::Duration::ZERO;
         while std::time::Instant::now() < deadline {
-            std::thread::sleep(poll_interval);
+            std::thread::sleep(std::mem::replace(&mut pause, poll_interval));
             let Some(now) = capture(&crate::tmux::TmuxCommandDeadline::until(deadline))? else {
                 continue;
             };
@@ -6684,6 +6703,43 @@ mod tests {
             String::from_utf8_lossy(&child.stdout),
             String::from_utf8_lossy(&child.stderr)
         );
+    }
+
+    #[test]
+    fn a_ready_pane_is_seen_before_the_first_poll_interval() {
+        use std::time::{Duration, Instant};
+        let interval = Duration::from_millis(200);
+        for (case, markers, captures, intervals) in [
+            ("marker", &["ask anything"][..], 1, 0),
+            ("late marker", &["ask anything"][..], 3, 2),
+            ("no marker", &[][..], 2, 1),
+        ] {
+            let quickest = (0..3)
+                .map(|_| {
+                    let seen = std::cell::Cell::new(0);
+                    let started = Instant::now();
+                    let ready = Session::poll_until_ready(
+                        started + Duration::from_secs(5),
+                        markers,
+                        |_| None::<()>,
+                        |_| {
+                            seen.set(seen.get() + 1);
+                            let drawn = markers.is_empty() || seen.get() == captures;
+                            let line = if drawn { "ask anything" } else { "" };
+                            Ok(Some(format!("a stub agent's screen: {line}")))
+                        },
+                    );
+                    assert_eq!((ready, seen.get()), (Ok(true), captures), "{case}");
+                    started.elapsed()
+                })
+                .min()
+                .unwrap();
+            assert!(quickest >= interval * intervals, "{case}: {quickest:?}");
+            assert!(
+                quickest < interval * (intervals + 1),
+                "{case}: {quickest:?}"
+            );
+        }
     }
 
     /// A readiness wait on one pane reads only that pane, and ends without waiting out its

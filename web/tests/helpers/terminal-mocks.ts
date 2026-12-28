@@ -127,12 +127,12 @@ export async function mockTerminalApis(
         sessions: [
           sessionResponse({
             id: "pinch-test",
-            tool: opts.tool ?? "claude",
+            tool: opts.tool ?? "fake-agent",
             status: "Running",
             ...opts.sessionFields,
           }),
           ...(opts.extraSessions ?? []).map((session) =>
-            sessionResponse({ ...session, tool: opts.tool ?? "claude", status: "Running" }),
+            sessionResponse({ ...session, tool: opts.tool ?? "fake-agent", status: "Running" }),
           ),
         ],
         workspace_ordering: [],

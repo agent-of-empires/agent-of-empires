@@ -1,6 +1,6 @@
 //! Plugin enable/disable and external install / update / uninstall.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -29,6 +29,15 @@ pub enum OperationLog {
 }
 
 impl OperationLog {
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        match self {
+            OperationLog::Inherit => Ok(OperationLog::Inherit),
+            OperationLog::File(file) => Ok(OperationLog::File(
+                file.try_clone().context("cloning plugin job log handle")?,
+            )),
+        }
+    }
+
     pub fn file(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -931,6 +940,12 @@ pub struct PluginAlreadyInstalled {
     id: String,
 }
 
+impl PluginAlreadyInstalled {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 /// Why a candidate cannot claim a reserved (`aoe.*` / `agent-of-empires.*`) id.
 /// Each reason is its own error so a Client can name the refusal instead of
 /// reporting a generic preview failure.
@@ -960,6 +975,7 @@ struct PreparedInstall {
     manifest_hash: String,
     env_policy: Option<String>,
     takeover_policy: Option<String>,
+    adapter_digests: BTreeMap<String, String>,
     fingerprint: String,
     validation: ValidationState,
 }
@@ -996,6 +1012,21 @@ async fn prepare_install(
         let fetched = staged.as_ref().unwrap();
 
         let id = fetched.manifest.id.as_str().to_string();
+        if let PluginSource::Github {
+            reference: Some(reference),
+            ..
+        } = &resolved.source
+        {
+            if crate::plugin::fetch::is_full_commit_sha(reference) {
+                let expected = reference.to_ascii_lowercase();
+                if fetched.resolved_commit.as_deref() != Some(expected.as_str()) {
+                    bail!(
+                        "pinned plugin source resolved to commit {:?}, expected {expected}",
+                        fetched.resolved_commit
+                    );
+                }
+            }
+        }
         let gate = candidate_gate(fetched, dev)?;
         let featured_verified = !dev && gate == FeaturedGate::Verified;
         reject_reserved_or_builtin(&fetched.manifest, gate, dev)?;
@@ -1014,6 +1045,10 @@ async fn prepare_install(
         );
         let takeover_policy =
             super::agent_integration::TakeoverPolicy::for_manifest(&fetched.manifest).digest();
+        let adapter_digests = super::agent_integration::adapter_digests(
+            &fetched.tree,
+            &fetched.manifest.agent_integrations,
+        );
         let fingerprint = fingerprint(
             &fetched.tree_hash,
             fetched.asset_sha256.as_deref(),
@@ -1036,6 +1071,7 @@ async fn prepare_install(
             manifest_hash,
             env_policy,
             takeover_policy,
+            adapter_digests,
             fingerprint,
             validation,
         })
@@ -1157,7 +1193,10 @@ fn settle_install(
         node_env,
         log,
         p.fetched.budget,
-    ) {
+    )
+    .and_then(|()| {
+        ensure_build_kept_adapter_inputs(&p.id, final_dir, &p.fetched.manifest, &p.adapter_digests)
+    }) {
         if e.downcast_ref::<super::execution::RecoveryRequired>()
             .is_some()
         {
@@ -1175,7 +1214,12 @@ fn settle_install(
     #[cfg(any(test, debug_assertions))]
     fetch::test_gate::reach(final_dir, "metadata-commit");
     publication_working(&mut journal, final_dir)?;
+    // Held through a rollback, so no adapter publishes for a grant that does not stand.
+    let mut _grant_lock = None;
     let persisted = (|| -> Result<()> {
+        _grant_lock = Some(crate::acp::adapters::lock_grant(
+            &crate::session::get_app_dir()?,
+        )?);
         persist_install(
             &p.persisted_source,
             &p.id,
@@ -1185,6 +1229,7 @@ fn settle_install(
                 env_policy: p.env_policy.clone(),
                 run_files: super::run_files::read(final_dir, &p.fetched.manifest)?,
                 takeover_policy: p.takeover_policy.clone(),
+                adapter_digests: p.adapter_digests.clone(),
                 granted_at: crate::time::Timestamp::now(),
             },
             p.dev,
@@ -1209,6 +1254,93 @@ fn settle_install(
         return Err(e);
     }
     publication_committed(journal, final_dir)
+}
+
+/// How a bundle apply may approve a plugin candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BundleInstallApproval {
+    /// The configured publisher path: approve without a prompt, but only a candidate the featured
+    /// index verifies or that is pinned to a full commit sha.
+    Publisher,
+    /// Interactive import without a preview: approve only a candidate that needs no approval.
+    Interactive,
+}
+
+fn approve_bundle_candidate(
+    prepared: &PreparedInstall,
+    approval: &BundleInstallApproval,
+) -> Result<()> {
+    match approval {
+        BundleInstallApproval::Publisher => {
+            if prepared.featured_verified || pinned_to_commit(&prepared.fetched) {
+                Ok(())
+            } else {
+                bail!(
+                    "plugin {} is not featured-verified and not pinned to a full commit sha in @ref; the bundle cannot approve it unattended",
+                    prepared.id
+                );
+            }
+        }
+        BundleInstallApproval::Interactive => {
+            let build = build_steps(&prepared.fetched.manifest);
+            if prepared.unverified
+                || install_needs_consent(
+                    &prepared.capabilities,
+                    build,
+                    &prepared.fetched.manifest.ui,
+                    &prepared.fetched.manifest.agent_integrations,
+                )
+            {
+                bail!(
+                    "plugin {} needs approval; run `aoe plugin install {}` to review and approve it, then apply the bundle again to report it as preserved",
+                    prepared.id, prepared.persisted_source
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn pinned_to_commit(fetched: &FetchedPlugin) -> bool {
+    let Some(reference) = fetched.source.reference() else {
+        return false;
+    };
+    crate::plugin::fetch::is_full_commit_sha(reference)
+        && fetched
+            .resolved_commit
+            .as_deref()
+            .is_some_and(|sha| sha.eq_ignore_ascii_case(reference))
+}
+
+/// Install one bundle plugin with its approval decision made against the prepared candidate.
+pub async fn install_bundle_plugin(
+    input: &str,
+    approval: BundleInstallApproval,
+    dev: bool,
+    log: OperationLog,
+) -> Result<InstallReport> {
+    let operation = begin_operation()?;
+    let prepared = prepare_install(input, dev, Some(operation.clone())).await?;
+    if let Err(error) = approve_bundle_candidate(&prepared, &approval) {
+        prepared.fetched.cleanup().await?;
+        return Err(error);
+    }
+    let node_env = apply_node_env(&prepared.fetched.manifest).await;
+    tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        let result =
+            super::execution::catch_panic(|| apply_prepared_install(&prepared, &node_env, &log));
+        if super::execution::needs_recovery(&result) {
+            log_recovery(&result);
+            std::mem::forget(prepared);
+            std::mem::forget(_operation);
+        } else {
+            prepared.fetched.close()?;
+        }
+        result
+    })
+    .await
+    .context("plugin install task failed")?
 }
 
 pub async fn install(input: &str, assume_yes: bool, dev: bool) -> Result<InstallReport> {
@@ -1351,6 +1483,7 @@ struct Prepared {
     manifest_hash: String,
     env_policy: Option<String>,
     takeover_policy: Option<String>,
+    adapter_digests: BTreeMap<String, String>,
     fingerprint: String,
     prior_fingerprint: Option<String>,
     prior_requested_ref: Option<String>,
@@ -1578,6 +1711,10 @@ async fn prepare_update(
         let prior_takeover_policy = installed.as_ref().and_then(|(manifest, _)| {
             super::agent_integration::TakeoverPolicy::for_manifest(manifest).digest()
         });
+        let adapter_digests = super::agent_integration::adapter_digests(
+            &fetched.tree,
+            &fetched.manifest.agent_integrations,
+        );
         let prior_fingerprint = prior_locked.map(|l| {
             let prior_policy = installed.as_ref().and_then(|(manifest, _)| {
                 super::agent_integration::inherited_env_policy(id, &manifest.agent_integrations)
@@ -1629,10 +1766,14 @@ async fn prepare_update(
         };
         let build_changed = tree_changed && !build_steps(&fetched.manifest).is_empty();
         let ui_changed = manifest_changed && !fetched.manifest.ui.is_empty();
-        let agents_changed = agent_integrations_changed(
-            previous_agent_integrations,
-            &fetched.manifest.agent_integrations,
-        );
+        let adapters_changed = prior_grant
+            .as_ref()
+            .is_some_and(|g| g.adapter_digests != adapter_digests);
+        let agents_changed = adapters_changed
+            || agent_integrations_changed(
+                previous_agent_integrations,
+                &fetched.manifest.agent_integrations,
+            );
         let new_is_release_binary = matches!(
             fetched.manifest.runtime,
             Some(RuntimeSpec::ReleaseBinary { .. })
@@ -1677,6 +1818,7 @@ async fn prepare_update(
             manifest_hash,
             env_policy,
             takeover_policy,
+            adapter_digests,
             fingerprint,
             prior_fingerprint,
             prior_requested_ref,
@@ -1730,6 +1872,8 @@ fn apply_prepared(
         suggestions_spec_changed(super::registry().get(id), &prepared.fetched.manifest),
     )?;
     let granted = grant.is_some();
+    // Held through a rollback, so no adapter publishes for a grant that does not stand.
+    let mut _grant_lock = None;
     let replaced = replace_and_build(
         id,
         &prepared.fetched,
@@ -1737,6 +1881,12 @@ fn apply_prepared(
         node_env,
         log,
         || {
+            ensure_build_kept_adapter_inputs(
+                id,
+                &final_dir,
+                &prepared.fetched.manifest,
+                &prepared.adapter_digests,
+            )?;
             // The build may have made or changed them.
             let grant = match grant {
                 Some(grant) => Some(CapabilityGrant {
@@ -1745,6 +1895,9 @@ fn apply_prepared(
                 }),
                 None => None,
             };
+            _grant_lock = Some(crate::acp::adapters::lock_grant(
+                &crate::session::get_app_dir()?,
+            )?);
             persist_update(id, &prepared.source_str, grant)?;
             write_lock(
                 id,
@@ -1755,6 +1908,7 @@ fn apply_prepared(
         },
         &prior,
     );
+    drop(_grant_lock);
     if let Err(error) = replaced {
         // Rolled back: the old build and what it published still stand.
         if cleanup == Cleanup::Persisted {
@@ -1829,6 +1983,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                     env_policy: prepared.env_policy.clone(),
                     run_files: Default::default(),
                     takeover_policy: prepared.takeover_policy.clone(),
+                    adapter_digests: prepared.adapter_digests.clone(),
                     granted_at: crate::time::Timestamp::now(),
                 })
             } else {
@@ -1841,6 +1996,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                 env_policy: prepared.env_policy.clone(),
                 run_files: Default::default(),
                 takeover_policy: prepared.takeover_policy.clone(),
+                adapter_digests: prepared.adapter_digests.clone(),
                 granted_at: crate::time::Timestamp::now(),
             })
         } else {
@@ -1850,6 +2006,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                 env_policy: prepared.env_policy.clone(),
                 run_files: Default::default(),
                 takeover_policy: prepared.takeover_policy.clone(),
+                adapter_digests: prepared.adapter_digests.clone(),
                 granted_at: g.granted_at,
             })
         })
@@ -2011,6 +2168,7 @@ pub async fn apply_update(
         env_policy: prepared.env_policy.clone(),
         run_files: Default::default(),
         takeover_policy: prepared.takeover_policy.clone(),
+        adapter_digests: prepared.adapter_digests.clone(),
         granted_at: crate::time::Timestamp::now(),
     });
     let node_env = apply_node_env(&prepared.fetched.manifest).await;
@@ -2040,6 +2198,8 @@ pub struct ReapproveConsent {
     pub ui: Vec<UiView>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
     pub fingerprint: String,
+    /// The adapter input digests this approval grants.
+    pub adapter_digests: BTreeMap<String, String>,
     /// Files the plugin runs that differ from the last approval.
     pub changed_files: Vec<String>,
 }
@@ -2056,6 +2216,13 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
     if plugin.builtin() {
         bail!("{id} is a builtin plugin; it is always granted");
     }
+    let adapter_digests = plugin
+        .dir
+        .as_deref()
+        .map(|dir| {
+            super::agent_integration::adapter_digests(dir, &plugin.manifest.agent_integrations)
+        })
+        .unwrap_or_default();
     let run_files = match &plugin.dir {
         Some(dir) => super::run_files::read(dir, &plugin.manifest)
             .with_context(|| format!("reading the files {id} runs"))?,
@@ -2077,6 +2244,7 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
         run_files,
         takeover_policy: super::agent_integration::TakeoverPolicy::for_manifest(&plugin.manifest)
             .digest(),
+        adapter_digests,
         granted_at: crate::time::Timestamp::now(),
     };
     let policy = fingerprint(
@@ -2095,16 +2263,23 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
         ui: ui_views(&plugin.manifest.ui),
         agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
         fingerprint: format!("{policy}|{files}"),
+        adapter_digests: grant.adapter_digests.clone(),
         changed_files,
     };
     Ok((consent, grant))
 }
 
-pub fn approve_installed(id: &str, expected_fingerprint: &str) -> Result<()> {
+pub fn approve_installed(
+    id: &str,
+    expected_fingerprint: &str,
+    expected_adapter_digests: &BTreeMap<String, String>,
+) -> Result<()> {
     let _operation = begin_operation()?;
     super::reload_registry();
     let (consent, grant) = reapproval(id)?;
-    if consent.fingerprint != expected_fingerprint {
+    if consent.fingerprint != expected_fingerprint
+        || &consent.adapter_digests != expected_adapter_digests
+    {
         bail!("{id} or its effective approval policy changed since disclosure; review it again");
     }
     update_config(|config| {
@@ -2253,6 +2428,9 @@ fn remove_external(id: &str) -> Result<()> {
     let dir = super::plugins_dir()?.join(id);
     remove_owned_tree(&dir).with_context(|| format!("removing {}", dir.display()))?;
     update_config(|config| config.plugins.remove(id))?;
+    if let Ok(app_dir) = crate::session::get_app_dir() {
+        crate::acp::adapters::remove_plugin_adapters(&app_dir, id);
+    }
     let mut lock = Lockfile::load()?;
     if lock.remove(id) {
         lock.save()?;
@@ -3020,6 +3198,27 @@ fn build_in_place(
     Ok(())
 }
 
+/// The grant binds the fetched adapter inputs; a build must not replace them.
+fn ensure_build_kept_adapter_inputs(
+    plugin_id: &str,
+    dir: &Path,
+    manifest: &PluginManifest,
+    approved: &BTreeMap<String, String>,
+) -> Result<()> {
+    let built = super::agent_integration::adapter_digests(dir, &manifest.agent_integrations);
+    if let Some(agent) = approved
+        .keys()
+        .chain(built.keys())
+        .find(|agent| approved.get(*agent) != built.get(*agent))
+    {
+        bail!(
+            "plugin {plugin_id}: build changed the adapter inputs of {agent}: package.json or \
+             package-lock.json; the lock must be committed in the plugin, not generated at build"
+        );
+    }
+    Ok(())
+}
+
 fn run_build(
     plugin_id: &str,
     dir: &Path,
@@ -3284,6 +3483,7 @@ pub mod publication_crash {
                     manifest_hash,
                     env_policy: None,
                     takeover_policy: None,
+                    adapter_digests: BTreeMap::new(),
                     fingerprint: String::new(),
                     validation: install_validation(false, false, PUBLICATION_SOURCE),
                 };
@@ -3300,6 +3500,7 @@ pub mod publication_crash {
                         env_policy: None,
                         run_files: Default::default(),
                         takeover_policy: None,
+                        adapter_digests: BTreeMap::new(),
                         granted_at: crate::time::Timestamp::now(),
                     },
                     false,
@@ -3338,6 +3539,41 @@ mod tests {
     use crate::session::test_support::isolate_app_dir;
     use aoe_plugin_api::UiSlot;
     use serial_test::serial;
+
+    #[tokio::test]
+    #[serial]
+    async fn bundle_plugin_approval_enforces_candidate_policy() {
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let source = tempfile::tempdir().unwrap();
+        let manifest = source.path().join("aoe-plugin.toml");
+        let input = source.path().to_str().unwrap().to_owned();
+        let base = "id = \"acme.bundle\"\nname = \"Bundle\"\nversion = \"1.0.0\"\napi_version = 2\ncapabilities = [\"runtime.worker\"]\n[runtime]\nkind = \"command\"\ncommand = [\"sh\"]\nsystem = true\n";
+        std::fs::write(&manifest, base).unwrap();
+
+        let error = install_bundle_plugin(
+            &input,
+            BundleInstallApproval::Publisher,
+            false,
+            OperationLog::Inherit,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not featured-verified"),
+            "{error:#}"
+        );
+
+        let error = install_bundle_plugin(
+            &input,
+            BundleInstallApproval::Interactive,
+            false,
+            OperationLog::Inherit,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("needs approval"), "{error:#}");
+    }
 
     #[test]
     fn unpinned_hint_names_the_newest_pinned_release() {
@@ -4523,6 +4759,12 @@ mod tests {
                         .await
                         .unwrap()
                         .unwrap();
+                    assert!(crate::session::try_acquire_storage_flock(
+                        &crate::session::get_app_dir().unwrap(),
+                        crate::acp::adapters::GRANT_LOCK,
+                    )
+                    .unwrap()
+                    .is_none());
                     if boundary != "restoration" {
                         std::fs::remove_dir(&path).unwrap();
                         if existed {
@@ -4824,6 +5066,7 @@ mod tests {
             env_policy: approved.env_policy.clone(),
             run_files: Default::default(),
             takeover_policy: approved.takeover_policy.clone(),
+            adapter_digests: approved.adapter_digests.clone(),
             granted_at: crate::time::Timestamp::now(),
         };
         finish_update(approved, Some(grant), operation, provision)
@@ -4940,6 +5183,7 @@ mod tests {
                     upstream_pin: "2.1.0".into(),
                     package_dir: "adapter".into(),
                     binary: None,
+                    agent_cli: None,
                 }),
                 adapter_args: Vec::new(),
                 env: AcpEnv {
@@ -4994,6 +5238,7 @@ mod tests {
                     env_policy: None,
                     run_files: Default::default(),
                     takeover_policy,
+                    adapter_digests: BTreeMap::new(),
                     granted_at: crate::time::Timestamp::now(),
                 },
                 true,
@@ -5010,8 +5255,8 @@ mod tests {
         let consent = reapprove_consent(ID).unwrap();
         assert!(!consent.agent_integrations[0].sandbox_mounts.is_empty());
         let stale = fingerprint(&hash, None, &consent.validation, None, Some(&launch_policy));
-        assert!(approve_installed(ID, &stale).is_err());
-        approve_installed(ID, &consent.fingerprint).unwrap();
+        assert!(approve_installed(ID, &stale, &consent.adapter_digests).is_err());
+        approve_installed(ID, &consent.fingerprint, &consent.adapter_digests).unwrap();
         super::super::reload_registry();
         assert_eq!(
             selected().unwrap().contribution().command.as_deref(),
@@ -5059,6 +5304,7 @@ primitive_schema_version = 3
                 )
                 .unwrap(),
                 takeover_policy: None,
+                adapter_digests: BTreeMap::new(),
                 granted_at: crate::time::Timestamp::now(),
             },
             true,
@@ -5074,7 +5320,7 @@ primitive_schema_version = 3
         // Not an edit, so it does not refuse the bundled agent's sessions.
         assert_eq!(super::super::registry().edited().count(), 0);
         let consent = reapprove_consent(ID).unwrap();
-        approve_installed(ID, &consent.fingerprint).unwrap();
+        approve_installed(ID, &consent.fingerprint, &consent.adapter_digests).unwrap();
         assert!(available());
     }
 
@@ -5097,6 +5343,7 @@ primitive_schema_version = 3
             env_policy,
             run_files: Default::default(),
             takeover_policy: None,
+            adapter_digests: BTreeMap::new(),
             granted_at: crate::time::Timestamp::now(),
         };
         let covers = |g: &CapabilityGrant, m: &PluginManifest| {

@@ -700,7 +700,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn revival_refuses_a_window_linked_to_another_session() {
-        use crate::tmux::test_helpers::{pane_field, wait_for_pane_command, TmuxTestSession};
+        use crate::tmux::test_helpers::{
+            create_grouped_session, pane_field, wait_for_pane_command, TmuxTestSession,
+        };
 
         crate::tmux::test_helpers::require_tmux!();
         let root = tempfile::tempdir().unwrap();
@@ -725,18 +727,7 @@ mod tests {
             .expect("managed live pane");
         let pane = &physical.identity.pane_id;
         wait_for_pane_command(pane, "sleep");
-        assert!(crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                alias_session.name(),
-                "-t",
-                &physical.identity.session_id,
-            ])
-            .status()
-            .unwrap()
-            .success());
+        create_grouped_session(alias_session.name(), &physical.identity.session_id);
         assert_eq!(
             pane_field(pane, "#{session_windows}|#{window_panes}"),
             "1|1",
@@ -880,6 +871,7 @@ mod tests {
             (inst.active_execution, inst.sandbox_launch) = match record {
                 "execution" => (
                     Some(ActiveExecution {
+                        capture_plugin: None,
                         launch_id: "launch-2".into(),
                         binding: crate::session::ExecutionBinding {
                             agent: "claude".into(),
@@ -1063,6 +1055,7 @@ mod tests {
             .unwrap();
             runtime.prepare().unwrap();
             inst.active_execution = Some(super::super::execution::ActiveExecution {
+                capture_plugin: None,
                 launch_id: "failed-cleanup".into(),
                 binding: super::super::execution::ExecutionBinding {
                     agent: "prime-agent".into(),
@@ -1286,6 +1279,7 @@ mod tests {
                 );
             }
             instance.active_execution = Some(ActiveExecution {
+                capture_plugin: None,
                 launch_id: uuid::Uuid::new_v4().to_string(),
                 binding,
                 capture: Some(CaptureContext::Prime {
@@ -1470,6 +1464,7 @@ mod tests {
             None,
         );
         inst.active_execution = Some(ActiveExecution {
+            capture_plugin: None,
             launch_id: launch.clone(),
             binding: execution,
             capture: Some(CaptureContext::Hooks(sidecar.clone())),

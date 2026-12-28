@@ -1,6 +1,7 @@
 //! The rows on screen: reading instances and flattening them into the
 //! tree, project, and org groupings.
 
+use super::plugin_pages::PageKey;
 use super::*;
 use std::collections::HashSet;
 
@@ -299,8 +300,8 @@ impl HomeView {
     }
 
     /// Index of the first `flat_items` row that belongs to the pinned bottom
-    /// shelf (the Suggested row and the synthetic Archived / Trash sections), or
-    /// `None` when none is present. The shelf is always a contiguous suffix:
+    /// shelf (the Suggested row, the synthetic Archived / Trash sections and the home
+    /// terminal), or `None` when none is present. The shelf is always a contiguous suffix:
     /// `build_flat_items` appends them last, in that order, so the first such row
     /// marks where the workspace list ends. The renderer splits the sidebar here
     /// and hit-testing maps clicks in the shelf region back to this suffix.
@@ -312,7 +313,8 @@ impl HomeView {
                     || crate::session::is_within_trash_section(path)
             }
             Item::Suggested { .. } => true,
-            Item::Session { .. } | Item::PluginPage { .. } => false,
+            Item::PluginPage { page, .. } => page.is_home_terminal(),
+            Item::Session { .. } => false,
         })
     }
 
@@ -387,13 +389,21 @@ impl HomeView {
             self.needs_you_only,
             true,
         ));
+        items.extend(self.home_terminal_row());
         items
     }
 
     /// Rebuild the rows and, while stopped sessions are hidden, every group header's full count.
     pub(super) fn refresh_flat_items(&mut self) {
         self.invalidate_row_model();
+        let left = self.plugin_page_at_cursor().map(PageKey::of);
         self.flat_items = self.build_flat_items();
+        // Unlike a session or group, a page has no selection to find its row by.
+        let row = self.flat_items.iter().position(|item| match item {
+            Item::PluginPage { page, .. } => left == Some(PageKey::of(page)),
+            _ => false,
+        });
+        self.cursor = row.unwrap_or(self.cursor);
         self.group_totals = if self.hide_stopped_in_groups {
             self.build_flat_items_hiding(false, self.needs_you_only, true)
                 .into_iter()

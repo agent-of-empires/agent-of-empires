@@ -843,11 +843,16 @@ impl PluginManagerDialog {
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             let ReapproveConsent {
-                id, fingerprint, ..
+                id,
+                fingerprint,
+                adapter_digests,
+                ..
             } = consent;
             let approval = tokio::task::spawn_blocking({
                 let id = id.clone();
-                move || crate::plugin::install::approve_installed(&id, &fingerprint)
+                move || {
+                    crate::plugin::install::approve_installed(&id, &fingerprint, &adapter_digests)
+                }
             })
             .await
             .map_err(|error| error.to_string())
@@ -2552,6 +2557,7 @@ mod mouse_tests {
                 },
             ],
             fingerprint: "sha256:hash".into(),
+            adapter_digests: Default::default(),
             changed_files: vec!["bin/worker".into()],
         }));
         let buffer = draw(100, 30, |f, theme| dialog.render(f, f.area(), theme));

@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/re
 
 import type { AgentInstallInfo } from "../../../lib/api";
 import type { AcpWorkerState } from "../../../lib/types";
+import type { StartupCause } from "../../../lib/acpTypes";
 import { AgentProfileProvider } from "../../../lib/agentProfileContext";
 import type { AgentProfile } from "../../../lib/agentProfile";
 import { CLAUDE_PROFILE, CODEX_PROFILE, makeAgentProfile } from "../../../lib/__tests__/agentProfileFixtures";
@@ -72,8 +73,10 @@ function renderBanner({
   onRetryStarted,
   onRetryFailed,
   profile = CLAUDE_PROFILE,
+  cause = null,
 }: {
   profile?: AgentProfile;
+  cause?: StartupCause | null;
   message?: string;
   onSwitchToTerminal?: () => void;
   switchable?: boolean;
@@ -95,6 +98,7 @@ function renderBanner({
         restartEpoch={restartEpoch}
         onRetryStarted={onRetryStarted}
         onRetryFailed={onRetryFailed}
+        cause={cause}
         onSwitchToTerminal={switchable ? onSwitchToTerminal : undefined}
       />
     </AgentProfileProvider>,
@@ -278,6 +282,51 @@ describe("StartupErrorBanner cause", () => {
     expect(queryByTestId("startup-error-banner-cause")?.textContent ?? null).toBe(shown);
     expect(container.textContent!.split("runner closed before Hello")).toHaveLength(2);
   });
+
+  // A plugin adapter may share a bundled binary's name; only the qualified id selects it.
+  const repair = "aoe acp doctor --fix --adapter acme:claude-agent-acp";
+  it.each<StartupCause>([
+    { kind: "adapter_unavailable", adapter: "claude-agent-acp", reason: "auto_install_off", repair },
+    { kind: "adapter_setup_failed", adapter: "claude-agent-acp", repair },
+  ])("names the Daemon's repair line: $kind", (cause) => {
+    stubApi({ info: json(claude()) });
+    const { container } = renderBanner({ cause });
+    expect(container.textContent).toContain(repair);
+  });
+
+  it.each([
+    {
+      label: "with the Daemon's chown line",
+      path: "/home/u/.agent-of-empires/sandbox/s-1/.claude/projects",
+      repair: "sudo chown -R 1000:1000 /home/u/.agent-of-empires/sandbox/s-1/.claude",
+    },
+    { label: "without one", path: "/home/u/.claude/skills", repair: undefined },
+  ])("names an unreadable sandbox config folder, not the connector: $label", async ({ path, repair }) => {
+    stubApi({ info: json(claude({ sandboxed: true, install_allowed: !repair })) });
+    const cause = { kind: "sandbox_config_unreadable", path, repair } satisfies StartupCause;
+    const { container, queryByTestId, findByText } = renderBanner({ cause });
+    await findByText("Claude couldn't start in Structured view");
+    expect(container.textContent).toContain(path);
+    expect(queryByTestId("startup-error-banner-command")?.textContent ?? null).toBe(repair ?? null);
+    expect(container.textContent).not.toMatch(/connector.*didn't start|isn't installed/i);
+    expect(queryByTestId("startup-error-banner-install")).toBeNull();
+    expect(queryByTestId("startup-error-banner-sandbox-note")).toBeNull();
+  });
+
+  it("shows the sign-in steps for a diagnosed missing sign-in whose message says nothing of it", async () => {
+    stubApi({ info: json(claude()) });
+    const { findByText } = renderBanner({ message: "request refused", cause: { kind: "auth_required" } });
+    await findByText("claude auth login");
+  });
+
+  it("doesn't read a container failure that mentions a login as a missing sign-in", () => {
+    stubApi({ info: json(claude({ sandboxed: true })) });
+    const message =
+      "sandbox container ensure failed: ensuring sandbox container: Docker permission denied. Add your user to the docker group and re-login";
+    const { container } = renderBanner({ message });
+    expect(container.textContent).toContain("Docker permission denied");
+    expect(container.textContent).not.toContain("signed in");
+  });
 });
 
 describe("StartupErrorBanner auth remediation", () => {
@@ -328,6 +377,18 @@ describe("StartupErrorBanner auth remediation", () => {
     });
     expect(banner.textContent).not.toContain("links AoE to");
     for (const text of absent) expect(banner.textContent).not.toContain(text);
+  });
+
+  it('calls an unnamed Agent "the Agent" mid-sentence and "The Agent" at the start', async () => {
+    stubApi({ info: json("not found", 404) });
+    const { findByTestId } = renderBanner({
+      message: "agent spawn failed: authentication required",
+      profile: makeAgentProfile({ key: "opencode" }),
+    });
+    const banner = await findByTestId("startup-error-banner");
+    expect(banner.textContent).toContain("The Agent couldn't start in Structured view");
+    expect(banner.textContent).toContain("but the Agent isn't signed in. Sign in to the Agent,");
+    expect(banner.textContent).not.toContain("the agent");
   });
 });
 

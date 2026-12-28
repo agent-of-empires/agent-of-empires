@@ -236,6 +236,7 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
   test(`an uncertain reset keeps follow-ups queued after restart (${fault})`, async ({ spawnServe }) => {
     const { serve, sessionId } = await startAcpSession(spawnServe, {
       title: "unconfirmed-reset-with-follow-up",
+      tool: "claude",
       fakeAcpScript: script(endTurn(chunk("held before reset"), HOLD)),
       extraEnv: { FAKE_ACP_RESET_REPLY: fault },
     });

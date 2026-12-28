@@ -78,8 +78,9 @@ type PromptSendResult =
 
 /** What one send did, and where it left its text. `message` says why a send failed when the sender knows. */
 export type PromptSendOutcome =
-  /** The Daemon took it; `promptId` is the id its row lands under. `queued` says it waits for the running turn. */
-  | { kind: "accepted"; promptId: string; queued: boolean }
+  /** The Daemon took it; `promptId` is the id its row lands under. `queued` says it waits for the running turn, and
+   *  `edited` is its text when that was changed before it went out. */
+  | { kind: "accepted"; promptId: string; queued: boolean; edited?: string }
   /** Nothing ran and the caller has nothing to restore: a queue retry row holds the text, or it was removed. */
   | { kind: "refused"; message: string | null }
   /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller restores the text, which
@@ -224,6 +225,7 @@ interface QueuePosts {
   edited: Map<string, { text: string; confirm: () => void }>;
 }
 const queuePosts = new Map<string, QueuePosts>();
+const DELIVERY_UNKNOWN_MESSAGE = "The Daemon could not confirm delivery of this prompt.";
 const QUEUE_POST_FAILED = "Couldn't queue your message on the server; it may not send. Remove it and try again.";
 const QUEUE_EDIT_FAILED = "The Daemon could not save the queued prompt edit.";
 const QUEUE_REMOVE_FAILED = "Could not remove the queued message. It may still be sent.";
@@ -258,6 +260,17 @@ function notifyQueueClears(): void {
  *  confirmed removal is reported: a drain also takes the row away, and its transcript echo
  *  follows. */
 const queueDropListeners = new Map<string, Set<(promptIds: ReadonlySet<string>) => void>>();
+
+/** A refused prompt's JSON `message`, else its body text. */
+function refusalText(body: string): string {
+  try {
+    const { message } = JSON.parse(body) as { message?: unknown };
+    if (typeof message === "string" && message) return message.slice(0, 200);
+  } catch {
+    // A plain-text body.
+  }
+  return body.slice(0, 200);
+}
 
 export function subscribeQueueDrops(sessionId: string, listener: (promptIds: ReadonlySet<string>) => void): () => void {
   const listeners = queueDropListeners.get(sessionId) ?? new Set<(promptIds: ReadonlySet<string>) => void>();
@@ -540,7 +553,14 @@ function postQueuedInOrder<T>(sessionId: string, task: (entry: QueuePosts) => Pr
 const failedPostIds = new Set<string>();
 
 /** "unresolved": it was removed while its POST was out, and nothing says yet whether it will still be sent. */
-type QueuePostResult = "confirmed" | "post_failed" | "edit_failed" | "deferred" | "cleared" | "unresolved";
+type QueuePostResult =
+  | "confirmed"
+  | "post_failed"
+  | "edit_failed"
+  | "deferred"
+  | "cleared"
+  | "unresolved"
+  | "delivery_unknown";
 
 async function postQueuedRow(
   sessionId: string,
@@ -613,10 +633,21 @@ async function postQueuedRow(
     bumpQueueMutations();
     dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
     if ("delivery_unknown" in saved) {
-      dispatchQueueAction(sessionId, {
-        kind: "error",
-        message: "The Daemon could not confirm delivery of this prompt.",
-      });
+      if (entry.taken.has(row.id) || posting.retired) return "cleared";
+      if (fresh) {
+        dispatchQueueAction(sessionId, {
+          kind: "mark_prompt_unconfirmed",
+          id: row.id,
+          text: sent,
+          attachments: attachmentPreviews(row.attachments),
+          reason: "The Daemon could not confirm delivery",
+          message: DELIVERY_UNKNOWN_MESSAGE,
+        });
+        reportSendFailure(sessionId, false);
+      } else {
+        dispatchQueueAction(sessionId, { kind: "error", message: DELIVERY_UNKNOWN_MESSAGE });
+      }
+      return "delivery_unknown";
     }
     // A cleared receipt is a removal, not a delivery: no turn follows it.
     return "cleared" in saved ? "cleared" : "confirmed";
@@ -1089,9 +1120,10 @@ export function useAcpSession(
               : "settle_inflight_prompt";
           dispatchQueueAction(sessionId, { kind: settle, id: promptId });
           if (workerNotReady) return { kind: "worker_not_ready" };
-          const failure = `Could not send prompt (${res.status}). ${detail}`.trim();
+          const shown = refusalText(body);
+          const failure = `Could not send prompt (${res.status}). ${shown}`.trim();
           reportSendFailure(sessionId, rejected);
-          const said = detail.trim() ? `: ${detail.trim()}` : "";
+          const said = shown.trim() ? `: ${shown.trim()}` : "";
           return rejected
             ? { kind: "non_retryable_failure", message: failure, reason: `Refused (${res.status})${said}` }
             : { kind: "retryable_failure", message: failure, reason: `Error ${res.status}${said}` };
@@ -1111,10 +1143,13 @@ export function useAcpSession(
             return { kind: "queued", queuedId: promptId, submissionId: promptId };
           }
           if (body.outcome === "delivery_unknown") {
-            const message = "The Daemon could not confirm delivery of this prompt.";
             refreshQueue();
             reportSendFailure(sessionId, false);
-            return { kind: "unconfirmed", message, reason: "The Daemon could not confirm delivery" };
+            return {
+              kind: "unconfirmed",
+              message: DELIVERY_UNKNOWN_MESSAGE,
+              reason: "The Daemon could not confirm delivery",
+            };
           }
           dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id: promptId });
           if (body.outcome === "cleared") {
@@ -1152,6 +1187,7 @@ export function useAcpSession(
       // Set by the callback below, so a send that never reaches it stays refused.
       let outcome: PromptSendOutcome = { kind: "refused", message: null };
       const admitted = await orderPromptSend(sessionId, text, attachments, async (promptId, sent, afterEarlier) => {
+        const edited = sent === text ? undefined : sent;
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
           const message = "Could not wake this session. Please retry, or unsnooze from the sidebar.";
@@ -1193,7 +1229,7 @@ export function useAcpSession(
           showServerQueued(sessionId, result.queuedId, sent, attachments, result.submissionId);
           reportAcpInteraction("prompt_queued");
           // The daemon parked it under this row id, which is the id it delivers under.
-          outcome = { kind: "accepted", promptId: result.queuedId, queued: true };
+          outcome = { kind: "accepted", promptId: result.queuedId, queued: true, edited };
           return;
         }
         if (result.kind === "worker_not_ready") {
@@ -1209,12 +1245,17 @@ export function useAcpSession(
             outcome = { kind: "refused", message: "This message was removed before it was sent." };
             return;
           }
+          if (queued === "delivery_unknown") {
+            refreshQueue();
+            outcome = { kind: "uncertain", rowId: promptId, message: DELIVERY_UNKNOWN_MESSAGE };
+            return;
+          }
           if (queued === "unresolved") {
             const message = "Could not confirm that this message was removed. It may still be sent.";
             outcome = { kind: "uncertain", rowId: promptId, message };
             return;
           }
-          outcome = { kind: "accepted", promptId, queued: true };
+          outcome = { kind: "accepted", promptId, queued: true, edited };
           return;
         }
         if (result.kind === "queued_gone") {
@@ -1225,7 +1266,7 @@ export function useAcpSession(
           outcome = { kind: "refused", message: "This message was removed before it was sent." };
           return;
         }
-        outcome = { kind: "accepted", promptId, queued: false };
+        outcome = { kind: "accepted", promptId, queued: false, edited };
       });
       if (!admitted) {
         return {

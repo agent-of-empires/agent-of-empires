@@ -131,14 +131,13 @@ pub struct SandboxLoginUnsupported;
 impl SandboxLoginUnsupported {
     /// Stable machine-readable code for API error bodies.
     pub const CODE: &'static str = "sandbox_login_unsupported";
+}
 
-    /// The cause a launch error carries to clients that act on it: this one's when `error`
-    /// is the refusal.
-    pub fn cause_of(error: &anyhow::Error) -> Option<crate::acp::state::StartupCause> {
-        error
-            .downcast_ref::<Self>()
-            .map(|_| crate::acp::state::StartupCause::SandboxLoginUnsupported)
-    }
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the Daemon's user can't open {}", .path.display())]
+pub struct SandboxConfigUnreadable {
+    pub path: std::path::PathBuf,
+    pub repair: Option<String>,
 }
 
 impl Instance {
@@ -583,6 +582,18 @@ impl Instance {
                 crate::session::Status::Waiting | crate::session::Status::Error
             ) || self.is_urgent()
                 || (crate::session::unread_enabled() && self.is_unread()))
+    }
+
+    /// Whether the row shows the unread dot: a live status outranks it, and a row that was put
+    /// away hides it until it is restored.
+    pub fn shows_unread(&self) -> bool {
+        crate::session::unread_enabled()
+            && self.is_unread()
+            && !self.is_dismissed()
+            && matches!(
+                self.status,
+                crate::session::Status::Idle | crate::session::Status::Unknown
+            )
     }
 
     /// Combined "don't bother me" sink-state check: trashed, snoozed,

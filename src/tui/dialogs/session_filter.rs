@@ -9,10 +9,9 @@ use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 
 use super::{contains, dialog_block, hit, navigate_list, render_dialog_frame, DialogResult};
-use crate::session::Status;
 use crate::tui::components::hint_buttons::HintButtons;
 use crate::tui::components::{prefix_within_width, rendered_width};
-use crate::tui::home::session_filter::{FilterCounts, SessionsFilter};
+use crate::tui::home::session_filter::{FilterCounts, SessionsFilter, StatusPick};
 use crate::tui::styles::Theme;
 
 const MIN_WIDTH: u16 = 40;
@@ -31,7 +30,7 @@ const RESERVED_KEYS: [char; 3] = [CLEAR_KEY, 'j', 'k'];
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
     Legend(&'static str),
-    Status(Status),
+    Status(StatusPick),
     Agent(String),
     Project(String),
 }
@@ -80,7 +79,7 @@ impl SessionFilterDialog {
     /// counts, so a pick whose last row went keeps a control that turns it off.
     fn entries(&self) -> Vec<Entry> {
         let mut entries = Vec::new();
-        let mut statuses: Vec<Status> = self.counts.statuses.iter().map(|(s, _)| *s).collect();
+        let mut statuses: Vec<StatusPick> = self.counts.statuses.iter().map(|(s, _)| *s).collect();
         for picked in &self.filter.statuses {
             if !statuses.contains(picked) {
                 statuses.push(*picked);
@@ -116,7 +115,7 @@ impl SessionFilterDialog {
         match entry {
             Entry::Legend(legend) => (legend.to_string(), 0),
             Entry::Status(status) => (
-                status.wire_str().to_string(),
+                status.label().to_string(),
                 self.counts
                     .statuses
                     .iter()

@@ -471,8 +471,7 @@ async fn listen_to_acp_events(
         if let crate::acp::state::Event::ApprovalRequested { approval } = frame.event.as_ref() {
             let state_for_push = state.clone();
             let session_id = frame.session_id.clone();
-            let approval_title = approval.tool_call.name.clone();
-            let destructive = approval.destructive;
+            let approval = approval.clone();
             let nonce = approval.nonce.clone();
             let seq = frame.seq;
             let wait = Duration::from_secs(state.web_config.notify_wait_for_response_secs);
@@ -490,15 +489,8 @@ async fn listen_to_acp_events(
                     if !deliver {
                         return;
                     }
-                    acp_ws::trigger_approval_push(
-                        &state_for_push,
-                        &session_id,
-                        &approval_title,
-                        destructive,
-                        &nonce.0,
-                        seq,
-                    )
-                    .await;
+                    acp_ws::trigger_approval_push(&state_for_push, &session_id, &approval, seq)
+                        .await;
                 });
         }
 
@@ -524,7 +516,7 @@ async fn listen_to_acp_events(
         {
             let state_for_push = state.clone();
             let session_id = frame.session_id.clone();
-            let question = elicitation.message.clone();
+            let elicitation = elicitation.clone();
             let nonce = elicitation.nonce.clone();
             let seq = frame.seq;
             let wait = Duration::from_secs(state.web_config.notify_wait_for_response_secs);
@@ -542,14 +534,8 @@ async fn listen_to_acp_events(
                     if !deliver {
                         return;
                     }
-                    acp_ws::trigger_question_push(
-                        &state_for_push,
-                        &session_id,
-                        &question,
-                        &nonce.0,
-                        seq,
-                    )
-                    .await;
+                    acp_ws::trigger_question_push(&state_for_push, &session_id, &elicitation, seq)
+                        .await;
                 });
         }
 
@@ -1432,6 +1418,29 @@ async fn seed_deferred_statuses(state: Arc<AppState>, ids: Vec<String>) {
     tracing::debug!(target: "acp.control_fold", sessions, "boot seed finished");
 }
 
+/// The rows, locked once no boot seed of `profile` is pending, so its statuses are current.
+pub(crate) async fn settled_instances<'a>(
+    state: &'a Arc<AppState>,
+    profile: &str,
+) -> tokio::sync::RwLockReadGuard<'a, Vec<Instance>> {
+    loop {
+        let instances = state.instances.read().await;
+        let ids: Vec<String> = {
+            let seeds = lock_boot_seeds(&state.boot_seeds);
+            instances
+                .iter()
+                .filter(|i| seeds.contains_key(&i.id) && i.effective_profile() == profile)
+                .map(|i| i.id.clone())
+                .collect()
+        };
+        if ids.is_empty() {
+            return instances;
+        }
+        drop(instances);
+        seed_deferred_statuses(Arc::clone(state), ids).await;
+    }
+}
+
 /// A row as boot saw it. Every start, stop and handoff takes a new lifecycle
 /// generation, so a row that went there and back no longer matches.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1761,6 +1770,8 @@ pub(crate) struct RetryStartingGuard {
 struct RetryFailure {
     message: String,
     cause: Option<crate::acp::state::StartupCause>,
+    /// Held until the error is stored, so a newer launch's error comes after it.
+    exclusion: Option<crate::server::acp_sandbox::LaunchExclusion>,
 }
 
 impl RetryStartingGuard {
@@ -1883,7 +1894,12 @@ impl RetryStartingGuard {
     /// Not a refusal the handler answers itself: a superseded or gone row, a blocked start, a
     /// required sandbox login, or an unavailable store, whose response already tells the waiting
     /// Client what to do.
-    pub(crate) fn fail_preparation(mut self, agent: &str, error: &anyhow::Error) {
+    pub(crate) fn fail_preparation(
+        mut self,
+        agent: &str,
+        error: &anyhow::Error,
+        exclusion: Option<crate::server::acp_sandbox::LaunchExclusion>,
+    ) {
         if error.is::<crate::session::LifecycleReservationError>()
             || error.is::<crate::session::SessionGone>()
             || error.is::<crate::session::StartBlocked>()
@@ -1892,11 +1908,15 @@ impl RetryStartingGuard {
         {
             return;
         }
+        tracing::warn!(target: "acp.retry_starting", session = %self.id,
+            "sandbox preparation failed: {error:#}");
         self.failure = Some(RetryFailure {
             message: format!(
-                "Failed to prepare the sandbox for structured view agent {agent:?}: {error:#}"
+                "Failed to prepare the sandbox for structured view agent {agent:?}: {}",
+                crate::server::acp_sandbox::launch_error_text(error)
             ),
-            cause: crate::session::SandboxLoginUnsupported::cause_of(error),
+            cause: crate::acp::state::StartupCause::of_launch_error(error),
+            exclusion,
         });
     }
 
@@ -1921,6 +1941,7 @@ impl RetryStartingGuard {
             | E::TeardownPending(_)
             | E::Superseded(_)
             | E::Blocked(_)
+            | E::SandboxRequired(_)
             | E::StopSuperseded(_)
             | E::SessionGone(_)
             | E::NativeStoreUnavailable
@@ -1929,7 +1950,8 @@ impl RetryStartingGuard {
         if agent_failed {
             self.failure = Some(RetryFailure {
                 message: format!("Failed to start structured view agent {agent:?}: {error}"),
-                cause: None,
+                cause: error.startup_cause(),
+                exclusion: None,
             });
         }
     }
@@ -2007,7 +2029,12 @@ async fn revert_retry_starting(
         .iter_mut()
         .find(|i| i.id == id && i.status == Status::Starting)
     {
-        if let Some(RetryFailure { message, cause }) = failure {
+        if let Some(RetryFailure {
+            message,
+            cause,
+            exclusion: _exclusion,
+        }) = failure
+        {
             tracing::info!(
                 target: "acp.retry_starting",
                 session = %id,
@@ -3031,6 +3058,7 @@ mod tests {
         let incompatible = || Event::IncompatibleAgent {
             detail: crate::acp::state::StartupErrorDetail::MissingAgentInfo {
                 expected_package: "pkg".into(),
+                required: Some("1.0.0".into()),
                 install_command: "install".into(),
                 auto_install: false,
             },
@@ -3664,6 +3692,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An unreadable log gives no verdict, never the empty fold's `Idle`.
+    #[tokio::test]
+    async fn an_unreadable_log_projects_no_sidebar_status() {
+        let inst = stopped_structured_instance();
+        let id = inst.id.clone();
+        let state = test_support::build_test_app_state(vec![inst]);
+        let store = &state.acp_event_store;
+        let stopped = crate::acp::Event::Stopped {
+            reason: "prompt_complete".into(),
+            initiator: None,
+        };
+        store.record(&id, 1, &stopped).expect("record");
+        let service = &state.session_service;
+
+        store.test_set_unavailable(true);
+        assert_eq!(service.sidebar_status_at(&id, 1).await, None);
+        store.test_set_unavailable(false);
+
+        assert!(service.sidebar_status_at(&id, 1).await.is_some());
+        store.record(&id, 2, &stopped).expect("record");
+        store.test_fail_through_reads();
+        assert_eq!(service.sidebar_status_at(&id, 2).await, None);
     }
 
     /// Daemon restart: an in-flight turn unblocks a persisted Stopped, a

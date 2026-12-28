@@ -31,6 +31,9 @@ pub struct LeaseTable {
     /// Derived leases that expired and are not yet reported by `drain_expired`.
     /// Always locked after `held`.
     lapsed: Mutex<Vec<Key>>,
+    /// Explicit leases that cover only a pending wakeup. Kept past expiry, so a
+    /// late renewal is not taken for work. Always locked after `held`.
+    wakeup_only: Mutex<HashSet<String>>,
 }
 
 /// The lease op a `started` or `ended` frame derives: `started` acquires or
@@ -59,6 +62,7 @@ impl LeaseTable {
     ) -> Result<Vec<bool>, LeaseTableFull> {
         let mut held = self.held.lock().expect("lease table mutex poisoned");
         let mut lapsed = self.lapsed.lock().expect("lease table mutex poisoned");
+        let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
         Self::expire(&mut held, &mut lapsed, now_ms);
         let mut added = HashSet::new();
         let mut freed = HashSet::new();
@@ -85,6 +89,9 @@ impl LeaseTable {
             open.push(held.contains_key(&key) || lapsed.contains(&key));
             match op.op {
                 LeaseVerb::Release => {
+                    if *ns == LeaseNamespace::Explicit {
+                        wakeup_only.remove(&op.id);
+                    }
                     lapsed.retain(|k| *k != key);
                     held.remove(&key);
                 }
@@ -122,19 +129,51 @@ impl LeaseTable {
     pub fn clear(&self) -> Vec<(LeaseNamespace, String)> {
         let mut held = self.held.lock().expect("lease table mutex poisoned");
         let mut lapsed = self.lapsed.lock().expect("lease table mutex poisoned");
+        self.wakeup_only
+            .lock()
+            .expect("lease table mutex poisoned")
+            .clear();
         let mut open = std::mem::take(&mut *lapsed);
         open.extend(held.drain().map(|(key, _)| key));
         open.retain(|(ns, _)| *ns != LeaseNamespace::Explicit);
         open
     }
 
-    /// Any lease of any kind.
-    pub fn any_live(&self, now_ms: i64) -> bool {
-        self.held
-            .lock()
-            .expect("lease table mutex poisoned")
-            .values()
-            .any(|(_, deadline)| *deadline > now_ms)
+    /// Records that an explicit lease was first acquired for a wakeup. At the
+    /// bound, the mark of a lease no longer held makes room.
+    pub fn mark_wakeup_only(&self, id: &str) {
+        let held = self.held.lock().expect("lease table mutex poisoned");
+        let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
+        if wakeup_only.len() >= MAX_LEASES && !wakeup_only.contains(id) {
+            let stale = wakeup_only
+                .iter()
+                .find(|mark| !held.contains_key(&(LeaseNamespace::Explicit, (*mark).clone())))
+                .cloned();
+            if let Some(stale) = stale {
+                wakeup_only.remove(&stale);
+            }
+        }
+        wakeup_only.insert(id.to_string());
+    }
+
+    fn live_besides_wakeups(&self, now_ms: i64, counts: impl Fn(LeaseKind) -> bool) -> bool {
+        let held = self.held.lock().expect("lease table mutex poisoned");
+        let wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
+        held.iter().any(|((ns, id), (kind, deadline))| {
+            *deadline > now_ms
+                && counts(*kind)
+                && !(*ns == LeaseNamespace::Explicit && wakeup_only.contains(id))
+        })
+    }
+
+    /// Any lease but a wakeup-only one: what refuses a conversation reset.
+    pub fn holds_reset(&self, now_ms: i64) -> bool {
+        self.live_besides_wakeups(now_ms, |_| true)
+    }
+
+    /// [`Self::working`] without the wakeup-only leases.
+    pub fn working_besides_wakeups(&self, now_ms: i64) -> bool {
+        self.live_besides_wakeups(now_ms, |kind| kind != LeaseKind::Compaction)
     }
 
     pub fn live(&self, kind: LeaseKind, now_ms: i64) -> bool {
@@ -201,6 +240,72 @@ mod tests {
         apply(&t, &op("c", Compaction, Renew, Some(100)), 0).unwrap();
         assert!(t.live(Compaction, 99), "renew of an unknown id re-acquires");
         assert!(!t.live(Task, 99), "compaction does not count as a task");
+    }
+
+    #[test]
+    fn a_wakeup_only_lease_holds_the_turn_but_not_a_reset() {
+        use LeaseVerb::*;
+        let step = |verb, ttl, now, wakeup| (op("w", LeaseKind::Task, verb, ttl), now, wakeup);
+        let acquire = |now, wakeup| step(Acquire, Some(100), now, wakeup);
+        // (name, steps as (op, at, frame carries wakeup), holds a reset)
+        let cases = [
+            ("wakeup only", vec![acquire(0, true)], false),
+            (
+                "renewed",
+                vec![acquire(0, true), step(Renew, Some(100), 50, false)],
+                false,
+            ),
+            (
+                "renewed after expiry",
+                vec![acquire(0, true), acquire(200, false)],
+                false,
+            ),
+            ("work", vec![acquire(0, false)], true),
+            (
+                "work seen on a wakeup frame",
+                vec![acquire(0, false), acquire(50, true)],
+                true,
+            ),
+            (
+                "released, then work",
+                vec![
+                    acquire(0, true),
+                    step(Release, None, 10, false),
+                    acquire(20, false),
+                ],
+                true,
+            ),
+        ];
+        for (name, steps, holds) in cases {
+            let t = LeaseTable::default();
+            let mut at = 0;
+            for (op, now, wakeup) in steps {
+                let ops = [(LeaseNamespace::Explicit, op)];
+                let was_open = t.apply_all(&ops, now).unwrap()[0];
+                if wakeup && !was_open {
+                    t.mark_wakeup_only("w");
+                }
+                at = now;
+            }
+            assert_eq!(t.holds_reset(at), holds, "{name}");
+            assert_eq!(t.working_besides_wakeups(at), holds, "{name}");
+            assert!(t.working(at), "{name}: watchdogs stay held");
+        }
+    }
+
+    #[test]
+    fn a_full_set_of_marks_makes_room_for_a_new_wakeup_lease() {
+        let t = LeaseTable::default();
+        let acquire = |id: &str, now| {
+            let lease = op(id, LeaseKind::Task, LeaseVerb::Acquire, Some(100));
+            apply(&t, &lease, now).unwrap();
+            t.mark_wakeup_only(id);
+        };
+        for n in 0..MAX_LEASES {
+            acquire(&n.to_string(), 0);
+        }
+        acquire("new", 200);
+        assert!(!t.holds_reset(200));
     }
 
     #[test]

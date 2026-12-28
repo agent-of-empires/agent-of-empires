@@ -1,7 +1,7 @@
 //! Per-session ownership of a structured-view runner.
 
 use crate::time::Timestamp;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -975,6 +975,7 @@ pub trait ProcessControl: Send + Sync + 'static {
 #[derive(Default)]
 pub struct SystemProcessControl {
     guards: std::sync::Mutex<HashMap<RunnerIdentity, Arc<crate::process::RunnerProcessGuard>>>,
+    reported_liveness_errors: Mutex<HashSet<RunnerIdentity>>,
 }
 
 impl SystemProcessControl {
@@ -1005,8 +1006,26 @@ impl ProcessControl for SystemProcessControl {
         if identity.pid == 0 {
             return false;
         }
-        self.with_guard(identity, |guard| guard.stop_executing())
-            .unwrap_or(true)
+        match self.with_guard(identity, |guard| guard.stop_executing()) {
+            Ok(alive) => alive,
+            Err(error) => {
+                let first = self
+                    .reported_liveness_errors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(identity);
+                if first {
+                    tracing::warn!(
+                        target: "acp.supervisor",
+                        pid = identity.pid,
+                        generation = identity.generation,
+                        error = %format_args!("{error:#}"),
+                        "runner liveness probe failed; treating as alive"
+                    );
+                }
+                true
+            }
+        }
     }
 
     fn capture_stop(&self, identity: RunnerIdentity) {
@@ -1039,6 +1058,10 @@ impl ProcessControl for SystemProcessControl {
         if let Ok(mut guards) = self.guards.lock() {
             guards.remove(&identity);
         }
+        self.reported_liveness_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&identity);
     }
 
     fn release_scope(
@@ -1929,7 +1952,7 @@ pub mod test_support {
         /// Pids that ignore SIGTERM and SIGKILL.
         immortal: Mutex<HashSet<u32>>,
         failed_term: Mutex<HashSet<u32>>,
-        signals: Mutex<Vec<(u32, &'static str)>>,
+        signals: Mutex<Vec<(u32, &'static str, tokio::time::Instant)>>,
         terminated: tokio::sync::Notify,
         /// Each scope release, with the session's phase at that moment.
         releases: Mutex<Vec<(String, Option<WorkerPhase>)>>,
@@ -1962,7 +1985,22 @@ pub mod test_support {
         }
 
         pub fn signals(&self) -> Vec<(u32, &'static str)> {
-            self.signals.lock().unwrap().clone()
+            self.signals
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&(pid, signal, _)| (pid, signal))
+                .collect()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn signal_times(&self) -> Vec<tokio::time::Instant> {
+            self.signals
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&(_, _, time)| time)
+                .collect()
         }
 
         /// Resolves once a group was sent SIGTERM since the last call.
@@ -1992,12 +2030,11 @@ pub mod test_support {
             self.releases.lock().unwrap().clone()
         }
 
-        #[cfg(test)]
-        pub(crate) fn fail_scope(&self, unit: &str) {
+        pub fn fail_scope(&self, unit: &str) {
             self.failed_scopes.lock().unwrap().insert(unit.to_owned());
         }
-        #[cfg(test)]
-        pub(crate) fn exit_scope(&self, unit: &str) {
+
+        pub fn exit_scope(&self, unit: &str) {
             self.failed_scopes.lock().unwrap().remove(unit);
         }
         #[cfg(test)]
@@ -2013,7 +2050,10 @@ pub mod test_support {
 
         fn terminate_group(&self, identity: RunnerIdentity) -> bool {
             let pid = identity.pid;
-            self.signals.lock().unwrap().push((pid, "TERM"));
+            self.signals
+                .lock()
+                .unwrap()
+                .push((pid, "TERM", tokio::time::Instant::now()));
             let sent = !self.failed_term.lock().unwrap().remove(&pid);
             if sent && !self.immortal.lock().unwrap().contains(&pid) {
                 self.alive.lock().unwrap().remove(&pid);
@@ -2024,7 +2064,10 @@ pub mod test_support {
 
         fn kill_group(&self, identity: RunnerIdentity) {
             let pid = identity.pid;
-            self.signals.lock().unwrap().push((pid, "KILL"));
+            self.signals
+                .lock()
+                .unwrap()
+                .push((pid, "KILL", tokio::time::Instant::now()));
             if !self.immortal.lock().unwrap().contains(&pid) {
                 self.alive.lock().unwrap().remove(&pid);
             }
@@ -2177,6 +2220,44 @@ mod tests {
 
     fn identity(pid: u32, generation: u64) -> RunnerIdentity {
         RunnerIdentity::unattested(pid, generation)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unproven_runner_liveness_probe_logs_once_per_identity() {
+        let logs = crate::session::test_support::LogCapture::start();
+        let assert_count = |expected| {
+            let output = logs.contents();
+            assert_eq!(
+                output.matches("runner liveness probe failed").count(),
+                expected,
+                "{output}"
+            );
+        };
+        let control = SystemProcessControl::default();
+        let runner = identity(std::process::id(), 1);
+        // A live but unattested process makes the real guard fail before signalling.
+        for _ in 0..3 {
+            assert!(control.is_alive(runner));
+        }
+        assert_count(1);
+        let output = logs.contents();
+        assert!(
+            output.contains("acp.supervisor: runner liveness probe failed"),
+            "{output}"
+        );
+        assert!(
+            output.contains("runner birth identity is unattested"),
+            "{output}"
+        );
+
+        let replacement = identity(runner.pid, 2);
+        assert!(control.is_alive(replacement));
+        assert!(control.is_alive(replacement));
+        assert_count(2);
+        control.forget(runner);
+        assert!(control.is_alive(runner));
+        assert_count(3);
     }
 
     /// A runner shell with a `setsid` child running `setup` then blocking. Kills the child

@@ -27,24 +27,6 @@ impl<S: BroadcastSink> Supervisor<S> {
             .ok_or_else(|| missing_agent(name))
     }
 
-    /// Resolve `name` against `registry` and the session's config, see
-    /// [`AgentRegistry::resolve_spec`].
-    pub fn resolve_agent_spec(
-        &self,
-        registry: &AgentRegistry,
-        name: &str,
-        config: &crate::session::config::SessionConfig,
-        policy: &AgentPolicy,
-    ) -> Result<SpawnSpec, SupervisorError> {
-        if !policy.allows(name) {
-            return Err(SupervisorError::AgentNotAllowed(name.into()));
-        }
-        registry
-            .resolve_spec(name, config)
-            .map_err(SupervisorError::InvalidAgentCommand)?
-            .ok_or_else(|| missing_agent(name))
-    }
-
     /// Pick the agent name to spawn for an instance's tool.
     pub async fn pick_agent_for_tool(
         &self,
@@ -306,6 +288,44 @@ pub fn apply_agent_command_override(
     Ok(())
 }
 
+/// Resolve `name` against `registry` and the session's config, see
+/// [`AgentRegistry::resolve_spec`].
+pub(super) fn resolve_agent_spec(
+    registry: &AgentRegistry,
+    name: &str,
+    config: &crate::session::config::SessionConfig,
+    policy: &AgentPolicy,
+) -> Result<SpawnSpec, SupervisorError> {
+    if !policy.allows(name) {
+        return Err(SupervisorError::AgentNotAllowed(name.into()));
+    }
+    registry
+        .resolve_spec(name, config)
+        .map_err(SupervisorError::InvalidAgentCommand)?
+        .ok_or_else(|| missing_agent(name))
+}
+
+/// The command preparation every launch spec gets: the instance override, then
+/// `${aoe_data_dir}` expanded.
+pub(super) fn prepare_agent_command(
+    selected_agent: &str,
+    spec_from_registry: bool,
+    ovr: Option<&AgentCommandOverride>,
+    spec: &mut AgentSpec,
+) -> Result<(), SupervisorError> {
+    if let Some(ovr) = ovr {
+        apply_agent_command_override(selected_agent, spec_from_registry, ovr, spec)?;
+    }
+    if spec.command.contains("${aoe_data_dir}") {
+        if let Ok(data_dir) = crate::session::get_app_dir() {
+            spec.command = spec
+                .command
+                .replace("${aoe_data_dir}", &data_dir.to_string_lossy());
+        }
+    }
+    Ok(())
+}
+
 /// The `(wrapper, base)` pair when an `agent_detect_as` wrapper launches its
 /// base adapter instead of its own binary.
 pub(super) fn wrapper_substitution_for(
@@ -364,7 +384,6 @@ pub(super) fn log_wrapper_substitution(session_id: &str, tool: &str, wrapper: &s
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::*;
     use super::*;
 
     fn spec(command: &str, args: &[&str]) -> AgentSpec {
@@ -374,6 +393,7 @@ mod tests {
             description: "test".into(),
             env_allowlist: None,
             plugin_env: None,
+            plugin_adapter: None,
         }
     }
 
@@ -431,7 +451,6 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_agent_spec_honors_the_agent_allowlist() {
-        let sup = Supervisor::new(VecSink::new());
         let mut cfg = crate::session::config::SessionConfig::default();
         cfg.agent_acp_cmd
             .insert("oc-superpowers".into(), "ocp run sp acp".into());
@@ -484,7 +503,7 @@ mod tests {
         ];
         for (restrict, allowed, name, want) in cases {
             let policy = AgentPolicy::for_test(restrict, allowed);
-            let got = sup.resolve_agent_spec(&AgentRegistry::with_defaults(), name, &cfg, &policy);
+            let got = resolve_agent_spec(&AgentRegistry::with_defaults(), name, &cfg, &policy);
             let label = format!("restrict={restrict} allowed={allowed:?} name={name:?}");
             match want {
                 Want::Registry => {

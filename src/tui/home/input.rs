@@ -6,7 +6,7 @@ use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
 use super::bindings::{self, ActionId};
-use super::plugin_pages::{PageIntent, PageKey, PAGE_ENDED};
+use super::plugin_pages::{PageIntent, PageKey};
 use super::{
     live_send, DragKind, HomeView, NamespaceIntent, PendingExtensionDecision,
     PendingExtensionOffer, PermissionResponseTarget, PreviewSelection, RowClick, RowClickTarget,
@@ -3480,25 +3480,27 @@ impl HomeView {
                                 session_id,
                                 snapshot,
                             } => {
-                                let Some(instance) = self.get_instance(&session_id) else {
+                                if self.get_instance(&session_id).is_none() {
                                     self.info_dialog = Some(InfoDialog::new(
                                         "Response Not Sent",
                                         "The session is no longer available. The response was not sent.",
                                     ));
                                     return None;
-                                };
-                                let response = aoe_plugin_api::agent_integration::AgentIntegrationResponse::Approval {
-                                    choice: match choice {
-                                        crate::tui::dialogs::PermissionResponseChoice::Allow => aoe_plugin_api::agent_integration::IntegrationApprovalChoice::Allow,
-                                        crate::tui::dialogs::PermissionResponseChoice::AllowAlways => aoe_plugin_api::agent_integration::IntegrationApprovalChoice::AllowAlways,
-                                        crate::tui::dialogs::PermissionResponseChoice::Deny => aoe_plugin_api::agent_integration::IntegrationApprovalChoice::Deny,
-                                    },
-                                };
-                                if let Err(error) = crate::plugin::agent_integration::respond(
-                                    instance, &snapshot, response,
-                                ) {
-                                    self.info_dialog = Some(reply_error_dialog(&error));
                                 }
+                                let Some(prompt) = snapshot.prompt.as_ref() else {
+                                    self.info_dialog = Some(InfoDialog::new(
+                                        "Response Not Sent",
+                                        "The provider no longer has a pending prompt. The response was not sent.",
+                                    ));
+                                    return None;
+                                };
+                                // The Daemon owns the reply: it publishes this prompt under a
+                                // nonce and writes the plugin's reply file itself, so the
+                                // snapshot only had to draw the dialog.
+                                let nonce = crate::plugin::agent_integration::prompt_nonce(
+                                    &snapshot, prompt,
+                                );
+                                self.resolve_structured_approval(session_id, nonce, choice);
                             }
                         }
                     }
@@ -4173,7 +4175,8 @@ impl HomeView {
 
     /// Whether the session `id` can be forked, so the context menu shows "Fork session"
     /// only when the palette action would succeed: a structured parent needs an agent
-    /// advertising the ACP fork capability, a terminal parent a forkable terminal agent.
+    /// advertising the ACP fork capability, which in a sandbox must also name its conversation
+    /// file, and a terminal parent a forkable terminal agent.
     /// The captured-conversation precondition is deliberately not checked, so the row
     /// still shows for a not-yet-started session and the action explains "nothing to fork
     /// yet", as other rows do.
@@ -4187,7 +4190,14 @@ impl HomeView {
                 inst.repo_config_path(),
                 &inst.tool,
                 inst.agent_name.as_deref(),
-            )
+            ) && (!inst.is_sandboxed()
+                || crate::session::fork::sandbox_fork_refusal_in(
+                    &inst.source_profile,
+                    inst.repo_config_path(),
+                    &inst.tool,
+                    inst.agent_name.as_deref(),
+                )
+                .is_none())
         } else {
             let sandboxed = inst.is_sandboxed();
             inst.fork_parent_ref().ok().flatten().is_some_and(|parent| {
@@ -4400,6 +4410,16 @@ impl HomeView {
         let parent_acp_session_id = parent.acp_session_id.clone();
         let parent_profile = parent.effective_profile();
         let parent_sandboxed = parent.is_sandboxed();
+        let sandbox_refusal = (parent_is_structured && parent_sandboxed)
+            .then(|| {
+                crate::session::fork::sandbox_fork_refusal_in(
+                    &parent.source_profile,
+                    parent.repo_config_path(),
+                    &tool,
+                    parent.agent_name.as_deref(),
+                )
+            })
+            .flatten();
 
         let seed = if parent_is_structured {
             // A structured parent forks via the ACP `session/fork` handshake rather than
@@ -4419,6 +4439,10 @@ impl HomeView {
                     ));
                 return;
             }
+            if let Some(reason) = sandbox_refusal {
+                self.info_dialog = Some(InfoDialog::new("Fork not supported", reason));
+                return;
+            }
             // Kept local to the structured path: an ACP parent never reaches
             // `terminal_fork_seed`, so no `ForkDenied` describes it. Named as
             // ACP so it cannot read as the terminal preallocated refusal.
@@ -4431,6 +4455,7 @@ impl HomeView {
             };
             crate::session::ForkSeed::Structured {
                 parent_acp_session_id: acp_id,
+                source_store: None,
             }
         } else {
             let child_id = crate::session::capture::generate_session_uuid();
@@ -4494,6 +4519,9 @@ impl HomeView {
         // than the configured default; otherwise a Codex parent would land on claude.
         dialog.set_tool(&tool);
         dialog.set_fork_from(seed);
+        if parent_is_structured && parent_sandboxed {
+            dialog.keep_fork_sandboxed();
+        }
         dialog.focus_title();
         self.new_dialog = Some(dialog);
     }
@@ -4951,6 +4979,9 @@ impl HomeView {
         crate::tui::telemetry::report_feature_use(
             crate::telemetry::feature_use::FeatureUse::CommandPalette,
         );
+        // Preserve the session selected when the palette opened so a later feed
+        // update cannot retarget a plugin command.
+        self.command_palette_target_session = self.selected_session.clone();
         let mut entries: Vec<PaletteCommand> = builtin_commands(self.strict_hotkeys);
 
         // Quit lives in the registry but is excluded from `builtin_commands` (no palette
@@ -4968,6 +4999,21 @@ impl HomeView {
         if !self.sandbox_login_listed() {
             let login = bindings::palette_id(ActionId::SandboxLogin);
             entries.retain(|entry| entry.id != login);
+        }
+
+        if self.home_terminal().is_some() {
+            let command = PaletteCommand {
+                id: "home-terminal",
+                title: "Terminal: a shell on this computer".to_string(),
+                group: PaletteGroup::Actions,
+                keywords: vec!["shell", "home", "host"],
+                hotkey: String::new(),
+                payload: PaletteAction::OpenHomeTerminal,
+            };
+            // Equal matches keep this order, so "terminal" finds it before the paired one.
+            let paired = bindings::palette_id(ActionId::AttachTerminal);
+            let at = entries.iter().position(|entry| entry.id == paired);
+            entries.insert(at.unwrap_or(entries.len()), command);
         }
 
         // Dynamic session/group entries, one per flat_items row, so the user can
@@ -5074,6 +5120,49 @@ impl HomeView {
             });
         }
 
+        // Same-title plugin commands (from different plugins, or with different
+        // dot-joined qualified ids) are indistinguishable unless their identifier
+        // is shown. Count titles first so only ambiguous ones get disambiguated.
+        let title_counts: std::collections::HashMap<&str, usize> = self
+            .plugin_ui
+            .commands
+            .iter()
+            .filter(|command| command.action.is_none())
+            .fold(std::collections::HashMap::new(), |mut acc, command| {
+                *acc.entry(command.title.as_str()).or_insert(0) += 1;
+                acc
+            });
+
+        for command in &self.plugin_ui.commands {
+            if command.action.is_some() {
+                continue;
+            }
+            let title = match (
+                command.title.is_empty(),
+                title_counts
+                    .get(command.title.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1,
+            ) {
+                (true, _) => command.fqid.clone(),
+                (false, true) => format!("{} ({})", command.title, command.fqid),
+                (false, false) => command.title.clone(),
+            };
+            entries.push(PaletteCommand {
+                id: "plugin-command",
+                title,
+                group: PaletteGroup::Actions,
+                keywords: vec!["plugin"],
+                // Home cannot execute plugin keybinds yet, so do not advertise
+                // them as TUI hotkeys.
+                hotkey: String::new(),
+                payload: PaletteAction::PluginCommand {
+                    fqid: command.fqid.clone(),
+                },
+            });
+        }
+
         if self.web_dashboard_link().is_some() {
             entries.push(PaletteCommand {
                 id: "open-web-dashboard",
@@ -5156,8 +5245,62 @@ impl HomeView {
                 self.open_web_dashboard();
                 None
             }
+            PaletteAction::OpenHomeTerminal => {
+                self.open_home_terminal();
+                None
+            }
+            PaletteAction::PluginCommand { fqid, .. } => self.run_plugin_command(&fqid),
             PaletteAction::Cheat(message) => Some(Action::SetTransientStatus(message)),
         }
+    }
+
+    fn run_plugin_command(&mut self, fqid: &str) -> Option<Action> {
+        // Preserve the session captured when the palette opened. A later feed
+        // update may have moved the selection, in which case running against the
+        // new row would retarget the command; refuse instead.
+        if self.selected_session != self.command_palette_target_session {
+            self.info_dialog = Some(InfoDialog::new(
+                "Session Changed",
+                "The selected session changed while the command palette was open. Reopen the palette and run the command again.",
+            ));
+            return None;
+        }
+        let Some(session_id) = self.command_palette_target_session.clone() else {
+            self.info_dialog = Some(InfoDialog::new(
+                "Select a session first",
+                "Plugin commands run in the selected session. Select a session, then run the command again.",
+            ));
+            return None;
+        };
+        // Reject an ambiguous or stale command id: the command must still be
+        // owned by exactly one active plugin contribution.
+        let owners = self
+            .plugin_ui
+            .commands
+            .iter()
+            .filter(|command| command.fqid == fqid)
+            .count();
+        if owners != 1 {
+            self.flash_status("That plugin command is no longer available");
+            return None;
+        }
+        if self
+            .get_instance(&session_id)
+            .is_some_and(|inst| inst.is_trashed())
+        {
+            self.flash_status("Plugin commands cannot run in a trashed session");
+            return None;
+        }
+        match self.plugin_ui.invoke_command(fqid, &session_id) {
+            Ok(()) => {}
+            Err(crate::acp::client::HttpError::PluginJobActive) => {
+                self.flash_status("A plugin command is still running");
+            }
+            Err(error) => {
+                self.flash_status(format!("command failed: {error}"));
+            }
+        }
+        None
     }
 
     pub(super) fn jump_to_session_id(&mut self, id: &str) {
@@ -5319,6 +5462,7 @@ impl HomeView {
         if self.selected_is_trashed() || left_live_page {
             self.exit_live_send_if_active();
         }
+        self.sync_home_terminal_kept();
     }
 
     /// Put the cursor back on `selected_session` after a `flat_items` rebuild. Mode flips
@@ -6037,9 +6181,15 @@ impl HomeView {
                 }
             }
             if let super::Item::PluginPage { page, .. } = &self.flat_items[idx] {
-                let approved = page.state != TerminalPageState::NeedsApproval;
+                let menu = if page.is_home_terminal() {
+                    ContextMenuDialog::for_home_terminal(anchor)
+                } else {
+                    let approved = page.state != TerminalPageState::NeedsApproval;
+                    ContextMenuDialog::for_plugin_page(anchor, approved)
+                };
+                self.unfocus_suggestions();
                 self.exit_live_send_if_active();
-                self.context_menu = Some(ContextMenuDialog::for_plugin_page(anchor, approved));
+                self.context_menu = Some(menu);
                 return true;
             }
             // The Suggested row has no session or group actions to offer.
@@ -7745,7 +7895,7 @@ impl HomeView {
             let is_live = |item: &Item| matches!(item, Item::PluginPage { page, .. } if PageKey::of(page) == *live);
             !self.flat_items.iter().any(is_live)
         });
-        let page_message = page_gone.then_some("Live mode ended: the plugin page is gone");
+        let page_message = page_gone.then_some("Live mode ended: its row is gone");
         let Some(message) = page_message.or_else(|| {
             instance.and_then(|inst| {
                 if self.hidden_by_filter(inst) {
@@ -7870,8 +8020,8 @@ impl HomeView {
                 && crate::tmux::probe_session_existence(&state.tmux_name)
                     == crate::tmux::SessionExistence::Absent
         };
-        if matches!(state.target, live_send::LiveSendTarget::Page(_)) {
-            return pane_gone().then_some(PAGE_ENDED);
+        if let live_send::LiveSendTarget::Page(key) = &state.target {
+            return pane_gone().then_some(key.ended());
         }
         let instance = self.get_instance(state.session_id.as_deref()?);
         if let Some(reason) = Self::live_send_projection_drift_reason(instance, state) {
@@ -7954,8 +8104,8 @@ impl HomeView {
             self.teardown_live_send();
             self.info_dialog = Some(InfoDialog::new(
                 "Live mode ended",
-                if matches!(state.target, live_send::LiveSendTarget::Page(_)) {
-                    PAGE_ENDED
+                if let live_send::LiveSendTarget::Page(key) = &state.target {
+                    key.ended()
                 } else if shell_took_over {
                     "The agent is gone. Its pane now runs a shell."
                 } else {
@@ -8054,13 +8204,24 @@ impl HomeView {
                 return;
             }
             self.session_dialog_target = self.selected_dialog_target();
-            self.permission_response_dialog =
-                Some(crate::tui::dialogs::PermissionResponseDialog::structured(
+            let dialog = match (approval.retry, approval.accepted_decision.as_deref()) {
+                (true, Some(accepted)) => {
+                    crate::tui::dialogs::PermissionResponseDialog::structured_retry(
+                        &title,
+                        &approval.tool_name,
+                        &approval.target,
+                        approval.destructive,
+                        accepted,
+                    )
+                }
+                _ => crate::tui::dialogs::PermissionResponseDialog::structured(
                     &title,
                     &approval.tool_name,
                     &approval.target,
                     approval.destructive,
-                ));
+                ),
+            };
+            self.permission_response_dialog = Some(dialog);
             self.pending_permission_response = Some(PermissionResponseTarget::Structured {
                 session_id: id,
                 nonce: approval.nonce,
@@ -8077,24 +8238,42 @@ impl HomeView {
                 return;
             };
             if let Some(prompt) = snapshot.prompt.clone() {
+                let expected_nonce =
+                    crate::plugin::agent_integration::prompt_nonce(&snapshot, &prompt);
                 match prompt {
                     aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Approval {
                         title: prompt_title,
                         allow_always,
                         ..
                     } => {
+                        let retry = self
+                            .integration_pending_approvals
+                            .get(&id)
+                            .and_then(|approvals| approvals.first())
+                            .filter(|approval| approval.nonce == expected_nonce && approval.retry)
+                            .and_then(|approval| approval.accepted_decision.as_deref());
                         self.pending_permission_response =
                             Some(PermissionResponseTarget::Integration {
                                 session_id: id,
                                 snapshot,
                             });
-                        self.permission_response_dialog = Some(
-                            crate::tui::dialogs::PermissionResponseDialog::integration(
-                                &title,
-                                &prompt_title,
-                                allow_always,
-                            ),
-                        );
+                        let dialog = match retry {
+                            Some(accepted) => {
+                                crate::tui::dialogs::PermissionResponseDialog::integration_retry(
+                                    &title,
+                                    &prompt_title,
+                                    accepted,
+                                )
+                            }
+                            None => {
+                                crate::tui::dialogs::PermissionResponseDialog::integration(
+                                    &title,
+                                    &prompt_title,
+                                    allow_always,
+                                )
+                            }
+                        };
+                        self.permission_response_dialog = Some(dialog);
                     }
                     prompt @ aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Question {
                         ..
@@ -8118,7 +8297,7 @@ impl HomeView {
             return;
         }
 
-        if let Some(agent) = inst.declared_agent() {
+        if let Some(agent) = inst.reply_declaration() {
             if let Some(dialog) = agent
                 .with_definition(|definition| {
                     definition.permission_response.map(|response| {
@@ -8139,13 +8318,18 @@ impl HomeView {
                 return;
             }
         }
+        if inst.reply_config_unreadable() {
+            self.info_dialog = Some(InfoDialog::new(
+                "Respond Failed",
+                super::send::UNREADABLE_REPLY_CONFIG,
+            ));
+            return;
+        }
         // A declared pane never takes the native keys of the agent it replaced.
-        let definition = if inst.declared_agent().is_some() {
-            crate::agents::get_agent(&tool)
-        } else {
-            crate::agents::execution_definition(&tool, &inst.command)
-        };
-        let Some(response) = definition.and_then(|a| a.permission_response) else {
+        let Some(response) = inst
+            .quick_response_agent()
+            .and_then(|a| a.permission_response)
+        else {
             self.info_dialog = Some(InfoDialog::new(
                 "Not Supported",
                 &format!("{} doesn't support quick permission responses yet.", tool),

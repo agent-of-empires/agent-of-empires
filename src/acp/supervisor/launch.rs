@@ -8,7 +8,8 @@ use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, info, warn};
 
 use super::agents::{
-    apply_agent_command_override, launch_keys, log_wrapper_substitution, wrapper_substitution_for,
+    launch_keys, log_wrapper_substitution, prepare_agent_command, resolve_agent_spec,
+    wrapper_substitution_for,
 };
 use super::publish::collect_resumable_background_agent_launches;
 use super::{
@@ -20,6 +21,7 @@ use crate::acp::acp_client::{AcpClient, AcpError, ProxyFailurePolicy, SpawnConfi
 use crate::acp::agent_policy::AgentPolicy;
 use crate::acp::agent_registry::SpawnSpec;
 use crate::acp::mcp_config::PluginCredentials;
+use crate::acp::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
 use crate::acp::runner_lifecycle::{
     AdmitError, InstallError, Lease, LifecycleTable, ProcessControl, RunnerIdentity,
 };
@@ -253,13 +255,6 @@ impl<S: BroadcastSink> Supervisor<S> {
         }))
     }
 
-    async fn adapter_to_install(&self, config: &SpawnConfig) -> Option<&'static str> {
-        if !self.installs_adapters {
-            return None;
-        }
-        crate::acp::acp_client::adapter_needing_setup(config).await
-    }
-
     /// Spawn body, run under the reservation from `begin_resume`.
     pub async fn spawn_inner(
         &self,
@@ -309,66 +304,53 @@ impl<S: BroadcastSink> Supervisor<S> {
                 Ok(guard) => guard,
                 Err(()) => return Err(self.cancelled_spawn(&lease).await),
             };
-        let (mut config, context_reset, mcp_notices, resolved) = match await_resume_to_completion(
+        let (mut config, context_reset, mcp_notices, mut resolved) =
+            match await_resume_to_completion(
+                reservation.cancellation(),
+                self.spawn_config(&req, lease.epoch()),
+            )
+            .await
+            {
+                Ok(Ok(config)) => config,
+                Ok(Err(error)) => return Err(error),
+                Err(()) => {
+                    drop(warmup_guard);
+                    return Err(self.cancelled_spawn(&lease).await);
+                }
+            };
+        let publish = |event: &Event| {
+            self.publish_next(session_id, event);
+        };
+        let installer = self.adapter_installer.as_ref();
+        // A launch runs one definition: a change re-prepares it from the current one, once
+        // after a start, and once within each setup, which starts nothing.
+        let mut readmission = Readmission::new(req.source_profile.clone(), req.proxy.clone());
+        let setup = set_up_current(
+            installer,
+            &mut config,
             reservation.cancellation(),
-            self.spawn_config(&req, lease.epoch()),
+            publish,
+            &mut readmission,
         )
-        .await
-        {
-            Ok(Ok(config)) => config,
-            Ok(Err(error)) => return Err(error),
-            Err(()) => {
+        .await;
+        let setup = match setup {
+            Ok(setup) => setup,
+            Err(error) => {
                 drop(warmup_guard);
-                return Err(self.cancelled_spawn(&lease).await);
+                return Err(self.refused_readmission(&lease, error).await);
             }
         };
-        if let Some(adapter) = self.adapter_to_install(&config).await {
-            if reservation.cancellation().is_cancelled() {
-                drop(warmup_guard);
-                return Err(self.cancelled_spawn(&lease).await);
-            }
-            // A missing agent CLI fails the start anyway, so check it before downloading.
-            if let Err(error) = crate::acp::acp_client::inject_agent_cli_env(&mut config) {
+        match setup {
+            AdapterSetup::Ready => {}
+            AdapterSetup::Failed(error) => {
                 publish_rejection(&error, |event| {
                     self.publish_next(session_id, &event);
                 });
                 return Err(SupervisorError::Acp(error));
             }
-            let connector = crate::acp::adapters::connector_label(adapter);
-            let notice = |severity: &str, title: String| Event::SessionNotice {
-                severity: severity.into(),
-                title,
-                description: None,
-                key: Some(crate::acp::state::ADAPTER_SETUP_NOTICE_KEY.into()),
-            };
-            self.publish_next(
-                session_id,
-                &notice("info", format!("Installing {connector}…")),
-            );
-            // Dropping the install on Stop is safe: the blocking npm run finishes on its own
-            // timeout, and the install lock serializes whatever starts next.
-            let install = crate::acp::acp_client::install_pinned_adapter(adapter);
-            match await_resume(reservation.cancellation(), install).await {
-                Ok(Ok(())) => {
-                    self.publish_next(
-                        session_id,
-                        &notice("info", format!("Installed {connector}.")),
-                    );
-                }
-                Ok(Err(error)) => {
-                    let failed = notice("error", format!("Couldn't install {connector}."));
-                    self.publish_next(session_id, &failed);
-                    publish_rejection(&error, |event| {
-                        self.publish_next(session_id, &event);
-                    });
-                    return Err(SupervisorError::Acp(error));
-                }
-                Err(()) => {
-                    let stopped = notice("info", format!("Stopped installing {connector}."));
-                    self.publish_next(session_id, &stopped);
-                    drop(warmup_guard);
-                    return Err(self.cancelled_spawn(&lease).await);
-                }
+            AdapterSetup::Cancelled => {
+                drop(warmup_guard);
+                return Err(self.cancelled_spawn(&lease).await);
             }
         }
         if !config.uses_native_prime() {
@@ -408,27 +390,102 @@ impl<S: BroadcastSink> Supervisor<S> {
         // Retain its result so retirement can still delete adapter-side state.
         let mut launched =
             (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
+        let mut restarted = false;
+        if definition_changed(&launched) {
+            restarted = true;
+            let relaunched = match readmission.redefine(&mut config).await {
+                Ok(()) => {
+                    set_up_and_launch(
+                        &self.launcher,
+                        installer,
+                        &mut config,
+                        session_id,
+                        reservation.cancellation(),
+                        publish,
+                        &mut readmission,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            launched = match relaunched {
+                Ok(launched) => launched,
+                Err(error) => {
+                    drop(warmup_guard);
+                    return Err(self.refused_readmission(&lease, error).await);
+                }
+            };
+        }
         let mut degraded = None;
-        if let Err(err) = &launched {
-            if let Some(name) = neutral_boot_fallback(
-                &self.lifecycle,
-                &*self.process_control,
-                &lease,
-                &config,
-                err,
-            )
-            .await
-            {
-                config.proxy = None;
-                config.degraded = Some(name.clone());
-                // The adapter runs without the plugin's proxy, so it runs core's fields.
-                config.execution = Some(crate::acp::agent_profiles::Execution {
-                    own_command: resolved.execution.own_command,
-                    ..resolved.profile.execution.clone()
-                });
-                degraded = Some(name);
-                launched =
-                    (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
+        let (retry, moves) = (!restarted, readmission.moves);
+        let fallback = fall_back_after_failure(
+            &self.lifecycle,
+            &*self.process_control,
+            &self.launcher,
+            installer,
+            &mut config,
+            &mut launched,
+            retry.then_some(&mut readmission),
+            reservation.cancellation(),
+            publish,
+        )
+        .await;
+        let fallback = match fallback {
+            Ok(fallback) => fallback,
+            Err(error) => {
+                drop(warmup_guard);
+                return Err(self.refused_readmission(&lease, error).await);
+            }
+        };
+        restarted |= readmission.moves > moves;
+        if let Some(current) = readmission.current.take() {
+            resolved = current;
+        }
+        if let Some(name) = fallback {
+            degraded = Some(name.clone());
+            readmission.neutral = Some((name.clone(), None));
+            let mut booted = match boot_neutral(&mut config, &name) {
+                Ok(()) => {
+                    config.execution = Some(core_execution_of(&resolved));
+                    set_up_and_launch(
+                        &self.launcher,
+                        installer,
+                        &mut config,
+                        session_id,
+                        reservation.cancellation(),
+                        publish,
+                        &mut readmission,
+                    )
+                    .await
+                }
+                Err(error) => Err(SupervisorError::Acp(error)),
+            };
+            if matches!(&booted, Ok(launched) if !restarted && definition_changed(launched)) {
+                booted = match readmission.redefine(&mut config).await {
+                    Ok(()) => {
+                        set_up_and_launch(
+                            &self.launcher,
+                            installer,
+                            &mut config,
+                            session_id,
+                            reservation.cancellation(),
+                            publish,
+                            &mut readmission,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+            }
+            launched = match booted {
+                Ok(launched) => launched,
+                Err(error) => {
+                    drop(warmup_guard);
+                    return Err(self.refused_readmission(&lease, error).await);
+                }
+            };
+            if let Some(current) = readmission.current.take() {
+                resolved = current;
             }
         }
         let mut client = match launched {
@@ -560,6 +617,34 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
+    /// The failed-launch tail for a re-admission that refuses: a stop that landed
+    /// owns the outcome, otherwise the refusal is published before the reap.
+    #[track_caller]
+    fn refused_readmission<'a>(
+        &'a self,
+        lease: &'a Lease,
+        error: SupervisorError,
+    ) -> impl std::future::Future<Output = SupervisorError> + 'a {
+        let site = std::panic::Location::caller();
+        async move {
+            let session_id = lease.session_id();
+            let cancelled = lock_recover(&self.lifecycle)
+                .cancel_requested(lease)
+                .is_some();
+            if cancelled {
+                self.reap_failed_launch(lease).await;
+                return SupervisorError::spawn_cancelled_at(session_id, site);
+            }
+            if let SupervisorError::Acp(err) = &error {
+                publish_rejection(err, |event| {
+                    self.publish_next(session_id, &event);
+                });
+            }
+            self.reap_failed_launch(lease).await;
+            error
+        }
+    }
+
     /// Serializes an agent's spawns until its first one finishes.
     async fn warmup_guard(&self, agent: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         if lock_recover(&self.warmed_up_agents).contains(agent) {
@@ -585,51 +670,34 @@ impl<S: BroadcastSink> Supervisor<S> {
         ),
         SupervisorError,
     > {
-        let profile = req.source_profile.clone().unwrap_or_default();
-        let config_path = req.config_path.clone();
-        let (resolved_cfg, policy) = tokio::task::spawn_blocking(move || {
-            (
-                resolve_config_with_repo_or_warn(&profile, &config_path),
-                AgentPolicy::load(),
-            )
-        })
-        .await
-        .map_err(|e| {
-            SupervisorError::InvalidAgentCommand(format!("config load task failed: {e}"))
-        })?;
-        let registry = self.registry_snapshot().await;
-        let SpawnSpec {
-            mut spec,
-            from_registry: spec_from_registry,
-            proxy: registry_proxy,
-        } = self.resolve_agent_spec(&registry, &req.agent, &resolved_cfg.session, &policy)?;
-        if let Some(ovr) = &req.agent_command_override {
-            apply_agent_command_override(&req.agent, spec_from_registry, ovr, &mut spec)?;
-        }
-        let proxy = req.proxy.clone().or(registry_proxy);
-        // Resolved here, before the worker is installed, so no await sits between the install
-        // and `set_mode`, and pinned on the worker for its prompts.
-        let resolved = crate::acp::agent_profiles::resolve_session(
-            &registry,
-            &resolved_cfg.session,
+        let sandboxed = req.sandbox_info.as_ref().is_some_and(|info| info.enabled);
+        tokio::task::spawn_blocking(move || crate::session::config::enforce_sandbox(sandboxed))
+            .await
+            .map_err(|e| {
+                SupervisorError::InvalidAgentCommand(format!("sandbox check task failed: {e}"))
+            })?
+            .map_err(|error| admission_error(error, &req.session_id))?;
+        let (
+            resolved_cfg,
+            LaunchDefinition {
+                spec,
+                proxy,
+                command_override,
+                resolved,
+                wrapper_substitution,
+                admitted,
+            },
+        ) = launch_definition(
             &req.agent,
-        );
-        let wrapper_substitution = wrapper_substitution_for(
-            &registry,
             &req.tool,
-            &req.agent,
-            spec_from_registry,
-            &resolved_cfg.session.agent_detect_as,
-        );
+            req.source_profile.clone(),
+            req.config_path.clone(),
+            req.agent_command_override.as_ref(),
+            req.proxy.clone(),
+        )
+        .await?;
         if let Some((wrapper, base)) = &wrapper_substitution {
             log_wrapper_substitution(&req.session_id, &req.tool, wrapper, base);
-        }
-        if spec.command.contains("${aoe_data_dir}") {
-            if let Ok(data_dir) = crate::session::get_app_dir() {
-                spec.command = spec
-                    .command
-                    .replace("${aoe_data_dir}", &data_dir.to_string_lossy());
-            }
         }
 
         let acp_defaults = resolved_cfg.acp.acp_defaults_for(&req.agent);
@@ -743,6 +811,30 @@ impl<S: BroadcastSink> Supervisor<S> {
                         "sandbox context handoff: {error}"
                     )))
                 })?;
+                if let (Some((source_store, child)), Some(parent)) =
+                    (context.fork_copy, context.fork_from.clone())
+                {
+                    tokio::task::spawn_blocking(move || {
+                        crate::session::conversation_carry::copy_fork_conversation(
+                            &source_store,
+                            &child,
+                            &parent,
+                        )
+                    })
+                    .await
+                    .map_err(|error| {
+                        SupervisorError::Acp(AcpError::Spawn(format!("fork copy task: {error}")))
+                    })?
+                    .map_err(|error| {
+                        tracing::warn!(
+                            target: "acp.supervisor",
+                            session = %req.session_id,
+                            error = %format_args!("{error:#}"),
+                            "could not copy the forked conversation"
+                        );
+                        SupervisorError::Acp(AcpError::Spawn(error.to_string()))
+                    })?;
+                }
                 let reset_profile = context.profile.clone();
                 let reset = context
                     .notice
@@ -799,8 +891,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                 artifact_dir: crate::session::artifacts::session_artifact_dir(&req.session_id).ok(),
                 adapter_compat: proxy.as_ref().and_then(|proxy| proxy.adapter.clone()),
                 proxy,
+                command_override,
                 degraded: None,
                 execution: Some(resolved.execution.clone()),
+                admitted,
                 wrapper_substitution,
                 generation,
                 claude_store_pin,
@@ -951,7 +1045,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// and release the scope it created, while the lease still holds the
     /// session. A first launch has no previous runner to keep. Under a pending
     /// stop the scope is released even when no runner of this generation exists.
-    async fn reap_failed_launch(&self, lease: &Lease) {
+    pub async fn reap_failed_launch(&self, lease: &Lease) {
         if lease.is_borrowed_attach() {
             return;
         }
@@ -1095,7 +1189,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             true,
         )
         .await?;
-        admit_durable_launch(admission.as_ref(), &session_id).await?;
+        admit_durable_attach(admission.as_ref(), &session_id).await?;
         reservation.lease().set_admission(admission.clone());
         let identity = RunnerIdentity::from_record(&record);
 
@@ -1241,7 +1335,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             .lease()
             .retirement()
             .record_client(&client, false);
-        if let Err(refused) = admit_durable_launch(admission.as_ref(), &session_id).await {
+        if let Err(refused) = admit_durable_attach(admission.as_ref(), &session_id).await {
             let lease = reservation.lease().clone();
             super::teardown::retire_client(&self.lifecycle, &lease, &client, Some(identity)).await;
             drop(client);
@@ -1286,6 +1380,7 @@ fn is_proxy_failure(err: &AcpError) -> bool {
             matches!(error.detail, StartupErrorDetail::InvalidProxyHello { .. })
         }
         AcpError::Spawn(_)
+        | AcpError::AuthRequired(_)
         | AcpError::Transport(_)
         | AcpError::Protocol(_)
         | AcpError::AgentExited => true,
@@ -1305,26 +1400,20 @@ pub(super) fn blames_adapter_binary(err: &AcpError) -> bool {
 
 /// Retire a `neutral_boot` proxy's failed runner so the launch can run once more without
 /// it. `Some` names the dropped proxy; `None` leaves the failure to the ordinary path.
-pub(super) async fn neutral_boot_fallback(
+async fn neutral_boot_fallback(
     lifecycle: &std::sync::Mutex<LifecycleTable>,
     process_control: &dyn ProcessControl,
     lease: &Lease,
     config: &SpawnConfig,
     err: &AcpError,
 ) -> Option<String> {
-    let proxy = config
-        .proxy
-        .as_ref()
-        .filter(|proxy| proxy.failure_policy == ProxyFailurePolicy::NeutralBoot)?;
-    if !is_proxy_failure(err) || lock_recover(lifecycle).cancel_requested(lease).is_some() {
-        return None;
-    }
+    let proxy = neutral_boot_proxy(lifecycle, lease, config, err)?;
     warn!(
         target: "acp.supervisor",
         session = %lease.session_id(),
         plugin = %proxy.plugin_id,
         error = %err,
-        "plugin proxy failed before a valid hello; relaunching without it"
+        "plugin proxy failed before a valid hello; relaunching"
     );
     let settled = super::teardown::tear_down_lease(process_control, lease, false).await;
     if settled != crate::acp::runner_lifecycle::Settlement::Proven {
@@ -1332,6 +1421,407 @@ pub(super) async fn neutral_boot_fallback(
     }
     lease.release_torn_down_runner();
     Some(proxy.display_name.clone())
+}
+
+/// The `neutral_boot` proxy whose failure `err` a launch may run once more without.
+fn neutral_boot_proxy<'a>(
+    lifecycle: &std::sync::Mutex<LifecycleTable>,
+    lease: &Lease,
+    config: &'a SpawnConfig,
+    err: &AcpError,
+) -> Option<&'a crate::acp::acp_client::ProxySpec> {
+    let proxy = config
+        .proxy
+        .as_ref()
+        .filter(|proxy| proxy.failure_policy == ProxyFailurePolicy::NeutralBoot)?;
+    (is_proxy_failure(err) && lock_recover(lifecycle).cancel_requested(lease).is_none())
+        .then_some(proxy)
+}
+
+/// After `launched` failed, give a newer declaration of its plugin row, which `readmission`
+/// moves `config` to, one start of its own before a neutral boot. `Some` names the proxy to
+/// boot neutral without; `None` leaves `launched` as the outcome. `Err` is a refusal.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn fall_back_after_failure(
+    lifecycle: &std::sync::Mutex<LifecycleTable>,
+    process_control: &dyn ProcessControl,
+    launcher: &super::Launcher,
+    installer: Option<&super::AdapterInstaller>,
+    config: &mut SpawnConfig,
+    launched: &mut Result<AcpClient, AcpError>,
+    readmission: Option<&mut Readmission>,
+    cancellation: &CancellationToken,
+    publish: impl FnMut(&Event),
+) -> Result<Option<String>, SupervisorError> {
+    let Some(lease) = config.launch_lease.clone() else {
+        return Ok(None);
+    };
+    let Err(err) = &*launched else {
+        return Ok(None);
+    };
+    let Some(name) = neutral_boot_fallback(lifecycle, process_control, &lease, config, err).await
+    else {
+        return Ok(None);
+    };
+    let replaced = crate::acp::acp_client::check_admitted_plugin_adapter(config).is_err();
+    let Some(readmission) = readmission.filter(|_| replaced) else {
+        return Ok(Some(name));
+    };
+    readmission.redefine(config).await?;
+    match set_up_current(installer, config, cancellation, publish, readmission).await? {
+        AdapterSetup::Ready => {}
+        // A setup that fails starts nothing, so the earlier proxy failure decides. Only a
+        // takeover boots another adapter; any other neutral boot would repeat this setup.
+        AdapterSetup::Failed(error) => {
+            let proxy = neutral_boot_proxy(lifecycle, &lease, config, err);
+            let name = proxy
+                .filter(|proxy| proxy.bundled.is_some())
+                .map(|proxy| proxy.display_name.clone());
+            *launched = Err(error);
+            return Ok(name);
+        }
+        AdapterSetup::Cancelled => {
+            *launched = Err(AdapterSetup::cancelled());
+            return Ok(None);
+        }
+    }
+    *launched = launcher(config.clone(), AcpSessionId(lease.session_id().to_string())).await;
+    let Err(err) = &*launched else {
+        return Ok(None);
+    };
+    Ok(neutral_boot_fallback(lifecycle, process_control, &lease, config, err).await)
+}
+
+/// The part of a launch the registry decides, from one snapshot, with the config it read.
+async fn launch_definition(
+    agent: &str,
+    tool: &str,
+    source_profile: Option<String>,
+    config_path: PathBuf,
+    command_override: Option<&super::AgentCommandOverride>,
+    proxy: Option<crate::acp::acp_client::ProxySpec>,
+) -> Result<(crate::session::Config, LaunchDefinition), SupervisorError> {
+    let profile = source_profile.unwrap_or_default();
+    let (resolved_cfg, policy) = tokio::task::spawn_blocking(move || {
+        (
+            resolve_config_with_repo_or_warn(&profile, &config_path),
+            AgentPolicy::load(),
+        )
+    })
+    .await
+    .map_err(|e| SupervisorError::InvalidAgentCommand(format!("config load task failed: {e}")))?;
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    let SpawnSpec {
+        mut spec,
+        from_registry: spec_from_registry,
+        proxy: registry_proxy,
+    } = resolve_agent_spec(&registry, agent, &resolved_cfg.session, &policy)?;
+    prepare_agent_command(agent, spec_from_registry, command_override, &mut spec)?;
+    // Resolved here, before the worker is installed, so no await sits between the install
+    // and `set_mode`, and pinned on the worker for its prompts.
+    let resolved =
+        crate::acp::agent_profiles::resolve_session(&registry, &resolved_cfg.session, agent);
+    let wrapper_substitution = wrapper_substitution_for(
+        &registry,
+        tool,
+        agent,
+        spec_from_registry,
+        &resolved_cfg.session.agent_detect_as,
+    );
+    let admitted = registry
+        .launched_row(agent, &resolved_cfg.session)
+        .filter(|row| row.source != AcpAgentSource::Builtin)
+        .map(|row| Box::new(row.clone()));
+    let definition = LaunchDefinition {
+        spec,
+        proxy: proxy.or(registry_proxy),
+        command_override: command_override.cloned().filter(|_| spec_from_registry),
+        resolved,
+        wrapper_substitution,
+        admitted,
+    };
+    Ok((resolved_cfg, definition))
+}
+
+/// Move a launch whose plugin row changed to the current one, prepared in full like a first
+/// launch from `source_profile` and the request's `proxy`, with the model pins of the config
+/// read now; a proxy a neutral boot dropped comes back with it. The environment and MCP servers
+/// read no row but follow the wrapper substitution, so a change of it refuses instead, and so
+/// does a launch the admitting plugin's row no longer serves.
+pub(super) async fn redefine(
+    config: &mut SpawnConfig,
+    source_profile: Option<String>,
+    proxy: Option<crate::acp::acp_client::ProxySpec>,
+) -> Result<crate::acp::agent_profiles::SessionProfile, SupervisorError> {
+    let (resolved_cfg, current) = launch_definition(
+        &config.agent_key,
+        &config.tool,
+        source_profile,
+        config.config_path.clone(),
+        config.command_override.as_ref(),
+        proxy,
+    )
+    .await?;
+    let admitted = config.admitted.as_deref();
+    let same_row = match (admitted, current.admitted.as_deref()) {
+        (Some(admitted), Some(row)) => row.same_plugin_row(admitted),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same_row || current.wrapper_substitution != config.wrapper_substitution {
+        return Err(SupervisorError::Acp(definition_changed_error(admitted)));
+    }
+    config.adapter_compat = current
+        .proxy
+        .as_ref()
+        .and_then(|proxy| proxy.adapter.clone());
+    config.spec = current.spec;
+    config.proxy = current.proxy;
+    config.command_override = current.command_override;
+    config.execution = Some(current.resolved.execution.clone());
+    config.admitted = current.admitted;
+    config.degraded = None;
+    refresh_spawn_model_effort(config, resolved_cfg.acp.acp_defaults_for(&config.agent_key));
+    Ok(current.resolved)
+}
+
+/// How a launch moves to its plugin row's current definition: [`redefine`]'s inputs, and
+/// for a neutral boot the proxy name to drop again and core's execution to run, which `None`
+/// takes from the current definition's profile.
+pub(super) struct Readmission {
+    pub(super) source_profile: Option<String>,
+    pub(super) proxy: Option<crate::acp::acp_client::ProxySpec>,
+    pub(super) neutral: Option<(String, Option<crate::acp::agent_profiles::Execution>)>,
+    /// How many times the launch moved, and the profile it moved to last.
+    pub(super) moves: usize,
+    pub(super) current: Option<crate::acp::agent_profiles::SessionProfile>,
+}
+
+impl Readmission {
+    pub(super) fn new(
+        source_profile: Option<String>,
+        proxy: Option<crate::acp::acp_client::ProxySpec>,
+    ) -> Self {
+        Self {
+            source_profile,
+            proxy,
+            neutral: None,
+            moves: 0,
+            current: None,
+        }
+    }
+
+    /// Move `config` to the current definition; `Err` is a refusal.
+    pub(super) async fn redefine(
+        &mut self,
+        config: &mut SpawnConfig,
+    ) -> Result<(), SupervisorError> {
+        let current = redefine(config, self.source_profile.clone(), self.proxy.clone()).await?;
+        if let Some((name, execution)) = &self.neutral {
+            boot_neutral(config, name)?;
+            config.execution = Some(
+                execution
+                    .clone()
+                    .unwrap_or_else(|| core_execution_of(&current)),
+            );
+        }
+        self.moves += 1;
+        self.current = Some(current);
+        Ok(())
+    }
+}
+
+/// Core's execution for an adapter that runs without the plugin's proxy.
+fn core_execution_of(
+    resolved: &crate::acp::agent_profiles::SessionProfile,
+) -> crate::acp::agent_profiles::Execution {
+    crate::acp::agent_profiles::Execution {
+        own_command: resolved.execution.own_command,
+        ..resolved.profile.execution.clone()
+    }
+}
+
+/// What one registry snapshot decides for a launch.
+struct LaunchDefinition {
+    spec: crate::acp::agent_registry::AgentSpec,
+    proxy: Option<crate::acp::acp_client::ProxySpec>,
+    command_override: Option<super::AgentCommandOverride>,
+    resolved: crate::acp::agent_profiles::SessionProfile,
+    wrapper_substitution: Option<(String, String)>,
+    /// The plugin row the launch runs, which its startup checks again.
+    admitted: Option<Box<ResolvedAcpAgent>>,
+}
+
+pub(super) enum AdapterSetup {
+    Ready,
+    Failed(AcpError),
+    Cancelled,
+}
+
+impl AdapterSetup {
+    pub(super) fn cancelled() -> AcpError {
+        AcpError::Spawn("launch cancelled during adapter setup".into())
+    }
+}
+
+/// Check that the plugin adapter definition `config` was prepared from still stands, then
+/// install the adapter `config` runs when it is missing or behind its pin and
+/// `acp.auto_install_adapters` is on, posting progress under one notice key, and check again.
+pub(super) async fn set_up_adapter(
+    installer: Option<&super::AdapterInstaller>,
+    config: &mut SpawnConfig,
+    cancellation: &CancellationToken,
+    mut publish: impl FnMut(&Event),
+) -> AdapterSetup {
+    if let Err(error) = crate::acp::acp_client::check_admitted_plugin_adapter(config) {
+        return AdapterSetup::Failed(error);
+    }
+    let Some(installer) = installer else {
+        return AdapterSetup::Ready;
+    };
+    let Some(adapter) = crate::acp::acp_client::adapter_needing_setup(config).await else {
+        return AdapterSetup::Ready;
+    };
+    if cancellation.is_cancelled() {
+        return AdapterSetup::Cancelled;
+    }
+    // A missing agent CLI fails the start anyway, so check it before downloading. Only the
+    // launch sets the variable, so a fallback to another adapter never inherits it.
+    if let Err(error) = crate::acp::acp_client::derived_agent_cli_env(config) {
+        return AdapterSetup::Failed(error);
+    }
+    let connector = crate::acp::adapters::connector_label(adapter.binary());
+    let notice = |severity: &str, title: String| Event::SessionNotice {
+        severity: severity.into(),
+        title,
+        description: None,
+        key: Some(crate::acp::state::ADAPTER_SETUP_NOTICE_KEY.into()),
+    };
+    publish(&notice("info", format!("Installing {connector}…")));
+    // Dropping the install on Stop is safe: the blocking npm run finishes on its own
+    // timeout, and the install lock serializes whatever starts next.
+    let setup = match await_resume(cancellation, installer(adapter)).await {
+        Ok(Ok(())) => {
+            publish(&notice("info", format!("Installed {connector}.")));
+            AdapterSetup::Ready
+        }
+        Ok(Err(error)) => {
+            publish(&notice("error", format!("Couldn't install {connector}.")));
+            AdapterSetup::Failed(error)
+        }
+        Err(()) => {
+            publish(&notice("info", format!("Stopped installing {connector}.")));
+            return AdapterSetup::Cancelled;
+        }
+    };
+    // A plugin update during the install changes what the launch runs.
+    match crate::acp::acp_client::check_admitted_plugin_adapter(config) {
+        Ok(()) => setup,
+        Err(error) => AdapterSetup::Failed(error),
+    }
+}
+
+/// How many times one setup moves to a definition that changed during it. A setup starts
+/// nothing, so this spends none of a launch's re-preparations after a start.
+const SETUP_REDEFINITIONS: usize = 1;
+
+/// [`set_up_adapter`], which on a definition change moves `config` to the current definition
+/// and sets that up instead, at most [`SETUP_REDEFINITIONS`] times. `Err` is a refusal, as is
+/// a definition that changed again: only a change the launcher detects earns another start.
+pub(super) async fn set_up_current(
+    installer: Option<&super::AdapterInstaller>,
+    config: &mut SpawnConfig,
+    cancellation: &CancellationToken,
+    mut publish: impl FnMut(&Event),
+    readmission: &mut Readmission,
+) -> Result<AdapterSetup, SupervisorError> {
+    let mut setup = set_up_adapter(installer, config, cancellation, &mut publish).await;
+    for _ in 0..SETUP_REDEFINITIONS {
+        if !matches!(
+            setup,
+            AdapterSetup::Failed(AcpError::AdapterDefinitionChanged { .. })
+        ) {
+            break;
+        }
+        readmission.redefine(config).await?;
+        setup = set_up_adapter(installer, config, cancellation, &mut publish).await;
+    }
+    match setup {
+        AdapterSetup::Failed(error @ AcpError::AdapterDefinitionChanged { .. }) => {
+            Err(SupervisorError::Acp(error))
+        }
+        setup => Ok(setup),
+    }
+}
+
+/// Set up the adapter `config` runs, as [`set_up_current`], then start it.
+pub(super) async fn set_up_and_launch(
+    launcher: &super::Launcher,
+    installer: Option<&super::AdapterInstaller>,
+    config: &mut SpawnConfig,
+    session_id: &str,
+    cancellation: &CancellationToken,
+    publish: impl FnMut(&Event),
+    readmission: &mut Readmission,
+) -> Result<Result<AcpClient, AcpError>, SupervisorError> {
+    Ok(
+        match set_up_current(installer, config, cancellation, publish, readmission).await? {
+            AdapterSetup::Ready => {
+                launcher(config.clone(), AcpSessionId(session_id.to_string())).await
+            }
+            AdapterSetup::Failed(error) => Err(error),
+            AdapterSetup::Cancelled => Err(AdapterSetup::cancelled()),
+        },
+    )
+}
+
+/// A launch refused because its plugin adapter definition changed after preparation.
+pub(super) fn definition_changed<T>(result: &Result<T, AcpError>) -> bool {
+    matches!(result, Err(AcpError::AdapterDefinitionChanged { .. }))
+}
+
+/// Drop the proxy that failed for a neutral boot, which the launch definition must allow; a
+/// definition changed to refuse refuses instead.
+pub(super) fn boot_neutral(config: &mut SpawnConfig, name: &str) -> Result<(), AcpError> {
+    let allowed = config
+        .proxy
+        .as_ref()
+        .is_some_and(|proxy| proxy.failure_policy == ProxyFailurePolicy::NeutralBoot);
+    if !allowed {
+        return Err(definition_changed_error(config.admitted.as_deref()));
+    }
+    drop_failed_proxy(config)?;
+    config.degraded = Some(name.to_string());
+    Ok(())
+}
+
+/// The refusal of a launch whose plugin row no longer stands behind it.
+fn definition_changed_error(admitted: Option<&ResolvedAcpAgent>) -> AcpError {
+    admitted.map_or(
+        AcpError::AdapterDefinitionChanged {
+            plugin_id: String::new(),
+        },
+        ResolvedAcpAgent::definition_changed,
+    )
+}
+
+/// Drop the failed proxy. A takeover's neutral boot runs the bundled agent's spec under the
+/// operator's command, without the plugin's adapter or the compat declared for it.
+pub(super) fn drop_failed_proxy(config: &mut SpawnConfig) -> Result<(), AcpError> {
+    if let Some(mut spec) = config.proxy.take().and_then(|proxy| proxy.bundled) {
+        // Preparation skips a command that does not name the plugin's adapter, so this may be
+        // the override's first parse.
+        prepare_agent_command(
+            &config.agent_key,
+            true,
+            config.command_override.as_ref(),
+            &mut spec,
+        )
+        .map_err(|error| AcpError::Spawn(format!("invalid agent command override: {error}")))?;
+        config.spec = spec;
+        config.adapter_compat = None;
+    }
+    Ok(())
 }
 
 /// Keyed, so every re-assertion replaces the same notice.
@@ -1371,28 +1861,11 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             });
             publish(Event::startup_error(payload.message.clone()));
         }
-        AcpError::AgentCliMissing { agent, .. } => publish(Event::AgentStartupError {
+        AcpError::AgentCliMissing { .. }
+        | AcpError::AdapterUnavailable { .. }
+        | AcpError::AdapterSetup { .. } => publish(Event::AgentStartupError {
             message: err.to_string(),
-            cause: Some(crate::acp::state::StartupCause::AgentCliMissing {
-                agent: agent.clone(),
-            }),
-            scheduled_wake: false,
-        }),
-        AcpError::AdapterUnavailable {
-            adapter, reason, ..
-        } => publish(Event::AgentStartupError {
-            message: err.to_string(),
-            cause: Some(crate::acp::state::StartupCause::AdapterUnavailable {
-                adapter: adapter.clone(),
-                reason: *reason,
-            }),
-            scheduled_wake: false,
-        }),
-        AcpError::AdapterSetup { adapter, .. } => publish(Event::AgentStartupError {
-            message: err.to_string(),
-            cause: Some(crate::acp::state::StartupCause::AdapterSetupFailed {
-                adapter: adapter.clone(),
-            }),
+            cause: err.startup_cause(),
             scheduled_wake: false,
         }),
         // The provider limit parks the session rather than reporting a crash.
@@ -1506,6 +1979,8 @@ fn stop_refusal(
 fn admission_error(error: anyhow::Error, session_id: &str) -> SupervisorError {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         SupervisorError::Blocked(*blocked)
+    } else if let Some(required) = error.downcast_ref() {
+        SupervisorError::SandboxRequired(*required)
     } else if error.is::<crate::session::SessionGone>() {
         SupervisorError::SessionGone(session_id.to_owned())
     } else if error.is::<crate::session::LifecycleReservationError>() {
@@ -1534,10 +2009,28 @@ async fn admit_durable_launch(
     with_durable_launch(admission.cloned(), session_id.to_owned(), || Ok(())).await
 }
 
+/// As [`admit_durable_launch`], for a runner that is already live: `sandbox.required` governs
+/// new processes, so it does not refuse one.
+async fn admit_durable_attach(
+    admission: Option<&super::LaunchAdmission>,
+    session_id: &str,
+) -> Result<(), SupervisorError> {
+    with_durable_row(admission.cloned(), session_id.to_owned(), false, || Ok(())).await
+}
+
 /// The blocking producer owns the native birth check, child spawn and publication.
 pub async fn with_durable_launch<T: Send + 'static>(
     admission: Option<super::LaunchAdmission>,
     session_id: String,
+    operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
+) -> Result<T, SupervisorError> {
+    with_durable_row(admission, session_id, true, operation).await
+}
+
+async fn with_durable_row<T: Send + 'static>(
+    admission: Option<super::LaunchAdmission>,
+    session_id: String,
+    starts_process: bool,
     operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
 ) -> Result<T, SupervisorError> {
     let Some(mut admission) = admission else {
@@ -1564,6 +2057,10 @@ pub async fn with_durable_launch<T: Send + 'static>(
             None => Err(SupervisorError::SessionGone(session_id)),
             Some(row) => {
                 row.ensure_startable().map_err(SupervisorError::Blocked)?;
+                if starts_process {
+                    crate::session::config::enforce_sandbox(row.is_sandboxed())
+                        .map_err(|error| admission_error(error, &session_id))?;
+                }
                 if row.lifecycle_generation != admission.generation
                     || row.status == crate::session::Status::Stopped
                     || row.is_idle_dormant()
@@ -2092,6 +2589,7 @@ pub(super) async fn resolve_mcp_servers(
         })
         .collect();
     let resolved = screen_daemon_servers(resolved, daemon.as_ref());
+    let resolved = drop_self_loaded_servers(resolved, adapter, session_id);
     let sandbox_socket = sandboxed.then(|| {
         ctx.sandbox_socket()
             .unwrap_or(crate::session::mcp::daemon_endpoint::SandboxSocket::Unchecked)
@@ -2192,6 +2690,30 @@ fn screen_daemon_servers(
             _ => crate::acp::mcp_config::drop_daemon_servers(vec![server], daemon),
         })
         .collect()
+}
+
+/// Drops the agent-native servers an adapter loads by itself. Runs after the rewrite hook, so
+/// a hook still sees them and one it redefines is forwarded.
+fn drop_self_loaded_servers(
+    mut resolved: Vec<ResolvedMcpServer>,
+    adapter: &str,
+    session_id: &str,
+) -> Vec<ResolvedMcpServer> {
+    if crate::acp::agent_profiles::resolve(adapter).loads_native_mcp_servers {
+        resolved.retain(|server| {
+            let native = matches!(server.provenance, McpProvenance::AgentNative { .. });
+            if native {
+                debug!(
+                    target: "acp.mcp",
+                    session = %session_id,
+                    server = %server.def.name,
+                    "not forwarding an MCP server the agent loads from its own config"
+                );
+            }
+            !native
+        });
+    }
+    resolved
 }
 
 fn same_url(
@@ -2522,6 +3044,84 @@ time.sleep(60)
         }
     }
 
+    const FORK_SID: &str = "11111111-2222-3333-4444-555555555555";
+
+    fn store_pending_fork(id: &str, source_store: &std::path::Path) -> (SpawnRequest, PathBuf) {
+        let mut request = spawn_request(id);
+        request.sandbox_info = Some(store_sandboxed_row(id, "claude"));
+        crate::session::Storage::new_unwatched("")
+            .unwrap()
+            .update(|rows, _| {
+                rows[0].fork_pending = Some(FORK_SID.into());
+                rows[0].fork_source_store = Some(source_store.to_path_buf());
+                Ok(())
+            })
+            .unwrap();
+        let home = dirs::home_dir().unwrap();
+        let store =
+            crate::session::config::container_config::sandbox_store_dir("claude", &home, None, id);
+        (request, store.unwrap().unwrap())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_sandboxed_fork_has_the_conversation_before_the_agent_starts() {
+        let (_home, temp) = isolate_home();
+        let source = temp.path().join("source");
+        let [older, newer] = ["old", "new"].map(|folder| {
+            let relative = format!("projects/{folder}/{FORK_SID}.jsonl");
+            std::fs::create_dir_all(source.join(&relative).parent().unwrap()).unwrap();
+            std::fs::write(source.join(&relative), format!("{folder}\n")).unwrap();
+            relative
+        });
+        let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(source.join(&older))
+            .unwrap()
+            .set_modified(an_hour_ago)
+            .unwrap();
+        let (request, child) = store_pending_fork("fork-child", &source);
+
+        let supervisor = Supervisor::new(VecSink::new());
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+
+        assert_eq!(config.fork_from.as_deref(), Some(FORK_SID));
+        let read = |path: PathBuf| std::fs::read_to_string(path).ok();
+        assert_eq!(read(child.join(&newer)).as_deref(), Some("new\n"));
+        assert_eq!(read(child.join(&older)), None);
+        assert_eq!(read(source.join(&newer)).as_deref(), Some("new\n"));
+        assert_eq!(read(source.join(&older)).as_deref(), Some("old\n"));
+
+        std::fs::remove_dir_all(&source).unwrap();
+        supervisor.spawn_config(&request, 1).await.unwrap();
+        assert_eq!(read(child.join(&newer)).as_deref(), Some("new\n"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_fork_that_cannot_copy_fails_the_start_and_stays_pending() {
+        let (_home, temp) = isolate_home();
+        let (request, _) = store_pending_fork("fork-child", &temp.path().join("gone"));
+
+        let supervisor = Supervisor::new(VecSink::new());
+        let result = supervisor.spawn_config(&request, 1).await;
+
+        let error = result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(
+            error.contains("conversation folder no longer exists"),
+            "the start must fail and say why, got {error:?}"
+        );
+        let rows = crate::session::Storage::new_unwatched("")
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(rows[0].fork_pending.as_deref(), Some(FORK_SID));
+    }
+
     fn mcp_names(servers: &[agent_client_protocol::v1::schema::McpServer]) -> Vec<&str> {
         use agent_client_protocol::v1::schema::McpServer;
         servers
@@ -2654,16 +3254,49 @@ time.sleep(60)
         ));
     }
 
+    /// Stores a sandboxed structured row of `tool` whose isolated config roots exist.
+    fn store_sandboxed_row(id: &str, tool: &str) -> crate::session::SandboxInfo {
+        let mut row = crate::session::Instance::new(id, "/tmp");
+        row.id = id.into();
+        row.tool = tool.into();
+        row.view = crate::session::View::Structured;
+        row.sandbox_info = Some(sandbox_info());
+        row.sandbox_store_generation =
+            crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
+        let app = crate::session::get_app_dir().unwrap();
+        for root in crate::migrations::v033_isolate_sandbox_content::instance_roots(&row).unwrap() {
+            std::fs::create_dir_all(&root.path).unwrap();
+            let roles: Vec<&str> = root.roles.iter().map(String::as_str).collect();
+            crate::migrations::v033_isolate_sandbox_content::certify_test_content(
+                &app, &row.id, &root.path, &roles,
+            )
+            .unwrap();
+        }
+        crate::session::Storage::new_unwatched(&row.source_profile)
+            .unwrap()
+            .update(|rows, _| {
+                *rows = vec![row];
+                Ok(())
+            })
+            .unwrap();
+        sandbox_info()
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn declared_codex_wrapper_dir_controls_spawn_environment_and_native_mcp() {
+        use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
+
         let (_home, _temp, account) = codex_wrapper_fixture();
+        // Codex servers are not forwarded, so the rewrite hook's input shows what was read.
+        let rewriter = RecordingRewriter::returning(vec![]);
+        let _slot = SlotGuard::install(rewriter.clone());
         let supervisor = Supervisor::new(VecSink::new());
         // A sandbox applies no override, so it must not read the base store or export CODEX_HOME.
         for (sandboxed, expected, codex_home) in [
             (
                 false,
-                vec!["account"],
+                vec!["account".to_string()],
                 account.join(".codex-work").to_str().map(String::from),
             ),
             (true, vec![], None),
@@ -2671,39 +3304,13 @@ time.sleep(60)
             let mut request = spawn_request("codex-wrapper");
             request.agent = "work-codex".into();
             request.tool = "work-codex".into();
-            if sandboxed {
-                let mut row = crate::session::Instance::new("codex-wrapper", "/tmp");
-                row.id = "codex-wrapper".into();
-                row.tool = "work-codex".into();
-                row.view = crate::session::View::Structured;
-                row.sandbox_info = Some(sandbox_info());
-                row.sandbox_store_generation =
-                    crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
-                let app = crate::session::get_app_dir().unwrap();
-                for root in
-                    crate::migrations::v033_isolate_sandbox_content::instance_roots(&row).unwrap()
-                {
-                    std::fs::create_dir_all(&root.path).unwrap();
-                    let roles: Vec<&str> = root.roles.iter().map(String::as_str).collect();
-                    crate::migrations::v033_isolate_sandbox_content::certify_test_content(
-                        &app, &row.id, &root.path, &roles,
-                    )
-                    .unwrap();
-                }
-                request.sandbox_info = row.sandbox_info.clone();
-                crate::session::Storage::new_unwatched(&row.source_profile)
-                    .unwrap()
-                    .update(|rows, _| {
-                        *rows = vec![row];
-                        Ok(())
-                    })
-                    .unwrap();
-            }
+            request.sandbox_info =
+                sandboxed.then(|| store_sandboxed_row("codex-wrapper", "work-codex"));
             let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
 
             assert_eq!(
-                mcp_names(&config.mcp_servers),
-                expected,
+                rewriter.input_names().last(),
+                Some(&expected),
                 "sandboxed={sandboxed}"
             );
             assert_eq!(
@@ -2716,6 +3323,107 @@ time.sleep(60)
                 "sandboxed={sandboxed}"
             );
         }
+    }
+
+    /// `codex-acp` reports a forwarded server its own config already defines as a failed
+    /// startup (#7925).
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn codex_is_not_forwarded_the_servers_of_its_own_config() {
+        use super::super::drain::Drain;
+        use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
+        use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
+
+        let (_home, _temp) = isolate_home();
+        let home = dirs::home_dir().unwrap();
+        let global = crate::session::get_app_dir().unwrap();
+        let profile = crate::session::get_profile_dir_path("default").unwrap();
+        let json = |name: &str| format!(r#"{{"mcpServers":{{"{name}":{{"command":"n"}}}}}}"#);
+        let codex = ["native", "swapped", "shared"]
+            .map(|name| format!("[mcp_servers.{name}]\ncommand = \"n\"\n"));
+        for (dir, file, config) in [
+            (home.join(".codex"), "config.toml", codex.concat()),
+            (home.join(".gemini"), "settings.json", json("native")),
+            (global, "mcp.json", json("shared")),
+            (profile, "mcp.json", json("profile")),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), config).unwrap();
+        }
+        let server = |name: &str, command: &str| ProjectMcpServer {
+            name: name.into(),
+            transport: ProjectMcpTransport::Stdio {
+                command: command.into(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+        };
+        let hook = vec![server("native", "n"), server("swapped", "gateway")];
+        let supervisor = Supervisor::new(VecSink::new());
+        for (agent, sandboxed, hook, expected) in [
+            ("codex", false, None, vec!["profile", "shared"]),
+            ("codex", true, None, vec!["profile", "shared"]),
+            // A server the hook redefines is no longer Codex's own.
+            ("codex", false, Some(hook), vec!["swapped"]),
+            ("gemini", false, None, vec!["native", "profile", "shared"]),
+        ] {
+            let _slot = hook.map(|set| SlotGuard::install(RecordingRewriter::returning(set)));
+            let mut request = spawn_request("codex-native");
+            request.agent = agent.into();
+            request.tool = agent.into();
+            request.source_profile = Some("default".into());
+            request.sandbox_info = sandboxed.then(|| store_sandboxed_row("codex-native", agent));
+            let (mut config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+            let launched = config.mcp_servers.clone();
+            Drain::<VecSink>::refresh_launch_env("codex-native", &mut config, Default::default())
+                .await;
+            assert_eq!(
+                [&launched, &config.mcp_servers].map(|servers| mcp_names(servers)),
+                [expected.clone(), expected],
+                "[launch, respawn] {agent} sandboxed={sandboxed}"
+            );
+        }
+    }
+
+    /// The profile's `CODEX_HOME` makes Codex open another config than the `~/.codex` AoE reads.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_server_missing_from_the_config_codex_opens_is_listed_but_needs_mcp_json() {
+        let (_home, temp) = isolate_home();
+        let opened = temp.path().join("other-codex");
+        let read = dirs::home_dir().unwrap().join(".codex");
+        let app = crate::session::get_app_dir().unwrap();
+        let table = |name: &str| format!("[mcp_servers.{name}]\ncommand = \"n\"\n");
+        for (path, config) in [
+            (
+                read.join("config.toml"),
+                table("unavailable") + &table("workaround"),
+            ),
+            (opened.join("config.toml"), table("only-opened")),
+            (
+                app.join("config.toml"),
+                format!("environment = [\"CODEX_HOME={}\"]\n", opened.display()),
+            ),
+            (
+                app.join("mcp.json"),
+                r#"{"mcpServers":{"workaround":{"command":"n"}}}"#.into(),
+            ),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, config).unwrap();
+        }
+        let mut request = spawn_request("codex-other-config");
+        request.agent = "codex".into();
+        request.tool = "codex".into();
+        let supervisor = Supervisor::new(VecSink::new());
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+
+        let codex_home = ("CODEX_HOME".to_string(), opened.display().to_string());
+        assert!(config.host_environment.contains(&codex_home));
+        assert_eq!(mcp_names(&config.mcp_servers), ["workaround"]);
+        let listed = crate::session::mcp::mcp_model::resolve_surface("codex", None, &read, None);
+        let listed = listed.effective.iter().map(|s| s.def.name.as_str());
+        assert_eq!(listed.collect::<Vec<_>>(), ["unavailable", "workaround"]);
     }
 
     #[test]
@@ -2761,6 +3469,68 @@ time.sleep(60)
             route(&custom, Some(false), "/other"),
             (Some(custom.clone()), Some(custom.clone()))
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_required_refuses_a_host_worker() {
+        let _home = isolate_home();
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        let (launcher, launches) = counting_failing_launcher();
+        let sup = Supervisor::new(VecSink::new()).with_launcher(launcher);
+        let refused = sup
+            .spawn(
+                spawn_request("required-host"),
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(SupervisorError::SandboxRequired(_))),
+            "{refused:?}"
+        );
+        assert_eq!(launches.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_required_reattaches_a_live_host_worker() {
+        use std::os::unix::process::CommandExt as _;
+        let (_home, tmp) = isolate_home();
+        let id = "required-live";
+        let mut row = crate::session::Instance::new(id, "/tmp");
+        row.id = id.into();
+        row.view = crate::session::View::Structured;
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(row);
+                Ok(())
+            })
+            .unwrap();
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        let mut runner = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let socket = worker_registry::socket_path_for(id).unwrap();
+        worker_registry::touch_live_socket(&socket);
+        // No stored session: attach stops right after admission instead of dialing.
+        let mut record = worker_record(id, runner.id(), socket);
+        record.source_profile = Some("default".into());
+        worker_registry::save(&record).unwrap();
+        let attached = Supervisor::new(VecSink::new())
+            .attach(id.into(), tmp.path().to_path_buf(), vec![], false, None)
+            .await;
+        let alive = runner.try_wait().unwrap().is_none();
+        let _ = runner.kill();
+        let _ = runner.wait();
+        assert!(
+            matches!(&attached, Err(SupervisorError::Acp(AcpError::Spawn(e)))
+                if e.contains("no stored_acp_session_id")),
+            "{attached:?}"
+        );
+        assert!(alive);
     }
 
     /// #4116: the handshake holds no lifecycle lock, so an archive (which a TUI takes on its
@@ -5557,6 +6327,14 @@ time.sleep(60)
             display_name: "Fake".into(),
             compat: Default::default(),
             adapter: Default::default(),
+            bundled: Some(crate::acp::agent_registry::AgentSpec {
+                command: "pi-acp".into(),
+                args: Vec::new(),
+                description: String::new(),
+                env_allowlist: None,
+                plugin_env: None,
+                plugin_adapter: None,
+            }),
         }
     }
 
@@ -5576,6 +6354,8 @@ time.sleep(60)
     struct ProxyHarness {
         control: Arc<FakeProcessControl>,
         signals_at_launch: Arc<std::sync::Mutex<Vec<Vec<(u32, &'static str)>>>>,
+        /// `Some` turns adapter setup on and records each install with the launches before it.
+        installs: Option<Arc<std::sync::Mutex<Vec<(String, usize)>>>>,
     }
 
     impl ProxyHarness {
@@ -5628,11 +6408,27 @@ time.sleep(60)
                 })
             };
             self.control.alive(4345);
-            let sup = Supervisor::new(sink)
+            let mut sup = Supervisor::new(sink)
                 .with_process_control(self.control.clone())
                 .with_launcher(launcher);
             let mut request = spawn_request(session);
             request.proxy = Some(proxy_spec(policy));
+            if let Some(installs) = self.installs.clone() {
+                let launches = self.signals_at_launch.clone();
+                sup = sup.with_adapter_installer(Arc::new(
+                    move |adapter: crate::acp::adapters::AdapterRef| {
+                        let before = launches.lock().unwrap().len();
+                        installs
+                            .lock()
+                            .unwrap()
+                            .push((adapter.binary().to_string(), before));
+                        Box::pin(async { Ok(()) })
+                    },
+                ));
+                // Gemini runs from PATH, so only the bundled spec has an adapter to set up.
+                request.agent = "gemini".into();
+                request.tool = "gemini".into();
+            }
             let result = sup
                 .spawn(
                     request,
@@ -5713,7 +6509,11 @@ time.sleep(60)
     #[tokio::test]
     #[serial_test::serial]
     async fn neutral_boot_relaunches_once_raw_and_posts_a_notice() {
-        let harness = ProxyHarness::default();
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let harness = ProxyHarness {
+            installs: Some(Arc::default()),
+            ..Default::default()
+        };
         let (result, configs, events) = harness
             .spawn(
                 "s-neutral",
@@ -5726,6 +6526,12 @@ time.sleep(60)
         assert!(configs[0].proxy.is_some() && configs[0].degraded.is_none());
         assert!(configs[1].proxy.is_none());
         assert_eq!(configs[1].degraded.as_deref(), Some("Fake"));
+        // A takeover boots the bundled agent's own spec, not the plugin's adapter, and
+        // installs core's copy of it first.
+        assert_ne!(configs[0].spec.command, "pi-acp");
+        assert_eq!(configs[1].spec.command, "pi-acp");
+        let installs = harness.installs.as_ref().unwrap().lock().unwrap().clone();
+        assert_eq!(installs, [("pi-acp".to_string(), 1)]);
         assert_eq!(degraded_notices(&events), ["Fake features unavailable"]);
         let at_launch = harness.signals_at_launch.lock().unwrap();
         assert!(at_launch[0].is_empty());
@@ -5734,6 +6540,87 @@ time.sleep(60)
             "the failed proxy runner is retired before the raw relaunch: {:?}",
             at_launch[1]
         );
+    }
+
+    /// A takeover of a tool the operator gave a command falls back to the bundled agent
+    /// under that command, prepared as a normal launch, without the plugin's proxy or adapter.
+    #[test]
+    #[serial_test::serial]
+    fn neutral_boot_keeps_the_operators_command() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(tmp.path());
+        let mut config = runner_config(std::path::PathBuf::from("unused.sock"));
+        config.agent_key = "opencode".into();
+        config.spec.command = "acme-acp".into();
+        config.spec.plugin_adapter = Some(crate::acp::adapters::PluginAdapter {
+            plugin_id: "acme".into(),
+            plugin_dir: "/nonexistent".into(),
+            agent_id: "opencode".into(),
+            binary: "acme-acp".into(),
+            args: Vec::new(),
+            upstream_package: "@acme/acme-acp".into(),
+            upstream_pin: "1.0.0".into(),
+            package_dir: "adapter".into(),
+            agent_cli: None,
+            granted_digest: Some("granted".into()),
+        });
+        config.adapter_compat = Some(Default::default());
+        let mut proxy = proxy_spec(ProxyFailurePolicy::NeutralBoot);
+        let bundled = proxy.bundled.as_mut().unwrap();
+        bundled.command = "opencode".into();
+        bundled.args = vec!["acp".into()];
+        config.proxy = Some(proxy);
+        config.command_override = Some(super::super::AgentCommandOverride {
+            logical_tool: "opencode".into(),
+            command: "${aoe_data_dir}/bin/opencode --verbose".into(),
+        });
+        drop_failed_proxy(&mut config).unwrap();
+        assert!(config.proxy.is_none() && config.spec.plugin_adapter.is_none());
+        assert!(config.adapter_compat.is_none());
+        let data_dir = crate::session::get_app_dir().unwrap();
+        assert_eq!(
+            config.spec.command,
+            format!("{}/bin/opencode", data_dir.to_string_lossy())
+        );
+        assert_eq!(config.spec.args, ["--verbose", "acp"]);
+    }
+
+    /// A cold install checks the agent CLI without writing it into the launch env, so a
+    /// fallback to another adapter cannot read it as the operator's.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn adapter_setup_leaves_the_agent_cli_env_to_the_launch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        crate::session::test_support::write_stub_adapter(&bin, "codex");
+        let _env = crate::session::test_support::isolate_home(tmp.path()).and_set("PATH", &bin);
+        let _unset =
+            crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR", "CODEX_PATH"]);
+        let _fixed = crate::acp::acp_client::skip_fixed_search_dirs();
+        let installs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = installs.clone();
+        let installer: super::super::AdapterInstaller = Arc::new(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        });
+        let operator = ("CODEX_PATH".to_string(), "/opt/codex".to_string());
+        for environment in [vec![], vec![operator]] {
+            let mut config = runner_config(tmp.path().join("unused.sock"));
+            config.cwd = tmp.path().to_path_buf();
+            config.spec.command = "codex-acp".into();
+            config.host_environment = environment.clone();
+            let setup = set_up_adapter(
+                Some(&installer),
+                &mut config,
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await;
+            assert!(matches!(setup, AdapterSetup::Ready));
+            assert_eq!(config.host_environment, environment);
+        }
+        assert_eq!(installs.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -5751,5 +6638,282 @@ time.sleep(60)
         assert!(matches!(result, Err(SupervisorError::Acp(_))));
         assert_eq!(configs.len(), 1, "an unsettled runner blocks the relaunch");
         assert!(degraded_notices(&events).is_empty());
+    }
+
+    /// A plugin update between setup and startup, of its env alone too, prepares the launch
+    /// again from the current definition, once, so the adapter starts with the env that
+    /// version declares; a second update fails it before anything starts, and so does the
+    /// plugin's removal, which nothing replaces (`None`).
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_definition_change_at_startup_prepares_the_launch_again_once() {
+        use crate::session::test_support::install_zeta_acp_plugin;
+        let version = |[pin, region, key]: [&str; 3]| {
+            format!(
+                "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n\
+                 [agent_integrations.acp.env]\nallowlist = [\"{key}\"]\n\
+                 defaults = {{ ZZ_REGION = \"{region}\" }}\n"
+            )
+        };
+        let first = ["1.0.0", "us", "ZZ_KEY"];
+        for (updates, starts) in [
+            (vec![Some(["2.0.0", "eu", "ZZ_KEY"])], true),
+            (vec![Some(["1.0.0", "eu", "ZZ_KEY"])], true),
+            (vec![Some(["1.0.0", "us", "ZZ_OTHER"])], true),
+            (
+                vec![
+                    Some(["2.0.0", "eu", "ZZ_KEY"]),
+                    Some(["3.0.0", "eu", "ZZ_KEY"]),
+                ],
+                false,
+            ),
+            (vec![None], false),
+        ] {
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let (_home, _temp) = isolate_home();
+            install_zeta_acp_plugin(&version(first));
+            let expected: Vec<_> = std::iter::once(first).chain(updates[0]).collect();
+            let updates = std::sync::Mutex::new(std::collections::VecDeque::from(updates));
+            let launches: Arc<std::sync::Mutex<Vec<[String; 3]>>> = Default::default();
+            let seen = launches.clone();
+            let launcher: super::super::Launcher = Arc::new(
+                move |mut config: SpawnConfig, id: AcpSessionId| {
+                    match updates.lock().unwrap().pop_front() {
+                        Some(Some(update)) => install_zeta_acp_plugin(&version(update)),
+                        Some(None) => crate::session::test_support::install_agent_plugin(
+                            "aoe.zeta",
+                            "id = \"aoe.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\napi_version = 37\n",
+                        ),
+                        None => {}
+                    }
+                    let pin = &config.spec.plugin_adapter.as_ref().unwrap().upstream_pin;
+                    let env = config.spec.plugin_env.as_ref().unwrap();
+                    let region = env.defaults["ZZ_REGION"].clone();
+                    let allowlist = config.spec.env_allowlist.clone().unwrap().join(",");
+                    seen.lock().unwrap().push([pin.clone(), region, allowlist]);
+                    let launched = crate::acp::acp_client::check_admitted_plugin_adapter(
+                        &mut config,
+                    )
+                    .map(|()| {
+                        save_record(&id.0, 4345, config.generation);
+                        AcpClient::fake_for_test(id).0.with_runner_pid(4345)
+                    });
+                    Box::pin(async move { launched })
+                },
+            );
+            let control = Arc::new(FakeProcessControl::default());
+            control.alive(4345);
+            let (sink, _store, _rx, _store_tmp) = channel_sink();
+            let sup = Supervisor::new(sink)
+                .with_process_control(control)
+                .with_launcher(launcher)
+                .without_adapter_installs();
+            let mut request = spawn_request("s-definition");
+            request.agent = "zeta".into();
+            request.tool = "zeta".into();
+            let explicit = crate::process::worker_registry::ResumeAuthority::Explicit;
+            let result = sup.spawn(request, explicit).await;
+            assert_eq!(result.is_ok(), starts, "{result:?}");
+            assert_eq!(*launches.lock().unwrap(), expected);
+            let _ = sup.shutdown("s-definition").await;
+        }
+    }
+
+    /// A plugin update that lands while its proxy fails gets a start of its own; only its
+    /// failure boots neutral, once.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_proxy_start_tries_the_updated_plugin_before_a_neutral_boot() {
+        use crate::session::test_support::install_zeta_acp_plugin;
+        let version = |pin: &str| {
+            format!(
+                "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n"
+            )
+        };
+        let replaced = [("1.0.0", true), ("2.0.0", true)];
+        let neutral = [("1.0.0", true), ("2.0.0", true), ("2.0.0", false)];
+        for (outcomes, expected, notices) in [
+            (vec![false, true], &replaced[..], 0),
+            (vec![false, false, true], &neutral[..], 1),
+        ] {
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let (_home, _temp) = isolate_home();
+            install_zeta_acp_plugin(&version("1.0.0"));
+            let outcomes = std::sync::Mutex::new(std::collections::VecDeque::from(outcomes));
+            let launches: Arc<std::sync::Mutex<Vec<(String, bool)>>> = Default::default();
+            let (seen, control) = (launches.clone(), Arc::new(FakeProcessControl::default()));
+            let failed = control.clone();
+            let launcher: super::super::Launcher = Arc::new(
+                move |config: SpawnConfig, id: AcpSessionId| {
+                    let mut seen = seen.lock().unwrap();
+                    let pin = &config.spec.plugin_adapter.as_ref().unwrap().upstream_pin;
+                    seen.push((pin.clone(), config.proxy.is_some()));
+                    if seen.len() == 1 {
+                        install_zeta_acp_plugin(&version("2.0.0"));
+                    }
+                    let pid = 4400 + seen.len() as u32;
+                    let launched = if outcomes.lock().unwrap().pop_front().unwrap() {
+                        save_record(&id.0, 4345, config.generation);
+                        Ok(AcpClient::fake_for_test(id).0.with_runner_pid(4345))
+                    } else {
+                        let lease = config.launch_lease.as_ref().unwrap();
+                        lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                        assert!(lease.record_runner(attested_test_identity(pid, config.generation)));
+                        save_attested_test_record(&id.0, pid, config.generation);
+                        failed.alive(pid);
+                        Err(bad_hello())
+                    };
+                    Box::pin(async move { launched })
+                },
+            );
+            control.alive(4345);
+            let (sink, store, _rx, _store_tmp) = channel_sink();
+            let sup = Supervisor::new(sink)
+                .with_process_control(control)
+                .with_launcher(launcher)
+                .without_adapter_installs();
+            let mut request = spawn_request("s-replaced");
+            (request.agent, request.tool) = ("zeta".into(), "zeta".into());
+            let explicit = crate::process::worker_registry::ResumeAuthority::Explicit;
+            sup.spawn(request, explicit)
+                .await
+                .expect("a start succeeds");
+            let launches = launches.lock().unwrap().clone();
+            let launches: Vec<_> = launches.iter().map(|(pin, p)| (pin.as_str(), *p)).collect();
+            assert_eq!(launches, expected);
+            let events: Vec<_> = store.replay_from("s-replaced", 0);
+            let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
+            assert_eq!(degraded_notices(&events).len(), notices);
+            let _ = sup.shutdown("s-replaced").await;
+        }
+    }
+
+    /// A plugin update during the adapter's cold install moves the launch to it before
+    /// anything starts; another update during that setup refuses the launch.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_definition_change_during_setup_starts_the_current_definition() {
+        use crate::session::test_support::install_zeta_acp_plugin;
+        let version = |pin: &str| {
+            format!(
+                "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n"
+            )
+        };
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        for (updates, expected) in [
+            (vec!["2.0.0"], vec!["2.0.0"]),
+            (vec!["2.0.0", "3.0.0"], vec![]),
+        ] {
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let (_home, _temp) = isolate_home();
+            install_zeta_acp_plugin(&version("1.0.0"));
+            let updates = std::sync::Mutex::new(std::collections::VecDeque::from(updates));
+            let installer: super::super::AdapterInstaller = Arc::new(move |_| {
+                if let Some(pin) = updates.lock().unwrap().pop_front() {
+                    install_zeta_acp_plugin(&version(pin));
+                }
+                Box::pin(async { Ok(()) })
+            });
+            let launches: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+            let seen = launches.clone();
+            let launcher: super::super::Launcher =
+                Arc::new(move |mut config: SpawnConfig, id: AcpSessionId| {
+                    let adapter = config.spec.plugin_adapter.as_ref().unwrap();
+                    seen.lock().unwrap().push(adapter.upstream_pin.clone());
+                    let launched = crate::acp::acp_client::check_admitted_plugin_adapter(
+                        &mut config,
+                    )
+                    .map(|()| {
+                        save_record(&id.0, 4345, config.generation);
+                        AcpClient::fake_for_test(id).0.with_runner_pid(4345)
+                    });
+                    Box::pin(async move { launched })
+                });
+            let control = Arc::new(FakeProcessControl::default());
+            control.alive(4345);
+            let (sink, store, _rx, _store_tmp) = channel_sink();
+            let sup = Supervisor::new(sink)
+                .with_process_control(control)
+                .with_launcher(launcher)
+                .with_adapter_installer(installer);
+            let mut request = spawn_request("s-setup-change");
+            (request.agent, request.tool) = ("zeta".into(), "zeta".into());
+            let explicit = crate::process::worker_registry::ResumeAuthority::Explicit;
+            let result = sup.spawn(request, explicit).await;
+            assert_eq!(result.is_ok(), !expected.is_empty(), "{result:?}");
+            assert_eq!(*launches.lock().unwrap(), expected);
+            let events: Vec<_> = store.replay_from("s-setup-change", 0);
+            let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
+            assert!(degraded_notices(&events).is_empty());
+            let _ = sup.shutdown("s-setup-change").await;
+        }
+    }
+
+    /// A neutral boot whose setup sees the definition change again after its one move refuses
+    /// the launch: only a change the launcher detects earns another start.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_neutral_setup_that_exhausts_its_move_refuses_the_launch() {
+        use crate::session::test_support::install_zeta_acp_plugin;
+        let version = |pin: &str| {
+            format!(
+                "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n"
+            )
+        };
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_home, _temp) = isolate_home();
+        install_zeta_acp_plugin(&version("1.0.0"));
+        // The first setup keeps 1.0.0; the neutral boot's setup and its redo each update.
+        let updates = std::sync::Mutex::new(std::collections::VecDeque::from([
+            None,
+            Some("2.0.0"),
+            Some("3.0.0"),
+        ]));
+        let installer: super::super::AdapterInstaller = Arc::new(move |_| {
+            if let Some(Some(pin)) = updates.lock().unwrap().pop_front() {
+                install_zeta_acp_plugin(&version(pin));
+            }
+            Box::pin(async { Ok(()) })
+        });
+        let launches: Arc<std::sync::Mutex<Vec<bool>>> = Default::default();
+        let (seen, control) = (launches.clone(), Arc::new(FakeProcessControl::default()));
+        let failed = control.clone();
+        let launcher: super::super::Launcher =
+            Arc::new(move |config: SpawnConfig, id: AcpSessionId| {
+                seen.lock().unwrap().push(config.proxy.is_some());
+                let lease = config.launch_lease.as_ref().unwrap();
+                lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                assert!(lease.record_runner(attested_test_identity(4401, config.generation)));
+                save_attested_test_record(&id.0, 4401, config.generation);
+                failed.alive(4401);
+                Box::pin(async { Err(bad_hello()) })
+            });
+        let (sink, _store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(sink)
+            .with_process_control(control)
+            .with_launcher(launcher)
+            .with_adapter_installer(installer);
+        let mut request = spawn_request("s-neutral-setup");
+        (request.agent, request.tool) = ("zeta".into(), "zeta".into());
+        let explicit = crate::process::worker_registry::ResumeAuthority::Explicit;
+        let result = sup.spawn(request, explicit).await;
+        let changed = matches!(
+            result,
+            Err(SupervisorError::Acp(
+                AcpError::AdapterDefinitionChanged { .. }
+            ))
+        );
+        assert!(changed, "{result:?}");
+        assert_eq!(
+            *launches.lock().unwrap(),
+            [true],
+            "no launch after the setup"
+        );
+        let _ = sup.shutdown("s-neutral-setup").await;
     }
 }

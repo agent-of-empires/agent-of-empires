@@ -51,6 +51,10 @@ export function ExecuteToolCard({ tool, result }: ToolCardProps) {
   const command = primaryArg(tool, args, "command", "cmd", "args") ?? "(no command)";
   const description = pickStr(args, "description");
   const output = result?.text ?? "";
+  const unwrapped = unwrapMarkdownFence(output);
+  // Only the adapter's console wrapper is not part of the command output.
+  const consoleWrapped = unwrapped.lang === "console";
+  const outputText = consoleWrapped ? unwrapped.text : output;
   const [open, setOpen] = useToolCardExpansion(status);
 
   return (
@@ -67,9 +71,7 @@ export function ExecuteToolCard({ tool, result }: ToolCardProps) {
         </>
       }
       meta={
-        output && status !== "running" ? (
-          <span className={META}>{unwrapMarkdownFence(output).text.split("\n").length} lines</span>
-        ) : undefined
+        output && status !== "running" ? <span className={META}>{outputText.split("\n").length} lines</span> : undefined
       }
       expanded={open}
       onToggle={() => setOpen((v) => !v)}
@@ -83,7 +85,12 @@ export function ExecuteToolCard({ tool, result }: ToolCardProps) {
           {/* The header truncates; the body shows the full command. */}
           <HighlightedBlock text={command} language="bash" maxLines={6} />
           {output && status !== "err" ? (
-            <HighlightedBlock text={output} language="bash" maxLines={20} />
+            <HighlightedBlock
+              text={outputText}
+              language={consoleWrapped ? "console" : "bash"}
+              maxLines={20}
+              unwrapFence={false}
+            />
           ) : status !== "err" ? (
             <PlaceholderLine>{status === "running" ? "Running…" : "(no output)"}</PlaceholderLine>
           ) : null}
@@ -369,6 +376,8 @@ export function GenericToolCard({ tool, result }: ToolCardProps) {
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
   const output = result?.text ?? "";
+  const args = useToolArgs(tool);
+  const hasInput = args ? Object.keys(args).some((k) => !isAcpBookkeepingKey(k)) : Boolean(tool.args_preview);
   return (
     <CardChrome
       status={status}
@@ -378,10 +387,10 @@ export function GenericToolCard({ tool, result }: ToolCardProps) {
       label={tool.kind || "tool"}
       primary={tool.name}
       expanded={open}
-      onToggle={status === "err" || tool.args_preview || output ? () => setOpen((v) => !v) : undefined}
+      onToggle={status === "err" || hasInput || output ? () => setOpen((v) => !v) : undefined}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
-          {tool.args_preview && <ToolInputBlock rawText={tool.args_preview} />}
+          {hasInput && <ToolInputBlock rawText={tool.args_preview} />}
           {output && status !== "err" && <ToolOutputBlock text={output} />}
         </ToolErrorBody>
       }

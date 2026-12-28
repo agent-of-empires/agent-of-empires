@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::SessionScope;
+use crate::{SessionScope, View};
 
 /// Current `AgentProfileWire` shape version. Bump when a field is renamed, removed or retyped.
 pub const WIRE_VERSION: u32 = 2;
@@ -307,8 +307,9 @@ pub struct CreateSessionBody {
     /// Used only for new branches; empty selects the repository default.
     #[serde(default)]
     pub base_branch: Option<String>,
-    #[serde(default)]
-    pub sandbox: bool,
+    /// Omitted is off, except that a Structured fork follows its source session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
     #[serde(default)]
     pub extra_args: String,
     #[serde(default)]
@@ -461,6 +462,139 @@ pub struct WorktreeEditOutcome {
 #[serde(deny_unknown_fields)]
 pub struct StopTerminalBody {
     pub expected_profile: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetSessionIdBody {
+    pub expected_profile: String,
+    pub expected_title: String,
+    pub expected_created_at: String,
+    pub expected_generation: u64,
+    pub expected_view: View,
+    pub session_id: String,
+    pub store: Option<std::path::PathBuf>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionImportPlanBody {
+    pub profile: Option<String>,
+    /// Absolute roots on the Daemon host; None means all projects.
+    pub roots: Option<Vec<std::path::PathBuf>>,
+    /// Absolute Claude store selected by the local Unix peer.
+    pub claude_config_dir: std::path::PathBuf,
+    pub structured: bool,
+    pub group: Option<String>,
+    pub prepare_apply: bool,
+    pub launch: bool,
+    pub size: Option<TerminalSize>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SessionImportCandidate {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub cwd: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SessionImportPlan {
+    pub plan_id: Option<String>,
+    pub candidates: Vec<SessionImportCandidate>,
+    pub already_imported: usize,
+    pub missing_cwd: usize,
+    pub limit: Option<usize>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyMaintenancePlanBody {
+    pub plan_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SessionImportOutcome<T = serde_json::Value> {
+    pub created_ids: Vec<String>,
+    pub skipped_paths: Vec<String>,
+    pub launch_selection: Option<ImportLaunchSelection<T>>,
+    #[serde(default)]
+    pub reconciliation_required: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ImportLaunchSelection<T = serde_json::Value> {
+    pub epoch: String,
+    pub profile: String,
+    pub targets: Vec<(String, T)>,
+    pub size: Option<TerminalSize>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ImportedSessionLaunch {
+    #[serde(default)]
+    pub id: String,
+    pub title: String,
+    pub failure: Option<String>,
+    #[serde(default)]
+    pub unconfirmed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeCleanupPlanBody {
+    pub profile: Option<String>,
+    pub directory: std::path::PathBuf,
+    pub prepare_apply: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CleanupCheckout {
+    pub path: String,
+    pub branch: Option<String>,
+    pub changed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WorktreeCleanupPlan {
+    pub plan_id: Option<String>,
+    pub sessions: Vec<OrphanSessionCandidate>,
+    #[serde(default)]
+    pub unchecked_sessions: Vec<UncheckedOrphanSession>,
+    #[serde(default)]
+    pub more_unchecked_sessions: usize,
+    pub worktrees: Vec<CleanupCheckout>,
+    pub protected: Vec<CleanupCheckout>,
+    pub worktrees_unchecked: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WorktreeCleanupOutcome {
+    pub removed_sessions: usize,
+    pub busy_sessions: Vec<String>,
+    #[serde(default)]
+    pub kept_sessions: Vec<KeptOrphanSession>,
+    pub removed_worktrees: usize,
+    pub worktrees: Vec<CleanupCheckoutResult>,
+    pub worktrees_unchecked: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CleanupCheckoutResult {
+    pub path: String,
+    pub status: CleanupCheckoutStatus,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CleanupCheckoutStatus {
+    Removed,
+    InUse,
+    Changed { repo: String },
+    PurgeUnavailable,
+    PurgeInProgress,
+    Replaced,
+    Failed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -971,6 +1105,47 @@ pub enum McpRedirectMode {
     Paste,
 }
 
+/// A one-time code that signs in a new device, as answered to the device that made it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NewDeviceCode {
+    pub id: String,
+    pub code: String,
+    /// Where the new device can open the dashboard.
+    pub address: String,
+    /// `address` with the code after `#`.
+    pub link: String,
+    /// None from a Daemon built without the dashboard.
+    pub qr_svg: Option<String>,
+    pub expires_in_secs: u64,
+}
+
+impl std::fmt::Debug for NewDeviceCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewDeviceCode")
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the device that made a code sees of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DeviceCodeStatus {
+    Open {
+        expires_in_secs: u64,
+    },
+    Claimed {
+        number: u8,
+        user_agent: String,
+        ip: String,
+        expires_in_secs: u64,
+    },
+    Allowed,
+    SignedIn,
+    /// Too many wrong codes ended it.
+    TooManyGuesses,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct McpLoginStarted {
     pub attempt_id: String,
@@ -1351,6 +1526,43 @@ pub struct PluginPageTerminalBody {
     /// See [`StartSessionBody::only_if_running`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub only_if_running: bool,
+}
+
+/// Opens a home terminal shell.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HomeTerminalBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<TerminalSize>,
+    /// See [`StartSessionBody::only_if_running`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_if_running: bool,
+}
+
+/// Ends a home terminal shell.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseHomeTerminalBody {
+    /// The shell that is meant, as [`HomeTerminal::input_pane`] gave it.
+    pub input_pane: crate::LegacyToolObservation,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HomeTerminal {
+    pub tmux_session: String,
+    pub status: TerminalTargetStatus,
+    /// See [`PluginPageTerminal::input_pane`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_pane: Option<crate::LegacyToolObservation>,
+}
+
+/// The home terminal shells that run, by index.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HomeTerminals {
+    pub running: Vec<u32>,
+    /// The tmux session of shell 0 while it runs, on the Daemon's tmux server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_session: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2137,6 +2349,18 @@ pub struct PendingApproval {
     /// the pre-#3741 projection.
     #[serde(default)]
     pub choice: bool,
+    /// The decision a pane approval already took while the plugin's report still
+    /// names its prompt (`Allow`, `AllowAlways`, or `Deny`); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_decision: Option<String>,
+    /// True when only `accepted_decision` may be retried; a retry publishes a fresh
+    /// reply and wakes the pane again.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub retry: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2494,8 +2718,9 @@ pub struct SessionResponse {
     /// as reported by the Daemon. Resume-only ACP
     /// agents (e.g. `aoe-agent`) are ACP-capable yet not forkable, so the web
     /// gates "Fork" on this AND `acp_session_id` rather than on a captured id
-    /// alone. Omitted (read as not-forkable) for terminal sessions and
-    /// non-forkable agents.
+    /// alone. Omitted (read as not-forkable) for terminal sessions, non-forkable
+    /// agents, and sandboxed sessions whose sandbox doesn't hold a conversation
+    /// file AoE can copy.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acp_can_fork: bool,
     /// `acp.structured_view = off` for this session's profile and project: a

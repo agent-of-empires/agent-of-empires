@@ -39,6 +39,8 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
     #[serde(default)]
     pub skills: SkillsConfig,
+    #[serde(default)]
+    pub speech: SpeechConfig,
 
     #[serde(default)]
     pub worktree: WorktreeConfig,
@@ -239,6 +241,10 @@ pub struct CapabilityGrant {
     /// Digest of the effective Terminal and ACP takeovers and sandbox mount eligibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover_policy: Option<String>,
+    /// Digest of each declared ACP adapter's `package.json` and lockfile, by ACP agent id.
+    /// Missing entries mean the grant predates the adapter and needs one re-approval.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adapter_digests: BTreeMap<String, String>,
     /// When the user approved the grant.
     pub granted_at: crate::time::Timestamp,
 }
@@ -656,29 +662,14 @@ pub struct AcpConfig {
         summary = "How long an info or warning banner stays before it goes away on its own."
     )]
     pub notice_timeout_secs: u32,
-    /// Silent-orphan watchdog: vendor-agnostic correctness grace. When
-    /// a prompt is in flight, `tool_calls_in_flight` is empty, at least
-    /// one progress notification has arrived, and no further progress
-    /// arrives for this many seconds, the daemon sends best-effort
-    /// `session/cancel` and arms the existing cancel-escalation grace.
-    /// Closes the gap where claude-agent-acp finishes streaming but
-    /// never sends `PromptResponse` (upstream
-    /// agentclientprotocol/claude-agent-acp#688). Upstream
-    /// agentclientprotocol/claude-agent-acp#706 (shipped in 0.37.0)
-    /// recovers the prompt stream after a failed turn for some cases,
-    /// reducing the false-positive rate, but cannot rescue every wedge
-    /// (transport-level stalls, child process hangs, lost terminal
-    /// frames), so the watchdog stays as the vendor-agnostic floor.
-    /// Default 120s; raised
-    /// from 60s in #1360 so async-agent flows (Claude SDK `Agent` tool
-    /// with `isAsync: true`) get a longer wait window before the
-    /// watchdog cancels them. `0` disables the watchdog. Long-running
-    /// tools are not affected; the watchdog only fires when no
-    /// in-flight tool call is open. The async-agent extension lifts the
-    /// effective grace to at least 30 minutes when the daemon observes
-    /// an async-agent launch in the current prompt. Nonzero values
-    /// below 120 clamp up at runtime so a typo cannot disable the
-    /// watchdog accidentally. See #1240, #1360.
+    /// Silent-orphan watchdog: once a turn has shown progress, how long it may
+    /// go without more, with no tool call open, before the daemon cancels it.
+    /// It covers an adapter that finishes streaming but never sends
+    /// `PromptResponse` (agentclientprotocol/claude-agent-acp#688). Default
+    /// 120s; `0` disables it, and other values clamp up to 120 so a typo
+    /// cannot. Claude gets at least 480s and Codex 300s, since both can work
+    /// for minutes without reporting anything. A turn that launched an async
+    /// agent gets at least 30 minutes. See #1240, #1360, #7378.
     #[serde(default = "default_silent_orphan_grace_secs")]
     #[setting(
         label = "Cancel a stuck reply after",
@@ -687,7 +678,7 @@ pub struct AcpConfig {
         zero = "off",
         min = 0,
         advanced,
-        summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on."
+        summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on. Claude gets at least 480 seconds and Codex 300."
     )]
     pub silent_orphan_grace_secs: u32,
     /// Auto-stop idle acp workers: seconds of inactivity (no acp events, no
@@ -1244,6 +1235,18 @@ pub struct SessionConfig {
         summary = "CPU, memory and running Agents at the bottom of the sidebar."
     )]
     pub show_diagnostics_pane: bool,
+
+    /// List the home terminal, a shell on this computer that belongs to no
+    /// session, as the last row of the TUI session list. The command palette
+    /// opens it either way.
+    #[serde(default)]
+    #[setting(
+        label = "Terminal row",
+        widget = "toggle",
+        tui_only,
+        summary = "A shell on this computer, at the bottom of the sidebar. The command palette opens it either way."
+    )]
+    pub show_terminal_row: bool,
 
     /// Side of the TUI session list. Narrow terminals keep the list above the preview.
     #[serde(default)]
@@ -2308,6 +2311,7 @@ impl Default for SessionConfig {
             pre_trust_agent_folders: false,
             plugin_staging_sandbox: false,
             show_diagnostics_pane: false,
+            show_terminal_row: false,
             sidebar_position: SidebarPosition::default(),
             narrow_layout: NarrowLayout::default(),
             narrow_breakpoint: default_narrow_breakpoint(),
@@ -2751,6 +2755,29 @@ pub struct WebConfig {
     )]
     pub notify_wait_for_response_secs: u64,
 
+    /// Show the command or path being approved, and the question and answer text, with an
+    /// approval or question notification.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Show request details in notifications",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "Show the command or path and the question text on the lock screen. Off uses generic text such as 'Wants to run a command'."
+    )]
+    pub notify_show_request_details: bool,
+
+    /// Offer Allow once, Deny and answer buttons on approval and question notifications.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Answer from the notification",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "Show Allow once, Deny and answer buttons on the notification. Off means tapping it opens the session."
+    )]
+    pub notify_inline_actions: bool,
+
     /// Ids of plugins that may not send push notifications to the user's devices. Their messages
     /// in AoE itself still show.
     #[serde(default)]
@@ -2827,6 +2854,35 @@ pub struct WebConfig {
         summary = "Only with keyboard hides the phone key row while the keyboard is closed; the typing bar stays."
     )]
     pub mobile_key_bar: MobileKeyBar,
+
+    /// What the dashboard's server switcher calls this Daemon, at every address it is opened at.
+    /// Empty shows the host name.
+    #[serde(default)]
+    #[setting(
+        label = "This server's name",
+        widget = "text",
+        web_only,
+        web_tab = "security",
+        global_only,
+        web = "elevation:names this server in the dashboard's server switcher",
+        summary = "Shown in the switcher at the bottom of the session list. Empty shows the host name."
+    )]
+    pub server_name: String,
+
+    /// Other Daemons, as `Name=https://host`. The dashboard's server switcher opens each one's own
+    /// dashboard. An address holds no token, and nothing is sent there.
+    #[serde(default)]
+    #[setting(
+        label = "Other servers",
+        widget = "custom:servers",
+        validate = "server_list",
+        web_only,
+        web_tab = "security",
+        global_only,
+        web = "elevation:chooses where the dashboard's server switcher sends you to sign in",
+        summary = "Listed in the switcher at the bottom of the session list. Each one opens its own dashboard, with its own sign-in."
+    )]
+    pub servers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2846,12 +2902,16 @@ impl Default for WebConfig {
             notify_on_error: true,
             notify_on_wake_fire: true,
             notify_wait_for_response_secs: default_attention_wait_secs(),
+            notify_show_request_details: true,
+            notify_inline_actions: true,
             notify_muted_plugins: Vec::new(),
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,
             auto_open_plugin_panes: false,
             show_sidebar_counts: true,
             mobile_key_bar: MobileKeyBar::default(),
+            server_name: String::new(),
+            servers: Vec::new(),
         }
     }
 }
@@ -2929,9 +2989,30 @@ const fn default_serve_port() -> u16 {
     DEFAULT_SERVE_PORT
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SettingsSection)]
 #[setting_section(name = "serve", category = "Web")]
 pub struct ServeConfig {
+    /// Start the Web dashboard when a CLI or TUI client autostarts the Daemon.
+    #[serde(default)]
+    #[setting(
+        label = "Web dashboard on autostart",
+        widget = "toggle",
+        global_only,
+        web = "elevation:changes the Daemon's network exposure",
+        summary = "Start the dashboard with the saved Web settings on the next automatic start."
+    )]
+    pub enabled: bool,
+
+    /// The last exposure policy committed by the Daemon's managed settings update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[setting(skip)]
+    pub bootstrap: Option<ServeBootstrap>,
+
+    /// Replay the saved Tunnel even when MCP has not opted into TCP autostart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[setting(skip)]
+    pub tunnel_opt_in: bool,
+
     /// TCP port for a newly started `aoe serve` daemon. `--port` and the
     /// `AOE_SERVE_PORT` environment variable take precedence. A running daemon
     /// keeps its recorded port across `--restart`.
@@ -2968,7 +3049,7 @@ pub struct ServeConfig {
         widget = "toggle",
         global_only,
         web = "elevation:exposes the Daemon to the public internet",
-        summary = "Open a public tunnel the next time AoE autostarts the Daemon. Needs a Daemon passphrase."
+        summary = "Open a public tunnel on autostart. Without MCP, a manually configured tunnel must first be enabled from the command line. Requires a Daemon passphrase."
     )]
     pub remote: bool,
 
@@ -3011,6 +3092,9 @@ pub struct ServeConfig {
 impl Default for ServeConfig {
     fn default() -> Self {
         Self {
+            enabled: false,
+            bootstrap: None,
+            tunnel_opt_in: false,
             port: DEFAULT_SERVE_PORT,
             funnel_port: FunnelPort::default(),
             remote: false,
@@ -3019,6 +3103,20 @@ impl Default for ServeConfig {
             no_tailscale: false,
         }
     }
+}
+
+/// Companion policy needed to autostart the last configured Web exposure safely.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServeBootstrap {
+    pub host: String,
+    pub auth: crate::daemon::serve_launch::AuthMode,
+    pub require_passphrase: bool,
+    pub behind_proxy: bool,
+    pub tailnet: bool,
+    pub read_only: bool,
+    pub cityhall: bool,
+    pub allowed_host: Vec<String>,
+    pub allowed_origin: Vec<String>,
 }
 
 /// The ports Tailscale Funnel can listen on.
@@ -3319,6 +3417,30 @@ pub struct SkillsConfig {
     pub auto_propagate: bool,
 }
 
+/// Speech input. The connection to the Speech server holds its sign-in, so it is in `speech.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
+#[setting_section(name = "speech", category = "Speech")]
+pub struct SpeechConfig {
+    /// Suggest a word the user fixed in two dictated messages for My words. Only with the user's own Speech server.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Suggest words I fix twice",
+        widget = "toggle",
+        web_only,
+        global_only,
+        summary = "Fix the same dictated word in two messages, and it waits under Suggested in My words."
+    )]
+    pub suggest_words: bool,
+}
+
+impl Default for SpeechConfig {
+    fn default() -> Self {
+        Self {
+            suggest_words: true,
+        }
+    }
+}
+
 /// Anonymous, opt-in usage telemetry. Off by default; mirrors the privacy
 /// posture of [`UpdatesConfig`] (the only other outbound call in the tool).
 ///
@@ -3513,6 +3635,19 @@ pub struct SandboxConfig {
         summary = "Each Session's Agent runs inside its own container. It can reach the Project's files and any folders from your computer you add under Extra folders."
     )]
     pub enabled_by_default: bool,
+
+    /// Refuse to create or start a session outside a sandbox. Read from the global config only
+    /// (see [`enforce_sandbox`]), so no profile, project or repository can turn it off.
+    #[serde(default)]
+    #[setting(
+        label = "Require a sandbox",
+        widget = "toggle",
+        web = "local_only:turning it off lets agents run on the host",
+        repo = "deny",
+        global_only,
+        summary = "Sessions only start in a sandbox. Without a Container runtime they don't start at all. Turning this on ends nothing by itself, but a Session running on the host may end the next time it stops, for example when it's idle or restarts, and can't start again."
+    )]
+    pub required: bool,
 
     /// Container runtime for sandboxing.
     #[serde(default)]
@@ -3876,6 +4011,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             enabled_by_default: false,
+            required: false,
             default_image: None,
             extra_volumes: Vec::new(),
             environment: default_sandbox_environment(),
@@ -3902,7 +4038,32 @@ impl Default for SandboxConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("sandbox.required is on in the global config, so a session cannot run outside a sandbox")]
+pub struct SandboxRequired;
+
+/// Refuse a launch that `sandbox.required` prohibits. Only that key is read, so a mistake
+/// elsewhere in the global config does not refuse host launches; a `config.toml` that does not
+/// parse, or whose `required` is not a boolean, does, since it may hold the requirement.
+pub fn enforce_sandbox(sandboxed: bool) -> Result<()> {
+    anyhow::ensure!(
+        sandboxed || !Config::load_sandbox_required()?,
+        SandboxRequired
+    );
+    Ok(())
+}
+
+/// Whether `sandbox.required` is on. A config [`enforce_sandbox`] cannot read counts as on.
+pub fn sandbox_required() -> bool {
+    enforce_sandbox(false).is_err()
+}
+
 impl SandboxConfig {
+    /// Whether a new session that names no choice is sandboxed.
+    pub fn on_by_default(&self) -> bool {
+        self.required || self.enabled_by_default
+    }
+
     /// The image new sandboxes use when nothing more specific is requested.
     pub fn effective_image(&self) -> String {
         self.resolve_image(None)
@@ -4616,6 +4777,22 @@ impl Config {
         let config =
             MEMO.get_or_load(path.clone(), [&path, &state], || Self::load_via(&read_file))?;
         Ok(Config::clone(&config))
+    }
+
+    fn load_sandbox_required() -> Result<bool> {
+        let table = Self::load_raw_table()?;
+        let Some(sandbox) = table.get("sandbox") else {
+            return Ok(false);
+        };
+        let Some(sandbox) = sandbox.as_table() else {
+            anyhow::bail!("[sandbox] in config.toml is not a table");
+        };
+        match sandbox.get("required") {
+            None => Ok(false),
+            Some(required) => required.as_bool().ok_or_else(|| {
+                anyhow::anyhow!("[sandbox] required in config.toml is not true or false")
+            }),
+        }
     }
 
     /// The `[mcp.toggles]` table alone, so an unrelated broken table or `state.toml` does not hide it.
@@ -6439,6 +6616,29 @@ mod tests {
         assert_eq!(saved_image().as_deref(), Some("my/img:1"));
         update_config(|config| config.sandbox.default_image = None).unwrap();
         assert_eq!(saved_image(), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn enforce_sandbox_reads_only_sandbox_required() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        fs::create_dir_all(get_app_dir().unwrap()).unwrap();
+        fs::write(state_path().unwrap(), "not toml").unwrap();
+        let broken_port = "[serve]\nport = \"x\"\n";
+        for (config, expected) in [
+            (broken_port.to_string(), Ok(())),
+            (
+                format!("{broken_port}[sandbox]\nrequired = true\n"),
+                Err(true),
+            ),
+            ("[sandbox]\nrequired = \"yes\"\n".to_string(), Err(false)),
+            ("not toml".to_string(), Err(false)),
+        ] {
+            fs::write(config_path().unwrap(), &config).unwrap();
+            let refused = enforce_sandbox(false).map_err(|e| e.is::<SandboxRequired>());
+            assert_eq!(refused, expected, "{config}");
+            assert!(enforce_sandbox(true).is_ok(), "{config}");
+        }
     }
 
     #[test]

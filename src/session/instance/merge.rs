@@ -363,6 +363,9 @@ impl Instance {
         self.acp_load_session_capable = None;
         self.resume_probe_failed_sid = None;
         self.active_execution = None;
+        // Both name a launch of the outgoing tool, which says nothing about a restored conversation.
+        self.unwritten_pin = None;
+        self.launch_declaration = None;
         self.sandbox_launch = None;
         self.acp_effort = None;
         self.acp_model_config.clear();
@@ -1237,9 +1240,19 @@ mod tests {
         inst.agent_model = Some("claude-opus-4-7".to_string());
         inst.agent_name = Some("claude-code".to_string());
         inst.acp_mode_id = Some("plan".to_string());
+        inst.unwritten_pin = Some(super::UnwrittenPin {
+            session_id: "claude-session-123".into(),
+            launch_id: "launch-1".into(),
+        });
+        inst.launch_declaration = Some(LaunchDeclaration {
+            plugin: "aoe.capture".into(),
+            command: "claude".into(),
+        });
 
         inst.swap_tool("pi");
         assert_eq!(inst.tool, "pi");
+        assert!(inst.unwritten_pin.is_none());
+        assert!(inst.launch_declaration.is_none());
         assert_eq!(
             (inst.agent_session_id.clone(), inst.acp_session_id.clone()),
             (None, None)
@@ -1405,6 +1418,7 @@ mod tests {
     fn swap_tool_stops_the_poller_of_the_execution_it_drops() {
         let mut inst = tool_instance("claude", "/home/user/project");
         let execution = ActiveExecution {
+            capture_plugin: None,
             launch_id: "launch-1".into(),
             binding: crate::session::instance::ExecutionBinding {
                 agent: "claude".into(),
@@ -1452,6 +1466,7 @@ mod tests {
     #[test]
     fn a_relaunch_snapshot_for_another_agent_is_refused() {
         let execution = ActiveExecution {
+            capture_plugin: None,
             launch_id: "launch-1".into(),
             binding: crate::session::instance::ExecutionBinding {
                 agent: "claude".into(),

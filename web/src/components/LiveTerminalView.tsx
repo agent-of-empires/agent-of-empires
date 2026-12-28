@@ -32,31 +32,40 @@ import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
 import { Spinner } from "./Dialog";
 import { BUTTON_INLINE } from "../lib/surfaces";
-import { ensureSession, ensureTerminal, isStartRefusal, pasteImage, PasteImageError } from "../lib/api";
+import {
+  ensureHomeTerminal,
+  ensureSession,
+  ensureTerminal,
+  isStartRefusal,
+  pasteImage,
+  PasteImageError,
+} from "../lib/api";
+import { homeShellPane } from "../lib/homeShells";
 import { reportError } from "../lib/toastBus";
 import { armClipboardWrite, writeClipboard } from "../lib/clipboard";
 import type { ArmedClipboardWrite } from "../lib/clipboard";
-import type { SessionResponse } from "../lib/types";
+import type { ShellOwner } from "../lib/pairedShells";
 import {
   FOCUS_TERMINAL_EVENT,
   consumePendingTerminalFocus,
+  cancelPendingSessionInputFocus,
   focusIntentMatches,
   setPendingTerminalFocus,
   type FocusTerminalDetail,
 } from "../lib/terminalFocus";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "../lib/safeStorage";
 import { isSessionActive } from "../lib/session";
-import { publishLivePane } from "../lib/liveControl";
+import { publishLivePane, type LivePaneControl } from "../lib/liveControl";
 import { SEND_TERMINAL_KEYS_EVENT, type SendTerminalKeysDetail } from "../lib/terminalKeys";
 import { LiveControlStrip } from "./LiveControlStrip";
 import { PromptBlockedNote } from "./PromptBlockedNote";
 
 interface Props {
   readOnly: boolean;
-  session: SessionResponse;
+  session: ShellOwner;
   active?: boolean;
   /** Which tmux surface this view renders. */
-  surface?: "agent" | "paired-host" | "paired-container";
+  surface?: LivePaneControl["surface"];
   /** Paired-terminal instance index for the tabbed terminal groups (#2437).
    *  Ignored for the agent surface; 0 is the primary paired shell. */
   terminalIndex?: number;
@@ -83,6 +92,7 @@ const SURFACES = {
     focusTarget: "paired" as const,
     dataTerm: "paired",
   },
+  home: { wsPath: "/api/home-terminal/live-ws", focusTarget: "paired" as const, dataTerm: "paired" },
 };
 
 /** Touch-device agent terminal: chrome around the capture-snapshot live pane (MobileLiveTerminal). */
@@ -94,7 +104,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const focusSession = session.id;
   // Paired terminals carry their instance index as a query param so the
   // server attaches the right tmux session; the agent surface ignores it.
-  const wsPath = surface === "agent" ? base.wsPath : `${base.wsPath}?index=${terminalIndex}`;
+  const pane = surface === "home" ? `&pane=${encodeURIComponent(homeShellPane(terminalIndex) ?? "null")}` : "";
+  const wsPath = surface === "agent" ? base.wsPath : `${base.wsPath}?index=${terminalIndex}${pane}`;
   // Touch-only chrome (the soft-keyboard toolbar and its toggle FAB) is pointless with a physical keyboard, so it
   // stays off fine-pointer devices now that this view also renders on desktop.
   const coarse = useIsCoarsePointer();
@@ -113,21 +124,31 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   if (errored !== wasErrored && (errored || session.status !== "Deleting")) setWasErrored(errored);
   const errorHeld = errored || (wasErrored && session.status === "Deleting");
   const clipboardArmRef = useRef<ArmedClipboardWrite | null>(null);
-  const receiveAgentClipboard = useCallback((text: string) => {
-    const armed = clipboardArmRef.current;
-    clipboardArmRef.current = null;
-    if (!armed?.resolve(text)) void writeClipboard(text);
-  }, []);
+  const receiveAgentClipboard = useCallback(
+    (text: string) => {
+      const armed = clipboardArmRef.current;
+      clipboardArmRef.current = null;
+      // A retained terminal still receives socket frames while another Session is shown.
+      if (!active) {
+        armed?.cancel();
+        return;
+      }
+      if (!armed?.resolve(text)) void writeClipboard(text);
+    },
+    [active],
+  );
   const armAgentClipboard = useCallback(() => {
+    if (!active) return;
     clipboardArmRef.current?.cancel();
     clipboardArmRef.current = armClipboardWrite();
-  }, []);
+  }, [active]);
+  // Hiding a terminal, like unmounting one, revokes an outstanding copy gesture.
   useEffect(
     () => () => {
       clipboardArmRef.current?.cancel();
       clipboardArmRef.current = null;
     },
-    [],
+    [active],
   );
   // Each surface is its own pane, so a grid on one must not clear another's dismissal. Callers key this view by
   // session, surface and index, so the key is fixed for its lifetime.
@@ -448,15 +469,19 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const uploadPastedImage = useCallback(
     async (file: File, canWrite: () => boolean) => {
       if (!canWrite()) return null;
+      if (surface === "home") {
+        reportError(`${file.name || "Image"} not attached: this terminal takes no images.`);
+        return null;
+      }
       try {
-        return await pasteImage(session.id, file, canWrite);
+        return await pasteImage(session.id, file, surface, canWrite);
       } catch (e) {
         const reason = e instanceof PasteImageError ? e.reason : "failed";
         reportError(`${file.name || "Image"} not attached: ${UPLOAD_REFUSALS[reason]}`);
         return null;
       }
     },
-    [session.id],
+    [session.id, surface],
   );
 
   const focusSelf = useCallback(() => {
@@ -500,7 +525,9 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     const ensure =
       surface === "agent"
         ? ensureSession(session.id, controller.signal)
-        : ensureTerminal(session.id, terminalIndex, surface === "paired-container", controller.signal);
+        : surface === "home"
+          ? ensureHomeTerminal(terminalIndex)
+          : ensureTerminal(session.id, terminalIndex, surface === "paired-container", controller.signal);
     return ensure
       .then((res) => {
         if (controller.signal.aborted) return;
@@ -511,8 +538,11 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         } else if (res.error === "lifecycle_busy" && sentWhileStarting) {
           setEnsureAfterStart(true);
         } else {
+          if (surface === "agent") cancelPendingSessionInputFocus(session.id);
           setEnsureState("error");
-          setEnsureError(res.message ?? "Could not start session.");
+          setEnsureError(
+            res.message ?? (surface === "home" ? "Could not start the terminal." : "Could not start session."),
+          );
           setEnsureRetryable(!isStartRefusal(res.error));
         }
       })
@@ -595,7 +625,9 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     return (
       <div className="flex-1 flex items-center justify-center gap-2 bg-surface-950 text-text-dim">
         <Spinner />
-        <span className="text-meta text-text-secondary">Starting session...</span>
+        <span className="text-meta text-text-secondary">
+          {surface === "home" ? "Starting terminal..." : "Starting session..."}
+        </span>
       </div>
     );
   }
@@ -636,7 +668,12 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         }`}
       />
 
-      <TerminalConnectionBanners banner={banner} onRetry={reconnect} onRestart={readOnly ? undefined : retryEnsure} />
+      <TerminalConnectionBanners
+        banner={banner}
+        exitedText={surface === "agent" ? "Agent exited" : "Shell ended"}
+        onRetry={reconnect}
+        onRestart={readOnly ? undefined : retryEnsure}
+      />
 
       {(ensureWarning || session.initial_prompt_error) && (
         <div className="absolute left-0 right-0 top-12 z-20 flex flex-col items-center gap-2 px-3 pointer-events-none">
@@ -676,6 +713,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           transport={live.state.transport}
           armAgentClipboard={armAgentClipboard}
           connected={live.state.connected}
+          isOwner={live.state.isOwner}
           active={active}
           reading={live.state.reading}
           sendResize={live.sendResize}

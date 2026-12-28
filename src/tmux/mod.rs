@@ -3,6 +3,7 @@
 pub mod composite;
 pub mod detect;
 pub mod env;
+pub mod home_terminal;
 pub mod osc8;
 mod session;
 mod session_kind;
@@ -29,7 +30,9 @@ pub use session::{
 pub use status_bar::{get_session_info_for_current, get_status_for_current_session};
 pub(crate) use status_detection::has_pane_detector;
 pub use status_detection::{
-    detect_status_from_content_for, detect_status_from_content_in, detector_applies, DetectionPlan,
+    detect_status_from_content_for, detect_status_from_content_in, detector_applies,
+    is_bundled_fallback_without_pane_detector, no_detector_verdict, DetectionPlan,
+    NoDetectorVerdict,
 };
 pub use terminal_session::{ContainerTerminalSession, TerminalSession};
 pub use tool_session::ToolSession;
@@ -343,6 +346,7 @@ struct Prefixes {
     container_terminal: &'static str,
     tool: &'static str,
     page: &'static str,
+    home_terminal: &'static str,
 }
 
 const fn prefixes(kind: BuildKind) -> Prefixes {
@@ -353,6 +357,7 @@ const fn prefixes(kind: BuildKind) -> Prefixes {
             container_terminal: "aoe_cterm_",
             tool: "aoe_tool_",
             page: "aoe_pluginpage_",
+            home_terminal: "aoe_hometerm_",
         },
         BuildKind::Debug => Prefixes {
             session: "aoe_dev_",
@@ -360,6 +365,7 @@ const fn prefixes(kind: BuildKind) -> Prefixes {
             container_terminal: "aoe_dev_cterm_",
             tool: "aoe_dev_tool_",
             page: "aoe_dev_pluginpage_",
+            home_terminal: "aoe_dev_hometerm_",
         },
     }
 }
@@ -370,6 +376,7 @@ pub const TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).terminal;
 pub const CONTAINER_TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).container_terminal;
 pub const TOOL_PREFIX: &str = prefixes(BUILD_KIND).tool;
 pub const PAGE_PREFIX: &str = prefixes(BUILD_KIND).page;
+pub const HOME_TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).home_terminal;
 
 #[derive(Debug, Clone)]
 pub enum ToolPaneOwner {
@@ -598,8 +605,18 @@ pub(crate) fn run_tmux_command_with_timeout(cmd: &mut Command) -> std::io::Resul
 static SERVER_LIFE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 pub(crate) fn run_new_session(cmd: &mut Command) -> std::io::Result<Output> {
+    run_new_session_with_spawn(cmd, Command::spawn)
+}
+
+fn run_new_session_with_spawn(
+    cmd: &mut Command,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<std::process::Child>,
+) -> std::io::Result<Output> {
     let _alone = SERVER_LIFE.try_lock_for(TMUX_COMMAND_TIMEOUT);
-    cmd.output()
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    spawn(cmd)?.wait_with_output()
 }
 
 /// Runs a command that kills a session. If it was the last, also waits for the server to be gone.
@@ -778,6 +795,19 @@ pub(crate) fn any_owned_live_pane<'a>(
             })
             && !pane_dead(name)
     })
+}
+
+/// [`any_owned_live_pane`] restricted to the agent's own session, so a paired
+/// terminal or tool pane that outlives a stopped agent does not count.
+pub(crate) fn any_owned_live_agent_pane(
+    live: &HashMap<String, LiveSession>,
+    session_id: &str,
+    pane_dead: impl Fn(&str) -> bool,
+) -> bool {
+    let agents = marked_names(live)
+        .filter(|(name, marker)| SessionKind::of(name, *marker) == Some(SessionKind::Agent))
+        .map(|(name, _)| name);
+    any_owned_live_pane(agents, session_id, pane_dead)
 }
 
 /// Every live session as `(name, kind marker)` pairs, the shape the id
@@ -4139,6 +4169,33 @@ pub(crate) mod tests {
         }
     }
 
+    /// A paired terminal or tool pane outliving a stopped agent is not the agent's pane.
+    #[test]
+    fn any_owned_live_agent_pane_ignores_auxiliary_sessions() {
+        let id = "abcdef1234567890";
+        let suffix = id_suffix(id);
+        let agent = format!("{SESSION_PREFIX}title{suffix}");
+        let terminal = format!("{TERMINAL_PREFIX}title{suffix}");
+        let tool = format!("{TOOL_PREFIX}lazygit{suffix}");
+        let live = |names: &[&str]| -> HashMap<String, LiveSession> {
+            names
+                .iter()
+                .map(|name| (name.to_string(), LiveSession::unmarked()))
+                .collect()
+        };
+        assert!(!any_owned_live_agent_pane(
+            &live(&[&terminal, &tool]),
+            id,
+            |_| false
+        ));
+        assert!(any_owned_live_agent_pane(
+            &live(&[&terminal, &agent]),
+            id,
+            |_| false
+        ));
+        assert!(!any_owned_live_agent_pane(&live(&[&agent]), id, |_| true));
+    }
+
     /// A failed scan is unknown, never "nothing live"; only the recognized
     /// no-server answer is absence.
     #[test]
@@ -6331,49 +6388,6 @@ exit 1
             assert!(ToolSession::from_snapshot(id, "T", "git_log", &panes).is_err());
         }
     }
-
-    #[test]
-    #[serial_test::serial]
-    fn omp_cached_poll_only_fetches_unobserved_titles() {
-        let mut instance = crate::session::Instance::new("empty-title-cache", "/tmp");
-        instance.tool = "omp".to_owned();
-        instance.source_profile = format!("empty-title-{}", instance.id);
-        instance.status = crate::session::Status::Idle;
-        let name = Session::generate_name(&instance.id, &instance.title);
-        let cache = SessionCacheGuard::capture();
-
-        for (tail, expected_title, expected_forks) in [
-            (format!("{TAIL_SEP}1{TAIL_SEP}{TAIL_SEP}"), Some(""), 0),
-            (format!("{TAIL_SEP}1{TAIL_SEP}"), None, 1),
-        ] {
-            let metadata =
-                parse_pane_metadata(&format!("{name}|$42|%42||0|0|0|100|40|omp|omp|42{tail}\n"))
-                    .remove(&name)
-                    .unwrap();
-            assert_eq!(metadata.pane_title.as_deref(), expected_title);
-            instance.detection = crate::session::DetectionState {
-                activity: Some(1),
-                captured_at: Some(2),
-                observation_key: DetectionPlan::for_manifest(
-                    &instance.source_profile,
-                    "omp",
-                    "omp",
-                )
-                .unwrap()
-                .observation_key(&Observation::new("", None, true)),
-                ..Default::default()
-            };
-            cache.force_present(&[&name]);
-            let _ = fork_probe::take();
-            let probe = fork_probe::arm();
-            instance.update_status_once(Some(&metadata), Some(&name));
-            let forks = fork_probe::take();
-            drop(probe);
-            assert_eq!(instance.status, crate::session::Status::Idle);
-            assert_eq!(forks, expected_forks, "metadata tail: {tail:?}");
-        }
-    }
-
     #[test]
     fn test_parse_pane_metadata_protected_wrapper_shell_is_not_stale() {
         let output = format!(

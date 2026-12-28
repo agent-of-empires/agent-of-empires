@@ -81,6 +81,10 @@ pub struct AgentStoreDeclaration {
     /// A recorded conversation keeps its store when config later moves it.
     #[serde(default = "pin_per_conversation_default")]
     pub pin_per_conversation: bool,
+    /// Requires API 75: a conversation's file, relative to the store, where `*`
+    /// is the folder that holds it and `{session_id}` its conversation id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_files: Option<String>,
 }
 
 fn pin_per_conversation_default() -> bool {
@@ -163,6 +167,22 @@ pub struct AcpAdapter {
     pub package_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary: Option<AcpAdapterBinary>,
+    /// Requires API 75: the user-installed agent CLI the adapter drives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_cli: Option<AcpAgentCli>,
+}
+
+/// The agent CLI an adapter wraps, found on the user's PATH and handed to the adapter by `env`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpAgentCli {
+    /// A bare command name, not a path.
+    pub binary: String,
+    /// Variable that carries the resolved CLI path to the adapter.
+    pub env: String,
+    /// Shown when the CLI is missing; defaults to the declaration's `display_name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 /// A prebuilt standalone adapter the host prefers over the package install.
@@ -1213,6 +1233,9 @@ pub struct AgentIntegrationReply<'a> {
     pub writer_pid: u32,
     pub revision: u64,
     pub prompt_id: &'a str,
+    /// The full prompt identity the reply answers, so recovery cannot bind an
+    /// older decision to a replacement prompt that reuses `prompt_id`.
+    pub nonce: &'a str,
     pub response_id: String,
     pub response: AgentIntegrationResponse,
 }
