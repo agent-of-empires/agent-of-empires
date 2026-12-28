@@ -950,7 +950,9 @@ the profile's, as that session's row and a switch in that project do, and from
 the profile's alone without a `path`. A structured session row's
 `acp_providers` lists the same fields for its own agent and project, which are
 the ids `POST /api/sessions/{id}/acp/switch-provider` accepts (`400 unknown_provider`); it refuses an agent that
-declares none (`409 provider_switch_unsupported`). Its response carries
+declares none (`409 provider_switch_unsupported`). A switch of agent or provider answers
+`409 switch_interrupted` when the session changes or is started elsewhere while it is switching;
+the message says what to do. Its response carries
 `provider`, `model_cleared`, `status` and `context_reset`. `model_cleared` is
 `true` when the switch reset a model the session had chosen; the adapter's
 configured default or a model pin can still decide the next one. `context_reset` is `true` when

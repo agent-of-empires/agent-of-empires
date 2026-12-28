@@ -812,7 +812,18 @@ case "$1" in
                 '{{.Id}}') printf '%s\n' "$id" ;;
                 '{{.State.Running}}')
                     cat "$resource/running"
-                    if [ -e "$resource/stops" ]; then printf false > "$resource/running"; fi ;;
+                    # `stops` and `vanishes` count the probes still answered before that happens.
+                    for change in stops vanishes; do
+                        [ -e "$resource/$change" ] || continue
+                        left=$(cat "$resource/$change")
+                        if [ "${left:-0}" -gt 0 ]; then
+                            echo $((left - 1)) > "$resource/$change"
+                        elif [ "$change" = stops ]; then
+                            printf false > "$resource/running"
+                        else
+                            rm -r "$resource"
+                        fi
+                    done ;;
                 '{{.State.StartedAt}}')
                     if [ -e "$resource/never-started" ]; then
                         echo 0001-01-01T00:00:00Z
@@ -3099,8 +3110,9 @@ mod tests {
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
     async fn a_reservation_free_terminal_refuses_what_changed_under_it() {
-        // The container exits after the first probe; a Stop settles during the hook.
-        for change in ["exit", "stop"] {
+        // The container exits after the first probe, or exits or vanishes after the attachment's
+        // own with another one set aside; a Stop settles or the container exits during the hook.
+        for change in ["exit", "exit-aside", "gone-aside", "stop", "hook-exit"] {
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|c| {
                 c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
@@ -3121,16 +3133,45 @@ mod tests {
                     .unwrap();
             drop(exclusion);
             let resource = runtime.path().join("resources/built-original");
-            if change == "exit" {
-                std::fs::write(resource.join("stops"), "").unwrap();
-            } else {
-                crate::session::config::update_config(|c| {
-                    c.host_hooks.before_start = vec!["true".into()];
-                })
-                .unwrap();
-            }
             let mut terminal = instance.clone();
             terminal.sandbox_info = sandbox;
+            let aside = runtime.path().join("resources/built-aside");
+            let mut aside_name = None;
+            match change {
+                "exit" => std::fs::write(resource.join("stops"), "").unwrap(),
+                "exit-aside" | "gone-aside" => {
+                    let name = &instance.sandbox_info.as_ref().unwrap().container_name;
+                    // Replaced by an unsaved switch, or set aside as another agent's.
+                    let prefix = if change == "exit-aside" {
+                        std::fs::write(resource.join("stops"), "1").unwrap();
+                        let recorded = terminal.sandbox_info.as_mut().unwrap();
+                        recorded.container_id = Some("built-aside".into());
+                        "old".to_string()
+                    } else {
+                        use sha2::{Digest, Sha256};
+                        std::fs::write(resource.join("vanishes"), "1").unwrap();
+                        let digest = Sha256::digest(terminal.container_agent_identity().unwrap());
+                        let hex: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+                        format!("tool-{hex}")
+                    };
+                    std::fs::create_dir(&aside).unwrap();
+                    std::fs::write(aside.join("name"), format!("{prefix}-{name}")).unwrap();
+                    std::fs::write(aside.join("running"), "false").unwrap();
+                    aside_name = Some(format!("{prefix}-{name}"));
+                    let row = terminal.sandbox_info.clone();
+                    store
+                        .storage()
+                        .update(|rows, _| {
+                            rows[0].sandbox_info = row;
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                _ => crate::session::config::update_config(|c| {
+                    c.host_hooks.before_start = vec!["true".into()];
+                })
+                .unwrap(),
+            }
             terminal
                 .sandbox_info
                 .as_mut()
@@ -3151,6 +3192,10 @@ mod tests {
                     false,
                     |_| Ok(()),
                     |launch: &mut Instance, config: &crate::session::LaunchConfig| {
+                        if change == "hook-exit" {
+                            std::fs::write(resource.join("running"), "false")?;
+                            return launch.mint_before_start_env(config);
+                        }
                         // A Stop is another caller, with its own copy of the row.
                         let held = launch.clone().acquire_lifecycle_reservation(
                             &native,
@@ -3170,12 +3215,18 @@ mod tests {
                 );
                 let error = opened.err().expect(change);
                 assert!(!terminal.has_container_terminal(), "{change}");
-                if change == "exit" {
+                if change != "stop" {
                     let refused = error.is::<crate::session::ContainerNotAttachable>();
                     assert!(refused, "{change}: {error:#}");
                     assert_eq!(generation(), entry, "{change}");
-                    let running = std::fs::read_to_string(resource.join("running")).unwrap();
-                    assert_eq!(running, "false", "{change}: not restarted");
+                    if change != "gone-aside" {
+                        let running = std::fs::read_to_string(resource.join("running")).unwrap();
+                        assert_eq!(running, "false", "{change}: not restarted");
+                    }
+                    if let Some(name) = aside_name {
+                        let kept = std::fs::read_to_string(aside.join("name")).unwrap();
+                        assert_eq!(kept, name, "{change}: still aside");
+                    }
                 } else {
                     assert_eq!(Some(generation()), stopped, "{change}: precondition");
                     let refused = error.is::<crate::session::LifecycleReservationError>();

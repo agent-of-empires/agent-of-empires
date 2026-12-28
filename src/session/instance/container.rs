@@ -625,15 +625,24 @@ impl Instance {
             .sandbox_info
             .as_ref()
             .and_then(|sandbox| sandbox.container_id.clone());
-        if attach_only {
+        // The container an attachment is for, told apart from one that takes its name.
+        let attached = if attach_only {
+            anyhow::ensure!(container.exists()?, ContainerNotAttachable);
+            let id = container.id()?;
             anyhow::ensure!(container.is_running()?, ContainerNotAttachable);
             // So the row keeps naming the old container of an unsaved switch.
             container.note_aside()?;
+            Some(id)
         } else {
             container.recover_aside(recorded.as_deref())?;
-        }
+            None
+        };
         // Nothing runs in the container of an agent switch that was cut off.
-        if container.has_aside() && self.is_structured() && !container.is_running()? {
+        if !attach_only
+            && container.has_aside()
+            && self.is_structured()
+            && !container.is_running()?
+        {
             container.undo_unsaved(recorded.as_deref())?;
             container.recover_aside(recorded.as_deref())?;
         }
@@ -657,7 +666,11 @@ impl Instance {
             Ok(resolved_image.insert(resolved).clone())
         };
         // The move sets a stopped container aside, of the current store generation too.
-        if self.sandbox_store_move_pending() && container.exists()? && !container.is_running()? {
+        if !attach_only
+            && self.sandbox_store_move_pending()
+            && container.exists()?
+            && !container.is_running()?
+        {
             container.ensure_replaceable()?;
         }
         // A come-up resolves its `before_start` environment, and gates on it again if it has
@@ -700,7 +713,11 @@ impl Instance {
         self.warn_legacy_agent_config_mounts(profile_config);
         let mut transition_lock = self.container_transition_lock()?;
         // Decided on the disk row, as below.
-        if container.has_aside() && !container.exists()? && self.try_reconcile_from_store(store)? {
+        if !attach_only
+            && container.has_aside()
+            && !container.exists()?
+            && self.try_reconcile_from_store(store)?
+        {
             container.take_back_built_for(self.container_agent_identity()?)?;
         }
         // A container built for another agent mounts that agent's config.
@@ -824,6 +841,13 @@ impl Instance {
             // Already up: not a come-up, so don't re-mint. Fill lazily only if a
             // fresh process attached to a running container with no values yet.
             self.ensure_before_start_env(false, &launch_config, &mut scoped_hook)?;
+            // The hook gave the locks up: the container may have stopped or been replaced.
+            if let Some(id) = &attached {
+                anyhow::ensure!(
+                    container.is_running()? && container.id()? == *id,
+                    ContainerNotAttachable
+                );
+            }
             // Still rotating the copy in its store.
             if self.predates_shared_credential(&container, &command, &profile_config.session)? {
                 anyhow::bail!(
