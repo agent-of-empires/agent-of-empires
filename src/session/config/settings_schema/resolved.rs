@@ -1,7 +1,8 @@
 //! Settings resolution with provenance, for `aoe settings explain` and `GET /api/settings/resolved`.
 //!
-//! Core keys: the user value, else the schema default (plugin `setting_defaults`
-//! are reported but never applied). Plugin keys: the stored value, else the manifest default.
+//! Core keys: the named profile's override, else the user value, else the schema default
+//! (plugin `setting_defaults` are reported but never applied). Plugin keys: the stored
+//! value, else the manifest default.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -12,6 +13,9 @@ use super::{runtime_schema, section_plugin_id, FieldDescriptor};
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SettingSource {
+    Profile {
+        profile: String,
+    },
     User,
     /// Reported only; never applied to runtime config.
     PluginDefault {
@@ -44,11 +48,36 @@ fn split_key(key: &str) -> Option<(&str, &str)> {
     key.rsplit_once('.')
 }
 
-/// `None` for an unknown key.
-pub fn resolve(key: &str) -> Option<ResolvedSetting> {
-    let cfg = serde_json::to_value(crate::session::Config::load_or_warn()).ok()?;
+/// `None` for an unknown key. An empty `profile` answers from the global config alone.
+pub fn resolve(key: &str, profile: &str) -> Option<ResolvedSetting> {
+    let config = crate::session::Config::load_or_warn();
+    let cfg = serde_json::to_value(&config).ok()?;
     let default_cfg = serde_json::to_value(crate::session::Config::default()).ok()?;
-    resolve_with(key, &cfg, &default_cfg, &runtime_schema())
+    let mut resolved = resolve_with(key, &cfg, &default_cfg, &runtime_schema())?;
+
+    let (section, field) = split_key(key)?;
+    let overridable = super::descriptor(section, field).is_some_and(|d| d.profile_overridable);
+    if profile.is_empty() || !overridable {
+        return Some(resolved);
+    }
+    // Sessions ignore a profile whose file does not load, or any profile when the global one
+    // does not.
+    let overrides = crate::session::Config::load()
+        .and_then(|_| crate::session::load_profile_config(profile))
+        .unwrap_or_default();
+    let own = overrides.overrides.get(section).and_then(|s| s.get(field));
+    if let Some(own) = own.cloned() {
+        let merged = crate::session::merge_configs(config, &overrides);
+        resolved.value = serde_json::to_value(merged).ok()?[section][field].take();
+        resolved.source = SettingSource::Profile {
+            profile: profile.to_string(),
+        };
+        let source = resolved.source.clone();
+        resolved
+            .candidates
+            .insert(0, Candidate { source, value: own });
+    }
+    Some(resolved)
 }
 
 pub fn resolve_all() -> Vec<ResolvedSetting> {

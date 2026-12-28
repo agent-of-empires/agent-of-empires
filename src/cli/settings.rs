@@ -10,20 +10,23 @@ pub enum SettingsCommands {
     /// Explain where a setting's effective value comes from. KEY is a core
     /// `section.field` (e.g. `acp.default_agent`) or a plugin
     /// `plugin:<id>.<field>` (e.g. `plugin:acme.kit.retries`).
+    /// Answers for the profile that `-p` or `AGENT_OF_EMPIRES_PROFILE` names, and from
+    /// the global config alone without one.
     Explain {
         /// The setting key to explain.
         key: String,
     },
 }
 
-pub fn run(command: SettingsCommands) -> Result<()> {
+pub fn run(profile: &str, command: SettingsCommands) -> Result<()> {
     match command {
-        SettingsCommands::Explain { key } => run_explain(&key),
+        SettingsCommands::Explain { key } => run_explain(profile, &key),
     }
 }
 
 fn source_label(source: &SettingSource) -> String {
     match source {
+        SettingSource::Profile { profile } => format!("profile value ({profile})"),
         SettingSource::User => "user value".to_string(),
         SettingSource::PluginDefault { plugin } => {
             format!("plugin default ({plugin}, declared, not yet applied at runtime)")
@@ -33,7 +36,8 @@ fn source_label(source: &SettingSource) -> String {
     }
 }
 
-fn run_explain(key: &str) -> Result<()> {
+fn run_explain(profile: &str, key: &str) -> Result<()> {
+    crate::session::require_known_profile(profile)?;
     let probe = crate::session::probe_global_config();
     if let Some(err) = probe.load_err.as_deref() {
         eprintln!(
@@ -46,13 +50,22 @@ fn run_explain(key: &str) -> Result<()> {
             probe.ignored_keys.join(", ")
         );
     }
+    if !profile.is_empty() {
+        if let Some(err) = crate::session::probe_profile_config(profile).load_err {
+            eprintln!("warning: {err}. The overrides of profile '{profile}' are ignored.\n");
+        }
+    }
 
-    let Some(resolved) = resolve(key) else {
+    let Some(resolved) = resolve(key, profile) else {
         bail!("'{key}' is not a known setting. Use a core `section.field` or a `plugin:<id>.<field>` key.");
     };
     let value = serde_json::to_string(&resolved.value).unwrap_or_else(|_| "null".to_string());
     println!("{key} = {value}");
     println!("  source: {}", source_label(&resolved.source));
+    // A profile's table is merged into the global one key by key.
+    if resolved.value.is_object() && resolved.value != resolved.candidates[0].value {
+        println!("  merged with the values below it");
+    }
     println!("  candidates (highest precedence first):");
     for c in &resolved.candidates {
         let v = serde_json::to_string(&c.value).unwrap_or_else(|_| "null".to_string());

@@ -84,6 +84,33 @@ impl Drop for DaemonCleanup {
     }
 }
 
+#[test]
+#[serial]
+fn settings_explain_answers_for_the_named_profile() {
+    let home = setup_temp_home();
+    let (home, socket) = (home.path(), tmux_socket());
+    create_profile("work").expect("work");
+    let app = app_dir(home);
+    let agent = |name: &str| format!("[session.custom_agents]\n{name} = \"claude\"\n");
+    std::fs::write(app.join("config.toml"), agent("everywhere")).expect("global config");
+    std::fs::write(app.join("profiles/work/config.toml"), agent("at-work")).expect("work config");
+
+    let explain = ["settings", "explain", "session.custom_agents"];
+    let with_flag = [&["-p", "work"], &explain[..]].concat();
+    for (variable, args, agents, source) in [
+        ("", &with_flag[..], 2, "profile value (work)"),
+        ("work", &explain[..], 2, "profile value (work)"),
+        ("", &explain[..], 1, "user value"),
+    ] {
+        let answer = aoe(home, &socket, variable, args);
+        let mut lines = answer.lines();
+        let (_, value) = lines.next().unwrap().split_once(" = ").expect("a value");
+        let value: Value = serde_json::from_str(value).expect("JSON");
+        assert_eq!(value.as_object().unwrap().len(), agents, "{answer}");
+        assert_eq!(lines.next(), Some(&*format!("  source: {source}")));
+    }
+}
+
 /// An empty profile variable writes to main and reads the configured default.
 /// The registry identifies the profile chosen by each operation.
 #[test]
