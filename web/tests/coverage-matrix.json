@@ -3560,7 +3560,8 @@
         "web/src/components/sidebar/SidebarGroupHeader.tsx",
         "web/src/components/sidebar/FilterMenu.tsx",
         "web/src/components/sidebar/FilterChips.tsx",
-        "web/src/components/sidebar/useMenuFilters.ts"
+        "web/src/components/sidebar/useMenuFilters.ts",
+        "web/src/components/sidebar/useFitInList.ts"
       ],
       "notes": "The result line, Needs you's global count, the empty state with Clear filters, and Escape kept from the app. The Filter menu (#6451): a Status pick combining with the text, and its chip, which says so and removes it. An open bar comes back with its filters after a reload."
     },
