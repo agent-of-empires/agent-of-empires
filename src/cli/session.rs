@@ -691,17 +691,6 @@ async fn unsnooze_session(profile: &str, args: SessionIdArgs) -> Result<()> {
 
 /// Maps the Daemon refusals these commands can hit that carry no readable wording.
 fn refusal(error: DaemonClientError) -> anyhow::Error {
-    // A failed account copy must not be replaced by the wording of the code it came with.
-    if let DaemonClientError::Status { body, .. } = &error {
-        let copy = crate::session::conversation_carry::CarryFailed.to_string();
-        if let Some(message) = serde_json::from_str::<serde_json::Value>(body)
-            .ok()
-            .and_then(|body| body["message"].as_str().map(str::to_owned))
-            .filter(|message| message.starts_with(&copy))
-        {
-            return anyhow::anyhow!("{}", super::terminal_text(&message));
-        }
-    }
     match error {
         DaemonClientError::Status {
             code: Some(ApiErrorCode::SessionTrashed),
