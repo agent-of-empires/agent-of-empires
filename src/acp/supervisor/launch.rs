@@ -3079,7 +3079,7 @@ time.sleep(60)
 
     fn store_pending_fork(id: &str, source_store: &std::path::Path) -> (SpawnRequest, PathBuf) {
         let mut request = spawn_request(id);
-        request.sandbox_info = Some(store_sandboxed_row(id, "claude"));
+        request.sandbox_info = Some(store_sandboxed_row(id, "claude").into());
         crate::session::Storage::new_unwatched("")
             .unwrap()
             .update(|rows, _| {
