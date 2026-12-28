@@ -227,6 +227,8 @@ pub struct NewSessionDialog {
     pub(super) focused_field: usize,
     /// More options is unfolded, showing the rows after it.
     pub(super) more_options: bool,
+    /// The rows as last drawn.
+    drawn_fields: Option<FieldIndices>,
     /// The fold the user picked here, which the next dialog opens with.
     more_options_choice: Option<bool>,
     /// The agent last launched from this dialog, preselected unless the project names its own.
@@ -773,6 +775,7 @@ impl NewSessionDialog {
             focused_field: 0,
             more_options: app_state.new_session_more_options.unwrap_or(false),
             more_options_choice: None,
+            drawn_fields: None,
             last_tool,
             tools,
             available_tools,
@@ -923,7 +926,10 @@ impl NewSessionDialog {
                 self.sandbox_dirty = true;
             }
         }
-        self.yolo_mode = yolo || self.yolo_mode;
+        if yolo {
+            self.yolo_mode = true;
+            self.yolo_choice = Some(true);
+        }
     }
 
     /// Prefill the extra repos of a worktree Session; they are sent only while worktree mode is on.
@@ -973,20 +979,35 @@ impl NewSessionDialog {
         )
     }
 
-    /// Takes a fresh detection while open, keeping the picked agent.
+    /// Takes a fresh detection while open, keeping the picked agent and what was typed for it.
     pub(crate) fn refresh_available_tools(&mut self, tools: AvailableTools) {
-        let before = self.field_indices();
+        // The registry already changed, so only the drawn layout knows the focused row.
+        let before = self.drawn_fields.take();
+        let before = before.unwrap_or_else(|| self.field_indices());
         let selected = self.selected_tool().to_string();
-        let config = self.resolve_config_for_path(self.selected_profile());
+        let profile = self.selected_profile().to_string();
+        let config = self.resolve_config_for_path(&profile);
         self.available_tools = tools.for_session(&config.session).into_list();
         self.tools = tools;
         self.missing_plugin_agents = missing_plugin_agents();
-        let kept = self.available_tools.iter().position(|t| *t == selected);
-        self.tool_index = kept.unwrap_or(0);
-        if kept.is_none() {
+        if let Some(index) = self.available_tools.iter().position(|t| *t == selected) {
+            self.tool_index = index;
+            self.reload_tool_view(&config, &selected);
+            self.drop_host_only_toggles();
+        } else {
+            let project = match self.resolve_overrides(&profile) {
+                ProjectOverridesLookup::Known(overrides) => overrides.and_then(|o| o.default_tool),
+                ProjectOverridesLookup::Unknown => None,
+            };
+            let profile_tool = profile_default_tool(&profile);
+            self.tool_index =
+                self.default_tool_index(project.as_deref(), profile_tool.as_deref(), &config);
+            self.tool_dirty = false;
+            self.yolo_choice = None;
+            self.drop_host_only_toggles();
             self.reload_tool_config();
-            self.reset_yolo();
         }
+        self.reset_yolo();
         self.follow_focus(&before);
     }
 
@@ -1020,13 +1041,18 @@ impl NewSessionDialog {
             return;
         }
         self.tool_index = index;
+        self.drop_host_only_toggles();
+        self.reload_tool_config();
+        self.reset_yolo();
+    }
+
+    /// A host-only agent hides the sandbox and worktree rows, so neither may stay on.
+    fn drop_host_only_toggles(&mut self) {
         if self.selected_tool_host_only() {
             self.sandbox_enabled = self.sandbox_required;
             self.worktree_enabled = false;
             self.worktree_branch.reset();
         }
-        self.reload_tool_config();
-        self.reset_yolo();
     }
 
     fn reset_yolo(&mut self) {
@@ -1683,6 +1709,7 @@ impl NewSessionDialog {
             focused_field: 0,
             more_options: false,
             more_options_choice: None,
+            drawn_fields: None,
             last_tool: None,
             tools: listed,
             available_tools: tools,
@@ -1788,6 +1815,7 @@ impl NewSessionDialog {
             focused_field: 0,
             more_options: false,
             more_options_choice: None,
+            drawn_fields: None,
             last_tool: None,
             tools: AvailableTools::with_tools(&tools),
             available_tools: tools.iter().map(|s| s.to_string()).collect(),
@@ -2966,9 +2994,13 @@ impl NewSessionDialog {
                 .unwrap_or_default(),
         );
         self.command_override = Input::new(config.session.resolve_tool_command(&tool));
-        self.structured_capable =
-            !self.terminal_fork() && compute_structured_capable(&tool, &config);
-        self.structured_default = starts_structured_in_tui(&config, &tool);
+        self.reload_tool_view(&config, &tool);
+    }
+
+    /// What follows from the agent alone, leaving the typed Ctrl+P fields.
+    fn reload_tool_view(&mut self, config: &crate::session::Config, tool: &str) {
+        self.structured_capable = !self.terminal_fork() && compute_structured_capable(tool, config);
+        self.structured_default = starts_structured_in_tui(config, tool);
         self.agent_acp_cmd = config.session.agent_acp_cmd.clone();
         self.agent_detect_as = config.session.agent_detect_as.clone();
         self.custom_agents = config.session.custom_agents.clone();

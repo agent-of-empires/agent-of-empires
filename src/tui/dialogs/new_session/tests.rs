@@ -1809,3 +1809,25 @@ fn plugin_offers_leave_room_for_the_form_and_confirm_prompt_on_a_short_terminal(
         );
     }
 }
+
+#[test]
+#[serial_test::serial]
+fn an_agent_that_turns_host_only_drops_the_hidden_sandbox_and_worktree() {
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut dialog =
+        NewSessionDialog::new_with_tools(vec!["hostplug", "claude"], TEST_PATH.to_string());
+    dialog.sandbox_enabled = true;
+    dialog.worktree_enabled = true;
+    dialog.extra_args = Input::new("--typed".to_string());
+
+    crate::session::test_support::install_host_only_agent_plugin();
+    dialog.refresh_available_tools(AvailableTools::with_tools(&["hostplug", "claude"]));
+
+    assert_eq!(dialog.selected_tool(), "hostplug");
+    assert_eq!(dialog.extra_args.value(), "--typed");
+    // Off the path row, so Enter does not reseed the toggles.
+    dialog.focus_title();
+    let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
+    assert!(!data.sandbox && !data.worktree_enabled);
+}

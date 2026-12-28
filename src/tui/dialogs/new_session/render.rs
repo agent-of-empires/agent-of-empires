@@ -232,6 +232,7 @@ impl NewSessionDialog {
         }
 
         let has_tool_selection = self.available_tools.len() > 1;
+        self.drawn_fields = Some(self.field_indices());
         let fields = self.field_indices();
         let dialog_width = 80;
         // Captured before the loop below shadows `area` per field, or the
