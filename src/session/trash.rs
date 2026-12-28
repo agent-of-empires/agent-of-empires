@@ -228,13 +228,6 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
             reason: format!("trash holding path {} already exists", target.display()),
         };
     }
-    // The move below makes git record this path, after which nothing repairs the submodule links.
-    // Only without a holding path: next to one, `current` can be a copy of the checkout.
-    if is_moved_back_by_hand(inst, &current) {
-        if let RestoreOutcome::Failed { reason } = accept_at_original(inst, &current) {
-            return RelocateOutcome::Failed { reason };
-        }
-    }
     if ensure_sandbox_container_released(&inst.id, is_sandboxed(inst)) {
         return RelocateOutcome::Failed {
             reason: "sandbox container still holds the worktree; stop the session first"
@@ -262,11 +255,20 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
             };
         }
     }
-    let warning = match git.move_worktree(&current, &target) {
-        Ok(moved) => moved.into_warning(),
-        Err(e) => {
+    let warning = if let Some(admin) = moved_back_record(inst, &current) {
+        if let Err(e) = return_to_holding(&git, &admin, &current, &target) {
             return RelocateOutcome::Failed {
-                reason: format!("git worktree move: {e}"),
+                reason: format!("move the checkout back into the trash: {e}"),
+            };
+        }
+        None
+    } else {
+        match git.move_worktree(&current, &target) {
+            Ok(moved) => moved.into_warning(),
+            Err(e) => {
+                return RelocateOutcome::Failed {
+                    reason: format!("git worktree move: {e}"),
+                }
             }
         }
     };
@@ -289,6 +291,28 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
         to: target,
         warning,
     }
+}
+
+/// Moves a checkout that the user took out of `holding` by hand back there. Git's record names the
+/// holding area throughout: it is what keeps a purge away from the checkout if this fails.
+fn return_to_holding(
+    git: &GitWorktree,
+    admin: &Path,
+    current: &Path,
+    holding: &Path,
+) -> crate::git::error::Result<()> {
+    let from = current.canonicalize()?;
+    std::fs::rename(current, holding)?;
+    // A restore that failed half way can have pointed some submodules at `current`.
+    let repaired = holding
+        .canonicalize()
+        .map_err(Into::into)
+        .and_then(|to| GitWorktree::repair_moved_submodules(admin, &from, &to))
+        .and_then(|()| git.repair_worktree(holding));
+    if repaired.is_err() {
+        std::fs::rename(holding, current)?;
+    }
+    repaired
 }
 
 fn holding_matches_registered_worktree(inst: &Instance, holding: &Path, original: &Path) -> bool {
@@ -342,9 +366,15 @@ pub fn trashed_worktree_location_is_verified(inst: &Instance) -> bool {
 /// the record that git still has for the holding area. A new worktree or another repository has a
 /// record of its own.
 fn is_moved_back_by_hand(inst: &Instance, original: &Path) -> bool {
-    checkout_record(inst, original)
-        .and_then(|admin| recorded_path(&admin))
-        .is_some_and(|path| is_holding_path(&path, &inst.id))
+    moved_back_record(inst, original).is_some()
+}
+
+/// The admin directory of a checkout that [`is_moved_back_by_hand`].
+fn moved_back_record(inst: &Instance, original: &Path) -> Option<PathBuf> {
+    checkout_record(inst, original).filter(|admin| {
+        let recorded = recorded_path(admin).ok().flatten();
+        recorded.is_some_and(|path| is_holding_path(&path, &inst.id))
+    })
 }
 
 /// Whether a restore may take `original` as the checkout. It also accepts a worktree that git records
@@ -356,29 +386,62 @@ fn is_own_checkout(inst: &Instance, original: &Path) -> bool {
             && trashed_worktree_location_is_verified(&at_path(inst, original)))
 }
 
-/// The checkout path that the admin directory `admin` records.
-fn recorded_path(admin: &Path) -> Option<PathBuf> {
-    let recorded = std::fs::read_to_string(admin.join("gitdir")).ok()?;
-    // Git can record it relative to the admin directory.
-    let recorded = crate::git::template::lexical_normalize(&admin.join(recorded.trim()));
-    Some(recorded.parent()?.to_path_buf())
+/// `None` when there is nothing to read, as opposed to a read that failed.
+fn if_present<T>(read: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(error) => match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => Ok(None),
+            _ => Err(error),
+        },
+    }
 }
 
-/// The session's admin directory while git records its checkout in the holding area.
-fn holding_record(inst: &Instance) -> Option<PathBuf> {
-    let info = inst.worktree_info.as_ref()?;
-    let repo = git2::Repository::open(&info.main_repo_path).ok()?;
-    let records = repo.commondir().join("worktrees").canonicalize().ok()?;
-    std::fs::read_dir(records)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|admin| recorded_path(admin).is_some_and(|path| is_holding_path(&path, &inst.id)))
+/// The checkout path that the admin directory `admin` records.
+fn recorded_path(admin: &Path) -> std::io::Result<Option<PathBuf>> {
+    let Some(recorded) = if_present(std::fs::read(admin.join("gitdir")))? else {
+        return Ok(None);
+    };
+    let recorded = String::from_utf8_lossy(&recorded);
+    // Git can record it relative to the admin directory.
+    let recorded = crate::git::template::lexical_normalize(&admin.join(recorded.trim()));
+    Ok(recorded.parent().map(Path::to_path_buf))
+}
+
+/// The session's admin directory while git records its checkout in the holding area. Fails when a
+/// record that cannot be read may be that one.
+fn holding_record(inst: &Instance) -> std::io::Result<Option<PathBuf>> {
+    let Some(info) = inst.worktree_info.as_ref() else {
+        return Ok(None);
+    };
+    let repo = match git2::Repository::open(&info.main_repo_path) {
+        Ok(repo) => repo,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
+        Err(error) => return Err(std::io::Error::other(error)),
+    };
+    let records = repo.commondir().join("worktrees").canonicalize();
+    let Some(records) = if_present(records)? else {
+        return Ok(None);
+    };
+    let mut unread = None;
+    for entry in std::fs::read_dir(records)? {
+        let admin = entry?.path();
+        match recorded_path(&admin) {
+            Ok(Some(path)) if is_holding_path(&path, &inst.id) => return Ok(Some(admin)),
+            Ok(_) => {}
+            Err(error) => unread = Some(error),
+        }
+    }
+    unread.map_or(Ok(None), Err)
+}
+
+pub(crate) fn records_are_readable(inst: &Instance) -> bool {
+    holding_record(inst).is_ok()
 }
 
 /// Where Trash moved the checkout when a crash lost that path. While git keeps that record, only the
 /// directory whose `.git` file names it is the checkout, also when the holding path is gone: the
-/// checkout can have been moved again.
+/// checkout can have been moved again. A record that cannot be read counts as that one.
 pub(crate) fn unsaved_move(inst: &Instance) -> Option<PathBuf> {
     let original = Path::new(&inst.project_path);
     if inst.pre_trash_project_path.is_some()
@@ -388,13 +451,23 @@ pub(crate) fn unsaved_move(inst: &Instance) -> Option<PathBuf> {
         return None;
     }
     let holding = trash_holding_path(original, &inst.id)?;
-    let moved = holding_record(inst)?;
-    (checkout_record(inst, original) != Some(moved)).then_some(holding)
+    let is_checkout = match holding_record(inst) {
+        Ok(moved) => checkout_record(inst, original) == Some(moved?),
+        Err(_) => false,
+    };
+    (!is_checkout).then_some(holding)
 }
 
 /// Says why the files at `project_path`, if any, do not count as the checkout.
 pub(crate) fn unproven_checkout(inst: &Instance, holding: &Path) -> String {
     let original = &inst.project_path;
+    if let Err(error) = holding_record(inst) {
+        return format!(
+            "git's worktree records in {} cannot be read ({error}), so aoe cannot tell whether \
+             {original} is this session's checkout",
+            main_repo_arg(inst)
+        );
+    }
     if !Path::new(original).exists() {
         let holding_path = holding.display();
         return if holding.exists() {
@@ -437,6 +510,9 @@ fn unproven_checkout_advice(inst: &Instance, holding: &Path, retry_with: Retry) 
         Retry::Trash => "retry Trash",
         Retry::Restore => "restore again",
     };
+    if holding_record(inst).is_err() {
+        return format!("{why}. Make them readable and {retry}");
+    }
     let occupied = Path::new(original).exists();
     if holding.exists() && !occupied {
         return format!(
@@ -495,6 +571,12 @@ fn main_repo_arg(inst: &Instance) -> String {
 
 /// The git commands that update the record of a checkout that left `holding` without git.
 pub(crate) fn settle_record(inst: &Instance, holding: &Path) -> String {
+    if let Err(error) = holding_record(inst) {
+        return format!(
+            "Git's worktree records in {} cannot be read ({error})",
+            main_repo_arg(inst)
+        );
+    }
     format!(
         "If you moved the checkout, run `git -C {} worktree repair '<new path>'`. If you deleted \
          it, run `{}` to free the branch",
@@ -515,7 +597,10 @@ pub(crate) fn left_holding_without_git(inst: &Instance) -> Option<PathBuf> {
     if !left || !is_managed_single_worktree(inst) {
         return None;
     }
-    recorded_path(&holding_record(inst)?)
+    match holding_record(inst) {
+        Ok(admin) => recorded_path(&admin?).ok().flatten(),
+        Err(_) => Some(current.to_path_buf()),
+    }
 }
 
 /// The admin directory that the `.git` file at `original` names, if it is in the session's repository.
@@ -701,7 +786,7 @@ fn point_at_unsaved_move(inst: &mut Instance) -> Result<(), String> {
     if holding_matches_registered_worktree(inst, &holding, &original) {
         inst.pre_trash_project_path = Some(inst.project_path.clone());
         inst.project_path = holding.to_string_lossy().into_owned();
-    } else if (original.exists() && unsaved_move(inst).is_some())
+    } else if ((original.exists() || !records_are_readable(inst)) && unsaved_move(inst).is_some())
         || (holding.exists() && !original.exists())
     {
         return Err(unproven_checkout_advice(inst, &holding, Retry::Restore));
@@ -933,8 +1018,9 @@ fn plan_trashed_reconcile_cached(
             );
             return ReconcilePlan::Nothing;
         }
-        // Relocating answers the same until the user settles git's record.
-        if unsaved_move(inst).is_some() {
+        // Relocating answers the same until the user settles git's record. A checkout that the user
+        // took out of the trash goes back only when they retry Trash.
+        if unsaved_move(inst).is_some() || is_moved_back_by_hand(inst, &current) {
             return ReconcilePlan::Nothing;
         }
         // A default branch's checkout is never relocated, so planning the move would reserve the

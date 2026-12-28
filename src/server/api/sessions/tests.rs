@@ -12597,6 +12597,8 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         "unsaved move, another checkout, first one moved out",
         "moved back",
         "moved back after an unsaved move",
+        "moved back after an unsaved move, then Trash failed",
+        "unsaved move, another checkout, unreadable record, first one moved out",
     ] {
         // Only a default branch goes back to its original path.
         let branch = match case {
@@ -12661,11 +12663,35 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
                 run_git(&bare, &["worktree", "add", "-f", original, branch]);
             }
             "moved back" => std::fs::rename(&holding, &original)?,
-            "moved back after an unsaved move" => {
+            _ if case.starts_with("moved back after an unsaved move") => {
                 row.project_path = row.pre_trash_project_path.take().unwrap();
                 std::fs::rename(&holding, &original)?;
             }
             _ => {}
+        }
+        let record = std::fs::read_dir(bare.join("worktrees"))?
+            .map(|entry| entry.unwrap().path().join("gitdir"))
+            .find(|record| std::fs::read_to_string(record).unwrap().contains(&row.id))
+            .unwrap_or_default();
+        let recorded = std::fs::read(&record).unwrap_or_default();
+        if case.contains("unreadable record") {
+            std::fs::remove_file(&record)?;
+            std::fs::create_dir(&record)?;
+        } else if case.contains("Trash failed") {
+            std::fs::remove_dir(holding.parent().unwrap())?;
+            std::fs::write(holding.parent().unwrap(), b"no directory")?;
+        }
+        if case.contains("unreadable record") || case.contains("Trash failed") {
+            // What a retried Trash runs; it stays unfinished while the location is not verified.
+            let refused = crate::session::trash::relocate_worktree_to_trash(&mut row);
+            assert!(
+                matches!(
+                    refused,
+                    crate::session::trash::RelocateOutcome::Failed { .. }
+                ),
+                "{case}: {refused:?}"
+            );
+            assert!(!crate::session::trash::trashed_worktree_location_is_verified(&row));
         }
         let unrelated = original.join("unrelated");
         if !matches!(case, "returned" | "stale consent" | "row changed") {
@@ -12726,7 +12752,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         assert!(storage.load()?.is_empty(), "{case}");
         assert!(original.exists(), "{case}");
         let kept_in_trash = matches!(case, "repair fails" | "unsaved move");
-        if kept_in_trash {
+        if kept_in_trash || case.contains("unreadable record") {
             let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
             let body = String::from_utf8_lossy(&body);
             assert!(!body.contains("worktree remove"), "{case}: {body}");
@@ -12739,6 +12765,10 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
             _ if case.ends_with("moved out") => &moved_out,
             _ => continue,
         };
+        if case.contains("unreadable record") {
+            std::fs::remove_dir(&record)?;
+            std::fs::write(&record, &recorded)?;
+        }
         // What the kept record is for: git can take the checkout back.
         run_git(&bare, &["worktree", "repair", moved_to.to_str().unwrap()]);
         run_git(moved_to, &["status"]);

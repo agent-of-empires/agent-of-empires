@@ -2173,7 +2173,7 @@ fn stage_collect_preserved_worktrees(
                 format!("The branch was kept: {why}")
             };
             // The commands would remove a checkout that is still in the trash.
-            if !holding.exists() {
+            if !holding.exists() && crate::session::trash::records_are_readable(instance) {
                 kept.push_str(". ");
                 kept.push_str(&crate::session::trash::settle_record(instance, &holding));
             }
