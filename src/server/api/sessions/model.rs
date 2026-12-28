@@ -166,6 +166,7 @@ pub(super) fn session_response_from_instance_with_plan(
         last_error: row.last_error.map(str::to_string),
         last_error_evidence: row.last_error_evidence,
         left_container: inst.left_container_warning(),
+        left_container_count: inst.left_container_count,
         initial_prompt_error: reported_initial_turn.and_then(|turn| turn.error.clone()),
         initial_prompt_error_code: reported_initial_turn.and_then(|turn| turn.error_code.clone()),
         branch: row.worktree.map(|w| w.branch.clone()),

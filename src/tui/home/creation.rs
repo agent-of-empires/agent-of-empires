@@ -506,19 +506,19 @@ impl HomeView {
         self.prompt_failure_queue.push((row.id.clone(), message));
     }
 
-    /// Queues the warning of a start that left the old sandbox container behind, once per
-    /// warning, also when the start ran while no TUI was open. The tick path opens it.
+    /// Queues the warning of a start that left the old sandbox container behind, once per such
+    /// start, also when it ran while no TUI was open. The tick path opens it.
     pub(super) fn announce_left_container(&mut self, row: &crate::daemon::SessionResponse) {
+        let queued = (self.left_container_queue.iter()).position(|(id, _)| *id == row.id);
+        let queued = queued.map(|at| self.left_container_queue.remove(at));
         let Some(warning) = &row.left_container else {
-            if self.left_containers.remove(&row.id).is_some() {
-                self.left_container_queue.retain(|id| *id != row.id);
-                save_shown_left_container(&row.id, None);
-            }
             return;
         };
-        let seen = self.left_containers.insert(row.id.clone(), warning.clone());
-        if seen.as_ref() != Some(warning) && !self.left_container_queue.contains(&row.id) {
-            self.left_container_queue.push(row.id.clone());
+        let count = row.left_container_count;
+        let seen = self.left_containers.insert(row.id.clone(), count);
+        if queued.is_some() || seen != Some(count) {
+            self.left_container_queue
+                .push((row.id.clone(), warning.clone()));
         }
     }
 
@@ -535,13 +535,19 @@ impl HomeView {
         }
         // One of a profile this TUI does not list waits until it does.
         let mut queued = self.left_container_queue.iter().enumerate();
-        let Some((at, title, warning)) = queued.find_map(|(at, id)| {
-            let title = self.get_instance(id)?.title.clone();
-            Some((at, title, self.left_containers.get(id)?.clone()))
-        }) else {
+        let Some((at, title)) =
+            queued.find_map(|(at, (id, _))| Some((at, self.get_instance(id)?.title.clone())))
+        else {
             return false;
         };
-        save_shown_left_container(&self.left_container_queue.remove(at), Some(&warning));
+        let (id, warning) = self.left_container_queue.remove(at);
+        let count = self.left_containers.get(&id).copied().unwrap_or_default();
+        let saved = crate::session::config::update_app_state(|state| {
+            state.left_containers_shown.insert(id, count);
+        });
+        if let Err(error) = saved {
+            tracing::warn!(target: "tui.home", %error, "could not save which container warning was shown");
+        }
         self.info_dialog = Some(InfoDialog::sized_to_fit(
             "Sandbox Container Left Behind",
             &format!("{title}: {warning}"),
@@ -913,19 +919,6 @@ impl HomeView {
         } else {
             self.selected_session = None;
         }
-    }
-}
-
-/// Remembers the warning a TUI showed for a session, so that a later one does not repeat it.
-fn save_shown_left_container(id: &str, warning: Option<&str>) {
-    let saved = crate::session::config::update_app_state(|state| match warning {
-        Some(warning) => state
-            .left_containers_shown
-            .insert(id.into(), warning.into()),
-        None => state.left_containers_shown.remove(id),
-    });
-    if let Err(error) = saved {
-        tracing::warn!(target: "tui.home", %error, "could not save which container warning was shown");
     }
 }
 

@@ -1039,6 +1039,9 @@ pub struct Instance {
     /// The containers that starts on another endpoint left behind, one per endpoint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_sandbox_pins: Vec<SandboxPin>,
+    /// How many times a start left a container behind, so that each one is told once.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub left_container_count: u64,
     /// Filesystem generation used by this container's private agent stores.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub sandbox_store_generation: u8,

@@ -6,13 +6,14 @@ import type { SessionResponse } from "../lib/types";
 export function LeftContainerBanner({
   session,
 }: {
-  session: Pick<SessionResponse, "id" | "left_container"> | undefined;
+  session: Pick<SessionResponse, "id" | "left_container" | "left_container_count"> | undefined;
 }) {
   const [dismissed, setDismissed] = useState<string | null>(null);
   const warning = session?.left_container;
   if (!warning) return null;
   const key = `aoe:left-container:${session.id}`;
-  if (dismissed === key + warning || safeGetItem(key) === warning) return null;
+  const count = String(session.left_container_count);
+  if (dismissed === key + count || safeGetItem(key) === count) return null;
   return (
     <div className="flex items-start justify-center gap-3 border-b border-status-warning/30 bg-status-warning/10 px-4 py-2 text-xs md:text-meta text-text-primary animate-fade-in">
       <span role="status" className="min-w-0 max-w-4xl break-words">
@@ -21,8 +22,8 @@ export function LeftContainerBanner({
       <button
         type="button"
         onClick={() => {
-          safeSetItem(key, warning);
-          setDismissed(key + warning);
+          safeSetItem(key, count);
+          setDismissed(key + count);
         }}
         aria-label="Dismiss new sandbox container notice"
         className="min-h-8 shrink-0 cursor-pointer px-1 text-base leading-none text-text-subtle hover:text-text-primary"

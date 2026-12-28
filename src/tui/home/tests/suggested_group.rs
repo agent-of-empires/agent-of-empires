@@ -742,24 +742,27 @@ fn a_left_container_is_announced_once_also_by_a_later_tui() {
     let instance = env.view.instances().next().unwrap().clone();
     let mut row = crate::server::api::sessions::session_response_from_instance(&instance);
     row.left_container = Some("left at A".into());
+    row.left_container_count = 1;
     // As on launch: the start ran while no TUI was open.
     env.view.prompt_failures_seeded = false;
     env.view.announce_left_container(&row);
     assert!(env.view.promote_left_container());
 
     let cases = [
-        (Some("left at A"), false),
-        (Some("left at A and B"), true),
-        (None, false),
-        (Some("left at A and B"), true),
+        (Some("left at A"), 1, false),
+        (Some("left at A and B"), 2, true),
+        // Back, then away again, while no TUI was open.
+        (Some("left at A and B"), 4, true),
+        (None, 4, false),
     ];
-    for (warning, announced) in cases {
+    for (warning, count, announced) in cases {
         env.view.info_dialog = None;
         // What a later TUI starts with.
         let saved = crate::session::config::load_config().unwrap().unwrap();
         let shown = saved.app_state.left_containers_shown;
         env.view.left_containers = shown.into_iter().collect();
         row.left_container = warning.map(str::to_owned);
+        row.left_container_count = count;
         env.view.announce_left_container(&row);
         let shows = env.view.promote_left_container();
         assert_eq!(shows, announced, "{warning:?}");

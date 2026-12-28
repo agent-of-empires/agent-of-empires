@@ -2034,7 +2034,7 @@ These three routes answer `409` with `AoE-Error-Code: container_leave_required`,
 
 `leave_container` never removes a container, and `remove_container` never skips an unreachable runtime. If the runtime answers again and still has the container, a request with `leave_container` gets `409 container_removal_required` even when it also sets `remove_container`: to agree, send `remove_container` without `leave_container`. One change can ask both questions, for two containers; send both fields when the leave question follows the removal one.
 
-A start asks nothing and always uses the configured runtime. When that moves the session away from the address its container was built on, its row carries `left_container`: the text for the user, with the old container's name, every address where one was left, and how to go back. The field stays until the session runs on that address again.
+A start asks nothing and always uses the configured runtime. When that moves the session away from the address its container was built on, its row carries `left_container`: the text for the user, with the old container's name, every address where one was left, and how to go back. The field stays until the session runs on that address again, or takes that container back through another address. `left_container_count` grows each time a start leaves a container behind, so a client that hides a dismissed warning can compare it.
 
 A runtime that answers still refuses a running or replaced container. One that answers with an error instead of the container's state, or denies permission, gives `409` with `AoE-Error-Code: sandbox_unreachable` on the first three routes and `worktree_restore_failed` on restore, which no consent skips.
 

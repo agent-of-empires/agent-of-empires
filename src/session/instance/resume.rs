@@ -1576,10 +1576,10 @@ impl Instance {
         }
         // Not the one the session ran in, so it stays. Forgotten, so that the next restart clears
         // it, also when no start can use it.
-        if self.forget_left_container_here(storage)? {
+        let mut container = DockerContainer::from_session_id(&self.id);
+        if self.forget_left_container_here(storage, &container)? {
             return Ok(false);
         }
-        let mut container = DockerContainer::from_session_id(&self.id);
         if let OldContainer::Replace { built_for } = old_container {
             let recorded = self
                 .sandbox_info

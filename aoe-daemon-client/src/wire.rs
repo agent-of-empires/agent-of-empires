@@ -2496,6 +2496,9 @@ pub struct SessionResponse {
     /// away from: where that is and how to go back to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_container: Option<String>,
+    /// How many times a start left a container behind: a new number is a new `left_container`.
+    #[serde(default)]
+    pub left_container_count: u64,
     /// Why the initial prompt was not typed into a terminal session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error: Option<String>,

@@ -766,11 +766,10 @@ pub struct HomeView {
     pub(super) prompt_failures_seeded: bool,
     /// Announced failures waiting for the tick path: session id and message.
     pub(super) prompt_failure_queue: Vec<(String, String)>,
-    /// Each session's last seen warning about a sandbox container a start left behind, with
-    /// those an earlier TUI showed.
-    pub(super) left_containers: HashMap<String, String>,
-    /// The sessions with one not shown yet, waiting for the tick path.
-    pub(super) left_container_queue: Vec<String>,
+    /// Each session's last seen `left_container_count`, with those an earlier TUI showed.
+    pub(super) left_containers: HashMap<String, u64>,
+    /// Warnings not shown yet, waiting for the tick path: session id and message.
+    pub(super) left_container_queue: Vec<(String, String)>,
     /// Changes the Daemon refused until the user agrees to remove the session's container.
     pub(super) container_removal_queue: Vec<ContainerRemoval>,
     /// The one the open dialog asks about.

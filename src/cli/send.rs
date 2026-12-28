@@ -36,7 +36,11 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
     sessions.retain(|s| s.profile == profile);
     let session = super::resolve_session(&args.identifier, &sessions)?;
 
-    let result = if session.view == View::Structured {
+    let send = async {
+        if session.view != View::Structured {
+            let sent = client.send_message(&session.id, &args.message, args.no_revive);
+            return sent.await.map(|()| "Sent");
+        }
         client
             .prompt(
                 &session.id,
@@ -52,15 +56,8 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
                 PromptDispositionWire::Queued => "Queued",
                 PromptDispositionWire::Replayed => "Already accepted",
             })
-    } else {
-        super::session::with_left_container_warning(
-            None,
-            Some(&session.id),
-            client.send_message(&session.id, &args.message, args.no_revive),
-        )
-        .await
-        .map(|()| "Sent")
     };
+    let result = super::session::with_left_container_warning(None, Some(&session.id), send).await;
     let verb = result.map_err(|e| refusal(e, &args.identifier))?;
     println!("{verb} message to '{}'", session.title);
     Ok(())

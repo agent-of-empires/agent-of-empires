@@ -1287,12 +1287,12 @@ fn pick_trashed(rows: &[SessionResponse], identifier: &str) -> Result<SessionRes
         .map_err(|_| anyhow::anyhow!("No trashed session matching '{identifier}'"))
 }
 
-/// The left sandbox container warnings, by session id, with the title. `identifier` names one
+/// The left sandbox container warnings, by session id, with their count and the title. `identifier` names one
 /// session; `None` covers every session of `profile`.
 async fn left_containers(
     profile: Option<&str>,
     identifier: Option<&str>,
-) -> std::collections::HashMap<String, (String, String)> {
+) -> std::collections::HashMap<String, (u64, String, String)> {
     let rows = daemon_row(profile, |rows| {
         Ok(match identifier {
             Some(identifier) => vec![super::resolve_session(identifier, rows)?.clone()],
@@ -1303,7 +1303,12 @@ async fn left_containers(
     // Only the warning needs them, so a failed read fails no start.
     (rows.map(|(_, _, rows)| rows).unwrap_or_default())
         .into_iter()
-        .filter_map(|row| Some((row.id, (row.title, row.left_container?))))
+        .filter_map(|row| {
+            Some((
+                row.id,
+                (row.left_container_count, row.title, row.left_container?),
+            ))
+        })
         .collect()
 }
 
@@ -1316,8 +1321,8 @@ pub(super) async fn with_left_container_warning<T>(
 ) -> T {
     let before = left_containers(profile, identifier).await;
     let outcome = start.await;
-    for (id, (title, warning)) in left_containers(profile, identifier).await {
-        if before.get(&id).is_none_or(|(_, known)| *known != warning) {
+    for (id, (count, title, warning)) in left_containers(profile, identifier).await {
+        if before.get(&id).is_none_or(|(known, ..)| *known != count) {
             eprintln!(
                 "Warning: {}: {}",
                 super::terminal_text(&title),

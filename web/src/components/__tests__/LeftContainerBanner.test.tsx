@@ -8,14 +8,16 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-it("stays dismissed for a container, and shows for the next one left behind", () => {
-  const at = (address: string) => <LeftContainerBanner session={{ id: "s1", left_container: `left at ${address}` }} />;
-  const { unmount } = render(at("tcp://old"));
+it("stays dismissed until a start leaves a container behind again, also at the same address", () => {
+  const at = (count: number) => (
+    <LeftContainerBanner session={{ id: "s1", left_container: "left at tcp://old", left_container_count: count }} />
+  );
+  const { unmount } = render(at(1));
   fireEvent.click(screen.getByRole("button", { name: /dismiss/i }));
   expect(screen.queryByRole("status")).toBeNull();
   unmount();
-  const again = render(at("tcp://old"));
+  const again = render(at(1));
   expect(screen.queryByRole("status")).toBeNull();
-  again.rerender(at("tcp://older"));
-  expect(screen.getByRole("status").textContent).toBe("left at tcp://older");
+  again.rerender(at(3));
+  expect(screen.getByRole("status").textContent).toBe("left at tcp://old");
 });

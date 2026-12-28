@@ -120,6 +120,7 @@ impl Instance {
             sandbox_info: None,
             sandbox_pin: None,
             left_sandbox_pins: Vec::new(),
+            left_container_count: 0,
             sandbox_store_generation:
                 crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION,
             sandbox_store_transition_paths: Vec::new(),

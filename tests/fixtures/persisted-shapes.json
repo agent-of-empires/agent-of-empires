@@ -21,7 +21,7 @@
       "last_browse_dir": "string",
       "last_seen_version": "string",
       "left_containers_shown": {
-        "s": "string"
+        "s": "number"
       },
       "new_session_last_path": "string",
       "new_session_last_tool": "string",
@@ -587,6 +587,7 @@
           "string"
         ]
       },
+      "left_container_count": "number",
       "left_sandbox_pins": [
         {
           "container_id": "string",

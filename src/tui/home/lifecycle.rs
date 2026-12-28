@@ -77,7 +77,7 @@ impl HomeView {
             0
         };
         let left_containers = (tips_config.app_state.left_containers_shown.iter())
-            .map(|(id, warning)| (id.clone(), warning.clone()))
+            .map(|(id, count)| (id.clone(), *count))
             .collect();
         let view_mode = ViewMode::default();
 

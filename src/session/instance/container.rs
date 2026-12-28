@@ -482,7 +482,7 @@ impl Instance {
             if let Some(id) = recorded_id(self) {
                 self.record_sandbox_pin(container.pin(&id, self.sandbox_pin.as_ref(), None));
                 // The pin can name this engine by another address than a left one.
-                if let Err(error) = self.forget_left_container_here(store) {
+                if let Err(error) = self.forget_left_container_here(store, container) {
                     tracing::warn!(target: "containers.runtime", session = %self.id, error = %format_args!("{error:#}"),
                         "could not check for a left sandbox container");
                 }
@@ -610,16 +610,24 @@ impl Instance {
     pub fn record_sandbox_pin(&mut self, pin: Option<crate::session::SandboxPin>) {
         let before = std::mem::replace(&mut self.sandbox_pin, pin);
         if let Some(now) = &self.sandbox_pin {
-            self.left_sandbox_pins.extend(before);
-            self.left_sandbox_pins.retain(|left| {
+            let elsewhere = |left: &crate::session::SandboxPin| {
                 left.container_id != now.container_id && !left.runtime.same_endpoint(&now.runtime)
-            });
+            };
+            self.left_sandbox_pins.retain(elsewhere);
+            if let Some(before) = before.filter(elsewhere) {
+                self.left_sandbox_pins.push(before);
+                self.left_container_count += 1;
+            }
         }
     }
 
-    /// Forgets the container that an earlier start left on the configured endpoint. Whether there
-    /// was one.
-    pub(super) fn forget_left_container_here(&mut self, store: &dyn SessionStore) -> Result<bool> {
+    /// Forgets the container that an earlier start left on the configured endpoint, or that
+    /// `container` is when another address of that engine reached it. Whether there was one.
+    pub(super) fn forget_left_container_here(
+        &mut self,
+        store: &dyn SessionStore,
+        container: &containers::DockerContainer,
+    ) -> Result<bool> {
         if self.left_sandbox_pins.is_empty() {
             return Ok(false);
         }
@@ -629,7 +637,16 @@ impl Instance {
                     "AoE could not tell which container engine it is set to use, so it removed no \
                      container. Check that the engine is running, then try again.",
                 )?;
-        let elsewhere = |left: &crate::session::SandboxPin| !left.runtime.same_endpoint(&here);
+        let id = match container.id() {
+            Err(containers::error::DockerError::ContainerNotFound(_)) => None,
+            id => Some(id.context(
+                "AoE could not check which container this session has, so it removed none. Check \
+                 that the container engine is running, then try again.",
+            )?),
+        };
+        let elsewhere = |left: &crate::session::SandboxPin| {
+            Some(&left.container_id) != id.as_ref() && !left.runtime.same_endpoint(&here)
+        };
         if self.left_sandbox_pins.iter().all(elsewhere) {
             return Ok(false);
         }
@@ -2536,6 +2553,21 @@ impl Instance {
 mod tests {
     use super::*;
     use crate::session::config::SharedCredentialMode;
+
+    #[cfg(unix)]
+    #[test]
+    fn each_departure_from_an_endpoint_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut instance = Instance::new("t", "/tmp/p");
+        // (endpoint and container of the start, departures so far)
+        for (at, count) in [("a", 0), ("a", 0), ("b", 1), ("b", 1), ("a", 2), ("b", 3)] {
+            let (mut pin, _) =
+                crate::session::test_support::fake_sandbox_pin(dir.path(), at, 0, "");
+            pin.runtime.endpoint = format!("fake://{at}");
+            instance.record_sandbox_pin(Some(pin));
+            assert_eq!(instance.left_container_count, count, "{at}");
+        }
+    }
 
     #[test]
     #[serial_test::serial]
