@@ -317,6 +317,9 @@ pub struct UiSnapshot {
     /// Set by the daemon response.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terminal_pages: Vec<TerminalPage>,
+    /// Set by the daemon response.
+    #[serde(default, skip_serializing)]
+    pub registry_revision: u64,
 }
 
 /// A page with a terminal view, which the TUI lists above the sessions.
@@ -644,6 +647,7 @@ impl UiStore {
                 .insert(scope.clone(), *rev);
         }
         UiSnapshot {
+            registry_revision: 0,
             entries,
             notifications: inner.notifications.iter().cloned().collect(),
             revisions,
@@ -882,7 +886,7 @@ mod tests {
             )],
             notifications: vec![],
             revisions: BTreeMap::new(),
-            terminal_pages: Vec::new(),
+            ..Default::default()
         };
         assert_eq!(
             snap.links_for("acme.gh", UiSlot::DetailBadge, "pr", "s1"),
@@ -897,7 +901,7 @@ mod tests {
             entries: vec![entry("s1", json!({"href": "https://example.com/pr/9"}))],
             notifications: vec![],
             revisions: BTreeMap::new(),
-            terminal_pages: Vec::new(),
+            ..Default::default()
         };
         assert_eq!(
             snap.links_for("acme.gh", UiSlot::DetailBadge, "pr", "s1"),
@@ -914,7 +918,7 @@ mod tests {
             entries: vec![entry("s1", json!({"href": "file:///etc/passwd"}))],
             notifications: vec![],
             revisions: BTreeMap::new(),
-            terminal_pages: Vec::new(),
+            ..Default::default()
         };
         assert!(snap
             .links_for("acme.gh", UiSlot::DetailBadge, "pr", "s1")

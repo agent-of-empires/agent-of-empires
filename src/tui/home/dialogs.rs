@@ -23,6 +23,9 @@ impl HomeView {
     /// Replace available tools (used after re-check from no-agents dialog).
     pub fn set_available_tools(&mut self, tools: AvailableTools) {
         tracing::debug!(target: "tui.home", count = tools.available_list().len(), "available tools refreshed");
+        if let Some(dialog) = self.new_dialog.as_mut() {
+            dialog.refresh_available_tools(tools.clone());
+        }
         self.available_tools = tools;
     }
 

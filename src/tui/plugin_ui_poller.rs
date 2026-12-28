@@ -136,9 +136,31 @@ pub(crate) struct PluginUiState {
     pending: bool,
     stopped: bool,
     last_refresh: Instant,
+    /// The Daemon's last seen plugin registry revision.
+    registry_revision: Option<u64>,
+    registry_moved: bool,
 }
 
 impl PluginUiState {
+    /// Whether the Daemon replaced its plugin registry since the last call.
+    pub(crate) fn take_registry_moved(&mut self) -> bool {
+        std::mem::take(&mut self.registry_moved)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_registry_revision(&mut self, registry_revision: u64) {
+        let snapshot = UiSnapshot {
+            registry_revision,
+            ..UiSnapshot::default()
+        };
+        self.poller = Some(PluginUiPoller {
+            worker: Worker::seeded_for_test(
+                "aoe-plugin-ui-seeded",
+                PluginUiUpdate::snapshot(snapshot),
+            ),
+        });
+    }
+
     pub(crate) fn request_refresh(&mut self) {
         if self.stopped || self.pending || self.last_refresh.elapsed() < REFRESH_INTERVAL {
             return;
@@ -161,6 +183,12 @@ impl PluginUiState {
                     PluginUiFetch::Snapshot(snapshot) => {
                         let changed = self.snapshot.entries != snapshot.entries
                             || self.snapshot.terminal_pages != snapshot.terminal_pages;
+                        // `!=`, since a restarted Daemon counts from zero again.
+                        let revision = snapshot.registry_revision;
+                        self.registry_moved |= self
+                            .registry_revision
+                            .replace(revision)
+                            .is_some_and(|seen| seen != revision);
                         self.snapshot = snapshot;
                         changed
                     }
@@ -173,6 +201,8 @@ impl PluginUiState {
                         let shown = !self.snapshot.entries.is_empty()
                             || !self.snapshot.terminal_pages.is_empty();
                         self.snapshot = UiSnapshot::default();
+                        // The next Daemon may have started for an install: always reload for it.
+                        self.registry_revision = Some(u64::MAX);
                         shown
                     }
                     // A rejected bearer token cannot recover here; stop instead
@@ -204,6 +234,8 @@ impl Default for PluginUiState {
             pending: false,
             stopped: false,
             last_refresh: Instant::now() - REFRESH_INTERVAL,
+            registry_revision: None,
+            registry_moved: false,
         }
     }
 }
@@ -249,6 +281,8 @@ mod tests {
             pending: true,
             stopped: false,
             last_refresh: Instant::now(),
+            registry_revision: None,
+            registry_moved: false,
         }
     }
 

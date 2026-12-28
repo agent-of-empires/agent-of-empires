@@ -557,6 +557,15 @@ impl App {
         }
     }
 
+    fn poll_plugin_ui(&mut self) -> bool {
+        let changed = self.home.apply_plugin_ui_updates();
+        // A plugin installed elsewhere can bring an agent.
+        if self.home.plugin_ui.take_registry_moved() {
+            self.spawn_tool_detection(true);
+        }
+        changed
+    }
+
     fn poll_tool_detection(&mut self) -> bool {
         if let Some(rx) = self.available_tools_rx.as_mut() {
             match rx.try_recv() {
@@ -1488,9 +1497,7 @@ impl App {
                 refresh_needed = true;
             }
 
-            if self.home.apply_plugin_ui_updates() {
-                needs_full_refresh = true;
-            }
+            needs_full_refresh |= self.poll_plugin_ui();
 
             needs_full_refresh |= self.home.apply_session_feed();
             needs_full_refresh |= self.poll_dashboard_launch();
@@ -6272,7 +6279,7 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     #[serial_test::serial]
-    async fn recheck_picks_up_a_plugin_installed_outside_the_tui() {
+    async fn a_daemon_registry_change_picks_up_a_plugin_installed_outside_the_tui() {
         use std::os::unix::fs::PermissionsExt;
         for on_path in [true, false] {
             let temp = tempfile::tempdir().unwrap();
@@ -6317,11 +6324,22 @@ mod tests {
             )
             .unwrap();
             app.home.show_no_agents();
+            app.home.new_dialog = Some(crate::tui::dialogs::NewSessionDialog::new(
+                AvailableTools::with_tools(&["claude"]),
+                Vec::new(),
+                "test",
+                vec!["test".to_string()],
+            ));
             std::fs::rename(&aside, &installed).unwrap();
             assert!(crate::plugin::registry().get("acme.zz").is_none());
             assert!(draw_at(&mut app, 100).contains("gh:acme/zz"));
 
-            app.spawn_tool_detection(true);
+            // The first revision seen is the baseline.
+            app.home.plugin_ui.seed_registry_revision(1);
+            app.poll_plugin_ui();
+            assert!(app.available_tools_rx.is_none());
+            app.home.plugin_ui.seed_registry_revision(2);
+            app.poll_plugin_ui();
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while !app.poll_tool_detection() {
                 assert!(std::time::Instant::now() < deadline, "no detection result");
@@ -6330,6 +6348,9 @@ mod tests {
 
             assert_eq!(app.home.no_agents_dialog.is_none(), on_path);
             assert!(!draw_at(&mut app, 100).contains("gh:acme/zz"), "{on_path}");
+            let dialog = app.home.new_dialog.as_mut().unwrap();
+            dialog.set_tool("zzmissing");
+            assert_eq!(dialog.selected_tool() == "zzmissing", on_path);
         }
     }
 

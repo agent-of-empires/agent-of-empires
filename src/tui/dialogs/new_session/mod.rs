@@ -973,6 +973,23 @@ impl NewSessionDialog {
         )
     }
 
+    /// Takes a fresh detection while open, keeping the picked agent.
+    pub(crate) fn refresh_available_tools(&mut self, tools: AvailableTools) {
+        let before = self.field_indices();
+        let selected = self.selected_tool().to_string();
+        let config = self.resolve_config_for_path(self.selected_profile());
+        self.available_tools = tools.for_session(&config.session).into_list();
+        self.tools = tools;
+        self.missing_plugin_agents = missing_plugin_agents();
+        let kept = self.available_tools.iter().position(|t| *t == selected);
+        self.tool_index = kept.unwrap_or(0);
+        if kept.is_none() {
+            self.reload_tool_config();
+            self.reset_yolo();
+        }
+        self.follow_focus(&before);
+    }
+
     /// Preselect a tool by name. No-op when the tool is not available.
     pub fn set_tool(&mut self, tool: &str) {
         if let Some(index) = self.available_tools.iter().position(|t| t == tool) {
