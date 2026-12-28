@@ -123,6 +123,15 @@ export function deriveRowModel(
     optimistic,
     sessions.some((s) => s.unread === true),
   );
+  const effectivePinned = effectivePinnedOf(optimistic, isPinned);
+  // The row counts as unused once every Session in it does, from the last one used.
+  const unusedStarts = sessions.flatMap((s) => (s.unused_since ? [Date.parse(s.unused_since)] : []));
+  const isUnused =
+    unusedStarts.length > 0 &&
+    unusedStarts.length === sessions.length &&
+    !effectivePinned &&
+    !effectiveArchived &&
+    effectiveSnoozedUntil == null;
   // The open row and sunk rows hide the marker; the stored flag survives for when they resurface.
   const isUnread =
     unreadIndicatorEnabled && effectiveUnread && !isActive && !effectiveArchived && effectiveSnoozedUntil == null;
@@ -153,7 +162,8 @@ export function deriveRowModel(
     ),
     isPinned,
     isArchived,
-    effectivePinned: effectivePinnedOf(optimistic, isPinned),
+    effectivePinned,
+    unusedDays: isUnused ? Math.floor((Date.now() - Math.max(...unusedStarts)) / 86_400_000) : null,
     effectiveArchived,
     effectiveSnoozedUntil,
     effectiveSnoozed: effectiveSnoozedUntil != null,

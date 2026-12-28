@@ -3956,6 +3956,13 @@ export async function setSessionArchive(
   }
 }
 
+/** Archives these unused Sessions. One used in the meantime is in neither list. */
+export const archiveUnusedSessions = (ids: string[]) =>
+  fetchJson<{ archived: string[]; failed: string[]; automatic: boolean }>(
+    "/api/sessions/archive-unused",
+    jsonInit("POST", { ids }),
+  );
+
 /** Move a session to the trash (#2489): stops the live session (ACP
  *  shutdown, which preserves the transcript, plus optional tmux teardown)
  *  and hides it from the normal list while keeping every durable artifact so

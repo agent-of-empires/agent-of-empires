@@ -7009,6 +7009,14 @@
       "notes": "Hidden rows fold into the Hidden section above the footer, which counts them but none that need you; a query opens it and lists matches under their hidden Group's header, while Needs you leaves hidden rows out. Selection ranges walk the section in render order. A shared worktree splits into a row per hiding mark, and Archive all takes only the live Sessions its header lists. A snoozed Session lists in the footer while its hidden sibling stays in the section. Hiding the only Group or row moves focus to the section's toggle; unhiding or pinning a row out of it keeps focus on the row. Hide sends PATCH /hidden; a row hidden by its Group sends PATCH /api/groups/hide for that Group. The daemon side is covered by the Rust hide tests in #7368."
     },
     {
+      "id": "triage.unused-sessions",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/__tests__/WorkspaceSidebarView.test.tsx"],
+      "components": ["web/src/components/sidebar/UnusedLine.tsx", "web/src/components/sidebar/rowModel.ts"],
+      "notes": "Rows the Daemon marks as unused say so, and one click archives them all in one request, then offers to do it automatically. Which Sessions are unused, and leaving out one used in the meantime, is covered by the Rust tests in src/session/unused.rs and src/server/unused.rs."
+    },
+    {
       "id": "triage.api-wire-format",
       "kind": "vitest",
       "risk": "medium",
