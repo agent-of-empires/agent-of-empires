@@ -496,13 +496,11 @@ pub(crate) fn apply_side_info(state: &mut StructuredViewState, side: ViewSideInf
 /// Apply one WebSocket message to the view state: reduce a frame (with turn-edge
 /// queue draining), rehydrate from /replay on Lagged, or start the reconnect.
 /// Shared with the embedded variant; callers redraw afterwards.
-/// Returns true when the message ended a turn.
 async fn apply_ws_message(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
     msg: Result<WsMessage, WsError>,
-) -> bool {
-    let mut turn_ended = false;
+) {
     match msg {
         // The view renders the two server-folded projections, so the only raw
         // frames it asks for are failed handoffs.
@@ -531,8 +529,7 @@ async fn apply_ws_message(
                 // Turn ended: release the lock and pull the post-drain queue
                 // snapshot, since the daemon drains server-side at this edge.
                 state.in_flight = false;
-                turn_ended = true;
-                refresh_queue(state).await;
+                spawn_queue_refresh(state);
             }
         }
         Ok(WsMessage::TranscriptSnapshot {
@@ -605,7 +602,7 @@ async fn apply_ws_message(
             // The optimistic lock no longer reflects anything observable.
             // Resync the queue mirror too.
             state.in_flight = false;
-            refresh_queue(state).await;
+            spawn_queue_refresh(state);
         }
         Err(e) => {
             tracing::warn!(target: "acp.tui.ws", "ws disconnect: {e}");
@@ -624,7 +621,6 @@ async fn apply_ws_message(
                 .spawn(async move { reconnect_with_backoff(&endpoint, &session_id, since).await });
         }
     }
-    turn_ended
 }
 
 fn apply_reconnect(
@@ -1283,22 +1279,20 @@ fn repaint_due(prev: Option<Instant>, now: Instant) -> bool {
 /// Messages applied per redraw after the one that woke the loop.
 const WS_COALESCE_MAX: usize = 64;
 
-/// Apply the message that woke the loop, then the queued ones unless it ended
-/// a turn. Shared with the embedded variant.
+/// Apply the message that woke the loop, then the queued ones. Shared with the
+/// embedded variant.
 async fn apply_ws_burst(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
     first: Result<WsMessage, WsError>,
 ) {
-    if !apply_ws_message(state, toast_deadline, first).await {
-        apply_ready_ws_messages(state, toast_deadline).await;
-    }
+    apply_ws_message(state, toast_deadline, first).await;
+    apply_ready_ws_messages(state, toast_deadline).await;
 }
 
 /// Apply the WS messages already queued, up to [`WS_COALESCE_MAX`], so a burst
-/// costs one redraw. Stops after a turn end, whose queue refresh awaits the
-/// daemon, so input is serviced before the rest. Returns true when the queue
-/// was seen empty or the channel closed, false when it stopped early.
+/// costs one redraw. Returns true when the queue was seen empty or the channel
+/// closed, false at the cap.
 async fn apply_ready_ws_messages(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
@@ -1315,9 +1309,7 @@ async fn apply_ready_ws_messages(
                 return true;
             }
         };
-        if apply_ws_message(state, toast_deadline, msg).await {
-            return false;
-        }
+        apply_ws_message(state, toast_deadline, msg).await;
     }
     false
 }
@@ -1329,8 +1321,8 @@ pub enum SocketEvent {
     Queue(Vec<QueuedPromptView>),
 }
 
-/// Await the socket, or the reconnect replacing it, and the queue refresh that
-/// follows one. Pends forever with none of them. Cancel-safe.
+/// Await the socket, the reconnect replacing it, or a queue refresh. Pends
+/// forever with none of them. Cancel-safe.
 async fn next_socket_event(state: &mut StructuredViewState) -> SocketEvent {
     let StructuredViewState {
         ws,
@@ -3902,6 +3894,45 @@ mod tests {
         assert_eq!(state.transcript.rows()[0].prompt_seq, Some(3));
         assert_eq!(state.transcript.rows()[0].handoff_failure, None);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_turn_end_or_lag_does_not_wait_for_the_queue() {
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
+        for (case, message) in [
+            ("turn end", reduced_state_frame()),
+            ("lag", Ok(WsMessage::Lagged)),
+        ] {
+            let mut remote = queue::QueueMirror::default();
+            remote.push("still queued".into());
+            let rows = axum::Json(remote.entries().to_vec());
+            let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+            let held = answer.clone();
+            let app = axum::Router::new().route(
+                "/api/sessions/s-1/queue",
+                axum::routing::get(|| async move {
+                    held.notified().await;
+                    rows
+                }),
+            );
+            let (mut state, server) = served_state(app).await;
+            state.transcript.turn_active = true;
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                apply_ws_message(&mut state, &mut None, message),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: waited for the queue"));
+            assert!(state.queue.is_empty(), "{case}");
+
+            answer.notify_one();
+            turn_until(&mut EmbeddedView::over(state), |state| {
+                !state.queue.is_empty()
+            })
+            .await;
+            server.abort();
+        }
     }
 
     #[tokio::test]
