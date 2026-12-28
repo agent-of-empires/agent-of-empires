@@ -16,6 +16,7 @@ import {
 } from "@dnd-kit/core";
 
 import type { DockLocation } from "../lib/panes";
+import { closeOtherContextMenus } from "../lib/menuBus";
 import type { PaneDisplay } from "./Dock";
 import {
   PaneDndStateContext,
@@ -93,6 +94,8 @@ export function PaneDndController({ groupsByDock, descriptorFor, onPlaceTab, chi
   );
 
   const onDragStart = useCallback((e: DragStartEvent) => {
+    // An open menu would take the Escape that cancels the drag.
+    closeOtherContextMenus();
     const data = e.active.data.current as PaneTabData | undefined;
     setActiveTab(String(e.active.id));
     setSource(data ? { dock: data.dock, group: data.group } : null);

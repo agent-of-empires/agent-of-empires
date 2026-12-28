@@ -91,3 +91,25 @@ test("Escape closes the keyboard switcher in front of a group menu first", async
   await page.keyboard.press("Escape");
   await expect(groupMenu).toBeHidden();
 });
+
+test("Escape closes the keyboard switcher first while a group menu item holds focus", async ({ page }) => {
+  await boot(page);
+  await clickSidebarSession(page, "alpha");
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  await page.getByTestId("sidebar-group-header").first().click({ button: "right" });
+  const groupMenu = page.getByTestId("sidebar-group-context-menu");
+  await page.keyboard.press("ControlOrMeta+Shift+Backquote");
+  const switcher = page.getByTestId("terminal-switcher-menu");
+  await expect(switcher).toBeVisible();
+  const item = groupMenu.getByRole("button").first();
+  await item.focus();
+
+  await page.keyboard.press("Escape");
+  await expect(switcher).toBeHidden();
+  await expect(groupMenu).toBeVisible();
+
+  await item.focus();
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+  await expect(page.locator("body")).not.toBeFocused();
+});

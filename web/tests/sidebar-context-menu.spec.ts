@@ -564,3 +564,28 @@ test("Escape closes Help first when a group menu item had focus", async ({ page 
   await page.keyboard.press("Escape");
   await expect(groupMenu).toBeHidden();
 });
+
+test("Escape cancels a header drag started while a group menu is open", async ({ page }) => {
+  const reorders: string[] = [];
+  page.on("request", (r) => {
+    if (r.method() !== "GET" && /workspace-ordering|reorder/.test(r.url())) reorders.push(r.url());
+  });
+  await openSidebar(page, THREE);
+  const headers = page.locator("[data-testid='sidebar-group-header']");
+  await headers.first().click({ button: "right", position: { x: 40, y: 8 } });
+  const groupMenu = page.locator(GROUP_MENU);
+  await expect(groupMenu).toBeVisible();
+  // Outside the menu, which covers the headers below the first one's pointer.
+  const from = (await headers.last().boundingBox())!;
+  const to = (await headers.first().boundingBox())!;
+  await page.mouse.move(from.x + 12, from.y + from.height / 2);
+  await page.mouse.down();
+  await expect(groupMenu).toBeVisible();
+  await page.mouse.move(from.x + 12, from.y - 12, { steps: 4 });
+  await page.mouse.move(to.x + 12, to.y + 4, { steps: 10 });
+  await expect(groupMenu).toBeHidden();
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await page.waitForTimeout(500);
+  expect(reorders).toEqual([]);
+});

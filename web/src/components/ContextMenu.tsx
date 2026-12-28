@@ -12,7 +12,7 @@ import {
 } from "react";
 import { Check } from "lucide-react";
 import { CloseButton } from "./Dialog";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import {
@@ -119,15 +119,24 @@ export function ContextMenu({
       e.stopPropagation();
       // Some callers focus their opener on close; focus already outside the menu stays put.
       const active = document.activeElement;
-      const outside = active instanceof HTMLElement && active !== document.body && !menuRef.current?.contains(active);
+      const inside = menuRef.current?.contains(active) ?? false;
+      const outside = active instanceof HTMLElement && active !== document.body && !inside;
       keepHeldEscape();
-      onClose();
-      if (outside) active.focus({ preventScroll: true });
+      if (!inside) {
+        onClose();
+        if (outside) active.focus({ preventScroll: true });
+        return;
+      }
+      // The focused item goes with the menu. Close it now, so a caller that knows its opener (the ⋯ of a
+      // session row) has focused it before the fallback.
+      flushSync(onClose);
+      const next = document.activeElement;
+      if (!next || next === document.body) returnFocusTo?.current?.focus({ preventScroll: true });
     };
     // On window, so it runs before the app shortcuts, which capture on document.
     window.addEventListener("keydown", closeOnEscape, true);
     return () => window.removeEventListener("keydown", closeOnEscape, true);
-  }, [modal, menuRef, onClose, dialogsBehind]);
+  }, [modal, menuRef, onClose, returnFocusTo, dialogsBehind]);
   // Focus enters on open and goes back to the trigger on close, unless the closing click
   // already focused something else.
   useLayoutEffect(() => {
@@ -167,7 +176,9 @@ export function ContextMenu({
         // The browser's own menu never opens over this one.
         onContextMenu={(e) => e.preventDefault()}
         onKeyDown={(e) => {
-          if (e.key === "Escape" && onClose) {
+          // Only the sheet: the window listener above decides for a desktop menu, also when it leaves the key
+          // to a surface in front.
+          if (modal && e.key === "Escape" && onClose) {
             e.preventDefault();
             keepHeldEscape();
             onClose();

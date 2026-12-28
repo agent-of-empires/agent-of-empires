@@ -168,5 +168,7 @@ test.describe("Sidebar project pin/unpin", () => {
 
     await page.keyboard.press("Escape");
     await expect(menu).toBeHidden();
+    // The focused item is gone, so its row takes focus.
+    await expect(page.getByTestId("sidebar-project-row").filter({ hasText: "repo-b" })).toBeFocused();
   });
 });

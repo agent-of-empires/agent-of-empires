@@ -111,6 +111,7 @@ const ProjectRow = memo(function ProjectRow({
   onRemoveProject: (group: RepoGroup) => void;
 }) {
   const openedAtRef = useRef(0);
+  const rowRef = useRef<HTMLDivElement>(null);
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>(openedAtRef);
   const baseBranch = project.registeredProjects[0]?.default_base_branch;
   const pinned = project.registeredProjects.some((p) => p.pinned);
@@ -123,6 +124,7 @@ const ProjectRow = memo(function ProjectRow({
   return (
     <>
       <div
+        ref={rowRef}
         data-testid="sidebar-project-row"
         data-repo-path={project.repoPath}
         tabIndex={canModify ? 0 : undefined}
@@ -184,7 +186,13 @@ const ProjectRow = memo(function ProjectRow({
       </div>
 
       {canModify && menu && (
-        <ContextMenu menu={menu} menuRef={menuRef} testId="sidebar-project-context-menu" onClose={closeMenu}>
+        <ContextMenu
+          menu={menu}
+          menuRef={menuRef}
+          testId="sidebar-project-context-menu"
+          onClose={closeMenu}
+          returnFocusTo={rowRef}
+        >
           {project.registeredProjects.map((reg) => (
             <MenuItem
               key={`${reg.scope}:${reg.path}`}
