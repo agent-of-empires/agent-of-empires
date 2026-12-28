@@ -128,6 +128,7 @@ fn a_right_click_on_the_terminal_row_takes_the_keys_from_the_pane() {
     env.view.show_terminal_row = true;
     env.view.refresh_projection_presentation();
     env.view.shelf_inner_area = ratatui::layout::Rect::new(1, 1, 28, 10);
+    env.view.acknowledge_rows(Some(env.view.rows_paint()));
     assert!(env.view.suggestions_focused);
 
     assert!(env.view.handle_right_click(5, 2));

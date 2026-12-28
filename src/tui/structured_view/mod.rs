@@ -3209,7 +3209,13 @@ mod tests {
         assert_eq!(observed.try_recv().unwrap(), "<cancel>");
 
         let second = "second".chars().map(KeyCode::Char);
-        for input in second.chain([KeyCode::Enter, KeyCode::Esc]) {
+        for input in second {
+            handle_terminal_event(&mut state, key(input), &mut deadline)
+                .await
+                .unwrap();
+        }
+        assert!(state.confirm_presentation(state.interaction_revision));
+        for input in [KeyCode::Enter, KeyCode::Esc] {
             handle_terminal_event(&mut state, key(input), &mut deadline)
                 .await
                 .unwrap();
@@ -3220,6 +3226,7 @@ mod tests {
         let (_socket, rx) = tokio::sync::mpsc::channel(1);
         state.ws = Some(WsHandle::for_test_with(rx));
         state.set_composer_text("third");
+        assert!(state.confirm_presentation(state.interaction_revision));
         handle_terminal_event(&mut state, key(KeyCode::Enter), &mut deadline)
             .await
             .unwrap();
