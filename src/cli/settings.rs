@@ -37,7 +37,9 @@ fn source_label(source: &SettingSource) -> String {
 }
 
 fn run_explain(profile: &str, key: &str) -> Result<()> {
-    crate::session::require_known_profile(profile)?;
+    if !profile.is_empty() {
+        crate::session::resolve_existing_profile(profile)?;
+    }
     let probe = crate::session::probe_global_config();
     if let Some(err) = probe.load_err.as_deref() {
         eprintln!(
@@ -70,9 +72,12 @@ fn run_explain(profile: &str, key: &str) -> Result<()> {
     let value = serde_json::to_string(&resolved.value).unwrap_or_else(|_| "null".to_string());
     println!("{key} = {value}");
     println!("  source: {}", source_label(&resolved.source));
-    // A profile's table is merged into the global one key by key.
-    if resolved.value.is_object() && resolved.value != resolved.candidates[0].value {
-        println!("  merged with the values below it");
+    // Only a profile's value can stand before the user value.
+    if let [profile, user, ..] = &resolved.candidates[..] {
+        let tables = profile.value.is_object() && user.value.is_object();
+        if tables && user.source == SettingSource::User {
+            println!("  merged key by key with the user value");
+        }
     }
     println!("  candidates (highest precedence first):");
     for c in &resolved.candidates {

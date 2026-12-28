@@ -50,25 +50,28 @@ fn split_key(key: &str) -> Option<(&str, &str)> {
 
 /// `None` for an unknown key. An empty `profile` answers from the global config alone.
 pub fn resolve(key: &str, profile: &str) -> Option<ResolvedSetting> {
-    let config = crate::session::Config::load_or_warn();
+    let global = crate::session::Config::load();
+    let global_loads = global.is_ok();
+    let config = global.unwrap_or_default();
     let cfg = serde_json::to_value(&config).ok()?;
     let default_cfg = serde_json::to_value(crate::session::Config::default()).ok()?;
     let mut resolved = resolve_with(key, &cfg, &default_cfg, &runtime_schema())?;
 
     let (section, field) = split_key(key)?;
     let overridable = super::descriptor(section, field).is_some_and(|d| d.profile_overridable);
-    if profile.is_empty() || !overridable {
+    // Sessions ignore any profile when the global config does not load, and one whose own file
+    // does not.
+    if profile.is_empty() || !overridable || !global_loads {
         return Some(resolved);
     }
-    // Sessions ignore a profile whose file does not load, or any profile when the global one
-    // does not.
-    let overrides = crate::session::Config::load()
-        .and_then(|_| crate::session::load_profile_config(profile))
-        .unwrap_or_default();
+    let overrides = crate::session::load_profile_config(profile).unwrap_or_default();
     let own = overrides.overrides.get(section).and_then(|s| s.get(field));
     if let Some(own) = own.cloned() {
         let merged = crate::session::merge_configs(config, &overrides);
-        resolved.value = serde_json::to_value(merged).ok()?[section][field].take();
+        let merged = serde_json::to_value(merged).ok()?;
+        // A saved config leaves out some values, such as an empty list.
+        let value = merged.get(section).and_then(|s| s.get(field));
+        resolved.value = value.unwrap_or(&own).clone();
         resolved.source = SettingSource::Profile {
             profile: profile.to_string(),
         };

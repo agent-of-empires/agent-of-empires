@@ -11,18 +11,29 @@
 use agent_of_empires::session::{
     create_profile, set_default_profile, Instance, Storage, APP_DIR_NAME_XDG,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use serial_test::serial;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
-use crate::common::{setup_temp_home, tmux_socket};
+use crate::common::{hermetic_home, setup_temp_home, tmux_socket};
 
 /// Run the real binary against `home`. `profile` is what the user exported,
 /// including the empty string: the whole subject of these tests is a variable
 /// that is set and has no value, so it is never "absent" here by accident.
 fn aoe(home: &Path, tmux_socket: &Path, profile: &str, args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_aoe"))
+    let output = run_aoe(home, tmux_socket, profile, args);
+    assert!(
+        output.status.success(),
+        "`aoe {}` with AGENT_OF_EMPIRES_PROFILE={profile:?} failed:\n{}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("stdout is utf-8")
+}
+
+fn run_aoe(home: &Path, tmux_socket: &Path, profile: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_aoe"))
         .current_dir(home)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -34,14 +45,7 @@ fn aoe(home: &Path, tmux_socket: &Path, profile: &str, args: &[&str]) -> String 
         .env_remove("AOE_NO_AUTOSTART")
         .args(args)
         .output()
-        .expect("the aoe binary runs");
-    assert!(
-        output.status.success(),
-        "`aoe {}` with AGENT_OF_EMPIRES_PROFILE={profile:?} failed:\n{}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).expect("stdout is utf-8")
+        .expect("the aoe binary runs")
 }
 
 fn app_dir(home: &Path) -> PathBuf {
@@ -87,27 +91,42 @@ impl Drop for DaemonCleanup {
 #[test]
 #[serial]
 fn settings_explain_answers_for_the_named_profile() {
-    let home = setup_temp_home();
+    let home = hermetic_home();
     let (home, socket) = (home.path(), tmux_socket());
+    let named = |key| ["-p", "work", "settings", "explain", key];
+    let refused = run_aoe(home, &socket, "", &named("worktree.enabled"));
+    let refusal = String::from_utf8_lossy(&refused.stderr);
+    assert!(refusal.contains("'work' does not exist"), "{refusal}");
+
     create_profile("work").expect("work");
     let app = app_dir(home);
-    let agent = |name: &str| format!("[session.custom_agents]\n{name} = \"claude\"\n");
-    std::fs::write(app.join("config.toml"), agent("everywhere")).expect("global config");
-    std::fs::write(app.join("profiles/work/config.toml"), agent("at-work")).expect("work config");
+    let global = "session.custom_agents.global = 'claude'\nsound.server_volume = 0.5\n";
+    // Saving leaves out the normal volume and an agent default that is off.
+    let work = "session.custom_agents.work = 'claude'\nsound.server_volume = 1.0\n\
+        acp.acp_defaults.claude.pin_model = false\n";
+    std::fs::write(app.join("config.toml"), global).expect("global config");
+    std::fs::write(app.join("profiles/work/config.toml"), work).expect("work config");
 
-    let explain = ["settings", "explain", "session.custom_agents"];
-    let with_flag = [&["-p", "work"], &explain[..]].concat();
-    for (variable, args, agents, source) in [
-        ("", &with_flag[..], 2, "profile value (work)"),
-        ("work", &explain[..], 2, "profile value (work)"),
-        ("", &explain[..], 1, "user value"),
+    let agents = named("session.custom_agents");
+    let volume = named("sound.server_volume");
+    let defaults = named("acp.acp_defaults");
+    let both = json!({"global": "claude", "work": "claude"});
+    let own = "  source: profile value (work)\n  candidates";
+    let merged = "  source: profile value (work)\n  merged key by key with the user value\n";
+    let user = "  source: user value\n  candidates";
+    for (variable, args, value, source) in [
+        ("", &agents[..], both.clone(), merged),
+        ("work", &agents[2..], both, merged),
+        ("", &agents[2..], json!({"global": "claude"}), user),
+        ("", &volume[..], json!(1.0), own),
+        ("", &defaults[..], json!({"claude": {}}), own),
     ] {
         let answer = aoe(home, &socket, variable, args);
-        let mut lines = answer.lines();
-        let (_, value) = lines.next().unwrap().split_once(" = ").expect("a value");
-        let value: Value = serde_json::from_str(value).expect("JSON");
-        assert_eq!(value.as_object().unwrap().len(), agents, "{answer}");
-        assert_eq!(lines.next(), Some(&*format!("  source: {source}")));
+        let (shown, rest) = answer.split_once('\n').unwrap();
+        let (_, shown) = shown.split_once(" = ").expect("a value");
+        let shown: Value = serde_json::from_str(shown).expect("JSON");
+        assert_eq!(shown, value, "{answer}");
+        assert!(rest.starts_with(source), "{answer}");
     }
 }
 
