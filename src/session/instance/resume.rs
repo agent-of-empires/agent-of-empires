@@ -881,7 +881,7 @@ impl Instance {
             Ok(())
         };
         planned
-            .and_then(|()| self.clear_old_sandbox_container(old_container))
+            .and_then(|()| self.clear_old_sandbox_container(storage, old_container))
             .inspect_err(|error| self.fail_reserved_launch(storage, generation, error, None, None))
     }
 
@@ -910,7 +910,7 @@ impl Instance {
             && self.is_sandboxed()
             && !self.is_structured()
         {
-            let result = self.retire_terminal_sandbox(revival.as_ref(), old_container);
+            let result = self.retire_terminal_sandbox(storage, revival.as_ref(), old_container);
             match result {
                 Ok((publication, aside)) => {
                     set_aside = aside;
@@ -1549,7 +1549,8 @@ impl Instance {
     }
 
     fn retire_terminal_sandbox(
-        &self,
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
         revival: Option<&RevivalTarget>,
         old_container: OldContainer,
     ) -> Result<(Option<PrimeRootPublication>, bool)> {
@@ -1559,13 +1560,17 @@ impl Instance {
         }
         let publication = self.prime_root_publication(true);
         self.kill_for_revival_locked(revival)?;
-        let set_aside = self.clear_old_sandbox_container(old_container)?;
+        let set_aside = self.clear_old_sandbox_container(storage, old_container)?;
         Ok((publication, set_aside))
     }
 
     /// A failure fails the restart: relaunching into the old container would run the new tool
     /// against the previous tool's config store. Whether the container was set aside.
-    fn clear_old_sandbox_container(&self, old_container: OldContainer) -> Result<bool> {
+    fn clear_old_sandbox_container(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        old_container: OldContainer,
+    ) -> Result<bool> {
         if !self.is_sandboxed() || old_container == OldContainer::Keep {
             return Ok(false);
         }
@@ -1597,7 +1602,18 @@ impl Instance {
             container.set_aside(&aside)?;
             return Ok(true);
         }
-        match container.discard() {
+        let outcome = container.discard();
+        // Forgotten now, since the launch that follows can fail.
+        if !matches!(outcome, crate::containers::Teardown::Failed(_))
+            || crate::session::worktree_edit::confirmed_gone(&container)
+        {
+            let pin = self.sandbox_pin.as_ref().filter(|pin| !pin.is_elsewhere());
+            if let Some(id) = pin.map(|pin| pin.container_id.clone()) {
+                crate::session::worktree_edit::forget_deleted_pin(storage, &self.id, &id);
+                self.forget_sandbox_pin();
+            }
+        }
+        match outcome {
             crate::containers::Teardown::Removed => {
                 tracing::info!(
                     target: "containers.runtime",
@@ -3558,6 +3574,44 @@ command = "prime-agent"
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn a_discarded_container_is_forgotten_before_the_relaunch() {
+        use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
+        let _app = crate::session::test_support::isolate_app_dir();
+        let root = tempdir().unwrap();
+        let (path, containers) = container_files_runtime(root.path(), ":");
+        let _path = path.and_set("DOCKER_HOST", "unix:///configured.sock");
+        let mut row = Instance::new("discard", "/tmp/p");
+        let name = DockerContainer::generate_name(&row.id);
+        std::fs::write(containers.join(&name), "false").unwrap();
+        row.sandbox_info = Some(
+            serde_json::from_value(serde_json::json!({
+                "enabled": true, "container_id": name, "image": "i", "container_name": name,
+            }))
+            .unwrap(),
+        );
+        let (mut pin, _) = fake_sandbox_pin(root.path(), &name, 0, "");
+        pin.runtime = crate::containers::RuntimeExecutionSnapshot::capture(
+            &crate::containers::get_container_runtime(),
+        )
+        .unwrap();
+        row.sandbox_pin = Some(pin);
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        row.clear_old_sandbox_container(&storage, OldContainer::Discard)
+            .unwrap();
+        assert_eq!(row.sandbox_pin, None);
+        assert_eq!(storage.load().unwrap()[0].sandbox_pin, None);
+    }
+
     #[test]
     #[serial]
     fn sandbox_restart_does_not_discard_when_the_pane_teardown_is_refused() {
@@ -3572,7 +3626,9 @@ command = "prime-agent"
         let (_pane, observation) = observed_dead_resume_fixture(&instance);
         let target = instance.capture_revival_target().unwrap().unwrap();
         let (peer, pid, birth) = add_live_probe_peer(&observation.identity.pane_id);
-        let result = instance.retire_terminal_sandbox(Some(&target), OldContainer::Discard);
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let result =
+            instance.retire_terminal_sandbox(&storage, Some(&target), OldContainer::Discard);
         assert!(matches!(result, Err(error) if error.is::<LaunchIndeterminateCause>()));
         assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
         assert_eq!(

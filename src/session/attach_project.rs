@@ -2368,10 +2368,13 @@ fn set_aside_sandbox_container(
     let mut container = crate::containers::DockerContainer::from_session_id(session_id);
     // First, so a failure there leaves nothing to put back here.
     let elsewhere = super::worktree_edit::pinned_elsewhere(instance.sandbox_pin.as_ref());
-    if let Some(pin) = elsewhere {
-        let route = pin.route();
+    if let Some(pin) = &elsewhere {
+        let route = &pin.runtime;
         route.exists_under_any_name(&container.name)?;
-        super::worktree_edit::stop_recorded_elsewhere(Some(pin))?;
+        route.stop_container_elsewhere(
+            &pin.container_id,
+            std::time::Instant::now() + crate::containers::RECORDED_STOP_BUDGET,
+        )?;
         if route.release_stopped_slot(&container.name, &pin.container_id, true, remove)? {
             super::worktree_edit::forget_deleted_pin(storage, session_id, &pin.container_id);
         }
@@ -2379,10 +2382,13 @@ fn set_aside_sandbox_container(
     if container.is_running()? {
         container.stop()?;
     }
-    let set_aside = container.set_aside_for_new_mounts(remove)?;
-    if let (true, None, Some(pin)) = (remove, elsewhere, &instance.sandbox_pin) {
-        super::worktree_edit::forget_deleted_pin(storage, session_id, &pin.container_id);
+    let set_aside = container.set_aside_for_new_mounts(remove);
+    if let (true, None, Some(pin)) = (remove, &elsewhere, &instance.sandbox_pin) {
+        if set_aside.is_ok() || super::worktree_edit::confirmed_gone(&container) {
+            super::worktree_edit::forget_deleted_pin(storage, session_id, &pin.container_id);
+        }
     }
+    let set_aside = set_aside?;
     let id = session_id.to_string();
     let cleared = storage.update(|instances, _groups| {
         if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {

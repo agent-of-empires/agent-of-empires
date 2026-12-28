@@ -55,7 +55,11 @@ impl<'a> SessionProjection<'a> {
             last_accessed_at: inst.last_accessed_at,
             idle_entered_at: inst.idle_entered_at,
             last_idle_at: inst.last_idle_at,
-            last_error: inst.last_error.as_deref(),
+            last_error: if inst.sandbox_stop_failed {
+                Some(crate::session::trash::STOP_FAILED)
+            } else {
+                inst.last_error.as_deref()
+            },
             last_error_evidence: inst.last_error_evidence,
             archived_at: inst.archived_at,
             ignored_at: inst.ignored_at,

@@ -444,6 +444,7 @@ impl Instance {
     /// archived, depending on the preserved sibling flags). Idempotent.
     pub fn untrash(&mut self) {
         if self.trashed_at.take().is_some() {
+            self.sandbox_stop_failed = false;
             self.restart_unused_count();
         }
         self.failed_purge = None;

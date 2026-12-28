@@ -35,6 +35,9 @@ pub(crate) fn persisted_sample() -> Value {
 /// 15 s a client waits for a rename or a restore, so it gets the question and not a timeout.
 const RECORDED_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Seconds of stop grace on a recorded endpoint, so a slow container stops inside the budget.
+const RECORDED_STOP_GRACE: &str = "5";
+
 /// For everything a stop does on a recorded endpoint, so its report beats the client's 15 s.
 pub(crate) const RECORDED_STOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -45,45 +48,93 @@ pub struct PodmanStore {
     pub(crate) graph_root: String,
     pub(crate) run_root: String,
     pub(crate) driver: String,
+    /// Driver options, replayed with the other three: those drop the ones in `storage.conf`.
+    #[serde(default)]
+    pub(crate) options: Vec<String>,
+}
+
+impl PodmanStore {
+    /// Options say how a store is mounted, not which one it is.
+    fn is_same(&self, other: &Self) -> bool {
+        (&self.graph_root, &self.run_root, &self.driver)
+            == (&other.graph_root, &other.run_root, &other.driver)
+    }
+
+    fn arguments(&self) -> Vec<String> {
+        let mut arguments = [
+            "--root",
+            &self.graph_root,
+            "--runroot",
+            &self.run_root,
+            "--storage-driver",
+            &self.driver,
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        for option in &self.options {
+            arguments.extend(["--storage-opt".to_owned(), option.clone()]);
+        }
+        arguments
+    }
+}
+
+/// `podman info`'s `GraphOptions` as `--storage-opt` values.
+fn storage_options(options: &Value) -> Vec<String> {
+    let mut options: Vec<_> = options
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| {
+            // A mount program is reported with its version, under `Executable`.
+            let value = value
+                .as_str()
+                .or_else(|| value.get("Executable")?.as_str())?;
+            Some(format!("{key}={value}"))
+        })
+        .collect();
+    options.sort();
+    options
 }
 
 impl crate::session::SandboxPin {
     /// Whether the configured runtime does not reach the pinned container.
     pub fn is_elsewhere(&self) -> bool {
-        let Some(store) = &self.store else {
-            return self.runtime.is_elsewhere();
-        };
-        let Ok(ambient) = RuntimeExecutionSnapshot::capture(&super::get_container_runtime()) else {
-            return true;
-        };
-        ambient.kind != self.runtime.kind
-            || ambient.endpoint != self.runtime.endpoint
-            || ambient
-                .podman_store()
-                .is_none_or(|now| now.graph_root != store.graph_root)
+        self.resolve().0
     }
 
-    /// The recorded runtime, told to use the recorded store when its own configuration has
-    /// since moved to another.
-    pub fn route(&self) -> std::borrow::Cow<'_, RuntimeExecutionSnapshot> {
-        let mut route = std::borrow::Cow::Borrowed(&self.runtime);
-        if let Some(store) = &self.store {
-            let current = self.runtime.podman_store();
-            if current.is_none_or(|now| now.graph_root != store.graph_root) {
-                route.to_mut().global_arguments.extend(
-                    [
-                        "--root",
-                        &store.graph_root,
-                        "--runroot",
-                        &store.run_root,
-                        "--storage-driver",
-                        &store.driver,
-                    ]
-                    .map(str::to_owned),
-                );
-            }
+    /// Whether the configured runtime does not reach the pinned container, and the runtime to
+    /// reach it with. Each store is asked for once.
+    pub fn resolve(&self) -> (bool, RuntimeExecutionSnapshot) {
+        let Some(store) = &self.store else {
+            return (self.runtime.is_elsewhere(), self.runtime.clone());
+        };
+        let ambient = RuntimeExecutionSnapshot::capture(&super::get_container_runtime())
+            .ok()
+            .filter(|ambient| {
+                ambient.kind == self.runtime.kind && ambient.endpoint == self.runtime.endpoint
+            });
+        let same = |key: &&str| {
+            ambient
+                .as_ref()
+                .is_some_and(|ambient| self.runtime.value(key) == ambient.value(key))
+        };
+        let same_store_env = PODMAN_STORE_KEYS.iter().all(same);
+        let configured = ambient.as_ref().and_then(|ambient| ambient.podman_store());
+        let elsewhere = ambient.is_none()
+            || configured
+                .as_ref()
+                // No answer: the environment decides, as for a pin with no store.
+                .map_or(!same_store_env, |now| !store.is_same(now));
+        let recorded = if same_store_env && same(&"XDG_RUNTIME_DIR") {
+            configured
+        } else {
+            self.runtime.podman_store()
+        };
+        let mut runtime = self.runtime.clone();
+        if recorded.is_some_and(|now| !store.is_same(&now)) {
+            runtime.global_arguments.extend(store.arguments());
         }
-        route
+        (elsewhere, runtime)
     }
 }
 
@@ -185,7 +236,8 @@ impl RuntimeExecutionSnapshot {
         if self.endpoint != "local://podman" {
             return None;
         }
-        let format = "{{.Store.GraphRoot}}\n{{.Store.RunRoot}}\n{{.Store.GraphDriverName}}";
+        let format = "{{.Store.GraphRoot}}\n{{.Store.RunRoot}}\n{{.Store.GraphDriverName}}\n\
+                      {{json .Store.GraphOptions}}";
         let args = ["info", "--format", format].map(str::to_owned);
         let runtime = self.asking();
         let output = runtime.base.probe_output(&mut self.command(&args)).ok()?;
@@ -195,6 +247,7 @@ impl RuntimeExecutionSnapshot {
             graph_root: lines.next()?,
             run_root: lines.next()?,
             driver: lines.next()?,
+            options: storage_options(&serde_json::from_str(&lines.next()?).ok()?),
         };
         output.status.success().then_some(store)
     }
@@ -316,7 +369,7 @@ impl RuntimeExecutionSnapshot {
             })
         };
         let mut answered = None;
-        let args = super::runtime_base::stop_args_for(id, |args, timeout| {
+        let mut args = super::runtime_base::stop_args_for(id, |args, timeout| {
             let timeout = match answered {
                 None if deadline.is_some() => left(RECORDED_PROBE_LIMIT),
                 _ => left(timeout),
@@ -331,6 +384,9 @@ impl RuntimeExecutionSnapshot {
             deadline.is_none() || answered != Some(false),
             "stop not sent: the runtime did not answer"
         );
+        if deadline.is_some() && !args.iter().any(|arg| arg == "-t") {
+            args.splice(1..1, ["-t", RECORDED_STOP_GRACE].map(str::to_owned));
+        }
         let limit = left(runtime.base.probe_limit);
         let output = runtime
             .base

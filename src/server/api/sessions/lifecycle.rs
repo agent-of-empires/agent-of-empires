@@ -945,7 +945,7 @@ pub async fn trash_session(
                 let stop = crate::session::trash::stop_trashed_sandbox(&trashed);
                 store.update(|rows, _| {
                     if let Some(row) = rows.iter_mut().find(|row| row.id == worker_id) {
-                        record_trash_stop(row, stop.as_ref().err());
+                        record_trash_stop(row, stop.is_err());
                     }
                     Ok(())
                 })?;
@@ -1026,14 +1026,13 @@ pub async fn trash_session(
                 })
             }
         };
-        // Kept on the Daemon's row too: the client may have given up on this request.
-        let stop_failed = match &outcome {
+        // Kept on the row too: the client may have given up on this request.
+        let stop_failed = matches!(
+            &outcome,
             crate::session::trash::RelocateOutcome::Failed { reason }
-            | crate::session::trash::RelocateOutcome::Relocated { warning: Some(reason), .. } => {
-                (reason == crate::session::trash::STOP_FAILED).then(|| reason.clone())
-            }
-            _ => None,
-        };
+            | crate::session::trash::RelocateOutcome::Relocated { warning: Some(reason), .. }
+                if reason == crate::session::trash::STOP_FAILED
+        );
         let terminal = !retrying
             || matches!(outcome, crate::session::trash::RelocateOutcome::Relocated { .. })
             || crate::session::trash::trashed_worktree_location_is_verified(&instance)
@@ -1080,7 +1079,7 @@ pub async fn trash_session(
                 row.status = Status::Error;
                 row.last_error.set(reason.clone());
             } else if let Some(row) = rows.iter_mut().find(|row| row.id == worker_id) {
-                record_trash_stop(row, stop_failed.as_ref());
+                record_trash_stop(row, stop_failed);
             }
             Ok(())
         });
@@ -1144,18 +1143,13 @@ pub async fn trash_session(
 }
 
 /// Keeps a failed sandbox stop on the trashed row, and clears it once a stop works.
-fn record_trash_stop(row: &mut Instance, failed: Option<&String>) {
-    match failed {
-        Some(reason) => {
-            row.status = Status::Error;
-            row.last_error.set(reason.clone());
-        }
-        None if row.last_error.as_deref() == Some(crate::session::trash::STOP_FAILED) => {
-            row.status = Status::Stopped;
-            row.last_error.clear();
-        }
-        None => {}
+fn record_trash_stop(row: &mut Instance, failed: bool) {
+    if failed {
+        row.status = Status::Error;
+    } else if row.sandbox_stop_failed {
+        row.status = Status::Stopped;
     }
+    row.sandbox_stop_failed = failed;
 }
 
 pub async fn restore_session(
@@ -7225,7 +7219,7 @@ mod durable_stop_tests {
                 if superseded || kill == Some(true) {
                     ""
                 } else {
-                    "inspect --format {{json .Config.Entrypoint}}|{{json .HostConfig.Init}}|{{json .Config.StopTimeout}}|{{json .State.Pid}} c1\nstop c1"
+                    "inspect --format {{json .Config.Entrypoint}}|{{json .HostConfig.Init}}|{{json .Config.StopTimeout}}|{{json .State.Pid}} c1\nstop -t 5 c1"
                 },
                 "superseded={superseded}, kill={kill:?}"
             );

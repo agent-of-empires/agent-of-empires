@@ -1404,6 +1404,11 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_session_path: Option<String>,
 
+    /// Trashing did not stop the sandbox container. Saved, unlike `last_error`, whose text for
+    /// it is derived from this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_stop_failed: bool,
+
     #[serde(skip)]
     pub last_error: LastError,
     #[serde(skip)]

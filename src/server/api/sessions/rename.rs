@@ -372,10 +372,9 @@ fn release_recovered_sandbox(row: &Instance, release: bool, remove: bool) -> any
     };
     match (&row.sandbox_pin, recorded) {
         (Some(pin), Some(id)) if pin.container_id == id => {
-            if ambient_present {
-                anyhow::ensure!(!pin.is_elsewhere(), RecoveredSandboxUnverified);
-            }
-            pin.route()
+            let (elsewhere, runtime) = pin.resolve();
+            anyhow::ensure!(!(ambient_present && elsewhere), RecoveredSandboxUnverified);
+            runtime
                 .release_stopped_slot(&container.name, id, release, remove)
                 .map_err(|error| {
                     tracing::warn!(target: "containers.runtime", session = %row.id, %error, "could not release recovered worktree sandbox");

@@ -1194,9 +1194,13 @@
         "store": {
           "driver": "string",
           "graph_root": "string",
+          "options": [
+            "string"
+          ],
           "run_root": "string"
         }
       },
+      "sandbox_stop_failed": "boolean",
       "sandbox_store_generation": "number",
       "sandbox_store_transition_paths": [
         {

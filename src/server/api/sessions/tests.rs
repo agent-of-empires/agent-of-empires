@@ -4659,13 +4659,18 @@ async fn trash_reports_a_hanging_pinned_endpoint_every_time() -> anyhow::Result<
     let program = pin.runtime.program.clone();
     row.sandbox_pin = Some(pin);
     let id = row.id.clone();
-    let (_storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
 
     // Silent from the start, then silent only once asked to stop.
-    for (attempt, script) in [
-        ("first", "exec sleep 300"),
-        ("repeated", "case \"$1\" in stop) exec sleep 300;; esac"),
+    for (attempt, script, stops) in [
+        ("first", "exec sleep 300", false),
+        (
+            "repeated",
+            "case \"$1\" in stop) exec sleep 300;; esac",
+            false,
+        ),
+        ("answering", "exit 0", true),
     ] {
         std::fs::write(&program, format!("#!/bin/sh\n{script}\n"))?;
         let asked = std::time::Instant::now();
@@ -4677,15 +4682,18 @@ async fn trash_reports_a_hanging_pinned_endpoint_every_time() -> anyhow::Result<
         let body = start_response_json(response.await.into_response()).await;
         assert!(asked.elapsed().as_secs() < 13, "{attempt}: {body}");
         let relocation = &body["outcome"]["relocation"];
-        assert_eq!(relocation["status"], "failed", "{attempt}: {body}");
-        let reason = relocation["reason"].as_str().unwrap();
-        assert!(reason.contains("may still run"), "{attempt}: {body}");
-        // Kept for a client that gave up on the request.
-        let kept = state.instances.read().await[0]
-            .last_error
-            .as_deref()
-            .map(str::to_owned);
-        assert_eq!(kept.as_deref(), Some(reason), "{attempt}");
+        let reason = relocation["reason"].as_str().unwrap_or_default();
+        assert_eq!(
+            reason.contains("may still run"),
+            !stops,
+            "{attempt}: {body}"
+        );
+        // Saved for a client that gave up, and across a Daemon restart.
+        let saved = &storage.load()?[0];
+        assert_eq!(saved.sandbox_stop_failed, !stops, "{attempt}");
+        assert_eq!(saved.status == Status::Error, !stops, "{attempt}");
+        let shown = crate::session::projection::SessionProjection::new(saved, "default");
+        assert_eq!(shown.last_error.is_some(), !stops, "{attempt}");
     }
     Ok(())
 }
