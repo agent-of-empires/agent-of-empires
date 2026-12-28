@@ -450,13 +450,15 @@
         "session_id": "string",
         "store": "string",
         "transcripts": {
-          "folder": [
-            "string",
-            {
-              "dev": "number",
-              "ino": "number",
-              "path": "string"
-            }
+          "folders": [
+            [
+              "string",
+              {
+                "dev": "number",
+                "ino": "number",
+                "path": "string"
+              }
+            ]
           ],
           "root": {
             "dev": "number",

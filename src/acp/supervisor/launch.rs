@@ -1971,7 +1971,9 @@ async fn capture_durable_launch(
         } else {
             None
         };
-        let keep = row.acp_fork_child.is_some() && row.acp_fork_child == row.acp_session_id;
+        // A runner that outlived a pending fork may already hold its child.
+        let keep = row.fork_pending.is_some()
+            || (row.acp_fork_child.is_some() && row.acp_fork_child == row.acp_session_id);
         Ok((
             Some(super::LaunchAdmission {
                 store: std::sync::Arc::new(storage),
@@ -5915,6 +5917,8 @@ time.sleep(60)
             row.agent_session_binding = Some(binding.clone());
             row.resume_intent = crate::session::ResumeIntent::Use("acp-sid".into());
             row.resume_binding = Some(binding);
+            // The daemon stopped before it stored the fork's child.
+            row.fork_pending = Some("parent-sid".into());
             crate::session::Storage::new_unwatched("default")
                 .unwrap()
                 .update(|rows, _| {
@@ -6134,6 +6138,13 @@ time.sleep(60)
             fixture.store.unresolved_background_task_ids(session_id),
             ["task-1".to_string()],
             "precondition: the task is open before the tailer runs"
+        );
+        assert!(
+            fixture.supervisor.workers.lock().await[session_id]
+                .client
+                .keep_conversation
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "a pending fork's surviving runner may hold the child, whose id must survive"
         );
         // The fake runner's native session is `acp-sid`; its transcript holds
         // the end of the task.

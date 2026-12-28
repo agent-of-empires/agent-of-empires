@@ -1221,10 +1221,11 @@ several rows can share: the fork takes that row's record. It returns
 `fork_source_id` when the rows holding it recorded different setups.
 Once forked, a session whose conversation cannot be loaded fails to start instead
 of starting an empty one, unless its transcript is certainly deleted, on the host
-or in its sandbox: the folder it last used and the transcript directories in it
-are still the ones it was seen in, and all of them can be searched. It then starts
-a new conversation and says so. A moved, retargeted or unreadable directory, one
-never recorded, or a sandbox checked for its adapter only keeps the error.
+or in its sandbox: the folder it last used and every transcript directory it was
+seen in are unchanged, and all of its directories can be searched and stay the
+same during the search. It then starts a new conversation and says so. A moved,
+retargeted or unreadable directory, one never recorded or only partly seen, or a
+sandbox checked for its adapter only keeps the error.
 
 At creation admission, an `import_acp_session_id` found already owned is refused
 with `400 create_failed` and the safe message “Import source is already owned by

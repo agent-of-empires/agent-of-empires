@@ -1,5 +1,7 @@
 //! An agent's native conversation store and the transcripts in it, from its declared `store`.
 
+use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -139,8 +141,34 @@ impl DirId {
 pub struct TranscriptDirs {
     /// The layout's `<dir>`.
     root: DirId,
-    /// The `{cwd}` folder that held the conversation, by name.
-    folder: (String, DirId),
+    /// Every `{cwd}` folder that held the conversation, by name. Empty when not all of them
+    /// could be seen, which proves nothing.
+    folders: Vec<(String, DirId)>,
+}
+
+impl TranscriptDirs {
+    /// Adds the folders `previous` saw under the same root. A replaced folder keeps its
+    /// first identity, and an incomplete view stays incomplete.
+    pub fn including(mut self, previous: &Self) -> Self {
+        if previous.root != self.root {
+            return self;
+        }
+        if previous.folders.is_empty() || self.folders.is_empty() {
+            self.folders.clear();
+            return self;
+        }
+        let mut folders = previous.folders.clone();
+        for (name, id) in self.folders {
+            if !folders.iter().any(|(known, _)| *known == name) {
+                folders.push((name, id));
+            }
+        }
+        if folders.len() > PROJECT_DIR_SCAN_MAX {
+            folders.clear();
+        }
+        self.folders = folders;
+        self
+    }
 }
 
 /// Where `store` holds `session_id`; `None` unless its file is there.
@@ -151,54 +179,101 @@ pub fn transcript_dirs(
 ) -> Option<TranscriptDirs> {
     let leaf = transcript_name(layout, session_id).ok()?;
     let root = store.join(layout.directory);
-    let folder = std::fs::read_dir(&root)
-        .ok()?
-        .flatten()
-        .find(|entry| entry.path().join(&leaf).is_file())?;
+    let mut folders = Vec::new();
+    let mut complete = true;
+    for (index, entry) in std::fs::read_dir(&root).ok()?.enumerate() {
+        let (true, Ok(entry)) = (index < PROJECT_DIR_SCAN_MAX, entry) else {
+            complete = false;
+            break;
+        };
+        match holds(&entry.path(), &leaf) {
+            Some(false) => {}
+            Some(true) => match entry
+                .file_name()
+                .into_string()
+                .ok()
+                .zip(DirId::of(&entry.path()))
+            {
+                Some(folder) => folders.push(folder),
+                None => complete = false,
+            },
+            None => complete = false,
+        }
+    }
+    if folders.is_empty() {
+        return None;
+    }
+    if !complete {
+        folders.clear();
+    }
     Some(TranscriptDirs {
-        folder: (
-            folder.file_name().into_string().ok()?,
-            DirId::of(&folder.path())?,
-        ),
         root: DirId::of(&root)?,
+        folders,
     })
 }
 
+/// Whether `entry` holds the file `leaf`; `None` when that can't be told.
+fn holds(entry: &Path, leaf: &str) -> Option<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let file = entry.join(leaf);
+    match std::fs::metadata(&file) {
+        Ok(found) => Some(found.is_file()),
+        // A dangling link, folder or file, may point to an unmounted disk.
+        Err(error) if error.kind() == NotFound => {
+            (entry.exists() && !file.is_symlink()).then_some(false)
+        }
+        Err(error) => (error.kind() == NotADirectory).then_some(false),
+    }
+}
+
+/// The entries of `root` by name and identity; `None` when they can't all be listed.
+fn entry_ids(root: &Path) -> Option<BTreeSet<(OsString, u64, u64)>> {
+    let mut ids = BTreeSet::new();
+    for entry in std::fs::read_dir(root).ok()? {
+        let entry = entry.ok()?;
+        let found = std::fs::metadata(entry.path())
+            .or_else(|_| entry.metadata())
+            .ok()?;
+        ids.insert((entry.file_name(), found.dev(), found.ino()));
+        if ids.len() > PROJECT_DIR_SCAN_MAX {
+            return None;
+        }
+    }
+    Some(ids)
+}
+
 /// Whether the conversation is certainly gone, for a caller about to replace its id: the
-/// directories it was seen under are still there, and each one can be searched.
+/// directories it was seen under are still there, each one can be searched, and none
+/// changed while searching.
 pub fn transcript_certainly_absent(
     layout: TranscriptLayout,
     store: &Path,
     session_id: &str,
     last: &TranscriptDirs,
 ) -> bool {
-    use std::io::ErrorKind::{NotADirectory, NotFound};
     let Ok(leaf) = transcript_name(layout, session_id) else {
         return false;
     };
     let root = store.join(layout.directory);
-    let (name, folder) = &last.folder;
     // A folder that is gone may have been moved with the conversation in it.
-    if DirId::of(&root).as_ref() != Some(&last.root)
-        || DirId::of(&root.join(name)).as_ref() != Some(folder)
-    {
+    let witnessed = || {
+        DirId::of(&root).as_ref() == Some(&last.root)
+            && last
+                .folders
+                .iter()
+                .all(|(name, folder)| DirId::of(&root.join(name)).as_ref() == Some(folder))
+    };
+    if last.folders.is_empty() || !witnessed() {
         return false;
     }
-    let Ok(mut entries) = std::fs::read_dir(&root) else {
+    let Some(before) = entry_ids(&root) else {
         return false;
     };
-    entries.all(|entry| {
-        let Ok(entry) = entry else {
-            return false;
-        };
-        let file = entry.path().join(&leaf);
-        match std::fs::metadata(&file) {
-            Ok(found) => !found.is_file(),
-            // A dangling link, folder or file, may point to an unmounted disk.
-            Err(error) if error.kind() == NotFound => entry.path().exists() && !file.is_symlink(),
-            Err(error) => error.kind() == NotADirectory,
-        }
-    })
+    before
+        .iter()
+        .all(|(name, ..)| holds(&root.join(name), &leaf) == Some(false))
+        && entry_ids(&root) == Some(before)
+        && witnessed()
 }
 
 /// What a later launch needs to prove a conversation deleted.
@@ -531,5 +606,37 @@ mod tests {
         mode(0o700);
         assert_eq!(denied, !enforced);
         assert!(gone(), "access restored");
+
+        // Every folder that held it must still be there, not just the first.
+        make("two/resumed");
+        let copies = ["launch", "resumed"].map(|dir| at(&format!("two/{dir}/{id}.jsonl")));
+        copies
+            .iter()
+            .for_each(|file| std::fs::write(file, "").unwrap());
+        let seen = transcript_dirs(layout, &store, id).unwrap();
+        copies
+            .iter()
+            .for_each(|file| std::fs::remove_file(file).unwrap());
+        let gone = |seen: &TranscriptDirs| transcript_certainly_absent(layout, &store, id, seen);
+        assert!(gone(&seen));
+        for dir in ["launch", "resumed"] {
+            std::fs::rename(at(&format!("two/{dir}")), at("moved-on")).unwrap();
+            assert!(!gone(&seen), "{dir} may have been moved away");
+            std::fs::rename(at("moved-on"), at(&format!("two/{dir}"))).unwrap();
+        }
+
+        // A copy that can't be looked up leaves an incomplete view, which stays one.
+        std::fs::write(&copies[0], "").unwrap();
+        link("unmounted", "two/dangling");
+        let partial = transcript_dirs(layout, &store, id).unwrap();
+        std::fs::remove_file(at("two/dangling")).unwrap();
+        std::fs::remove_file(&copies[0]).unwrap();
+        assert!(!gone(&partial));
+        for merged in [
+            seen.clone().including(&partial),
+            partial.clone().including(&seen),
+        ] {
+            assert!(!gone(&merged));
+        }
     }
 }

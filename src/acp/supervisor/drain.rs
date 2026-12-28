@@ -306,6 +306,30 @@ impl<S: BroadcastSink> Drain<S> {
         lease: &Lease,
         event: &mut Event,
     ) -> Result<Option<Persisted>, ()> {
+        // Scanning the agent's account is slow, so it happens before the supervisor-wide locks.
+        let origin = match event {
+            Event::AcpSessionAssigned { acp_session_id } => {
+                let client = self
+                    .workers
+                    .lock()
+                    .await
+                    .get(&self.session_id)
+                    .map(|handle| Arc::clone(&handle.client));
+                match client {
+                    Some(client) => {
+                        let id = acp_session_id.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let origin = client.origin_of(&id);
+                            (client, origin)
+                        })
+                        .await
+                        .ok()
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
         self.with_drain_writes(lease, 1, true, |workers, enqueue| {
             if matches!(event, Event::AcpSessionAssigned { .. }) {
                 lock_recover(&self.assigned_origins).remove(&self.session_id);
@@ -314,10 +338,14 @@ impl<S: BroadcastSink> Drain<S> {
                 match event {
                     Event::AcpSessionAssigned { acp_session_id } => {
                         handle.native_session_id = Some(acp_session_id.clone());
-                        lock_recover(&self.assigned_origins).insert(
-                            self.session_id.clone(),
-                            handle.client.origin_of(acp_session_id),
-                        );
+                        // Only the worker still installed made this conversation.
+                        let origin = origin
+                            .filter(|(client, _)| Arc::ptr_eq(client, &handle.client))
+                            .map(|(_, origin)| origin);
+                        if let Some(origin) = &origin {
+                            lock_recover(&self.assigned_origins)
+                                .insert(self.session_id.clone(), origin.clone());
+                        }
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.stored_acp_session_id = Some(acp_session_id.clone());
                             spawn_config.seed_history_replay = false;
@@ -327,12 +355,10 @@ impl<S: BroadcastSink> Drain<S> {
                             {
                                 spawn_config.fork_child = Some(acp_session_id.clone());
                             }
-                            spawn_config.fork_origin = Some(
-                                handle
-                                    .client
-                                    .origin_of(acp_session_id)
-                                    .keeping(spawn_config.fork_origin.as_ref()),
-                            );
+                            if let Some(origin) = origin {
+                                spawn_config.fork_origin =
+                                    Some(origin.keeping(spawn_config.fork_origin.as_ref()));
+                            }
                         }
                         if self.clear_pending_context_reset() {
                             self.notify.notify_waiters();

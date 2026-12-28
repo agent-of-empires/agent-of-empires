@@ -785,7 +785,16 @@ impl Session {
                             return Err(e);
                         }
                         // Only a conversation certainly deleted leaves nothing to keep.
-                        if !fork_proof.is_some_and(|proof| proof.certainly_gone(&stored)) {
+                        let gone = match fork_proof {
+                            Some(proof) => {
+                                let id = stored.clone();
+                                tokio::task::spawn_blocking(move || proof.certainly_gone(&id))
+                                    .await
+                                    .unwrap_or(false)
+                            }
+                            None => false,
+                        };
+                        if !gone {
                             self.shared.aoe.set_loading_history(false);
                             return Err(fork_refusal(FORK_NOT_LOADED));
                         }

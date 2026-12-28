@@ -62,7 +62,10 @@ impl AcpOrigin {
             self.adapter = self.adapter.or_else(|| previous.adapter.clone());
             self.store = self.store.or_else(|| previous.store.clone());
             if self.store == previous.store {
-                self.transcripts = self.transcripts.or_else(|| previous.transcripts.clone());
+                self.transcripts = match (self.transcripts, &previous.transcripts) {
+                    (Some(seen), Some(before)) => Some(Box::new(seen.including(before))),
+                    (seen, before) => seen.or_else(|| before.clone()),
+                };
             }
         }
         self
