@@ -1783,15 +1783,16 @@ async fn acquire_for_autostart(
     }
 }
 
-/// Never blocks: a stuck Daemon with a full backlog counts as one that accepts.
+/// A stuck Daemon with a full backlog counts as one that accepts.
 async fn accepts_connections() -> Result<bool> {
     let socket = crate::daemon::host_transport::local_socket_path()?;
-    match tokio::net::UnixStream::connect(socket).await {
-        Err(error) => Ok(!matches!(
+    let connect = tokio::net::UnixStream::connect(socket);
+    match tokio::time::timeout(std::time::Duration::from_secs(1), connect).await {
+        Ok(Err(error)) => Ok(!matches!(
             error.kind(),
             std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
         )),
-        Ok(_) => Ok(true),
+        Ok(Ok(_)) | Err(_) => Ok(true),
     }
 }
 
