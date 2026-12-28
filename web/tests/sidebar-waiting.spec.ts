@@ -90,25 +90,30 @@ test("Settings turns the counts off at once, leaving a folded group's plain coun
   );
 });
 
-for (const [waitingCount, errorCount] of [
-  [1, 1],
-  [12, 123],
-  [123, 12],
+for (const [waiting, unread, errors] of [
+  [1, 0, 1],
+  [12, 0, 123],
+  [123, 0, 12],
+  [22, 0, 0],
+  [1, 9, 0],
 ] as const) {
-  test(`the compact rail keeps both pills inside marked and nested headers (waiting ${waitingCount}, errors ${errorCount})`, async ({
+  test(`the compact rail keeps every count inside marked and nested headers (waiting ${waiting}, unread ${unread}, errors ${errors})`, async ({
     page,
   }) => {
+    const statuses = [
+      ...Array<{ status: string; unread?: boolean }>(waiting).fill({ status: "Waiting" }),
+      ...Array(unread).fill({ status: "Idle", unread: true }),
+      ...Array(errors).fill({ status: "Error" }),
+    ];
     await installSidebarMocks(page, {
-      sessions: (["Waiting", "Error"] as const).flatMap((status) =>
-        Array.from({ length: status === "Waiting" ? waitingCount : errorCount }, (_, index) => ({
-          id: `${status}-${index}`,
-          title: `${status}-${index}`,
-          project_path: "/repo/shop",
-          branch: "shared",
-          group: "nested",
-          fields: { status },
-        })),
-      ),
+      sessions: statuses.map((fields, index) => ({
+        id: `s-${index}`,
+        title: `s-${index}`,
+        project_path: "/repo/shop",
+        branch: "shared",
+        group: "nested",
+        fields,
+      })),
     });
     await page.route("**/api/projects*", (route) =>
       route.fulfill({ json: [{ name: "shop", path: "/repo/shop", scope: "global", pinned: true }] }),
@@ -125,20 +130,19 @@ for (const [waitingCount, errorCount] of [
     await page.getByRole("separator", { name: "Resize sidebar" }).focus();
     await page.keyboard.press("Home");
     await expect(rail).toHaveAttribute("data-compact", "true");
+    const needsYou = waiting + unread;
+    const needsYouText =
+      waiting === needsYou ? `${needsYou} waiting for you` : `${needsYou} need you · ${waiting} waiting`;
     for (const fontSize of ["100%", "150%", "200%"]) {
       await page.locator("html").evaluate((el, size) => (el.style.fontSize = size), fontSize);
       for (const header of [marked, nested]) {
-        const attention = header.getByTestId("sidebar-group-attention-badge");
-        const waiting = header.getByTestId("sidebar-group-waiting-badge");
-        await expect(attention).toBeVisible();
-        await expect(waiting).toBeVisible();
-        await expect(attention).toHaveAttribute("aria-label", `${errorCount} needing attention`);
-        await expect(waiting).toContainText(`${waitingCount} waiting for you`);
-        await expect(header.locator("button[aria-expanded]")).toHaveAccessibleName(
-          new RegExp(`${errorCount} needing attention.*${waitingCount} waiting for you`),
-        );
+        const count = header.getByTestId("sidebar-group-needs-you-badge");
+        const error = header.getByTestId("sidebar-group-error-badge");
+        await expect(count.locator("[data-count]")).toHaveText(String(needsYou));
+        await expect(count).toContainText(needsYouText);
+        await expect(error).toHaveCount(errors > 0 ? 1 : 0);
         const railBox = (await rail.boundingBox())!;
-        for (const pill of [attention, waiting]) {
+        for (const pill of errors > 0 ? [count, error] : [count]) {
           const box = (await pill.boundingBox())!;
           expect(box.x).toBeGreaterThanOrEqual(railBox.x);
           expect(box.x + box.width).toBeLessThanOrEqual(railBox.x + railBox.width);
