@@ -12676,6 +12676,11 @@ done
             serde_json::json!({ "tool": "pi", "import_acp_session_id": "unlisted" }),
             "Unknown session",
         ),
+        // An explicit Structured create keeps the id exact.
+        (
+            serde_json::json!({ "view": "structured", "import_acp_session_id": " listed " }),
+            "Unknown session",
+        ),
     ] {
         let mut body = serde_json::json!({
             "path": project.to_string_lossy(),
@@ -12700,6 +12705,15 @@ done
             "{extra}: {json}"
         );
     }
+
+    // With the view omitted a padded id is trimmed and imports.
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let body = serde_json::json!({
+        "path": project.to_string_lossy(), "tool": "claude", "import_acp_session_id": " listed ",
+    });
+    let (status, json) = post_create(&state, body).await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{json}");
 }
 
 #[tokio::test]

@@ -1725,9 +1725,12 @@ pub(crate) async fn create_session_with(
     } = origin;
     // Judged on the view as requested, before an omitted one is resolved.
     if body.view != Some(crate::session::View::Structured) {
-        body.fork_from.take_if(|id| id.trim().is_empty());
-        body.import_acp_session_id
-            .take_if(|id| id.trim().is_empty());
+        for id in [&mut body.fork_from, &mut body.import_acp_session_id] {
+            *id = id
+                .take()
+                .map(|id| id.trim().to_owned())
+                .filter(|id| !id.is_empty());
+        }
     }
     if let Some(key) = body.idempotency_key.as_deref() {
         if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX_LEN {
