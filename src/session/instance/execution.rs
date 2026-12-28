@@ -3438,12 +3438,39 @@ impl ConversationState {
         matches!(self.intent, ResumeIntent::Fork { .. }) && self.session_id.is_none()
     }
 
-    /// Whether a launch spends this intent, so the durable state falls back to
-    /// `Default`.
-    pub(crate) fn promotes_on_launch(&self, has_publisher: bool) -> bool {
-        matches!(self.intent, ResumeIntent::Cleared)
-            || (matches!(self.intent, ResumeIntent::Fork { .. }) && !self.awaits_fork_child())
-            || (matches!(self.intent, ResumeIntent::Use(_)) && has_publisher)
+    /// Falls back to `Default` if a launch spends this intent; returns whether it did.
+    pub(crate) fn promote_on_launch(&mut self, has_publisher: bool) -> bool {
+        let is_fork = matches!(self.intent, ResumeIntent::Fork { .. });
+        let promotes = matches!(self.intent, ResumeIntent::Cleared)
+            || (is_fork && !self.awaits_fork_child())
+            || (matches!(self.intent, ResumeIntent::Use(_)) && has_publisher);
+        if promotes {
+            // Claude writes a fork's child only on its first prompt, so the parent outlives the launch.
+            if !is_fork || self.pending_fork_parent().is_none() {
+                self.resume_binding = None;
+            }
+            self.intent = ResumeIntent::Default;
+        }
+        promotes
+    }
+
+    pub(crate) fn pending_fork_parent(&self) -> Option<&ConversationBinding> {
+        let child = self.session_id.as_deref()?;
+        let binding = self.binding.as_ref()?;
+        let execution = binding.execution.as_ref()?;
+        let seeded = binding.session_id == child
+            && self
+                .minted_launch
+                .as_ref()
+                .is_some_and(|minted| minted.session_id == child)
+            && crate::agents::native_definition(&execution.agent).is_some_and(|agent| {
+                agent.fork_strategy == crate::agents::ForkStrategy::ClaudeFork
+            })
+            && execution.filesystem == "host"
+            && execution.cwd_filesystem == "host";
+        self.resume_binding
+            .as_ref()
+            .filter(|parent| seeded && parent.session_id != child)
     }
 
     pub fn matches(&self, instance: &Instance) -> bool {
@@ -3618,6 +3645,10 @@ impl Instance {
             crate::session::capture::is_valid_session_id(sid),
             "invalid conversation ID"
         );
+        anyhow::ensure!(
+            store.is_none() || !self.is_sandboxed(),
+            "sandbox recovery must use its managed mounted store"
+        );
         let (mut execution, plugin_launch) = if store.is_none() {
             self.active_execution
                 .as_ref()
@@ -3657,7 +3688,7 @@ impl Instance {
         ) {
             let file = store.context("recovery requires --store with the exact transcript file")?;
             anyhow::ensure!(
-                !self.is_sandboxed() && file.is_absolute(),
+                file.is_absolute(),
                 "recovery requires an absolute host transcript path"
             );
             let file = file.canonicalize().context("transcript is unavailable")?;
@@ -3684,10 +3715,6 @@ impl Instance {
             anyhow::ensure!(
                 capture_backend == Some(crate::agents::SessionCaptureBackend::Claude),
                 "--store routing is only supported for Claude; other agents resolve their store from configuration"
-            );
-            anyhow::ensure!(
-                !self.is_sandboxed(),
-                "sandbox recovery must use its managed mounted store"
             );
             let primary = execution
                 .stores

@@ -358,8 +358,8 @@ pub struct Subscription {
 pub struct SubscriptionStore {
     path: PathBuf,
     subs: RwLock<HashMap<String, Subscription>>,
-    /// Strictly increases for every registration, including one that reuses an endpoint after
-    /// its earlier row was removed, so an in-flight GC cannot delete the replacement.
+    /// Strictly increases for every new or changed registration, including one that reuses an
+    /// endpoint after its earlier row was removed, so an in-flight GC cannot delete the replacement.
     next_generation: AtomicU64,
     /// Set while an in-memory change has not reached disk, so a later cleanup retries the save.
     pending_persist: std::sync::Arc<AtomicBool>,
@@ -664,7 +664,6 @@ impl SubscriptionStore {
         let generation = {
             let mut guard = self.subs.write().await;
             sub.generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
-            let generation = sub.generation;
             if let Some(existing) = guard.get(&sub.endpoint) {
                 sub.created_at = existing.created_at;
                 // Decide the registration identity under this same write guard, so an
@@ -676,9 +675,12 @@ impl SubscriptionStore {
                     && existing.auth == sub.auth
                     && !existing.registration.is_empty()
                 {
+                    // Sends queued for the unchanged row stay valid.
                     sub.registration = existing.registration.clone();
+                    sub.generation = existing.generation;
                 }
             }
+            let generation = sub.generation;
             guard.insert(sub.endpoint.clone(), sub);
             generation
         };
@@ -2208,9 +2210,8 @@ pub async fn get_vapid_public_key(
 /// POST /api/push/subscribe
 /// Stores a browser subscription, binding it to the requesting token's
 /// hash. Idempotent: re-subscribing the same endpoint updates the stored
-/// keys/user-agent and bumps the generation counter (the GC path uses
-/// that counter to avoid wiping freshly-re-subscribed entries when a
-/// concurrent 410 arrives for the old generation).
+/// keys/user-agent. A changed owner, login or key bumps the generation
+/// counter, so a send or a 410 for the old row does not reach the new one.
 pub async fn subscribe(
     State(state): State<Arc<AppState>>,
     peer: super::peer::ConnectionPeer,
@@ -4451,22 +4452,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upsert_reuses_registration_when_row_still_matches() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("push.subscriptions.json");
-        let store = SubscriptionStore::load_or_empty(path);
+    async fn a_queued_send_stays_valid_after_an_unchanged_repost_only() {
+        let (_dir, push) = push_state();
+        let login = crate::server::login::LoginManager::new(None);
+        let endpoint = "https://p/a";
+        let mut sub = subscription(endpoint, None);
+        push.store.upsert(sub.clone()).await.unwrap();
+        let queued = push.store.get(endpoint).await.unwrap();
 
-        let sub = subscription("https://p/a", None);
-        store.upsert(sub.clone()).await.unwrap();
+        sub.registration = "fresh-id".into();
+        push.store.upsert(sub.clone()).await.unwrap();
+        let row = push.store.get(endpoint).await.unwrap();
+        assert_eq!(row.registration, TEST_REGISTRATION);
+        assert!(subscription_is_current(&push, &login, &queued).await);
 
-        // An unchanged retry reuses the existing registration identity.
-        let mut retry = sub.clone();
-        retry.registration = "fresh-id".into();
-        store.upsert(retry).await.unwrap();
-        assert_eq!(
-            store.get("https://p/a").await.unwrap().registration,
-            TEST_REGISTRATION
-        );
+        sub.auth = "new-auth".into();
+        push.store.upsert(sub).await.unwrap();
+        assert!(!subscription_is_current(&push, &login, &queued).await);
+        let removed = push.store.gc_stale(endpoint, queued.generation).await;
+        assert!(!removed.unwrap(), "a 410 for the old keys");
     }
 
     #[tokio::test]

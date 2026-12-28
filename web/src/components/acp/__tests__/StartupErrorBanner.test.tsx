@@ -313,6 +313,12 @@ describe("StartupErrorBanner cause", () => {
     expect(queryByTestId("startup-error-banner-sandbox-note")).toBeNull();
   });
 
+  it("shows the sign-in steps for a diagnosed missing sign-in whose message says nothing of it", async () => {
+    stubApi({ info: json(claude()) });
+    const { findByText } = renderBanner({ message: "request refused", cause: { kind: "auth_required" } });
+    await findByText("claude auth login");
+  });
+
   it("doesn't read a container failure that mentions a login as a missing sign-in", () => {
     stubApi({ info: json(claude({ sandboxed: true })) });
     const message =
@@ -371,6 +377,18 @@ describe("StartupErrorBanner auth remediation", () => {
     });
     expect(banner.textContent).not.toContain("links AoE to");
     for (const text of absent) expect(banner.textContent).not.toContain(text);
+  });
+
+  it('calls an unnamed Agent "the Agent" mid-sentence and "The Agent" at the start', async () => {
+    stubApi({ info: json("not found", 404) });
+    const { findByTestId } = renderBanner({
+      message: "agent spawn failed: authentication required",
+      profile: makeAgentProfile({ key: "opencode" }),
+    });
+    const banner = await findByTestId("startup-error-banner");
+    expect(banner.textContent).toContain("The Agent couldn't start in Structured view");
+    expect(banner.textContent).toContain("but the Agent isn't signed in. Sign in to the Agent,");
+    expect(banner.textContent).not.toContain("the agent");
   });
 });
 

@@ -157,6 +157,7 @@ const KNOWN_TARGETS: { value: string; group: string }[] = [
   { value: "auth.rate_limit", group: "Auth" },
   { value: "auth.passphrase", group: "Auth" },
   { value: "auth.passkey", group: "Auth" },
+  { value: "auth.device_code", group: "Auth" },
   { value: "process.signal", group: "Process" },
   { value: "process.tree", group: "Process" },
   { value: "process.reap", group: "Process" },

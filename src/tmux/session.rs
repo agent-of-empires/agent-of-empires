@@ -856,6 +856,11 @@ impl Session {
     }
 
     pub fn attach(&self) -> Result<()> {
+        self.attach_if(|| Ok(()))
+    }
+
+    /// [`Self::attach`], unless `check` fails. It runs right before the client starts.
+    pub fn attach_if(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
         if !self.exists() {
             bail!("Session does not exist: {}", self.name);
         }
@@ -881,6 +886,7 @@ impl Session {
                 .env_remove("TMUX")
                 .env_remove("TMUX_PANE");
         }
+        check()?;
         let status = command.status()?;
         if !status.success() {
             let diag = self.diagnose_attach_failure();

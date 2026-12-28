@@ -21,8 +21,39 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
+  # A nightly has already passed this gate when it calls this workflow.
+  require-green:
+    name: Require Green CI
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require green tests and CI on the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WAIT_TIMEOUT_SECONDS: 5400
+        run: bash .github/scripts/require-green-workflows.sh "$(git rev-parse HEAD)"
+
+  deny-advisories:
+    name: Deny Advisories
+    # Dispatch is the way out for a tag held by a new advisory, as in release.yml.
+    if: github.event_name != 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/deny-advisories.yml
+
   build-base:
     name: Build and Push Base Sandbox
+    needs: [require-green, deny-advisories]
+    # A skipped gate is fine; a failed or cancelled one is not.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -73,6 +104,8 @@ jobs:
     name: Build and Push Dev Sandbox
     runs-on: ubuntu-latest
     needs: build-base
+    # success() is false when any ancestor was skipped.
+    if: ${{ !cancelled() && needs.build-base.result == 'success' }}
     permissions:
       contents: read
       packages: write

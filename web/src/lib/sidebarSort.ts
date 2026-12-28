@@ -271,6 +271,17 @@ export function triageMenuShape(state: TriageState): TriageMenuShape {
   }
 }
 
+/** Whether a Session's own row shows the unread dot while the indicator is on: a live status outranks it, and an
+ *  archived or snoozed row hides it. The open row hides it too, but opening a Session marks it read. */
+export function showsUnread(s: SessionResponse): boolean {
+  return (
+    s.unread === true &&
+    (s.status === "Idle" || s.status === "Unknown") &&
+    s.archived_at == null &&
+    s.snoozed_until == null
+  );
+}
+
 /** A live session that is Waiting, in Error, flagged urgent, carries a plugin danger/warn tone, or, with
  *  `unreadCounts` (the unread indicator on), finished unseen. Matches the TUI's `Instance::needs_you`. */
 export function sessionNeedsAttention(

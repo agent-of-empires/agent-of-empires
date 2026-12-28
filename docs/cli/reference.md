@@ -252,7 +252,7 @@ Add a new session
 * `--no-workspace` — Create a plain worktree even when `worktree.workspace_by_default` is on. Ignored when `--repo`/`--project` make a multi-repo workspace
 * `-s`, `--sandbox` — Run session in a container sandbox
 * `--sandbox-image <SANDBOX_IMAGE>` — Custom container image for sandbox (implies --sandbox)
-* `--no-sandbox` — Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the project's own sandbox setting. Cannot be combined with --fork-from
+* `--no-sandbox` — Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the project's own sandbox setting. Refused while `sandbox.required` is on. Cannot be combined with --fork-from
 * `--hook-env <KEY[=VALUE]>` — Env var for the host `before_start` hook only, never the container (`KEY=VALUE` or `KEY`; repeatable; requires --sandbox)
 * `-y`, `--yolo` — Enable YOLO mode (skip permission prompts)
 * `--trust-hooks` — Automatically trust this repository's hooks and project-local MCP servers without prompting
@@ -2058,9 +2058,7 @@ Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that 
 
 * `--core-only` — Serve the private local API without opening TCP or a dashboard
 * `--port <PORT>` — Port to listen on. Falls back to the `AOE_SERVE_PORT` environment variable, then `[serve] port` in config.toml, then 8080 (debug builds default to 8081 so a `cargo run` instance does not collide with an installed release `aoe`)
-* `--host <HOST>` — Host/IP to bind to (use 0.0.0.0 for LAN/VPN access)
-
-  Default value: `127.0.0.1`
+* `--host <HOST>` — Host/IP to bind to (defaults to 127.0.0.1; use 0.0.0.0 for LAN/VPN access)
 * `--auth <AUTH>` — Authentication mode: `token` (default, random URL token), `passphrase` (no token URL, passphrase login wall only), or `none` (no auth at all, requires --behind-proxy or --tailnet). Mutually exclusive with --no-auth (which aliases --auth=none)
 
   Possible values: `token`, `passphrase`, `none`

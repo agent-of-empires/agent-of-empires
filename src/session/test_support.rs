@@ -241,6 +241,12 @@ pub fn probing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     )
 }
 
+/// A container runtime that fails every call, `--version` included, as an uninstalled one does.
+#[cfg(unix)]
+pub fn unavailable_container_runtime(root: &Path) -> EnvGuard {
+    fake_container_runtime(root, "").0
+}
+
 /// As [`probing_container_runtime`], except inspecting a container or reading its logs is
 /// logged and answered as no such container; any other call is logged and fails.
 #[cfg(unix)]
@@ -293,17 +299,22 @@ pub fn hanging_inspect_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     hanging_container_runtime(root, "'container inspect '*")
 }
 
-/// As [`missing_container_runtime`], except the first inspection finds the container.
+/// The first inspection finds the container; the next waits at a gate and then reports it missing.
 #[cfg(unix)]
-pub fn vanishing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
-    let seen = root.join("inspected-once");
-    fake_container_runtime(
+pub fn vanishing_container_runtime(root: &Path) -> (EnvGuard, PathBuf, PathBuf) {
+    let (seen, waiting, release) = (
+        root.join("inspected-once"),
+        root.join("vanished"),
+        root.join("release-inspect"),
+    );
+    let (runtime, _) = fake_container_runtime(
         root,
         &format!(
-            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) [ -e '{0}' ] || {{ : > '{0}'; exit 0; }}; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
-            seen.display()
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) [ -e '{seen}' ] || {{ : > '{seen}'; exit 0; }}; : > '{waiting}'; i=0; while [ ! -e '{release}' ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            seen = seen.display(), waiting = waiting.display(), release = release.display(),
         ),
-    )
+    );
+    (runtime, waiting, release)
 }
 
 /// As [`missing_container_runtime`], except an inspection waits about 250ms for a second one, and

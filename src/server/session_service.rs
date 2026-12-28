@@ -255,17 +255,18 @@ enum PendingPromptOutcome {
     },
 }
 
-struct PromptHandoffGuard<'a> {
-    service: &'a SessionService,
-    session_id: &'a str,
+struct PromptHandoffGuard {
+    service: Arc<SessionService>,
+    session_id: String,
 }
 
-impl Drop for PromptHandoffGuard<'_> {
+impl Drop for PromptHandoffGuard {
     fn drop(&mut self) {
         self.service
             .active_prompt_handoffs
             .lock()
-            .remove(self.session_id);
+            .remove(&self.session_id);
+        self.service.prompt_handoff_ended.notify_waiters();
     }
 }
 
@@ -570,6 +571,7 @@ pub struct SessionService {
     withdrawn_removals: std::sync::Mutex<WithdrawnRemovals>,
     /// A live handoff and an interrupted one share the same durable receipt.
     active_prompt_handoffs: parking_lot::Mutex<HashMap<String, Arc<[String]>>>,
+    prompt_handoff_ended: tokio::sync::Notify,
     /// Known handoff outcomes awaiting a write, at most one per Session.
     pending_prompt_outcomes: std::sync::Mutex<HashMap<String, PendingPromptOutcome>>,
     /// Failed handoffs, as (Session id, row id, failure), whose event the store refused.
@@ -679,6 +681,8 @@ pub(crate) enum SendTurnError {
     /// Pre-publish: reserving the resume slot failed (includes
     /// `SupervisorError::CapacityFull`). Nothing was published.
     ResumeFailed(crate::acp::supervisor::SupervisorError),
+    /// Pre-publish: the resume's launch was refused after the prompt was admitted.
+    Sandbox(SandboxRefusal),
     /// Pre-publish: the worker did not become ready within
     /// `WORKER_READY_TIMEOUT` (slow sandbox / spawn). The worker is still
     /// coming; retryable, and nothing was published, so the transcript is
@@ -743,7 +747,50 @@ pub(crate) enum PromptTouch {
     /// any mutation. Checked under the per-session lock, so an ignore that
     /// committed after the caller's own read still wins.
     Ignored,
+    /// Waking the session would start a host worker; refused before any mutation.
+    Sandbox(SandboxRefusal),
     WorkerNotReady,
+}
+
+/// Why a message that needs a new host worker is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SandboxRefusal {
+    /// `sandbox.required` is on.
+    Required,
+    /// The global config cannot be read, so it may hold the setting.
+    ConfigUnreadable,
+}
+
+impl SandboxRefusal {
+    /// The refusal to launch a worker for a row with this `sandboxed`, if any.
+    fn for_launch(sandboxed: bool) -> Option<Self> {
+        let error = crate::session::config::enforce_sandbox(sandboxed).err()?;
+        if error.is::<crate::session::config::SandboxRequired>() {
+            return Some(Self::Required);
+        }
+        tracing::warn!(target: "server.session_service", %error, "cannot read sandbox.required; refusing the prompt");
+        Some(Self::ConfigUnreadable)
+    }
+
+    pub(crate) fn code(self) -> crate::daemon::ApiErrorCode {
+        match self {
+            Self::Required => crate::daemon::ApiErrorCode::SandboxRequired,
+            Self::ConfigUnreadable => crate::daemon::ApiErrorCode::SandboxConfigUnreadable,
+        }
+    }
+
+    pub(crate) fn response(self) -> axum::response::Response {
+        super::api::api_error_with_code_header(self.code(), self.to_string())
+    }
+}
+
+impl std::fmt::Display for SandboxRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Required => crate::session::config::SandboxRequired.fmt(f),
+            Self::ConfigUnreadable => f.write_str(super::api::SANDBOX_CONFIG_UNREADABLE),
+        }
+    }
 }
 
 /// Everything [`SessionService::send_turn`] needs beyond the caller and
@@ -783,6 +830,7 @@ impl std::fmt::Display for SendTurnError {
             Self::NotOwner => write!(f, "session was not created by the calling plugin"),
             Self::ModeApplication(e) => write!(f, "mode application failed: {e}"),
             Self::ResumeFailed(e) => write!(f, "worker resume failed: {e}"),
+            Self::Sandbox(refused) => refused.fmt(f),
             Self::WorkerNotReady | Self::WorkerLostAfterPublish => write!(f, "worker not ready"),
             Self::AgentChanged => write!(f, "the ready worker runs another agent"),
             Self::RevivalRefused => write!(f, "no_revive: reviving a stopped worker is required"),
@@ -846,6 +894,7 @@ impl SessionService {
             create_in_flight: std::sync::Mutex::new(HashMap::new()),
             pending_drains: std::sync::Mutex::new(std::collections::HashSet::new()),
             active_prompt_handoffs: parking_lot::Mutex::default(),
+            prompt_handoff_ended: tokio::sync::Notify::new(),
             pending_prompt_outcomes: std::sync::Mutex::new(HashMap::new()),
             unstored_handoffs: Default::default(),
             unpersisted_instruction_claims: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1049,8 +1098,12 @@ impl SessionService {
         spec.trust_hooks = None;
         spec.trust_review = None;
         spec.skip_on_create = false;
+        // A plugin cannot ask for a host session under `sandbox.required`; the key still hashes
+        // the requested value, so a retry of a create made before it turned on replays.
+        let required = crate::session::config::sandbox_required();
 
         let Some(key) = idempotency_key else {
+            spec.sandbox |= required;
             let outcome = spawn_structured_session(self, spec).await?;
             return Ok((outcome, true));
         };
@@ -1104,6 +1157,7 @@ impl SessionService {
             service: Arc::clone(self),
             scope,
         };
+        spec.sandbox |= required;
         let outcome = spawn_structured_session(self, spec).await?;
         Ok((outcome, true))
     }
@@ -1243,7 +1297,17 @@ impl SessionService {
         };
         let namespace = state.profile_namespace.clone().read_owned().await;
         let guard = self.instance_lock(id).await.lock_owned().await;
-        let (worker_id, profile, title, generation, provider, view, needs_resume, was_idle_dormant) = {
+        let (
+            worker_id,
+            profile,
+            title,
+            generation,
+            provider,
+            view,
+            needs_resume,
+            was_idle_dormant,
+            sandboxed,
+        ) = {
             let instances = self.instances.read().await;
             let Some(row) = instances.iter().find(|row| row.id == id) else {
                 return PromptTouch::WorkerNotReady;
@@ -1258,8 +1322,18 @@ impl SessionService {
                 row.is_structured()
                     && (row.status == crate::session::Status::Stopped || row.is_idle_dormant()),
                 row.is_idle_dormant(),
+                row.is_sandboxed(),
             )
         };
+        // An unreadable global config also fails the runtime reload, so the store below can't
+        // open: refuse a prompt that would start a host worker before trying.
+        if !sandboxed && (needs_resume || !state.acp_supervisor.has_reachable_worker(&worker_id)) {
+            if let Some(refused @ SandboxRefusal::ConfigUnreadable) =
+                SandboxRefusal::for_launch(false)
+            {
+                return PromptTouch::Sandbox(refused);
+            }
+        }
         // Ordinary live prompts retain their single existing commit producer.
         let mut account_move = None;
         let (native, worker_id, profile, title, generation, provider, view, namespace, guard) =
@@ -1295,6 +1369,9 @@ impl SessionService {
                     ) {
                         return Ok(Err(outcome));
                     }
+                    if let Some(refused) = SandboxRefusal::for_launch(row.is_sandboxed()) {
+                        return Ok(Err(PromptTouch::Sandbox(refused)));
+                    }
                     Ok(Ok((native, row, namespace, guard)))
                 })
                 .await;
@@ -1318,6 +1395,14 @@ impl SessionService {
                         .await
                     {
                         Ok(expected) => expected,
+                        Err(refused)
+                            if refused
+                                .headers()
+                                .get(crate::daemon::ERROR_CODE_HEADER)
+                                .is_some_and(|code| code == "sandbox_required") =>
+                        {
+                            return PromptTouch::Sandbox(SandboxRefusal::Required)
+                        }
                         Err(_) => return PromptTouch::WorkerNotReady,
                     };
                 // The wake starts the worker, so it also starts it on the account the pool
@@ -1353,6 +1438,9 @@ impl SessionService {
                     None, worker_id, profile, title, generation, provider, view, namespace, guard,
                 )
             };
+        // A row the wake did not resume reaches a worker only if one runs or is being attached.
+        let check_launch = native.is_none();
+        let supervisor = state.acp_supervisor.clone();
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<PromptTouch> {
             // Runtime-owned wake retains exclusion if its HTTP/plugin caller disappears.
             let _exclusion = (namespace, guard);
@@ -1378,6 +1466,13 @@ impl SessionService {
                 ) {
                     refused = Some(outcome);
                     anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
+                }
+                if check_launch && !supervisor.has_reachable_worker(&row.id) {
+                    refused = SandboxRefusal::for_launch(row.is_sandboxed())
+                        .map(PromptTouch::Sandbox);
+                    if refused.is_some() {
+                        anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
+                    }
                 }
                 if let Some((before, moved)) = &account_move {
                     if row.tool == before.tool
@@ -1541,7 +1636,7 @@ impl SessionService {
     /// [`Self::send_turn`] admitting its resume against `observed_stop` (`Some`: the stop
     /// intent the caller decided on), so a newer stop is refused instead of cleared.
     /// `submission` is the caller's submission guard, held through the default
-    /// instructions claim even if the caller is dropped.
+    /// instructions claim and the receipt save even if the caller is dropped.
     pub(crate) async fn send_turn_observing(
         self: &Arc<Self>,
         caller: &SessionCaller,
@@ -1582,6 +1677,35 @@ impl SessionService {
             },
         )
         .await
+    }
+
+    /// Why the session has no worker after a wait for one, if its launch is refused.
+    pub(crate) async fn refused_launch(&self, id: &str) -> Option<SandboxRefusal> {
+        if self.acp_supervisor.worker_state(id).await != crate::daemon::AcpWorkerState::Absent {
+            return None;
+        }
+        self.host_launch_refusal(id).await
+    }
+
+    /// The refusal for a message that would wait for a host worker nothing may start.
+    pub(crate) async fn undeliverable_message(&self, id: &str) -> Option<SandboxRefusal> {
+        let resumes = self.instances.read().await.iter().any(|row| {
+            row.id == id && (row.status == crate::session::Status::Stopped || row.is_idle_dormant())
+        });
+        if !resumes && self.acp_supervisor.has_reachable_worker(id) {
+            return None;
+        }
+        self.host_launch_refusal(id).await
+    }
+
+    async fn host_launch_refusal(&self, id: &str) -> Option<SandboxRefusal> {
+        let host = self
+            .instances
+            .read()
+            .await
+            .iter()
+            .any(|row| row.id == id && row.is_structured() && !row.is_sandboxed());
+        host.then(|| SandboxRefusal::for_launch(false)).flatten()
     }
 
     async fn send_turn_inner(
@@ -1742,6 +1866,9 @@ impl SessionService {
         }
         // Gate the publish below on the worker actually being there.
         if let Err(e) = self.acp_supervisor.wait_until_ready(id).await {
+            if let Some(refused) = self.refused_launch(id).await {
+                return Err(SendTurnError::Sandbox(refused));
+            }
             return match e {
                 crate::acp::supervisor::SupervisorError::UnknownSession(_) => {
                     Err(SendTurnError::WorkerNotReady)
@@ -1863,15 +1990,15 @@ impl SessionService {
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
         }
-        let _handoff;
+        let mut handoff = None;
         if !prompt_ids.is_empty() {
             self.active_prompt_handoffs
                 .lock()
                 .insert(id.to_owned(), Arc::clone(&receipt_ids));
-            _handoff = PromptHandoffGuard {
-                service: self,
-                session_id: id,
-            };
+            handoff = Some(PromptHandoffGuard {
+                service: Arc::clone(self),
+                session_id: id.to_owned(),
+            });
             self.persist_prompt_receipts(id, &prompt_ids, Some(PromptReceipt::DeliveryUnknown))
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
@@ -1987,7 +2114,7 @@ impl SessionService {
             }
         };
         if !journaled && outcome.is_ok() {
-            self.consume_default_instructions_after_acceptance(id, submission)
+            self.consume_default_instructions_after_acceptance(id, submission.clone())
                 .await;
         }
         if receiver.is_some() && outcome.is_err() {
@@ -2038,8 +2165,20 @@ impl SessionService {
                 .expect("pending prompt outcomes mutex poisoned")
                 .insert(id.to_string(), pending);
             // A confirmed handoff stands while the reconciler retries the receipt write.
-            if self.flush_prompt_outcome(id).await.is_err() && outcome.is_err() {
-                return Err(SendTurnError::PromptReceipt { published: true });
+            match submission {
+                Some(submission) if outcome.is_ok() => {
+                    let (service, id) = (Arc::clone(self), id.to_string());
+                    self.work.spawn("acp.receipt_save", async move {
+                        let _ = service.flush_prompt_outcome(&id).await;
+                        drop(handoff);
+                        drop(submission);
+                    });
+                }
+                _ => {
+                    if self.flush_prompt_outcome(id).await.is_err() && outcome.is_err() {
+                        return Err(SendTurnError::PromptReceipt { published: true });
+                    }
+                }
             }
         }
         match outcome {
@@ -3301,6 +3440,20 @@ impl SessionService {
             .cloned()
     }
 
+    /// Waits while a finished handoff's receipt is being saved, not while one is still sending.
+    pub(crate) async fn wait_for_receipt_save(&self, id: &str) {
+        loop {
+            let ended = self.prompt_handoff_ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            let handing_off = self.active_prompt_handoffs.lock().contains_key(id);
+            if !handing_off || self.pending_prompt_outcome(id).is_none() {
+                return;
+            }
+            ended.await;
+        }
+    }
+
     /// Retry a known outcome under the caller's submission guard.
     async fn flush_prompt_outcome(self: &Arc<Self>, id: &str) -> Result<(), QueuePersistFailed> {
         if let Some(outcome) = self.pending_prompt_outcome(id) {
@@ -4476,10 +4629,34 @@ fn pane_accepts_automatic_input(
     let markers = instance.ready_markers();
     if markers.is_empty() {
         // No marker says the box is drawn, but a status rule can still show the
-        // agent parked on a question for a person: never type into that.
+        // agent parked on a question for a person: never type into that. A bundled
+        // fallback without a pane detector cannot rule out a dialog either, so hold
+        // its prompt when no matching rule decides; a launch-only plugin agent keeps
+        // the documented allowance.
         match instance.detect_pane_for_input(&instance.source_profile, tmux, (&capture, 0), pane) {
             Some((Some(crate::session::Status::Waiting), _)) => {
                 return Err(TerminalPromptBlocker::AgentWaiting.into());
+            }
+            Some((Some(crate::session::Status::Running | crate::session::Status::Error), _)) => {
+                return Ok(false);
+            }
+            None if crate::tmux::no_detector_verdict(
+                &instance.source_profile,
+                &instance.tool,
+                &instance.detect_as,
+                Some(&screen),
+            ) == crate::tmux::NoDetectorVerdict::Waiting =>
+            {
+                return Err(TerminalPromptBlocker::AgentWaiting.into());
+            }
+            None if crate::tmux::no_detector_verdict(
+                &instance.source_profile,
+                &instance.tool,
+                &instance.detect_as,
+                Some(&screen),
+            ) == crate::tmux::NoDetectorVerdict::NotYet =>
+            {
+                return Ok(false);
             }
             Some((None, crate::session::PANE_UNREADABLE_RULE)) => {
                 return Err(TerminalPromptBlocker::PaneUnreadable.into());
@@ -5483,6 +5660,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn create_probe_waits_for_finalization_and_rejects_an_orphan() {
         let _home = crate::session::test_support::isolate_app_dir();
         let spec = test_spec();
@@ -5529,6 +5707,13 @@ mod tests {
             panic!("must replay finalized result")
         };
         assert_eq!(instance.id, id);
+        // The key is the request's, so a requirement that arrived since does not conflict.
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        let (replayed, created) = service
+            .create_structured_session(test_spec(), Some("cron"), Some("job-1"))
+            .await
+            .unwrap();
+        assert_eq!((replayed.instance.id, created), (id, false));
     }
 
     #[tokio::test]
@@ -7689,6 +7874,249 @@ mod tests {
         assert_eq!(turn.error_code.as_deref(), Some("agent_waiting"));
     }
 
+    /// A markerless fallback with no pane detector cannot rule out a dialog, so
+    /// the prompt is held instead of typed into whatever the pane shows.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_initial_turn_is_refused_without_a_pane_detector() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst =
+            terminal_turn_instance("sess-no-detector", "term-no-detector", "must-not-type");
+        inst.tool = "omp".into();
+        assert!(crate::agents::ready_markers("omp").is_empty());
+        let pane = start_terminal_pane(&inst, "printf 'Confirm?\\n'; exec cat", false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-no-detector",
+                std::time::Duration::from_millis(500),
+            )
+            .await;
+
+        assert!(!pane_text(&pane).contains("must-not-type"));
+        let turn = pending_turn(&service, "sess-no-detector")
+            .await
+            .expect("turn is kept");
+        assert_eq!(turn.error_code.as_deref(), Some("agent_waiting"));
+    }
+
+    /// A wrapper aliased to OMP through `agent_detect_as` gets the same refusal
+    /// as a direct OMP session when no pane detector can read the dialog.
+    #[test]
+    #[serial_test::serial]
+    fn terminal_initial_turn_is_refused_for_an_omp_alias_without_a_pane_detector() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        const PROFILE: &str = "omp-alias-no-detector-test";
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let mut config = crate::session::Config::default();
+        config
+            .session
+            .agent_detect_as
+            .insert("my-omp".to_string(), "omp".to_string());
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+        let mut inst = terminal_turn_instance(
+            "sess-no-detector-alias",
+            "term-no-detector-alias",
+            "must-not-type",
+        );
+        inst.tool = "my-omp".into();
+        inst.source_profile = PROFILE.to_string();
+        assert!(inst.ready_markers().is_empty());
+        let pane = start_terminal_pane(&inst, "printf 'Confirm?\\n'; exec cat", false);
+        wait_for_pane(&pane, |screen| screen.contains("Confirm?"));
+        let tmux = crate::tmux::Session::from_name(pane.name());
+        let pane_id = tmux
+            .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
+            .unwrap();
+        let error = pane_accepts_automatic_input(&inst, &tmux, &pane_id)
+            .expect_err("the aliased wrapper cannot rule out a dialog");
+        assert_eq!(
+            error.downcast_ref::<TerminalPromptBlocker>(),
+            Some(&TerminalPromptBlocker::AgentWaiting)
+        );
+    }
+
+    /// A configured `idle` rule that matches the screen lets a markerless OMP
+    /// pane receive its first prompt even though OMP has no pane detector.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_initial_turn_honors_a_configured_idle_rule_without_a_pane_detector() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        const PROFILE: &str = "omp-idle-rule-no-detector-test";
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let rule = crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Idle,
+            contains: Some("composer ready".to_string()),
+            regex: None,
+        };
+        crate::session::config::update_config(|config| {
+            config
+                .agents
+                .entry("omp".to_string())
+                .or_default()
+                .status_rules = vec![rule.clone()];
+        })
+        .unwrap();
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("omp".to_string())
+            .or_default()
+            .status_rules = vec![rule];
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+
+        let mut inst = terminal_turn_instance(
+            "sess-omp-idle-rule",
+            "term-omp-idle-rule",
+            "typed-with-rule",
+        );
+        inst.tool = "omp".into();
+        inst.source_profile = PROFILE.to_string();
+        let pane = start_terminal_pane(&inst, "printf 'composer ready\\n'; exec cat", false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-omp-idle-rule",
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+
+        assert!(pane_text(&pane).contains("typed-with-rule"));
+        assert!(pending_turn(&service, "sess-omp-idle-rule").await.is_none());
+    }
+
+    /// A configured `waiting` rule that matches the screen still holds the
+    /// prompt back for a markerless OMP pane.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_initial_turn_refuses_a_configured_waiting_rule_without_a_pane_detector() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        const PROFILE: &str = "omp-waiting-rule-no-detector-test";
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let rule = crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("confirm?".to_string()),
+            regex: None,
+        };
+        crate::session::config::update_config(|config| {
+            config
+                .agents
+                .entry("omp".to_string())
+                .or_default()
+                .status_rules = vec![rule.clone()];
+        })
+        .unwrap();
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("omp".to_string())
+            .or_default()
+            .status_rules = vec![rule];
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+
+        let mut inst = terminal_turn_instance(
+            "sess-omp-waiting-rule",
+            "term-omp-waiting-rule",
+            "must-not-type",
+        );
+        inst.tool = "omp".into();
+        inst.source_profile = PROFILE.to_string();
+        let pane = start_terminal_pane(&inst, "printf 'Confirm?\\n'; exec cat", false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-omp-waiting-rule",
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+
+        assert!(!pane_text(&pane).contains("must-not-type"));
+        let turn = pending_turn(&service, "sess-omp-waiting-rule")
+            .await
+            .expect("turn is kept");
+        assert_eq!(turn.error_code.as_deref(), Some("agent_waiting"));
+    }
+
+    /// A launch-only plugin agent without a pane detector keeps its startup
+    /// allowance instead of taking the bundled OMP fallback's refusal.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_initial_turn_is_typed_for_a_launch_only_plugin_agent() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.launch-only"
+name = "Launch Only"
+version = "1.0.0"
+api_version = 36
+[[agent_integrations]]
+tool = "launch-helper"
+command = "launch-helper"
+"#,
+        )
+        .unwrap();
+        let _registry =
+            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }]);
+        let mut inst =
+            terminal_turn_instance("sess-launch-only", "term-launch-only", "typed-launch-only");
+        inst.project_path = temp.path().to_string_lossy().to_string();
+        inst.tool = "launch-helper".into();
+        inst.command = "launch-helper".into();
+        let pane = start_terminal_pane(&inst, "exec cat", false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-launch-only",
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+
+        assert!(pane_text(&pane).contains("typed-launch-only"));
+        assert!(pending_turn(&service, "sess-launch-only").await.is_none());
+    }
+
     /// A plugin launch stores its declared command, so the automatic-input probe
     /// must still refuse a pane that has fallen back to a shell. The declared
     /// marker is on screen, so only the shell check can refuse it.
@@ -8607,11 +9035,34 @@ ready_markers = ["ask anything"]
             "no_revive",
             "unfinished",
             "superseded",
+            "sandbox_required",
+            "sandbox_required_idle",
+            "sandbox_required_socketless_idle",
+            "sandbox_unreadable",
+            "sandbox_unreadable_idle",
         ] {
+            let config = match reason {
+                r if r.starts_with("sandbox_required") => "[sandbox]\nrequired = true\n",
+                r if r.starts_with("sandbox_unreadable") => "not toml",
+                _ => "",
+            };
             let mut visible = Instance::new("prompt-wake", "/tmp/aoe-prompt-wake");
             visible.source_profile = "default".into();
             visible.view = crate::session::View::Structured;
             visible.idle_dormant_since = Some(crate::time::Timestamp::now());
+            if reason.ends_with("_idle") {
+                // Not stopped, but no worker runs, so a prompt would start one.
+                visible.idle_dormant_since = None;
+                visible.status = crate::session::Status::Idle;
+            }
+            if reason == "sandbox_required_socketless_idle" {
+                // Its process runs on, but without a socket nothing can take the prompt.
+                crate::acp::supervisor::test_support::save_agent_record(
+                    &visible.id,
+                    "claude",
+                    false,
+                );
+            }
             let mut persisted = visible.clone();
             match reason {
                 "archived" => persisted.archive(),
@@ -8633,6 +9084,15 @@ ready_markers = ["ask anything"]
             let memory_before = serde_json::to_value(&visible).unwrap();
             let disk_before = std::fs::read(storage.sessions_path()).unwrap();
             let mut status_rx = state.status_tx.subscribe();
+            let config_path = crate::session::config::config_path().unwrap();
+            std::fs::write(&config_path, config).unwrap();
+            if config == "not toml" {
+                // As in the Daemon, whose reload fails on that config.
+                *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+                    code: crate::daemon::ReloadFailureCode::ProfileData,
+                    profiles: vec!["default".into()],
+                };
+            }
             let outcome = if reason == "ignored" {
                 state
                     .session_service
@@ -8644,6 +9104,7 @@ ready_markers = ["ask anything"]
                     .touch_and_wake_on_prompt(&visible.id, reason == "no_revive")
                     .await
             };
+            std::fs::write(&config_path, "").unwrap();
             match reason {
                 "archived" => assert!(matches!(
                     outcome,
@@ -8655,6 +9116,21 @@ ready_markers = ["ask anything"]
                 )),
                 "ignored" => assert!(matches!(outcome, PromptTouch::Ignored)),
                 "no_revive" => assert!(matches!(outcome, PromptTouch::RevivalRefused)),
+                r if r.starts_with("sandbox_required") => {
+                    assert!(
+                        matches!(outcome, PromptTouch::Sandbox(SandboxRefusal::Required)),
+                        "{reason}"
+                    )
+                }
+                "sandbox_unreadable" | "sandbox_unreadable_idle" => {
+                    assert!(
+                        matches!(
+                            outcome,
+                            PromptTouch::Sandbox(SandboxRefusal::ConfigUnreadable)
+                        ),
+                        "{reason}"
+                    )
+                }
                 _ => assert!(matches!(outcome, PromptTouch::WorkerNotReady)),
             }
             assert_eq!(

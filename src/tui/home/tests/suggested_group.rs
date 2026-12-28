@@ -119,6 +119,24 @@ fn home_keys_do_not_reach_home_while_the_pane_is_focused() {
     }
 }
 
+/// Its menu's Open goes live, and the shell must get the keys then.
+#[test]
+#[serial]
+fn a_right_click_on_the_terminal_row_takes_the_keys_from_the_pane() {
+    let (mut env, _requests) = expanded_env(1);
+    let pages = &mut env.view.plugin_ui.snapshot.terminal_pages;
+    pages.push(crate::plugin::ui_state::TerminalPage::home_terminal(None));
+    env.view.refresh_projection_presentation();
+    env.view.list_inner_area = ratatui::layout::Rect::new(1, 1, 28, 10);
+    assert!(env.view.suggestions_focused);
+
+    assert!(env.view.handle_right_click(5, 1));
+    let page = env.view.plugin_page_at_cursor();
+    assert!(page.is_some_and(|page| page.is_home_terminal()));
+    assert!(env.view.context_menu.is_some());
+    assert!(!env.view.suggestions_focused);
+}
+
 fn expanded_env(count: usize) -> (TestEnv, mpsc::Receiver<String>) {
     let started = StartAnswer::Started {
         session_id: "s-new".into(),

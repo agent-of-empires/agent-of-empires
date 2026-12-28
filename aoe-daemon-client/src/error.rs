@@ -32,6 +32,14 @@ pub enum ApiErrorCode {
     /// No installed plugin declares the page or its terminal view.
     PluginTerminalNotFound,
     PluginTerminalFailed,
+    /// No running worker for a plugin command's plugin.
+    NoWorker,
+    /// No active plugin command matches the requested id.
+    UnknownCommand,
+    /// The target session does not exist.
+    UnknownSession,
+    /// The plugin host is not running.
+    NoHost,
     /// Only the Daemon's owner on its Unix socket may ask for this.
     LocalOwnerRequired,
     /// A companion extension decision named a changed plugin, or a target AoE did not install.
@@ -60,6 +68,8 @@ pub enum ApiErrorCode {
     ProtocolMismatch,
     RuntimeEpochMismatch,
     ResumeFailed,
+    ResumeTargetRefused,
+    ImportRefused,
     /// A structured session's worker did not come up, or was lost.
     WorkerNotReady,
     LaunchIndeterminate,
@@ -68,6 +78,11 @@ pub enum ApiErrorCode {
     StartFailed,
     SandboxLoginRequired,
     SandboxLoginUnsupported,
+    /// `sandbox.required` is on and the Session would run on the host.
+    SandboxRequired,
+    /// The global config, which may hold `sandbox.required`, cannot be read, and the Session
+    /// would run on the host.
+    SandboxConfigUnreadable,
     BeforeStartHookFailed,
     SandboxMigrationDeferred,
     SandboxMigrationFailed,
@@ -82,6 +97,7 @@ pub enum ApiErrorCode {
     PinNamespaceBusy,
     OutcomeUnconfirmed,
     CleanupInventoryUnavailable,
+    MaintenanceUnavailable,
     CleanupPlanCapacity,
     RenameNotApplied,
     QueueClearNotSaved,
@@ -166,6 +182,8 @@ pub enum ApiErrorCode {
     /// The profile's default snooze duration is out of range.
     InvalidSnoozeDuration,
     SessionNotFound,
+    /// The runtime serves no such surface (for example, a keys write to a worker's terminal).
+    SurfaceUnavailable,
     ProjectNotFound,
     ProfileNotFound,
     InvalidMcpToggleKey,
@@ -193,6 +211,12 @@ pub enum ApiErrorCode {
     /// The connection was replaced or forgotten while a new one was being tested.
     SpeechChanged,
     SpeechBusy,
+    /// Adding a device needs a passphrase, so each one has its own sign-in.
+    DeviceCodeNeedsPassphrase,
+    /// No address another device can open.
+    DeviceCodeUnreachable,
+    /// The code is wrong, used, closed or too old; which one is not said.
+    DeviceCodeEnded,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -214,6 +238,10 @@ impl ApiErrorCode {
             Self::PluginInactive => "plugin_inactive",
             Self::PluginTerminalNotFound => "plugin_terminal_not_found",
             Self::PluginTerminalFailed => "terminal_failed",
+            Self::NoWorker => "no_worker",
+            Self::UnknownCommand => "unknown_command",
+            Self::UnknownSession => "unknown_session",
+            Self::NoHost => "no_host",
             Self::LocalOwnerRequired => "local_owner_required",
             Self::AgentExtensionRefused => "agent_extension_refused",
             Self::AgentExtensionBusy => "agent_extension_busy",
@@ -235,12 +263,16 @@ impl ApiErrorCode {
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
             Self::ResumeFailed => "resume_failed",
+            Self::ResumeTargetRefused => "resume_target_refused",
+            Self::ImportRefused => "import_refused",
             Self::WorkerNotReady => "worker_not_ready",
             Self::LaunchIndeterminate => "launch_indeterminate",
             Self::RestoredShellCollision => "restored_shell_collision",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
             Self::SandboxLoginRequired => "sandbox_login_required",
             Self::SandboxLoginUnsupported => "sandbox_login_unsupported",
+            Self::SandboxRequired => "sandbox_required",
+            Self::SandboxConfigUnreadable => "sandbox_config_unreadable",
             Self::BeforeStartHookFailed => "before_start_hook_failed",
             Self::NoRevive => "no_revive",
             Self::CreationTrustChanged => "creation_trust_changed",
@@ -252,6 +284,7 @@ impl ApiErrorCode {
             Self::PinNamespaceBusy => "pin_namespace_busy",
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
             Self::CleanupInventoryUnavailable => "cleanup_inventory_unavailable",
+            Self::MaintenanceUnavailable => "maintenance_unavailable",
             Self::CleanupPlanCapacity => "cleanup_plan_capacity",
             Self::RenameNotApplied => "rename_not_applied",
             Self::QueueClearNotSaved => "queue_clear_not_saved",
@@ -315,6 +348,7 @@ impl ApiErrorCode {
             Self::WorktreeRestoreFailed => "worktree_restore_failed",
             Self::InvalidSnoozeDuration => "invalid_snooze_duration",
             Self::SessionNotFound => "session_not_found",
+            Self::SurfaceUnavailable => "surface_unavailable",
             Self::ProjectNotFound => "project_not_found",
             Self::ProfileNotFound => "profile_not_found",
             Self::InvalidMcpToggleKey => "invalid_mcp_toggle_key",
@@ -339,6 +373,9 @@ impl ApiErrorCode {
             Self::SpeechFailed => "speech_failed",
             Self::SpeechChanged => "speech_changed",
             Self::SpeechBusy => "speech_busy",
+            Self::DeviceCodeNeedsPassphrase => "device_code_needs_passphrase",
+            Self::DeviceCodeUnreachable => "device_code_unreachable",
+            Self::DeviceCodeEnded => "device_code_ended",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -404,9 +441,13 @@ impl ApiErrorCode {
             | Self::ReportChanged
             | Self::DaemonRestartUnavailable
             | Self::SpeechNotConfigured
+            | Self::DeviceCodeNeedsPassphrase
+            | Self::DeviceCodeUnreachable
             | Self::SpeechChanged
             | Self::SandboxLoginRequired
             | Self::SandboxLoginUnsupported
+            | Self::SandboxRequired
+            | Self::SandboxConfigUnreadable
             | Self::AttachBranchExists
             | Self::AttachResumeBound
             | Self::QueueRemovalWithdrawn
@@ -423,11 +464,15 @@ impl ApiErrorCode {
             | Self::ProviderWorkerGone
             | Self::ProviderMethodNotFound
             | Self::ProviderRejected => StatusCode::BAD_GATEWAY,
-            Self::ProviderNoWorker | Self::ProviderQueueFull => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ProviderNoWorker | Self::ProviderQueueFull | Self::NoHost => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::ProviderTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::ProviderSuperseded => StatusCode::CONFLICT,
             Self::TlsRequired | Self::ProtocolMismatch => StatusCode::UPGRADE_REQUIRED,
             Self::CreateHookFailed
+            | Self::ResumeTargetRefused
+            | Self::ImportRefused
             | Self::WorkingDirMissing
             | Self::BranchNotFound
             | Self::AttachProjectRefused
@@ -448,13 +493,18 @@ impl ApiErrorCode {
             | Self::McpServerNotOwned
             | Self::McpProjectRequired
             | Self::McpLoginInvalid
-            | Self::SpeechAddressRefused => StatusCode::BAD_REQUEST,
+            | Self::SpeechAddressRefused
+            | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
             Self::SessionNotFound
             | Self::ProjectNotFound
             | Self::ProfileNotFound
             | Self::McpServerNotFound
             | Self::McpLoginNotFound
-            | Self::PluginTerminalNotFound => StatusCode::NOT_FOUND,
+            | Self::DeviceCodeEnded
+            | Self::PluginTerminalNotFound
+            | Self::NoWorker
+            | Self::UnknownCommand
+            | Self::UnknownSession => StatusCode::NOT_FOUND,
             Self::McpLoginExpired => StatusCode::GONE,
             Self::McpLoginRateLimited | Self::SpeechBusy | Self::CleanupPlanCapacity => {
                 StatusCode::TOO_MANY_REQUESTS
@@ -481,6 +531,7 @@ impl ApiErrorCode {
             }
             Self::OutcomeUnconfirmed
             | Self::CleanupInventoryUnavailable
+            | Self::MaintenanceUnavailable
             | Self::RenameNotApplied
             | Self::WorkerNotReady => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
@@ -533,6 +584,10 @@ impl ApiErrorCode {
             b"plugin_inactive" => Self::PluginInactive,
             b"plugin_terminal_not_found" => Self::PluginTerminalNotFound,
             b"terminal_failed" => Self::PluginTerminalFailed,
+            b"no_worker" => Self::NoWorker,
+            b"unknown_command" => Self::UnknownCommand,
+            b"unknown_session" => Self::UnknownSession,
+            b"no_host" => Self::NoHost,
             b"local_owner_required" => Self::LocalOwnerRequired,
             b"agent_extension_refused" => Self::AgentExtensionRefused,
             b"agent_extension_busy" => Self::AgentExtensionBusy,
@@ -554,12 +609,15 @@ impl ApiErrorCode {
             b"pin_namespace_busy" => Self::PinNamespaceBusy,
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
             b"cleanup_inventory_unavailable" => Self::CleanupInventoryUnavailable,
+            b"maintenance_unavailable" => Self::MaintenanceUnavailable,
             b"cleanup_plan_capacity" => Self::CleanupPlanCapacity,
             b"rename_not_applied" => Self::RenameNotApplied,
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
             b"queue_removal_withdrawn" => Self::QueueRemovalWithdrawn,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
+            b"resume_target_refused" => Self::ResumeTargetRefused,
+            b"import_refused" => Self::ImportRefused,
             b"worker_not_ready" => Self::WorkerNotReady,
             b"launch_indeterminate" => Self::LaunchIndeterminate,
             b"restored_shell_collision" => Self::RestoredShellCollision,
@@ -570,6 +628,8 @@ impl ApiErrorCode {
             b"start_failed" => Self::StartFailed,
             b"sandbox_login_required" => Self::SandboxLoginRequired,
             b"sandbox_login_unsupported" => Self::SandboxLoginUnsupported,
+            b"sandbox_required" => Self::SandboxRequired,
+            b"sandbox_config_unreadable" => Self::SandboxConfigUnreadable,
             b"before_start_hook_failed" => Self::BeforeStartHookFailed,
             b"sandbox_migration_deferred" => Self::SandboxMigrationDeferred,
             b"sandbox_migration_failed" => Self::SandboxMigrationFailed,
@@ -634,6 +694,7 @@ impl ApiErrorCode {
             b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
             b"invalid_snooze_duration" => Self::InvalidSnoozeDuration,
             b"session_not_found" => Self::SessionNotFound,
+            b"surface_unavailable" => Self::SurfaceUnavailable,
             b"project_not_found" => Self::ProjectNotFound,
             b"profile_not_found" => Self::ProfileNotFound,
             b"invalid_mcp_toggle_key" => Self::InvalidMcpToggleKey,
@@ -658,6 +719,9 @@ impl ApiErrorCode {
             b"speech_failed" => Self::SpeechFailed,
             b"speech_changed" => Self::SpeechChanged,
             b"speech_busy" => Self::SpeechBusy,
+            b"device_code_needs_passphrase" => Self::DeviceCodeNeedsPassphrase,
+            b"device_code_unreachable" => Self::DeviceCodeUnreachable,
+            b"device_code_ended" => Self::DeviceCodeEnded,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -681,6 +745,7 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
             b"pi_pinned_fork_unsupported" => ManagedResumeCause::PiPinnedForkUnsupported,
             b"omp_transcript_binding_required" => ManagedResumeCause::OmpTranscriptBindingRequired,
             b"codex_conversation_unverified" => ManagedResumeCause::CodexConversationUnverified,
+            b"fork_parent_missing" => ManagedResumeCause::ForkParentMissing,
             _ => ManagedResumeCause::ExecutionContextUnattested,
         },
         _ => ManagedResumeCause::ExecutionContextUnattested,
@@ -805,6 +870,8 @@ pub enum ManagedResumeCause {
     OmpTranscriptBindingRequired,
     #[error("Codex conversation cannot be verified in this context")]
     CodexConversationUnverified,
+    #[error("the parent of a fork with no conversation of its own is missing")]
+    ForkParentMissing,
     #[error("native execution context cannot be attested")]
     ExecutionContextUnattested,
 }
@@ -819,6 +886,7 @@ impl ManagedResumeCause {
             Self::PiPinnedForkUnsupported => "pi_pinned_fork_unsupported",
             Self::OmpTranscriptBindingRequired => "omp_transcript_binding_required",
             Self::CodexConversationUnverified => "codex_conversation_unverified",
+            Self::ForkParentMissing => "fork_parent_missing",
             Self::ExecutionContextUnattested => "execution_context_unattested",
         }
     }
@@ -853,6 +921,11 @@ impl ManagedResumeCause {
                 "continue inside Codex (AoE drops this association):\n",
                 "aoe session set-session-id <session> \"\"\n",
                 "Restart, then run /resume <native-id> once Codex is idle."
+            ),
+            Self::ForkParentMissing => concat!(
+                "Managed resume refused: this fork has no conversation of its own and\n",
+                "its parent conversation is gone. Restore the parent, then retry.\n",
+                fresh_recovery_footer!()
             ),
             Self::ExecutionContextUnattested => recovery_message!(
                 "Managed resume refused: execution context cannot be attested.\n\
@@ -961,6 +1034,7 @@ mod tests {
             ),
             ("pi_pinned_fork_unsupported", PiPinnedForkUnsupported),
             ("codex_conversation_unverified", CodexConversationUnverified),
+            ("fork_parent_missing", ForkParentMissing),
             ("execution_context_unattested", ExecutionContextUnattested),
             ("secret-token", ExecutionContextUnattested),
             (
@@ -1069,6 +1143,10 @@ mod tests {
             PluginInactive,
             PluginTerminalNotFound,
             PluginTerminalFailed,
+            NoWorker,
+            UnknownCommand,
+            UnknownSession,
+            NoHost,
             LocalOwnerRequired,
             AgentExtensionRefused,
             AgentExtensionBusy,
@@ -1092,6 +1170,8 @@ mod tests {
             ProtocolMismatch,
             RuntimeEpochMismatch,
             ResumeFailed,
+            ResumeTargetRefused,
+            ImportRefused,
             WorkerNotReady,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
             LaunchIndeterminate,
@@ -1107,6 +1187,7 @@ mod tests {
             OutcomeUnconfirmed,
             AcpWorkerRetirementPending,
             CleanupInventoryUnavailable,
+            MaintenanceUnavailable,
             CleanupPlanCapacity,
             RenameNotApplied,
             QueueClearNotSaved,
@@ -1137,6 +1218,8 @@ mod tests {
             SetBaseSelectionRefused,
             AccountSwapUnavailable,
             ModelPinned,
+            SandboxRequired,
+            SandboxConfigUnreadable,
             UnknownAgent,
             AgentUnavailable,
             DefaultAgentUnresolved,
@@ -1170,6 +1253,7 @@ mod tests {
             PullDisabled,
             InvalidSnoozeDuration,
             SessionNotFound,
+            SurfaceUnavailable,
             ProjectNotFound,
             ProfileNotFound,
             InvalidMcpToggleKey,
@@ -1194,6 +1278,9 @@ mod tests {
             SpeechFailed,
             SpeechChanged,
             SpeechBusy,
+            DeviceCodeNeedsPassphrase,
+            DeviceCodeUnreachable,
+            DeviceCodeEnded,
         ];
         all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
         let source = include_str!("error.rs");

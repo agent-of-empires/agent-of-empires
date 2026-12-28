@@ -211,6 +211,7 @@ pub async fn acp_prompt(
             crate::server::api::start_blocked_response(blocked)
         }
         Err(PromptSubmitError::Ignored) => ignored_refused(),
+        Err(PromptSubmitError::Sandbox(refused)) => refused.response(),
         Err(PromptSubmitError::InvalidPromptId(message)) => {
             (StatusCode::BAD_REQUEST, message).into_response()
         }
@@ -237,6 +238,7 @@ pub async fn acp_prompt(
             }
             SendTurnError::SessionNotFound => session_not_found(),
             SendTurnError::ResumeFailed(e) => resume_failed_response(&e),
+            SendTurnError::Sandbox(refused) => refused.response(),
             SendTurnError::WorkerNotReady
             | SendTurnError::AgentChanged
             | SendTurnError::ContainerMissing
@@ -295,6 +297,7 @@ pub(crate) enum PromptSubmitError {
     WorkerNotReady,
     Blocked(crate::session::StartBlocked),
     Ignored,
+    Sandbox(crate::server::session_service::SandboxRefusal),
     Attachments(StatusCode, String),
     InvalidPromptId(String),
     QueuedPromptGone,
@@ -411,6 +414,7 @@ async fn submit_prompt_locked(
         PromptTouch::WorkerNotReady => return Err(PromptSubmitError::WorkerNotReady),
         PromptTouch::Blocked(blocked) => return Err(PromptSubmitError::Blocked(blocked)),
         PromptTouch::Ignored => return Err(PromptSubmitError::Ignored),
+        PromptTouch::Sandbox(refused) => return Err(PromptSubmitError::Sandbox(refused)),
     };
     let origin_plugin = queued_row.as_ref().and_then(|r| r.origin_plugin.clone());
     let origin_session = match &queued_row {
@@ -626,6 +630,7 @@ async fn submit_prompt_locked(
                     session: origin_session,
                     origin,
                 },
+                false,
             )
             .await?;
             return Err(PromptSubmitError::LoginRequired { blocked, queued_id });
@@ -646,6 +651,7 @@ async fn submit_prompt_locked(
                     session: origin_session,
                     origin,
                 },
+                false,
             )
             .await?;
             return Err(PromptSubmitError::HookFailed { message, queued_id });
@@ -663,9 +669,9 @@ async fn submit_prompt_locked(
                     session: origin_session,
                     origin,
                 },
+                true,
             )
             .await?;
-            state.session_service.clear_pending_initial_turn(id).await;
             return Ok(PromptSubmitted::Accepted {
                 dispatch: PromptDispatch::Queued {
                     reason: QueueReason::WorkerDown,
@@ -727,7 +733,8 @@ fn stop_moved_past(
 
 /// Keep a prompt the send held back (login or container missing, hook failed) in the queue and return
 /// the row's id. A named "Send now" row already is the queued copy. An enqueue the queue
-/// refuses is the answer instead. The pending initial turn is left to the caller.
+/// refuses is the answer instead. A fresh superseding prompt and removal of the pending
+/// continuation are committed together.
 async fn keep_held_prompt(
     state: &Arc<AppState>,
     id: &str,
@@ -735,8 +742,13 @@ async fn keep_held_prompt(
     queued_row: Option<crate::daemon::QueuedPromptEntry>,
     attachments: &[crate::acp::event_store::AttachmentBlob],
     sender: QueueSender,
+    supersede_pending_turn: bool,
 ) -> Result<String, PromptSubmitError> {
     if let Some(row) = queued_row {
+        // This named row is already queued; there is no new enqueue to commit.
+        if supersede_pending_turn {
+            state.session_service.clear_pending_initial_turn(id).await;
+        }
         return Ok(row.id);
     }
     let prompt_id = req
@@ -754,7 +766,7 @@ async fn keep_held_prompt(
             origin_plugin: sender.plugin,
             origin_session: sender.session,
             origin: sender.origin,
-            supersede_pending_turn: false,
+            supersede_pending_turn,
         },
     )
     .await
@@ -830,6 +842,7 @@ pub async fn acp_prompt_diff_comments(
             return crate::server::api::start_blocked_response(blocked)
         }
         PromptTouch::Ignored => return ignored_refused(),
+        PromptTouch::Sandbox(refused) => return refused.response(),
     };
     let dispatch = state
         .session_service
@@ -862,6 +875,9 @@ pub async fn acp_prompt_diff_comments(
     }
     // Publish only once a worker exists, or the card strands on "running" (#3172).
     if let Err(e) = state.acp_supervisor.wait_until_ready(&id).await {
+        if let Some(refused) = state.session_service.refused_launch(&id).await {
+            return refused.response();
+        }
         return resume_failed_response(&e);
     }
     let journaled = state

@@ -391,6 +391,8 @@ pub struct AppState {
     pub plugin_host: Option<Arc<crate::plugin::host::PluginHost>>,
     pub mcp_auth: Arc<crate::server::mcp_auth::LoginManager>,
     pub mcp_callback_base: Option<String>,
+    /// The Tunnel's address, while it answers.
+    pub(super) remote_serve_url: Option<Arc<super::startup::RemoteServeUrl>>,
     /// Tracks in-flight web plugin install / update / uninstall jobs so the
     /// dashboard can tail their host-side log. In-memory; see
     /// `api::plugins::PluginJobRegistry`.
