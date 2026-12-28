@@ -450,13 +450,6 @@ pub struct CliRenameOutcome {
     pub new_branch: Option<String>,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct RestoreSessionBody {
-    /// See [`RenameSessionBody::leave_container`].
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub leave_container: bool,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SetWorktreeNameBody {
     pub name: String,

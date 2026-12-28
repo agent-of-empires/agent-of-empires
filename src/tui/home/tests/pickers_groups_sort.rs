@@ -534,9 +534,7 @@ pub(super) async fn settle_restore(
         state,
         view,
         id,
-        crate::tui::session_feed::SessionRequest::Restore {
-            leave_container: false,
-        },
+        crate::tui::session_feed::SessionRequest::Restore,
         HomeView::toggle_archive_at_cursor,
     )
     .await

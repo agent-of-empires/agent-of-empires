@@ -1934,7 +1934,7 @@ invalidates the failure marker.
 
 ## POST /api/sessions/{id}/restore
 
-Restore a trashed session and move its worktree back. The body is optional, and an empty one is the default: `leave_container: true` agrees to restore while the runtime the session's container was built on does not answer (see [attaching a project](#post-apisessionsidprojects) and the paragraph under it). A restore never removes a container. The outcome is `restored`, with a `warning` when there is one, or `already_restored`.
+Restore a trashed session and move its worktree back. It takes no body. A restore never removes a container. If the runtime the session's container was built on does not answer while the worktree has to move back, the restore goes on, and the `warning` says where the container was left. The outcome is `restored`, with a `warning` when there is one, or `already_restored`.
 
 ## POST /api/sessions/{id}/trash
 
@@ -2021,15 +2021,15 @@ A successful response includes the published Session, its runtime cursor headers
 
 ## PATCH /api/sessions/{id}/worktree-name
 
-Move the folder of a tied worktree to `name`; `rename_branch: true` also renames the branch. When the session has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`, as for `PATCH /api/sessions/{id}`: repeat the request with `remove_container: true` to go on, and what the container holds outside its mounts is lost.
+Move the folder of a worktree that is not tied to the session name to `name`; `rename_branch: true` also renames the branch. When the session has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`, as for `PATCH /api/sessions/{id}`: repeat the request with `remove_container: true` to go on, and what the container holds outside its mounts is lost.
 
 ## POST /api/sessions/{id}/projects
 
 Add `project` to a session; `attach_existing_branch: true` accepts a branch that already exists there. When the change restarts a session that has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`. Repeat the request with `remove_container: true` to go on: the next start creates a new container, and what the old one holds outside its mounts is lost.
 
-These three routes, and `POST /api/sessions/{id}/restore` when it has to move the worktree back, answer `409` with `AoE-Error-Code: container_leave_required`, and change nothing, while the runtime the session's container was built on does not answer. The `message` says that AoE cannot stop or remove the container, and that it may still be running on the folder. Repeat the request with `leave_container: true` to go on: the container is left there, AoE forgets it, and the result's warnings say so.
+These three routes answer `409` with `AoE-Error-Code: container_leave_required`, and change nothing, while the runtime the session's container was built on does not answer. The `message` says that AoE cannot stop the container, that going on loses the session the files it wrote outside its mounted folders, and that a container that still runs can keep changing the session's folder. Repeat the request with `leave_container: true` to go on: the container is left there, AoE forgets it, and the result's warnings say so.
 
-`leave_container` never removes a container, and `remove_container` never skips an unreachable runtime. If the runtime answers again and still has the container, a request with `leave_container` gets `409 container_removal_required` even when it also sets `remove_container`: to agree, send `remove_container` without `leave_container` (a restore stays in the trash instead). One change can ask both questions, for two containers; send both fields when the leave question follows the removal one.
+`leave_container` never removes a container, and `remove_container` never skips an unreachable runtime. If the runtime answers again and still has the container, a request with `leave_container` gets `409 container_removal_required` even when it also sets `remove_container`: to agree, send `remove_container` without `leave_container`. One change can ask both questions, for two containers; send both fields when the leave question follows the removal one.
 
 A runtime that answers still refuses a running or replaced container. One that answers with an error instead of the container's state, or denies permission, gives `409` with `AoE-Error-Code: sandbox_unreachable` on the first three routes and `worktree_restore_failed` on restore, which no consent skips.
 

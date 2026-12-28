@@ -4072,21 +4072,9 @@ export async function retryTrashSession(
 
 /** Restore a trashed session (#2489): clears `trashed_at`, returning it to
  *  its prior bucket with its transcript and metadata intact. */
-export async function restoreSession(id: string): Promise<SessionMutation | "kept" | null> {
+export async function restoreSession(id: string): Promise<SessionMutation | null> {
   try {
-    const response = await sendAskingAboutContainer((consent) =>
-      fetch(`/api/sessions/${encodeURIComponent(id)}/restore`, jsonInit("POST", consent)),
-    );
-    if (
-      response.status === 409 &&
-      (
-        await response
-          .clone()
-          .json()
-          .catch(() => null)
-      )?.kept
-    )
-      return "kept";
+    const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/restore`, jsonInit("POST"));
     const mutation = await sessionMutation(response);
     if (!mutation) return null;
     return {

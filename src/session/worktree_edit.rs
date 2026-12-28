@@ -230,20 +230,7 @@ pub(crate) fn purge_pinned_sandbox_container(
     }
 }
 
-/// The question to ask when the pinned endpoint does not answer. An endpoint that answers,
-/// whatever it says, is not unreachable.
-pub fn unreachable_pin(row: &super::Instance) -> Option<String> {
-    let pin = pinned_elsewhere(row.sandbox_pin.as_ref()).filter(|_| row.is_sandboxed())?;
-    match pin
-        .runtime
-        .exists_under_any_name(&DockerContainer::generate_name(&row.id))
-    {
-        Err(DockerError::PinnedUnreachable(question)) => Some(question),
-        _ => None,
-    }
-}
-
-/// What `leave_container` does: drops an unreachable pin from `row`, so the change does not
+/// What `leave_container` and a restore do: drops an unreachable pin from `row`, so the change does not
 /// consult it, and returns what to tell the user. It never lets a container be deleted: one the
 /// endpoint answers for again is refused with the removal question, even alongside
 /// `remove_container`. The saved row still has to forget the pin.
@@ -816,9 +803,17 @@ mod tests {
     fn a_pinned_refusal_loses_nothing() {
         use crate::session::test_support::{container_file_names, container_files_runtime};
         let _app = crate::session::test_support::isolate_app_dir();
-        // (whether the pinned endpoint answers, with its container running; else what it says)
-        let down = "Cannot connect to the Docker daemon";
-        for (reachable, said) in [(true, ""), (false, down), (false, "internal error")] {
+        // (whether the pinned endpoint answers, with its container running; else what it says, and
+        // whether that lets the user leave the container)
+        let ssh = "error during connect: command [ssh host] has exited with exit status 255";
+        let login = "error during connect: ssh: Permission denied (publickey)";
+        for (reachable, said, silent) in [
+            (true, "", false),
+            (false, "Cannot connect to the Docker daemon", true),
+            (false, ssh, true),
+            (false, login, false),
+            (false, "internal error", false),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let id = "0123456789abcdef";
             let name = DockerContainer::generate_name(id);
@@ -837,7 +832,7 @@ mod tests {
                 .expect("refused");
             assert_eq!(
                 matches!(refused, RenameRefusal::ContainerLeaveRequired(_)),
-                said == down,
+                silent,
                 "{refused}"
             );
             assert_eq!(container_file_names(&containers), [name.as_str()]);
@@ -855,8 +850,9 @@ mod tests {
             assert_eq!(message == "Container removed", reachable, "{message}");
 
             // Only an endpoint that does not answer can be left behind.
-            assert_eq!(unreachable_pin(&row).is_some(), said == down);
-            if said == down {
+            let left = leave_unreachable_pin(&mut row.clone());
+            assert_eq!(matches!(left, Ok(Some(_))), silent, "{said}");
+            if silent {
                 let asked =
                     agree_to_container_loss(id, true, row.sandbox_pin.as_ref(), false, false);
                 assert!(matches!(

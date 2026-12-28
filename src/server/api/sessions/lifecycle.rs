@@ -1098,23 +1098,7 @@ pub async fn trash_session(
 pub async fn restore_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    // Not `Option<Json<_>>`: an older dashboard sends the JSON content type with no body.
-    let leave_container = if body.is_empty() {
-        false
-    } else {
-        match serde_json::from_slice::<crate::daemon::RestoreSessionBody>(&body) {
-            Ok(body) => body.leave_container,
-            Err(_) => {
-                return crate::server::api::api_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_body",
-                    "The restore request body is not valid",
-                )
-            }
-        }
-    };
     if let Some(response) = cityhall_block_non_structured(&state, &id).await {
         return response;
     }
@@ -1144,9 +1128,6 @@ pub async fn restore_session(
     #[derive(Debug, thiserror::Error)]
     #[error("{0}")]
     struct WorktreeFailure(String);
-    #[derive(Debug, thiserror::Error)]
-    #[error("{0}")]
-    struct ConsentNeeded(String);
 
     let worker_state = state.clone();
     let worker_id = id.clone();
@@ -1219,26 +1200,17 @@ pub async fn restore_session(
                     Ok(())
                 })
             };
-            // Only a worktree that has to move asks about its container.
+            // Only a worktree that has to move consults its container. A restore removes none,
+            // so like a purge it leaves one it cannot ask about and says where.
             let moves = instance
                 .pre_trash_project_path
                 .as_ref()
                 .is_some_and(|original| original != &instance.project_path);
-            let mut left_behind = None;
-            if moves {
-                if leave_container {
-                    // A container that answers again stays refused by the move below, which
-                    // never removes one.
-                    left_behind = crate::session::worktree_edit::leave_unreachable_pin(&mut instance)
-                        .ok()
-                        .flatten();
-                } else if let Some(question) =
-                    crate::session::worktree_edit::unreachable_pin(&instance)
-                {
-                    release_claim()?;
-                    return Err(ConsentNeeded(question).into());
-                }
-            }
+            // One that answers stays for the move below to judge.
+            let left_behind = moves
+                .then(|| crate::session::worktree_edit::leave_unreachable_pin(&mut instance))
+                .and_then(Result::ok)
+                .flatten();
             let warning = match crate::session::trash::restore_worktree_location(&mut instance) {
                 crate::session::trash::RestoreOutcome::Failed { reason } => {
                     release_claim()?;
@@ -1282,12 +1254,6 @@ pub async fn restore_session(
         Err(error) => {
             if let Some(response) = lifecycle_rejection(&state, &error) {
                 return response;
-            }
-            if let Some(ConsentNeeded(question)) = error.downcast_ref::<ConsentNeeded>() {
-                return crate::server::api::api_error_with_code_header(
-                    crate::daemon::ApiErrorCode::ContainerLeaveRequired,
-                    question.clone(),
-                );
             }
             if let Some(WorktreeFailure(reason)) = error.downcast_ref::<WorktreeFailure>() {
                 tracing::warn!(target: "session.restore", session = %id, %reason, "restore rejected: worktree conflict");

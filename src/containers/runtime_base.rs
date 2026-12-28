@@ -216,6 +216,8 @@ pub(crate) struct RuntimeBase {
     pub binary: &'static str,
     pub name: &'static str,
     pub daemon_check_args: &'static [&'static str],
+    /// How long [`Self::probe_output`] lets a command run.
+    pub probe_limit: Duration,
     pub pull_prefix: &'static [&'static str],
     /// Reads a pull's layer lines. `None` until the runtime's non-TTY output is captured, so
     /// its pulls show a spinner.
@@ -257,6 +259,7 @@ impl RuntimeBase {
     pub const DOCKER: Self = Self {
         binary: "docker",
         name: "Docker",
+        probe_limit: RUNTIME_CMD_TIMEOUT,
         daemon_check_args: &["info"],
         pull_prefix: &["pull"],
         pull_progress: Some(super::pull_progress::docker_layer),
@@ -289,6 +292,7 @@ impl RuntimeBase {
     pub const APPLE_CONTAINER: Self = Self {
         binary: "container",
         name: "Apple Container",
+        probe_limit: RUNTIME_CMD_TIMEOUT,
         daemon_check_args: &["system", "status"],
         pull_prefix: &["image", "pull"],
         // `auto` already picks plain without a TTY; this keeps it from depending on that.
@@ -315,6 +319,7 @@ impl RuntimeBase {
     pub const PODMAN: Self = Self {
         binary: "podman",
         name: "Podman",
+        probe_limit: RUNTIME_CMD_TIMEOUT,
         daemon_check_args: &["info"],
         pull_prefix: &["pull"],
         pull_progress: None,
@@ -440,7 +445,7 @@ impl RuntimeBase {
 
     /// Maps a missing binary to `NotInstalled` and a timeout to an `IoError`.
     pub fn probe_output(&self, cmd: &mut Command) -> Result<std::process::Output> {
-        self.probe_output_with_timeout(cmd, RUNTIME_CMD_TIMEOUT)
+        self.probe_output_with_timeout(cmd, self.probe_limit)
     }
 
     pub(crate) fn probe_output_with_timeout(

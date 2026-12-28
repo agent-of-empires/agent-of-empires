@@ -1935,11 +1935,13 @@ pub fn attach_planned(
     let _lifecycle = storage
         .storage()
         .acquire_instance_lifecycle_lock(session_id)?;
-    let fresh = storage
+    let mut fresh = storage
         .load()?
         .into_iter()
         .find(|row| row.id == session_id)
         .with_context(|| format!("session not found: {session_id}"))?;
+    // A pin the user agreed to leave behind is dropped from the caller's row, not yet from disk.
+    fresh.sandbox_pin.clone_from(&instance.sandbox_pin);
     anyhow::ensure!(
         fresh.lifecycle_reservation.is_none()
             && fresh.project_path == instance.project_path
