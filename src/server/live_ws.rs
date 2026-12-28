@@ -1513,6 +1513,9 @@ async fn handle_live_ws_inner(
         let mut output_rx = capture_osc52.as_ref().map(|ch| ch.subscribe_output());
         #[cfg(unix)]
         let mut dirty = true;
+        // Window of the last cycle that captured while a grid was armed.
+        #[cfg(unix)]
+        let mut captured_window: Option<usize> = None;
         #[cfg(unix)]
         let mut wake = Wake::Timeout;
         // Pane 0 of the snapshot path, re-resolved after a failed capture.
@@ -1694,6 +1697,7 @@ async fn handle_live_ws_inner(
                     dirty = true;
                 }
             }
+            let lines = capture_settings.window_lines.load(Ordering::Relaxed);
             #[cfg(unix)]
             let idle_frame = {
                 dirty |= last_published.is_none()
@@ -1703,13 +1707,24 @@ async fn handle_live_ws_inner(
                         .resize_settle_until_ms
                         .load(Ordering::Relaxed)
                         != 0;
+                // A window the grid can't serve still learns from it when the pane changed.
+                let grid_unchanged = captured_window == Some(lines)
+                    && live_grid.as_ref().is_some_and(|ch| !ch.sync_hold_active())
+                    && vt_rx
+                        .as_ref()
+                        .is_some_and(|rx| matches!(rx.has_changed(), Ok(false)));
                 let due = capture_due(
-                    pane_observed(output_rx.is_some(), pane_count.0),
+                    pane_observed(output_rx.is_some() || grid_unchanged, pane_count.0),
                     dirty,
                     wake,
                 );
                 wake = Wake::Timeout;
                 if due {
+                    if !grid_transport_eligible(pane_count.0, lines) {
+                        if let Some(rx) = vt_rx.as_mut() {
+                            rx.borrow_and_update();
+                        }
+                    }
                     if let Some(rx) = output_rx.as_mut() {
                         rx.borrow_and_update();
                     }
@@ -1720,7 +1735,6 @@ async fn handle_live_ws_inner(
             };
 
             let sample_started = std::time::Instant::now();
-            let lines = capture_settings.window_lines.load(Ordering::Relaxed);
 
             // Fetch tmux's authoritative rendered cells.
             let outcome: CaptureOutcome;
@@ -1897,7 +1911,10 @@ async fn handle_live_ws_inner(
                     }
                 };
                 if captured {
-                    dirty = capture_remains_dirty(&outcome, output_rx.as_ref());
+                    dirty = capture_remains_dirty(&outcome, output_rx.as_ref())
+                        || (!grid_frame
+                            && capture_vt.as_ref().is_some_and(|ch| ch.sync_hold_active()));
+                    captured_window = (!grid_frame).then_some(lines);
                 }
             }
             #[cfg(not(unix))]
