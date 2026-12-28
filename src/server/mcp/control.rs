@@ -1219,7 +1219,8 @@ fn readiness_without_detector(
         crate::tmux::NoDetectorVerdict::Allowed if input_line == crate::tmux::InputLine::Draft => {
             PaneReadiness::Drafted
         }
-        crate::tmux::NoDetectorVerdict::Allowed => PaneReadiness::AtPrompt,
+        // A configured Idle match is not proof of the composer: only a prompt-box rule counts.
+        crate::tmux::NoDetectorVerdict::Allowed => PaneReadiness::NotYet,
         crate::tmux::NoDetectorVerdict::NotYet => PaneReadiness::NotYet,
         crate::tmux::NoDetectorVerdict::NoRule => PaneReadiness::NoPromptRule,
     }

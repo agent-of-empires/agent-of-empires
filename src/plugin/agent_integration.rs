@@ -2122,17 +2122,29 @@ pub(crate) fn owns_status(
     // the tool or its detection alias, covering sessions without a launch declaration
     // and aliased wrappers too.
     let registry = super::registry();
-    let below_floor_omp = [instance.tool.as_str(), alias].iter().any(|name| {
-        provider(&registry, name)
+    // Resolve the own provider first; consult the alias only when the tool is unclaimed,
+    // so a tool with its own non-OMP provider is not misread through an aliased OMP plugin.
+    let own_claim = provider(&registry, &instance.tool);
+    let below_floor_omp = match own_claim {
+        Ok(Some(plugin)) => {
+            plugin.id() == "agent-of-empires.omp"
+                && version_less_than(&plugin.manifest.version, "0.9.1")
+        }
+        Ok(None) => provider(&registry, alias)
             .ok()
             .flatten()
             .is_some_and(|plugin| {
                 plugin.id() == "agent-of-empires.omp"
                     && version_less_than(&plugin.manifest.version, "0.9.1")
-            })
-    });
+            }),
+        Err(_) => false,
+    };
     if below_floor_omp {
-        let has_usable_report = owned_status(instance, false)
+        // Report usability must not depend on the row's current status: a session
+        // notified Idle whose row is already Stopped still owns its report.
+        let mut probe = instance.clone();
+        probe.status = crate::session::Status::Idle;
+        let has_usable_report = owned_status(&probe, false)
             .map(|(_, reported)| reported)
             .unwrap_or(false);
         if !has_usable_report {
@@ -3319,6 +3331,8 @@ contains = "plugin-says-busy"
     #[serial_test::serial(hook_base)]
     fn owns_status_skips_below_floor_omp_without_a_report() {
         let (_guard, _base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let app = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(app.path());
         let omp = |version: &str| super::super::LoadedPlugin {
             manifest: toml::from_str(&format!(
                 r#"
