@@ -820,6 +820,7 @@ mod tests {
         let linked = env(&format!("CLAUDE_CONFIG_DIR={home}/link/.claude"));
         let wrapper = "session.agent_detect_as.claude-acct = \"claude\"\n\
                        session.agent_config_dir.claude-acct = \"/acct\"";
+        let hook = "host_hooks.before_session = \"true\"";
         let b = side("b", "claude", None);
         let acct = side("b", "claude-acct", Some("claude"));
         assert_forks_from_profile_a(&[
@@ -836,6 +837,8 @@ mod tests {
             ("declared default", &tilde, "", b, true),
             ("symlinked default", &linked, "", b, true),
             ("wrapper folder", "", wrapper, acct, false),
+            ("hook may set a folder", "", hook, b, false),
+            ("declared over a hook", &x, &format!("{hook}\n{x}"), b, true),
         ]);
         let _daemon = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/x")]);
         let default = env(&format!("CLAUDE_CONFIG_DIR={home}/.claude"));

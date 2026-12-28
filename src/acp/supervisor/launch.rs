@@ -2217,7 +2217,8 @@ pub(super) fn apply_declared_config_dir(
 }
 
 /// The Claude folder a host launch reads for an `agent` that a registry row with `spec` serves;
-/// `None` for a relative folder when `cwd` is unknown.
+/// `None` when only the launch settles it: a relative folder without a `cwd`, or a
+/// `before_session` hook that may set one.
 pub(crate) fn host_claude_config_dir(
     registry: &crate::acp::AgentRegistry,
     spec: &crate::acp::AgentSpec,
@@ -2234,6 +2235,9 @@ pub(crate) fn host_claude_config_dir(
     let (target, native) = launch_keys(agent, &substitution);
     let mut environment = resolve_host_environment_pairs(&cfg.environment);
     let declared = apply_declared_config_dir(&mut environment, cfg, tool, target, native);
+    if declared.is_none() && !cfg.host_hooks.before_session.is_empty() {
+        return None;
+    }
     let home = resolve_host_environment_value(&cfg.environment, "HOME")
         .map(PathBuf::from)
         .or_else(dirs::home_dir);

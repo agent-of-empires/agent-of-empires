@@ -1162,11 +1162,11 @@ host is accepted, and fails when the agent starts if the host does not have that
 conversation. A Structured view fork can use another profile than its source only
 when both profiles run the same registry adapter and the new profile uses the
 Claude folder that holds the conversation. Each side is judged by its profile and
-its repository's config. Folders set by a `before_session` hook in the new profile
-are not seen, and a relative `CLAUDE_CONFIG_DIR` in it only matches when the fork
-runs in the requested `path`, not in a worktree or scratch folder. Otherwise
-`fork_from` returns `400 fork_unsupported` and `fork_session_id` returns
-`409 fork_unsupported`.
+its repository's config. A folder that only the launch settles never matches: a new profile
+with a `before_session` hook needs an `agent_config_dir`, and a relative
+`CLAUDE_CONFIG_DIR` works only when the fork runs in the requested `path`, not in a
+worktree or scratch folder. Otherwise `fork_from` returns `400 fork_unsupported`
+and `fork_session_id` returns `409 fork_unsupported`.
 
 At creation admission, an `import_acp_session_id` found already owned is refused
 with `400 create_failed` and the safe message “Import source is already owned by

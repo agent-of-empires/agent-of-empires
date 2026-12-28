@@ -5160,9 +5160,12 @@ async fn create_forks_across_profiles_only_into_the_folder_the_child_will_use() 
     let [project, elsewhere] = [(); 2].map(|()| tempfile::tempdir().unwrap());
     let store = format!("{}/store", project.path().display());
     for (profile, dir) in [("work", store.as_str()), ("test", "store")] {
-        let config = format!("environment = [\"CLAUDE_CONFIG_DIR={dir}\"]");
-        let config = toml::from_str(&config).unwrap();
-        crate::session::config::profile_config::save_profile_config(profile, &config).unwrap();
+        // A profile's list replaces the global one, which puts the adapter on PATH.
+        let mut environment = crate::session::config::Config::load().unwrap().environment;
+        environment.push(format!("CLAUDE_CONFIG_DIR={dir}"));
+        let config = serde_json::from_value(serde_json::json!({ "environment": environment }));
+        crate::session::config::profile_config::save_profile_config(profile, &config.unwrap())
+            .unwrap();
     }
     let acp_id = "11111111-1111-4111-8111-111111111111";
     let mut parent = make_test_instance();
