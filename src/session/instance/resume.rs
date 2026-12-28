@@ -881,7 +881,7 @@ impl Instance {
             Ok(())
         };
         planned
-            .and_then(|()| self.clear_old_sandbox_container(old_container))
+            .and_then(|()| self.clear_old_sandbox_container(storage, old_container))
             .inspect_err(|error| self.fail_reserved_launch(storage, generation, error, None, None))
     }
 
@@ -910,7 +910,7 @@ impl Instance {
             && self.is_sandboxed()
             && !self.is_structured()
         {
-            let result = self.retire_terminal_sandbox(revival.as_ref(), old_container);
+            let result = self.retire_terminal_sandbox(storage, revival.as_ref(), old_container);
             match result {
                 Ok((publication, aside)) => {
                     set_aside = aside;
@@ -1549,7 +1549,8 @@ impl Instance {
     }
 
     fn retire_terminal_sandbox(
-        &self,
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
         revival: Option<&RevivalTarget>,
         old_container: OldContainer,
     ) -> Result<(Option<PrimeRootPublication>, bool)> {
@@ -1559,17 +1560,23 @@ impl Instance {
         }
         let publication = self.prime_root_publication(true);
         self.kill_for_revival_locked(revival)?;
-        let set_aside = self.clear_old_sandbox_container(old_container)?;
+        let set_aside = self.clear_old_sandbox_container(storage, old_container)?;
         Ok((publication, set_aside))
     }
 
     /// A failure fails the restart: relaunching into the old container would run the new tool
     /// against the previous tool's config store. Whether the container was set aside.
-    fn clear_old_sandbox_container(&self, old_container: OldContainer) -> Result<bool> {
-        if !self.is_sandboxed()
-            || old_container == OldContainer::Keep
-            || self.returns_to_left_container()
-        {
+    fn clear_old_sandbox_container(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        old_container: OldContainer,
+    ) -> Result<bool> {
+        if !self.is_sandboxed() || old_container == OldContainer::Keep {
+            return Ok(false);
+        }
+        // Not the one the session ran in, so it stays. Forgotten, so that the next restart clears
+        // it, also when no start can use it.
+        if self.forget_left_container_here(storage)? {
             return Ok(false);
         }
         let mut container = DockerContainer::from_session_id(&self.id);
@@ -3575,7 +3582,9 @@ command = "prime-agent"
         let (_pane, observation) = observed_dead_resume_fixture(&instance);
         let target = instance.capture_revival_target().unwrap().unwrap();
         let (peer, pid, birth) = add_live_probe_peer(&observation.identity.pane_id);
-        let result = instance.retire_terminal_sandbox(Some(&target), OldContainer::Discard);
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let result =
+            instance.retire_terminal_sandbox(&storage, Some(&target), OldContainer::Discard);
         assert!(matches!(result, Err(error) if error.is::<LaunchIndeterminateCause>()));
         assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
         assert_eq!(

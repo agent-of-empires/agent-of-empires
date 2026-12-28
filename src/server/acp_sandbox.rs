@@ -904,22 +904,23 @@ mod tests {
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
     async fn a_start_on_another_endpoint_leaves_the_old_container_there() {
-        use crate::session::OldContainer::{self, Discard, Keep};
         const OLD: &str = "fake://old";
         const HERE: &str = "fake://here";
-        // (case, pinned container, left container, container here, restart, reused, left after)
+        // (case, pinned container, left container, container here, recreates, reused, left after)
         type Pin = Option<(&'static str, &'static str)>;
-        type Case = (&'static str, Pin, Pin, Pin, OldContainer, bool, Pin);
+        type Case = (&'static str, Pin, Pin, Pin, usize, bool, Pin);
         #[rustfmt::skip]
-        let cases: [Case; 6] = [
-            ("moved", Some((OLD, "old")), None, None, Keep, false, Some((OLD, "old"))),
-            ("gone here", Some((HERE, "old")), None, None, Keep, false, None),
-            ("other address of one engine", Some((OLD, "old")), None, Some((HERE, "old")), Keep, true, None),
-            ("recreate", Some((HERE, "old")), None, Some((HERE, "old")), Discard, false, None),
-            ("recreate on the way back", Some((OLD, "old")), Some((HERE, "left")), Some((HERE, "left")), Discard, true, Some((OLD, "old"))),
-            ("recreate, second try", None, Some((HERE, "left")), Some((HERE, "left")), Discard, true, None),
+        let cases: [Case; 8] = [
+            ("moved", Some((OLD, "old")), None, None, 0, false, Some((OLD, "old"))),
+            ("gone here", Some((HERE, "old")), None, None, 0, false, None),
+            ("other address of one engine", Some((OLD, "old")), None, Some((HERE, "old")), 0, true, None),
+            ("recreate", Some((HERE, "old")), None, Some((HERE, "old")), 1, false, None),
+            ("recreate on the way back", Some((OLD, "old")), Some((HERE, "left")), Some((HERE, "left")), 1, true, Some((OLD, "old"))),
+            ("recreate, second try", None, Some((HERE, "left")), Some((HERE, "left")), 1, true, None),
+            ("recreate again, no start between", Some((OLD, "old")), Some((HERE, "left")), Some((HERE, "left")), 2, false, Some((OLD, "old"))),
+            ("recreated through another address", Some((OLD, "new")), Some((HERE, "gone")), Some((HERE, "new")), 0, true, None),
         ];
-        for (case, pinned, left, here, restart, reused, left_after) in cases {
+        for (case, pinned, left, here, recreates, reused, left_after) in cases {
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|config| {
                 config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
@@ -948,12 +949,15 @@ mod tests {
             let exclusion = LaunchExclusion::acquire(state, &instance.id, false)
                 .await
                 .unwrap();
+            let native = store.clone();
             let instance = tokio::task::spawn_blocking(move || {
-                let store = crate::session::Storage::new_unwatched("default").unwrap();
                 let generation = instance.lifecycle_generation;
-                instance
-                    .clear_reserved_restart_container(&store, generation, restart)
-                    .unwrap();
+                for _ in 0..recreates {
+                    let discard = crate::session::OldContainer::Discard;
+                    instance
+                        .clear_reserved_restart_container(&*native, generation, discard)
+                        .unwrap();
+                }
                 instance
             })
             .await

@@ -460,6 +460,7 @@ impl Instance {
 
     fn finish_container_reuse(
         &mut self,
+        store: &dyn SessionStore,
         container: &mut containers::DockerContainer,
         config: &crate::containers::ContainerConfig,
         command: &str,
@@ -480,6 +481,11 @@ impl Instance {
             self.refresh_container_id(container)?;
             if let Some(id) = recorded_id(self) {
                 self.record_sandbox_pin(container.pin(&id, self.sandbox_pin.as_ref(), None));
+                // The pin can name this engine by another address than a left one.
+                if let Err(error) = self.forget_left_container_here(store) {
+                    tracing::warn!(target: "containers.runtime", session = %self.id, error = %format_args!("{error:#}"),
+                        "could not check for a left sandbox container");
+                }
             }
         }
         self.reconcile_container_workdir(container);
@@ -611,14 +617,30 @@ impl Instance {
         }
     }
 
-    /// Whether the container of this name on the configured endpoint is one that an earlier start
-    /// left there, so not the one a restart replaces.
-    pub(super) fn returns_to_left_container(&self) -> bool {
-        !self.left_sandbox_pins.is_empty()
-            && containers::RuntimeExecutionSnapshot::capture(&containers::get_container_runtime())
-                .map_or(true, |now| {
-                    (self.left_sandbox_pins.iter()).any(|left| left.runtime.same_endpoint(&now))
-                })
+    /// Forgets the container that an earlier start left on the configured endpoint. Whether there
+    /// was one.
+    pub(super) fn forget_left_container_here(&mut self, store: &dyn SessionStore) -> Result<bool> {
+        if self.left_sandbox_pins.is_empty() {
+            return Ok(false);
+        }
+        let here =
+            containers::RuntimeExecutionSnapshot::capture(&containers::get_container_runtime())
+                .context(
+                    "AoE could not tell which container engine it is set to use, so it removed no \
+                     container. Check that the engine is running, then try again.",
+                )?;
+        let elsewhere = |left: &crate::session::SandboxPin| !left.runtime.same_endpoint(&here);
+        if self.left_sandbox_pins.iter().all(elsewhere) {
+            return Ok(false);
+        }
+        self.left_sandbox_pins.retain(elsewhere);
+        store.update(|rows, _| {
+            if let Some(row) = rows.iter_mut().find(|row| row.id == self.id) {
+                row.left_sandbox_pins.retain(elsewhere);
+            }
+            Ok(())
+        })?;
+        Ok(true)
     }
 
     /// What to tell the user while containers of this session are left on other endpoints.
@@ -645,7 +667,7 @@ impl Instance {
             "This session now runs in another sandbox container: {built}, which AoE no longer \
              uses. A container named {} may still be running there, and holds any files saved \
              outside the mounted folders. To go back to it, set AoE to use {again} again, then \
-             restart this session.",
+             restart this session. If you don't need it, remove it there.",
             DockerContainer::generate_name(&self.id),
         ))
     }
@@ -913,6 +935,7 @@ impl Instance {
             }
             if reused {
                 self.finish_container_reuse(
+                    store,
                     &mut container,
                     &config,
                     &command,
@@ -995,6 +1018,7 @@ impl Instance {
                     container.start()?;
                     container.ensure_up_over_aside()?;
                     self.finish_container_reuse(
+                        store,
                         &mut container,
                         &config,
                         &command,
