@@ -6257,7 +6257,6 @@ exit 0
     struct ProxyRespawnRun {
         replacement: bool,
         configs: Vec<SpawnConfig>,
-        stored: Option<SpawnConfig>,
         notices: Vec<String>,
     }
 
@@ -6376,10 +6375,6 @@ exit 0
             .await;
         let mut driver = recovery_test_drain(&sup, id);
         let replacement = driver.respawn(&lease, config, None).await.is_some();
-        let stored = match sup.workers.lock().await.get(id).map(|handle| &handle.kind) {
-            Some(WorkerKind::Runner { spawn_config }) => Some((**spawn_config).clone()),
-            _ => None,
-        };
         let notices = sink
             .frames
             .lock()
@@ -6398,7 +6393,6 @@ exit 0
         ProxyRespawnRun {
             replacement,
             configs,
-            stored,
             notices,
         }
     }

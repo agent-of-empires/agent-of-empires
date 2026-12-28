@@ -107,11 +107,6 @@ describe("applyEvent control state", () => {
       [prompt(), stopped("user_forced")],
       { turnActive: false, serverTurnActive: false, restartEpoch: 0 },
     ],
-    [
-      "force-end of an assigned turn retains its restart boundary",
-      [assigned, prompt(), stopped("user_forced")],
-      { turnActive: false, serverTurnActive: false, restartEpoch: 2 },
-    ],
     ["prompt_complete is not a worker stop", [prompt(), stopped("prompt_complete")], { workerStopped: false }],
     [
       "a spurious Stopped does not poison the next prompt",
@@ -400,6 +395,17 @@ const reduced = (turn_active: boolean): ReducedState => ({
 });
 
 describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
+  it("force-end after current Native readiness closes the turn and ends the restart", () => {
+    const ready = applyReducedState(emptyAcpState(), { ...reduced(true), connection_ready: true }, [], 2);
+    const restarting = { ...ready, restartInFlight: true };
+    expect(ev(restarting, 3, stopped("user_forced"))).toMatchObject({
+      turnActive: false,
+      serverTurnActive: false,
+      restartInFlight: false,
+      restartEpoch: restarting.restartEpoch + 1,
+    });
+  });
+
   it("authorizes only canonical Original nonces before Applied and revokes them on snapshot or disconnect", () => {
     const snapshot = { ...reduced(false), original_decision_nonces: ["original"] };
     const live = applyReducedState(emptyAcpState(), snapshot, [], 10);

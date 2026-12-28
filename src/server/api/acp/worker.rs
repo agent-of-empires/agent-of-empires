@@ -2769,7 +2769,6 @@ async fn switch_acp_provider_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::agent_policy::AgentPolicy;
     use crate::session::SessionStore as _;
     async fn durable_stop_state(row: crate::session::Instance) -> Arc<AppState> {
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
@@ -5856,7 +5855,7 @@ mod tests {
                             .next_event()
                             .await
                             .expect("Native stream is open");
-                        if matches!(event, Event::ThinkingStarted) {
+                        if matches!(event, crate::acp::state::Event::ThinkingStarted) {
                             break;
                         }
                     }
