@@ -2451,7 +2451,15 @@ function AppContent({
 
   const handleCloseFile = useCallback(() => {
     if (!confirmOpenFileEdits()) return;
-    // Back returns to the Files sheet the file was opened from, on its Files tab, whose row then takes focus.
+    sheetClosedFor.current = null;
+    setTreeFocusPath(null);
+    closeFile();
+  }, [closeFile]);
+
+  // Back, unlike closing its tab, returns to the Files sheet the file was opened from, on its Files tab, whose row
+  // then takes focus.
+  const handleBackFromFile = useCallback(() => {
+    if (!confirmOpenFileEdits()) return;
     if (selectedFile?.fromTree && sheetClosedFor.current === selectedTreePath) activateTab("right", "files");
     sheetClosedFor.current = null;
     setTreeFocusPath(selectedFile?.fromTree ? selectedTreePath : null);
@@ -3275,7 +3283,7 @@ function AppContent({
                         sessionId={activeSessionId}
                         filePath={selectedFilePath}
                         readOnly={viewerReadOnly}
-                        onBack={handleCloseFile}
+                        onBack={handleBackFromFile}
                       />
                     ) : (
                       <DiffFileViewer
@@ -3598,7 +3606,7 @@ function AppContent({
           diffFilesLoading={diffFilesLoading}
           onSelectFile={handleSelectFile}
           onOpenFileRef={handleOpenFileRef}
-          onCloseFile={handleCloseFile}
+          onCloseFile={handleBackFromFile}
           fileTree={fileTreeProps}
           onDiffRefresh={refreshDiffFiles}
           commentsEnabled={commentsEnabled}

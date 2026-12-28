@@ -1,5 +1,6 @@
 // Files pane project tree: drag and drop on desktop, long-press actions on a phone.
 
+import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
 import { openPanelsByDefault } from "./helpers/apiMocks";
@@ -49,7 +50,8 @@ test("dragging a file onto a folder moves it into that folder, and .git rows ref
   expect(await moved).toEqual({ from: "src/a.rs", to: "docs/a.rs" });
 });
 
-test("Back from a file opened in the desktop Files sheet reopens the sheet on its row", async ({ page }) => {
+/** At a desktop width whose right dock is a sheet over the main area, opens src/a.rs from the Files sheet. */
+async function openFromFilesSheet(page: Page) {
   await mockTerminalApis(page);
   await openPanelsByDefault(page);
   // Between the phone and inline widths the right dock is a sheet over the main area.
@@ -75,6 +77,11 @@ test("Back from a file opened in the desktop Files sheet reopens the sheet on it
   await page.getByTestId("pane-toggle-files").click();
   await page.getByRole("button", { name: "src", exact: true }).click();
   await page.getByRole("button", { name: "a.rs", exact: true }).click();
+  return listings;
+}
+
+test("Back from a file opened in the desktop Files sheet reopens the sheet on its row", async ({ page }) => {
+  const listings = await openFromFilesSheet(page);
   await expect(page.getByRole("button", { name: "a.rs", exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: /Back/ }).click();
 
@@ -119,4 +126,12 @@ test.describe("phone", () => {
     // The hold must not also open the file.
     await expect(page.getByRole("button", { name: /Back/ })).toHaveCount(0);
   });
+});
+
+test("closing a file from the Files sheet by its tab leaves the sheet closed", async ({ page }) => {
+  await openFromFilesSheet(page);
+  await page.getByTestId("main-view-tab-agent").click();
+  await page.getByRole("button", { name: "Close a.rs" }).click();
+  await expect(page.getByTestId("main-view-tabs")).toHaveCount(0);
+  await expect(page.getByTestId("right-dock-sheet-backdrop")).toHaveCount(0);
 });
