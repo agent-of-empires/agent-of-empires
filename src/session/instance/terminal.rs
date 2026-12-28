@@ -444,18 +444,20 @@ impl Instance {
         anyhow::ensure!(!only_if_running, refuse_start(session.name()));
         // Refuse before the reservation, which ends the launch of a starting worker.
         anyhow::ensure!(!self.agent_starting, crate::session::AgentStillStarting);
-        if self.keep_container {
-            let container = containers::DockerContainer::from_session_id(&self.id);
-            anyhow::ensure!(
-                !container.exists()?
-                    || container.is_running()?
-                        && container.agent_tool_matches(&self.container_agent_identity()?)?
-                            != Some(false),
-                crate::session::ContainerHeldByWorker
-            );
-        }
-        let generation =
-            self.acquire_lifecycle_reservation(store, LifecycleOperation::Launch, None)?;
+        let existing = containers::DockerContainer::from_session_id(&self.id);
+        let exists = existing.exists()?;
+        // A running container of this tool is only attached to, with no reservation: one
+        // would end a launch admitted after the caller looked for a worker.
+        let attach = exists
+            && existing.is_running()?
+            && existing.agent_tool_matches(&self.container_agent_identity()?)? != Some(false);
+        anyhow::ensure!(
+            !self.keep_container || !exists || attach,
+            crate::session::ContainerHeldByWorker
+        );
+        let generation = (!attach)
+            .then(|| self.acquire_lifecycle_reservation(store, LifecycleOperation::Launch, None))
+            .transpose()?;
         let result = (|| {
             let (container, _) = self.ensure_container_with_hook_in(
                 store,
@@ -483,13 +485,20 @@ impl Instance {
                         store.check_available()?;
                         instance.reconcile_from_store(store)?;
                         instance.ensure_startable()?;
-                        anyhow::ensure!(
-                            instance.lifecycle_reservation_is_owned(
-                                LifecycleOperation::Launch,
-                                generation
-                            ),
-                            LifecycleReservationError::Superseded
+                        // Attaching holds no reservation, so it refuses what entry refused.
+                        let unclaimed = generation.map_or_else(
+                            || {
+                                !matches!(instance.status, Status::Creating | Status::Deleting)
+                                    && !instance.has_fresh_lifecycle_reservation(Timestamp::now())
+                            },
+                            |generation| {
+                                instance.lifecycle_reservation_is_owned(
+                                    LifecycleOperation::Launch,
+                                    generation,
+                                )
+                            },
                         );
+                        anyhow::ensure!(unclaimed, LifecycleReservationError::Superseded);
                         result
                     },
                 ),
@@ -568,6 +577,13 @@ impl Instance {
                         .iter_mut()
                         .find(|row| row.id == self.id)
                         .ok_or(LifecycleReservationError::Superseded)?;
+                    let Some(generation) = generation else {
+                        // Written only while no other operation has taken the row.
+                        if row.lifecycle_generation == self.lifecycle_generation {
+                            row.sandbox_info = self.sandbox_info.clone();
+                        }
+                        return Ok(());
+                    };
                     anyhow::ensure!(
                         row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
                         LifecycleReservationError::Superseded
@@ -579,10 +595,15 @@ impl Instance {
                     );
                     Ok(())
                 })?;
-                self.lifecycle_reservation = None;
+                if generation.is_some() {
+                    self.lifecycle_reservation = None;
+                }
                 Ok(outcome)
             }
             Err(error) => {
+                let Some(generation) = generation else {
+                    return Err(error);
+                };
                 if let Err(release_error) = store.update(|rows, _| {
                     if let Some(row) = rows.iter_mut().find(|row| row.id == self.id) {
                         row.release_lifecycle_reservation_if_owned(

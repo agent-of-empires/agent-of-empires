@@ -2408,6 +2408,63 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
+    async fn a_container_terminal_keeps_a_launch_admitted_after_its_check() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let instance = construction_instance(&project);
+        let (state, store) = native(&instance).await;
+        let exclusion = LaunchExclusion::acquire(state.clone(), &instance.id, false)
+            .await
+            .unwrap();
+        let (sandbox, exclusion) =
+            ensure_container_for_session(store.clone(), instance.clone(), exclusion)
+                .await
+                .unwrap();
+        drop(exclusion);
+        let mut terminal = instance.clone();
+        terminal.sandbox_info = sandbox;
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let mut lease = None;
+            // The store a container terminal is opened on, which a launch does not pin.
+            let native =
+                NativeSessionStore::open(state.clone(), &instance.source_profile, None).unwrap();
+            // `admit` runs after the caller's look at the worker and before any reservation.
+            terminal
+                .start_container_terminal_with_hook_in(
+                    0,
+                    None,
+                    &native,
+                    false,
+                    |_| {
+                        lease = Some(handle.block_on(state.acp_supervisor.reserve_spawn(
+                            &instance.id,
+                            crate::acp::supervisor::ResumeKind::SpawnFirst,
+                            crate::process::worker_registry::ResumeAuthority::Automatic,
+                        ))?);
+                        Ok(())
+                    },
+                    Instance::mint_before_start_env,
+                )
+                .unwrap();
+            let launch = validate_launch(&*store, &instance);
+            terminal.kill_container_terminal().unwrap();
+            launch.expect("the admitted launch is still valid");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     async fn a_terminal_preflight_leaves_another_workers_container() {
         use crate::session::DestinationContainerDeferred;
         // (the worker is Running, else Starting; the pick changed)
