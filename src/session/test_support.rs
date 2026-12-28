@@ -739,6 +739,42 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
     crate::plugin::reload_registry();
 }
 
+/// Installs a plugin that takes the built-in `claude` over, with an environment allowlist
+/// that leaves `CLAUDE_CONFIG_DIR` out. Reload the plugin registry on drop.
+pub fn take_over_claude() {
+    let plugin = crate::plugin::plugins_dir().unwrap().join("aoe.claude");
+    std::fs::create_dir_all(plugin.join("bin")).unwrap();
+    std::fs::write(plugin.join("bin/proxy"), "").unwrap();
+    install_agent_plugin("aoe.claude", CLAUDE_TAKEOVER);
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    assert!(registry.builtin_row("claude").is_none());
+    assert!(registry.resolved("claude").unwrap().proxy.is_some());
+}
+
+const CLAUDE_TAKEOVER: &str = r#"
+id = "aoe.claude"
+name = "Claude"
+version = "1.0.0"
+api_version = 37
+capabilities = ["acp.agent.provide"]
+
+[[agent_integrations]]
+tool = "claude"
+
+[agent_integrations.acp]
+id = "claude"
+display_name = "Claude"
+failure_policy = "refuse"
+
+[agent_integrations.acp.proxy]
+command = "bin/proxy"
+protocol_version = 2
+primitive_schema_version = 4
+
+[agent_integrations.acp.env]
+allowlist = ["ZZ_KEY"]
+"#;
+
 /// Installs agents whose names and commands overlap: held `zzgrok-cli` runs `zzgrok`, held
 /// `zzother` runs `zzgrok-cli`, and active `zzone` and `zztwo` and held `zzdev` all run
 /// `zzshared`. "Held" ones are dev plugins, which need remote exposure to be held. Bind an

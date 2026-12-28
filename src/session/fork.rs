@@ -302,10 +302,11 @@ pub fn structured_fork_profile_compatible(
                   tool: &str,
                   agent_name: Option<&str>| {
         let cfg = resolve_config_with_repo_or_warn(profile, project);
-        let agent = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
-        let row = registry.launched_row(agent, &cfg.session)?;
+        let agent =
+            crate::acp::pick_acp_agent_name(&registry, &cfg.session, &cfg.acp, tool, agent_name);
+        let row = registry.launched_row(&agent, &cfg.session)?;
         let dir = crate::acp::supervisor::host_claude_config_dir(
-            &registry, &row.spec, &cfg, tool, agent, cwd,
+            &registry, &row.spec, &cfg, tool, &agent, cwd,
         );
         Some((row.id.clone(), dir))
     };
@@ -773,16 +774,6 @@ mod tests {
         );
     }
 
-    fn take_over_claude() {
-        let plugin = crate::plugin::plugins_dir().unwrap().join("aoe.claude");
-        std::fs::create_dir_all(plugin.join("bin")).unwrap();
-        std::fs::write(plugin.join("bin/proxy"), "").unwrap();
-        crate::session::test_support::install_agent_plugin("aoe.claude", CLAUDE_TAKEOVER);
-        let registry = crate::acp::AgentRegistry::with_defaults();
-        assert!(registry.builtin_row("claude").is_none());
-        assert!(registry.resolved("claude").unwrap().proxy.is_some());
-    }
-
     type ForkCase<'a> = (&'a str, &'a str, &'a str, ForkTarget<'a>, bool);
 
     fn assert_forks_from_profile_a(cases: &[ForkCase<'_>]) {
@@ -1034,7 +1025,7 @@ mod tests {
     fn a_taken_over_claude_forks_across_profiles_only_on_the_same_adapter() {
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let home = crate::session::test_support::isolate_app_dir();
-        take_over_claude();
+        crate::session::test_support::take_over_claude();
         let command = "session.agent_acp_cmd.claude = \"/x/acp.sh\"";
         let codex = "session.agent_detect_as.claude = \"codex\"";
         let b = side("b", "claude", None);
@@ -1049,35 +1040,19 @@ mod tests {
         let _daemon = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/x")]);
         let env = claude_dir_env;
         let default = env(&format!("{}/.claude", home.path().display()));
+        let alias = |dir: &str| {
+            format!(
+                "session.agent_detect_as.claude = \"claude-code\"\n\
+                 session.agent_config_dir.claude-code = \"{dir}\""
+            )
+        };
         let inherit = "session.inherit_host_environment = true";
         assert_forks_from_profile_a(&[
             ("daemon folder not forwarded", &env("/x"), "", b, false),
             ("default folder", &default, "", b, true),
             ("daemon folder inherited", &env("/x"), inherit, b, true),
+            ("folder of the mapped alias", "", &alias("/y"), b, false),
+            ("same alias folder", &env("/y"), &alias("/y"), b, true),
         ]);
     }
-
-    const CLAUDE_TAKEOVER: &str = r#"
-id = "aoe.claude"
-name = "Claude"
-version = "1.0.0"
-api_version = 37
-capabilities = ["acp.agent.provide"]
-
-[[agent_integrations]]
-tool = "claude"
-
-[agent_integrations.acp]
-id = "claude"
-display_name = "Claude"
-failure_policy = "refuse"
-
-[agent_integrations.acp.proxy]
-command = "bin/proxy"
-protocol_version = 2
-primitive_schema_version = 4
-
-[agent_integrations.acp.env]
-allowlist = ["ZZ_KEY"]
-"#;
 }

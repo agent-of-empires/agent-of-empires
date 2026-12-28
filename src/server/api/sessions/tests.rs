@@ -5159,11 +5159,23 @@ async fn create_forks_across_profiles_only_into_the_folder_the_child_will_use() 
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
     let [project, elsewhere] = [(); 2].map(|()| tempfile::tempdir().unwrap());
     let store = format!("{}/store", project.path().display());
-    for (profile, dir) in [("work", store.as_str()), ("test", "store")] {
+    let other = format!("{}/other", project.path().display());
+    for (profile, dir, alias_dir) in [
+        ("work", store.as_str(), None),
+        ("test", "store", None),
+        ("apart", store.as_str(), Some(&other)),
+        ("shared", other.as_str(), Some(&store)),
+    ] {
         // A profile's list replaces the global one, which puts the adapter on PATH.
         let mut environment = crate::session::config::Config::load().unwrap().environment;
         environment.push(format!("CLAUDE_CONFIG_DIR={dir}"));
-        let config = serde_json::from_value(serde_json::json!({ "environment": environment }));
+        let config = serde_json::from_value(serde_json::json!({
+            "environment": environment,
+            "session": alias_dir.map_or(serde_json::json!({}), |dir| serde_json::json!({
+                "agent_detect_as": { "claude": "claude-code" },
+                "agent_config_dir": { "claude-code": dir },
+            })),
+        }));
         crate::session::config::profile_config::save_profile_config(profile, &config.unwrap())
             .unwrap();
     }
@@ -5194,6 +5206,25 @@ async fn create_forks_across_profiles_only_into_the_folder_the_child_will_use() 
         request[field] = source.into();
         let (status, _, body) = post_create_raw(&state, request).await;
         assert_eq!(status, want, "{field}: {body}");
+        if want != StatusCode::CREATED {
+            assert_eq!(body["error"], "fork_unsupported", "{field}: {body}");
+        }
+    }
+
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    crate::session::test_support::take_over_claude();
+    for ((field, source), profile, want) in [
+        (from, "apart", StatusCode::BAD_REQUEST),
+        (id, "apart", StatusCode::CONFLICT),
+        (from, "shared", StatusCode::CREATED),
+        (id, "shared", StatusCode::CREATED),
+    ] {
+        let mut request = serde_json::json!({
+            "path": project.path(), "tool": "claude", "view": "structured", "profile": profile,
+        });
+        request[field] = source.into();
+        let (status, _, body) = post_create_raw(&state, request).await;
+        assert_eq!(status, want, "{field} into {profile}: {body}");
         if want != StatusCode::CREATED {
             assert_eq!(body["error"], "fork_unsupported", "{field}: {body}");
         }
