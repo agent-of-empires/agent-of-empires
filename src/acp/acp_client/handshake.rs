@@ -91,7 +91,7 @@ pub(super) async fn wait_for_handshake(
             );
             if let Some(child) = child {
                 let mut guard = child.lock().await;
-                let _ = guard.kill().await;
+                super::spawn::kill_agent(&mut guard).await;
             }
             let install_hint = crate::acp::install_hints::install_hint_for(install_binary)
                 .unwrap_or("install the connector for the configured agent and re-run");

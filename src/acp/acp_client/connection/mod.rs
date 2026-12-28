@@ -695,7 +695,7 @@ pub(super) async fn run_connection_task<W, R>(
                 "try_wait failed before kill: {e}"
             ),
         }
-        let _ = guard.kill().await;
+        super::spawn::kill_agent(&mut guard).await;
     }
 }
 
