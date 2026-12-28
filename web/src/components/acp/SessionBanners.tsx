@@ -473,10 +473,9 @@ export function StartupWaitLine({
             aria-describedby={cost ? costId : undefined}
             aria-busy={restartState === "retrying" && !retryingSelection}
             onClick={() => {
-              const revision = currentRevision.current;
-              if (revision === null) return;
+              if (establishmentRevision === null) return;
               setFreshError(null);
-              setConfirmation({ sessionId: currentSession.current, revision });
+              setConfirmation({ sessionId, revision: establishmentRevision });
             }}
           >
             {restartState === "retrying" && !retryingSelection && <Spinner />}
@@ -534,7 +533,7 @@ function StartupClock({
     const spin = setInterval(() => setFrame((f) => (f + 1) % RATTLES.breathe.frames.length), RATTLES.breathe.interval);
     return () => clearInterval(spin);
   }, [still]);
-  return children(seconds, still ? "⣿" : RATTLES.breathe.frames[frame]);
+  return children(seconds, still ? "⣿" : (RATTLES.breathe.frames[frame] ?? "⣿"));
 }
 
 function StartupFreshDialog({
