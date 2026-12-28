@@ -1668,8 +1668,8 @@ impl HomeView {
             }
         };
         let borders = layout.list_borders();
-        // The Suggested row and the Archived / Trash sections render in a pinned bottom
-        // shelf instead of scrolling with the list. They are a contiguous suffix of
+        // The Suggested row, the Archived / Trash sections and the Terminal row render in a
+        // pinned bottom shelf instead of scrolling with the list. They are a contiguous suffix of
         // `flat_items` starting at `list_len`, with a divider between; when that divider
         // shows it carries the sort indicator, so the bottom-border copy is suppressed.
         let shelf_start = self.shelf_start();
@@ -1751,14 +1751,14 @@ impl HomeView {
                 Line::from("or 'aoe add .'").style(Style::default().fg(theme.hint)),
             ];
             let para = Paragraph::new(empty_text).alignment(Alignment::Center);
-            let rows = (self.flat_items.len() as u16).min(inner.height);
+            let rows = (list_len as u16).min(inner.height);
             let below = Rect {
                 y: inner.y + rows,
                 height: inner.height - rows,
                 ..inner
             };
             frame.render_widget(para, below);
-            if rows == 0 {
+            if self.flat_items.is_empty() {
                 return;
             }
         }
