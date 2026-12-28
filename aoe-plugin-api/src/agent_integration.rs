@@ -897,8 +897,8 @@ pub enum AgentResumeDeclaration {
 #[serde(deny_unknown_fields)]
 pub struct AgentForkDeclaration {
     /// Launch arguments: flags, one `{parent}` and at most one `{child}`, each
-    /// as a flag's value. Without `{child}` the agent mints the child id, so the
-    /// host forks only where `capture` can read it.
+    /// as a flag's value. The host mints `{child}` under `capture.preassign`;
+    /// without `{child}` the agent mints the child id.
     pub args: String,
 }
 

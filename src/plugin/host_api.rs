@@ -821,8 +821,7 @@ const CAPTURE_EXISTS_API_VERSION: u32 = 75;
 /// Presence promotes the row's reserved binding so the conversation can be forked and
 /// resumed as known. Absence, for an id no report has confirmed that the launch the row last
 /// ran minted, once that launch has ended, makes the next launch start that id fresh instead
-/// of resuming it. A retained fork parent needs no preassignment, and takes absence from the
-/// last launch even if an earlier one minted the id. Both need the row's reserved
+/// of resuming it. Both need the row's reserved
 /// binding (reserved, or published by the sidecar) and the `launch_id` it last ran, and neither
 /// applies while a start is in progress; a report that does not fit is refused with
 /// `applied = false` and a reason.
@@ -867,8 +866,7 @@ fn session_capture_exists(
             "this plugin does not own session-id capture for the session's tool",
         ));
     };
-    let retained = retains_fork_parent(&instance);
-    if !retained && !declared.preassigns_in(instance.is_sandboxed()) {
+    if !declared.preassigns_in(instance.is_sandboxed()) {
         return Ok(json!({ "applied": false, "reason": "unbound" }));
     }
     // A start holds this lock while it reloads the row, before it reserves; a write now would
@@ -956,12 +954,9 @@ fn session_capture_exists(
             if live_pane || !matches!(row.status, Status::Stopped | Status::Error) {
                 return Ok(Some("active"));
             }
-            // Only an unconfirmed id the reporting launch minted can be absent, or a fork
-            // child that launch resumed.
+            // Only an unconfirmed id the reporting launch minted can be absent.
             if !row.minted_launch.as_ref().is_some_and(|minted| {
-                minted.session_id == sid
-                    && (retained || minted.launch_id == launch_id)
-                    && !minted.confirmed
+                minted.session_id == sid && minted.launch_id == launch_id && !minted.confirmed
             }) {
                 return Ok(Some("stale"));
             }

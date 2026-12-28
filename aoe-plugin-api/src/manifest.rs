@@ -3228,6 +3228,20 @@ impl PluginManifest {
                     ),
                 );
             }
+            // The worker reports forks, and from API 75 claude conversations, through
+            // `session.capture.*`.
+            let forks = integration
+                .launch
+                .as_ref()
+                .is_some_and(|launch| launch.fork.is_some());
+            check(
+                integration.session_id.is_none()
+                    || !(forks || (integration.tool == "claude" && self.api_version >= 75))
+                    || self.capabilities.iter().any(|c| c.as_str() == "session.write"),
+                format!(
+                    "agent_integrations[{i}]: session_id with launch.fork, or for claude from api_version 75, requires the session.write capability"
+                ),
+            );
             if let Some(launch) = integration.launch.as_ref() {
                 for (field, set) in [
                     ("session_name_flag", launch.session_name_flag.is_some()),
@@ -3263,6 +3277,23 @@ impl PluginManifest {
                         launch.capture.is_some(),
                         format!("agent_integrations[{i}].launch.fork requires launch.capture"),
                     );
+                    // A declared fork runs on the host only.
+                    check(
+                        launch.capture.as_ref().is_none_or(|capture| {
+                            capture.host == crate::agent_integration::AgentCaptureContext::PaneScoped
+                        }),
+                        format!(
+                            "agent_integrations[{i}].launch.fork requires launch.capture.host = \"pane_scoped\""
+                        ),
+                    );
+                    // AoE chooses a `{child}` id, so it mints it as for a fresh launch.
+                    check(
+                        !fork.args.contains("{child}")
+                            || launch.capture.as_ref().is_none_or(|capture| capture.preassign),
+                        format!(
+                            "agent_integrations[{i}].launch.fork.args with {{child}} requires launch.capture.preassign = true"
+                        ),
+                    );
                     // Only the capture worker can report a chosen child as never written.
                     // AoE reads a claude takeover's transcript itself.
                     check(
@@ -3271,25 +3302,6 @@ impl PluginManifest {
                             || integration.tool == "claude",
                         format!(
                             "agent_integrations[{i}].launch.fork.args with {{child}} requires session_id"
-                        ),
-                    );
-                    // The worker reports the child through `session.capture.*`.
-                    check(
-                        integration.session_id.is_none()
-                            || self.capabilities.iter().any(|c| c.as_str() == "session.write"),
-                        format!(
-                            "agent_integrations[{i}].launch.fork with session_id requires the session.write capability"
-                        ),
-                    );
-                    // The agent creates this child id, and a declared fork runs on the host only.
-                    check(
-                        fork.args.contains("{child}")
-                            || launch.capture.as_ref().is_none_or(|capture| {
-                                capture.host
-                                    == crate::agent_integration::AgentCaptureContext::PaneScoped
-                            }),
-                        format!(
-                            "agent_integrations[{i}].launch.fork.args without {{child}} requires launch.capture.host = \"pane_scoped\""
                         ),
                     );
                     check(

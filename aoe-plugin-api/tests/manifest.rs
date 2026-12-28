@@ -2463,31 +2463,39 @@ fn fork_requires_api_75_and_a_flag_only_template() {
         )
     };
     parse(75, &declaration("--fork {parent}"));
-    // `{child}` needs the worker that reports the child, which needs `session.write`.
+    let preassigned = |args: &str| {
+        declaration(args)
+            .replace(
+                "kind = \"flag\"\nflag = \"--resume\"",
+                "kind = \"flag_pair\"\nexisting = \"--resume\"\nnew_session = \"--session-id\"",
+            )
+            .replace(
+                "sandbox = \"unsupported\"",
+                "sandbox = \"unsupported\"\npreassign = true",
+            )
+    };
     let captured = |caps: &str, body: String| {
         format!(
             "capabilities = [{caps}]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"worker\"]\n\
              {body}[agent_integrations.session_id]\nmethod = \"example.session_id\"\n"
         )
     };
+    let worker = "\"runtime.worker\"";
     let granted = "\"runtime.worker\", \"session.write\"";
     let minting = "--resume {parent} --fork-session --session-id {child}";
     let takeover = |body: String| body.replace("\"example\"", "\"claude\"");
-    let unsupported = |args: &str| {
-        declaration(args).replace(
-            "host = \"pane_scoped\"\nsandbox = \"unsupported\"",
-            "host = \"unsupported\"\nsandbox = \"pane_scoped\"",
-        )
-    };
-    parse(75, &captured(granted, declaration(minting)));
-    parse(75, &captured(granted, unsupported(minting)));
-    parse(75, &takeover(declaration(minting)));
+    parse(75, &captured(granted, preassigned(minting)));
+    parse(75, &takeover(preassigned(minting)));
+    let bare =
+        takeover("[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n".into());
+    parse(74, &captured(worker, bare.clone()));
     for body in [
         declaration("--fork {parent}"),
-        declaration(minting),
-        takeover(declaration(minting)),
+        preassigned(minting),
+        takeover(preassigned(minting)),
+        bare,
     ] {
-        let errors = invalid(75, &captured("\"runtime.worker\"", body));
+        let errors = invalid(75, &captured(worker, body));
         assert!(
             errors
                 .iter()
@@ -2495,13 +2503,28 @@ fn fork_requires_api_75_and_a_flag_only_template() {
             "{errors:?}"
         );
     }
-    let errors = invalid(75, &unsupported("--fork {parent}"));
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("without {child} requires")),
-        "{errors:?}"
-    );
+    for body in [declaration(minting), takeover(declaration(minting))] {
+        let errors = invalid(75, &captured(granted, body));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("capture.preassign = true")),
+            "{errors:?}"
+        );
+    }
+    for args in ["--fork {parent}", minting] {
+        let unsupported = preassigned(args).replace(
+            "host = \"pane_scoped\"\nsandbox = \"unsupported\"",
+            "host = \"unsupported\"\nsandbox = \"pane_scoped\"",
+        );
+        let errors = invalid(75, &captured(granted, unsupported));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("fork requires launch.capture.host")),
+            "{args}: {errors:?}"
+        );
+    }
     let long = format!("--{} {{parent}}", "a".repeat(130));
     for (version, args, want) in [
         (74, "--fork {parent}", "fork requires api_version >= 75"),

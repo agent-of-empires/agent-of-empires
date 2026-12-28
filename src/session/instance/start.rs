@@ -1881,6 +1881,7 @@ new_session = "--as-new"
 backend = "extension_sidecar"
 host = "pane_scoped"
 sandbox = "unsupported"
+preassign = true
 "#,
         );
         seed_reserved(tmp.path(), "fork-helper", crate::session::Status::Stopped);
@@ -1987,21 +1988,26 @@ sandbox = "unsupported"
         assert_eq!(load().active_execution.unwrap().launch_id, second);
         reserve(false);
 
-        // A restart before any report resumes the child, whose absence still forks again.
+        // A restart before any report resumes the child, so no absence can be reported for it.
         let (command, resumed) = launch();
         assert!(
             command.contains("--from minted") && !command.contains("--branch"),
             "{command}"
         );
-        assert_eq!(report(&state, &id, &resumed, false).unwrap(), applied);
-        let (command, third) = launch();
-        assert!(command.contains(fork), "{command}");
+        let stale = serde_json::json!({ "applied": false, "reason": "stale" });
+        assert_eq!(report(&state, &id, &second, false).unwrap(), stale);
+        assert_eq!(report(&state, &id, &resumed, false).unwrap(), stale);
+        let (command, latest) = launch();
+        assert!(
+            command.contains("--from minted") && !command.contains("--branch"),
+            "{command}"
+        );
 
-        assert_eq!(set_capture(&state, &id, &third).unwrap(), applied);
+        assert_eq!(set_capture(&state, &id, &latest).unwrap(), applied);
         assert!(load().agent_session_binding.unwrap().is_known());
         assert_eq!(recorded_parent().as_deref(), Some("source"));
 
-        assert_eq!(report(&state, &id, &third, true).unwrap(), applied);
+        assert_eq!(report(&state, &id, &latest, true).unwrap(), applied);
         let (command, _) = launch();
         assert!(
             command.contains("--from minted") && !command.contains("--branch"),
@@ -2256,7 +2262,10 @@ sandbox = "unsupported"
         let manifest = std::fs::read_to_string(path).unwrap();
         crate::plugin::host_api::tests::install_plugin_manifest(
             "aoe.capture",
-            &manifest.replace(", \"session.write\"", ""),
+            // API 75 refuses this manifest; older ones still load.
+            &manifest
+                .replace(", \"session.write\"", "")
+                .replace("api_version = 75", "api_version = 74"),
         );
 
         let mut prepared = inst
