@@ -126,8 +126,6 @@ pub enum LiveServerMessage {
         #[cfg_attr(debug_assertions, ts(optional))]
         owner: Option<LiveOwnerKind>,
     },
-    #[serde(rename = "released")]
-    Released,
     /// The Daemon could not confirm delivery of all bytes in an input frame.
     #[serde(rename = "input_unconfirmed")]
     InputUnconfirmed,
@@ -173,8 +171,6 @@ pub enum LiveClientMessage {
     /// Take over from a live holder.
     #[serde(rename = "claim")]
     Claim,
-    #[serde(rename = "release")]
-    Release,
     /// `deflate` switches frames to the compressed binary stream; `patch`
     /// enables row patches.
     #[serde(rename = "caps")]
@@ -351,10 +347,6 @@ mod tests {
             (
                 LiveClientMessage::Claim,
                 serde_json::json!({"type": "claim"}),
-            ),
-            (
-                LiveClientMessage::Release,
-                serde_json::json!({"type": "release"}),
             ),
             (
                 LiveClientMessage::Caps {

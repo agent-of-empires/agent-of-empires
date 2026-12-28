@@ -13,11 +13,6 @@ export type { LiveCursor, LivePane0 as LivePaneRect } from "../lib/generated/liv
 
 const encodeControl = (message: LiveClientMessage) => JSON.stringify(message);
 
-function requestControl(ws: WebSocket, resize: { cols: number; rows: number } | null, takeOver = false) {
-  ws.send(encodeControl({ type: takeOver ? "claim" : "claim_if_vacant" }));
-  if (resize) ws.send(encodeControl({ type: "resize", ...resize }));
-}
-
 // Mirrors CLOSE_CODE_PTY_DEAD in src/server/pane.rs.
 const CLOSE_CODE_PTY_DEAD = 4001;
 const MAX_PENDING_INPUT_BYTES = 64 * 1024;
@@ -54,6 +49,7 @@ export interface LiveTerminalState {
   /** Which kind of window holds control, when this socket isn't the owner and the Daemon says (#5543). */
   ownerKind: LiveOwnerKind | null;
   transport: "grid" | "snapshot" | null;
+  launchAtDial?: string;
   agentLaunchAt?: string;
   /** Why the server is on the snapshot fallback, when it said. */
   transportReason: "pipe_owned" | null;
@@ -95,14 +91,16 @@ export function useLiveTerminal(
   /** The server confirmed this socket's grid transport, so it holds the pane pipe. */
   onGridTransport?: () => void,
   onInputFailure?: (reason: InputFailure) => void,
-  agent?: { errorHeld: boolean; starting: boolean; launchUnconfirmed?: boolean; launchAt?: string },
+  agent?: { errorHeld: boolean; starting: boolean; launchAt?: string },
 ) {
-  const handleClipboard = useEffectEvent((text: string) => onClipboard?.(text));
+  const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
+  const handleClipboard = useEffectEvent((text: string, launchAt?: string) => {
+    if (readOnly || agent?.errorHeld || !text) return;
+    if (agent?.launchAt === state.launchAtDial || agent?.launchAt === launchAt) onClipboard?.(text);
+  });
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
   const handleInputFailure = useEffectEvent((reason: InputFailure) => onInputFailure?.(reason));
   const wsRef = useRef<WebSocket | null>(null);
-  const agentRef = useRef(agent);
-  const releasedRef = useRef(false);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
@@ -122,7 +120,6 @@ export function useLiveTerminal(
   const firstSocketRef = useRef<WebSocket | null>(null);
   // Hold input until the server confirms this connection owns the pane.
   const ownerKnownRef = useRef(false);
-  const pendingReleasesRef = useRef(0);
   const claimAfterResizeRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pendingClaimRef = useRef<(() => void) | null>(null);
   const cancelDeferredClaim = useCallback(() => {
@@ -130,39 +127,25 @@ export function useLiveTerminal(
     claimAfterResizeRef.current = undefined;
     pendingClaimRef.current = null;
   }, []);
-  const errorHeld = agent?.errorHeld ?? false;
-  const readOnlyRef = useRef(readOnly || errorHeld);
-  const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
-  const { connected, transport, agentLaunchAt } = state;
-  const observing = connected || state.reconnecting || state.paneDead;
-  const sessionId = errorHeld && !observing ? null : targetId;
-
+  const sessionId = agent?.errorHeld && !state.paneDead ? null : targetId;
+  const agentRef = useRef(agent);
+  const readOnlyRef = useRef(readOnly);
   useLayoutEffect(() => {
     agentRef.current = agent;
-    const ws = wsRef.current;
-    if (connected && agent && ws?.readyState === WebSocket.OPEN) {
-      const launchMatches = !agent.launchUnconfirmed && transport && agentLaunchAt === agent.launchAt;
-      if (errorHeld && !releasedRef.current) {
-        releasedRef.current = true;
-        ownerKnownRef.current = true;
-        setState((prev) => ({ ...prev, isOwner: false, ownerKnown: true, ownerKind: null }));
-        if (!readOnly) {
-          pendingReleasesRef.current++;
-          ws.send(encodeControl({ type: "release" }));
-        }
-      } else if (releasedRef.current && !errorHeld && !agent.starting && launchMatches) {
-        releasedRef.current = false;
-        if (!readOnly) requestControl(ws, desiredRef.current.resize);
-      }
-    }
-    readOnlyRef.current = readOnly || errorHeld;
+    const listed = agent?.launchAt;
+    const replaced =
+      state.connected &&
+      listed &&
+      listed !== state.launchAtDial &&
+      (!state.transport || listed !== state.agentLaunchAt);
+    readOnlyRef.current = readOnly || !!agent?.errorHeld || !!replaced;
     if (readOnlyRef.current) {
       pendingInputRef.current = [];
       desiredRef.current.resize = null;
       claimOnOpenRef.current = false;
       cancelDeferredClaim();
     }
-  }, [agent, errorHeld, readOnly, connected, transport, agentLaunchAt, cancelDeferredClaim, setState]);
+  }, [readOnly, agent, state.connected, state.launchAtDial, state.transport, state.agentLaunchAt, cancelDeferredClaim]);
 
   const sendIfOpen = useCallback((data: string | ArrayBufferView<ArrayBuffer>) => {
     const ws = wsRef.current;
@@ -171,7 +154,7 @@ export function useLiveTerminal(
 
   const sendMutationIfOpen = useCallback(
     (data: string | ArrayBufferView<ArrayBuffer>) => {
-      if (!readOnlyRef.current && !releasedRef.current) sendIfOpen(data);
+      if (!readOnlyRef.current) sendIfOpen(data);
     },
     [sendIfOpen],
   );
@@ -289,6 +272,7 @@ export function useLiveTerminal(
       setState((prev) => ({
         ...prev,
         connectionId: prev.connectionId + 1,
+        launchAtDial: agentRef.current?.launchAt,
         isOwner: false,
         ownerKnown: false,
         ownerKind: null,
@@ -311,9 +295,6 @@ export function useLiveTerminal(
       ws.binaryType = "arraybuffer";
       firstSocketRef.current ??= ws;
       wsRef.current = ws;
-      pendingReleasesRef.current = 0;
-      releasedRef.current = false;
-      const launchAtDial = agentRef.current?.launchAt;
 
       const flushPendingInput = () => {
         if (readOnlyRef.current || wsRef.current !== ws || !ownerKnownRef.current || ws.readyState !== WebSocket.OPEN)
@@ -339,8 +320,9 @@ export function useLiveTerminal(
         }));
         const desired = desiredRef.current;
         if (!readOnlyRef.current) {
-          requestControl(ws, desired.resize, claimOnOpenRef.current);
+          ws.send(encodeControl({ type: claimOnOpenRef.current ? "claim" : "claim_if_vacant" }));
           claimOnOpenRef.current = false;
+          if (desired.resize) ws.send(encodeControl({ type: "resize", ...desired.resize }));
         }
         if (desired.window != null) {
           ws.send(encodeControl({ type: "window", lines: desired.window }));
@@ -360,12 +342,7 @@ export function useLiveTerminal(
         } catch {
           return;
         }
-        if (msg.type === "released") {
-          pendingReleasesRef.current--;
-          return;
-        }
         if (msg.type === "size_owner") {
-          if (pendingReleasesRef.current > 0 || releasedRef.current || agentRef.current?.errorHeld) return;
           const owner = msg.is_owner;
           const ownerKind = owner ? null : ownerKindOf(msg);
           ownerKnownRef.current = true;
@@ -397,10 +374,7 @@ export function useLiveTerminal(
           return;
         }
         if (msg.type === "clipboard") {
-          if (readOnlyRef.current || releasedRef.current || msg.text.length === 0) return;
-          const listed = agentRef.current?.launchAt;
-          if (listed !== launchAtDial && listed !== msg.agent_launch_at) return;
-          handleClipboard(msg.text);
+          handleClipboard(msg.text, msg.agent_launch_at);
           return;
         }
         if (msg.type !== "frame" && msg.type !== "patch") return;
@@ -660,7 +634,7 @@ export function useLiveTerminal(
    *  that reports nothing within `deadlineMs` claims with the grid it last reported. */
   const claimAfterResize = useCallback(
     (deadlineMs: number) => {
-      if (readOnlyRef.current || releasedRef.current) return;
+      if (readOnlyRef.current) return;
       clearTimeout(claimAfterResizeRef.current);
       claimAfterResizeRef.current = setTimeout(claim, deadlineMs);
       pendingClaimRef.current = claim;
@@ -700,11 +674,11 @@ export function useLiveTerminal(
       const prev = desiredRef.current.resize;
       if (!prev || prev.cols !== cols || prev.rows !== rows) {
         desiredRef.current.resize = { cols, rows };
-        sendMutationIfOpen(encodeControl({ type: "resize", cols, rows }));
+        sendIfOpen(encodeControl({ type: "resize", cols, rows }));
       }
       pendingClaimRef.current?.();
     },
-    [sendMutationIfOpen],
+    [sendIfOpen],
   );
 
   const setWindow = useCallback((lines: number) => setWindowInternal(lines), [setWindowInternal]);

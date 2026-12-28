@@ -96,14 +96,13 @@ const outranks = (held: PushedStatus, observed: RuntimeCursor) =>
 const laterIdle = (row: string | null | undefined, pushed: string) =>
   row && Date.parse(row) > Date.parse(pushed) ? row : pushed;
 
-function withStatusOnly(row: SessionResponse, status: SessionResponse["status"], lastIdleAt?: string): SessionResponse {
-  const next = { ...row, status, launchUnconfirmed: true };
-  if (lastIdleAt) next.last_idle_at = laterIdle(row.last_idle_at, lastIdleAt);
-  return next;
-}
+const applyHeld = (row: SessionResponse, held: PushedStatus): SessionResponse =>
+  held.lastIdleAt
+    ? { ...row, status: held.status, last_idle_at: laterIdle(row.last_idle_at, held.lastIdleAt) }
+    : { ...row, status: held.status };
 
 function withPushedStatus(row: SessionResponse, observed: RuntimeCursor, held: PushedStatus | undefined) {
-  return held && outranks(held, observed) ? withStatusOnly(row, held.status, held.lastIdleAt) : row;
+  return held && outranks(held, observed) ? applyHeld(row, held) : row;
 }
 
 export function useSessions() {
@@ -613,20 +612,14 @@ export function useSessions() {
         if (prev.epoch !== cursor.epoch) return prev;
         const observed = prev.observedById[id];
         if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
-        return {
-          ...prev,
-          sessions: prev.sessions.map((s) => (s.id === id ? withStatusOnly(s, status, lastIdleAt) : s)),
-        };
+        return { ...prev, sessions: prev.sessions.map((s) => (s.id === id ? applyHeld(s, pushed) : s)) };
       });
     },
     [],
   );
 
   const setSessionStatus = useCallback((id: string, status: SessionResponse["status"]) => {
-    setState((prev) => ({
-      ...prev,
-      sessions: prev.sessions.map((s) => (s.id === id ? withStatusOnly(s, status) : s)),
-    }));
+    setState((prev) => ({ ...prev, sessions: prev.sessions.map((s) => (s.id === id ? { ...s, status } : s)) }));
   }, []);
 
   const clearDeletingStatus = useCallback((selected: SessionResponse[]) => {
@@ -645,7 +638,7 @@ export function useSessions() {
           row.trash_lifecycle_id === original.trash_lifecycle_id
         ) {
           sessions ??= previous.sessions.slice();
-          sessions[index] = { ...row, status: original.status, launchUnconfirmed: original.launchUnconfirmed };
+          sessions[index] = { ...row, status: original.status };
         }
       }
       return sessions ? { ...previous, sessions } : previous;
@@ -653,13 +646,12 @@ export function useSessions() {
   }, []);
 
   const applySession = useCallback((session: SessionResponse) => {
-    const unversioned = { ...session, launchUnconfirmed: true };
     setState((prev) => {
       const observedById = { ...prev.observedById };
       delete observedById[session.id];
       return {
         ...prev,
-        sessions: prev.sessions.map((s) => (s.id === session.id ? mergeSession(unversioned, s) : s)),
+        sessions: prev.sessions.map((s) => (s.id === session.id ? mergeSession(session, s) : s)),
         observedById,
       };
     });
@@ -670,12 +662,11 @@ export function useSessions() {
       const floor = floorGet.current;
       if (abandonedEpochs.current.has(cursor.epoch) || (floor && floor.epoch !== cursor.epoch)) return;
       if (!floor || cursor.revision > floor.revision) floorGet.current = cursor;
-      const previouslySeen = seenRef.current.get(session.id);
       noteSeen(session.id, cursor);
       const absentSince = absentRef.current.get(session.id);
       if (absentSince && cursor.revision >= absentSince.revision) absentRef.current.delete(session.id);
       setState((prev) => {
-        const observed = prev.observedById[session.id] ?? previouslySeen;
+        const observed = prev.observedById[session.id];
         if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
         // A mutation response cannot resurrect an id absent from the canonical list.
         if (!prev.sessions.some((s) => s.id === session.id)) return prev;

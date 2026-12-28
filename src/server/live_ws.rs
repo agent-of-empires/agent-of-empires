@@ -50,8 +50,6 @@
 //!     non-owner at fast cadence auto-reclaims the lock (claim, never
 //!     steal) once the holder releases it, so ownership returns without
 //!     another `claim`.
-//!   `{"type":"released"}` acknowledges processing `release` on this socket.
-//!     Ignore `size_owner` replies before it. A new claim still has to win.
 //!   `{"type":"transport","grid":bool,"reason"?:"pipe_owned","agent_launch_at"?:string}`
 //!     accompanies the first frame and each transport change. `agent_launch_at`
 //!     matches the session list's launch time at pane binding, when known.
@@ -76,8 +74,6 @@
 //!     `window-size latest` restored) when the owner disconnects.
 //!   `{"type":"claim"}`: explicit take-over from a non-owner; steals the
 //!     lock even from a live holder and sizes the window to this client.
-//!   `{"type":"release"}` gives up control and forgets the requested grid
-//!     while the socket continues to observe the pane.
 //!   `{"type":"window","lines":N}`: total capture window (history +
 //!     screen). Clamped to [screen rows, MAX_WINDOW_LINES].
 //!   `{"type":"cadence","fast":bool}`: capture cadence. Fast while the
@@ -356,7 +352,6 @@ struct LiveSettings {
     /// dimensions feed the drift re-assert below.
     screen_rows: AtomicU64,
     screen_cols: AtomicU64,
-    lease: tokio::sync::Mutex<()>,
     /// True while this connection holds the cross-process size-owner lock.
     /// Only the owner resizes the tmux window and accepts input; the capture
     /// loop flips this false when the lock is lost to another client.
@@ -388,7 +383,6 @@ impl LiveSettings {
             fast: AtomicBool::new(true),
             screen_rows: AtomicU64::new(0),
             screen_cols: AtomicU64::new(0),
-            lease: tokio::sync::Mutex::new(()),
             is_owner: AtomicBool::new(false),
             deflate: AtomicBool::new(false),
             patch: AtomicBool::new(false),
@@ -513,16 +507,6 @@ impl LiveSizing {
         } else {
             session.release_size_owner(owner);
         }
-    }
-
-    async fn release_control(self: &Arc<Self>, name: &str, owner: &str) {
-        let sizing = self.clone();
-        let name = name.to_owned();
-        let owner = owner.to_owned();
-        let _ = tokio::task::spawn_blocking(move || {
-            sizing.release(&crate::tmux::Session::from_name(&name), &owner);
-        })
-        .await;
     }
 }
 
@@ -696,20 +680,6 @@ async fn send_size_owner(
     *sent = Some(holder_kind(is_owner, holder.as_deref(), own_id));
     let json = size_owner_json(is_owner, holder.as_deref(), own_id);
     let _ = tx.send(Message::Text(json.into())).await;
-}
-
-async fn heartbeat(
-    tx: &tokio::sync::mpsc::Sender<Message>,
-    settings: &LiveSettings,
-    tmux_name: &str,
-    own_id: &str,
-    refresh: impl std::future::Future<Output = bool>,
-) {
-    let _lease = settings.lease.lock().await;
-    if settings.is_owner.load(Ordering::Relaxed) && !refresh.await {
-        settings.is_owner.store(false, Ordering::Relaxed);
-        send_size_owner(tx, settings, tmux_name, false, own_id).await;
-    }
 }
 
 /// Tells a non-owner when the kind of window holding the lock changes, such as the TUI
@@ -1644,7 +1614,6 @@ async fn handle_live_ws_inner(
                 && capture_settings.grid_rearm_pending()
                 && last_grid_rearm.elapsed() >= GRID_REARM_RETRY
             {
-                let _lease = capture_settings.lease.lock().await;
                 let name = capture_tmux.clone();
                 let who = capture_owner.clone();
                 #[cfg(test)]
@@ -2050,21 +2019,22 @@ async fn handle_live_ws_inner(
                         last_heartbeat = std::time::Instant::now();
                         let name = capture_tmux.clone();
                         let who = capture_owner.clone();
-                        let refresh = async {
-                            tokio::task::spawn_blocking(move || {
-                                crate::tmux::Session::from_name(&name).refresh_size_owner(&who)
-                            })
-                            .await
-                            .unwrap_or(false)
-                        };
-                        heartbeat(
-                            &capture_tx,
-                            &capture_settings,
-                            &capture_tmux,
-                            &capture_owner,
-                            refresh,
-                        )
-                        .await;
+                        let still_owner = tokio::task::spawn_blocking(move || {
+                            crate::tmux::Session::from_name(&name).refresh_size_owner(&who)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if !still_owner {
+                            capture_settings.is_owner.store(false, Ordering::Relaxed);
+                            send_size_owner(
+                                &capture_tx,
+                                &capture_settings,
+                                &capture_tmux,
+                                false,
+                                &capture_owner,
+                            )
+                            .await;
+                        }
                     }
                     // Auto-reclaim.
                     else if !read_only
@@ -2072,7 +2042,6 @@ async fn handle_live_ws_inner(
                         && capture_settings.fast.load(Ordering::Relaxed)
                         && last_reclaim.elapsed() >= SIZE_OWNER_HEARTBEAT
                     {
-                        let _lease = capture_settings.lease.lock().await;
                         let cols = capture_settings.screen_cols.load(Ordering::Relaxed) as u16;
                         let rows = capture_settings.screen_rows.load(Ordering::Relaxed) as u16;
                         if cols > 0 && rows > 0 {
@@ -2140,16 +2109,14 @@ async fn handle_live_ws_inner(
                         )
                         .await;
                     }
-                    if !read_only {
-                        if let (Some(c), Ok(_lease)) =
-                            (cursor.as_ref(), capture_settings.lease.try_lock())
-                        {
+                    // Only the owner drives the window size.
+                    if !read_only && capture_settings.is_owner.load(Ordering::Relaxed) {
+                        if let Some(c) = cursor.as_ref() {
                             let want_cols =
                                 capture_settings.screen_cols.load(Ordering::Relaxed) as u16;
                             let want_rows =
                                 capture_settings.screen_rows.load(Ordering::Relaxed) as u16;
-                            let drifted = capture_settings.is_owner.load(Ordering::Relaxed)
-                                && want_cols > 0
+                            let drifted = want_cols > 0
                                 && want_rows > 0
                                 && c.pane_width > 0
                                 && (c.pane_width != want_cols || c.pane_height != want_rows);
@@ -2604,7 +2571,6 @@ async fn handle_live_ws_inner(
                                 if cols == 0 || rows == 0 {
                                     continue;
                                 }
-                                let _lease = settings.lease.lock().await;
                                 settings.screen_rows.store(rows as u64, Ordering::Relaxed);
                                 settings.screen_cols.store(cols as u64, Ordering::Relaxed);
                                 // Never let the capture window clip the screen.
@@ -2667,20 +2633,7 @@ async fn handle_live_ws_inner(
                                     nudge.notify_one();
                                 }
                             }
-                            LiveClientMessage::Release => {
-                                if read_only {
-                                    continue;
-                                }
-                                let _lease = settings.lease.lock().await;
-                                settings.screen_rows.store(0, Ordering::Relaxed);
-                                settings.screen_cols.store(0, Ordering::Relaxed);
-                                settings.is_owner.store(false, Ordering::Relaxed);
-                                sizing.release_control(&tmux_name, &owner_id).await;
-                                let json = live_json(&LiveServerMessage::Released);
-                                let _ = out_tx.send(Message::Text(json.into())).await;
-                            }
                             LiveClientMessage::ClaimIfVacant => {
-                                let _lease = settings.lease.lock().await;
                                 if read_only {
                                     send_size_owner(&out_tx, &settings, &tmux_name, false, &owner_id).await;
                                     continue;
@@ -2705,7 +2658,6 @@ async fn handle_live_ws_inner(
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Claim => {
-                                let _lease = settings.lease.lock().await;
                                 if read_only {
                                     send_size_owner(&out_tx, &settings, &tmux_name, false, &owner_id).await;
                                     continue;
@@ -2828,7 +2780,16 @@ async fn handle_live_ws_inner(
         wake.stop().await;
     }
 
-    sizing.release_control(&tmux_name, &owner_id).await;
+    // Release only this viewer's size lease. The last owner restores
+    // window-size latest; another viewer's lease remains untouched.
+    {
+        let name = tmux_name.clone();
+        let who = owner_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            sizing.release(&crate::tmux::Session::from_name(&name), &who);
+        })
+        .await;
+    }
     debug!(target: "terminal.ws", tmux = %tmux_name, kind = "live", "live ws closed");
 }
 
@@ -3165,30 +3126,6 @@ mod tests {
             capture_remains_dirty(&captured, Some(&observer)),
             Wake::Timeout,
         ));
-    }
-
-    #[tokio::test]
-    async fn a_delayed_heartbeat_cannot_demote_a_reacquired_lease() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let settings = LiveSettings::new();
-        settings.is_owner.store(true, Ordering::Relaxed);
-        let (tx, mut replies) = tokio::sync::mpsc::channel(2);
-        let check = heartbeat(&tx, &settings, "gone", "live-1", async {
-            tokio::task::yield_now().await;
-            false
-        });
-        let recover = async {
-            let _lease = settings.lease.lock().await;
-            settings.is_owner.store(true, Ordering::Relaxed);
-            send_size_owner(&tx, &settings, "gone", true, "live-1").await;
-        };
-        tokio::join!(biased; check, recover);
-        assert!(settings.is_owner.load(Ordering::Relaxed));
-        for expected in [false, true] {
-            let reply = replies.try_recv().unwrap().into_text().unwrap();
-            let message: serde_json::Value = serde_json::from_str(&reply).unwrap();
-            assert_eq!(message["is_owner"], expected);
-        }
     }
 
     #[test]
@@ -5073,7 +5010,13 @@ mod tests {
             Ok(())
         };
         let other_window = format!("={}:7", pane.name());
-        command(&["split-window", "-d", "-t", &original, "exec cat"])?;
+        command(&[
+            "split-window",
+            "-d",
+            "-t",
+            &original,
+            "printf 'WRONG_WINDOW\\n'; exec cat",
+        ])?;
         command(&["new-window", "-d", "-t", &other_window, "exec cat"])?;
         command(&["join-pane", "-d", "-s", &original, "-t", &other_window])?;
         assert_ne!(
@@ -5093,7 +5036,6 @@ mod tests {
             Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
         };
         let first = format!("={}:^", pane.name());
-        command(&["send-keys", "-t", &first, "WRONG_WINDOW", "Enter"])?;
         let before = observation(&first, "#{window_width}")?;
         assert_ne!(before, "73");
         ws_send(
@@ -5163,16 +5105,6 @@ mod tests {
                     &[r#"{"type":"claim_if_vacant"}"#],
                     timeout,
                 )
-                .await;
-                use tokio_tungstenite::tungstenite::Message as Ws;
-                ws_send(owner, Ws::Text(r#"{"type":"release"}"#.into())).await;
-                until(owner, timeout, "owner released control", |v| {
-                    v["type"] == "released"
-                })
-                .await;
-                until(viewer, timeout, "viewer took control", |v| {
-                    v["type"] == "size_owner" && v["is_owner"] == true
-                })
                 .await;
             },
         ));

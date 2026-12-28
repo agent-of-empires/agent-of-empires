@@ -43,7 +43,7 @@ describe("useSessions / pushed status", () => {
     expect(seen).toHaveBeenCalledTimes(changed);
   });
 
-  it("keeps a pushed Idle stamp provisional until a list read covers it", async () => {
+  it("ranks a pushed Idle move by the Daemon's stamp, through a delayed older list read", async () => {
     // Far from the browser clock, which the push must not use.
     const idleAt = "2000-01-01T12:00:00Z";
     const { result, resolvers, row, envelope } = mountWithReads();
@@ -51,16 +51,13 @@ describe("useSessions / pushed status", () => {
     act(() => result.current.refresh());
     act(() => result.current.applyPushedStatus("a", "Idle", cursor(2n), idleAt));
     const a = () => result.current.sessions.find((s) => s.id === "a");
-    expect(a()).toMatchObject({ status: "Idle", last_idle_at: idleAt, launchUnconfirmed: true });
+    expect(a()).toMatchObject({ status: "Idle", last_idle_at: idleAt });
     await act(async () => resolvers[1]!(envelope([row("a", "Running")], 1n)));
-    expect(a()).toMatchObject({ status: "Idle", last_idle_at: idleAt, launchUnconfirmed: true });
+    expect(a()).toMatchObject({ status: "Idle", last_idle_at: idleAt });
     // A read that covers the push takes over with the same stamp.
     act(() => result.current.refresh());
     await act(async () => resolvers[2]!(envelope([{ ...row("a", "Idle"), last_idle_at: idleAt }], 2n)));
     expect(a()).toMatchObject({ status: "Idle", last_idle_at: idleAt });
-    expect(a()?.launchUnconfirmed).toBeFalsy();
-    act(() => result.current.setSessionStatus("a", "Stopped"));
-    expect(a()).toMatchObject({ status: "Stopped", launchUnconfirmed: true });
   });
 
   it("keeps a later Idle stamp a mutation installed over a delayed frame's earlier one", async () => {

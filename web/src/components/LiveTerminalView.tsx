@@ -145,8 +145,12 @@ export function LiveTerminalView(props: Props) {
   const errored = surface === "agent" && session.status === "Error";
   // One deleted from the panel keeps it, without Restart.
   const [wasErrored, setWasErrored] = useState(errored);
-  if (errored !== wasErrored && (errored || session.status !== "Deleting")) setWasErrored(errored);
   const errorHeld = errored || (wasErrored && session.status === "Deleting");
+  const waitForLaunch =
+    wasErrored &&
+    (readOnly || ensureState === "ready") &&
+    (session.status === "Starting" || !!agent?.lifecycle_reservation);
+  if (wasErrored !== errorHeld && !waitForLaunch) setWasErrored(errorHeld);
   const clipboardArmRef = useRef<ArmedClipboardWrite | null>(null);
   const receiveAgentClipboard = useCallback((text: string) => {
     const armed = clipboardArmRef.current;
@@ -217,9 +221,8 @@ export function LiveTerminalView(props: Props) {
     },
     agent
       ? {
-          errorHeld,
+          errorHeld: errorHeld || waitForLaunch,
           starting: agent.status === "Starting",
-          launchUnconfirmed: agent.launchUnconfirmed,
           launchAt: agent.agent_launch_at,
         }
       : undefined,
@@ -609,7 +612,7 @@ export function LiveTerminalView(props: Props) {
     return () => window.removeEventListener(FOCUS_TERMINAL_EVENT, onFocusEvent);
   }, [active, focusSelf, focusTarget, focusIndex, focusSession]);
 
-  const { paneDead, connected, agentLaunchAt } = live.state;
+  const { paneDead, connected, agentLaunchAt, launchAtDial } = live.state;
   const prevStatusRef = useRef({ agent, connected });
   const startedRef = useRef(false);
   const restartAtRef = useRef<number | null>(agent?.status === "Starting" ? agent.lifecycle_generation : null);
@@ -620,7 +623,9 @@ export function LiveTerminalView(props: Props) {
     const opened = connected && !wasConnected;
     if (reset || readOnly || opened) startedRef.current = false;
     else if (previous.status === "Stopped" && isSessionActive(agent.status)) startedRef.current = true;
-    restartAtRef.current = reset ? null : restartGeneration(agent, previous, restartAtRef.current, agentLaunchAt);
+    restartAtRef.current = reset
+      ? null
+      : restartGeneration(agent, previous, restartAtRef.current, agentLaunchAt ?? launchAtDial);
     const restarted =
       agent &&
       restartAtRef.current !== null &&
@@ -635,7 +640,7 @@ export function LiveTerminalView(props: Props) {
       if (ensure) void retryEnsure();
       else manualReconnect();
     }
-  }, [agent, paneDead, connected, retryEnsure, manualReconnect, readOnly, agentLaunchAt]);
+  }, [agent, paneDead, connected, retryEnsure, manualReconnect, readOnly, agentLaunchAt, launchAtDial]);
 
   // Focus MUST be first in the handler so iOS keeps the user-gesture chain and actually shows the keyboard.
   const openKeyboard = useCallback(() => {
