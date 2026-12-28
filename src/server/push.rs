@@ -328,8 +328,8 @@ pub struct Subscription {
     pub created_at: Timestamp,
     /// Monotonic counter for optimistic-lock GC: the send path snapshots
     /// the generation before sending; the GC path removes only if the
-    /// counter still matches. Prevents wiping a freshly re-subscribed
-    /// entry when a concurrent send returns 410.
+    /// counter still matches. Prevents wiping an entry whose owner, login or
+    /// keys changed when a concurrent send returns 410.
     pub generation: u64,
     /// Origin (scheme + host + optional port) the subscriber registered
     /// from, e.g. `http://localhost:42041` or `https://aoe.example.com`.
@@ -707,8 +707,8 @@ impl SubscriptionStore {
     }
 
     /// GC a subscription following a push-endpoint 410/404, gated on the
-    /// generation counter so we don't wipe an entry that was re-subscribed
-    /// while the send was in flight.
+    /// generation counter so we don't wipe an entry whose owner, login or keys
+    /// changed while the send was in flight.
     pub async fn gc_stale(&self, endpoint: &str, observed_generation: u64) -> anyhow::Result<bool> {
         let removed = {
             let mut guard = self.subs.write().await;
@@ -3581,8 +3581,8 @@ mod tests {
         assert!(SubscriptionStore::load(path).is_err());
     }
 
-    /// Re-subscribing bumps the generation, and a GC only removes the
-    /// generation it observed failing.
+    /// A GC only removes the generation it observed failing, not one that
+    /// replaced it.
     #[tokio::test]
     async fn subscription_generation_gates_stale_gc() {
         let tmp = tempfile::tempdir().unwrap();
