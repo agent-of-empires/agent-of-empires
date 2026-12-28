@@ -1,0 +1,346 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import vm from "node:vm";
+import {
+  bridgeScript,
+  hideInstallCardScript,
+  leaveScript,
+  readMessage,
+  renameScript,
+  signInScript,
+  writingScript,
+} from "./bridge.ts";
+import { keyboardState, type KeyboardState } from "./keyboard.ts";
+import { linkTarget } from "./links.ts";
+import { parseServer, readStoredServers } from "./servers.ts";
+import { readScan } from "./scan.ts";
+import { countWaiting } from "./sessions.ts";
+import { PAGE_COLORS, readStoredLooks, type Look } from "./theme.ts";
+
+const HOME = { origin: "https://mini.example.ts.net", name: "mini" };
+const LIGHT = {
+  light: true,
+  colors: Object.fromEntries(Object.keys(PAGE_COLORS).map((name) => [name, "#faf9f5"])),
+} as Look;
+
+test("a printed link adds a server, and its token is not part of what is stored", () => {
+  const parsed = parseServer(" https://mini.example.ts.net/?token=abc ", "", []);
+  assert.ok(parsed.ok);
+  assert.deepEqual(parsed.server, HOME);
+  assert.equal(parsed.firstUrl, "https://mini.example.ts.net/?token=abc");
+  assert.deepEqual(readStoredServers(JSON.stringify([parsed.server])), [HOME]);
+});
+
+test("plain http, a known server and a second port on the same host are refused", () => {
+  for (const address of ["http://10.0.0.4:8080", "mini.example.ts.net", "https://mini.example.ts.net:8443"]) {
+    assert.equal(parseServer(address, "", [HOME]).ok, false, address);
+  }
+});
+
+test("a server whose short name is taken gets its whole address as its name", () => {
+  const parsed = parseServer("https://Mini.other.example", "", [HOME]);
+  assert.ok(parsed.ok);
+  assert.equal(parsed.server.name, "mini.other.example");
+});
+
+test("only the links aoe makes are read from a QR code", () => {
+  const read = readScan("https://work.example.ts.net/login#code=BCDF-GHJK", [HOME]);
+  assert.ok(read.ok && read.oneTime && !read.known);
+  assert.deepEqual(read.server, { origin: "https://work.example.ts.net", name: "work" });
+  const again = readScan(`${HOME.origin}/?token=abc`, [HOME]);
+  assert.ok(again.ok && again.known && !again.oneTime);
+  for (const text of [
+    "WIFI:S:home;T:WPA;P:example;;",
+    "https://example.com/menu",
+    "https://example.com/",
+    "http://192.0.2.7:8080/?token=abc",
+    "https://mini.example.ts.net@evil.example/login#code=BCDF-GHJK",
+    "https://mini.example.ts.net:8443/?token=abc",
+  ]) {
+    assert.equal(readScan(text, [HOME]).ok, false, text);
+  }
+});
+
+test("another site never opens in the page that holds the sign-in, and a server of the list opens in the app", () => {
+  const work = { origin: "https://work.example.ts.net", name: "work" };
+  const cases = [
+    ["https://work.example.ts.net", true, "switch"],
+    ["https://work.example.ts.net/session/1", true, "browser"],
+    ["https://mini.example.ts.net/session/1", true, "page"],
+    ["https://mini.example.ts.net.evil.example/", true, "browser"],
+    ["https://github.com/a/b", true, "browser"],
+    ["https://github.com/a/b", false, "page"],
+    ["tel:123", true, "nowhere"],
+  ] as const;
+  for (const [url, top, want] of cases) assert.equal(linkTarget(url, HOME.origin, top, [HOME, work], true), want, url);
+  for (const [url, top, want] of cases)
+    assert.equal(linkTarget(url, HOME.origin, top, [HOME, work], false), want === "page" ? want : "nowhere", url);
+});
+
+test("the list counts the sessions that wait for an answer, quiet ones left out", () => {
+  const sessions = [
+    { status: "Idle" },
+    { status: "Waiting" },
+    { status: "Waiting", archived_at: "2026-12-27T10:00:00Z" },
+    { status: "Waiting", hidden: true },
+  ];
+  assert.equal(countWaiting({ sessions }), 1);
+  assert.equal(countWaiting({ error: "no" }), null);
+});
+
+/** Runs the script as the page would, with `answer` as the network. */
+function page(answer: () => Promise<Response>) {
+  const sent: string[] = [];
+  const renamed: string[] = [];
+  const window: Record<string, any> = {
+    fetch: answer,
+    dispatchEvent: (event: Event) => renamed.push(`${event.type} ${window.aoeApp.serverName}`),
+    ReactNativeWebView: { postMessage: (text: string) => sent.push(text) },
+  };
+  class MutationObserver {
+    constructor(changed: () => void) {
+      changed();
+    }
+    observe() {}
+  }
+  const document = { documentElement: { dataset: { themeAppearance: "light" } } };
+  // A dashboard from before the newest names of colors.
+  const getComputedStyle = () => ({
+    getPropertyValue: (name: string) => (/brand-hover|waiting-text/.test(name) ? "" : " #faf9f5"),
+  });
+  const context = vm.createContext({
+    ...{ window, document, getComputedStyle, MutationObserver, Event, URL },
+    location: new URL(HOME.origin),
+  });
+  vm.runInContext(bridgeScript("k", HOME.name), context);
+  const first = sent.splice(0).map((text) => readMessage(text, "k"));
+  return { sent, first, renamed, app: window.aoeApp, fetch: window.fetch as typeof fetch, context };
+}
+
+test("the bridge reports the dashboard's own reads and leaves the answer readable", async () => {
+  let status = 200;
+  const { sent, fetch } = page(async () =>
+    Response.json({ sessions: [{ id: "1", title: "t", status: "Idle" }] }, { status }),
+  );
+  const read = async (path: string, init?: RequestInit) => {
+    const res = await fetch(path, init);
+    await res.json();
+    await new Promise(setImmediate);
+  };
+  await read("/api/sessions", { method: "POST" });
+  assert.equal(sent.length, 0);
+  await read("/api/sessions");
+  await read("/api/sessions");
+  assert.equal(sent.length, 1, "an unchanged list is sent once");
+  status = 401;
+  await read("/api/about");
+  assert.deepEqual(
+    sent.map((text) => readMessage(text, "k")?.kind),
+    ["sessions", "sign-in"],
+  );
+  assert.equal(readMessage(sent[0]!, "other"), null, "a frame without the key is ignored");
+});
+
+test("signing out brings the app's own row back once, also when the server cannot be reached", async () => {
+  const answers = [
+    async () => Promise.reject(new TypeError("Load failed")),
+    async () => new Response("", { status: 502 }),
+    async () => new Response(null, { status: 204 }),
+    async () => new Response("", { status: 401 }),
+  ];
+  for (const answer of answers) {
+    const { sent, fetch } = page(answer);
+    const want = await answer().then((res) => res.status, String);
+    const got = await fetch("/api/logout", { method: "POST" }).then((res) => res.status, String);
+    assert.equal(got, want, "the dashboard gets the answer itself");
+    await new Promise(setImmediate);
+    assert.deepEqual(
+      sent.map((text) => readMessage(text, "k")),
+      [{ kind: "sign-in" }],
+      String(want),
+    );
+  }
+});
+
+test("the dashboard's own switcher opens the app's list, every time it is tapped", () => {
+  const { sent, first, renamed, app, context } = page(async () => new Response());
+  assert.deepEqual(first, [
+    { kind: "switcher", shown: false },
+    { kind: "look", look: LIGHT },
+  ]);
+  app.hasSwitcher();
+  app.openServers();
+  app.openServers();
+  assert.deepEqual(
+    sent.map((text) => readMessage(text, "k")),
+    [{ kind: "switcher", shown: true }, { kind: "open-servers" }, { kind: "open-servers" }],
+  );
+  const name = '"; alert(1); "';
+  vm.runInContext(renameScript(name), context);
+  assert.deepEqual(renamed, [`aoe-app-renamed ${name}`]);
+});
+
+test("a sign-in link reaches the page's address without being part of the request", () => {
+  let at = "/login";
+  const history = { replaceState: (_: null, __: string, path: string) => (at = path) };
+  vm.runInNewContext(signInScript(`${HOME.origin}/login#code=BCDF-GHJK`), { history });
+  assert.equal(at, "/login#code=BCDF-GHJK");
+});
+
+test("the dashboard's card about notifications in Safari counts as dismissed", () => {
+  const stored = new Map<string, string>();
+  const localStorage = { setItem: (key: string, value: string) => stored.set(key, value) };
+  vm.runInNewContext(hideInstallCardScript, { localStorage });
+  const card = readFileSync(new URL("../../web/src/components/InstallBanner.tsx", import.meta.url), "utf8");
+  const key = /INSTALL_BANNER_DISMISSED_KEY = "(.+)"/.exec(card)?.[1];
+  assert.deepEqual([...stored], [[key, "1"]]);
+});
+
+test("only a keyboard that covers the page counts, not every one iOS reports as shown", () => {
+  const sideways = { width: 874, height: 402 };
+  assert.equal(keyboardState({ screenY: 178, height: 224 }, sideways), "cramped");
+  assert.equal(keyboardState({ screenY: 402, height: 0 }, sideways), "closed");
+  assert.equal(keyboardState({ screenY: 402, height: 224 }, sideways), "closed");
+  assert.equal(keyboardState({ screenY: 333, height: 69 }, sideways), "closed", "the bar of a hardware keyboard");
+  assert.equal(keyboardState({ screenY: 538, height: 336 }, { width: 402, height: 874 }), "open");
+});
+
+test("before a restart the page stores its drafts and says when something is not saved", () => {
+  const { sent, context } = page(async () => new Response());
+  let dirty = false;
+  context.window.dispatchEvent = (event: Event) => {
+    assert.equal(event.type, "beforeunload");
+    if (dirty) event.preventDefault();
+  };
+  const leave = () => {
+    vm.runInContext(leaveScript, context);
+    return readMessage(sent.pop()!, "k");
+  };
+  vm.runInContext('location.href = "https://studio.example.com/session/s-1?token=made-up"', context);
+  assert.deepEqual(leave(), { kind: "leave", unsaved: false, path: "/session/s-1" });
+  dirty = true;
+  assert.deepEqual(leave(), { kind: "leave", unsaved: true, path: "/session/s-1" });
+  assert.equal(readMessage('{"key":"k","kind":"leave","path":":abc"}', "k"), null, "not a path");
+});
+
+test("a look is kept for the next start, and half a look is none", () => {
+  const half = { ...LIGHT, colors: { ...LIGHT.colors, text: "" } };
+  assert.deepEqual(readStoredLooks(JSON.stringify({ [HOME.origin]: LIGHT, "https://old.example.com": half })), {
+    [HOME.origin]: LIGHT,
+  });
+  assert.deepEqual(readStoredLooks("not json"), {});
+  for (const names of Object.values(PAGE_COLORS)) assert.ok(dashboard("index.css").includes(`${names.at(-1)}:`));
+});
+
+/** Runs the script in a page where `field` has the focus, and returns its style and what the page listens to. */
+function writing(keyboard: KeyboardState, field: "message" | "queued" | "other") {
+  const style = { textContent: "", remove: () => (style.textContent = "") };
+  const on: Record<string, (event: object) => void> = {};
+  let removes = false;
+  const button = { closest: (): object => button, matches: () => removes };
+  let attached = false;
+  const form = { contains: (at: unknown) => at === "send" || at === button, querySelector: () => attached };
+  let later = () => {};
+  const box = {
+    blurred: false,
+    value: "a message",
+    form,
+    matches: (names: string) =>
+      field === "message" || (field === "queued" && names.startsWith('[data-testid="structured-view-root"]')),
+    blur: () => (box.blurred = true),
+  };
+  let under = "";
+  const document = {
+    activeElement: box,
+    querySelector: () => box,
+    createElement: () => style,
+    head: { append: () => {} },
+    addEventListener: (name: string, f: (event: object) => void) => (on[name] = f),
+    elementFromPoint: () => under,
+  };
+  vm.runInNewContext(writingScript(keyboard), { document, window: {}, setTimeout: (f: () => void) => (later(), f()) });
+  /** Whether a scroll that starts there closed the keyboard. */
+  const scroll = (at: string) => {
+    box.blurred = false;
+    on.touchstart?.({ touches: [{ clientX: 9, clientY: 9 }] });
+    on.touchmove?.({ touches: [{ clientX: 9, clientY: 60 }], target: { closest: () => at === "messages" } });
+    return box.blurred;
+  };
+  /** Whether a button of the box closed the keyboard, one that `sends` or another. */
+  const press = (sends: boolean) => {
+    box.blurred = false;
+    box.value = "a message";
+    later = () => (box.value = sends ? "" : box.value);
+    on.click?.({ target: button });
+    return box.blurred;
+  };
+  /** The same with only an attachment, which Send and the attachment's own ✕ both take away. */
+  const pressAttached = (what: "send" | "remove") => {
+    box.blurred = false;
+    box.value = "";
+    attached = true;
+    removes = what === "remove";
+    later = () => (attached = false);
+    on.click?.({ target: button });
+    return box.blurred;
+  };
+  /** Whether a touch closed the keyboard, and whether the page may still act on it. */
+  const touch = (at: string, moved = 0) => {
+    under = at;
+    box.blurred = false;
+    let kept = true;
+    on.touchstart?.({ touches: [{ clientX: 9, clientY: 9 }] });
+    on.touchend?.({ changedTouches: [{ clientX: 9, clientY: 9 + moved }], preventDefault: () => (kept = false) });
+    return [box.blurred, kept];
+  };
+  return { style, touch, scroll, press, pressAttached };
+}
+
+const dashboard = (file: string) => readFileSync(new URL(`../../web/src/${file}`, import.meta.url), "utf8");
+
+test("what stands above the message box is hidden only while someone writes there on a cramped screen", () => {
+  assert.match(writing("cramped", "message").style.textContent, /clip-path/);
+  assert.match(writing("cramped", "queued").style.textContent, /^header [^\n]*$/, "its own field stays in sight");
+  assert.equal(writing("cramped", "other").style.textContent, "");
+  assert.equal(writing("closed", "message").style.textContent, "");
+  assert.doesNotMatch(writing("open", "message").style.textContent, /clip-path|header/, "upright it only scrolls");
+  for (const [file, name] of [
+    ["App.tsx", "data-phone-banner"],
+    ["components/TopBar.tsx", "<header\n"],
+    ["components/CollapsibleChrome.tsx", " h-0 "],
+    ["components/acp/StructuredView.tsx", 'data-testid="structured-view-root"'],
+    ["components/acp/StructuredView.tsx", 'data-testid="acp-viewport"'],
+    ["components/acp/StructuredView.tsx", "<CollapsibleRegion id={`conversation-composer-"],
+    ["components/acp/ComposerControls.tsx", 'title="Remove attachment"'],
+    ["components/acp/PlanStrip.tsx", 'data-testid="plan-strip"'],
+    ["components/acp/NeedsYouBar.tsx", 'data-testid="needs-you-bar"'],
+    ["components/acp/PromptStrips.tsx", 'aria-label="Retry rejected prompt"'],
+    ["components/acp/SessionBanners.tsx", 'data-testid="interaction-error"'],
+  ] as const)
+    assert.ok(dashboard(file).includes(name), `${name} in ${file}`);
+});
+
+test("a tap outside the message box closes the keyboard and does nothing else", () => {
+  const { touch } = writing("cramped", "message");
+  assert.deepEqual(touch("a suggested prompt"), [true, false]);
+  assert.deepEqual(touch("a suggested prompt", 40), [false, false], "a scroll is not a tap");
+  assert.deepEqual(touch("send"), [false, true]);
+  assert.deepEqual(writing("cramped", "queued").touch("save"), [false, true]);
+});
+
+test("scrolling the messages and sending close the keyboard, upright and sideways", () => {
+  for (const keyboard of ["open", "cramped"] as const) {
+    const { scroll, press, pressAttached } = writing(keyboard, "message");
+    assert.equal(scroll("messages"), true);
+    assert.equal(scroll("the lines above the box"), false);
+    assert.equal(press(true), true);
+    assert.equal(press(false), false, "attach, dictate and the model list keep it open");
+    assert.equal(pressAttached("send"), true);
+    assert.equal(pressAttached("remove"), false);
+  }
+  const { scroll } = writing("open", "other");
+  assert.equal(scroll("messages"), false, "a search field keeps it open");
+  assert.equal(writing("closed", "message").scroll("messages"), false, "a hardware keyboard keeps its cursor");
+  assert.deepEqual(writing("open", "message").touch("a link"), [false, true], "upright iOS closes it by itself");
+});

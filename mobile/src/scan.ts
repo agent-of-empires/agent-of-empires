@@ -1,0 +1,40 @@
+import { parseServer, type Server } from "./servers.ts";
+
+export type Scanned =
+  | {
+      ok: true;
+      server: Server;
+      /** Already in the list. */
+      known: boolean;
+      /** Whether the link signs in with a number to compare; a token link may ask for the passphrase. */
+      oneTime: boolean;
+      /** Carries the code or the token: load it once, never store or show it. */
+      firstUrl: string;
+    }
+  | { ok: false; error: string };
+
+const NOT_OURS = "This is not a sign-in code from aoe.";
+
+/** Reads a QR code. Only the links aoe makes pass, `/login#code=…` and `/?token=…`, as another page could ask for the
+ *  passphrase in a server's name. */
+export function readScan(text: string, servers: readonly Server[]): Scanned {
+  let url: URL;
+  try {
+    url = new URL(text.trim());
+  } catch {
+    return { ok: false, error: NOT_OURS };
+  }
+  const oneTime = url.pathname === "/login" && !url.search && /^#code=[a-z]{4}-?[a-z]{4}$/i.test(url.hash);
+  const token = url.pathname === "/" && !url.hash && /^\?token=[\w-]+$/.test(url.search);
+  if (!(oneTime || token) || url.username || url.password) return { ok: false, error: NOT_OURS };
+  if (url.protocol !== "https:") {
+    return {
+      ok: false,
+      error: "This server's address is not encrypted (http). In the terminal app, use Internet (HTTPS) or Tailscale.",
+    };
+  }
+  const known = servers.find((s) => s.origin === url.origin);
+  if (known) return { ok: true, server: known, known: true, oneTime, firstUrl: url.href };
+  const parsed = parseServer(url.href, "", servers);
+  return parsed.ok ? { ...parsed, known: false, oneTime } : parsed;
+}

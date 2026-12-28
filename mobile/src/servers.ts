@@ -1,0 +1,44 @@
+export interface Server {
+  /** Scheme, host and port: the key, and all that is stored besides the name. */
+  origin: string;
+  name: string;
+}
+
+export type ParsedServer =
+  | { ok: true; server: Server; /** May carry a token; load it once and never store it. */ firstUrl: string }
+  | { ok: false; error: string };
+
+export function parseServer(address: string, name: string, existing: readonly Server[]): ParsedServer {
+  const text = address.trim();
+  let url: URL;
+  try {
+    url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
+  } catch {
+    return { ok: false, error: "That is not a web address." };
+  }
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && url.hostname === "localhost")) {
+    return { ok: false, error: "The address must start with https://." };
+  }
+  if (existing.some((s) => s.origin === url.origin)) return { ok: false, error: "This server is already in the list." };
+  // Cookies ignore the port, so the second server's sign-in would replace the first one's.
+  if (existing.some((s) => new URL(s.origin).hostname === url.hostname)) {
+    return { ok: false, error: "Another server in the list uses this host name. They would sign each other out." };
+  }
+  const short = url.hostname.split(".")[0] || url.hostname;
+  const taken = existing.some((s) => s.name.toLowerCase() === short.toLowerCase());
+  const label = name.trim() || (taken ? url.host : short);
+  return { ok: true, server: { origin: url.origin, name: label }, firstUrl: url.href };
+}
+
+export function readStoredServers(json: string | null): Server[] {
+  if (!json) return [];
+  try {
+    const data: unknown = JSON.parse(json);
+    if (!Array.isArray(data)) return [];
+    return data.flatMap((s: Partial<Server> | null) =>
+      typeof s?.origin === "string" && typeof s.name === "string" ? [{ origin: s.origin, name: s.name }] : [],
+    );
+  } catch {
+    return [];
+  }
+}
