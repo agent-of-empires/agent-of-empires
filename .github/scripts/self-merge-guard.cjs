@@ -398,7 +398,7 @@ async function refresh({ github, context, core, number, sha, wait, now, sleep, e
     const { job, run } = await trustedGuard(github, context, sha);
     if (!job) throw stuck(`#${number} has no guard job at ${sha} to re-run`);
     if (waiting(job.status)) {
-      core.info(`Guard job ${job.id} for #${number} has not started, so it will read the current state.`);
+      core.notice(`#${number}: not re-run, since its guard still waits for a runner and will read the current state.`);
       return;
     }
     if (run.status === 'completed' && job.run_attempt === run.run_attempt) {
