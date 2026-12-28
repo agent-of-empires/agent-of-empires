@@ -81,10 +81,26 @@ pub struct AgentStoreDeclaration {
     /// A recorded conversation keeps its store when config later moves it.
     #[serde(default = "pin_per_conversation_default")]
     pub pin_per_conversation: bool,
-    /// Requires API 75: a conversation's file, relative to the store, where `*`
-    /// is the folder that holds it and `{session_id}` its conversation id.
+    /// Requires API 75: where one conversation sits in the store, as
+    /// `<dir>/{cwd}/{id}<suffix>`. `{cwd}` is the agent's working directory with
+    /// every character other than ASCII alphanumerics and `-` replaced by `-`.
+    /// A sandboxed Structured view fork copies this file into the new session's store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation_files: Option<String>,
+    pub transcript: Option<String>,
+}
+
+/// The parts of [`AgentStoreDeclaration::transcript`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptLayout<'a> {
+    pub directory: &'a str,
+    pub suffix: &'a str,
+}
+
+impl AgentStoreDeclaration {
+    pub fn transcript_layout(&self) -> Option<TranscriptLayout<'_>> {
+        let (directory, suffix) = self.transcript.as_deref()?.split_once("/{cwd}/{id}")?;
+        Some(TranscriptLayout { directory, suffix })
+    }
 }
 
 fn pin_per_conversation_default() -> bool {
@@ -145,6 +161,9 @@ pub struct AcpDeclaration {
     #[serde(default, skip_serializing_if = "AcpProfile::is_empty")]
     pub profile: AcpProfile,
     pub failure_policy: AcpFailurePolicy,
+    /// Requires API 75: the adapter's session id is the id the agent's CLI resumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_shared_with_cli: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

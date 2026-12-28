@@ -3263,11 +3263,20 @@ fn tool_is_host_only(tool: &str, profile: &str) -> bool {
 }
 
 /// A plain tool swap would park the ids and start a fresh conversation instead.
-fn park_refusal(tool: &str) -> String {
+fn park_refusal(session: &str, tool: &str, reason: &str) -> String {
+    tracing::info!(target: "session.restart", %session, %tool, %reason, "account switch can't keep the conversation");
+    // Only a pending store move is fixed by migrating, and migrating needs the Daemon stopped.
+    let next = if reason == "the sandbox store move is pending" {
+        " This session's sandbox store hasn't moved yet: stop this agent's sandboxed sessions, \
+         run `aoe serve --stop`, then `aoe migrate`, and try again."
+    } else {
+        ""
+    };
     format!(
-        "Cannot switch to '{tool}' without losing the conversation. Both tools must run the \
-         same agent with a known transcript layout (Claude), the session needs a recorded \
-         conversation, and a sandboxed session must not have a store move pending. Nothing changed."
+        "Can't switch to '{tool}' and keep this conversation. Nothing changed. AoE can move a \
+         conversation only between two accounts of the same agent, and only for agents that \
+         support it (Claude does). The session also needs a saved conversation that '{tool}' can \
+         reopen.{next}"
     )
 }
 
@@ -3286,7 +3295,7 @@ pub(super) fn account_swap_refusal(
     match crate::session::conversation_carry::classify(row, target_profile, tool) {
         // The launch later attests its destination; one whose retained command or arguments
         // name another agent fails there, after the worker stopped, so attest the swapped row now.
-        crate::session::conversation_carry::ToolSwap::KeepConversation(_) => {
+        crate::session::conversation_carry::ToolSwap::KeepConversation(carry) => {
             let launched = crate::session::conversation_carry::launched_account(row).is_some();
             let mut swapped = row.clone();
             swapped.source_profile = target_profile.to_owned();
@@ -3294,14 +3303,22 @@ pub(super) fn account_swap_refusal(
             if let Some(extra_args) = &body.extra_args {
                 swapped.extra_args.clone_from(extra_args);
             }
-            swapped.attested_carry_destination().err().map(|error| {
+            let destination = match carry {
+                Some(carry) => carry.attested_destination(&swapped),
+                None => swapped.attested_carry_destination(),
+            };
+            destination.err().map(|error| {
+                tracing::warn!(target: "session.restart", session = %row.id, %tool, error = %format_args!("{error:#}"), "account switch can't keep the conversation");
                 format!(
-                    "Cannot switch to '{tool}': this session's launch cannot carry the \
-                     conversation ({error:#}). Nothing changed."
+                    "Can't switch to '{tool}' and keep this conversation. Nothing changed. AoE \
+                     couldn't confirm that '{tool}' would start the same agent and reopen it. The \
+                     Daemon's log says why."
                 )
             })
         }
-        crate::session::conversation_carry::ToolSwap::Park => Some(park_refusal(tool)),
+        crate::session::conversation_carry::ToolSwap::Park(reason) => {
+            Some(park_refusal(&row.id, tool, reason))
+        }
     }
 }
 
@@ -3498,8 +3515,8 @@ fn admit_restart(
     if let Some(tool) = &body.tool {
         if account_swap {
             row.swap_account_from(tool, launched);
-        } else if row.tool != *tool {
-            row.swap_tool(tool);
+        } else {
+            row.swap_tool_from(tool, launched);
         }
     }
     if let Some(pin) = body.account_pin {
@@ -3542,18 +3559,96 @@ fn restore_refused_restart(
     })
 }
 
+/// The gate every failed account copy passes, Terminal and structured. Run it once the launch
+/// released its reservation.
+fn restore_failed_carry(
+    native: &crate::server::session_store::NativeSessionStore,
+    started: &Instance,
+    before: &Instance,
+    admitted: &Instance,
+) -> Option<Instance> {
+    use crate::session::SessionStore;
+    let restored = (native as &dyn SessionStore).update(|rows, _| {
+        let row = rows.iter_mut().find(|row| row.id == admitted.id);
+        Ok(row.and_then(|row| {
+            row.restore_failed_carry_fields(before, admitted)
+                .then(|| row.clone())
+        }))
+    });
+    if !matches!(restored, Ok(Some(_))) {
+        tracing::warn!(target: "session.restart", session = %admitted.id, ?restored, "could not restore the account after a failed copy");
+    }
+    // `last_error` is not stored, and a Terminal row adopts none from the launched copy.
+    let next = if matches!(restored, Ok(Some(_))) {
+        "Switch to that account again to retry."
+    } else {
+        "The session still shows the new account. Switch back to the previous one, then try again."
+    };
+    let message = format!("{} {next}", crate::session::conversation_carry::CarryFailed);
+    if let Err(error) = native.adopt_last_error(started, message) {
+        tracing::warn!(target: "session.restart", session = %admitted.id, %error, "could not publish the failed copy");
+    }
+    restored.ok().flatten()
+}
+
+/// What [`restore_failed_carry`] published on the row, which says what to do next.
+async fn carry_failure_message(state: &AppState, id: &str) -> String {
+    let copy = crate::session::conversation_carry::CarryFailed.to_string();
+    let rows = state.instances.read().await;
+    rows.iter()
+        .find(|row| row.id == id)
+        .and_then(|row| row.last_error.as_deref())
+        .filter(|published| published.starts_with(&copy))
+        .map_or_else(|| copy.clone(), str::to_owned)
+}
+
+/// Another typed refusal can pick the answer to a failed account copy. It keeps its status and
+/// code, and its message still leads with the copy.
+async fn keep_carry_failure(
+    state: &AppState,
+    id: &str,
+    error: &anyhow::Error,
+    response: axum::response::Response,
+) -> axum::response::Response {
+    if !error.is::<crate::session::conversation_carry::CarryFailed>() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    let mut body = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
+    let copy = crate::session::conversation_carry::CarryFailed.to_string();
+    let Some(refusal) = body["message"]
+        .as_str()
+        .filter(|message| !message.starts_with(&copy))
+    else {
+        return axum::response::Response::from_parts(parts, bytes.into());
+    };
+    let message = format!("{} Also: {refusal}", carry_failure_message(state, id).await);
+    body["message"] = message.into();
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    axum::response::Response::from_parts(parts, body.to_string().into())
+}
+
 /// Whether a restart into `tool` (under `target`, when it moves profile) swaps the account of
 /// the same agent and so keeps the row's conversation and provider, as the restart itself
 /// decides.
-fn keeps_account(row: &Instance, target: Option<&str>, tool: Option<&str>) -> bool {
+fn keeps_account(
+    row: &Instance,
+    target: Option<&str>,
+    tool: Option<&str>,
+    command: Option<&str>,
+) -> bool {
     let Some(tool) = tool.filter(|tool| changes_account(row, tool)) else {
         return false;
     };
     matches!(
-        crate::session::conversation_carry::classify(
+        crate::session::conversation_carry::classify_restart(
             row,
             target.unwrap_or(&row.source_profile),
-            tool
+            tool,
+            command
         ),
         crate::session::conversation_carry::ToolSwap::KeepConversation(_)
     )
@@ -3568,7 +3663,7 @@ pub(super) fn apply_restart_settings(
     tool: Option<&str>,
     command: Option<&str>,
 ) {
-    let account_swap = keeps_account(row, target, tool);
+    let account_swap = keeps_account(row, target, tool, command);
     let launched = crate::session::conversation_carry::launched_account(row).is_some();
     let changes = tool.filter(|tool| row.tool != *tool || launched);
     if let Some(target) = target {
@@ -3578,7 +3673,7 @@ pub(super) fn apply_restart_settings(
         if account_swap {
             row.swap_account_from(tool, launched);
         } else {
-            row.swap_tool(tool);
+            row.swap_tool_from(tool, launched);
         }
     }
     if let Some(command) = command {
@@ -3771,6 +3866,7 @@ fn reserve_structured_restart(
             .as_deref()
             .filter(|target| *target != instance.source_profile),
         body.tool.as_deref(),
+        body.command_override.as_deref(),
     );
     admit_restart(&mut probe, body, account_swap, launched, false)?;
     if probe.is_sandboxed() {
@@ -3867,6 +3963,8 @@ struct StructuredRestartLaunch {
     /// The restart changed only the account, so the conversation continues where it stopped.
     account_swap: bool,
     carry: Option<crate::session::conversation_carry::ConversationCarry>,
+    /// The row before and after admission, for a carry that fails.
+    admission: Option<(Box<Instance>, Box<Instance>)>,
     reason: &'static str,
     /// A limit rejecting this launch is the target account's: it comes back on the error and
     /// parks nothing.
@@ -3936,6 +4034,7 @@ async fn finish_structured_restart(
             hooks,
             account_swap,
             carry,
+            admission,
             reason: _,
             defers_rate_limit,
         } = launch;
@@ -4001,10 +4100,36 @@ async fn finish_structured_restart(
                 Ok(prepared) => prepared,
                 Err(error) => {
                     drop(ownership);
-                    let refusal =
-                        started.reacquire_launch_locks_after_hooks(&native, generation, Err(error));
-                    native.adopt_runtime_fields(&started)?;
-                    return Err(refusal.err().expect("a failed launch is refused"));
+                    let carry_failed =
+                        error.is::<crate::session::conversation_carry::CarryFailed>();
+                    // A row archived meanwhile refuses first, which would drop the cause.
+                    if carry_failed {
+                        tracing::warn!(target: "session.restart", session = %started.id, error = %format_args!("{error:#}"), "account copy failed");
+                    }
+                    let refusal = started
+                        .reacquire_launch_locks_after_hooks(&native, generation, Err(error))
+                        .err()
+                        .expect("a failed launch is refused");
+                    // A failed copy must not return early: the account still has to go back.
+                    if let Err(error) = native.adopt_runtime_fields(&started) {
+                        if !carry_failed {
+                            return Err(error);
+                        }
+                        tracing::warn!(target: "session.restart", session = %started.id, error = %format_args!("{error:#}"), "could not publish the failed launch");
+                    }
+                    if let Some((before, admitted)) = admission.filter(|_| carry_failed) {
+                        restore_failed_carry(&native, &started, &before, &admitted);
+                    }
+                    // Retaking the locks can fail on its own; the copy is still what failed.
+                    return Err(
+                        if carry_failed
+                            && !refusal.is::<crate::session::conversation_carry::CarryFailed>()
+                        {
+                            refusal.context(crate::session::conversation_carry::CarryFailed)
+                        } else {
+                            refusal
+                        },
+                    );
                 }
             };
             started.status = Status::Starting;
@@ -4072,7 +4197,15 @@ async fn finish_structured_restart(
         }
         Err(error) => {
             if let Some(response) = lifecycle_rejection(state, &error) {
-                return response;
+                return keep_carry_failure(state, id, &error, response).await;
+            }
+            if error.is::<crate::session::conversation_carry::CarryFailed>() {
+                tracing::warn!(target: "http.api.sessions", session = %id, error = %format_args!("{error:#}"), "structured restart failed");
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "start_failed",
+                    carry_failure_message(state, id).await,
+                );
             }
             if let Some(response) = sandbox_migration_response(state, id, &error).await {
                 return response;
@@ -4362,6 +4495,12 @@ async fn restore_account(
         let Some(row) = rows.iter().find(|row| row.id == id) else {
             return;
         };
+        let on_target =
+            row.tool == target && (before.tool != target || row.agent_name != before.agent_name);
+        // A write drops the runtime `last_error`: leave a row with nothing to undo alone.
+        if !on_target && row.idle_dormant_since.is_none() {
+            return;
+        }
         row.source_profile.clone()
     };
     if state.acp_supervisor.is_running(id).await {
@@ -4992,20 +5131,27 @@ async fn prepare_agent_session_inner(
             }
         }
         let launched = crate::session::conversation_carry::launched_account(&outgoing).is_some();
+        let mut park_reason = "the tool doesn't change";
         let (account_swap, mut conversation_carry) = match worker_restart
             .as_ref()
             .and_then(|body| body.tool.as_deref())
         {
             Some(tool) if changes_account(&outgoing, tool) => {
-                match crate::session::conversation_carry::classify(
+                match crate::session::conversation_carry::classify_restart(
                     &outgoing,
                     target.unwrap_or(&profile),
                     tool,
+                    worker_restart
+                        .as_ref()
+                        .and_then(|body| body.command_override.as_deref()),
                 ) {
                     crate::session::conversation_carry::ToolSwap::KeepConversation(carry) => {
                         (true, carry)
                     }
-                    crate::session::conversation_carry::ToolSwap::Park => (false, None),
+                    crate::session::conversation_carry::ToolSwap::Park(reason) => {
+                        park_reason = reason;
+                        (false, None)
+                    }
                 }
             }
             _ => (false, None),
@@ -5017,7 +5163,12 @@ async fn prepare_agent_session_inner(
         {
             if !account_swap {
                 let tool = body.tool.as_deref().unwrap_or_default();
-                return Err(LifecycleTargetError::AccountSwapRefused(park_refusal(tool)).into());
+                return Err(LifecycleTargetError::AccountSwapRefused(park_refusal(
+                    &outgoing.id,
+                    tool,
+                    park_reason,
+                ))
+                .into());
             }
             if let Some(carry) = conversation_carry.as_mut() {
                 carry.require();
@@ -5078,7 +5229,8 @@ async fn prepare_agent_session_inner(
                 );
                 // A tool swap parks this conversation and restores another, which a shared prefix
                 // with the outgoing launch does not show received those turns.
-                if probe.tool != outgoing.tool && !account_swap {
+                let repair = launched && body.tool.as_ref() == Some(&outgoing.tool);
+                if (probe.tool != outgoing.tool || repair) && !account_swap {
                     for turns in [
                         &mut replaced.delivered_extra_args,
                         &mut replaced.delivered_command,
@@ -5134,8 +5286,7 @@ async fn prepare_agent_session_inner(
                     ) {
                         return Err(duplicate_session_error(&candidate.title));
                     }
-                    restart_before =
-                        (!candidate.is_structured()).then(|| Box::new(candidate.clone()));
+                    restart_before = Some(Box::new(candidate.clone()));
                     admit_restart(candidate, body, account_swap, launched, false)?;
                     moved = Some(candidate.clone());
                     Ok(())
@@ -5280,7 +5431,7 @@ async fn prepare_agent_session_inner(
                         &profile,
                         expected_terminal_profile.as_deref(),
                     )?;
-                    restart_before = (!row.is_structured()).then(|| Box::new(row.clone()));
+                    restart_before = Some(Box::new(row.clone()));
                     row.source_profile.clone_from(&profile);
                     admit_restart(
                         row,
@@ -5413,7 +5564,10 @@ async fn prepare_agent_session_inner(
             Ok(reservation) => reservation,
             Err(error) => {
                 if error.is::<crate::session::LaunchIndeterminateCause>() {
-                    if let Some((before, admitted)) = &restart_admission {
+                    let terminal = restart_admission
+                        .as_ref()
+                        .filter(|(before, _)| !before.is_structured());
+                    if let Some((before, admitted)) = terminal {
                         let _title = crate::session::acquire_session_title_lock(&started.id)?;
                         let _lifecycle = native
                             .storage()
@@ -5483,6 +5637,7 @@ async fn prepare_agent_session_inner(
                     hooks,
                     account_swap: carry.0,
                     carry: carry.1,
+                    admission: carry.3,
                     reason,
                     defers_rate_limit: failover_claim.is_some(),
                 },
@@ -5585,11 +5740,43 @@ async fn prepare_agent_session_inner(
                     started.replaced_extra_args = None;
                     started.replaced_command = None;
                 }
-                let title = crate::session::acquire_session_title_lock(&started.id)?;
-                let lifecycle = native.storage().acquire_instance_lifecycle_lock(&started.id)?;
+                let carry_failed = outcome.as_ref().is_err_and(|error| {
+                    error.is::<crate::session::conversation_carry::CarryFailed>()
+                });
+                let locks = crate::session::acquire_session_title_lock(&started.id).and_then(
+                    |title| {
+                        let storage = native.storage();
+                        Ok((title, storage.acquire_instance_lifecycle_lock(&started.id)?))
+                    },
+                );
+                let (title, lifecycle) = match locks {
+                    Ok(locks) => locks,
+                    Err(error) => {
+                        // A failed copy still gives the account back, and stays the answer.
+                        let Err(copy) = outcome else {
+                            return Err(error);
+                        };
+                        if !carry_failed {
+                            return Err(error);
+                        }
+                        tracing::warn!(target: "session.restart", session = %started.id, error = %format_args!("{error:#}"), "could not lock the session after a failed copy");
+                        if let Some((before, admitted)) = restart_admission.take() {
+                            restore_failed_carry(&native, &started, &before, &admitted);
+                        }
+                        return Err(copy);
+                    }
+                };
                 if refused_before_removal && pending.is_none() {
                     if let Some((before, admitted)) = restart_admission.take() {
                         if let Some(mut restored) = restore_refused_restart(&native, &before, &admitted, Status::Starting)? {
+                            crate::server::reload::merge_runtime_fields(started, &mut restored);
+                            started = restored;
+                        }
+                    }
+                }
+                if carry_failed {
+                    if let Some((before, admitted)) = restart_admission.take() {
+                        if let Some(mut restored) = restore_failed_carry(&native, &started, &before, &admitted) {
                             crate::server::reload::merge_runtime_fields(started, &mut restored);
                             started = restored;
                         }
@@ -5711,6 +5898,12 @@ async fn prepare_agent_session_inner(
                     {
                         Err(error)
                     }
+                    Err(error) if error.is::<crate::session::conversation_carry::CarryFailed>() => {
+                        Err(anyhow::Error::new(
+                            crate::session::LifecycleReservationError::Superseded,
+                        )
+                        .context(crate::session::conversation_carry::CarryFailed))
+                    }
                     _ => Err(crate::session::LifecycleReservationError::Superseded.into()),
                 }
             }
@@ -5738,6 +5931,11 @@ async fn prepare_agent_session_inner(
                 launch_rejection(&state, &error, report_start || report_restart)
             {
                 response
+            } else if error.is::<crate::session::conversation_carry::CarryFailed>() {
+                crate::server::api::api_error_with_code_header(
+                    ApiErrorCode::StartFailed,
+                    carry_failure_message(&state, &id).await,
+                )
             } else if error.is::<crate::session::NativeStoreUnavailable>()
                 || error.is::<crate::session::LaunchFinalizationPending>()
             {
@@ -5784,6 +5982,7 @@ async fn prepare_agent_session_inner(
                     )
                 }
             };
+            let response = keep_carry_failure(&state, &id, &error, response).await;
             if restart_identity.is_some() || migration_failure {
                 drop(guard);
                 drop(submission);
@@ -6034,20 +6233,51 @@ mod restart_reason_tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_refusal_after_a_failed_copy_keeps_its_code_and_says_the_copy_failed() {
+        use crate::session::{conversation_carry::CarryFailed, StartBlocked};
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let error = anyhow::Error::new(StartBlocked::Archived).context(CarryFailed);
+        let response = lifecycle_rejection(&state, &error).unwrap();
+        let response = keep_carry_failure(&state, "gone", &error, response).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+            Some(crate::daemon::ApiErrorCode::SessionArchived)
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "session_archived");
+        assert_eq!(
+            body["message"],
+            format!("{CarryFailed} Also: {}", StartBlocked::Archived)
+        );
+    }
+
     #[test]
     #[serial_test::serial]
     fn a_profile_move_keeps_the_repair_decided_before_it() {
         let _app = crate::session::test_support::isolate_app_dir();
-        let mut row = Instance::new("repair", "/tmp/x");
-        row.tool = "b".into();
-        row.agent_name = Some("a".into());
-        let body = crate::daemon::RestartSessionBody {
-            tool: Some("b".into()),
-            require_account_carry: true,
-            ..Default::default()
-        };
-        admit_restart(&mut row, &body, true, true, false).unwrap();
-        assert_eq!(row.agent_name, None);
+        // A kept repair leaves the id live; a parked one files it under the launched account.
+        for (account_swap, live, parked) in [(true, Some("sid"), None), (false, None, Some("sid"))]
+        {
+            let mut row = Instance::new("repair", "/tmp/x");
+            row.tool = "b".into();
+            row.agent_name = Some("a".into());
+            row.agent_session_id = Some("sid".into());
+            let body = crate::daemon::RestartSessionBody {
+                tool: Some("b".into()),
+                ..Default::default()
+            };
+            admit_restart(&mut row, &body, account_swap, true, false).unwrap();
+            assert_eq!(row.agent_name, None, "account_swap={account_swap}");
+            assert_eq!(row.agent_session_id.as_deref(), live);
+            assert_eq!(row.prior_tool_session_ids.contains_key("a"), !account_swap);
+            row.swap_tool("a");
+            assert_eq!(row.agent_session_id.as_deref(), parked);
+        }
     }
 }
 

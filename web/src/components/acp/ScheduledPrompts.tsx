@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { BUTTON_GHOST_SM, BUTTON_PRIMARY_SM, INPUT, MENU, MENU_ITEM } from "../../lib/surfaces";
 
+import { useOutsideDismiss } from "../useOutsideDismiss";
 import { futureDeadline, refreshClock, useNow, type useScheduledPrompts } from "./useScheduledPrompts";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
 
@@ -40,14 +41,26 @@ export function SendLaterMenu({
   const [custom, setCustom] = useState(false);
   const [when, setWhen] = useState("");
   const [invalid, setInvalid] = useState("");
+  const box = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
 
-  function close() {
+  function dismiss() {
     setOpen(false);
     setCustom(false);
     setInvalid("");
+  }
+  function close() {
+    dismiss();
     trigger.current?.focus();
   }
+  // Safari on iPhone does not focus a tapped button, so there may be no blur to close on.
+  useOutsideDismiss(open, [box], (event) => {
+    if (event.type !== "keydown") dismiss();
+    // A dialog opened over the menu takes Escape for itself.
+    else if (!(event.target as Element).closest('[aria-modal="true"]')) close();
+  });
+  // Or it would be back with the next text.
+  if (open && disabled) dismiss();
 
   async function submit(dueAt: string | null) {
     if (await save(dueAt)) close();
@@ -65,19 +78,10 @@ export function SendLaterMenu({
 
   return (
     <div
+      ref={box}
       className="relative"
       onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) {
-          setOpen(false);
-          setCustom(false);
-          setInvalid("");
-        }
-      }}
-      onKeyDown={(event) => {
-        if (event.key === "Escape" && open) {
-          event.stopPropagation();
-          close();
-        }
+        if (!event.currentTarget.contains(event.relatedTarget)) dismiss();
       }}
     >
       <button
@@ -86,13 +90,13 @@ export function SendLaterMenu({
         className={`${BUTTON_GHOST_SM} min-w-8 !px-1.5 max-md:min-w-11`}
         disabled={disabled || pending}
         aria-label="Send options"
-        aria-expanded={open && !disabled}
+        aria-expanded={open}
         title={attachments ? "Send later is available for text messages" : "Send options"}
         onClick={() => (open ? close() : setOpen(true))}
       >
         <ChevronDown className="size-4" />
       </button>
-      {open && !disabled && (
+      {open && (
         <div
           className={`${MENU} absolute bottom-full right-0 z-30 mb-2 w-64`}
           role="group"

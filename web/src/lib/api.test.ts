@@ -2262,6 +2262,25 @@ it.each([
   expect((await api.saveSpeechWord(speechWord(word, ...heard), replaces)).ok).toBe(ok);
 });
 
+it.each([
+  ["beside one added elsewhere", ["old", "new", "theirs"], true],
+  ["without one taken out elsewhere", ["new"], true],
+  ["not saved", ["old", "gone"], false],
+  ["with the text it took out", ["old", "gone", "new"], false],
+])("judges an edit of My words without an answer by its own changes: %s", async (_, heard, ok) => {
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  fetchSpy.mockResolvedValueOnce(json({ words: [speechWord("alpha", ...heard)], hinted: 1 }));
+  expect((await api.saveSpeechWord(speechWord("alpha", "old", "new"), "alpha", ["old", "gone"])).ok).toBe(ok);
+});
+
+it("asks once more for an Undo without an answer", async () => {
+  const undo = ["one", "two"];
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  fetchSpy.mockResolvedValueOnce(json({ words: [], hinted: 0 }));
+  expect((await api.undoSpeechWord(undo)).ok).toBe(true);
+  expect(fetchSpy.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ undo }, { undo }]);
+});
+
 it("counts a delete without an answer as done while a word the Daemon keeps apart is left", async () => {
   fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
   fetchSpy.mockResolvedValueOnce(json({ words: [speechWord("ΟΔΟΣ")], hinted: 1 }));
