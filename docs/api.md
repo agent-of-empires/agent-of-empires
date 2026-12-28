@@ -1520,6 +1520,8 @@ leaves an already-running session alone, `/restart` performs the restart lifecyc
 Optional `profile`, `tool`, `command_override`, and `extra_args` replace the
 authoritative launch settings within the daemon's admitted operation. Omitted
 settings remain unchanged; a refused operation does not persist these edits.
+`discard_sandbox_container: true` restarts a sandboxed session on a new container, as
+`/recreate-container` does, and answers `409` `not_sandboxed` for any other session.
 Structured sessions replace their ACP worker without creating a tmux session.
 The outgoing worker must exit before its replacement is admitted.
 
@@ -2031,7 +2033,7 @@ These three routes answer `409` with `AoE-Error-Code: container_leave_required`,
 
 `leave_container` never removes a container, and `remove_container` never skips an unreachable runtime. If the runtime answers again and still has the container, a request with `leave_container` gets `409 container_removal_required` even when it also sets `remove_container`: to agree, send `remove_container` without `leave_container`. One change can ask both questions, for two containers; send both fields when the leave question follows the removal one.
 
-A start asks nothing. When the runtime of the session's container does not answer, the session gets a new container on the configured runtime, and its row carries `left_container`: the text for the user, with the old container's name and address and how to go back to it. The field stays until the session runs on that address again.
+A start asks nothing. When the runtime of the session's container does not answer, the session gets a new container on the configured runtime, and its row carries `left_container`: the text for the user, with the old container's name, every address where one was left, and how to go back. The field stays until the session runs on that address again.
 
 A runtime that answers still refuses a running or replaced container. One that answers with an error instead of the container's state, or denies permission, gives `409` with `AoE-Error-Code: sandbox_unreachable` on the first three routes and `worktree_restore_failed` on restore, which no consent skips.
 

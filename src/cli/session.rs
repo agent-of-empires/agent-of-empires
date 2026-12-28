@@ -246,6 +246,13 @@ pub struct RestartArgs {
     /// the Daemon.
     #[arg(long, conflicts_with = "all")]
     pub to_profile: Option<String>,
+
+    /// Remove the session's sandbox container and restart on a new one, created from the current
+    /// local image, through the Daemon. The files the session wrote outside its mounted folders
+    /// are lost. If the configured runtime still has a container an earlier start left there,
+    /// the session goes back to that one instead.
+    #[arg(long, conflicts_with = "all")]
+    pub recreate_container: bool,
 }
 
 #[derive(Args)]
@@ -1179,7 +1186,7 @@ async fn restart_session_dispatch(profile: &str, args: RestartArgs) -> Result<()
     let identifier = args
         .identifier
         .ok_or_else(|| anyhow::anyhow!("session identifier required (or pass --all)"))?;
-    if args.tool.is_some() || args.to_profile.is_some() {
+    if args.tool.is_some() || args.to_profile.is_some() || args.recreate_container {
         let body = crate::daemon::RestartSessionBody {
             size: crate::terminal::get_size().and_then(|(cols, rows)| {
                 Some(crate::daemon::TerminalSize {
@@ -1189,9 +1196,17 @@ async fn restart_session_dispatch(profile: &str, args: RestartArgs) -> Result<()
             }),
             tool: args.tool,
             profile: args.to_profile,
+            discard_sandbox_container: args.recreate_container,
             ..Default::default()
         };
-        let row = restart_through_daemon(Some(profile), &identifier, body, |_| Ok(())).await?;
+        let row = restart_through_daemon(Some(profile), &identifier, body, |row| {
+            anyhow::ensure!(
+                !args.recreate_container || row.is_sandboxed,
+                "Only a sandboxed session has a container to recreate"
+            );
+            Ok(())
+        })
+        .await?;
         println!("✓ Restarted session: {}", row.title);
         warn_left_containers(None, Some(&row.id)).await;
         return Ok(());

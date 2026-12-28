@@ -930,6 +930,7 @@ mod tests {
             ("other address", Some(PINNED), true, true, Some(HERE), true, Keep, "reused"),
             ("switch, old address dead", Some(PINNED), true, false, Some(HERE), true, replace(), "built"),
             ("recreate, old address dead", Some(PINNED), true, false, Some(HERE), true, Discard, "built"),
+            ("second address dead", Some(PINNED), true, false, Some(HERE), false, Keep, "built"),
             ("unidentified", Some(PINNED), true, true, None, false, Keep, "reused"),
             ("no pin", None, false, true, Some(HERE), false, Keep, "built"),
         ];
@@ -970,7 +971,7 @@ mod tests {
                         seed_running_resource(other.path(), "old", &sandbox.container_name);
                     }
                     if case.starts_with("answers after") {
-                        instance.left_sandbox_pin = Some(pin);
+                        instance.left_sandbox_pins = vec![pin];
                     } else {
                         instance.sandbox_pin = Some(pin);
                     }
@@ -979,7 +980,12 @@ mod tests {
                         let mut left = instance.sandbox_pin.clone().unwrap();
                         left.runtime.endpoint = HERE.into();
                         left.container_id = "left".into();
-                        instance.left_sandbox_pin = Some(left);
+                        instance.left_sandbox_pins = vec![left];
+                    }
+                    if case.starts_with("second") {
+                        let mut left = instance.sandbox_pin.clone().unwrap();
+                        left.runtime.endpoint = "ssh://older".into();
+                        instance.left_sandbox_pins = vec![left];
                     }
                     if same_id {
                         seed_running_resource(runtime.path(), "old", &sandbox.container_name);
@@ -1047,8 +1053,11 @@ mod tests {
                 let warned = row.left_container_warning();
                 assert_eq!(warned.is_some(), warns, "{case}: {warned:?}");
                 if warns {
-                    assert_eq!(row.left_sandbox_pin, before, "{case}");
-                    assert!(warned.unwrap().contains(PINNED), "{case}");
+                    assert_eq!(row.left_sandbox_pins.last(), before.as_ref(), "{case}");
+                    let warned = warned.unwrap();
+                    assert!(warned.contains(PINNED), "{case}");
+                    let second = case.starts_with("second");
+                    assert_eq!(warned.contains("ssh://older"), second, "{case}");
                 }
             }
         }

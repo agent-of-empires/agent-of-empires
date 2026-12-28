@@ -3045,6 +3045,11 @@ pub async fn restart_session(
     )]) {
         return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
     }
+    if body.discard_sandbox_container {
+        if let Some(response) = nothing_to_recreate(&state, &id).await {
+            return response;
+        }
+    }
     if body.expected_terminal_profile.is_some() {
         if !headers.contains_key(crate::daemon::RUNTIME_EPOCH_HEADER) {
             return crate::server::api::api_error_with_code_header(
@@ -3123,6 +3128,7 @@ pub async fn restart_session(
         && body.profile.is_none()
         && body.command_override.is_none()
         && !body.require_account_carry
+        && !body.discard_sandbox_container
     {
         if let Some((tool, generation)) = preferred_account_move(&state, &id).await {
             let stay = body.clone();
@@ -3149,6 +3155,24 @@ fn preferred_move_settled(response: &axum::response::Response) -> bool {
     response.status().is_success() || (response.status() == StatusCode::CONFLICT && !refused)
 }
 
+/// The refusal to recreate the container of a session that has none.
+async fn nothing_to_recreate(state: &Arc<AppState>, id: &str) -> Option<axum::response::Response> {
+    let sandboxed = {
+        let instances = state.instances.read().await;
+        let Some(instance) = instances.iter().find(|row| row.id == id) else {
+            return Some(crate::server::api::session_not_found());
+        };
+        instance.is_sandboxed()
+    };
+    (!sandboxed).then(|| {
+        api_error(
+            StatusCode::CONFLICT,
+            "not_sandboxed",
+            "Only a sandboxed session has a container to recreate".to_string(),
+        )
+    })
+}
+
 /// Restart a sandboxed session on a new container, created from the current local image. The
 /// container's filesystem outside its mounts is lost; the conversation resumes as on a restart.
 pub async fn recreate_container(
@@ -3160,19 +3184,8 @@ pub async fn recreate_container(
     {
         return response;
     }
-    let sandboxed = {
-        let instances = state.instances.read().await;
-        let Some(instance) = instances.iter().find(|row| row.id == id) else {
-            return crate::server::api::session_not_found();
-        };
-        instance.is_sandboxed()
-    };
-    if !sandboxed {
-        return api_error(
-            StatusCode::CONFLICT,
-            "not_sandboxed",
-            "Only a sandboxed session has a container to recreate".to_string(),
-        );
+    if let Some(response) = nothing_to_recreate(&state, &id).await {
+        return response;
     }
     prepare_agent_session(
         state,

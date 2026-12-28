@@ -198,17 +198,26 @@ pub fn release_sandbox_container(
     Ok(released)
 }
 
-/// Stops, and with `remove` deletes, the container on the pinned endpoint for a purge. It never
-/// fails the purge: what it returns is for the user, and says where a container may remain.
-pub(crate) fn purge_pinned_sandbox_container(
-    row: &super::Instance,
-    remove: bool,
-) -> Option<String> {
-    let pin = pinned_elsewhere(row.sandbox_pin.as_ref()).filter(|_| row.is_sandboxed())?;
+/// Stops, and with `remove` deletes, the containers on the pinned endpoint and on those that
+/// starts left behind, for a purge. It never fails the purge: what it returns is for the user,
+/// and says where a container may remain.
+pub(crate) fn purge_pinned_sandbox_containers(row: &super::Instance, remove: bool) -> Vec<String> {
+    if !row.is_sandboxed() {
+        return Vec::new();
+    }
+    pinned_elsewhere(row.sandbox_pin.as_ref())
+        .into_iter()
+        .chain(row.left_elsewhere())
+        .filter_map(|pin| purge_container(row, pin, remove))
+        .collect()
+}
+
+fn purge_container(row: &super::Instance, pin: &SandboxPin, remove: bool) -> Option<String> {
     let name = DockerContainer::generate_name(&row.id);
-    let removed = pin
-        .runtime
-        .stop_container(&pin.container_id)
+    // Asked first, with the short limit: a stop waits much longer for a silent endpoint.
+    let removed = (pin.runtime.exists_under_any_name(&name))
+        .map_err(anyhow::Error::from)
+        .and_then(|_| pin.runtime.stop_container(&pin.container_id))
         .and_then(|()| {
             if !remove {
                 return Ok(false);
@@ -219,7 +228,7 @@ pub(crate) fn purge_pinned_sandbox_container(
     match removed {
         Ok(removed) => {
             if remove {
-                DockerContainer::for_session(row).remove_named_ignore_volumes(&row.id);
+                DockerContainer::named(&name, Some(pin)).remove_named_ignore_volumes(&row.id);
             }
             removed.then(|| "Container removed".to_string())
         }
@@ -851,7 +860,11 @@ mod tests {
                 .unwrap(),
             );
             row.sandbox_pin = Some(pin);
-            let message = purge_pinned_sandbox_container(&row, true).unwrap();
+            // One that a start left behind goes the same way.
+            let mut left = row.clone();
+            left.left_sandbox_pins.extend(left.sandbox_pin.take());
+            let purged = if silent { &left } else { &row };
+            let message = purge_pinned_sandbox_containers(purged, true).concat();
             assert_eq!(message == "Container removed", reachable, "{message}");
 
             // Only an endpoint that does not answer can be left behind.

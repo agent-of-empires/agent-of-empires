@@ -1036,9 +1036,10 @@ pub struct Instance {
     /// Target of the last container this row built or adopted; absent on older rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_pin: Option<SandboxPin>,
-    /// The container a start left behind because its endpoint gave no answer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub left_sandbox_pin: Option<SandboxPin>,
+    /// The containers that starts left behind because their endpoints gave no answer, one per
+    /// endpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_sandbox_pins: Vec<SandboxPin>,
     /// Filesystem generation used by this container's private agent stores.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub sandbox_store_generation: u8,

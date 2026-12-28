@@ -633,58 +633,82 @@ impl Instance {
     /// name on the configured one is then another container, which no restart may clear away.
     pub fn settle_sandbox_endpoint(&mut self, store: &dyn SessionStore) -> Result<bool> {
         use containers::PinMove::{Forget, Keep, Leave, Repoint};
-        let left = self.left_sandbox_pin.as_ref();
+        let mut left = self.left_sandbox_pins.clone();
         let recorded = (self.sandbox_info.as_ref()).and_then(|info| info.container_id.as_deref());
         // One just left behind counts until a new container is recorded: it may answer again.
-        let unbuilt = left.filter(|left| recorded == Some(left.container_id.as_str()));
-        let Some(mut pin) = self.sandbox_pin.as_ref().or(unbuilt).cloned() else {
+        let unbuilt =
+            |left: &crate::session::SandboxPin| recorded == Some(left.container_id.as_str());
+        let pin = self
+            .sandbox_pin
+            .clone()
+            .or_else(|| left.iter().rposition(unbuilt).map(|at| left.remove(at)));
+        let Some(mut pin) = pin else {
             return Ok(false);
         };
         let config = store.launch_configuration(self.repo_config_path())?;
-        let older = left.filter(|_| self.sandbox_pin.is_some()).cloned();
         let moved = self.check_sandbox_endpoint(&config, &pin);
         let leaves = matches!(moved, Leave);
-        let (pin, left) = match moved {
-            Keep => (Some(pin), older),
-            Forget => (None, older),
+        // The session is back on this endpoint, so an older container left there is gone.
+        left.retain(|left| left.runtime.place() != pin.runtime.place());
+        let pin = match moved {
+            Keep => Some(pin),
+            Forget => None,
             Repoint(runtime) => {
                 pin.runtime = *runtime;
-                (Some(pin), older)
+                Some(pin)
             }
-            Leave => (None, Some(pin)),
+            Leave => {
+                left.push(pin);
+                None
+            }
         };
-        if (&pin, &left) == (&self.sandbox_pin, &self.left_sandbox_pin) {
+        if (&pin, &left) == (&self.sandbox_pin, &self.left_sandbox_pins) {
             return Ok(leaves);
         }
         let before = std::mem::replace(&mut self.sandbox_pin, pin.clone());
-        self.left_sandbox_pin.clone_from(&left);
+        self.left_sandbox_pins.clone_from(&left);
         store.update(|rows, _| {
             if let Some(row) = rows
                 .iter_mut()
                 .find(|row| row.id == self.id && row.sandbox_pin == before)
             {
                 row.sandbox_pin.clone_from(&pin);
-                row.left_sandbox_pin.clone_from(&left);
+                row.left_sandbox_pins.clone_from(&left);
             }
             Ok(())
         })?;
         Ok(leaves)
     }
 
+    /// The left containers, without one on the endpoint the session runs on again.
+    pub(crate) fn left_elsewhere(&self) -> impl Iterator<Item = &crate::session::SandboxPin> {
+        let now = self.sandbox_pin.as_ref().map(|pin| pin.runtime.place());
+        (self.left_sandbox_pins.iter()).filter(move |left| Some(left.runtime.place()) != now)
+    }
+
     /// What to tell the user once a start built a new container because the endpoint of the old
     /// one gave no answer.
     pub fn left_container_warning(&self) -> Option<String> {
-        let (left, now) = (self.left_sandbox_pin.as_ref()?, self.sandbox_pin.as_ref()?);
-        let place = left.runtime.place();
-        if place == now.runtime.place() {
-            return None;
-        }
+        self.sandbox_pin.as_ref()?;
+        let places: Vec<_> = self.left_elsewhere().map(|l| l.runtime.place()).collect();
+        let (at, again) = match places.as_slice() {
+            [] => return None,
+            [place] => (
+                format!("{place}, where its old one was built"),
+                place.as_str(),
+            ),
+            _ => (
+                format!("{}, where its old ones were built", places.join(" and ")),
+                "one of those addresses",
+            ),
+        };
         Some(format!(
             "This session now runs in another sandbox container, because AoE could not reach \
-             {place}, where its old one was built. The old container {} may still be running there, and \
-             holds any files saved outside the mounted folders. To go back to it, set AoE to use \
-             {place} again, then choose Recreate container in the web dashboard, which removes \
-             the container the session runs in now.",
+             {at}. A container named {} may still be running there, and holds any files saved \
+             outside the mounted folders. To go back to it, set AoE to use {again} again, then \
+             choose Recreate container in the dashboard or in the TUI's command palette, or run \
+             `aoe session restart --recreate-container` for this session. That removes the \
+             container the session runs in now.",
             DockerContainer::generate_name(&self.id),
         ))
     }

@@ -668,11 +668,12 @@ impl HomeView {
         self.diff_view = None;
         self.pending_stop_session = None;
         self.pending_stop_auxiliary = None;
-        if self
-            .confirm_dialog
-            .as_ref()
-            .is_some_and(|dialog| matches!(dialog.action(), "stop_auxiliary" | "stop_session"))
-        {
+        if self.confirm_dialog.as_ref().is_some_and(|dialog| {
+            matches!(
+                dialog.action(),
+                "stop_auxiliary" | "stop_session" | "recreate_container"
+            )
+        }) {
             self.confirm_dialog = None;
         }
         if self
@@ -1511,6 +1512,15 @@ impl HomeView {
                 None
             }
             "stop_session" => self.pending_stop_session.take().map(Action::StopSession),
+            "recreate_container" => {
+                if let Err(error) = self.recreate_confirmed_container() {
+                    self.info_dialog = Some(InfoDialog::new(
+                        "Container Not Recreated",
+                        &error.to_string(),
+                    ));
+                }
+                None
+            }
             "copy_undelivered_prompt" => {
                 if let Some(text) = self.undelivered_prompt.take() {
                     crate::tui::clipboard::copy_to_clipboard(&text);
@@ -3926,6 +3936,7 @@ impl HomeView {
                 ));
             }
             ActionId::Restart => self.open_restart_dialog(),
+            ActionId::RecreateContainer => self.confirm_recreate_container(),
             ActionId::Update => return self.run_update(update_info),
             ActionId::ToggleArchive => {
                 if self.selected_group.is_some() {

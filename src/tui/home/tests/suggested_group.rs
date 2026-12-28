@@ -737,6 +737,37 @@ fn the_row_shows_without_any_session() {
 
 #[test]
 #[serial]
+fn a_left_container_is_announced_once_also_by_a_later_tui() {
+    let mut env = create_test_env_with_sessions(1);
+    let instance = env.view.instances().next().unwrap().clone();
+    let mut row = crate::server::api::sessions::session_response_from_instance(&instance);
+    row.left_container = Some("left at A".into());
+    // As on launch: the start ran while no TUI was open.
+    env.view.prompt_failures_seeded = false;
+    env.view.announce_left_container(&row);
+    assert!(env.view.promote_left_container());
+
+    let cases = [
+        (Some("left at A"), false),
+        (Some("left at A and B"), true),
+        (None, false),
+        (Some("left at A and B"), true),
+    ];
+    for (warning, announced) in cases {
+        env.view.info_dialog = None;
+        // What a later TUI starts with.
+        let saved = crate::session::config::load_config().unwrap().unwrap();
+        let shown = saved.app_state.left_containers_shown;
+        env.view.left_containers = shown.into_iter().collect();
+        row.left_container = warning.map(str::to_owned);
+        env.view.announce_left_container(&row);
+        let shows = env.view.promote_left_container();
+        assert_eq!(shows, announced, "{warning:?}");
+    }
+}
+
+#[test]
+#[serial]
 fn an_undelivered_first_prompt_is_announced_once_per_failure() {
     let mut env = create_test_env_with_sessions(1);
     let instance = env.view.instances().next().unwrap().clone();

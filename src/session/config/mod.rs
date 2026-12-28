@@ -1047,6 +1047,10 @@ pub struct AppStateConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tips_seen: Vec<String>,
 
+    /// The warning about a left sandbox container that a TUI last showed, by session id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub left_containers_shown: std::collections::BTreeMap<String, String>,
+
     /// Successful session creations across all profiles, independent of telemetry.
     #[serde(default)]
     pub sessions_created: u64,

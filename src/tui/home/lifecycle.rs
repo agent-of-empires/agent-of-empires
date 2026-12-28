@@ -76,6 +76,9 @@ impl HomeView {
         } else {
             0
         };
+        let left_containers = (tips_config.app_state.left_containers_shown.iter())
+            .map(|(id, warning)| (id.clone(), warning.clone()))
+            .collect();
         let view_mode = ViewMode::default();
 
         let disk_watch = DiskWatchState {
@@ -416,7 +419,8 @@ impl HomeView {
             prompt_failures_announced: std::collections::HashSet::new(),
             prompt_failures_seeded: false,
             prompt_failure_queue: Vec::new(),
-            left_containers: HashMap::new(),
+            pending_recreate_container: None,
+            left_containers,
             left_container_queue: Vec::new(),
             container_removal_queue: Vec::new(),
             pending_container_removal: None,
