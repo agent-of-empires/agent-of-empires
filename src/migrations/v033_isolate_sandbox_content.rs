@@ -1071,13 +1071,23 @@ fn refuse_second_agent(
     let id = row.get("id").and_then(Value::as_str);
     for receipt in committed_receipts(app, id.context("sandbox row has no id")?)? {
         let roots = row_roots(&receipt.retired_identity, &receipt.tool, home, config)?;
-        let Some(agent) = agent_of(&roots) else {
-            continue;
-        };
         for part in receipt.roots {
             if part.published.is_none() {
                 continue;
             }
+            // The tool may run another agent by now. A plan of v1.31.0 can name
+            // several agents, and only then does the tool decide.
+            let roles = part.root.roles.iter();
+            let named: BTreeSet<_> = roles
+                .filter_map(|role| container_config::content_role_agent(role))
+                .collect();
+            let agent = match named.first() {
+                Some(agent) if named.len() == 1 => Some(*agent),
+                _ => agent_of(&roots),
+            };
+            let Some(agent) = agent else {
+                continue;
+            };
             if identity(&part.root.path)? == part.published {
                 earlier.push((agent, part.root.path.clone()));
             }
@@ -5819,8 +5829,8 @@ mod tests {
     /// Each session has its own store in a shared config directory, so only a
     /// session that ran another agent there is refused, even one that left no
     /// conversation. `+` starts another session, `-` gives the tool its own
-    /// directory, `=` the shared one again, `*` launches as v1.31.0 did, `!`
-    /// marks a refusal.
+    /// directory, `=` the shared one again, `~` has the custom agent run Codex,
+    /// `*` launches as v1.31.0 did, `!` marks a refusal.
     #[test]
     #[serial_test::serial]
     fn a_store_is_refused_only_to_a_second_agent_of_its_own_session() {
@@ -5832,6 +5842,7 @@ mod tests {
             "-codex claude =codex! claude",
             "*claude *codex claude codex! claude -codex",
             "-codex *claude =*codex claude codex",
+            "work ~work!",
         ] {
             let temporary = tempfile::tempdir().unwrap();
             let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
@@ -5841,25 +5852,35 @@ mod tests {
             let point = |tool: &str, folder: &str| {
                 crate::session::config::update_config(|config| {
                     let session = &mut config.session;
-                    session.custom_agents.insert("work".into(), "claude".into());
+                    session.custom_agents.insert("work".into(), "wrap".into());
                     let folder = home.join(folder).to_str().unwrap().to_owned();
                     session.agent_config_dir.insert(tool.into(), folder);
+                })
+                .unwrap();
+            };
+            let work_runs = |agent: &str| {
+                crate::session::config::update_config(|config| {
+                    let runs = &mut config.session.agent_execution_as;
+                    runs.insert("work".into(), agent.into());
                 })
                 .unwrap();
             };
             for tool in ["claude", "codex", "work"] {
                 point(tool, ".claude");
             }
+            work_runs("claude");
             let new = || crate::session::Instance::new("s", project.to_str().unwrap());
             let mut instance = new();
             for launch in launches.split(' ') {
-                let tool = launch.trim_matches(['+', '-', '=', '*', '!']);
+                let tool = launch.trim_matches(['+', '-', '=', '~', '*', '!']);
                 if launch.starts_with('+') {
                     instance = new();
                 } else if launch.starts_with('-') {
                     point(tool, "own");
                 } else if launch.starts_with('=') {
                     point(tool, ".claude");
+                } else if launch.starts_with('~') {
+                    work_runs("codex");
                 }
                 let mut next = instance.clone();
                 next.swap_tool(tool);
