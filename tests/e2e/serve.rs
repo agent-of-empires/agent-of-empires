@@ -36,6 +36,367 @@ fn seed_orphan_cleanup(h: &TuiTestHarness, names: &[&str]) -> PathBuf {
     path
 }
 
+const SERVE_FIXTURE_PASSPHRASE: &str = "fixture-serve-settings-passphrase";
+
+fn tunnel_settings_harness(name: &str) -> TuiTestHarness {
+    let mut h = TuiTestHarness::new_in_tmp(name);
+    h.stop_daemon_on_drop();
+    h.remove_env("AOE_SERVE_PORT");
+    h.set_env("AOE_SERVE_PASSPHRASE", SERVE_FIXTURE_PASSPHRASE);
+    let bin = h.install_path_command("cloudflared");
+    std::fs::write(
+        bin.join("cloudflared"),
+        "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n\
+         [ -e \"$HOME/fail-tunnel\" ] && exit 1\n\
+         echo 'https://fixture.trycloudflare.com' >&2\nexec sleep 3600\n",
+    )
+    .unwrap();
+    h
+}
+
+fn read_daemon_launch(h: &TuiTestHarness) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(daemon_launch_path(h)).unwrap()).unwrap()
+}
+
+#[test]
+#[parallel]
+fn serve_settings_survive_autostart() {
+    let mut h = tunnel_settings_harness("serve_settings");
+    let port = pick_free_port().to_string();
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let core_pid = daemon_pid(&h).unwrap();
+    let output = h.run_cli(&["serve", "--remote", "--no-tailscale", "--port", &port]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(out.contains("Waiting for the Daemon"), "{out}");
+    assert_eq!(
+        stderr.matches("https://fixture.trycloudflare.com").count(),
+        1
+    );
+    if cfg!(feature = "web") {
+        assert!(stderr.contains("Scan this QR code"), "{stderr}");
+    }
+    let pid = daemon_pid(&h).unwrap();
+    assert_ne!(pid, core_pid);
+    let unchanged = h.run_cli_ok(&["serve", "--remote", "--no-open"]);
+    assert!(unchanged.contains("no restart was needed"), "{unchanged}");
+    assert_eq!(daemon_pid(&h), Some(pid));
+
+    h.run_cli_ok(&["serve", "--stop"]);
+    h.remove_env("AOE_SERVE_PASSPHRASE");
+    let error = h.run_cli_exit(2, &["list"]);
+    assert!(
+        error.contains("Set AOE_SERVE_PASSPHRASE and try again")
+            && error.contains("aoe serve --core-only"),
+        "{error}"
+    );
+    h.set_env("AOE_SERVE_PASSPHRASE", SERVE_FIXTURE_PASSPHRASE);
+    h.run_cli_ok(&["list"]);
+    let launch = read_daemon_launch(&h);
+    assert_eq!(launch["port"], port.parse::<u16>().unwrap());
+    assert_eq!(launch["remote"], true);
+}
+
+#[test]
+#[parallel]
+fn serve_settings_tui_can_turn_off_autostart() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("serve_settings_tui");
+    h.stop_daemon_on_drop();
+    h.run_cli_ok(&["serve", "--core-only"]);
+    h.run_cli_ok(&[
+        "serve",
+        "--port",
+        &pick_free_port().to_string(),
+        "--no-open",
+    ]);
+    h.spawn_tui();
+    h.wait_for_ready();
+    h.send_keys("s");
+    h.wait_for("Settings");
+    h.send_keys("/");
+    h.type_text("Web dashboard on autostart");
+    h.wait_for("Web dashboard on autostart");
+    h.send_keys("Enter");
+    h.send_keys("Enter");
+    h.send_keys("C-s");
+    let config = app_dir_in(h.home_path()).join("config.toml");
+    wait_until(Duration::from_secs(5), Duration::from_millis(25), || {
+        let raw = std::fs::read_to_string(&config).map_err(|error| error.to_string())?;
+        let saved: toml::Table = toml::from_str(&raw).map_err(|error| error.to_string())?;
+        (saved["serve"]["enabled"].as_bool() == Some(false))
+            .then_some(())
+            .ok_or_else(|| h.capture_screen())
+    });
+    h.send_keys("Escape");
+    h.send_keys("Escape");
+    h.wait_for_ready();
+    h.send_keys("q");
+    h.wait_for("Quit Agent of Empires");
+    h.send_keys("y");
+    h.wait_for_exit(Duration::from_secs(10));
+    h.run_cli_ok(&["serve", "--stop"]);
+    h.run_cli_ok(&["list"]);
+    assert_eq!(read_daemon_launch(&h)["core_only"], true);
+}
+
+#[test]
+#[parallel]
+fn serve_settings_failed_replacement_preserves_config_and_rollback() {
+    let h = tunnel_settings_harness("serve_settings_failure");
+    let port = pick_free_port().to_string();
+    h.run_cli_ok(&["serve", "--core-only"]);
+    h.run_cli_ok(&["serve", "--remote", "--no-tailscale", "--port", &port]);
+    let pid = daemon_pid(&h);
+    let config = app_dir_in(h.home_path()).join("config.toml");
+    let saved = std::fs::read(&config).unwrap();
+    let occupied = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let taken = occupied.local_addr().unwrap().port().to_string();
+    let error = h.run_cli_err(&["serve", "--port", &taken, "--no-open"]);
+    assert!(
+        error.contains(&format!("Cannot bind Web Daemon to 127.0.0.1:{taken}")),
+        "{error}"
+    );
+    assert_eq!(daemon_pid(&h), pid);
+    assert_eq!(std::fs::read(&config).unwrap(), saved);
+
+    std::fs::write(h.home_path().join("fail-tunnel"), "").unwrap();
+    let error = h.run_cli_err(&[
+        "serve",
+        "--port",
+        &pick_free_port().to_string(),
+        "--no-open",
+    ]);
+    assert!(error.contains("aoe serve --rollback"), "{error}");
+    assert_eq!(std::fs::read(&config).unwrap(), saved);
+    std::fs::remove_file(h.home_path().join("fail-tunnel")).unwrap();
+    h.run_cli_ok(&["serve", "--rollback"]);
+    let launch = read_daemon_launch(&h);
+    assert_eq!(launch["port"], port.parse::<u16>().unwrap());
+    assert_eq!(launch["remote"], true);
+}
+
+#[test]
+#[parallel]
+fn serve_settings_resolve_auth_again_for_changed_host() {
+    let mut h = TuiTestHarness::new_in_tmp("serve_settings_host");
+    h.stop_daemon_on_drop();
+    h.set_env("AOE_SERVE_PASSPHRASE", "fixture-serve-settings-passphrase");
+    let port = pick_free_port().to_string();
+    h.run_cli_ok(&[
+        "serve",
+        "--port",
+        &port,
+        "--auth",
+        "passphrase",
+        "--no-open",
+    ]);
+    let output = h.run_cli(&["serve", "--host", "0.0.0.0", "--no-open"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("SECURITY WARNING: Binding to 0.0.0.0")
+    );
+    let launch: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(daemon_launch_path(&h)).unwrap()).unwrap();
+    assert_eq!(launch["auth_mode"], "token");
+    assert_eq!(launch["port"], port.parse::<u16>().unwrap());
+}
+
+#[test]
+#[parallel]
+fn serve_settings_preserve_token_mode_second_factor() {
+    let mut h = TuiTestHarness::new_in_tmp("serve_settings_second_factor");
+    h.stop_daemon_on_drop();
+    h.remove_env("AOE_SERVE_PORT");
+    const SECRET: &str = "fixture-original-serve-passphrase";
+    h.set_env("AOE_SERVE_PASSPHRASE", "");
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let pid = daemon_pid(&h).unwrap();
+    let config = app_dir_in(h.home_path()).join("config.toml");
+    let before = std::fs::read(&config).unwrap();
+    let port = pick_free_port().to_string();
+    let refused = h.run_cli_err(&["serve", "--port", &port, "--auth", "token", "--no-open"]);
+    assert!(
+        refused.contains("passphrase must not be empty"),
+        "{refused}"
+    );
+    assert_eq!(daemon_pid(&h), Some(pid));
+    assert_eq!(std::fs::read(config).unwrap(), before);
+
+    h.set_env("AOE_SERVE_PASSPHRASE", SECRET);
+    h.run_cli_ok(&["serve", "--port", &port, "--auth", "token", "--no-open"]);
+    assert_original_passphrase_login(&h, SECRET);
+
+    h.set_env("AOE_SERVE_PASSPHRASE", "fixture-other-shell-passphrase");
+    h.run_cli_ok(&[
+        "serve",
+        "--port",
+        &pick_free_port().to_string(),
+        "--no-open",
+    ]);
+    assert_original_passphrase_login(&h, SECRET);
+    let pid = daemon_pid(&h);
+    let refused = h.run_cli_err(&[
+        "serve",
+        "--auth",
+        "token",
+        "--passphrase",
+        "fixture-new-passphrase",
+        "--no-open",
+    ]);
+    assert!(
+        refused.contains("passphrase protecting saved logins"),
+        "{refused}"
+    );
+    assert_eq!(daemon_pid(&h), pid);
+    assert_original_passphrase_login(&h, SECRET);
+    h.run_cli_ok(&["serve", "--stop"]);
+
+    h.remove_env("AOE_SERVE_PASSPHRASE");
+    let error = h.run_cli_err(&["acp", "status", "no-such-session"]);
+    assert!(
+        error.contains("Set AOE_SERVE_PASSPHRASE and try again"),
+        "{error}"
+    );
+    assert!(!daemon_pid_path(&h).exists());
+
+    let logins = app_dir_in(h.home_path()).join("login_sessions.toml");
+    let saved = std::fs::read(&logins).unwrap();
+    h.run_cli_ok(&[
+        "serve",
+        "--port",
+        &pick_free_port().to_string(),
+        "--no-open",
+    ]);
+    h.run_cli_ok(&[
+        "serve",
+        "--port",
+        &pick_free_port().to_string(),
+        "--no-open",
+    ]);
+    assert_eq!(std::fs::read(logins).unwrap(), saved);
+}
+
+#[test]
+#[parallel]
+fn serve_settings_preserve_saved_restrictions_on_private_promotion() {
+    let mut h = TuiTestHarness::new_in_tmp("serve_settings_restrictions");
+    h.stop_daemon_on_drop();
+    h.remove_env("AOE_CITYHALL_MODE");
+    h.remove_env("AOE_SERVE_PASSPHRASE");
+    h.run_cli_ok(&["serve", "--core-only"]);
+    h.run_cli_ok(&[
+        "serve",
+        "--port",
+        &pick_free_port().to_string(),
+        "--read-only",
+        "--cityhall",
+        "--behind-proxy",
+        "--allowed-host",
+        "portal.example",
+        "--allowed-origin",
+        "https://portal.example:8443",
+        "--no-open",
+    ]);
+    let read = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(daemon_launch_path(&h)).unwrap()).unwrap()
+    };
+    let restricted = read();
+
+    h.run_cli_ok(&["serve", "--stop"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
+    h.run_cli_ok(&[
+        "serve",
+        "--port",
+        &pick_free_port().to_string(),
+        "--no-open",
+    ]);
+    let promoted = read();
+    for field in [
+        "read_only",
+        "cityhall",
+        "behind_proxy",
+        "allowed_host",
+        "allowed_origin",
+    ] {
+        assert_eq!(promoted[field], restricted[field], "{field}");
+    }
+    assert_eq!(promoted["read_only"], true);
+    assert_eq!(promoted["cityhall"], true);
+
+    h.run_cli_ok(&["serve", "--stop"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let socket = app_dir_in(h.home_path()).join("daemon/api.sock");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            agent_of_empires::daemon::local_unix_client(socket)
+                .unwrap()
+                .patch_settings(&serde_json::json!({"serve": {"enabled": false}}))
+                .await
+                .unwrap();
+        });
+    h.run_cli_ok(&[
+        "serve",
+        "--port",
+        &pick_free_port().to_string(),
+        "--no-open",
+    ]);
+    let promoted = read();
+    assert_eq!(promoted["read_only"], false);
+    assert_eq!(promoted["cityhall"], false);
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn serve_settings_refuse_pre_transport_daemon_without_disk_fallback() {
+    use std::os::unix::process::CommandExt;
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let h = TuiTestHarness::new_in_tmp("serve_settings_legacy");
+    let app = app_dir_in(h.home_path());
+    let config = app.join("config.toml");
+    let before = std::fs::read(&config).unwrap();
+    nix::unistd::mkfifo(
+        &h.home_path().join("serve"),
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    let child = ChildGuard(
+        std::process::Command::new("cat")
+            .arg0("aoe")
+            .arg("serve")
+            .current_dir(h.home_path())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    std::fs::write(daemon_pid_path(&h), pid.to_string()).unwrap();
+    let error = h.run_cli_err(&["serve", "--host", "localhost", "--port", "43210"]);
+    assert!(
+        error.contains("does not support updating Web serving settings"),
+        "{error}"
+    );
+    assert!(pid_alive(pid as i32));
+    assert_eq!(daemon_pid(&h), Some(pid));
+    assert_eq!(std::fs::read(config).unwrap(), before);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[parallel]
@@ -212,6 +573,169 @@ async fn assert_ready_policy(socket: &std::path::Path, port: u16) {
         let [(header, value)] = code.header();
         assert_eq!(response.headers().get(header).unwrap(), value);
     }
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn last_local_writers_refuse_an_unreachable_daemon() {
+    use std::{io::Write, process::Stdio};
+
+    let h = TuiTestHarness::new_in_tmp("cli-writers-offline");
+    let rows = seed_orphan_cleanup(&h, &["orphan"]);
+    let store = h.home_path().join(".claude/projects/import");
+    std::fs::create_dir_all(&store).unwrap();
+    let transcript = serde_json::json!({"cwd": h.home_path(), "type": "user", "message": {"content": "Import me"}});
+    std::fs::write(store.join("conversation.jsonl"), transcript.to_string()).unwrap();
+
+    let before = std::fs::read(&rows).unwrap();
+    for command in [
+        &["session", "import", "--all", "--yes"][..],
+        &["session", "set-session-id", "orphan", ""],
+        &["worktree", "cleanup", "--force"],
+    ] {
+        let mut child = h
+            .cli_command(&[&["--daemon-url", "http://127.0.0.1:0"][..], command].concat())
+            .current_dir(h.home_path())
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(b"yes\n");
+        let output = child.wait_with_output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{command:?}");
+        assert!(
+            error.contains("endpoint")
+                || error.contains("transport")
+                || error.contains("unreachable"),
+            "{command:?}: {error}"
+        );
+        assert_eq!(std::fs::read(&rows).unwrap(), before, "{command:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn cli_import_and_resume_target_commit_through_the_running_daemon() {
+    use agent_of_empires::session::{Instance, ResumeIntent};
+
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli-import-resume");
+    h.stop_daemon_on_drop();
+    h.remove_env("AOE_CITYHALL_MODE");
+    let daemon_store = h.home_path().join("daemon-claude");
+    h.set_env("CLAUDE_CONFIG_DIR", daemon_store.to_str().unwrap());
+    h.run_cli_ok(&["serve", "--core-only"]);
+    h.remove_env("CLAUDE_CONFIG_DIR");
+    let store = h.home_path().join(".claude");
+    let transcripts = store.join("projects/import");
+    std::fs::create_dir_all(&transcripts).unwrap();
+    let transcript = serde_json::json!({"cwd": h.home_path(), "type": "user", "message": {"content": "Import me"}});
+    std::fs::write(
+        transcripts.join("conversation.jsonl"),
+        transcript.to_string(),
+    )
+    .unwrap();
+
+    let preview = h.run_cli_ok(&["session", "import", "--all", "--dry-run"]);
+    assert!(
+        preview.contains("Import me")
+            && preview.contains("Dry run")
+            && preview.contains(store.to_str().unwrap())
+    );
+    let rows = h.try_read_sessions();
+    assert!(rows.is_null() || rows.as_array().is_some_and(Vec::is_empty));
+    h.run_cli_ok(&["session", "import", "--all", "--yes", "--group", "imports"]);
+    let row: Instance = serde_json::from_value(h.read_sessions()[0].clone()).unwrap();
+    assert_eq!(row.resume_intent, ResumeIntent::Use("conversation".into()));
+    assert_eq!(row.group_path, "imports");
+    let duplicate = h.run_cli_ok(&["session", "import", "--all", "--yes"]);
+    assert!(duplicate.contains("1 already imported"));
+
+    h.run_cli_ok(&["session", "set-session-id", &row.id, ""]);
+    let row: Instance = serde_json::from_value(h.read_sessions()[0].clone()).unwrap();
+    assert_eq!(row.resume_intent, ResumeIntent::Cleared);
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn full_worktree_cleanup_confirms_rows_and_checkouts_on_the_daemon() {
+    use agent_of_empires::git::GitWorktree;
+    use std::{io::Write, process::Stdio};
+
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli-worktree-cleanup");
+    h.stop_daemon_on_drop();
+    h.remove_env("AOE_CITYHALL_MODE");
+    std::fs::write(h.home_path().join("blocked"), b"not a directory").unwrap();
+    let rows = seed_orphan_cleanup(&h, &["orphan", "with-history", "blocked/checkout"]);
+    let mut existing = h.read_sessions();
+    existing[1]["agent_session_id"] = serde_json::json!("retained-conversation");
+    let retained_id = existing[1]["id"].as_str().unwrap().to_owned();
+    std::fs::write(&rows, serde_json::to_vec(&existing).unwrap()).unwrap();
+    let repo = h.project_path();
+    crate::harness::init_git_repo(&repo);
+    let checkout = h.home_path().join("checkout");
+    GitWorktree::new(repo.clone())
+        .unwrap()
+        .create_worktree("feature", &checkout, true, None)
+        .unwrap();
+    h.run_cli_ok(&["serve", "--core-only"]);
+
+    let run = |consent: &str| {
+        let mut child = h
+            .cli_command(&["worktree", "cleanup", "--force"])
+            .current_dir(&repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(consent.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let before = std::fs::read(&rows).unwrap();
+    assert!(run("no\n").contains("Cleanup cancelled"));
+    assert_eq!(std::fs::read(&rows).unwrap(), before);
+    assert!(checkout.is_dir());
+    let applied = run("yes\n");
+    assert!(
+        applied.contains("Cleanup complete: 2 items removed"),
+        "{applied}"
+    );
+    assert!(
+        applied.contains(&format!(
+            r#"Kept "with-history" ({retained_id}): it has a saved conversation"#
+        )) && applied.contains(&format!("aoe rm --purge {retained_id}")),
+        "{applied}"
+    );
+    assert!(
+        applied.contains("checkout could not be verified"),
+        "{applied}"
+    );
+    let remaining = h.read_sessions();
+    let remaining: Vec<_> = remaining
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(remaining, ["with-history", "blocked/checkout"]);
+    assert!(!checkout.exists());
 }
 
 #[cfg(unix)]
@@ -2484,7 +3008,7 @@ fn cli_serve_restart_replays_the_recorded_passphrase_gate() {
 }
 
 /// A `tailscale` whose Serve config is the returned file. With `AOE_TEST_SERVE_GO` set, adding a
-/// route returns once that file exists.
+/// route returns once that file exists. With `AOE_TEST_SERVE_OFF_HANGS` set, removing one hangs.
 fn fake_tailnet(h: &mut TuiTestHarness) -> std::path::PathBuf {
     let bin = h.home_path().join("fake-bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -2498,7 +3022,9 @@ case "$*" in
   "serve --bg "*)
     route "$4" > "$AOE_TEST_SERVE_STATE"
     until test -z "$AOE_TEST_SERVE_GO" || test -f "$AOE_TEST_SERVE_GO"; do sleep 0.05; done ;;
-  "serve --https=443 off") echo '{}' > "$AOE_TEST_SERVE_STATE" ;;
+  "serve --https=443 off")
+    test -z "$AOE_TEST_SERVE_OFF_HANGS" || exec sleep 10
+    echo '{}' > "$AOE_TEST_SERVE_STATE" ;;
 esac
 "#,
     );
@@ -2588,6 +3114,76 @@ fn a_signal_during_a_blocked_start_removes_the_tailnet_route() {
         exited.ok_or_else(|| "still starting".to_string())
     });
     assert_eq!(std::fs::read_to_string(&state).unwrap().trim(), "{}");
+}
+
+/// The plugin host starts last, after the route, and its start can wait on the plugin database.
+/// Whether that step ends before the forced exit begins, during its cleanup or never, a start that
+/// got a signal must not say that it is ready.
+#[test]
+#[parallel]
+fn a_signal_ends_a_start_that_blocks_in_the_plugin_host() {
+    use std::io::{Read, Write};
+    for unblocked in ["never", "at once", "during the forced exit"] {
+        let mut h = TuiTestHarness::new_in_tmp("serve_plugin_blocked_start");
+        h.append_config("[logging]\nfile_path = \"start.log\"\nrotation = \"never\"");
+        h.set_env("AOE_LOG_LEVEL", "info");
+        let state = fake_tailnet(&mut h);
+        let go = h.home_path().join("serve.go");
+        h.set_env("AOE_TEST_SERVE_GO", &go);
+        if unblocked == "during the forced exit" {
+            h.set_env("AOE_TEST_SERVE_OFF_HANGS", "1");
+        }
+        let app = app_dir_in(h.home_path());
+        // Each owed cleanup waits out SQLite's 5 s busy timeout, so together they outlast this test.
+        let owed = app.join("suggestions-cleanup-pending");
+        std::fs::create_dir_all(&owed).unwrap();
+        for n in 0..12 {
+            std::fs::write(owed.join(format!("acme.gone{n}")), "").unwrap();
+        }
+        let port = pick_free_port().to_string();
+        let mut daemon = h
+            .cli_command(&["serve", "--foreground", "--tailnet", "--port", &port])
+            .spawn()
+            .unwrap();
+        let wait_for_file = |path: &std::path::Path, text: &str| {
+            wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+                let found = std::fs::read_to_string(path).unwrap_or_default();
+                found.contains(text).then_some(()).ok_or(found)
+            });
+        };
+        wait_for_file(&state, "Proxy");
+        // The host has opened its database by now, and does not write to it before it starts.
+        let db = rusqlite::Connection::open(app.join("plugin_events.db")).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::fs::write(&go, "").unwrap();
+        let log = app.join("start.log");
+        wait_for_file(&log, "could not clear published suggestions");
+
+        let mut probe =
+            std::net::TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect probe");
+        write!(probe, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+
+        let pid = nix::unistd::Pid::from_raw(daemon.id() as i32);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        if unblocked == "during the forced exit" {
+            wait_for_file(&log, "forcing exit");
+        }
+        if unblocked != "never" {
+            db.execute_batch("ROLLBACK").unwrap();
+        }
+        wait_until(Duration::from_secs(20), Duration::from_millis(50), || {
+            let exited = daemon.try_wait().unwrap();
+            exited.ok_or_else(|| "still starting".to_string())
+        });
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(!log.contains("daemon ready"), "{unblocked}: {log}");
+        let mut answer = Vec::new();
+        let _ = probe.read_to_end(&mut answer);
+        assert!(answer.is_empty(), "{unblocked}: the probe got an answer");
+        if unblocked != "during the forced exit" {
+            assert_eq!(std::fs::read_to_string(&state).unwrap().trim(), "{}");
+        }
+    }
 }
 
 /// Answer one CityHall bundle request and report its head.

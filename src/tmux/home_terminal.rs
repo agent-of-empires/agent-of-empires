@@ -6,7 +6,9 @@ use std::sync::{Mutex, MutexGuard};
 use anyhow::{bail, Result};
 
 use super::terminal_session::PairedTerminal;
-use super::utils::{input_pane, name_digest, pane_ended, probe_pane, running_by_kind, PaneProbe};
+use super::utils::{
+    input_pane, is_input_pane, name_digest, pane_ended, probe_pane, running_by_kind, PaneProbe,
+};
 use super::{SessionKind, HOME_TERMINAL_PREFIX};
 use crate::session::{LegacyToolObservation, PaneNotRunning};
 
@@ -93,12 +95,7 @@ pub fn running() -> Result<Vec<u32>> {
 /// The tmux session of shell `index` while it is the one in `pane`, not a later one.
 pub fn find(index: u32, pane: &LegacyToolObservation) -> Result<Option<String>> {
     let name = session_name(index)?;
-    let current = input_pane(&name);
-    anyhow::ensure!(
-        current.is_some() || pane_ended(&name),
-        "tmux did not answer"
-    );
-    Ok((current.as_ref() == Some(pane)).then_some(name))
+    Ok(is_input_pane(&name, pane)?.then_some(name))
 }
 
 /// Ends shell `index` if it still is the one in `pane`. A later shell with its number stays.

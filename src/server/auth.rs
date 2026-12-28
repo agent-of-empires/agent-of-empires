@@ -320,6 +320,13 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
     if path == "/api/login/logout-all" && method == Method::POST {
         return true;
     }
+    // Adding a device: making its code, then allowing the one that used it.
+    if method == Method::POST
+        && (path == "/api/login/device-codes"
+            || (path.starts_with("/api/login/device-codes/") && path.ends_with("/allow")))
+    {
+        return true;
+    }
     if let Some(rest) = path.strip_prefix("/api/login/sessions/") {
         if method == Method::DELETE && !rest.is_empty() {
             return true;
@@ -862,7 +869,7 @@ pub struct CredentialFreeCaller(pub IpAddr);
 #[derive(Clone, Copy, Debug)]
 pub struct CallerAddress(pub IpAddr);
 
-fn rate_limited_response(remaining_secs: u64) -> Response {
+pub(super) fn rate_limited_response(remaining_secs: u64) -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
         [("Retry-After", remaining_secs.to_string())],
@@ -1858,6 +1865,10 @@ mod tests {
             (Method::PATCH, "/api/sessions/abc123/mcp-access"),
             (Method::POST, "/api/login/logout-all"),
             (Method::DELETE, "/api/login/sessions/abc123"),
+            (Method::POST, "/api/login/device-codes"),
+            (Method::POST, "/api/login/device-codes/"),
+            (Method::POST, "/api/login/device-codes/abc123/allow"),
+            (Method::POST, "/api/login/device-codes/abc123/allow/"),
             (Method::POST, "/api/passkeys/register/start"),
             (Method::POST, "/api/passkeys/register/finish"),
             (Method::DELETE, "/api/passkeys/abc123"),

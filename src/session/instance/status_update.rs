@@ -1409,10 +1409,24 @@ impl Instance {
             ModeEvidence::Kept { pane: Some(pane) }
         };
 
-        // Nothing runs behind a dead pane's viewer, so it resolves as any dead pane does below.
-        let Some(candidate) = detection.status.or(is_dead.then_some(Status::Idle)) else {
-            // The screen is a live agent-owned viewer; the last known status
-            // stands rather than being overwritten by what a pager shows.
+        let has_command_override = self.has_command_override();
+        let stale_shell = || {
+            !has_command_override
+                && !is_dead
+                && if policy.observe_ownership {
+                    !live_owned
+                } else {
+                    self.pane_is_stale_shell(metadata, session)
+                }
+        };
+        // A viewer can outlive its agent in the capture; a dead pane or a stale shell
+        // still needs the ordinary exited-agent resolution.
+        let kept_on_shell = capture_ok && detection.status.is_none() && stale_shell();
+        let Some(candidate) = detection
+            .status
+            .or((is_dead || kept_on_shell).then_some(Status::Idle))
+        else {
+            // A live agent-owned viewer keeps its last status.
             self.stamp_capture(capture_ok, activity, captured_at, is_dead);
             self.detection.rule = Some(detection.rule);
             self.detection.observation_key = observation_key;
@@ -1431,16 +1445,10 @@ impl Instance {
                 None => (candidate, detection.rule, false),
             }
         } else {
-            let has_command_override = self.has_command_override();
-            let shell_stale = (candidate == Status::Idle
-                || (candidate == Status::Waiting && !detection.visible))
-                && !has_command_override
-                && !is_dead
-                && if policy.observe_ownership {
-                    !live_owned
-                } else {
-                    self.pane_is_stale_shell(metadata, session)
-                };
+            let shell_stale = kept_on_shell
+                || ((candidate == Status::Idle
+                    || (candidate == Status::Waiting && !detection.visible))
+                    && stale_shell());
             let status = resolve_detected_status(
                 candidate,
                 is_dead,
@@ -2458,6 +2466,61 @@ contains = "plugin-says-busy"
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         false
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn kept_viewer_status_ends_when_the_agent_returns_to_a_shell() {
+        tmux::test_helpers::require_tmux!();
+        let home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("kept viewer", home.path().to_str().unwrap());
+        inst.tool = "claude".into();
+        inst.command = "claude".into();
+        inst.view = crate::session::View::Terminal;
+        inst.status = Status::Running;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let frame = home.path().join("viewer.txt");
+        std::fs::write(&frame, "showing detailed transcript · ctrl+o to toggle\n").unwrap();
+        let _pane = spawn_pane(&name, "PS1='aoe-test$ ' exec bash --noprofile --norc -i");
+        assert!(wait_for_pane(&name, "aoe-test$"));
+        let pane = tmux::first_pane_id(&name).unwrap();
+        let launch = format!("cat {}; cat", shell_quote(&frame));
+        let typed = crate::tmux::tmux_command()
+            .args(["send-keys", "-t", &pane, "-l", &launch])
+            .output()
+            .unwrap();
+        assert!(typed.status.success());
+        let entered = crate::tmux::tmux_command()
+            .args(["send-keys", "-t", &pane, "Enter"])
+            .output()
+            .unwrap();
+        assert!(entered.status.success());
+        tmux::test_helpers::wait_for_pane_command(&pane, "cat");
+        assert!(wait_for_pane(&name, "showing detailed transcript"));
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        let now = Timestamp::now().as_unix_secs();
+        let active = live_pane_metadata(&name, "cat", Some(now - 1));
+        inst.update_status_with_metadata_inner(Some(&active), Some(&name));
+        assert_eq!(inst.detection.rule, Some("transcript_viewer"));
+        assert_eq!(inst.status, Status::Running, "live viewer keeps its status");
+
+        let sent = crate::tmux::tmux_command()
+            .args(["send-keys", "-t", &pane, "C-d"])
+            .output()
+            .unwrap();
+        assert!(sent.status.success());
+        let shell = tmux::test_helpers::wait_for_pane_shell(&pane);
+        assert!(wait_for_pane(&name, "aoe-test$"));
+        let exited = live_pane_metadata(&name, &shell, Some(now));
+        inst.update_status_with_metadata_inner(Some(&exited), Some(&name));
+        assert_eq!(inst.detection.rule, Some("transcript_viewer"));
+        assert_eq!(
+            inst.status,
+            Status::Error,
+            "exited agent must not remain Running"
+        );
+        assert!(inst.detection.ended);
     }
 
     #[test]

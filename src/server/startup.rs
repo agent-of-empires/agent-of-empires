@@ -180,6 +180,11 @@ impl RemoteServeUrl {
             .map_or(self.healthy, |reach| *reach.borrow())
     }
 
+    /// The public URL without the token, while other devices can open it.
+    pub(super) fn advertised(&self) -> Option<&str> {
+        advertises_url(self.reach()).then_some(self.base_url.as_str())
+    }
+
     fn contents(&self, reach: FunnelReach, token: Option<&str>) -> String {
         if advertises_url(reach) {
             return remote_serve_url_contents(&self.base_url, self.local_port, token);
@@ -280,21 +285,40 @@ const STARTUP_STOP_GRACE: Duration = Duration::from_secs(3);
 
 /// Ends a start that a signal cannot reach, because one of its steps blocks. A step that owns
 /// the tunnel holds `tunnel`, so its own cleanup finishes first. `tunnel` is weak because a
-/// start that fails removes its route by dropping the handle.
+/// start that fails removes its route by dropping the handle. Returns only if the normal shutdown
+/// takes over, `serving`, before the grace ends.
 async fn force_startup_exit(
     terminated: CancellationToken,
+    serving: CancellationToken,
     tunnel: std::sync::Weak<tokio::sync::Mutex<Option<tunnel::TunnelHandle>>>,
+    plugin_host: Arc<std::sync::OnceLock<Arc<crate::plugin::host::PluginHost>>>,
 ) {
-    terminated.cancelled().await;
-    tokio::time::sleep(STARTUP_STOP_GRACE).await;
+    let overdue = async {
+        terminated.cancelled().await;
+        tokio::time::sleep(STARTUP_STOP_GRACE).await;
+    };
+    tokio::select! {
+        biased;
+        () = serving.cancelled() => return,
+        () = overdue => {}
+    }
     tracing::warn!(target: "serve.shutdown", "startup did not stop within the grace window, forcing exit");
-    if let Some(tunnel) = tunnel.upgrade() {
+    let reap_plugins = async {
+        if let Some(host) = plugin_host.get() {
+            let _ = tokio::time::timeout(SHUTDOWN_GRACE * 4 / 5, host.shutdown()).await;
+        }
+    };
+    let remove_tunnel = async {
+        let Some(tunnel) = tunnel.upgrade() else {
+            return;
+        };
         let tunnel = tokio::time::timeout(2 * tunnel::FUNNEL_OFF_TIMEOUT, tunnel.lock()).await;
         // Its route outlives this process, and the next start refuses a port that has one.
         if let Some(handle) = tunnel.ok().and_then(|mut tunnel| tunnel.take()) {
             handle.shutdown().await;
         }
-    }
+    };
+    tokio::join!(reap_plugins, remove_tunnel);
     if let Ok(app_dir) = crate::session::get_app_dir() {
         remove_passphrase_file(&app_dir.join("serve.passphrase")).await;
     }
@@ -656,9 +680,13 @@ pub(crate) async fn start_server(
 ) -> anyhow::Result<()> {
     let terminated = watch_termination_signals();
     let tunnel_handle = Arc::new(tokio::sync::Mutex::new(None));
+    let serving = CancellationToken::new();
+    let started_plugin_host = Arc::new(std::sync::OnceLock::new());
     let forced_exit = tokio::spawn(force_startup_exit(
         terminated.clone(),
+        serving.clone(),
         Arc::downgrade(&tunnel_handle),
+        started_plugin_host.clone(),
     ));
     progress.step();
     let tunnel_deadline = tokio::time::Instant::now() + TUNNEL_STARTUP_DEADLINE;
@@ -1373,6 +1401,7 @@ pub(crate) async fn start_server(
             listener.as_ref().map(|_| local_port),
             behind_proxy,
         ),
+        remote_serve_url: remote_serve_url.clone(),
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: push_state,
         push_login_gate: tokio::sync::Mutex::new(()),
@@ -1646,13 +1675,11 @@ pub(crate) async fn start_server(
         plugin_status::spawn_forwarder(state.clone(), host);
         progress.step();
     }
-    // A forced exit cannot reap plugin workers, so from here a signal waits for the normal
-    // shutdown.
-    forced_exit.abort();
     // Launch plugin workers for every active plugin that declares a runtime.
     // Non-blocking: each worker runs in its own supervised task. A daemon with
     // no community plugin workers (the common case) does nothing here.
     if let Some(host) = &state.plugin_host {
+        let _ = started_plugin_host.set(host.clone());
         host.start(&crate::plugin::registry()).await;
         api::spawn_auto_start(&state);
     }
@@ -1737,68 +1764,88 @@ pub(crate) async fn start_server(
         .await;
     };
 
-    tracing::info!(
-        target: "serve.lifecycle",
-        host,
-        port = local_port,
-        socket = %socket_path.display(),
-        auth_mode = ?auth_mode,
-        remote,
-        core_only,
-        "daemon ready"
-    );
-    drop(progress);
-    notify_ready("daemon ready").await;
-    // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
-    // slow first install never holds the readiness deadline. The job waits out the auto-update
-    // sweep itself, so the daemon is not blocked while plugins download/build.
-    if !cityhall_plugins.is_empty() {
-        let started = super::api::plugins::start_bundle_plugins_job(
-            state.clone(),
-            cityhall_plugins,
-            crate::session::cityhall_bundle::PluginApproval::Publisher,
-            crate::session::cityhall_bundle::ApplyReport::default(),
-            None,
-            Some(auto_update_complete_rx),
-        );
-        if !started {
-            tracing::warn!(
-                target: "serve.cityhall",
-                "another plugin operation is running; CityHall bundle plugins were not provisioned"
-            );
-        }
-    }
-    // Publish counts after readiness so its initial status cannot overwrite them.
-    super::systemd_reconcile::push_status(&state).await;
-
-    drop(transaction);
     let signal_task = tokio::spawn(shutdown_signal);
+    serving.cancel();
+    // A forced exit that has already begun finishes its cleanup and ends the process here, so
+    // nothing below can announce a Daemon that never serves.
+    let _ = forced_exit.await;
+    // After a signal this Daemon answers no Client and keeps the lock through its shutdown, so a
+    // waiting Client selects the next one.
+    let never_ready = if state.shutdown.is_cancelled() {
+        Some((transaction, progress))
+    } else {
+        tracing::info!(
+            target: "serve.lifecycle",
+            host,
+            port = local_port,
+            socket = %socket_path.display(),
+            auth_mode = ?auth_mode,
+            remote,
+            core_only,
+            "daemon ready"
+        );
+        drop(progress);
+        notify_ready("daemon ready").await;
+        // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
+        // slow first install never holds the readiness deadline. The job waits out the auto-update
+        // sweep itself, so the daemon is not blocked while plugins download/build.
+        if !cityhall_plugins.is_empty() {
+            let started = super::api::plugins::start_bundle_plugins_job(
+                state.clone(),
+                cityhall_plugins,
+                crate::session::cityhall_bundle::PluginApproval::Publisher,
+                crate::session::cityhall_bundle::ApplyReport::default(),
+                None,
+                Some(auto_update_complete_rx),
+            );
+            if !started {
+                tracing::warn!(
+                    target: "serve.cityhall",
+                    "another plugin operation is running; CityHall bundle plugins were not provisioned"
+                );
+            }
+        }
+        // Publish counts after readiness so its initial status cannot overwrite them.
+        super::systemd_reconcile::push_status(&state).await;
+
+        drop(transaction);
+        None
+    };
     let unix_shutdown = state.shutdown.clone();
     let tcp_shutdown = state.shutdown.clone();
     let tcp_app = app.clone();
-    let serve_result = tokio::try_join!(
-        async {
-            axum::serve(
-                unix_listener,
-                app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
-            )
-            .with_graceful_shutdown(unix_shutdown.cancelled_owned())
-            .await
-        },
-        async {
-            if let Some(listener) = listener {
+    let serve = async {
+        tokio::try_join!(
+            async {
                 axum::serve(
-                    listener,
-                    tcp_app.into_make_service_with_connect_info::<SocketAddr>(),
+                    unix_listener,
+                    app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
                 )
-                .with_graceful_shutdown(tcp_shutdown.cancelled_owned())
+                .with_graceful_shutdown(unix_shutdown.cancelled_owned())
                 .await
-            } else {
-                tcp_shutdown.cancelled().await;
-                Ok(())
+            },
+            async {
+                if let Some(listener) = listener {
+                    axum::serve(
+                        listener,
+                        tcp_app.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(tcp_shutdown.cancelled_owned())
+                    .await
+                } else {
+                    tcp_shutdown.cancelled().await;
+                    Ok(())
+                }
             }
-        }
-    );
+        )
+    };
+    let serve_result = if never_ready.is_some() {
+        // Closes the listeners, and with them a readiness probe that already waits there.
+        drop(serve);
+        Ok(((), ()))
+    } else {
+        serve.await
+    };
     let shutdown_started = std::time::Instant::now();
     state.shutdown.cancel();
     if let Err(error) = signal_task.await {

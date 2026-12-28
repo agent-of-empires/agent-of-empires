@@ -12,22 +12,48 @@ use super::{HomeView, SessionFilterDialog, ViewMode};
 use crate::session::projects::{canonical_key, repo_label};
 use crate::session::{Instance, Status};
 
-/// Statuses in the filter's order, as the web sidebar lists them.
-pub(super) const MENU_STATUSES: [Status; 9] = [
-    Status::Waiting,
-    Status::Running,
-    Status::Idle,
-    Status::Error,
-    Status::Starting,
-    Status::Stopped,
-    Status::Unknown,
-    Status::Creating,
-    Status::Deleting,
+/// What the Status section lists. A row with the unread dot is `Unread` and not its Status, so
+/// each row counts once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum StatusPick {
+    Unread,
+    Is(Status),
+}
+
+impl StatusPick {
+    fn of(inst: &Instance) -> Self {
+        if inst.shows_unread() {
+            Self::Unread
+        } else {
+            Self::Is(inst.status)
+        }
+    }
+
+    pub(in crate::tui) fn label(self) -> &'static str {
+        match self {
+            Self::Unread => "Unread",
+            Self::Is(status) => status.wire_str(),
+        }
+    }
+}
+
+/// The Status section in the filter's order, as the web sidebar lists it.
+pub(super) const MENU_STATUSES: [StatusPick; 10] = [
+    StatusPick::Is(Status::Waiting),
+    StatusPick::Is(Status::Running),
+    StatusPick::Unread,
+    StatusPick::Is(Status::Idle),
+    StatusPick::Is(Status::Error),
+    StatusPick::Is(Status::Starting),
+    StatusPick::Is(Status::Stopped),
+    StatusPick::Is(Status::Unknown),
+    StatusPick::Is(Status::Creating),
+    StatusPick::Is(Status::Deleting),
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::tui) struct SessionsFilter {
-    pub(in crate::tui) statuses: Vec<Status>,
+    pub(in crate::tui) statuses: Vec<StatusPick>,
     pub(in crate::tui) agents: BTreeSet<String>,
     /// Repository paths, as `Instance::repo_path` reports them.
     pub(in crate::tui) projects: BTreeSet<String>,
@@ -41,7 +67,7 @@ impl SessionsFilter {
     /// A row passes when each section it does not leave empty carries it: its Status, its Agent
     /// and its Repository are all picked, or their section is empty.
     pub(in crate::tui) fn keeps(&self, inst: &Instance) -> bool {
-        (self.statuses.is_empty() || self.statuses.contains(&inst.status))
+        (self.statuses.is_empty() || self.statuses.contains(&StatusPick::of(inst)))
             && (self.agents.is_empty() || self.agents.contains(&inst.tool))
             && (self.projects.is_empty() || self.projects.contains(inst.repo_path()))
     }
@@ -57,7 +83,7 @@ impl SessionsFilter {
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct FilterCounts {
     /// In `MENU_STATUSES` order, without the statuses no row carries.
-    pub(in crate::tui) statuses: Vec<(Status, usize)>,
+    pub(in crate::tui) statuses: Vec<(StatusPick, usize)>,
     /// By displayed Agent name, keyed by the row's `tool`.
     pub(in crate::tui) agents: Vec<(String, String, usize)>,
     /// By displayed Repository name, keyed by its path.
@@ -74,7 +100,8 @@ impl FilterCounts {
         let mut agents: Vec<(String, String, usize)> = Vec::new();
         let mut projects: Vec<(String, String, usize)> = Vec::new();
         for inst in rows {
-            if let Some(at) = MENU_STATUSES.iter().position(|s| *s == inst.status) {
+            let status = StatusPick::of(inst);
+            if let Some(at) = MENU_STATUSES.iter().position(|s| *s == status) {
                 statuses[at] += 1;
             }
             bump_group(&mut agents, agent_label(&inst.tool), inst.tool.clone());
@@ -189,6 +216,15 @@ impl HomeView {
         ));
     }
 
+    /// Unread is a choice only while the indicator is on.
+    pub(super) fn unread_indicator_changed(&mut self) {
+        let statuses = &mut self.sessions_filter.statuses;
+        statuses.retain(|pick| *pick != StatusPick::Unread);
+        if self.session_filter_dialog.is_some() {
+            self.open_session_filter();
+        }
+    }
+
     /// Copy the dialog's picks into the list's filter and rebuild the rows when they changed.
     pub(super) fn sync_session_filter(&mut self) {
         let Some(dialog) = &self.session_filter_dialog else {
@@ -279,7 +315,7 @@ mod tests {
         assert!(empty.keeps(&running) && empty.keeps(&idle));
 
         let mut filter = SessionsFilter {
-            statuses: vec![Status::Running],
+            statuses: vec![StatusPick::Is(Status::Running)],
             agents: BTreeSet::new(),
             projects: BTreeSet::new(),
         };
@@ -293,7 +329,7 @@ mod tests {
             "picks across sections combine with AND"
         );
 
-        filter.statuses.push(Status::Idle);
+        filter.statuses.push(StatusPick::Is(Status::Idle));
         assert!(
             filter.keeps(&idle),
             "picks within a section combine with OR"

@@ -1356,6 +1356,7 @@ fn is_proxy_failure(err: &AcpError) -> bool {
             matches!(error.detail, StartupErrorDetail::InvalidProxyHello { .. })
         }
         AcpError::Spawn(_)
+        | AcpError::AuthRequired(_)
         | AcpError::Transport(_)
         | AcpError::Protocol(_)
         | AcpError::AgentExited => true,
@@ -1836,35 +1837,11 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             });
             publish(Event::startup_error(payload.message.clone()));
         }
-        AcpError::AgentCliMissing { agent, .. } => publish(Event::AgentStartupError {
+        AcpError::AgentCliMissing { .. }
+        | AcpError::AdapterUnavailable { .. }
+        | AcpError::AdapterSetup { .. } => publish(Event::AgentStartupError {
             message: err.to_string(),
-            cause: Some(crate::acp::state::StartupCause::AgentCliMissing {
-                agent: agent.clone(),
-            }),
-            scheduled_wake: false,
-        }),
-        AcpError::AdapterUnavailable {
-            adapter,
-            reason,
-            repair,
-            ..
-        } => publish(Event::AgentStartupError {
-            message: err.to_string(),
-            cause: Some(crate::acp::state::StartupCause::AdapterUnavailable {
-                adapter: adapter.clone(),
-                reason: *reason,
-                repair: repair.clone(),
-            }),
-            scheduled_wake: false,
-        }),
-        AcpError::AdapterSetup {
-            adapter, repair, ..
-        } => publish(Event::AgentStartupError {
-            message: err.to_string(),
-            cause: Some(crate::acp::state::StartupCause::AdapterSetupFailed {
-                adapter: adapter.clone(),
-                repair: Some(repair.clone()),
-            }),
+            cause: err.startup_cause(),
             scheduled_wake: false,
         }),
         // The provider limit parks the session rather than reporting a crash.
