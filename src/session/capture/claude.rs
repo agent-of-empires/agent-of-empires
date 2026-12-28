@@ -105,7 +105,7 @@ pub fn claude_transcript_lookup_in_store(
     };
     let launch_folder = store
         .join("projects")
-        .join(encode_claude_project_path(agent_cwd));
+        .join(super::store::encode_claude_project_path(agent_cwd));
     let leaf = format!("{session_id}.jsonl");
     let mut unreadable = false;
     for project in projects {
