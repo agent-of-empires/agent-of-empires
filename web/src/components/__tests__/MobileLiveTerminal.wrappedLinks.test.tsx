@@ -81,7 +81,11 @@ it("uses the screen's width for a frame from before the view lost the pane's siz
   observers.settle();
   const hrefs = () => [...view.container.querySelectorAll("a")].map((a) => a.getAttribute("href"));
   expect(hrefs()).toEqual(Array(2).fill("https://example.com/abcdend"));
+  width = 480;
+  observers.settle();
   view.rerenderWith({ frame, isOwner: true });
+  width = 240;
+  observers.settle();
   expect(hrefs()).toEqual(Array(2).fill("https://example.com/abcdend"));
 });
 

@@ -430,6 +430,8 @@ pub enum StartupCause {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repair: Option<String>,
     },
+    /// The agent refused to start or to answer a prompt for want of a login.
+    AuthRequired,
     /// A cause a newer daemon wrote that this reader does not know.
     #[serde(other)]
     Unknown,
@@ -521,6 +523,7 @@ impl StartupCause {
             Self::SandboxConfigUnreadable { path, repair: None } => Some(format!(
                 "Give the Daemon's user access to {path}, then Retry"
             )),
+            Self::AuthRequired => Some("Sign in to the agent where it runs, then Retry".into()),
             Self::SandboxLoginRequired { tool: None, .. }
             | Self::ContainerMissing
             | Self::SandboxLoginUnsupported
@@ -566,6 +569,8 @@ pub enum StartupErrorDetail {
     },
     MissingAgentInfo {
         expected_package: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required: Option<String>,
         install_command: String,
         #[serde(default)]
         auto_install: bool,
@@ -3125,6 +3130,7 @@ mod tests {
                 vec![Event::IncompatibleAgent {
                     detail: StartupErrorDetail::MissingAgentInfo {
                         expected_package: "pkg".into(),
+                        required: Some("1.0.0".into()),
                         install_command: "install".into(),
                         auto_install: false,
                     },

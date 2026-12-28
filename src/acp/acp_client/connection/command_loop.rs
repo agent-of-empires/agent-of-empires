@@ -32,7 +32,9 @@ use crate::acp::acp_client::errors::acp_internal_error;
 use crate::acp::acp_client::errors::AcpError;
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
 use crate::acp::acp_client::pre_assignment::CarriedPrompts;
-use crate::acp::acp_client::rate_limit::take_rate_limit_from_captured_rejection;
+use crate::acp::acp_client::rate_limit::{
+    captured_rate_limit_reset, clear_captured_rejections, take_rate_limit_from_captured_rejection,
+};
 use crate::acp::acp_client::reset::{
     await_reset_request, ResetRequestError, ResetSessionOutcome, SESSION_RESET_IN_TASK_TIMEOUT,
 };
@@ -411,6 +413,7 @@ impl Session {
                 return Err(error.clone());
             }
         }
+        clear_captured_rejections(&shared.rate_limit_rejections);
         let prompt_failed = !parked && result.is_err();
         let claimed = if prompt_failed {
             shared.terminal_claim.claim_failed()
@@ -445,6 +448,7 @@ impl Session {
     /// Claim an idle terminal without overriding an already-completed turn.
     fn stand_down_idle_completion(&self) -> bool {
         let claimed = self.shared.terminal_claim.claim();
+        clear_captured_rejections(&self.shared.rate_limit_rejections);
         self.shared
             .adopted_turn_active
             .store(false, Ordering::Relaxed);
@@ -465,9 +469,18 @@ impl Session {
         shared.expire_silent_subagents(now_ms()).await;
         // Before the idle fire resets tracking, after which a new turn may arm.
         let owner = shared.turns.current();
+        // A kept window parks past a wakeup-only lease, or the limited turn
+        // would stay open until the wake.
+        let now = crate::time::Timestamp::now();
+        let limited = captured_rate_limit_reset(&shared.rate_limit_rejections, now).is_some();
+        let leased = if limited {
+            shared.aoe.leases.working_besides_wakeups(now_ms())
+        } else {
+            shared.aoe.leases.working(now_ms())
+        };
         let Some(cost_seen) = shared.between_prompt.take_idle_fire(
             now_ms(),
-            shared.aoe.leases.working(now_ms()),
+            leased,
             shared.subagent_working(now_ms()),
         ) else {
             return false;
@@ -486,11 +499,10 @@ impl Session {
             .expect("agent turn text mutex poisoned")
             .take_rate_limit()
             .filter(|_| !shared.aoe.handles(Primitive::RateLimit));
-        let captured = take_rate_limit_from_captured_rejection(
-            &shared.rate_limit_rejections,
-            crate::time::Timestamp::now(),
-        )
-        .or(lone_text_limit);
+        // The text may name the reset a window left out.
+        let captured = take_rate_limit_from_captured_rejection(&shared.rate_limit_rejections, now)
+            .filter(|info| info.resets_at.is_some() || lone_text_limit.is_none())
+            .or(lone_text_limit);
         if let Some(info) = captured {
             info!(
                 target: "acp.protocol",
@@ -559,7 +571,7 @@ impl Session {
         let work = self.shared.between_prompt.work_state();
         if work.is_busy()
             || self.shared.bg_tasks.has_non_monitor()
-            || self.shared.aoe.leases.any_live(now_ms())
+            || self.shared.aoe.leases.holds_reset(now_ms())
         {
             // Old-session events would be attributed to the new conversation.
             warn!(
@@ -626,6 +638,9 @@ impl Session {
                 // id back up from the ingress on its next iteration.
                 self.session_from_storage = false;
                 self.shared.turns.end(owner);
+                // Before the replay below, which may arm the new conversation.
+                self.shared.forget_windows();
+                self.shared.between_prompt.reset_for_prompt();
                 for event in self.shared.aoe.session_reset() {
                     self.shared.emit(event).await;
                 }
@@ -696,8 +711,12 @@ impl Session {
         warn!(target: "acp.protocol", session = %label, "conversation reset failed: {message}");
         // Replaying buffered updates can start the turn this terminal closes.
         let retained_owner = self.shared.turns.current();
-        if retained_owner.is_some() && !self.shared.adopted_turn_active.load(Ordering::Relaxed) {
-            self.shared.between_prompt.deactivate();
+        // An adopted turn runs on past a failed reset, and keeps its windows.
+        if !self.shared.adopted_turn_active.load(Ordering::Relaxed) {
+            if retained_owner.is_some() {
+                self.shared.between_prompt.deactivate();
+            }
+            clear_captured_rejections(&self.shared.rate_limit_rejections);
         }
         self.shared
             .publish_terminal(

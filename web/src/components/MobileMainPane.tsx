@@ -71,6 +71,7 @@ interface Props {
   cardSessions: ReadonlySet<string>;
   activeSession: SessionResponse | null;
   activeSessionId: string | null;
+  missingCreating?: boolean;
   sessions: SessionResponse[];
   webSettings: Pick<
     WebSettings,
@@ -134,6 +135,7 @@ export function MobileMainPane({
   cardSessions,
   activeSession,
   activeSessionId,
+  missingCreating,
   sessions,
   webSettings,
   selectedFilePath,
@@ -191,6 +193,7 @@ export function MobileMainPane({
               onDeleteCreating={onDeleteSession}
               active={view === "agent"}
               activeSessionId={activeSessionId!}
+              missingCreating={missingCreating}
               sessions={structuredCandidates(sessions, cardSessions)}
               persistent={webSettings.persistentStructuredViews}
               maxPersistentViews={webSettings.maxPersistentStructuredViews}
@@ -218,6 +221,7 @@ export function MobileMainPane({
                   tool={session.tool}
                   acpAgent={session.acp_agent ?? null}
                   startedBefore={hasStartedBefore(session)}
+                  sessionStopped={session.status === "Stopped"}
                   acpProvider={session.acp_provider ?? null}
                   agentProfile={session.agent_profile}
                   onStartSession={onStartSession && (() => onStartSession(session.id))}
@@ -248,6 +252,7 @@ export function MobileMainPane({
                 onDeleteCreating={onDeleteSession}
                 active={view === "agent"}
                 activeSessionId={activeSessionId!}
+                missingCreating={missingCreating}
                 sessions={sessions.filter((session) => session.view !== "structured")}
                 persistent={webSettings.persistentTerminals}
                 maxPersistentTerminals={webSettings.maxPersistentTerminals}

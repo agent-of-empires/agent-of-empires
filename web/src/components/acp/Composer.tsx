@@ -12,7 +12,7 @@ import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
-import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
+import { consumeComposerPrefill, requestComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
 import {
   clearScheduleAttempt,
   clearSentDraft,
@@ -31,7 +31,7 @@ import { sessionEntries } from "../../lib/pluginUi";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
 import { speechRecognitionSupported } from "../../lib/voiceSupport";
 import {
-  clearPendingSwitchAgent,
+  consumePendingSwitchAgent,
   getPendingSwitchAgent,
   subscribePendingSwitchAgent,
 } from "../../lib/switchAgentTrigger";
@@ -136,6 +136,8 @@ interface Props {
   /** Set while mounted, so an unsent send can refill this field (AcpRuntime). */
   composerFieldRef?: React.RefObject<ComposerField | null>;
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>;
+  /** After a send: empties the box and clears stored files only while they are this tab's. */
+  clearSentAttachments: () => void;
   /** Replaces the text and focuses; a fresh `id` re-applies the same text. */
   primerPrefill?: { id: string; text: string } | null;
   /** Oldest first; source for ArrowUp/ArrowDown recall. */
@@ -373,7 +375,7 @@ export function Composer(props: Props) {
     pendingSend.current = null;
     retireDictation();
     sendFromTextarea(taRef, client, props.enqueuePrompt, sessionId, attachments.supported, () =>
-      props.setPendingAttachments([]),
+      props.clearSentAttachments(),
     );
   }, [
     client,
@@ -438,17 +440,18 @@ export function Composer(props: Props) {
     [draftTextRef, recallRef],
   );
   useDraftPersistence(sessionId, client, composerText, readDraftText, taRef, cancelPendingSend, dictated);
+  const consumePrefill = useEffectEvent(() => {
+    // Neither a recalled queued edit nor an unfinished recording is the Session draft.
+    if (recallRef.current || dictation.running()) return;
+    const text = consumeComposerPrefill(sessionId, draftTextRef.current);
+    if (text !== null) loadEdit(text);
+  });
   useEffect(() => {
-    const consume = () => {
-      const text = consumeComposerPrefill(sessionId);
-      if (text === null) return;
-      const current = draftTextRef.current;
-      loadEdit(current ? `${current}\n\n${text}` : text);
-    };
+    const consume = () => consumePrefill();
     const unsubscribe = subscribeComposerPrefill(consume);
     consume();
     return unsubscribe;
-  }, [sessionId, draftTextRef, loadEdit]);
+  }, [sessionId, recall.recallId, dictation.busy]);
   useInitialFocus(isMobile, taRef);
   // Sidebar session selection focuses the composer even when already mounted.
   useFocusTerminalTarget("composer", taRef, props.active);
@@ -870,9 +873,10 @@ export function Composer(props: Props) {
       <SwitchAgentModal
         open={pendingSwitchAgentSessionId === sessionId}
         sessionId={sessionId}
+        sessionTitle={props.sessionTitle}
         currentAgent={props.currentAgent}
-        onClose={() => clearPendingSwitchAgent()}
-        onPrefill={loadEdit}
+        onClose={() => consumePendingSwitchAgent(sessionId)}
+        onPrefill={(text) => requestComposerPrefill(sessionId, text, "before")}
         trigger="manual"
       />
       {phoneLayout && addSheetOpen && (

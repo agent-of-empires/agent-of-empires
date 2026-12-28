@@ -4079,7 +4079,7 @@ async fn finish_structured_restart(
             if let Some(crate::acp::supervisor::SupervisorError::Acp(failure)) =
                 error.downcast_ref::<crate::acp::supervisor::SupervisorError>()
             {
-                if failure.is_authentication_failure() {
+                if matches!(failure, crate::acp::acp_client::AcpError::AuthRequired(_)) {
                     tracing::warn!(target: "http.api.sessions", session = %id, %error, "structured restart failed: the agent is not logged in");
                     return api_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
