@@ -7,6 +7,7 @@ import {
   setupDiffSession,
 } from "./helpers/diffMocks";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { installSidebarMocks } from "./helpers/sidebarMocks";
 import { iPhone13 } from "./helpers/viewports";
 import { openWizard } from "./helpers/wizard";
 
@@ -153,23 +154,35 @@ test("Escape closes the snooze picker over Help, and Help with the next one", as
   await expect(help).toBeHidden();
 });
 
-test("Escape closes the New group picker over Help, and Help with the next one", async ({ page }) => {
-  const mock = await mockAcpSession(page, { title: "Garden planner", sessionFields: { acp_agent: "claude" } });
-  await openStructuredSession(page, mock);
-  await page.getByTestId("sidebar-view-toggle").click();
-  await page.getByRole("menuitem", { name: "+ New group…" }).click();
-  const picker = page.getByRole("dialog", { name: "New group" });
-  await picker.getByRole("button", { name: "Cancel" }).focus();
-  await page.keyboard.press("?");
-  const help = page.getByRole("dialog", { name: "Help" });
-  await expect(help.getByTestId("help-symbols")).toBeVisible();
+for (const { name, opener, key, item } of [
+  { name: "New group", opener: "sidebar-view-toggle", key: "Enter", item: "sidebar-view-new-group" },
+  { name: "Snooze session", opener: "sidebar-session-row", key: "Shift+F10", item: "sidebar-context-menu-snooze" },
+]) {
+  test(`${name} closes over Help with one Escape, and Help takes the focus`, async ({ page }) => {
+    await installSidebarMocks(page, {
+      sessions: [{ id: "s-1", title: "Garden planner", project_path: "/tmp/garden", branch: "feat/beds" }],
+    });
+    await page.goto("/");
+    const control = page.getByTestId(opener);
+    await control.press(key);
+    // The menu takes the focus a moment after it opens.
+    await expect(control).not.toBeFocused();
+    await page.getByTestId(item).press("Enter");
+    const picker = page.getByRole("dialog", { name });
+    await picker.getByRole("button").first().focus();
+    await page.keyboard.press("?");
+    const help = page.getByRole("dialog", { name: "Help" });
+    await expect(help.getByTestId("help-symbols")).toBeVisible();
 
-  await page.keyboard.press("Escape");
-  await expect(picker).toBeHidden();
-  await expect(help).toBeVisible();
-  await page.keyboard.press("Escape");
-  await expect(help).toBeHidden();
-});
+    await page.keyboard.press("Escape");
+    await expect(picker).toBeHidden();
+    // Soon, since the next poll renders Help and would hide a missed close.
+    await expect(help.getByRole("group", { name: "Help" })).toBeFocused({ timeout: 1000 });
+    await page.keyboard.press("Escape");
+    await expect(help).toBeHidden();
+    await expect(control).toBeFocused();
+  });
+}
 
 test.describe("on a phone", () => {
   test.use(iPhone13);
