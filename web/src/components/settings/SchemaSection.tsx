@@ -134,7 +134,7 @@ function UnsupportedCustomWidget({ d, id }: { d: SettingsFieldDescriptor; id: st
 function renderField(
   d: SettingsFieldDescriptor,
   values: Record<string, unknown>,
-  save: (value: unknown, field?: string) => Promise<boolean>,
+  save: (value: unknown) => Promise<boolean>,
   row: RowLabel,
   onDraft?: (typed: string | null) => void,
 ) {
@@ -338,8 +338,8 @@ export function SchemaSection({
 
   const makeSave =
     ({ d, part }: Row) =>
-    async (value: unknown, field = d.field): Promise<boolean> => {
-      const result = onSaveField(d.section, field, value);
+    async (value: unknown): Promise<boolean> => {
+      const result = onSaveField(d.section, d.field, value);
       const ok = result instanceof Promise ? await result : result !== false;
       // The setting is already persisted, so a failing hook must not report failure.
       if (ok && part.onAfterSave) {

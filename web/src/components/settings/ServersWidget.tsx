@@ -1,6 +1,15 @@
 import { useContext, useRef, useState } from "react";
 
-import { addressLabel, addServer, readOwnName, readServers, removeServer, type SavedServer } from "../../lib/servers";
+import {
+  addressLabel,
+  addServer,
+  nameServer,
+  readOwnName,
+  readServers,
+  removeServer,
+  type SavedServer,
+  type ServerSave,
+} from "../../lib/servers";
 import { SettingsPageContext } from "../../lib/settingRow";
 import { REJECTED_ERROR } from "../../lib/settingsStore";
 import { BUTTON_DANGER_GHOST_SM, BUTTON_SECONDARY_SM, ROWS } from "../../lib/surfaces";
@@ -9,22 +18,23 @@ import type { CustomWidgetProps } from "./customWidgets";
 import { rowGroupProps } from "./rowLabel";
 
 /** The servers the sidebar's switcher lists: this one's name, and the others' names and addresses. */
-export function ServersWidget({ value, values, save, row }: CustomWidgetProps) {
+export function ServersWidget({ value, values, row }: CustomWidgetProps) {
   const ownName = readOwnName(values?.server_name);
   const others = readServers(value);
   const { readOnly, trackSave } = useContext(SettingsPageContext);
   const [dialog, setDialog] = useState<"add" | "own" | null>(null);
   const addRef = useRef<HTMLButtonElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
-  const saveOwnName = async (name: string) => !!(await save(name, "server_name"));
-  const add = (server: SavedServer) => {
-    const saved = addServer(server);
+  const saveForm = async (save: Promise<ServerSave>) => {
     // The form shows its own error.
-    void trackSave(() => saved.then(() => null));
+    void trackSave(() => save.then(() => null));
+    const saved = await save;
+    // A name that is or may be saved takes the button that opened the form away.
+    if (saved && dialog === "own") openerRef.current = addRef.current;
     return saved;
   };
-  const remove = (server: SavedServer) =>
-    trackSave(() => removeServer(server).then((saved) => (saved === true ? null : saved || REJECTED_ERROR)));
+  const remove = (save: () => Promise<ServerSave>) =>
+    trackSave(() => save().then((saved) => (saved === true ? null : saved || REJECTED_ERROR)));
   const open = (kind: "add" | "own", button: HTMLElement) => {
     openerRef.current = button;
     setDialog(kind);
@@ -54,8 +64,8 @@ export function ServersWidget({ value, values, save, row }: CustomWidgetProps) {
     <div {...rowGroupProps(row)} className="space-y-3">
       {(ownName || others.length > 0) && (
         <ul className={ROWS}>
-          {ownName && removable({ name: ownName, address: window.location.origin }, () => saveOwnName(""))}
-          {others.map((s) => removable(s, () => remove(s)))}
+          {ownName && removable({ name: ownName, address: window.location.origin }, () => remove(() => nameServer("")))}
+          {others.map((s) => removable(s, () => remove(() => removeServer(s))))}
         </ul>
       )}
       {!readOnly && (
@@ -78,9 +88,9 @@ export function ServersWidget({ value, values, save, row }: CustomWidgetProps) {
       {dialog && (
         <AddServerDialog
           own={dialog === "own"}
-          onSave={(server) => (dialog === "own" ? saveOwnName(server.name) : add(server))}
+          onSave={(server) => saveForm(dialog === "own" ? nameServer(server.name) : addServer(server))}
           onClose={() => {
-            // A name, saved or refused, takes the button that opened the form away.
+            // A name read meanwhile takes the button that opened the form away.
             if (!openerRef.current?.isConnected) openerRef.current = addRef.current;
             setDialog(null);
           }}

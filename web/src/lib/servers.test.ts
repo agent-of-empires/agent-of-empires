@@ -104,3 +104,24 @@ it("a removal another window made first is confirmed only once no save of this w
   has.landLate();
   expect(has.servers).toEqual([WORK]);
 });
+
+it("an edit waiting for one the Daemon doesn't answer ends with its own deadline, which starts at the press", async () => {
+  const limits: AbortController[] = [];
+  vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+    limits.push(new AbortController());
+    return limits.at(-1)!.signal;
+  });
+  vi.stubGlobal(
+    "fetch",
+    (_url: string, { signal }: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        if (signal!.aborted) reject(signal!.reason);
+        signal!.addEventListener("abort", () => reject(signal!.reason));
+      }),
+  );
+  const saves = [edits.remove(work), edits.add(lab)];
+  expect(limits).toHaveLength(2);
+  limits.forEach((limit) => limit.abort());
+  expect(await Promise.all(saves)).toEqual([false, false]);
+  vi.restoreAllMocks();
+});

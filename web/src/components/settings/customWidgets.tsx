@@ -16,8 +16,8 @@ export interface CustomWidgetProps {
   value: unknown;
   /** The whole section, for a widget that draws another of its fields too. */
   values?: Record<string, unknown>;
-  /** Returns the save result so a widget can gate side effects on success. `field` names another field of the section. */
-  save: (value: unknown, field?: string) => Promise<boolean> | unknown;
+  /** Returns the save result so a widget can gate side effects on success. */
+  save: (value: unknown) => Promise<boolean> | unknown;
 }
 
 export type CustomSettingsWidget = (props: CustomWidgetProps) => React.ReactElement;

@@ -23,16 +23,13 @@ beforeEach(() => void daemonHas(WORK));
 beforeEach(() => void vi.mocked(updateSettings).mockReset().mockResolvedValue("rejected"));
 const saved = () => vi.mocked(updateSettings).mock.calls.map(([patch]) => (patch.web as { servers: string[] }).servers);
 
-const save = vi.fn((_value: unknown, _field?: string) => Promise.resolve(false));
-beforeEach(() => void save.mockClear());
-
 const widget = (value: string[], server_name = "") => (
   <ServersWidget
     descriptor={{} as SettingsFieldDescriptor}
     row={{ labelId: "l", controlId: "c" }}
     value={value}
     values={{ server_name }}
-    save={save}
+    save={() => {}}
   />
 );
 const mount = (value: string[] = [WORK]) => render(widget(value));
@@ -121,14 +118,6 @@ it("lists the servers without a way to change them on a read-only server", () =>
   expect(screen.queryAllByRole("button")).toEqual([]);
 });
 
-it("saves this server's name apart from the list", () => {
-  mount();
-  fireEvent.click(screen.getByRole("button", { name: "Name this server" }));
-  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Studio" } });
-  fireEvent.submit(screen.getByLabelText("Name").closest("form")!);
-  expect(save).toHaveBeenCalledWith("Studio", "server_name");
-});
-
 it.each(["Name this server", "Add server"])("gives the focus back to %s after Cancel", (name) => {
   mount();
   const button = screen.getByRole("button", { name });
@@ -137,12 +126,10 @@ it.each(["Name this server", "Add server"])("gives the focus back to %s after Ca
   expect(document.activeElement).toBe(button);
 });
 
-it("gives the focus to Add server after Cancel when a refused name replaced the button that opened the form", () => {
+it("gives the focus to Add server after Cancel when a name read meanwhile replaced the button that opened the form", () => {
   const { rerender } = mount();
   fireEvent.click(screen.getByRole("button", { name: "Name this server" }));
-  // The page shows the name while it is being saved, then takes it back.
   rerender(widget([WORK], "Studio"));
-  rerender(widget([WORK]));
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(document.activeElement).toBe(screen.getByRole("button", { name: "Add server" }));
 });

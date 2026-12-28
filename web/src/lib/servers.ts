@@ -57,8 +57,7 @@ let inDoubt: SavedServer[] = [];
 
 /** Applies `edit`, a change of `server` alone, to the list as the Daemon has it now, which another window may have
  *  changed. While any server is in doubt only a committed save counts, even when the edit is already there. */
-async function saveEdit(server: SavedServer, edit: Edit): Promise<ServerSave> {
-  const signal = AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS);
+async function saveEdit(server: SavedServer, edit: Edit, signal: AbortSignal): Promise<ServerSave> {
   for (let sends = 0; ; sends++) {
     const settings = await fetchSettings(undefined, signal);
     // Not saved now, but an earlier save of the same server may have landed.
@@ -87,9 +86,10 @@ async function saveEdit(server: SavedServer, edit: Edit): Promise<ServerSave> {
 
 let lastEdit: Promise<unknown> = Promise.resolve();
 
-/** Edits run one at a time, so a quick second one starts from the first. */
+/** Edits run one at a time, so a quick second one starts from the first. The deadline includes the wait. */
 function editServers(server: SavedServer, edit: Edit): Promise<ServerSave> {
-  const run = lastEdit.then(() => saveEdit(server, edit));
+  const signal = AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS);
+  const run = lastEdit.then(() => saveEdit(server, edit, signal));
   lastEdit = run.catch(() => undefined);
   return run;
 }
@@ -105,6 +105,17 @@ export const addServer = (server: SavedServer) =>
 
 export const removeServer = (server: SavedServer) =>
   editServers(server, (now) => now.filter((s) => !sameServer(server)(s)));
+
+/** An unconfirmed save of this server's name may still land, until a newer one is committed and the Daemon drops it. */
+let nameInDoubt = false;
+
+/** Names this server; an empty name removes it. */
+export async function nameServer(name: string): Promise<ServerSave> {
+  const signal = AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS);
+  const outcome = await updateSettings({ web: { server_name: name } }, undefined, signal);
+  if (outcome !== "rejected") nameInDoubt = outcome === "uncertain";
+  return outcome === "committed" || (nameInDoubt && UNCERTAIN_ERROR);
+}
 
 function originOf(address: string): string | null {
   try {
