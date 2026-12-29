@@ -1938,7 +1938,8 @@ async fn read_bounded_body(
     limit: usize,
 ) -> Result<Vec<u8>, DaemonClientError> {
     let limit = limit.min(isize::MAX as usize);
-    tokio::time::timeout_at(transport::response_deadline(response), async {
+    let deadline = transport::response_deadline(response);
+    tokio::time::timeout_at(deadline, async {
         if response
             .content_length()
             .is_some_and(|length| length > limit as u64)
@@ -1963,7 +1964,14 @@ async fn read_bounded_body(
         Ok(bytes)
     })
     .await
-    .map_err(|_| DaemonClientError::Timeout)?
+    .map_err(|_| {
+        tracing::debug!(
+            target: "daemon.client",
+            ?deadline,
+            "daemon response body deadline passed"
+        );
+        DaemonClientError::Timeout
+    })?
 }
 
 pub fn native_http_client(

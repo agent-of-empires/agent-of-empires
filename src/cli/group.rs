@@ -251,6 +251,7 @@ mod tests {
     use super::*;
 
     /// The local config may name another default than the connected Daemon's.
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_omitted_profile_is_the_connected_daemons_default() {
         // Capture the daemon client's transport error if this test flakes again.
@@ -276,10 +277,24 @@ mod tests {
                 }))
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        // Serve the mock over a Unix socket, as the CLI reaches the real Daemon.
+        // Use /tmp: sockaddr_un.sun_path holds 104 bytes, so a long TMPDIR
+        // would make the socket path fail to bind.
+        let dir = tempfile::Builder::new()
+            .prefix("aoe-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = dir.path().join("d.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = DaemonClient::new(&format!("http://{address}"), None).unwrap();
+        fn accept_peer(
+            _: &tokio::net::UnixStream,
+            _: Option<u32>,
+        ) -> Result<(), DaemonClientError> {
+            Ok(())
+        }
+        let transport = crate::daemon::transport::UnixTransport::new(&socket, accept_peer);
+        let client = DaemonClient::new_unix(transport).unwrap();
 
         for (given, expected) in [("", "remote"), ("work", "work")] {
             let group = group_location(&client, "e", given, "team").await.unwrap();
