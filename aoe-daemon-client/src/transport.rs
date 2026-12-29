@@ -73,11 +73,13 @@ impl UnixTransport {
 
 /// Report the cause before the variant name is all that reaches a caller.
 #[cfg(unix)]
-fn unix_transport_error(stage: &'static str, error: impl std::fmt::Display) -> DaemonClientError {
+fn unix_transport_error(stage: &'static str, error: impl std::error::Error) -> DaemonClientError {
+    let source = error.source().map(ToString::to_string);
     tracing::debug!(
         target: "daemon.client",
         stage,
         %error,
+        ?source,
         "daemon Unix transport failed"
     );
     DaemonClientError::UnixTransport
