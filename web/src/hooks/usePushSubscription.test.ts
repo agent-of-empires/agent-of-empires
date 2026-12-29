@@ -233,7 +233,7 @@ describe("usePushSubscription in the phone app", () => {
   function installApp(permission: NotificationPermission) {
     let held: typeof subscription | null = null;
     const app = {
-      status: async () => ({ permission, subscription: held }),
+      status: vi.fn(async () => ({ permission, subscription: held })),
       requestPermission: async () => permission,
       subscribe: vi.fn(async () => (held = subscription)),
       unsubscribe: vi.fn(async () => {
@@ -273,8 +273,8 @@ describe("usePushSubscription in the phone app", () => {
 
   it.each([
     { answer: 500, registered: true, problem: "Server returned 500" },
-    { answer: 500, registered: false, problem: "Server returned 500" }, // removed, but not saved
     { answer: new Error("offline"), registered: true, problem: "offline" },
+    { answer: new Error("offline"), registered: false, problem: null }, // only the answer was lost
     { answer: 403, registered: true, problem: "Server returned 403" },
     { answer: 403, registered: false, problem: null }, // already gone
   ])("is off only when the server let go: $answer, registered $registered", async ({ answer, registered, problem }) => {
@@ -285,7 +285,67 @@ describe("usePushSubscription in the phone app", () => {
     const state = await act_(result, "disable");
     expect(state).toEqual(problem ? { kind: "enabled", problem } : { kind: "off" });
     expect(app.unsubscribe).toHaveBeenCalledTimes(problem ? 0 : 1);
-    expect(localStorage.getItem("aoe.push.wanted")).toBe(problem ? "1" : "0");
+    expect(localStorage.getItem("aoe.push.wanted")).toBe(problem ? "turning-off" : "0");
+  });
+
+  it("finishes turning off at a later refresh, and never signs up on the way", async () => {
+    const app = installApp("granted");
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    const offline = new Error("offline");
+    let answer: StubStatusResponse = offline;
+    installFetch({ unsubscribeResponses: () => offline, statusResponses: () => answer });
+    const failed = { kind: "enabled", problem: "offline" };
+    expect(await act_(result, "disable")).toEqual(failed);
+    expect(await act_(result, "refresh")).toEqual(failed);
+    app.status.mockRejectedValueOnce(offline);
+    expect(await act_(result, "refresh")).toEqual(failed);
+    answer = statusWith(serverSub()).status;
+    expect(await act_(result, "refresh")).toEqual(failed);
+    expect(result.current.health).toBe("not-wanted");
+
+    answer = statusWith(serverSub({ registered: false, owned: false, session_bound: false })).status;
+    expect(await act_(result, "refresh")).toEqual({ kind: "off" });
+    expect(app.unsubscribe).toHaveBeenCalledOnce();
+    expect(called("/api/push/subscribe")).toBe(false);
+    expect(localStorage.getItem("aoe.push.wanted")).toBe("0");
+  });
+
+  it("wants notifications again when Enable follows a turn-off that failed", async () => {
+    installApp("granted");
+    installFetch({ unsubscribe: 500, ...statusWith(serverSub()) });
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    await act_(result, "disable");
+    expect(await act_(result, "enable")).toEqual({ kind: "enabled" });
+    expect(await act_(result, "refresh")).toEqual({ kind: "enabled" });
+    expect(localStorage.getItem("aoe.push.wanted")).toBe("1");
+  });
+
+  it("signs up again when the server encrypts with other keys", async () => {
+    installApp("granted");
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    for (const [p256dh, again] of [
+      ["key", false],
+      ["older", true],
+    ] as const) {
+      installFetch(statusWith(serverSub({ p256dh })));
+      await act_(result, "refresh");
+      expect(called("/api/push/subscribe")).toBe(again);
+      expect(result.current.health).toBe("healthy");
+    }
+  });
+
+  it("keeps a working device when the server refuses to renew it", async () => {
+    const app = installApp("granted");
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    installFetch({ subscribe: 403, ...statusWith(serverSub()) });
+    expect((await act_(result, "enable")).kind).toBe("error");
+    expect(called("/api/push/unsubscribe")).toBe(false);
+    expect(app.unsubscribe).not.toHaveBeenCalled();
+    expect(await act_(result, "refresh")).toEqual({ kind: "enabled" });
   });
 
   it("stays off when the server let go but the app kept its keys", async () => {
@@ -679,12 +739,12 @@ describe("usePushSubscription health", () => {
   ])("turning off fails only when browser and server both keep it: $kept, $server", async ({ kept, server, state }) => {
     installFetch({ unsubscribeResponses: () => server });
     const { result } = await mountAndSettle();
+    calls = [];
     if (kept) currentSub!.unsubscribe.mockRejectedValue(new Error("offline"));
     expect(await act_(result, "disable")).toEqual(state);
-    // Off stays off, also when the browser still has its subscription.
-    calls = [];
-    expect(await act_(result, "refresh")).toEqual({ kind: state.kind });
-    if (state.kind === "off") expect(called("/api/push/subscribe")).toBe(false);
+    // Neither is undone by a refresh, also when the browser still has its subscription.
+    expect(await act_(result, "refresh")).toEqual(state);
+    expect(called("/api/push/subscribe")).toBe(false);
   });
 
   it.each([

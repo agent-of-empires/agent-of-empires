@@ -1999,11 +1999,11 @@ mod tests {
             &push, &mgr, &row
         ));
         assert!(futures_util::poll!(check.as_mut()).is_pending());
-        let mut removal = Box::pin(push.store.remove_if_owner(
-            endpoint,
-            &row.owner_token_hash,
-            None,
-        ));
+        let mut removal =
+            Box::pin(
+                push.store
+                    .remove_if_owner(endpoint, &row.owner_token_hash, None, None),
+            );
         assert!(futures_util::poll!(removal.as_mut()).is_pending());
         drop(sessions);
         assert!(check.await);

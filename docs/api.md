@@ -32,9 +32,9 @@ diagnostics omit login and elevation response bodies, which can reflect secrets.
 Native HTTP operation deadlines cover connection, headers, and the complete body
 stream with one absolute budget, including explicit longer operation timeouts.
 
-Read-only mode (`aoe serve --read-only`) blocks every write endpoint
-with `403 read_only`. Read endpoints work normally. One write stays allowed:
-`POST /api/push/unsubscribe`, with which a device ends its own notifications.
+Read-only mode (`aoe serve --read-only`) blocks write endpoints
+with `403 read_only`. Read endpoints work normally. `POST /api/push/unsubscribe` also stays
+allowed, so that a device can end its own notifications.
 
 ## Device sign-in
 

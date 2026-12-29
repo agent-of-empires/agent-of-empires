@@ -49,7 +49,7 @@ test("the phone app turns notifications on, sends a test and turns them off", as
   expect(posts).toEqual([
     ["subscribe", SUBSCRIPTION],
     ["test", { endpoint: SUBSCRIPTION.endpoint }],
-    ["unsubscribe", { endpoint: SUBSCRIPTION.endpoint }],
-    ["unsubscribe", { endpoint: SUBSCRIPTION.endpoint }],
+    ["unsubscribe", SUBSCRIPTION],
+    ["unsubscribe", SUBSCRIPTION],
   ]);
 });

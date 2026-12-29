@@ -23,6 +23,8 @@ export interface ServerSubscriptionStatus {
   registered: boolean;
   /** Whether the server bound this row to the login that registered it; older rows are not. */
   session_bound?: boolean;
+  /** The public key the server encrypts with, when the row is this caller's. */
+  p256dh?: string | null;
   owned: boolean;
   last_success_at: string | null;
   last_failure_at: string | null;
@@ -50,10 +52,10 @@ function failureIsNewerThanSuccess(failureAt: string, successAt: string | null):
   return !successAt || Date.parse(failureAt) > Date.parse(successAt);
 }
 
-/** Whether the push service permanently retired this endpoint after its last success. */
-export function hasFreshGoneFailure(server: ServerSubscriptionStatus | null): boolean {
+/** Whether the push service gave this address up after its last success. Only new keys bring it back. */
+export function isRetired(server: ServerSubscriptionStatus | null): boolean {
   return (
-    server?.last_failure === "gone" &&
+    (server?.last_failure === "gone" || server?.last_failure === "key-mismatch") &&
     !!server.last_failure_at &&
     failureIsNewerThanSuccess(server.last_failure_at, server.last_success_at)
   );
@@ -95,12 +97,17 @@ export function deniedGuidance(): string {
 // Per device: the key is deliberately not in webUiSync's synced set.
 const WANTED_KEY = "aoe.push.wanted";
 
+/** `turning-off` lasts until the server has let this device go, also across a reload or a restart. */
+export type PushIntent = "on" | "off" | "turning-off";
+
+const STORED: Record<PushIntent, string> = { on: "1", off: "0", "turning-off": "turning-off" };
+
 /** Null when this device was never asked, or asked before intent was recorded. */
-export function readPushWanted(): boolean | null {
+export function readPushIntent(): PushIntent | null {
   const stored = safeGetItem(WANTED_KEY);
-  return stored === null ? null : stored === "1";
+  return (Object.keys(STORED) as PushIntent[]).find((intent) => STORED[intent] === stored) ?? null;
 }
 
-export function writePushWanted(wanted: boolean): void {
-  safeSetItem(WANTED_KEY, wanted ? "1" : "0");
+export function writePushIntent(intent: PushIntent): void {
+  safeSetItem(WANTED_KEY, STORED[intent]);
 }

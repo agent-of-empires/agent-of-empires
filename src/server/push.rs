@@ -13,7 +13,7 @@ use crate::acp::protocol::ApprovalDecisionWire;
 use crate::session::Status;
 use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::RwLock;
@@ -361,6 +361,12 @@ impl Subscription {
             _ => &self.owner_token_hash == token,
         }
     }
+
+    /// Whether these are its keys. Besides the server only the device itself knows `auth`.
+    fn has_keys(&self, p256dh: &str, auth: &str) -> bool {
+        use subtle::ConstantTimeEq as _;
+        self.p256dh == p256dh && bool::from(self.auth.as_bytes().ct_eq(auth.as_bytes()))
+    }
 }
 
 pub struct SubscriptionStore {
@@ -381,8 +387,11 @@ pub struct SubscriptionStore {
     /// cannot be overwritten by an older write. Owned into the blocking task so a cancelled
     /// caller cannot release it mid-write.
     persist_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
-    /// Latest send result per endpoint. A restart keeps only that a device is gone
-    /// ([`GONE_FILE`]); the rest is diagnostic and not worth a write on every push.
+    /// Rows whose push service gave the address up, so that no page signs up the same dead address
+    /// again. Changed only while `subs` is held for writing: an endpoint is never in both.
+    retired: std::sync::Mutex<HashMap<String, StoredRow>>,
+    /// Latest send result per endpoint. In memory only: it is diagnostic, and a restart
+    /// resets it to "unknown" rather than writing the store file on every push.
     delivery: std::sync::Mutex<HashMap<String, DeliveryRecord>>,
 }
 
@@ -394,49 +403,38 @@ pub struct DeliveryRecord {
     pub last_failure: Option<&'static str>,
 }
 
-impl DeliveryRecord {
-    /// Whether the push service gave the device up after the last message it took.
-    fn is_gone(&self) -> bool {
-        self.last_failure == Some(super::push_send::SendOutcome::Gone.as_str())
-            && self.last_success_at < self.last_failure_at
-    }
+/// One entry of the stored list.
+#[derive(Serialize, Deserialize)]
+struct StoredRow {
+    #[serde(flatten)]
+    sub: Subscription,
+    /// Set when the push service gave the address up. An older aoe ignores it and takes the row for
+    /// live; its next send there fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retired: Option<Retired>,
 }
 
-/// The removed devices whose push service gave them up, beside the subscriptions. Without it, a
-/// page opened after a restart would sign up the same dead address again.
-const GONE_FILE: &str = "push.gone.json";
-
-/// Most devices kept there. A forgotten one is found out again by the next message.
-const MAX_GONE: usize = 100;
-
 #[derive(Serialize, Deserialize)]
-struct GoneDevice {
-    endpoint: String,
+struct Retired {
+    /// The outcome of the send that found out.
+    reason: String,
     at: Timestamp,
 }
 
-fn read_gone(path: &Path) -> HashMap<String, DeliveryRecord> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
-        Err(error) => {
-            tracing::warn!(target: "push", error = %error, "push: gone devices not read");
-            return HashMap::new();
+impl Retired {
+    fn record(&self) -> DeliveryRecord {
+        use super::push_send::SendOutcome::{Gone, KeyMismatch};
+        let key = self.reason == KeyMismatch.as_str();
+        DeliveryRecord {
+            last_success_at: None,
+            last_failure_at: Some(self.at),
+            last_failure: Some(if key { KeyMismatch } else { Gone }.as_str()),
         }
-    };
-    let gone = serde_json::from_str::<Vec<GoneDevice>>(&raw).unwrap_or_else(|error| {
-        tracing::warn!(target: "push", error = %error, "push: gone devices not read");
-        Vec::new()
-    });
-    let record = |at| DeliveryRecord {
-        last_success_at: None,
-        last_failure_at: Some(at),
-        last_failure: Some(super::push_send::SendOutcome::Gone.as_str()),
-    };
-    gone.into_iter()
-        .map(|device| (device.endpoint, record(device.at)))
-        .collect()
+    }
 }
+
+/// Most retired rows kept. A forgotten one is found out again by the next message.
+const MAX_RETIRED: usize = 100;
 
 /// Short, stable name for one subscription. Its endpoint is a capability, so notification
 /// tokens carry this instead of the endpoint itself.
@@ -514,51 +512,49 @@ fn write_private_file(target: &Path, body: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn replace_private_file(path: &Path, body: &str) -> anyhow::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    write_private_file(&tmp, body)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
 impl SubscriptionStore {
-    fn new(path: PathBuf, subs: HashMap<String, Subscription>) -> Self {
-        let next_generation = subs
-            .values()
-            .map(|s| s.generation.saturating_add(1))
+    fn new(path: PathBuf, rows: Vec<StoredRow>) -> Self {
+        let next_generation = rows
+            .iter()
+            .map(|row| row.sub.generation.saturating_add(1))
             .max()
             .unwrap_or(0);
-        let gone = read_gone(&path.with_file_name(GONE_FILE));
+        let (retired, live): (Vec<_>, Vec<_>) =
+            rows.into_iter().partition(|row| row.retired.is_some());
+        let live = live
+            .into_iter()
+            .map(|row| (row.sub.endpoint.clone(), row.sub));
+        let retired = retired
+            .into_iter()
+            .map(|row| (row.sub.endpoint.clone(), row));
         Self {
             path,
-            subs: RwLock::new(subs),
+            subs: RwLock::new(live.collect()),
+            retired: std::sync::Mutex::new(retired.collect()),
             next_generation: AtomicU64::new(next_generation),
             pending_persist: std::sync::Arc::new(AtomicBool::new(false)),
             mutation_counter: std::sync::Arc::new(AtomicU64::new(0)),
             endpoint_dirty_revision: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             saved_mutation_revision: std::sync::Arc::new(AtomicU64::new(0)),
             persist_lock: Default::default(),
-            delivery: std::sync::Mutex::new(gone),
+            delivery: Default::default(),
         }
     }
 
     /// Load the persisted rows, treating only an absent store as an empty one.
     pub fn load(path: PathBuf) -> anyhow::Result<Self> {
-        let subs = match std::fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str::<Vec<Subscription>>(&raw)?
-                .into_iter()
-                .map(|s| (s.endpoint.clone(), s))
-                .collect(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+        let rows = match std::fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error.into()),
         };
-        Ok(Self::new(path, subs))
+        Ok(Self::new(path, rows))
     }
 
     /// Startup retains its existing best-effort behavior; sign-out uses [`Self::load`] so a
     /// cleanup failure cannot masquerade as an already empty store.
     pub fn load_or_empty(path: PathBuf) -> Self {
-        Self::load(path.clone()).unwrap_or_else(|_| Self::new(path, HashMap::new()))
+        Self::load(path.clone()).unwrap_or_else(|_| Self::new(path, Vec::new()))
     }
 
     #[cfg(test)]
@@ -638,31 +634,25 @@ impl SubscriptionStore {
         }
     }
 
+    /// Whether a send may still go to `endpoint`, now or after a restart: a removal counts once it
+    /// is saved.
+    async fn is_registered(&self, endpoint: &str) -> bool {
+        // Held for both, since a removal is marked as unsaved under the same lock.
+        let subs = self.subs.read().await;
+        subs.contains_key(endpoint) || self.has_unsaved_changes_for(endpoint)
+    }
+
+    /// The latest result, or why the address was retired.
     pub fn delivery(&self, endpoint: &str) -> Option<DeliveryRecord> {
+        let retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(retired) = retired.get(endpoint).and_then(|row| row.retired.as_ref()) {
+            return Some(retired.record());
+        }
         let map = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         map.get(endpoint).cloned()
     }
 
-    /// The gone devices that have no row in `subs`, the latest first.
-    fn gone_devices(&self, subs: &HashMap<String, Subscription>) -> Vec<GoneDevice> {
-        let map = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
-        let mut gone: Vec<GoneDevice> = map
-            .iter()
-            .filter(|(endpoint, record)| record.is_gone() && !subs.contains_key(*endpoint))
-            .filter_map(|(endpoint, record)| {
-                Some(GoneDevice {
-                    endpoint: endpoint.clone(),
-                    at: record.last_failure_at?,
-                })
-            })
-            .collect();
-        gone.sort_by_key(|device| std::cmp::Reverse(device.at));
-        gone.truncate(MAX_GONE);
-        gone
-    }
-
-    /// Drops the records of subscriptions removed on purpose. A dead subscription's
-    /// record outlives its GC: it is how the device learns why pushes stopped.
+    /// Drops the records of removed subscriptions.
     fn forget_deliveries<'a>(&self, endpoints: impl IntoIterator<Item = &'a String>) {
         let mut map = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         for endpoint in endpoints {
@@ -687,17 +677,32 @@ impl SubscriptionStore {
 
     /// Drop the subscriptions of the login sessions in `sessions`.
     pub async fn drop_login_sessions(&self, sessions: &[String]) -> anyhow::Result<usize> {
-        let ended: Vec<String> = sessions.iter().map(|id| login_binding(id)).collect();
+        let ended: Vec<_> = sessions.iter().map(|id| Some(login_binding(id))).collect();
+        self.drop_logins(&ended).await
+    }
+
+    /// The logins of retired rows.
+    fn retired_logins(&self) -> HashSet<Option<String>> {
+        let retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        retired.values().map(|row| row.sub.login.clone()).collect()
+    }
+
+    /// Drops the rows bound to a login in `ended`, retired ones too: nothing of the device stays.
+    async fn drop_logins(&self, ended: &[Option<String>]) -> anyhow::Result<usize> {
         let dropped = {
             let mut guard = self.subs.write().await;
+            let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
             let dropped: Vec<String> = guard
                 .values()
-                .filter(|s| s.login.as_ref().is_some_and(|login| ended.contains(login)))
+                .chain(retired.values().map(|row| &row.sub))
+                .filter(|s| ended.contains(&s.login))
                 .map(|s| s.endpoint.clone())
                 .collect();
             for endpoint in &dropped {
                 guard.remove(endpoint);
+                retired.remove(endpoint);
             }
+            drop(retired);
             self.forget_deliveries(&dropped);
             self.mark_dirty(&dropped);
             dropped
@@ -742,10 +747,22 @@ impl SubscriptionStore {
         Ok(changed)
     }
 
-    pub async fn upsert(&self, mut sub: Subscription) -> anyhow::Result<u64> {
+    /// Stores a sign-up. False when its address was retired with the same keys: only new ones show
+    /// that the device renewed it.
+    pub async fn upsert(&self, mut sub: Subscription) -> anyhow::Result<bool> {
         let endpoint = sub.endpoint.clone();
-        let generation = {
+        {
             let mut guard = self.subs.write().await;
+            {
+                let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+                if retired
+                    .get(&endpoint)
+                    .is_some_and(|row| row.sub.has_keys(&sub.p256dh, &sub.auth))
+                {
+                    return Ok(false);
+                }
+                retired.remove(&endpoint);
+            }
             sub.generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
             if let Some(existing) = guard.get(&sub.endpoint) {
                 sub.created_at = existing.created_at;
@@ -763,17 +780,11 @@ impl SubscriptionStore {
                     sub.generation = existing.generation;
                 }
             }
-            // A phone keeps its address when the app is installed again; a browser gets a new one.
-            if !guard.contains_key(&endpoint) && super::push_expo::token(&endpoint).is_some() {
-                self.forget_deliveries([&endpoint]);
-            }
-            let generation = sub.generation;
             guard.insert(sub.endpoint.clone(), sub);
-            generation
-        };
-        self.mark_dirty(std::slice::from_ref(&endpoint));
+            self.mark_dirty(std::slice::from_ref(&endpoint));
+        }
         self.persist().await?;
-        Ok(generation)
+        Ok(true)
     }
 
     pub async fn remove_if_owner(
@@ -781,21 +792,29 @@ impl SubscriptionStore {
         endpoint: &str,
         token: &[u8; 32],
         login: Option<&str>,
+        keys: Option<&SubscribeKeys>,
     ) -> anyhow::Result<bool> {
+        let its_own = |row: &Subscription| {
+            row.belongs_to(token, login)
+                || keys.is_some_and(|keys| row.has_keys(&keys.p256dh, &keys.auth))
+        };
         let removed = {
             let mut guard = self.subs.write().await;
-            match guard.get(endpoint) {
-                Some(s) if s.belongs_to(token, login) => {
-                    guard.remove(endpoint);
-                    true
+            let removed = match guard.get(endpoint) {
+                Some(s) if its_own(s) => guard.remove(endpoint).is_some(),
+                Some(_) => false,
+                // No owner is kept, and nobody gains anything by removing the mark.
+                None => {
+                    let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+                    retired.remove(endpoint).is_some()
                 }
-                _ => false,
+            };
+            if removed {
+                self.forget_deliveries([&endpoint.to_string()]);
+                self.mark_dirty(&[endpoint.to_string()]);
             }
+            removed
         };
-        if removed {
-            self.forget_deliveries([&endpoint.to_string()]);
-            self.mark_dirty(std::slice::from_ref(&endpoint.to_string()));
-        }
         // Also when an earlier removal was not saved: a restart would bring the device back.
         if removed || self.has_unsaved_changes_for(endpoint) {
             self.persist().await?;
@@ -803,47 +822,83 @@ impl SubscriptionStore {
         Ok(removed)
     }
 
-    /// GC a subscription following a push-endpoint 410/404, gated on the
-    /// generation counter so we don't wipe an entry whose owner, login or keys
-    /// changed while the send was in flight.
+    /// Removes a row that can't be used any more, gated on the generation counter so we don't wipe
+    /// an entry whose owner, login or keys changed meanwhile.
     pub async fn gc_stale(&self, endpoint: &str, observed_generation: u64) -> anyhow::Result<bool> {
-        self.retire(endpoint, observed_generation, None).await
+        self.remove_generation(endpoint, observed_generation, None)
+            .await
     }
 
-    /// `gc_stale` for a device whose push service said later that it is gone. Noted before the
-    /// device can sign up again, or the note would stand against the new row.
-    pub(super) async fn gc_gone(&self, endpoint: &str, generation: u64) -> anyhow::Result<bool> {
-        let outcome = super::push_send::SendOutcome::Gone;
-        self.retire(endpoint, generation, Some(outcome)).await
-    }
-
-    async fn retire(
+    /// `gc_stale` for an address that its push service gave up with `outcome`. The row goes and the
+    /// mark comes in one step and in one save, so no other send's result can take its place.
+    pub(super) async fn retire(
         &self,
         endpoint: &str,
         observed_generation: u64,
-        outcome: Option<super::push_send::SendOutcome>,
+        outcome: super::push_send::SendOutcome,
+    ) -> anyhow::Result<bool> {
+        let retired = Retired {
+            reason: outcome.as_str().to_string(),
+            at: Timestamp::now(),
+        };
+        self.remove_generation(endpoint, observed_generation, Some(retired))
+            .await
+    }
+
+    async fn remove_generation(
+        &self,
+        endpoint: &str,
+        observed_generation: u64,
+        retired: Option<Retired>,
     ) -> anyhow::Result<bool> {
         let removed = {
             let mut guard = self.subs.write().await;
-            match guard.get(endpoint) {
-                Some(s) if s.generation == observed_generation => {
-                    guard.remove(endpoint);
-                    if let Some(outcome) = outcome {
-                        self.note_delivery(endpoint, outcome);
-                    }
-                    true
-                }
-                _ => false,
+            let current = guard
+                .get(endpoint)
+                .is_some_and(|row| row.generation == observed_generation);
+            let row = current.then(|| guard.remove(endpoint)).flatten();
+            let removed = row.is_some();
+            if let (Some(sub), Some(retired)) = (row, retired) {
+                self.keep_retired(sub, retired);
             }
+            if removed {
+                self.forget_deliveries([&endpoint.to_string()]);
+                self.mark_dirty(&[endpoint.to_string()]);
+            }
+            removed
         };
-        if removed {
-            self.mark_dirty(std::slice::from_ref(&endpoint.to_string()));
-        }
         // Also when an earlier removal was not saved: a restart would bring the device back.
         if removed || self.has_unsaved_changes_for(endpoint) {
             self.persist().await?;
         }
         Ok(removed)
+    }
+
+    /// Keeps the address and its keys, which a new sign-up is compared with, and the login that the
+    /// row ends with. An older aoe needs `origin` to find out by itself.
+    fn keep_retired(&self, sub: Subscription, retired: Retired) {
+        let mut rows = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        let row = StoredRow {
+            sub: Subscription {
+                owner_token_hash: [0; 32],
+                user_agent: String::new(),
+                created_at: retired.at,
+                registration: String::new(),
+                client: None,
+                ..sub
+            },
+            retired: Some(retired),
+        };
+        rows.insert(row.sub.endpoint.clone(), row);
+        if rows.len() > MAX_RETIRED {
+            let oldest = rows
+                .iter()
+                .min_by_key(|(_, row)| row.retired.as_ref().map(|retired| retired.at))
+                .map(|(endpoint, _)| endpoint.clone());
+            if let Some(oldest) = oldest {
+                rows.remove(&oldest);
+            }
+        }
     }
 
     async fn persist(&self) -> anyhow::Result<()> {
@@ -855,15 +910,17 @@ impl SubscriptionStore {
         // Load the mutation counter before cloning the rows: a mutation that marks dirty after
         // this load but is not in the snapshot below must not be counted as saved.
         let snapshot_mutation = self.mutation_counter.load(Ordering::SeqCst);
-        let (all, gone) = {
+        let body = {
             let subs = self.subs.read().await;
-            let all: Vec<Subscription> = subs.values().cloned().collect();
-            (all, self.gone_devices(&subs))
+            let retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            let live = subs.values().map(|sub| StoredRow {
+                sub: sub.clone(),
+                retired: None,
+            });
+            let live: Vec<StoredRow> = live.collect();
+            let all: Vec<&StoredRow> = live.iter().chain(retired.values()).collect();
+            serde_json::to_string_pretty(&all)?
         };
-        let body = serde_json::to_string_pretty(&all)?;
-        let gone_body = (!gone.is_empty())
-            .then(|| serde_json::to_string_pretty(&gone))
-            .transpose()?;
         let path = self.path.clone();
         let pending = self.pending_persist.clone();
         let saved_mutation = self.saved_mutation_revision.clone();
@@ -871,18 +928,9 @@ impl SubscriptionStore {
         let mutation_counter = self.mutation_counter.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _serialized = serialized;
-            // First, so that no row disappears without its note.
-            let gone_path = path.with_file_name(GONE_FILE);
-            match gone_body {
-                Some(gone) => replace_private_file(&gone_path, &gone)?,
-                None => match std::fs::remove_file(&gone_path) {
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(anyhow::Error::from(error))
-                    }
-                    _ => {}
-                },
-            }
-            replace_private_file(&path, &body)?;
+            let tmp = path.with_extension("json.tmp");
+            write_private_file(&tmp, &body)?;
+            std::fs::rename(&tmp, &path)?;
             saved_mutation.store(snapshot_mutation, Ordering::SeqCst);
             // Prune endpoints whose mutations are now saved, including removed ones, so the
             // map does not grow without bound.
@@ -2101,7 +2149,7 @@ pub async fn fire_sandbox_login_push(
 /// stale on a passphrase daemon, and a binding is stale when its session is no longer live.
 /// Without a passphrase no login sessions are loaded, so bindings are ignored. When the login
 /// store could not be read at start, a bound row is skipped, and kept until a sign-in replaces
-/// that store or a later start can read it.
+/// that store or a later start can read it. Retired rows end with their login in the same way.
 pub(crate) async fn live_subscriptions(
     push: &PushState,
     login: &super::login::LoginManager,
@@ -2131,6 +2179,21 @@ pub(crate) async fn live_subscriptions(
                     tracing::warn!(target: "push", error = %error, "prune stale subscription")
                 }
             }
+        }
+    }
+    let mut ended = Vec::new();
+    for bound in push.store.retired_logins() {
+        let is_live = match &bound {
+            Some(bound) => login.binding_live(bound).await || !login.knows_every_login(),
+            None => false,
+        };
+        if !is_live {
+            ended.push(bound);
+        }
+    }
+    if !ended.is_empty() {
+        if let Err(error) = push.store.drop_logins(&ended).await {
+            tracing::warn!(target: "push", error = %error, "prune retired subscriptions");
         }
     }
     live
@@ -2373,15 +2436,17 @@ async fn deliver_once<T: Serialize>(
     }
     let outcome = super::push_send::send_one(client, push, sub, payload, ttl_secs).await;
     tracing::debug!(target: "push", status = outcome.as_str(), "push delivered");
-    push.store.record_delivery(sub, outcome).await;
     if outcome.is_dead() {
-        match push.store.gc_stale(&sub.endpoint, sub.generation).await {
+        let store = &push.store;
+        match store.retire(&sub.endpoint, sub.generation, outcome).await {
             Ok(true) => tracing::info!(target: "push", "dead push subscription removed"),
             Ok(false) => {}
             Err(e) => {
                 tracing::warn!(target: "push", "Failed to GC stale push subscription: {e}")
             }
         }
+    } else {
+        push.store.record_delivery(sub, outcome).await;
     }
     outcome
 }
@@ -2423,6 +2488,13 @@ pub struct SubscribeKeys {
 #[derive(Deserialize)]
 pub struct EndpointBody {
     pub endpoint: String,
+}
+
+#[derive(Deserialize)]
+pub struct UnsubscribeBody {
+    pub endpoint: String,
+    /// The device's own. They let it go also when its row belongs to an earlier login or token.
+    pub keys: Option<SubscribeKeys>,
 }
 
 /// Body accepted by POST /api/push/action: the signed capability carried by one
@@ -2506,6 +2578,9 @@ async fn subscription_status(
     login: &super::login::LoginManager,
 ) -> serde_json::Value {
     let sub = push.store.get(endpoint).await;
+    let owned = sub
+        .as_ref()
+        .is_some_and(|s| owner.is_some_and(|token| s.belongs_to(&token, current_login)));
     let delivery = push.store.delivery(endpoint).unwrap_or_default();
     // A binding whose login expired without a logout is dead, and one bound to a different
     // live login belongs to an earlier browser sign-in. Report both as needing registration so
@@ -2521,9 +2596,11 @@ async fn subscription_status(
                 None => false,
             });
     serde_json::json!({
-        "registered": sub.is_some(),
+        "registered": push.store.is_registered(endpoint).await,
+        // Another key than the device's own means that it can't read its messages.
+        "p256dh": sub.as_ref().filter(|_| owned).map(|s| &s.p256dh),
         "session_bound": session_bound,
-        "owned": sub.is_some_and(|s| owner.is_some_and(|token| s.belongs_to(&token, current_login))),
+        "owned": owned,
         "last_success_at": delivery.last_success_at,
         "last_failure_at": delivery.last_failure_at,
         "last_failure": delivery.last_failure,
@@ -2547,6 +2624,7 @@ pub async fn get_vapid_public_key(
 /// hash. Idempotent: re-subscribing the same endpoint updates the stored
 /// keys/user-agent. A changed owner, login or key bumps the generation
 /// counter, so a send or a 410 for the old row does not reach the new one.
+/// An address that its push service gave up is refused with 410 until the device made new keys.
 pub async fn subscribe(
     State(state): State<Arc<AppState>>,
     peer: super::peer::ConnectionPeer,
@@ -2617,10 +2695,14 @@ pub async fn subscribe(
         registration: new_registration_id(),
         client: Some(client),
     };
-    push.store
+    let stored = push
+        .store
         .upsert(sub)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    if !stored {
+        return Err(StatusCode::GONE.into_response());
+    }
     tracing::info!(target: "push", origin = %endpoint_host, "push subscription added");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2670,7 +2752,7 @@ pub fn extract_request_origin(headers: &HeaderMap, externally_secure: bool) -> O
 }
 
 /// POST /api/push/unsubscribe
-/// Removes a subscription by endpoint. Requires owner match: a stranger's
+/// Removes a subscription by endpoint. Requires owner match or the device's keys: a stranger's
 /// attempts return 403 (intentionally visible: helps debug "why isn't
 /// my disable working" without leaking whether the endpoint exists). A read-only
 /// daemon takes it too: it only ends messages to the caller's own device.
@@ -2678,7 +2760,7 @@ pub async fn unsubscribe(
     State(state): State<Arc<AppState>>,
     auth: Option<Extension<AuthenticatedTokenHash>>,
     session: Option<Extension<super::auth::AuthenticatedBrowserSession>>,
-    body: Result<Json<EndpointBody>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<UnsubscribeBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<StatusCode, axum::response::Response> {
     use axum::response::IntoResponse;
     let Some(Extension(auth)) = auth else {
@@ -2699,7 +2781,7 @@ pub async fn unsubscribe(
     let login = login_id(&session);
     let removed = push
         .store
-        .remove_if_owner(&body.endpoint, &auth.0, login)
+        .remove_if_owner(&body.endpoint, &auth.0, login, body.keys.as_ref())
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     tracing::info!(target: "push", removed, "push subscription removed");
@@ -3365,17 +3447,20 @@ mod tests {
         };
         let mut theirs = subscription("https://p/theirs", None);
         theirs.owner_token_hash = [1; 32];
-        for (sub, answer, left) in [
-            (
-                subscription("https://p/mine", None),
-                StatusCode::NO_CONTENT,
-                false,
-            ),
-            (theirs, StatusCode::FORBIDDEN, true),
+        let mine = subscription("https://p/mine", None);
+        // Signed up with an earlier token, which its keys make up for.
+        let mut earlier = subscription("https://p/earlier", None);
+        earlier.owner_token_hash = [1; 32];
+        let keys = serde_json::json!({ "p256dh": earlier.p256dh, "auth": earlier.auth });
+        let others = serde_json::json!({ "p256dh": earlier.p256dh, "auth": "other" });
+        for (sub, keys, answer, left) in [
+            (mine, None, StatusCode::NO_CONTENT, false),
+            (earlier, Some(keys), StatusCode::NO_CONTENT, false),
+            (theirs, Some(others), StatusCode::FORBIDDEN, true),
         ] {
             let push = state.push.as_ref().unwrap();
             push.store.upsert(sub.clone()).await.unwrap();
-            let body = serde_json::json!({ "endpoint": sub.endpoint }).to_string();
+            let body = serde_json::json!({ "endpoint": sub.endpoint, "keys": keys }).to_string();
             let removed = ask(Request::post("/api/push/unsubscribe"), body).await;
             assert_eq!(removed.unwrap().status(), answer, "{}", sub.endpoint);
 
@@ -3414,7 +3499,7 @@ mod tests {
         // though the token itself still verifies.
         assert!(push
             .store
-            .remove_if_owner("https://p/a", &[0u8; 32], None)
+            .remove_if_owner("https://p/a", &[0u8; 32], None, None)
             .await
             .unwrap());
         assert_eq!(post_action(state, &token).await, StatusCode::UNAUTHORIZED);
@@ -3530,7 +3615,7 @@ mod tests {
             .unwrap();
         assert!(push
             .store
-            .remove_if_owner("https://p/a", &[0u8; 32], None)
+            .remove_if_owner("https://p/a", &[0u8; 32], None, None)
             .await
             .unwrap());
 
@@ -3623,8 +3708,9 @@ mod tests {
             let status = subscription_status(&push, endpoint, Some(hash), Some(session), &login);
             assert_eq!(status.await["owned"], owned);
             let caller = super::super::auth::AuthenticatedBrowserSession(session.clone());
-            let body = EndpointBody {
+            let body = UnsubscribeBody {
                 endpoint: endpoint.into(),
+                keys: None,
             };
             let auth = Some(Extension(AuthenticatedTokenHash(hash)));
             let caller = Some(Extension(caller));
@@ -4050,39 +4136,115 @@ mod tests {
         assert_eq!(store.snapshot().await.len(), 1);
     }
 
-    /// Only an address that is gone waits for Re-subscribe. A device missing for another reason,
-    /// such as a login that ended, signs up again by itself.
+    /// Only a retired address waits for Re-subscribe, which makes new keys. A device missing for
+    /// another reason, such as a login that ended, signs up again by itself.
     #[tokio::test]
-    async fn a_restart_keeps_only_that_a_device_is_gone() {
+    async fn a_retired_address_stays_so_after_a_restart_until_it_has_new_keys() {
         use super::super::push_send::SendOutcome;
         let dir = tempfile::tempdir().unwrap();
         let start = || SubscriptionStore::load(dir.path().join(SUBSCRIPTIONS_FILE)).unwrap();
-        let phone = "expo:ExponentPushToken[example]";
+        let reason = |store: &SubscriptionStore, at: &str| store.delivery(at)?.last_failure;
+        let (gone, other_key, ended) = ("https://p/gone", "https://p/key", "https://p/ended");
         let store = start();
-        for (endpoint, login) in [
-            (phone, None),
-            ("https://p/ended", Some("a")),
-            ("https://p/healthy", None),
+        for (endpoint, outcome) in [
+            (gone, Some(SendOutcome::Gone)),
+            (other_key, Some(SendOutcome::KeyMismatch)),
+            (ended, None),
         ] {
-            store.upsert(subscription(endpoint, login)).await.unwrap();
+            store.upsert(subscription(endpoint, None)).await.unwrap();
+            let row = store.get(endpoint).await.unwrap();
+            let removed = match outcome {
+                Some(outcome) => store.retire(endpoint, row.generation, outcome).await,
+                None => store.gc_stale(endpoint, row.generation).await,
+            };
+            assert!(removed.unwrap());
         }
-        let row = store.get(phone).await.unwrap();
-        assert!(store.gc_gone(phone, row.generation).await.unwrap());
-        store.drop_login_sessions(&["a".into()]).await.unwrap();
-        // It was gone once, but took a message since. Its row ends for another reason.
-        let row = store.get("https://p/healthy").await.unwrap();
-        store.record_delivery(&row, SendOutcome::Gone).await;
-        store.record_delivery(&row, SendOutcome::Delivered).await;
-        store.gc_stale(&row.endpoint, row.generation).await.unwrap();
 
         let store = start();
         assert!(store.snapshot().await.is_empty());
-        assert!(store.delivery(phone).unwrap().is_gone());
-        assert_eq!(store.delivery("https://p/ended"), None);
-        assert_eq!(store.delivery("https://p/healthy"), None);
+        assert_eq!(reason(&store, gone), Some("gone"));
+        assert_eq!(reason(&store, other_key), Some("key-mismatch"));
+        assert_eq!(reason(&store, ended), None);
 
-        store.upsert(subscription(phone, None)).await.unwrap();
-        assert_eq!(start().delivery(phone), None);
+        assert!(!store.upsert(subscription(gone, None)).await.unwrap());
+        assert!(store.upsert(subscription(ended, None)).await.unwrap());
+        let mut renewed = subscription(gone, None);
+        renewed.auth = "new-auth".into();
+        assert!(store.upsert(renewed).await.unwrap());
+        let store = start();
+        assert_eq!(reason(&store, gone), None);
+        assert_eq!(store.snapshot().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_retired_address_is_forgotten_with_its_login_and_when_turned_off() {
+        let endpoint = "https://p/a";
+        for case in ["signed out", "login expired", "turned off"] {
+            let (dir, push) = push_state();
+            let logins = crate::server::login::LoginManager::new(Some("pass"));
+            let login = logins.create_session(&[1; 32], "203.0.113.7", "UA").await;
+            let row = subscription(endpoint, Some(&login));
+            push.store.upsert(row).await.unwrap();
+            let row = push.store.get(endpoint).await.unwrap();
+            let gone = super::super::push_send::SendOutcome::Gone;
+            let retired = push.store.retire(endpoint, row.generation, gone).await;
+            assert!(retired.unwrap());
+            live_subscriptions(&push, &logins, Vec::new()).await;
+            assert!(push.store.delivery(endpoint).is_some(), "still signed in");
+
+            match case {
+                "signed out" => {
+                    let dropped = push.store.drop_login_sessions(&[login]).await;
+                    assert_eq!(dropped.unwrap(), 1);
+                }
+                "login expired" => {
+                    logins.invalidate_session(&login).await;
+                    live_subscriptions(&push, &logins, Vec::new()).await;
+                }
+                _ => {
+                    let off = push.store.remove_if_owner(endpoint, &[1; 32], None, None);
+                    assert!(off.await.unwrap());
+                }
+            }
+            let file = std::fs::read_to_string(dir.path().join(SUBSCRIPTIONS_FILE)).unwrap();
+            assert_eq!(file, "[]", "{case}");
+        }
+    }
+
+    /// The row and its mark are one save: a restart finds the row either live or retired. An older
+    /// aoe can read the file too, which no longer says what device it was.
+    #[tokio::test]
+    async fn an_interrupted_save_leaves_a_row_live_or_retired() {
+        use super::super::push_send::SendOutcome;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SUBSCRIPTIONS_FILE);
+        let store = SubscriptionStore::load(path.clone()).unwrap();
+        let endpoint = "https://p/a";
+        let mut row = subscription(endpoint, Some("login"));
+        row.client = Some([1; 32]);
+        store.upsert(row).await.unwrap();
+        let row = store.get(endpoint).await.unwrap();
+
+        // The save can't finish, since something is in the way of its first file.
+        let unfinished = path.with_extension("json.tmp");
+        std::fs::create_dir(&unfinished).unwrap();
+        let retired = store.retire(endpoint, row.generation, SendOutcome::Gone);
+        assert!(retired.await.is_err());
+        let restarted = SubscriptionStore::load(path.clone()).unwrap();
+        assert!(restarted.get(endpoint).await.is_some());
+        assert_eq!(restarted.delivery(endpoint), None);
+
+        std::fs::remove_dir(&unfinished).unwrap();
+        let again = store.retire(endpoint, row.generation, SendOutcome::Gone);
+        assert!(!again.await.unwrap(), "already gone from memory");
+        let restarted = SubscriptionStore::load(path.clone()).unwrap();
+        assert!(restarted.get(endpoint).await.is_none());
+        assert!(restarted.delivery(endpoint).is_some());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let left = serde_json::from_str::<Vec<Subscription>>(&raw)
+            .unwrap()
+            .remove(0);
+        assert_eq!((left.user_agent.as_str(), left.client), ("", None));
     }
 
     #[tokio::test]
@@ -4111,14 +4273,16 @@ mod tests {
         // Make the store path a directory so the next write fails.
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        let remove = || store.remove_if_owner("https://push.example/abc", &[1u8; 32], None);
+        let remove = || store.remove_if_owner("https://push.example/abc", &[1u8; 32], None, None);
         assert!(remove().await.is_err());
         assert!(store.has_unsaved_changes());
+        assert!(store.is_registered("https://push.example/abc").await);
 
         // The row is already gone from memory, but a restart would bring it back.
         std::fs::remove_dir(&path).unwrap();
         assert!(!remove().await.unwrap());
         assert!(!store.has_unsaved_changes());
+        assert!(!store.is_registered("https://push.example/abc").await);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
     }
 
@@ -4272,7 +4436,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delivery_records_drop_with_removed_subscriptions_but_outlive_gc() {
+    async fn only_a_retired_subscription_leaves_a_delivery_record() {
         use crate::server::push_send::SendOutcome;
         let tmp = tempfile::tempdir().unwrap();
         let push = PushState::init(tmp.path()).unwrap();
@@ -4298,11 +4462,11 @@ mod tests {
 
         let dead_generation = store.get("https://p/dead").await.unwrap().generation;
         assert!(store
-            .remove_if_owner("https://p/unsub", &[1u8; 32], None)
+            .remove_if_owner("https://p/unsub", &[1u8; 32], None, None)
             .await
             .unwrap());
         assert!(store
-            .gc_stale("https://p/dead", dead_generation)
+            .retire("https://p/dead", dead_generation, SendOutcome::Gone)
             .await
             .unwrap());
 
@@ -4339,7 +4503,7 @@ mod tests {
 
         // Different owner must not succeed.
         let removed = store
-            .remove_if_owner("https://push.example/abc", &[2u8; 32], None)
+            .remove_if_owner("https://push.example/abc", &[2u8; 32], None, None)
             .await
             .unwrap();
         assert!(!removed);
@@ -4347,7 +4511,7 @@ mod tests {
 
         // Correct owner succeeds.
         let removed = store
-            .remove_if_owner("https://push.example/abc", &[1u8; 32], None)
+            .remove_if_owner("https://push.example/abc", &[1u8; 32], None, None)
             .await
             .unwrap();
         assert!(removed);
@@ -5105,7 +5269,7 @@ mod tests {
 
         // Retire the row, as an unsubscribe does.
         assert!(store
-            .remove_if_owner("https://p/a", &[0u8; 32], None)
+            .remove_if_owner("https://p/a", &[0u8; 32], None, None)
             .await
             .unwrap());
 

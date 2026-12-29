@@ -4,9 +4,9 @@ import { isIOS, isNativeApp, isSecureOrigin, isStandalone, supportsPush } from "
 import { AppTooSlow, inPhoneApp, pushDevice, type DeviceSubscription } from "../lib/pushDevice";
 import {
   classifyPushHealth,
-  hasFreshGoneFailure,
-  readPushWanted,
-  writePushWanted,
+  isRetired,
+  readPushIntent,
+  writePushIntent,
   type PushHealth,
   type ServerSubscriptionStatus,
 } from "../lib/pushHealth";
@@ -71,13 +71,18 @@ async function fetchStatus(endpoint: string | undefined): Promise<PushStatus> {
   return (await resp.json()) as PushStatus;
 }
 
-/** Throws unless the server no longer has this device. */
-async function removeFromServer(endpoint: string): Promise<void> {
-  const resp = await postPush("unsubscribe", { endpoint });
-  if (resp.ok) return;
-  // 403 also means that there was nothing to remove.
-  if (resp.status === 403 && (await fetchStatus(endpoint)).subscription?.registered === false) return;
-  throw new Error(`Server returned ${resp.status}`);
+/** Throws unless the server has let this device go. A refusal or a lost answer does not say, so the status decides. */
+async function removeFromServer({ endpoint, body }: DeviceSubscription): Promise<void> {
+  let failure: unknown;
+  try {
+    const resp = await postPush("unsubscribe", body);
+    if (resp.ok) return;
+    failure = new Error(`Server returned ${resp.status}`);
+  } catch (e) {
+    failure = e;
+  }
+  const status = await fetchStatus(endpoint).catch(() => null);
+  if (status?.subscription?.registered !== false) throw failure;
 }
 
 /**
@@ -86,8 +91,21 @@ async function removeFromServer(endpoint: string): Promise<void> {
  * left behind after that do no harm: nothing is sent to them.
  */
 async function removeAppDevice(sub: DeviceSubscription): Promise<void> {
-  await removeFromServer(sub.endpoint);
+  await removeFromServer(sub);
   await sub.unsubscribe().catch(() => {});
+}
+
+/** Carries out the intent `turning-off`, which stays when this throws. */
+async function turnOff(sub: DeviceSubscription | null): Promise<void> {
+  if (sub && inPhoneApp()) {
+    await removeAppDevice(sub);
+  } else if (sub && (await sub.unsubscribe().catch(() => false))) {
+    await postPush("unsubscribe", sub.body).catch(() => {});
+  } else if (sub) {
+    // The browser kept it, so only the server can end the messages.
+    await removeFromServer(sub);
+  }
+  if (readPushIntent() === "turning-off") writePushIntent("off");
 }
 
 async function testFailureMessage(resp: Response): Promise<string | null> {
@@ -125,7 +143,7 @@ let busy = false;
 let refreshQueued = false;
 // Bumped by every refresh and action; writes from an older generation are dropped.
 let generation = 0;
-// Every pending refresh re-registration POST; actions wait for all so none lands after them.
+// What refreshes still change on the server; actions wait for all of it so none lands after them.
 let registration: Promise<unknown> = Promise.resolve();
 
 function reset() {
@@ -164,21 +182,31 @@ async function refresh() {
     let status: PushStatus;
     try {
       status = await fetchStatus(sub?.endpoint);
-    } catch {
+    } catch (e) {
       if (!live()) return;
-      const on = perm === "granted" && !!sub && (readPushWanted() ?? !inPhoneApp());
-      if (on) writePushWanted(true);
+      const intent = readPushIntent();
+      const on = perm === "granted" && !!sub && (intent ? intent !== "off" : !inPhoneApp());
+      if (on && !intent) writePushIntent("on");
       if (perm === "denied") publish(gen, { state: { kind: "denied" } });
+      else if (on && intent === "turning-off") throw e;
       else publish(gen, { state: { kind: on ? "enabled" : "off" } });
       return;
     }
     if (!live()) return;
     if (!status.enabled) return publish(gen, { state: { kind: "disabled-by-server" }, health: "unknown" });
+    const intent = readPushIntent();
+    if (intent === "turning-off") {
+      const removal = turnOff(sub);
+      registration = Promise.all([registration, removal.catch(() => {})]);
+      const problem = await removal.then(() => null, messageOf);
+      const state: PushState = problem === null ? { kind: "off" } : { kind: "enabled", problem };
+      return publish(gen, { health: "not-wanted", state: perm === "denied" ? { kind: "denied" } : state });
+    }
     // Subscriptions made before intent was recorded count as wanted. The app's keys alone do not, nor
     // does what the browser kept when it was turned off.
-    const known = status.subscription?.registered === true || (readPushWanted() === null && !inPhoneApp());
-    const wanted = readPushWanted() || (perm === "granted" && !!sub && known);
-    if (wanted) writePushWanted(true);
+    const known = status.subscription?.registered === true || (intent === null && !inPhoneApp());
+    const wanted = intent === "on" || (perm === "granted" && !!sub && known);
+    if (wanted) writePushIntent("on");
     let next = classifyPushHealth({
       wanted,
       permission: perm,
@@ -190,14 +218,15 @@ async function refresh() {
     // saves a row the server has not persisted (session_bound false), including a legacy row
     // a passphrase daemon cannot give notification buttons until it re-registers.
     const unbound = status.subscription?.session_bound === false;
-    // The push service gave up this address. Only Enable renews it, and it has to find the failure still noted.
-    const gone = hasFreshGoneFailure(status.subscription ?? null);
+    // The server would encrypt with keys this device no longer has.
+    const serverKey = status.subscription?.p256dh;
+    const otherKeys = !!serverKey && serverKey !== sub?.body.keys?.p256dh;
     if (
       sub &&
       wanted &&
       perm === "granted" &&
-      !gone &&
-      (next === "server-forgot" || (next === "healthy" && !status.subscription) || unbound)
+      !isRetired(status.subscription ?? null) && // only Enable makes new keys
+      (next === "server-forgot" || (next === "healthy" && !status.subscription) || unbound || otherKeys)
     ) {
       const post = postPush("subscribe", sub.body).catch(() => null);
       registration = Promise.all([registration, post]);
@@ -211,7 +240,10 @@ async function refresh() {
     if (perm === "denied") publish(gen, { health: next, state: { kind: "denied" } });
     else publish(gen, { health: next, state: { kind: perm === "granted" && sub && wanted ? "enabled" : "off" } });
   } catch (e) {
-    publish(gen, { state: errorState(e) });
+    // Not Off while the server may still send, and Turn off stays there to press.
+    if (readPushIntent() === "turning-off")
+      publish(gen, { health: "not-wanted", state: { kind: "enabled", problem: messageOf(e) } });
+    else publish(gen, { state: errorState(e) });
   }
 }
 
@@ -248,6 +280,7 @@ async function enable() {
       });
     }
     await registration;
+    if (readPushIntent() === "turning-off") writePushIntent("on");
     publish(gen, { state: { kind: "subscribing" } });
     const vapidResp = await fetch("/api/push/vapid-public-key");
     if (!vapidResp.ok) {
@@ -259,8 +292,8 @@ async function enable() {
     // endpoint only stores a dead subscription again, so renew it before posting.
     const status = sub ? await fetchStatus(sub.endpoint) : null;
     const keyMismatch = sub && sub.keyMatches(public_key) !== true;
-    const gone = hasFreshGoneFailure(status?.subscription ?? null);
-    if (sub && (keyMismatch || gone)) {
+    let registered = status?.subscription?.registered === true;
+    if (sub && (keyMismatch || isRetired(status?.subscription ?? null))) {
       const stale = sub.endpoint;
       const unsubscribed = await sub.unsubscribe().catch(() => false);
       if (!unsubscribed && (await device.status()).sub?.endpoint === stale) {
@@ -268,20 +301,21 @@ async function enable() {
       }
       // Browser ownership is already retired; a failed server cleanup must
       // not block registering the replacement endpoint.
-      await postPush("unsubscribe", { endpoint: stale }).catch(() => {});
+      await postPush("unsubscribe", sub.body).catch(() => {});
       sub = null;
+      registered = false;
     }
     sub ??= await device.subscribe(public_key);
     // Also refreshes the server-side origin after the dashboard moved (#1188).
     const subscribeResp = await postPush("subscribe", sub.body);
     if (!subscribeResp.ok) {
-      // Don't keep a subscription the server has no record of.
-      await (inPhoneApp() ? removeAppDevice(sub) : sub.unsubscribe()).catch(() => {});
+      // Don't keep a subscription the server has no record of, nor drop one that still works.
+      if (!registered) await (inPhoneApp() ? removeAppDevice(sub) : sub.unsubscribe()).catch(() => {});
       return publish(gen, {
         state: { kind: "error", message: `Server returned ${subscribeResp.status} on subscribe` },
       });
     }
-    writePushWanted(true);
+    writePushIntent("on");
     publish(gen, { health: "healthy", state: { kind: "enabled" } });
   } catch (e) {
     publish(gen, { state: errorState(e) });
@@ -293,24 +327,15 @@ async function enable() {
 async function disable() {
   const gen = beginAction();
   if (gen === null) return;
-  const { health } = snapshot;
-  writePushWanted(false);
+  writePushIntent("turning-off");
   publish(gen, { health: "not-wanted", state: { kind: "disabling" } });
   try {
     await registration;
     const { sub } = await pushDevice().status();
-    if (sub && inPhoneApp()) {
-      await removeAppDevice(sub);
-    } else if (sub && (await sub.unsubscribe().catch(() => false))) {
-      await postPush("unsubscribe", { endpoint: sub.endpoint }).catch(() => {});
-    } else if (sub) {
-      // The browser kept it, so only the server can end the messages.
-      await removeFromServer(sub.endpoint);
-    }
+    await turnOff(sub);
     publish(gen, { state: { kind: "off" } });
   } catch (e) {
-    writePushWanted(true);
-    publish(gen, { health, state: { kind: "enabled", problem: messageOf(e) } });
+    publish(gen, { state: { kind: "enabled", problem: messageOf(e) } });
   } finally {
     endAction(gen);
   }
@@ -319,6 +344,7 @@ async function disable() {
 async function sendTest() {
   const gen = beginAction();
   if (gen === null) return;
+  const before = snapshot.state;
   publish(gen, { state: { kind: "sending-test" } });
   try {
     await registration;
@@ -329,7 +355,7 @@ async function sendTest() {
       return publish(gen, { state: { kind: "error", message: `Test failed: server returned ${resp.status}` } });
     const failure = await testFailureMessage(resp);
     if (failure) return publish(gen, { health: "delivery-failed", state: { kind: "error", message: failure } });
-    publish(gen, { state: { kind: "enabled" } });
+    publish(gen, { state: before.kind === "enabled" ? before : { kind: "enabled" } });
   } catch (e) {
     publish(gen, { state: errorState(e) });
   } finally {

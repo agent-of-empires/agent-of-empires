@@ -195,7 +195,9 @@ async fn check_receipts(push: &PushState, client: &reqwest::Client, now: Instant
         if outcome != SendOutcome::Gone {
             continue;
         }
-        let saved = store.gc_gone(&ticket.endpoint, ticket.generation).await;
+        let saved = store
+            .retire(&ticket.endpoint, ticket.generation, outcome)
+            .await;
         if let Err(e) = saved {
             tracing::warn!(target: "push", error = %e, "push: phone's removal not saved");
             open.push(ticket);
@@ -599,6 +601,29 @@ mod tests {
         assert!(expo.0.try_recv().is_err(), "the older one went out again");
     }
 
+    /// Expo refuses the second message while the first still waits for its answer.
+    #[tokio::test]
+    async fn a_send_that_ends_later_does_not_replace_the_retirement() {
+        let gone = json!({"status": "error", "details": {"error": "DeviceNotRegistered"}});
+        for (status, reply) in [(200, json!({"data": {"status": "ok"}})), (400, Value::Null)] {
+            let (_dir, push, logins, _login, mut expo) = signed_in_phone().await;
+            let phone = push.store.get(PHONE).await.unwrap();
+            let client = super::super::push_send::build_client().unwrap();
+            let [first, second] = ["a", "b"].map(|tag| json!({ "tag": tag }));
+            let send = |message| deliver(&push, &logins, &client, &phone, message, 60);
+            tokio::join!(send(&first), async {
+                let (.., late) = expo.next().await;
+                let refused = json!({ "data": gone });
+                let (outcome, _) = tokio::join!(send(&second), expo.answer(200, refused));
+                assert_eq!(outcome, SendOutcome::Gone);
+                late.send((status, reply)).unwrap();
+            });
+            let noted = push.store.delivery(PHONE).unwrap();
+            assert_eq!(noted.last_failure, Some("gone"), "{status}");
+            assert_eq!(noted.last_success_at, None);
+        }
+    }
+
     #[tokio::test]
     async fn a_phone_whose_app_is_gone_is_removed_unless_it_signed_up_again() {
         for (code, signs_up_again, stays, failure) in [
@@ -632,10 +657,6 @@ mod tests {
             assert_eq!(push.store.get(PHONE).await.is_some(), stays);
             let noted = || push.store.delivery(PHONE).and_then(|d| d.last_failure);
             assert_eq!(noted(), failure);
-            if !stays {
-                push.store.upsert(phone).await.unwrap();
-                assert_eq!(noted(), None, "installed again");
-            }
         }
     }
 }

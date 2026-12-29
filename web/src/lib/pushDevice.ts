@@ -3,7 +3,7 @@
 export interface DeviceSubscription {
   endpoint: string;
   /** What `/api/push/subscribe` stores. */
-  body: object;
+  body: { endpoint?: string; keys?: { p256dh?: string } };
   /** Whether it was made with this server key; null when the browser does not say. */
   keyMatches(publicKey: string): boolean | null;
   unsubscribe(): Promise<unknown>;
