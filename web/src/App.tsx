@@ -55,6 +55,7 @@ import { useDashboardPresence } from "./hooks/useDashboardPresence";
 import { useLatestReader, useLatestRef } from "./hooks/useLatestRef";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
 import { useFocusMode, useFocusSession } from "./hooks/useFocusMode";
+import { isDragActive } from "./lib/menuBus";
 import { createToasts, focusNavigation, noticedSessions, withFocusMode } from "./lib/focusMode";
 import { FocusModeNote } from "./components/FocusModeNote";
 import { FocusSessionGone } from "./components/FocusSessionGone";
@@ -2662,6 +2663,8 @@ function AppContent({
         // abort. Cancel/stop must stay behind an explicit gesture
         // (the assistant-ui Stop button in the composer).
         onEscape: () => {
+          // It cancels a running drag first, wherever focus is; dnd-kit listens after this capture-phase shortcut.
+          if (isDragActive()) return;
           if (deletingSessions.length > 0) {
             setDeletingSessions([]);
             return;

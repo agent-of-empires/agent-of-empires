@@ -3409,16 +3409,18 @@
         "tests/terminal-switcher.spec.ts"
       ],
       "components": [
+        "web/src/App.tsx",
         "web/src/components/ContextMenu.tsx",
         "web/src/components/ProjectsSection.tsx",
         "web/src/components/TerminalSwitcher.tsx",
         "web/src/components/PaneDndController.tsx",
+        "web/src/components/diff/FileContextMenu.tsx",
         "web/src/components/sidebar/GroupLists.tsx",
         "web/src/components/sidebar/TrashMenu.tsx",
         "web/src/components/sidebar/dnd.ts",
         "web/src/lib/menuBus.ts"
       ],
-      "notes": "One Escape closes one surface: an active drag, then a dialog or dropdown in front of the menu, then the menu. The file behind them stays open, wherever focus is. A held Escape closes only the first. A cancelled drag sends no reorder, whether the menu was open before it or opened during it with Shift+F10. When the focused menu item goes with the menu, focus returns to its Project or Trash row."
+      "notes": "One Escape closes one surface: an active drag, then a dialog or dropdown in front of the menu, then the menu. The file behind them stays open, wherever focus is, also behind the menu of a file row. A held Escape closes only the first. A cancelled drag sends no reorder, whether the menu was open before it or opened during it with Shift+F10. When the focused menu item goes with the menu, focus returns to its Project or Trash row."
     },
     {
       "id": "sidebar.longpress-menu-persists",

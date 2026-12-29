@@ -3,9 +3,16 @@
 
 import type { Locator, Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
+import {
+  diffFileResponse,
+  diffFilesResponse,
+  openDiffFile,
+  openDiffSession,
+  setupDiffSession,
+} from "./helpers/diffMocks";
 import { iPhone13 } from "./helpers/viewports";
 import { installSidebarMocks, threeSessionsInOneRepo, type MockSessionInput } from "./helpers/sidebarMocks";
-import { openMobileSidebar } from "./helpers/sidebar";
+import { dragStatus, openMobileSidebar } from "./helpers/sidebar";
 
 const ROW = "[data-testid='sidebar-session-row']";
 const MENU = "[data-testid='sidebar-context-menu']";
@@ -584,9 +591,10 @@ test("Escape cancels a header drag started while a group menu is open", async ({
   await page.mouse.move(from.x + 12, from.y - 12, { steps: 4 });
   await page.mouse.move(to.x + 12, to.y + 4, { steps: 10 });
   await expect(groupMenu).toBeHidden();
+  await expect(dragStatus(page, "draggable item")).toHaveCount(1);
   await page.keyboard.press("Escape");
+  await expect(dragStatus(page, "Dragging was cancelled")).toHaveCount(1);
   await page.mouse.up();
-  await page.waitForTimeout(500);
   expect(reorders).toEqual([]);
 });
 
@@ -604,15 +612,76 @@ test("Escape cancels a header drag when a menu was opened over it", async ({ pag
   await page.mouse.down();
   await page.mouse.move(from.x + 60, from.y - 12, { steps: 4 });
   await page.mouse.move(to.x + 60, to.y + 4, { steps: 10 });
+  await expect(dragStatus(page, "draggable item")).toHaveCount(1);
   const groupMenu = page.locator(GROUP_MENU);
   await page.keyboard.press("Shift+F10");
   await expect(groupMenu).toBeVisible();
   // The drag is cancelled first; the menu waits for its own press.
   await page.keyboard.press("Escape");
+  await expect(dragStatus(page, "Dragging was cancelled")).toHaveCount(1);
   await expect(groupMenu).toBeVisible();
   await page.mouse.up();
-  await page.waitForTimeout(500);
   expect(reorders).toEqual([]);
   await page.keyboard.press("Escape");
   await expect(groupMenu).toBeHidden();
+});
+
+test("Escape cancels a drag before the menu over it and the file behind, while a Session link holds focus", async ({
+  page,
+}) => {
+  await setupDiffSession(page, {
+    files: diffFilesResponse([{ path: "src/example.ts" }]),
+    contents: diffFileResponse({ path: "src/example.ts" }, "const before = 1;\n", "const after = 2;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const file = page.getByText("const after = 2;").first();
+  await expect(file).toBeVisible({ timeout: 15000 });
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+
+  const link = rows(page).first();
+  const box = (await link.boundingBox())!;
+  await page.mouse.move(box.x + 60, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 60, box.y + box.height / 2 + 24, { steps: 6 });
+  await expect(dragStatus(page, "draggable item")).toHaveCount(1);
+  await link.focus();
+  await page.keyboard.press("Shift+F10");
+  await expect(menu(page)).toBeVisible();
+  await link.focus();
+
+  await page.keyboard.press("Escape");
+  await expect(dragStatus(page, "Dragging was cancelled")).toHaveCount(1);
+  await expect(menu(page)).toBeVisible();
+  await expect(file).toBeVisible();
+  await page.mouse.up();
+
+  await page.keyboard.press("Escape");
+  await expect(menu(page)).toBeHidden();
+  await expect(file).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(file).toBeHidden();
+});
+
+test("Escape closes the menu of a file row before the open file", async ({ page }) => {
+  await setupDiffSession(page, {
+    files: diffFilesResponse([{ path: "src/example.ts" }, { path: "src/other.ts" }]),
+    contents: diffFileResponse({ path: "src/example.ts" }, "const before = 1;\n", "const after = 2;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const file = page.getByText("const after = 2;").first();
+  await expect(file).toBeVisible({ timeout: 15000 });
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+
+  await page.getByText("other.ts").first().click({ button: "right" });
+  const copy = page.getByRole("menuitem", { name: "Copy relative path" });
+  await expect(copy).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(copy).toBeHidden();
+  await expect(file).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(file).toBeHidden();
 });

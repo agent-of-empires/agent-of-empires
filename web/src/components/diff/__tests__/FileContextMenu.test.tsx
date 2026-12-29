@@ -98,4 +98,15 @@ describe("FileContextMenu", () => {
     await vi.waitFor(() => expect(tab.location.href).toBe("blob:logo"));
     expect(toast.error).not.toHaveBeenCalled();
   });
+
+  it("closes on Escape and keeps the key from the app shortcuts", () => {
+    const onClose = openMenu();
+    const shortcut = vi.fn();
+    document.addEventListener("keydown", shortcut, true);
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    document.removeEventListener("keydown", shortcut, true);
+    fireEvent.keyUp(document.body, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(shortcut).not.toHaveBeenCalled();
+  });
 });

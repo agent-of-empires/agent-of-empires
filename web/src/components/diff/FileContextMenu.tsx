@@ -44,20 +44,15 @@ export function FileContextMenu({ menu, onClose }: Props) {
       if (menuRef.current?.contains(e.target as Node)) return;
       close();
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") close();
-    };
     // Deferred so the opening right-click does not immediately close the menu.
     const raf = requestAnimationFrame(() => {
       document.addEventListener("click", onDocClick);
       document.addEventListener("contextmenu", close);
-      document.addEventListener("keydown", onKey);
     });
     return () => {
       cancelAnimationFrame(raf);
       document.removeEventListener("click", onDocClick);
       document.removeEventListener("contextmenu", close);
-      document.removeEventListener("keydown", onKey);
     };
   }, [menu, onClose]);
 
@@ -79,7 +74,7 @@ export function FileContextMenu({ menu, onClose }: Props) {
   };
 
   return (
-    <ContextMenu menu={pos} menuRef={menuRef} role="menu" minWidth="min-w-[180px]">
+    <ContextMenu menu={pos} menuRef={menuRef} role="menu" minWidth="min-w-[180px]" onClose={onClose}>
       {open && (
         <MenuItem role="menuitem" disabled={open.disabled} onClick={() => openFile(open.url)}>
           Open file
