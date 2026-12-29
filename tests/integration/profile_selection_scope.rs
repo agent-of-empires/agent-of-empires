@@ -130,6 +130,28 @@ fn settings_explain_answers_for_the_named_profile() {
     }
 }
 
+#[test]
+#[serial]
+fn settings_explain_says_what_it_ignores_in_a_profile_config() {
+    let home = hermetic_home();
+    let (home, socket) = (home.path(), tmux_socket());
+    create_profile("work").expect("work");
+    let config = app_dir(home).join("profiles/work/config.toml");
+    let explain = ["-p", "work", "settings", "explain", "worktree.enabled"];
+    for (content, note) in [
+        (
+            "session.custom_agent.mine = 'claude'\n",
+            "ignored: session.custom_agent",
+        ),
+        ("worktree.enabled = 'yes'\n", "invalid override value"),
+    ] {
+        std::fs::write(&config, content).expect("work config");
+        let output = run_aoe(home, &socket, "", &explain);
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && told.contains(note), "{output:?}");
+    }
+}
+
 /// An empty profile variable writes to main and reads the configured default.
 /// The registry identifies the profile chosen by each operation.
 #[test]

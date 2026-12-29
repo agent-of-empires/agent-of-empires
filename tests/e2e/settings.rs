@@ -158,26 +158,3 @@ fn settings_explain_runs_pending_migrations_before_reporting_a_value() {
         "the schema default is what this command used to answer with:\n{stdout}"
     );
 }
-
-#[test]
-#[parallel]
-fn settings_explain_says_what_it_ignores_in_a_profile_config() {
-    let h = TuiTestHarness::new("settings_explain_profile_notes");
-    let config = app_dir_in(h.home_path()).join("profiles/default/config.toml");
-    let explain = ["-p", "default", "settings", "explain", "worktree.enabled"];
-    let notes = [
-        "[session.custom_agent]\nmine = \"claude\"\n",
-        "[worktree]\nenabled = \"yes\"\n",
-    ]
-    .map(|content| {
-        std::fs::write(&config, content).unwrap();
-        let output = h.run_cli(&explain);
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stderr).unwrap()
-    });
-    let told = [
-        notes[0].contains("ignored: session.custom_agent"),
-        notes[1].contains("invalid override value"),
-    ];
-    assert_eq!(told, [true, true], "{notes:#?}");
-}
