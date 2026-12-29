@@ -2,16 +2,21 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const source = resolve(dirname(fileURLToPath(import.meta.url)), "../../../src/server/api/plugins.rs");
-const text = readFileSync(source, "utf8");
-const literal = /const PLUGIN_PAGE_CSP: &str = "([^"]*)";/.exec(text)?.[1];
-if (!literal) throw new Error(`no PLUGIN_PAGE_CSP in ${source}`);
+/** A string constant of the Daemon's source; a Rust `\` at a line's end joins it to the next. */
+function rustString(file: string, name: string) {
+  const source = resolve(dirname(fileURLToPath(import.meta.url)), "../../../src/server", file);
+  const literal = new RegExp(`const ${name}: &str = "([^"]*)";`).exec(readFileSync(source, "utf8"))?.[1];
+  if (!literal) throw new Error(`no ${name} in ${source}`);
+  return literal.replace(/\\\n\s*/g, "");
+}
 
-/** The policy the daemon serves a plugin page with; a Rust `\` at a line's end joins it to the next. */
-export const PLUGIN_PAGE_CSP = literal.replace(/\\\n\s*/g, "");
+/** The policy the daemon serves the dashboard with. */
+export const DASHBOARD_CSP = rustString("access.rs", "CSP");
 
-const tokens = /const PLUGIN_PAGE_LINK_TOKENS: &str = "([^"]*)";/.exec(text)?.[1];
-if (!tokens) throw new Error(`no PLUGIN_PAGE_LINK_TOKENS in ${source}`);
+/** The policy the daemon serves a plugin page with. */
+export const PLUGIN_PAGE_CSP = rustString("api/plugins.rs", "PLUGIN_PAGE_CSP");
+
+const tokens = rustString("api/plugins.rs", "PLUGIN_PAGE_LINK_TOKENS");
 
 /** The policy of a page whose plugin holds `browser_open`. */
 export const PLUGIN_LINK_PAGE_CSP = PLUGIN_PAGE_CSP.replace(";", ` ${tokens};`);

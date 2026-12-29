@@ -253,6 +253,14 @@ mod tests {
     /// The local config may name another default than the connected Daemon's.
     #[tokio::test]
     async fn an_omitted_profile_is_the_connected_daemons_default() {
+        // Capture the daemon client's transport error if this test flakes again.
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_test_writer()
+                .with_max_level(tracing::Level::DEBUG)
+                .finish(),
+        );
+
         let app = axum::Router::new().route(
             "/api/runtime/snapshot",
             axum::routing::get(|| async {
@@ -281,7 +289,15 @@ mod tests {
             );
         }
         let replaced = group_location(&client, "checked earlier", "", "team").await;
-        assert!(replaced.is_err(), "another Daemon's default is not used");
+        let err = replaced.expect_err("another Daemon's default is not used");
+        let is_expected = err.chain().any(|cause| {
+            cause
+                .downcast_ref::<DaemonClientError>()
+                .is_some_and(|error| matches!(error, DaemonClientError::InvalidMutationReceipt))
+        });
+        assert!(is_expected, "expected InvalidMutationReceipt, got: {err:?}");
+
         server.abort();
+        let _ = server.await;
     }
 }
