@@ -174,9 +174,30 @@ struct ConfirmPrompt {
 
 impl NewSessionDialog {
     fn confirm_prompt(&self, theme: &Theme, cols: u16) -> Option<ConfirmPrompt> {
+        let lost: Vec<&str> = [
+            "without a sandbox",
+            "without a worktree",
+            "with Yolo mode on",
+            "in the terminal view",
+        ]
+        .into_iter()
+        .zip(self.unconfirmed)
+        .filter_map(|(words, lost)| lost.then_some(words))
+        .collect();
         let (text, selected) = match (self.confirm_create_dir, self.confirm_host_fork) {
-            (Some(selected), _) => ("⚠ Path does not exist. Create?", selected),
-            (None, Some(selected)) => ("⚠ Sandbox is your default. Fork on the host?", selected),
+            (Some(selected), _) => ("⚠ Path does not exist. Create?".to_string(), selected),
+            (None, Some(selected)) if !lost.is_empty() => (
+                format!(
+                    "⚠ {} changed and would now run {}. Start it that way?",
+                    self.selected_tool(),
+                    lost.join(", ")
+                ),
+                selected,
+            ),
+            (None, Some(selected)) => (
+                "⚠ Sandbox is your default. Fork on the host?".to_string(),
+                selected,
+            ),
             (None, None) => return None,
         };
         let answer = |choice: bool, label| {
@@ -189,7 +210,7 @@ impl NewSessionDialog {
         };
         let (yes, no) = (answer(true, "[y]es"), answer(false, "[N]o"));
         let [yes_width, no_width] = [&yes, &no].map(|span| span.width() as u16);
-        let mut question: Vec<Line> = wrap_prompt(text, cols as usize)
+        let mut question: Vec<Line> = wrap_prompt(&text, cols as usize)
             .into_iter()
             .map(|(_, row)| Line::styled(row, Style::default().fg(theme.error)))
             .collect();

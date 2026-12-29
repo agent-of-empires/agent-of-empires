@@ -500,7 +500,7 @@ fn acp_agent_key<'a>(tool: &'a str, agent_name: Option<&'a str>) -> &'a str {
 /// request naming no agent under the parent's tool inherits the parent's
 /// `agent_name`; a parent no row records leaves the request as it is. The error
 /// is the refusal's message.
-pub(super) fn structured_fork_agent_name(
+pub(crate) fn structured_fork_agent_name(
     rows: &[crate::session::Instance],
     parent_id: &str,
     profile: &str,

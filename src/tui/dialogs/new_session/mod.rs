@@ -394,6 +394,10 @@ pub struct NewSessionDialog {
     pub(super) confirm_host_fork: Option<bool>,
     /// What would have launched when the user was last asked, or submitted.
     confirmed_launch: Option<EffectiveLaunch>,
+    /// The ACP agent the Daemon gives a Structured fork from its source.
+    fork_agent_name: Option<String>,
+    /// What a refresh would take from the form: sandbox, worktree, Yolo off, Structured view.
+    pub(super) unconfirmed: [bool; 4],
     /// The picked agent a refresh no longer found: still listed, refused on submit.
     pub(super) unavailable_agent: Option<String>,
     /// The path at the last refresh, which may not reseed the agent.
@@ -909,6 +913,8 @@ impl NewSessionDialog {
             fork_source_sandboxed: false,
             confirm_host_fork: None,
             confirmed_launch: None,
+            fork_agent_name: None,
+            unconfirmed: Default::default(),
             unavailable_agent: None,
             tool_held_path: None,
             scratch: false,
@@ -1031,6 +1037,10 @@ impl NewSessionDialog {
         self.set_sandbox_enabled(true);
     }
 
+    pub fn set_fork_agent_name(&mut self, agent_name: Option<String>) {
+        self.fork_agent_name = agent_name;
+    }
+
     /// A terminal fork resumes through the agent CLI; a structured child would
     /// ignore the seed and start empty, so the Structured field is hidden.
     fn terminal_fork(&self) -> bool {
@@ -1059,6 +1069,10 @@ impl NewSessionDialog {
         let selected = self.selected_tool().to_string();
         let profile = self.selected_profile().to_string();
         let config = self.resolve_config_for_path(&profile);
+        let held = self.unconfirmed;
+        // Stored values, so the form as it was shown before this refresh.
+        let shown_yolo = self.yolo_mode;
+        let shown_structured = self.structured_enabled && self.structured_capable;
         let mut available = tools.for_session(&config.session).into_list();
         // A refresh never switches agent: a vanished one stays where it was.
         self.unavailable_agent =
@@ -1077,7 +1091,6 @@ impl NewSessionDialog {
                 || self.overrides_resolved_for.as_ref() == Some(&path);
             self.tool_held_path = hold.then_some(path);
             self.reload_tool_view(&config, &selected);
-            self.drop_host_only_toggles();
             if self.unavailable_agent.is_none() {
                 let session = &config.session;
                 let args = session.agent_extra_args.get(&selected).cloned();
@@ -1111,8 +1124,21 @@ impl NewSessionDialog {
         self.yolo_mode_default = config.session.yolo_mode_default;
         self.reset_yolo();
         self.follow_focus(&before);
+        if self.unavailable_agent.is_none() {
+            // Kept until confirmed: a later path pick may already have dropped the toggle.
+            let host_only = self.selected_tool_host_only();
+            let [sandbox, worktree, yolo, view] = self.unconfirmed;
+            self.unconfirmed = [
+                host_only && (sandbox || self.sandbox_enabled && !self.sandbox_required),
+                host_only && (worktree || self.worktree_enabled),
+                self.yolo_locked() && (yolo || !shown_yolo),
+                !self.structured_capable && !self.structured_fork() && (view || shown_structured),
+            ];
+        }
         let changed = self.confirmed_launch.as_ref().is_some_and(|confirmed| {
-            self.unavailable_agent.is_some() || *confirmed != self.effective_launch()
+            self.unavailable_agent.is_some()
+                || self.unconfirmed != held
+                || *confirmed != self.effective_launch()
         });
         if changed {
             self.confirmed_launch = None;
@@ -1146,8 +1172,13 @@ impl NewSessionDialog {
         let declared = self.selected_declared_agent().filter(|_| !structured);
         let adapter = structured.then(|| {
             let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
-            let picked =
-                crate::acp::pick_acp_agent_name(&registry, session, &config.acp, &tool, None);
+            let picked = crate::acp::pick_acp_agent_name(
+                &registry,
+                session,
+                &config.acp,
+                &tool,
+                self.fork_agent_name.as_deref(),
+            );
             let spec = registry
                 .resolve_spec(&picked, session)
                 .map(|spec| spec.map(|spec| spec.spec));
@@ -1240,6 +1271,7 @@ impl NewSessionDialog {
             return;
         }
         self.tool_index = index;
+        self.unconfirmed = Default::default();
         self.drop_host_only_toggles();
         self.reload_tool_config();
         self.reset_yolo();
@@ -1808,6 +1840,7 @@ impl NewSessionDialog {
         self.confirm_create_dir = None;
         self.unavailable_agent = None;
         self.tool_held_path = None;
+        self.unconfirmed = Default::default();
         let profile = self.selected_profile().to_string();
         self.profile = profile.clone();
         let config = self.resolve_config_for_path(&profile);
@@ -1984,6 +2017,8 @@ impl NewSessionDialog {
             prefill: Prefill::default(),
             confirm_host_fork: None,
             confirmed_launch: None,
+            fork_agent_name: None,
+            unconfirmed: Default::default(),
             unavailable_agent: None,
             tool_held_path: None,
             scratch: false,
@@ -2095,6 +2130,8 @@ impl NewSessionDialog {
             prefill: Prefill::default(),
             confirm_host_fork: None,
             confirmed_launch: None,
+            fork_agent_name: None,
+            unconfirmed: Default::default(),
             unavailable_agent: None,
             tool_held_path: None,
             scratch: false,
@@ -2375,6 +2412,16 @@ impl NewSessionDialog {
         }
         if self.confirm_host_fork.is_some() {
             return match confirm_answer(&mut self.confirm_host_fork, key) {
+                Some(true) if self.unconfirmed != [false; 4] => {
+                    self.unconfirmed = Default::default();
+                    self.drop_host_only_toggles();
+                    if self.structured_fork() && self.fork_leaves_sandbox {
+                        self.confirm_host_fork = Some(false);
+                        DialogResult::Continue
+                    } else {
+                        self.check_path_and_submit()
+                    }
+                }
                 Some(true) => self.check_path_and_submit(),
                 _ => DialogResult::Continue,
             };
@@ -2512,7 +2559,7 @@ impl NewSessionDialog {
                     if self.submission_blocked_by_unresolved_overrides() {
                         return DialogResult::Continue;
                     }
-                    if self.fork_leaves_sandbox {
+                    if self.fork_leaves_sandbox && self.unconfirmed == [false; 4] {
                         self.confirm_host_fork = Some(false);
                         self.confirmed_launch = Some(self.effective_launch());
                         return DialogResult::Continue;
@@ -3297,7 +3344,7 @@ impl NewSessionDialog {
         let path = path_input::expand_tilde(self.path.value().trim());
         let choice = crate::session::builder::structured::StructuredChoice {
             tool: self.selected_tool(),
-            agent_name: None,
+            agent_name: self.fork_agent_name.as_deref(),
             command_override: self.command_override.value(),
             sandboxed: self.sandbox_enabled,
             // A worktree or scratch session launches in a directory created later.
@@ -3422,6 +3469,10 @@ impl NewSessionDialog {
     }
 
     fn check_path_and_submit(&mut self) -> DialogResult<NewSessionData> {
+        if self.unconfirmed != [false; 4] {
+            self.confirm_host_fork = Some(false);
+            return DialogResult::Continue;
+        }
         // Covers `Create?` and whatever HomeView asks about the submitted data.
         self.confirmed_launch = Some(self.effective_launch());
         // The server provisions the scratch dir, so no path check.

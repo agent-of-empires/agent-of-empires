@@ -1831,8 +1831,48 @@ fn an_agent_that_turns_host_only_drops_the_hidden_sandbox_and_worktree() {
     assert_eq!(dialog.extra_args.value(), "--typed");
     // Off the path row, so Enter does not reseed the toggles.
     dialog.focus_title();
-    let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
-    assert!(!data.sandbox && !data.worktree_enabled);
+    // The host launch is not submitted until it is confirmed.
+    for (answer, submits) in [('n', false), ('y', true)] {
+        let asked = dialog.handle_key(key(KeyCode::Enter));
+        assert!(matches!(asked, DialogResult::Continue));
+        assert!(dialog.sandbox_enabled && dialog.confirm_host_fork.is_some());
+        let result = dialog.handle_key(key(KeyCode::Char(answer)));
+        assert_eq!(matches!(result, DialogResult::Submit(_)), submits);
+        if let DialogResult::Submit(data) = result {
+            assert!(!data.sandbox && !data.worktree_enabled);
+        }
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn a_refresh_compares_the_adapter_a_structured_fork_inherits() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let adapter = |command: &str| {
+        crate::session::config::update_config(|config| {
+            let session = &mut config.session;
+            session.agent_acp_cmd.insert("other".into(), command.into());
+        })
+        .unwrap();
+    };
+    adapter("other-acp");
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("new").display().to_string();
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], missing);
+    dialog.set_structured_capable(true);
+    dialog.set_fork_from(crate::session::ForkSeed::Structured {
+        parent_acp_session_id: "acp-parent".into(),
+        source_store: None,
+    });
+    dialog.set_fork_agent_name(Some("other".into()));
+    dialog.refresh_available_tools(AvailableTools::with_tools(&["claude"]));
+    dialog.focus_title();
+    dialog.handle_key(key(KeyCode::Enter));
+    for (command, open) in [("other-acp", true), ("other-acp --new", false)] {
+        adapter(command);
+        dialog.refresh_available_tools(AvailableTools::with_tools(&["claude"]));
+        assert_eq!(dialog.confirm_create_dir.is_some(), open, "{command}");
+    }
 }
 
 #[test]
