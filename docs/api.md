@@ -525,6 +525,28 @@ session credentials can't. A read-only server answers 403 `read_only` and CityHa
 index out of range 400. Errors of `POST`, as `AoE-Error-Code` too: 409 `session_not_running` with
 `only_if_running`, and 500 `terminal_failed`.
 
+## Plugin commands
+
+`GET /api/plugins/commands` lists active manifest contributions, not worker
+readiness. Entries with CLI support include
+`"cli":{"version":1,"context":"daemon","verb":"status"}`. Grouped entries add
+`"group":{"verb":"tools","about":"Help for tools"}` inside `cli`. A command
+without `cli` is not available for result-bearing invocation.
+
+`POST /api/plugins/commands/{fqid}/invoke` takes the UI body `{"session_id":"…"}`
+and returns `202 Accepted` when queued. For CLI v1, put the entire request,
+including `session_id` when required, under `cli`:
+
+```json
+{"cli":{"version":1,"plugin_id":"acme.tools","command_id":"status","argv":["--detail"]}}
+```
+
+The Daemon checks the structured command identity against the route and active
+manifest. A completed command returns `200 OK` with `stdout`, `stderr` and
+`exit_code`. See [CLI invocation](plugin-api.md#cli-invocation-api_version--75)
+for limits and context. Read-only allows discovery but not invocation.
+CityHall mode refuses both. No elevation is required.
+
 ## Plugin terminal views
 
 `POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
