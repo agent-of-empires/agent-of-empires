@@ -258,7 +258,7 @@ pub fn stop_sandbox_container(session_id: &str, is_sandboxed: bool) -> anyhow::R
 }
 
 /// Stop, but retain, the container this row pinned, and one under the session's name that the
-/// row does not name, as an agent or provider switch that was cut off leaves it. A recorded
+/// row does not name or that an unsaved agent or provider switch created. A recorded
 /// container without a pin is left running rather than guessed from the current runtime
 /// configuration.
 pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()> {
@@ -270,7 +270,10 @@ pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()
         .as_ref()
         .and_then(|s| s.container_id.as_deref());
     let unsaved = crate::containers::DockerContainer::from_session_id(&row.id);
-    match unsaved.is_unrecorded(recorded) {
+    let left = unsaved.is_unrecorded(recorded).and_then(|unrecorded| {
+        Ok(unrecorded || unsaved.is_unsaved(row.unsaved_container.as_deref())?)
+    });
+    match left {
         Ok(true) => {
             // Logs its own failure. The next start removes it.
             let _ = unsaved.stop();

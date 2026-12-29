@@ -1758,6 +1758,8 @@ struct ListedProcess {
     zombie: bool,
     /// Set when the exit begins, before its threads stop, its files close and it is a zombie.
     exiting: bool,
+    /// Start time in seconds since the Unix epoch.
+    started: i64,
 }
 
 impl ListedProcess {
@@ -1812,6 +1814,7 @@ fn list_processes() -> anyhow::Result<Vec<ListedProcess>> {
 fn parse_process_list(bytes: &[u8]) -> anyhow::Result<Vec<ListedProcess>> {
     // `struct kinfo_proc` from <sys/sysctl.h>, which libc does not declare.
     const RECORD: usize = 648;
+    const STARTED: usize = 0;
     const FLAGS: usize = 32;
     const STATE: usize = 36;
     const PID: usize = 40;
@@ -1835,6 +1838,11 @@ fn parse_process_list(bytes: &[u8]) -> anyhow::Result<Vec<ListedProcess>> {
                 group: id(GROUP)?,
                 zombie: u32::from(record[STATE]) == libc::SZOMB,
                 exiting: u32::from_ne_bytes(word(FLAGS)) & P_WEXIT != 0,
+                started: i64::from_ne_bytes(
+                    record[STARTED..STARTED + 8]
+                        .try_into()
+                        .expect("eight bytes"),
+                ),
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -2482,44 +2490,27 @@ pub(super) fn prime_processes(
     socket: &std::path::Path,
     known: &[super::PrimeProcessIdentity],
 ) -> anyhow::Result<Vec<super::PrimeProcessIdentity>> {
-    let mut command = Command::new("ps");
-    command
-        .args(["-A", "-o", "pid=,ppid=,stat=,lstart="])
-        .env("LC_ALL", "C")
-        .env("LC_TIME", "C")
-        .env("LANG", "C")
-        .env("TZ", "UTC");
-    let output = crate::session::capture::run_with_timeout_limit(
-        command,
-        std::time::Duration::from_secs(2),
-        "Prime process census",
-        1024 * 1024,
-    )?;
     let mut samples = Vec::new();
     let mut bytes = Vec::new();
     let mut legacy_observed = Vec::new();
     let mut known_zombies = Vec::new();
-    for line in std::str::from_utf8(&output)?.lines() {
-        let mut rest = line;
-        let mut take = || -> anyhow::Result<&str> {
-            let (value, tail) = rest
-                .trim_start()
-                .split_once(char::is_whitespace)
-                .context("incomplete process census row")?;
-            rest = tail;
-            Ok(value)
-        };
-        let pid = take()?.parse::<u32>()?;
-        let parent = take()?.parse::<u32>()?;
-        let zombie = take()?.starts_with('Z');
+    // Not `ps`: it can stall past any deadline on a busy Mac (#8039).
+    for process in list_processes().context("Prime process census")? {
+        let ListedProcess {
+            pid,
+            parent,
+            zombie,
+            started,
+            ..
+        } = process;
         if zombie && known.iter().any(|identity| identity.pid == pid) {
             known_zombies.push(pid);
         }
-        if zombie || pid == std::process::id() {
+        // `ps` leaves out the kernel's own pid 0.
+        if zombie || pid == 0 || pid == std::process::id() {
             continue;
         }
-        let start = rest.trim();
-        anyhow::ensure!(!start.is_empty(), "missing process start identity");
+        let start = ps_lstart(started)?;
         let marked = match prime_launch_marker(pid, marker, socket, &mut bytes) {
             Ok(marked) => marked,
             Err(error) if known.iter().any(|identity| identity.pid == pid) => return Err(error),
@@ -2595,6 +2586,12 @@ pub(super) fn prime_processes(
         );
     }
     Ok(owned)
+}
+
+/// The start time as `LC_ALL=C TZ=UTC ps -o lstart=` prints it, without the trailing padding.
+fn ps_lstart(seconds: i64) -> anyhow::Result<String> {
+    let started = jiff::Timestamp::from_second(seconds).context("invalid process start time")?;
+    Ok(started.strftime("%a %b %e %T %Y").to_string())
 }
 
 fn prime_launch_marker(
@@ -3154,6 +3151,26 @@ mod tests {
             assert_eq!(member.executes_in(GROUP), executes, "{state} {flags:#x}");
             assert_eq!(member.survives_in(GROUP), survives, "{state} {flags:#x}");
         }
+    }
+
+    #[test]
+    fn a_kernel_start_time_reads_as_ps_prints_it() {
+        // The first days of a month are space padded.
+        assert_eq!(ps_lstart(0).unwrap(), "Thu Jan  1 00:00:00 1970");
+        let pid = std::process::id();
+        let listed = list_processes().unwrap();
+        let own = listed.iter().find(|process| process.pid == pid).unwrap();
+        let output = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "lstart="])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            ps_lstart(own.started).unwrap(),
+            String::from_utf8(output.stdout).unwrap().trim()
+        );
     }
 
     #[test]

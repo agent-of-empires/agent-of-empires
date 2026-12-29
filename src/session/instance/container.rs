@@ -502,7 +502,12 @@ impl Instance {
         };
         // A Terminal launch owns what it reuses. Any other one keeps naming the old container
         // until the agent switch that replaced it is saved.
-        if launch_generation.is_some() || !container.leave_unsaved(recorded_id(self).as_deref())? {
+        if launch_generation.is_some()
+            || !container.leave_unsaved(
+                recorded_id(self).as_deref(),
+                self.unsaved_container.as_deref(),
+            )?
+        {
             self.refresh_container_id(container)?;
             if let Some(id) = recorded_id(self) {
                 self.sandbox_pin = container.pin(&id, self.sandbox_pin.as_ref(), None);
@@ -554,6 +559,7 @@ impl Instance {
             run_hook,
             agent_launch,
             false,
+            None,
         )?;
         // A structured launch still has to record the container, and a Terminal one to run its
         // `on_launch` hooks and create its pane.
@@ -573,14 +579,15 @@ impl Instance {
 
     /// [`Self::ensure_container_with_hook_in`] for a structured agent's launch, which holds
     /// its own guards and no launch generation. The caller settles a replaced container once
-    /// it recorded the new one.
+    /// it recorded the new one. A container created for `switch` gets it as its label.
     pub fn ensure_structured_agent_container_in(
         &mut self,
         store: &dyn SessionStore,
         run_hook: impl BeforeStartHook,
+        switch: Option<&str>,
     ) -> Result<(containers::DockerContainer, bool)> {
         let cancel = tokio_util::sync::CancellationToken::new();
-        self.ensure_container_guarded(store, &cancel, None, run_hook, true, false)
+        self.ensure_container_guarded(store, &cancel, None, run_hook, true, false, switch)
     }
 
     /// [`Self::ensure_structured_agent_container_in`] for a Terminal preflight under a
@@ -592,7 +599,8 @@ impl Instance {
     ) -> Result<containers::DockerContainer> {
         let cancel = tokio_util::sync::CancellationToken::new();
         let named = DockerContainer::from_session_id(&self.id);
-        let attached = self.ensure_container_guarded(store, &cancel, None, run_hook, true, true);
+        let attached =
+            self.ensure_container_guarded(store, &cancel, None, run_hook, true, true, None);
         refuse_if_gone(&named, attached).map(|(container, _)| container)
     }
 
@@ -605,12 +613,14 @@ impl Instance {
     ) -> Result<containers::DockerContainer> {
         let cancel = tokio_util::sync::CancellationToken::new();
         let named = DockerContainer::from_session_id(&self.id);
-        let attached = self.ensure_container_guarded(store, &cancel, None, run_hook, false, true);
+        let attached =
+            self.ensure_container_guarded(store, &cancel, None, run_hook, false, true, None);
         refuse_if_gone(&named, attached).map(|(container, _)| container)
     }
 
     /// `agent_launch` starts the agent, so a running container that does not hold its
     /// provider inputs is replaced; without it a running container is always reused.
+    #[allow(clippy::too_many_arguments)]
     fn ensure_container_guarded(
         &mut self,
         store: &dyn SessionStore,
@@ -619,6 +629,7 @@ impl Instance {
         mut run_hook: impl BeforeStartHook,
         agent_launch: bool,
         attach_only: bool,
+        switch: Option<&str>,
     ) -> Result<(containers::DockerContainer, bool)> {
         let acp_workspace_guard = self.is_structured();
         let launch_config = store.launch_configuration(self.repo_config_path())?;
@@ -660,13 +671,13 @@ impl Instance {
             container.recover_aside(recorded.as_deref())?;
             None
         };
-        // Nothing runs in the container of an agent switch that was cut off.
+        // Nothing runs in the container of a switch that was cut off.
         if !attach_only
-            && container.has_aside()
+            && (container.has_aside() || self.unsaved_container.is_some())
             && self.is_structured()
             && !container.is_running()?
         {
-            container.undo_unsaved(recorded.as_deref())?;
+            container.undo_unsaved(recorded.as_deref(), self.unsaved_container.as_deref())?;
             container.recover_aside(recorded.as_deref())?;
         }
         // The image a new container runs: the automatic one may fall back to its minor tag.
@@ -1074,6 +1085,7 @@ impl Instance {
         let root_before = Self::open_workspace_root(&config);
         config.workspace_root_identity = root_before.as_ref().map(|(_, identity)| *identity);
         config.provider_sources = container.sources_at_create(&config);
+        config.switch = switch.map(str::to_owned);
         // Everything that can fail without touching the old container is above.
         if replace.is_some() {
             container.set_aside(&Aside::Replaced)?;
@@ -1190,8 +1202,11 @@ impl Instance {
     /// cannot keep the container of the agent the session has now.
     pub fn ensure_agent_can_change(&self) -> Result<()> {
         if self.is_sandboxed() {
-            DockerContainer::from_session_id(&self.id)
-                .ensure_agent_can_change(&self.container_agent_identity()?)?;
+            let container = DockerContainer::from_session_id(&self.id);
+            // The restart removes the container of a switch that was cut off.
+            if !container.is_unsaved(self.unsaved_container.as_deref())? {
+                container.ensure_agent_can_change(&self.container_agent_identity()?)?;
+            }
         }
         Ok(())
     }
@@ -1234,7 +1249,8 @@ impl Instance {
         sandbox.provider.clone_from(&switched.agent_provider);
         let runtime = config.global.sandbox.container_runtime.into();
         let container = DockerContainer::new(&self.id, &sandbox.image, runtime);
-        if !container.exists()? {
+        // The launch removes the container of a switch that was cut off.
+        if !container.exists()? || container.is_unsaved(self.unsaved_container.as_deref())? {
             return Ok(());
         }
         let fold = container_config::CredentialFold::SeedOnly;

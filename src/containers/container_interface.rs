@@ -225,6 +225,8 @@ pub struct ContainerConfig {
     /// Labelled at create so the container carries the root it was built against
     /// through an interrupted publication and any later adoption.
     pub workspace_root_identity: Option<crate::session::DirectoryIdentity>,
+    /// Labelled at create by an agent or provider switch, see `Instance::unsaved_container`.
+    pub(crate) switch: Option<String>,
     pub run_policy: RunPolicy,
 }
 
@@ -321,6 +323,9 @@ pub(super) const RECREATE: &str = "recreate the container from the web dashboard
 
 /// The workspace root's `dev:ino` when the container was created.
 pub(crate) const WORKSPACE_ROOT_LABEL: &str = "com.agent-of-empires.workspace-root";
+
+/// The agent or provider switch that created the container.
+pub(crate) const SWITCH_LABEL: &str = "com.agent-of-empires.switch";
 
 /// The systemd slice aoe passed as `--cgroup-parent`; read back to start the container the same way.
 pub(crate) const CGROUP_PARENT_LABEL: &str = "com.agent-of-empires.cgroup-parent";
