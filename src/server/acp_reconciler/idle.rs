@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{is_resumable, query_control, query_store, resolve_per_profile, AppState};
+use super::{is_resumable, query_control, query_flushed, resolve_per_profile, AppState};
 use crate::acp::event_store::ControlKnowledge::Known;
 
 /// The idle threshold is hours; probe it coarsely.
@@ -81,15 +81,23 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
         {
             continue;
         }
-        let probe = query_store(&state.acp_event_store, &id, "terminal-repair", |s, id| {
-            (
-                s.terminal_repair_probe(id),
-                s.has_in_flight_turn(id),
-                s.has_open_tool_call_in_epoch(id),
-                !s.unresolved_approval_nonces(id).is_empty()
-                    || !s.unresolved_elicitation_nonces(id).is_empty(),
-            )
-        })
+        // A subscriber can see the persisted event while its SDK publication still
+        // holds the lease's retirement fence. Observe the settled publication before parking.
+        let probe = query_flushed(
+            &state.acp_supervisor,
+            &state.acp_event_store,
+            &id,
+            "terminal-repair",
+            |store, id| {
+                (
+                    store.terminal_repair_probe(id),
+                    store.has_in_flight_turn(id),
+                    store.has_open_tool_call_in_epoch(id),
+                    !store.unresolved_approval_nonces(id).is_empty()
+                        || !store.unresolved_elicitation_nonces(id).is_empty(),
+                )
+            },
+        )
         .await;
         let Some((Some(latest), in_flight, open_tool, awaiting_user)) = probe else {
             continue;
@@ -223,7 +231,7 @@ fn should_auto_stop(
 }
 
 // Waits armed by a previous process must not hold its replacement.
-fn process_start_ms(id: &str) -> i64 {
+pub(super) fn process_start_ms(id: &str) -> i64 {
     crate::process::worker_registry::load(id)
         .ok()
         .flatten()
@@ -1076,7 +1084,7 @@ mod tests {
                         continue;
                     }
 
-                    assert!(!sup.is_running(&id).await);
+                    assert!(!sup.is_running(&id).await, "{label}: quota retirement did not settle");
                     let quota = tail.iter().position(|row| matches!(
                         row.event.as_ref(), Event::RateLimit { info } if info.kind == "rate_limit"
                     )).expect("the owned limit is stored");

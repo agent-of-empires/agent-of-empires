@@ -878,7 +878,7 @@ impl McpLoginDialog {
             }
             Phase::Done { verified } => {
                 blocks.push(text(
-                    "Logged in. Running sessions need a respawn.".to_string(),
+                    "Logged in. Structured sessions restart once idle.".to_string(),
                     plain,
                 ));
                 if !verified {
@@ -1021,7 +1021,7 @@ mod tests {
         }
         assert_eq!(dialog.pasted_len(), 0);
         dialog.apply(McpLoginEvent::Completed(Ok(true)));
-        assert!(screen(&mut dialog).contains("Logged in. Running sessions need a respawn."));
+        assert!(screen(&mut dialog).contains("Logged in. Structured sessions restart once idle."));
         assert!(matches!(
             dialog.handle_key(key(KeyCode::Enter)),
             DialogResult::Cancel
@@ -1105,7 +1105,9 @@ mod tests {
                 "the attempt's status is polled"
             );
             dialog.apply(polled(McpLoginAttemptState::LoggedIn, Some(true)));
-            assert!(screen(&mut dialog).contains("Logged in. Running sessions need a respawn."));
+            assert!(
+                screen(&mut dialog).contains("Logged in. Structured sessions restart once idle.")
+            );
         }
     }
 
@@ -1129,7 +1131,7 @@ mod tests {
             Some("attempt-1")
         );
         dialog.apply(polled(McpLoginAttemptState::LoggedIn, Some(true)));
-        assert!(screen(&mut dialog).contains("Logged in. Running sessions need a respawn."));
+        assert!(screen(&mut dialog).contains("Logged in. Structured sessions restart once idle."));
     }
 
     #[test]

@@ -372,6 +372,9 @@ async fn commit_structured_view(
         // Still the terminal row here, so this stops the pane's scope; the
         // worker spawns after the transition, under a fresh unit name.
         inst_for_transition.release_scope()?;
+        // The verified Terminal source no longer owns an ACP reload. Clear
+        // the hint before committing the new Structured selection.
+        crate::acp::mcp_stamp::McpStamp::release_reload(&inst_for_transition.id);
         (&storage as &dyn crate::session::SessionStore).update(|all, _groups| {
             let Some(slot) = all
                 .iter_mut()
@@ -5775,11 +5778,13 @@ mod tests {
 
         for (mut row, saved) in [(retained, true), (fresh, false)] {
             let generation = row.lifecycle_generation;
+            crate::acp::mcp_stamp::McpStamp::hold_for_test(&row.id).unwrap();
             let namespace = state.profile_namespace.clone().read_owned().await;
             let (_, reservation) =
                 commit_structured_view(&state, &mut row, None, "codex", namespace)
                     .await
                     .expect("switch commits");
+            assert!(!crate::acp::mcp_stamp::McpStamp::reload_held(&row.id));
             let storage = crate::session::Storage::new_unwatched("default").unwrap();
             let persisted = storage
                 .load_instances_complete()
@@ -7559,6 +7564,7 @@ mod tests {
                 idle: now,
                 rate_limit: now,
                 terminal_repair: now,
+                ..Default::default()
             },
             &mut Default::default(),
             &mut Default::default(),

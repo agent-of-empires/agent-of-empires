@@ -275,6 +275,7 @@ pub(super) async fn establish(
 
     // Return initialized ownership before any bootstrap replay can fill the
     // public queue. Session establishment still owns its own readiness gate.
+    let accepts = &init.agent_capabilities.mcp_capabilities;
     if let Some(tx) = ctx.ready_tx.lock().await.take() {
         let _admission = shared
             .connection_state
@@ -283,7 +284,17 @@ pub(super) async fn establish(
             .expect("connection admission lock");
         let readiness = match shared.connection_state.loss() {
             Some(observation) => shared.unavailable_ready(observation),
-            None => Ok(()),
+            None => {
+                if ctx.control.is_some() {
+                    // Record this peer's transports before publishing initialized ownership.
+                    crate::acp::mcp_stamp::McpStamp::note_transports(
+                        &label,
+                        accepts.http,
+                        accepts.sse,
+                    );
+                }
+                Ok(())
+            }
         };
         let _ = tx.send(readiness);
     }
@@ -333,11 +344,7 @@ pub(super) async fn establish(
         "initialize handshake complete"
     );
 
-    let mcp_servers = mcp_config::filter_for_capabilities(
-        ctx.mcp_servers,
-        &init.agent_capabilities.mcp_capabilities,
-        &label,
-    );
+    let mcp_servers = mcp_config::filter_for_capabilities(ctx.mcp_servers, accepts, &label);
     let mut session = Session {
         connection,
         shared: shared.clone(),

@@ -34,6 +34,9 @@ pub struct UserPrompt<'a> {
     pub classified_as: Option<crate::acp::agent_profiles::Execution>,
 }
 
+/// The session history a notice belongs to.
+pub struct NoticeFence(std::sync::Arc<super::SeqCounter>);
+
 impl<S: BroadcastSink> Supervisor<S> {
     pub(super) fn publish_next(&self, session_id: &str, event: Event) -> u64 {
         publish_next_persisted(
@@ -43,6 +46,44 @@ impl<S: BroadcastSink> Supervisor<S> {
             AcpEventData::from_host(event),
         )
         .0
+    }
+
+    /// Taken before slow work, so a notice about it is refused once the session is purged.
+    pub fn notice_fence(&self, session_id: &str) -> NoticeFence {
+        NoticeFence(super::session_seq(&self.next_seqs, session_id))
+    }
+
+    /// False when the notice could not be stored.
+    pub fn publish_notice(
+        &self,
+        fence: &NoticeFence,
+        session_id: &str,
+        severity: &str,
+        title: &str,
+        detail: &str,
+    ) -> bool {
+        let event = Event::SessionNotice {
+            severity: severity.into(),
+            title: title.into(),
+            description: Some(detail.into()),
+            key: None,
+        };
+        let counter = &fence.0;
+        let persisted = super::sink::blocking_io(|| {
+            let mut last = super::lock_recover(&counter.next);
+            if counter.retired.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            let seq = counter.allocate(&mut last);
+            drop(last);
+            Some(
+                self.sink
+                    .queue_persisted_in_life(session_id, seq, event, Arc::clone(counter)),
+            )
+        });
+        persisted
+            .and_then(Persisted::wait)
+            .is_some_and(|(_, stored)| stored)
     }
 
     /// Publish an `AgentStartupError` for a session whose worker never came online.

@@ -171,10 +171,30 @@ fn resolved_profile_config(profile: Option<&str>) -> crate::session::config::Con
     )
 }
 
+thread_local! {
+    static UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SKIPPED: std::cell::RefCell<BTreeSet<String>> = const { std::cell::RefCell::new(BTreeSet::new()) };
+}
+
+/// Runs `load` and says whether a source failed to load, so its servers are missing rather
+/// than removed, and which native entries were skipped as malformed.
+pub(crate) fn noting_unreadable<T>(load: impl FnOnce() -> T) -> (T, bool, BTreeSet<String>) {
+    UNREADABLE.set(false);
+    SKIPPED.with_borrow_mut(BTreeSet::clear);
+    let out = load();
+    (out, UNREADABLE.replace(false), SKIPPED.take())
+}
+
+/// For a source outside this module that failed to load inside [`noting_unreadable`].
+pub(crate) fn mark_unreadable() {
+    UNREADABLE.set(true);
+}
+
 /// A broken source must never block a spawn: warn and contribute nothing.
 fn or_warn<T: Default>(result: Result<T>, source: &str) -> T {
     result.unwrap_or_else(|e| {
         warn!(target: "acp.mcp", error = %e, "failed to load {source} MCP config; contributing none from it");
+        UNREADABLE.set(true);
         T::default()
     })
 }
@@ -230,7 +250,10 @@ fn native_layer(
         native_config_override,
         cwd,
     )
-    .map(NativeRead::into_enabled);
+    .map(|read| {
+        SKIPPED.with_borrow_mut(|skipped| skipped.extend(read.skipped.iter().cloned()));
+        read.into_enabled()
+    });
     McpLayer {
         provenance: McpProvenance::AgentNative {
             agent: agent_key.to_string(),

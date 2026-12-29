@@ -28,6 +28,7 @@ use super::{
 };
 use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, SpawnConfig};
 use crate::acp::event_sender::{AcpEventData, EventScope, SdkEvent};
+use crate::acp::mcp_stamp::McpStamp;
 use crate::acp::runner_lifecycle::{
     InstallError, Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity,
 };
@@ -451,7 +452,15 @@ impl<S: BroadcastSink> Drain<S> {
                 self.retire_closed_handle(&lease, true).await;
                 return;
             }
+            let reload_unconfirmed =
+                self.projection.is_some() && McpStamp::reload_held(&self.session_id);
             if end.startup_failed && self.recovery.is_none() {
+                // A failed original Load retains its durable authority; do not
+                // enqueue another automatic launch while the reload holds it.
+                if reload_unconfirmed {
+                    self.drop_handle(&lease).await;
+                    return;
+                }
                 info!(
                     target: "acp.supervisor",
                     session = %self.session_id,
@@ -483,6 +492,13 @@ impl<S: BroadcastSink> Drain<S> {
             }
             self.recovery = None;
             let carried = lease.carried_prompts();
+            if reload_unconfirmed {
+                if let Some(carried) = carried {
+                    carried.clear();
+                }
+                self.drop_handle(&lease).await;
+                return;
+            }
             let (returned, config) = self.approve_respawn(&lease).await;
             self = returned;
             let Some(config) = config else {
@@ -572,8 +588,11 @@ impl<S: BroadcastSink> Drain<S> {
             match result {
                 Ok(result) => {
                     if matches!(result, OwnedPublication::Published { current: true }) {
-                        if let Event::AcpSessionAssigned { acp_session_id, .. } =
-                            data.event.as_ref()
+                        if let Event::AcpSessionAssigned {
+                            acp_session_id,
+                            connection_ready,
+                            ..
+                        } = data.event.as_ref()
                         {
                             let mut workers = self.workers.lock().await;
                             let lifecycle = lock_recover(&self.lifecycle);
@@ -604,6 +623,12 @@ impl<S: BroadcastSink> Drain<S> {
                                                 Some(acp_session_id.clone());
                                             spawn_config.seed_history_replay = false;
                                             spawn_config.fork_from = None;
+                                            if *connection_ready
+                                                && spawn_config.require_load
+                                                && !McpStamp::reload_held(&self.session_id)
+                                            {
+                                                spawn_config.require_load = false;
+                                            }
                                         }
                                     }
                                 }
@@ -851,6 +876,45 @@ impl<S: BroadcastSink> PublicationAuthority<S> {
         } else {
             None
         };
+        // The current constructor guard keeps the replacement's Native and
+        // registry authority through the append. Only its Applied, ready assignment
+        // can promote the candidate; a retained or historical publisher cannot.
+        let reload_receipt = match data.event.as_ref() {
+            Event::AcpSessionAssigned {
+                acp_session_id,
+                connection_ready: true,
+                ..
+            } if constructor.is_some()
+                && current_guard.is_some()
+                && McpStamp::reload_held(&self.session_id) =>
+            {
+                workers
+                    .get(&self.session_id)
+                    .and_then(|handle| handle.client.establishment_projection())
+                    .and_then(|projection| {
+                        let applied = projection.applied()?;
+                        let receipt = projection.delivery()?.receipt.clone()?;
+                        let origin = crate::acp::state::NativeEventOrigin::owned_attempt(
+                            &receipt.attempt,
+                            Some(receipt.owner),
+                        );
+                        (applied.attempt_id == receipt.attempt.id
+                            && applied.choice.acp_session_id.as_deref()
+                                == Some(acp_session_id.as_str())
+                            && data
+                                .metadata
+                                .native_origin
+                                .is_some_and(|actual| Some(actual) == origin)
+                            && lifecycle.running(&self.session_id).is_some_and(
+                                |(current, owner)| {
+                                    current == *lease && owner == Some(receipt.owner)
+                                },
+                            ))
+                        .then_some(receipt)
+                    })
+            }
+            _ => None,
+        };
         let (slot, seq) =
             super::with_session_sequence(&self.next_seqs, &self.session_id, |slot, current| {
                 *current = current.saturating_add(1);
@@ -869,6 +933,11 @@ impl<S: BroadcastSink> PublicationAuthority<S> {
         );
         if persisted && stored_seq < seq {
             slot.rollback(seq);
+        }
+        if persisted {
+            if let Some(receipt) = reload_receipt {
+                McpStamp::establish_reload(&self.session_id, &receipt);
+            }
         }
         if persisted
             && current
@@ -2393,11 +2462,19 @@ impl<S: BroadcastSink> Drain<S> {
         .ok();
         self.refuse_if_dismissed(&config).await;
         let cancelled = lock_recover(&self.lifecycle).cancel_requested(&respawn_lease);
-        let Some(mcp_notices) = refreshed.filter(|_| cancelled.is_none()) else {
+        let Some(refreshed) = refreshed.filter(|_| cancelled.is_none()) else {
             if lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease) {
                 self.finish_cancelled(&respawn_lease, previous).await;
             }
             return None;
+        };
+        let mcp_notices = match refreshed {
+            Ok(notices) => notices,
+            Err(error) => {
+                self.fail_launch(&respawn_lease, previous, &config, error)
+                    .await;
+                return None;
+            }
         };
         for notice in mcp_notices {
             self.publish(notice);
@@ -2808,7 +2885,7 @@ impl<S: BroadcastSink> Drain<S> {
         session_id: &str,
         config: &mut SpawnConfig,
         runtime: crate::acp::mcp_rewrite::RuntimeUse,
-    ) -> Vec<Event> {
+    ) -> Result<Vec<Event>, AcpError> {
         let agent = config.agent_key.clone();
         let profile = config.source_profile.clone().unwrap_or_default();
         let config_path = config.config_path.clone();
@@ -2876,7 +2953,7 @@ impl<S: BroadcastSink> Drain<S> {
             config.host_environment = host_environment;
         }
 
-        let resolved_mcp = resolve_mcp_servers(
+        let resolution = resolve_mcp_servers(
             McpAgent {
                 key: discovery_key(config.sandbox_info.is_some(), &config.agent_key, native),
                 adapter: native,
@@ -2891,6 +2968,8 @@ impl<S: BroadcastSink> Drain<S> {
             McpHostEnv {
                 session_env: config.host_environment.clone(),
                 native_config_override: claude_config_dir,
+                configured_env: config.base_host_environment.clone(),
+                launched: None,
             },
             McpSandboxScope {
                 sandbox_info: config.sandbox_info.as_ref(),
@@ -2898,12 +2977,24 @@ impl<S: BroadcastSink> Drain<S> {
                 runtime,
             },
             "MCP re-resolution on respawn failed",
-        )
-        .await;
+        );
+        let (resolved_mcp, unanswered) =
+            crate::acp::mcp_rewrite::noting_unanswered(resolution).await;
+        let establishment = config
+            .launch_lease
+            .as_ref()
+            .and_then(Lease::admission)
+            .and_then(|admission| admission.establishment);
+        super::launch::commit_mcp_stamp(
+            session_id,
+            resolved_mcp.stamp.as_ref(),
+            unanswered,
+            establishment.as_deref(),
+        )?;
         let notices = resolved_mcp.notices();
         config.mcp_servers = resolved_mcp.servers;
         config.mcp_credentials = resolved_mcp.credentials;
-        notices
+        Ok(notices)
     }
 
     /// Route an archived, trashed or purged row through the stop path, so the cancellation retires
@@ -4947,6 +5038,74 @@ mod tests {
         assert_eq!(*steps.lock().unwrap(), ["install pi-acp", "launch"]);
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_held_reload_refuses_in_place_respawn_without_a_durable_load() {
+        use crate::acp::establishment::AcpEstablishment;
+        use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
+        use crate::acp::mcp_stamp::ReloadHold;
+        use crate::acp::state::NativeEventContext;
+
+        let id = "s-held";
+        let _home = isolate_home();
+        let _slot = SlotGuard::install(RecordingRewriter::returning(vec![]));
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        let source = attested_test_identity(4242, 0);
+        control.alive(source.pid);
+        let (launcher, launches) = counting_failing_launcher();
+        let sup = Supervisor::new(VecSink::new())
+            .with_process_control(control)
+            .with_launcher(launcher);
+        let mut row = crate::session::Instance::new(id, "/tmp");
+        row.id = id.into();
+        row.view = crate::session::View::Structured;
+        row.acp_session_id = Some("native".into());
+        let applied = AcpEstablishment::Applied {
+            attempt_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+        };
+        let hold_key = applied.key();
+        row.acp_establishment = Some(applied);
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let approved = McpStamp {
+            fingerprint: crate::acp::mcp_stamp::Fingerprint {
+                stdio: "approved".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        approved.save(id).unwrap();
+        let hold = ReloadHold {
+            source,
+            context: NativeEventContext::capture(&row, &storage).unwrap(),
+            applied: hold_key,
+            native_sid: "native".into(),
+        };
+        McpStamp::hold_reload(id, &hold).unwrap();
+        save_attested_test_record(id, source.pid, source.generation);
+        let mut config = runner_config(worker_registry::socket_path_for(id).unwrap());
+        config.source_profile = Some(row.source_profile);
+        config.stored_acp_session_id = Some("native".into());
+        let lease = sup.test_install_runner(id, config, Some(source)).await;
+        let (inbound_tx, inbound_rx) = mpsc::channel(4);
+        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+        drop(inbound_tx);
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain task must finish")
+            .unwrap();
+
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(McpStamp::load(id), Some(approved));
+        assert_eq!(McpStamp::held_reload(id), Some(hold));
+    }
+
     /// A failed respawn with no stop retires only its replacement and keeps
     /// the scope: the session's glob also matches the retained previous runner.
     #[tokio::test]
@@ -5853,7 +6012,9 @@ exit 0
             exported_default_store: Some(false),
         });
 
-        Drain::<VecSink>::refresh_launch_env("s-withdraw", &mut config, Default::default()).await;
+        Drain::<VecSink>::refresh_launch_env("s-withdraw", &mut config, Default::default())
+            .await
+            .unwrap();
         assert!(!config
             .host_environment
             .iter()
@@ -5899,7 +6060,9 @@ exit 0
 
         let mut config = runner_config(worker_registry::socket_path_for("s-plugin").unwrap());
         config.cwd = temp.path().to_path_buf();
-        Drain::<VecSink>::refresh_launch_env("s-plugin", &mut config, Default::default()).await;
+        Drain::<VecSink>::refresh_launch_env("s-plugin", &mut config, Default::default())
+            .await
+            .unwrap();
 
         let [McpServer::Http(server)] = config.mcp_servers.as_slice() else {
             panic!("one plugin entry expected: {:?}", config.mcp_servers);
@@ -5970,7 +6133,9 @@ exit 0
         });
         config.host_environment = vec![("CLAUDE_CONFIG_DIR".into(), "stale".into())];
         config.base_host_environment = vec![("HOME".into(), temp.path().display().to_string())];
-        Drain::<VecSink>::refresh_launch_env("s-store", &mut config, Default::default()).await;
+        Drain::<VecSink>::refresh_launch_env("s-store", &mut config, Default::default())
+            .await
+            .unwrap();
         let launched = config;
         let names: Vec<_> = launched
             .mcp_servers

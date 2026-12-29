@@ -90,6 +90,8 @@ pub struct SpawnConfig {
     /// Seed an empty event store from the load replay instead of suppressing
     /// it (first spawn of an imported session, #2276).
     pub seed_history_replay: bool,
+    /// An MCP reload admits only an owned Load. No Load can fall back to New.
+    pub require_load: bool,
     /// A conversation existed before this launch, so replacing it must be announced.
     pub prior_conversation: bool,
     /// Subagents the event log holds, read before each launch: a

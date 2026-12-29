@@ -1137,6 +1137,15 @@ impl AcpClient {
                     "native establishment requires an exact durable Pending attempt".into(),
                 )
             })?;
+        use crate::acp::mcp_stamp::McpStamp;
+        if (config.require_load || McpStamp::reload_held(&session_id.0))
+            && !McpStamp::held_reload(&session_id.0)
+                .is_some_and(|hold| hold.accepts(&establishment))
+        {
+            return Err(AcpError::Spawn(
+                "Reloading MCP servers requires loading the existing conversation.".into(),
+            ));
+        }
         let projection = Arc::new(crate::acp::event_sender::ProjectionState::new(Some(
             Arc::clone(&establishment),
         )));

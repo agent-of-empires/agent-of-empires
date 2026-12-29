@@ -479,6 +479,10 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                         if !worker_registry::is_build_current(&record) {
                             state.acp_supervisor.mark_build_respawn_pending(&id);
                         }
+                        // A daemon may have marked this exact runner for reload but died before
+                        // retiring it. Its MCP set may have changed while no daemon was watching.
+                        state.acp_supervisor.recover_unfinished_mcp_reload(&id);
+                        state.acp_supervisor.note_mcp_changed();
                         tracing::info!(
                             target: "acp.supervisor",
                             session = %id,

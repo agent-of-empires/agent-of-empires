@@ -53,6 +53,8 @@ pub enum ApiErrorCode {
     AgentExtensionRefused,
     /// Another plugin operation holds the operation lock.
     AgentExtensionBusy,
+    /// Terminal attach could not read canonical state before selecting a Session.
+    AttachSelectionBusy,
     LifecycleLocked,
     TrashIncomplete,
     LifecycleSuperseded,
@@ -193,6 +195,7 @@ pub enum ApiErrorCode {
     /// The profile's default snooze duration is out of range.
     InvalidSnoozeDuration,
     SessionNotFound,
+    AmbiguousSession,
     /// The runtime serves no such surface (for example, a keys write to a worker's terminal).
     SurfaceUnavailable,
     ProjectNotFound,
@@ -265,6 +268,7 @@ impl ApiErrorCode {
             Self::LocalOwnerRequired => "local_owner_required",
             Self::AgentExtensionRefused => "agent_extension_refused",
             Self::AgentExtensionBusy => "agent_extension_busy",
+            Self::AttachSelectionBusy => "attach_selection_busy",
             Self::LifecycleLocked => "lifecycle_locked",
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
@@ -370,6 +374,7 @@ impl ApiErrorCode {
             Self::WorktreeRestoreFailed => "worktree_restore_failed",
             Self::InvalidSnoozeDuration => "invalid_snooze_duration",
             Self::SessionNotFound => "session_not_found",
+            Self::AmbiguousSession => "ambiguous_session",
             Self::SurfaceUnavailable => "surface_unavailable",
             Self::ProjectNotFound => "project_not_found",
             Self::ProfileNotFound => "profile_not_found",
@@ -413,7 +418,8 @@ impl ApiErrorCode {
             | Self::LocalOwnerRequired
             | Self::CityhallMode
             | Self::PullDisabled => StatusCode::FORBIDDEN,
-            Self::LifecycleLocked
+            Self::AttachSelectionBusy
+            | Self::LifecycleLocked
             | Self::TrashIncomplete
             | Self::LifecycleSuperseded
             | Self::StaleTarget
@@ -524,6 +530,7 @@ impl ApiErrorCode {
             | Self::McpProjectRequired
             | Self::McpLoginInvalid
             | Self::SpeechAddressRefused
+            | Self::AmbiguousSession
             | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
             Self::SessionNotFound
             | Self::ProjectNotFound
@@ -632,6 +639,7 @@ impl ApiErrorCode {
             b"local_owner_required" => Self::LocalOwnerRequired,
             b"agent_extension_refused" => Self::AgentExtensionRefused,
             b"agent_extension_busy" => Self::AgentExtensionBusy,
+            b"attach_selection_busy" => Self::AttachSelectionBusy,
             b"lifecycle_locked" => Self::LifecycleLocked,
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
@@ -737,6 +745,7 @@ impl ApiErrorCode {
             b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
             b"invalid_snooze_duration" => Self::InvalidSnoozeDuration,
             b"session_not_found" => Self::SessionNotFound,
+            b"ambiguous_session" => Self::AmbiguousSession,
             b"surface_unavailable" => Self::SurfaceUnavailable,
             b"project_not_found" => Self::ProjectNotFound,
             b"profile_not_found" => Self::ProfileNotFound,
@@ -1202,6 +1211,7 @@ mod tests {
             LocalOwnerRequired,
             AgentExtensionRefused,
             AgentExtensionBusy,
+            AttachSelectionBusy,
             LifecycleLocked,
             TrashIncomplete,
             LifecycleSuperseded,
@@ -1307,6 +1317,7 @@ mod tests {
             PullDisabled,
             InvalidSnoozeDuration,
             SessionNotFound,
+            AmbiguousSession,
             SurfaceUnavailable,
             ProjectNotFound,
             ProfileNotFound,

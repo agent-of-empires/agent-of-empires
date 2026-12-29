@@ -309,6 +309,22 @@ impl<S: BroadcastSink> Supervisor<S> {
         cmds
     }
 
+    /// A usable Native command recorder owned by an attested fixture runner.
+    pub async fn test_insert_attested_native_worker_cmd_recording(
+        &self,
+        row: &crate::session::Instance,
+        identity: RunnerIdentity,
+    ) -> Arc<std::sync::Mutex<Vec<&'static str>>> {
+        let (client, _tx, cmds) =
+            AcpClient::fake_for_test_cmd_recording(AcpSessionId(format!("acp-{}", row.id)));
+        client.test_observe_native_ready();
+        let lease = self
+            .test_install_handle(&row.id, client, WorkerKind::Attached, Some(identity))
+            .await;
+        self.test_bind_native_scope(&lease, row);
+        cmds
+    }
+
     /// Pin `execution` for `agent` on the session's installed fixture worker.
     pub async fn test_pin(
         &self,
@@ -691,6 +707,7 @@ pub fn runner_config(socket_path: PathBuf) -> SpawnConfig {
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        require_load: false,
         prior_conversation: false,
         logged_subagents: Default::default(),
         artifact_dir: None,

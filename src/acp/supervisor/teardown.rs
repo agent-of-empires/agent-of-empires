@@ -12,14 +12,41 @@ use super::{
     WorkerKind,
 };
 use crate::acp::acp_client::{AcpClient, DeleteSessionOutcome};
+use crate::acp::establishment::{AcpEstablishment, EstablishmentTarget};
+use crate::acp::mcp_stamp::{McpStamp, ReloadHold};
 use crate::acp::runner_lifecycle::{
     Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity, Settlement,
     StopDecision, StopTerminal, WorkerPhase,
 };
 #[cfg(test)]
 use crate::acp::state::BackgroundAgentStatus;
-use crate::acp::state::Event;
+use crate::acp::state::{Event, NativeObservationScope};
 use crate::process::worker_registry;
+
+/// The running lease and activity observed before an MCP reload's probes.
+#[derive(Clone, Copy)]
+pub struct Observed<'a> {
+    pub lease: &'a Lease,
+    pub admissions: u64,
+    pub latest_seq: Option<u64>,
+}
+
+fn matches_saved_reload(scope: &NativeObservationScope, row: &crate::session::Instance) -> bool {
+    row.status != crate::session::Status::Stopped
+        && scope
+            .choice
+            .as_ref()
+            .is_some_and(|choice| choice.matches(row))
+        && matches!(
+            row.acp_establishment.as_ref(),
+            Some(AcpEstablishment::Applied { .. })
+        )
+        && matches!(
+            row.selected_acp_target(),
+            Ok(EstablishmentTarget::Load { session_id, import: false })
+                if row.acp_session_id.as_deref() == Some(session_id.as_str())
+        )
+}
 
 /// Grace after SIGTERM before SIGKILL, and after SIGKILL before parking the teardown.
 const TEARDOWN_TERM_GRACE: Duration = Duration::from_secs(2);
@@ -47,6 +74,7 @@ struct StopFence<'a> {
     )>,
     dormancy_stamp: Option<crate::time::Timestamp>,
     admissions: Option<u64>,
+    reload_revision: Option<super::McpRevision>,
 }
 
 pub struct IdleRetirement {
@@ -1656,6 +1684,116 @@ impl<S: BroadcastSink> Supervisor<S> {
         .ok_or_else(|| SupervisorError::Superseded(session_id.into()))
     }
 
+    /// Retire an observed idle worker for MCP reload without changing its saved Native choice.
+    pub async fn shutdown_for_reload(
+        &self,
+        session_id: &str,
+        observed: Observed<'_>,
+        compared: super::McpRevision,
+    ) -> Result<(), SupervisorError> {
+        let activity_seq = observed
+            .latest_seq
+            .ok_or_else(|| SupervisorError::Superseded(session_id.into()))?;
+        let (lease, _driver) = self
+            .accept_stop(
+                session_id,
+                "restart_pending",
+                false,
+                None,
+                StopFence {
+                    observed: Some(observed.lease),
+                    admissions: Some(observed.admissions),
+                    activity_seq: Some(activity_seq),
+                    preserve_restart: true,
+                    reload_revision: Some(compared),
+                    ..StopFence::default()
+                },
+            )
+            .await?
+            .ok_or_else(|| SupervisorError::Superseded(session_id.into()))?;
+        self.settle_accepted_stop(&lease).await;
+        Ok(())
+    }
+
+    /// Recover a reload only from an authenticated ready runner after reattach.
+    pub fn recover_unfinished_mcp_reload(&self, session_id: &str) {
+        let Some(hold) = McpStamp::held_reload(session_id) else {
+            return;
+        };
+        let Some((lease, Some(owner))) = super::try_lock_recover(&self.lifecycle)
+            .and_then(|lifecycle| lifecycle.running(session_id))
+        else {
+            return;
+        };
+        if owner.birth_fingerprint.is_none() {
+            return;
+        }
+        let Ok(Some(scope)) = lease.native_scope() else {
+            return;
+        };
+        let Some(applied) = scope.choice.as_ref().and_then(|choice| choice.authority) else {
+            return;
+        };
+        if owner == hold.source && (scope.context != hold.context || applied != hold.applied) {
+            return;
+        }
+        let Ok(Some(_native)) = scope.fence.try_lock_observation_matching(|row| {
+            row.ensure_startable().is_ok()
+                && row.terminal_handoff.is_none()
+                && matches_saved_reload(&scope, row)
+                && row.acp_session_id.as_deref() == Some(hold.native_sid.as_str())
+        }) else {
+            return;
+        };
+        let Ok(workers) = self.workers.try_lock() else {
+            return;
+        };
+        let Some(lifecycle) = super::try_lock_recover(&self.lifecycle) else {
+            return;
+        };
+        if !lifecycle
+            .running(session_id)
+            .is_some_and(|(current, identity)| current == lease && identity == Some(owner))
+        {
+            return;
+        }
+        let Some(receipt) = workers
+            .get(session_id)
+            .filter(|worker| {
+                worker.lease == lease
+                    && worker.client.connected_runner() == Some(owner)
+                    && worker.client.connection_ready()
+            })
+            .and_then(|worker| worker.client.original_request_context())
+            .and_then(|context| context.receipt)
+            .filter(|receipt| {
+                receipt.owner == owner
+                    && receipt.attempt.id == applied.id
+                    && receipt.attempt.context == scope.context
+                    && receipt.session_id() == Some(hold.native_sid.as_str())
+            })
+        else {
+            return;
+        };
+        let Ok(Some(registry)) = worker_registry::try_registry_lock(session_id) else {
+            return;
+        };
+        if !registry.stop().is_ok_and(|stop| stop.is_none())
+            || !registry
+                .record()
+                .is_ok_and(|record| record.is_some_and(|record| owner.owns_record(&record)))
+            || McpStamp::held_reload(session_id).as_ref() != Some(&hold)
+        {
+            return;
+        }
+        if owner == hold.source {
+            McpStamp::release_reload(session_id);
+            self.note_mcp_changed();
+        } else {
+            McpStamp::establish_reload(session_id, &receipt);
+        }
+    }
+
     #[cfg(any(test, debug_assertions))]
     pub async fn retire_captured_connection_for_test(
         &self,
@@ -2177,32 +2315,37 @@ impl<S: BroadcastSink> Supervisor<S> {
     ) -> Result<Option<(Lease, Option<crate::acp::runner_lifecycle::StopDriver>)>, SupervisorError>
     {
         let term_grace = expected.and_then(|target| target.term_grace);
-        // Native revision/reload happens before either global map is acquired.
-        // Only idle reclamation depends on a persisted dormancy stamp.
-        let _native = if let (Some(observed), Some(stamp)) = (fence.observed, fence.dormancy_stamp)
+        let reloading = fence.reload_revision.is_some();
+        // Acquire the physical row fence before either global map. An idle stop
+        // requires its dormancy stamp; a reload requires the exact saved choice.
+        let (_native, reload_scope) = if let Some(observed) = fence
+            .observed
+            .filter(|_| fence.dormancy_stamp.is_some() || reloading)
         {
             let scope = observed
                 .native_scope()
                 .ok()
                 .flatten()
                 .ok_or_else(|| SupervisorError::Superseded(session_id.into()))?;
-            Some(
-                scope
-                    .fence
-                    .try_lock_observation_matching(|row| {
-                        row.idle_dormant_since == Some(stamp)
-                            && row.queued_prompts.is_empty()
-                            && row.ensure_startable().is_ok()
-                            && row.is_structured()
-                            && row.terminal_handoff.is_none()
-                            && !row.is_snoozed()
-                            && row.launch_is_finalized()
-                    })
-                    .map_err(|_| SupervisorError::Superseded(session_id.into()))?
-                    .ok_or(SupervisorError::RegistryBusy)?,
-            )
+            let native = scope
+                .fence
+                .try_lock_observation_matching(|row| {
+                    fence
+                        .dormancy_stamp
+                        .is_none_or(|stamp| row.idle_dormant_since == Some(stamp))
+                        && row.queued_prompts.is_empty()
+                        && row.ensure_startable().is_ok()
+                        && row.is_structured()
+                        && row.terminal_handoff.is_none()
+                        && !row.is_snoozed()
+                        && row.launch_is_finalized()
+                        && (!reloading || matches_saved_reload(&scope, row))
+                })
+                .map_err(|_| SupervisorError::Superseded(session_id.into()))?
+                .ok_or(SupervisorError::RegistryBusy)?;
+            (Some(native), reloading.then_some(scope))
         } else {
-            None
+            (None, None)
         };
         let mut workers = self
             .workers
@@ -2242,8 +2385,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                 None
             }
         };
+        let mut reload_source = None;
         if let Some(observed) = fence.observed {
-            let current = lifecycle.running(session_id).map(|(lease, _)| lease);
+            let current = lifecycle.running(session_id);
             let activity_changed = if let Some(seq) = fence.activity_seq {
                 super::try_activity_seq(&self.next_seqs, session_id)
                     .ok_or(SupervisorError::RegistryBusy)?
@@ -2256,15 +2400,33 @@ impl<S: BroadcastSink> Supervisor<S> {
             } else {
                 false
             };
-            if current.as_ref() != Some(observed)
+            if current.as_ref().map(|(lease, _)| lease) != Some(observed)
                 || activity_changed
                 || fence.admissions != Some(observed.admissions())
+                || (reloading
+                    && (observed.has_unsettled_admission()
+                        || !workers.get(session_id).is_some_and(|handle| {
+                            handle.lease == *observed && handle.client.connection_ready()
+                        })))
                 || registry
                     .stop()
                     .map_err(super::launch::registry_error)?
                     .is_some()
             {
                 return Err(SupervisorError::Superseded(session_id.into()));
+            }
+            if reloading {
+                reload_source = Some(
+                    current
+                        .and_then(|(_, identity)| identity)
+                        .filter(|identity| {
+                            identity.birth_fingerprint.is_some()
+                                && record
+                                    .as_ref()
+                                    .is_some_and(|record| identity.owns_record(record))
+                        })
+                        .ok_or_else(|| SupervisorError::Superseded(session_id.into()))?,
+                );
             }
         }
         let mut captured_lease = expected.and_then(|target| target.lease.as_ref());
@@ -2316,6 +2478,35 @@ impl<S: BroadcastSink> Supervisor<S> {
             // The captured producer is already settled and awaits its journal ACK.
             return Ok(None);
         }
+        // Settings and plugin changes cannot land between accepting the comparison
+        // and transferring this exact running lease to retirement.
+        let _no_mcp_write = if let Some(compared) = fence.reload_revision {
+            let guards = self
+                .hold_mcp_writes(compared)
+                .ok_or_else(|| SupervisorError::Superseded(session_id.into()))?;
+            #[cfg(test)]
+            if let Some(hook) = lock_recover(&self.reload_admission_hook).take() {
+                hook();
+            }
+            let scope = reload_scope.expect("reload validated its Native row");
+            let choice = scope.choice.expect("reload validated its Native choice");
+            let hold = ReloadHold {
+                source: reload_source.expect("reload validated its exact runner"),
+                context: scope.context,
+                applied: choice
+                    .authority
+                    .expect("reload validated Applied authority"),
+                native_sid: choice
+                    .acp_session_id
+                    .clone()
+                    .expect("reload validated its saved SID"),
+            };
+            McpStamp::hold_reload(session_id, &hold)
+                .map_err(|error| SupervisorError::Acp(AcpError::Spawn(format!("{error:#}"))))?;
+            Some(guards)
+        } else {
+            None
+        };
         let (lease, identity) = match lifecycle.begin_stop_with_initiator(
             session_id,
             stop_reason,
@@ -3512,6 +3703,74 @@ mod tests {
     use crate::acp::runner_lifecycle::WorkerPhase;
     use crate::acp::state::{AcpSessionId, BackgroundTaskStatus};
     use std::sync::Arc;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn no_mcp_change_lands_between_a_reloads_check_and_its_stop() {
+        for plugins in [false, true] {
+            let (_home, _temp) = isolate_home();
+            let (sink, _store, _frames, _db) = channel_sink();
+            let control = Arc::new(FakeProcessControl::default());
+            let identity = attested_test_identity(4242, 0);
+            control.alive(identity.pid);
+            save_attested_test_record("s", identity.pid, identity.generation);
+            let supervisor = Arc::new(Supervisor::new(sink).with_process_control(control));
+            let mut row = crate::session::Instance::new("s", "/tmp");
+            row.id = "s".into();
+            row.view = crate::session::View::Structured;
+            row.acp_session_id = Some("native".into());
+            row.acp_establishment = Some(AcpEstablishment::Applied {
+                attempt_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            });
+            crate::session::Storage::new_unwatched(&row.source_profile)
+                .unwrap()
+                .update(|rows, _| {
+                    rows.push(row.clone());
+                    Ok(())
+                })
+                .unwrap();
+            supervisor
+                .test_insert_attested_native_worker_cmd_recording(&row, identity)
+                .await;
+            let lease = supervisor.running_lease("s").unwrap();
+            let observed = Observed {
+                lease: &lease,
+                admissions: lease.admissions(),
+                latest_seq: supervisor.settled_seq("s"),
+            };
+            let (begun, change_begun) = std::sync::mpsc::channel();
+            let (spawned, changes) = std::sync::mpsc::channel();
+            let writer = Arc::clone(&supervisor);
+            *lock_recover(&supervisor.reload_admission_hook) = Some(Box::new(move || {
+                let (trying, tried) = std::sync::mpsc::channel();
+                let change = std::thread::spawn(move || {
+                    trying.send(()).unwrap();
+                    if plugins {
+                        let _registry = crate::plugin::install_test_registry(Vec::new());
+                        let _ = begun.send(());
+                    } else {
+                        let _write = writer.mcp_write();
+                        let _ = begun.send(());
+                    }
+                });
+                spawned.send(change).unwrap();
+                tried.recv().unwrap();
+                assert!(
+                    change_begun
+                        .recv_timeout(Duration::from_millis(100))
+                        .is_err(),
+                    "a change landed inside the admission"
+                );
+            }));
+
+            let compared = supervisor.mcp_revision();
+            supervisor
+                .shutdown_for_reload("s", observed, compared)
+                .await
+                .unwrap();
+            changes.recv().unwrap().join().unwrap();
+        }
+    }
 
     struct CompletionAppendFailure {
         inner: Arc<super::super::ChannelSink>,

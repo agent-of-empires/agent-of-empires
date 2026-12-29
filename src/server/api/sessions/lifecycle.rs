@@ -4767,6 +4767,8 @@ struct StructuredRestartLaunch {
     /// A limit rejecting this launch is the target account's: it comes back on the error and
     /// parks nothing.
     defers_rate_limit: bool,
+    /// Explicit Restart may lift the MCP hold, not the Native selection.
+    user_requested: bool,
 }
 
 /// Without auto-resume a terminal launch starts a fresh conversation and still reports success,
@@ -4976,6 +4978,7 @@ async fn finish_structured_restart(
             reason: _,
             quota,
             defers_rate_limit,
+            user_requested,
         } = launch;
         let quota = if account_swap { quota } else { None };
         let mut reservation = match reservation {
@@ -5121,6 +5124,9 @@ async fn finish_structured_restart(
         drop(guard);
         drop(submission);
         drop(namespace);
+        if user_requested {
+            crate::acp::mcp_stamp::McpStamp::release_reload(id);
+        }
         let spawned = state
             .acp_supervisor
             .spawn_inner(request, reservation)
@@ -6811,6 +6817,7 @@ async fn prepare_agent_session_inner(
                     admission: carry.3,
                     reason,
                     defers_rate_limit: failover_claim.is_some(),
+                    user_requested: matches!(restart_origin, RestartOrigin::Explicit),
                 },
             ))
             .await;

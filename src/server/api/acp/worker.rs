@@ -49,6 +49,23 @@ pub struct SpawnAcpResponse {
     pub status: &'static str,
 }
 
+/// Only the request knows an agent or model the row does not store, so the launch is marked and
+/// an automatic restart leaves it running.
+fn launch_env(
+    env: Vec<EnvPair>,
+    picks: [(Option<&str>, Option<&str>); 2],
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = env.into_iter().map(|p| (p.key, p.value)).collect();
+    let unstored = picks
+        .iter()
+        .any(|(requested, stored)| requested.is_some() && requested != stored)
+        || env.iter().any(|(key, _)| key == "AOE_AGENT_MODEL");
+    if unstored {
+        env.push(("AOE_REQUEST_ONLY".into(), "1".into()));
+    }
+    env
+}
+
 fn not_structured_response() -> Response {
     super::super::api_error(
         StatusCode::CONFLICT,
@@ -454,11 +471,13 @@ async fn spawn_acp_inner(
     let request = SpawnRequest {
         launch_admission: Some(admission),
         additional_dirs: req.additional_dirs,
-        provider_env: req
-            .provider_env
-            .into_iter()
-            .map(|p| (p.key, p.value))
-            .collect(),
+        provider_env: launch_env(
+            req.provider_env,
+            [
+                (req.agent.as_deref(), instance.agent_name.as_deref()),
+                (req.model.as_deref(), instance.agent_model.as_deref()),
+            ],
+        ),
         model: req.model.or_else(|| instance.agent_model.clone()),
         ..spawn_request_for(&instance, agent.clone(), sandbox_info)
     };
@@ -470,6 +489,8 @@ async fn spawn_acp_inner(
         }
         None => RetryStartingGuard::begin(&state, &id, origin, reservation.lease().epoch()).await,
     };
+    // The request owns its admitted selection; the MCP hint no longer applies.
+    crate::acp::mcp_stamp::McpStamp::release_reload(&request.session_id);
     drop(exclusion);
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
         if let Some(starting) = starting {
@@ -1116,11 +1137,13 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     let request = SpawnRequest {
         launch_admission: Some(admission),
         additional_dirs: req.additional_dirs,
-        provider_env: req
-            .provider_env
-            .into_iter()
-            .map(|p| (p.key, p.value))
-            .collect(),
+        provider_env: launch_env(
+            req.provider_env,
+            [
+                (req.agent.as_deref(), instance.agent_name.as_deref()),
+                (req.model.as_deref(), instance.agent_model.as_deref()),
+            ],
+        ),
         model: req.model.or_else(|| instance.agent_model.clone()),
         ..spawn_request_for(&instance, agent.clone(), sandbox_info)
     };
@@ -1133,6 +1156,8 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         }
         None => RetryStartingGuard::begin(&state, &id, origin, reservation.lease().epoch()).await,
     };
+    // The request owns its admitted selection; the MCP hint no longer applies.
+    crate::acp::mcp_stamp::McpStamp::release_reload(&request.session_id);
     drop(exclusion);
     match state.acp_supervisor.spawn_inner(request, reservation).await {
         Ok(()) => {
@@ -2878,6 +2903,31 @@ async fn switch_acp_provider_inner(
 mod tests {
     use super::*;
     use crate::session::SessionStore as _;
+
+    #[test]
+    fn a_pick_only_the_request_knows_marks_the_launch() {
+        for (key, model, marked) in [
+            (None, None, false),
+            (None, Some("stored"), false),
+            (None, Some("other"), true),
+            (Some("AOE_AGENT_MODEL"), None, true),
+        ] {
+            let env = key.map(|key: &str| EnvPair {
+                key: key.into(),
+                value: "m".into(),
+            });
+            let env = launch_env(
+                env.into_iter().collect(),
+                [(None, None), (model, Some("stored"))],
+            );
+            assert_eq!(
+                env.iter().any(|(key, _)| key == "AOE_REQUEST_ONLY"),
+                marked,
+                "{key:?} {model:?}"
+            );
+        }
+    }
+
     async fn durable_stop_state(row: crate::session::Instance) -> Arc<AppState> {
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row]);

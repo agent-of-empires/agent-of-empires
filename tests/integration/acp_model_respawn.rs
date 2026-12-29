@@ -60,6 +60,7 @@ fn spawn_config(
         stored_acp_session_id,
         fork_from: None,
         seed_history_replay: false,
+        require_load: false,
         prior_conversation: false,
         logged_subagents: Default::default(),
         generation: 0,
