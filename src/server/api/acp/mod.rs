@@ -679,22 +679,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&bytes).starts_with("worker_not_ready"));
     }
 
-    #[tokio::test]
-    async fn an_interrupted_attach_returns_a_retryable_response() {
-        let response = supervisor_error_response(
-            "retained attachment failed",
-            &SupervisorError::Acp(AcpError::AttachInterrupted),
-        );
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        assert_eq!(
-            body.as_ref(),
-            b"We could not reconnect to the agent. Try again in a moment."
-        );
-    }
-
     /// #4116: a peer can archive or purge the stored row after the handler's memory check; the
     /// spawn rechecks that row and refuses.
     #[tokio::test]

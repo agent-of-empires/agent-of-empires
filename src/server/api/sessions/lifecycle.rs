@@ -54,8 +54,12 @@ fn blocking_retirement_capture<T>(
         // The native store enters the runtime itself; only the wait belongs inside block_on.
         match attempt() {
             Err(error) if is_retirement_capture_busy(&error) => {
-                tokio::runtime::Handle::current()
-                    .block_on(wait_for_retirement_registry(id, deadline))?;
+                tokio::runtime::Handle::current().block_on(async {
+                    #[cfg(test)]
+                    launch_hook_gate::pause(id, launch_hook_gate::Stage::RetirementRegistryBusy)
+                        .await;
+                    wait_for_retirement_registry(id, deadline).await
+                })?;
             }
             result => return result,
         }
@@ -3389,7 +3393,8 @@ pub(super) async fn explicit_restart(
         None,
     ))
     .await;
-    if response.status().is_success() {
+    if response.status().is_success() || response.extensions().get::<RestartCaptureBusy>().is_some()
+    {
         return response;
     }
     let Some((Some(tool), claim)) = swap else {
@@ -3657,9 +3662,14 @@ pub async fn restart_session(
     explicit_restart(state, id, body, None).await
 }
 
-/// Whether a preferred-account move answered for the operation: it succeeded, or another lifecycle
-/// operation moved the session on first. Anything else falls back to the current account.
+#[derive(Clone, Copy)]
+struct RestartCaptureBusy;
+
+/// Do not retry the operation on the current account after capture used its deadline.
 fn preferred_move_settled(response: &axum::response::Response) -> bool {
+    if response.extensions().get::<RestartCaptureBusy>().is_some() {
+        return true;
+    }
     let refused =
         crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false)
             == Some(crate::daemon::ApiErrorCode::AccountSwapUnavailable);
@@ -4456,30 +4466,16 @@ fn keeps_prepared_restart_route(body: &crate::daemon::RestartSessionBody) -> boo
         && !body.require_account_carry
 }
 
-fn reserve_structured_restart(
-    state: Arc<AppState>,
+fn check_structured_restart_reservation(
+    state: &Arc<AppState>,
+    native: &crate::server::session_store::NativeSessionStore,
     instance: &Instance,
     expected_generation: Option<u64>,
     body: &crate::daemon::RestartSessionBody,
     restart_origin: RestartOrigin,
-    pending: Option<PendingResume>,
-) -> anyhow::Result<(
-    crate::server::session_store::NativeSessionStore,
-    Instance,
-    crate::server::acp_events::BindingRetirement,
-)> {
+    resuming: bool,
+) -> anyhow::Result<()> {
     use crate::session::SessionStore;
-    let native = crate::server::session_store::NativeSessionStore::open(
-        state.clone(),
-        &instance.source_profile,
-        Some(instance.id.clone()),
-    )?;
-    native.configuration(Some(&instance.source_profile))?;
-    let _identity = crate::session::acquire_session_identity_lock()?;
-    let _title = crate::session::acquire_session_title_lock(&instance.id)?;
-    let _lifecycle = native
-        .storage()
-        .acquire_instance_lifecycle_lock(&instance.id)?;
     let mut probe = native
         .load()?
         .into_iter()
@@ -4490,7 +4486,7 @@ fn reserve_structured_restart(
             && expected_generation.is_none_or(|expected| expected == probe.lifecycle_generation),
         crate::session::LifecycleReservationError::Superseded
     );
-    if pending.is_some() {
+    if resuming {
         // Checks below see the row as resumed; only the reservation write resumes it.
         probe.resume_structured_after_retirement(instance.lifecycle_generation)?;
     }
@@ -4573,7 +4569,7 @@ fn reserve_structured_restart(
         gated.ensure_sandbox_launchable_strict(
             target_native
                 .as_ref()
-                .map_or(&native as &dyn SessionStore, |target| target),
+                .map_or(native as &dyn SessionStore, |target| target),
         )?;
     }
     if let Some(target) = body
@@ -4594,23 +4590,67 @@ fn reserve_structured_restart(
             return Err(duplicate_session_error(&probe.title));
         }
     } else {
-        (&native as &dyn SessionStore).launch_configuration(instance.repo_config_path())?;
+        (native as &dyn SessionStore).launch_configuration(instance.repo_config_path())?;
     }
+    Ok(())
+}
+
+fn reserve_structured_restart(
+    state: Arc<AppState>,
+    instance: &Instance,
+    expected_generation: Option<u64>,
+    body: &crate::daemon::RestartSessionBody,
+    restart_origin: RestartOrigin,
+    pending: Option<PendingResume>,
+) -> anyhow::Result<(
+    crate::server::session_store::NativeSessionStore,
+    Instance,
+    crate::server::acp_events::BindingRetirement,
+)> {
+    use crate::acp::supervisor::SupervisorError;
     use crate::process::worker_registry::{self, ResumeAuthority};
-    let target = state.acp_supervisor.capture_retirement(&instance.id)?;
-    let registry = pending
-        .as_ref()
-        .map(|pending| -> anyhow::Result<_> {
-            anyhow::ensure!(
-                target.identity.is_none() && target.lease.is_none(),
-                crate::session::LifecycleReservationError::Superseded
-            );
-            let registry = worker_registry::try_registry_lock(&instance.id)?
-                .ok_or(worker_registry::RegistryBusy)?;
-            registry.verify_resume(ResumeAuthority::Explicit, &pending.observed_stop)?;
-            Ok(registry)
-        })
-        .transpose()?;
+    use crate::session::SessionStore;
+
+    let native = crate::server::session_store::NativeSessionStore::open(
+        state.clone(),
+        &instance.source_profile,
+        Some(instance.id.clone()),
+    )?;
+    native.configuration(Some(&instance.source_profile))?;
+    let (_identity, _title, _lifecycle, target, registry) =
+        blocking_retirement_capture(&instance.id, || {
+            let identity = crate::session::acquire_session_identity_lock()?;
+            let title = crate::session::acquire_session_title_lock(&instance.id)?;
+            let lifecycle = native
+                .storage()
+                .acquire_instance_lifecycle_lock(&instance.id)?;
+            // Recheck the durable target after each wait; a peer can change it
+            // while native exclusion is released. Only capture is retried.
+            check_structured_restart_reservation(
+                &state,
+                &native,
+                instance,
+                expected_generation,
+                body,
+                restart_origin,
+                pending.is_some(),
+            )?;
+            let target = state.acp_supervisor.capture_retirement(&instance.id)?;
+            let registry = pending
+                .as_ref()
+                .map(|pending| -> anyhow::Result<_> {
+                    anyhow::ensure!(
+                        target.identity.is_none() && target.lease.is_none(),
+                        crate::session::LifecycleReservationError::Superseded
+                    );
+                    let registry = worker_registry::try_registry_lock(&instance.id)?
+                        .ok_or(SupervisorError::RegistryBusy)?;
+                    registry.verify_resume(ResumeAuthority::Explicit, &pending.observed_stop)?;
+                    Ok(registry)
+                })
+                .transpose()?;
+            Ok((identity, title, lifecycle, target, registry))
+        })?;
     let mut binding = None;
     let reserved = (&native as &dyn SessionStore).update(|rows, _| {
         let row = rows
@@ -6043,6 +6083,11 @@ async fn prepare_agent_session_inner(
         .await;
         let (native, reserved, binding) = match reserved {
             Ok(Ok(reserved)) => reserved,
+            Ok(Err(error)) if is_retirement_capture_busy(&error) => {
+                let mut response = crate::server::api::acp::restart_busy_response();
+                response.extensions_mut().insert(RestartCaptureBusy);
+                return response;
+            }
             Ok(Err(error)) if error.is::<crate::acp::establishment::EstablishmentRefusal>() => {
                 return structured_lifecycle_error(&state, &error);
             }
@@ -7512,6 +7557,8 @@ pub(super) mod launch_hook_gate {
         AfterResumeRetirement,
         /// Before a structured restart takes its reservation.
         BeforeReservation,
+        /// After a busy capture discarded native exclusion.
+        RetirementRegistryBusy,
         /// After binding the Launch reservation and exact retirement target.
         BeforeRestartRetirement,
     }
@@ -7583,6 +7630,90 @@ mod durable_stop_tests {
 
         drop(held);
         assert!(pending.await.unwrap().is_unowned());
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn generic_restart_capture_retries_without_reserving_on_contention() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let mut row = Instance::new("restart under contention", project.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.view = crate::session::View::Structured;
+        row.status = Status::Running;
+        row.tool = "claude".into();
+        row.acp_session_id = Some("original-conversation".into());
+        crate::server::test_support::select_retained_for_test(&mut row);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let lease = state.acp_supervisor.admit_running_for_test(&row.id);
+        let storage = Storage::open_unwatched("default").unwrap();
+        let before = std::fs::read(storage.sessions_path()).unwrap();
+        let held = worker_registry::try_registry_lock(&row.id)
+            .unwrap()
+            .unwrap();
+
+        let (entered, release) =
+            launch_hook_gate::arm(&row.id, launch_hook_gate::Stage::RetirementRegistryBusy);
+        let restart = restart_session(
+            State(state.clone()),
+            Path(row.id.clone()),
+            HeaderMap::new(),
+            Ok(None),
+        );
+        tokio::pin!(restart);
+        tokio::select! {
+            result = entered => result.unwrap(),
+            response = &mut restart => panic!("restart returned before waiting: {}", response.status()),
+        }
+        assert!(crate::session::try_acquire_session_identity_lock()
+            .unwrap()
+            .is_some());
+        assert!(storage
+            .try_acquire_instance_lifecycle_lock(&row.id)
+            .unwrap()
+            .is_some());
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        release.send(()).unwrap();
+        let response = restart.await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(response["error"].as_str(), Some("registry_busy"));
+        assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
+        assert!(!lease.cancellation().is_cancelled());
+
+        let (entered, release) =
+            launch_hook_gate::arm(&row.id, launch_hook_gate::Stage::RetirementRegistryBusy);
+        let original = row.clone();
+        let mut reserve = tokio::task::spawn_blocking(move || {
+            reserve_structured_restart(
+                state,
+                &original,
+                Some(original.lifecycle_generation),
+                &crate::daemon::RestartSessionBody::default(),
+                RestartOrigin::Explicit,
+                None,
+            )
+        });
+        tokio::select! {
+            result = entered => result.unwrap(),
+            _ = &mut reserve => panic!("capture returned before waiting"),
+        }
+        assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
+        drop(held);
+        release.send(()).unwrap();
+        let (_, reserved, binding) = reserve.await.unwrap().unwrap();
+        assert!(binding.target.lease.as_ref() == Some(&lease));
+        assert_eq!(reserved.acp_session_id, row.acp_session_id);
+        assert_eq!(reserved.lifecycle_generation, row.lifecycle_generation + 1);
+        assert!(reserved.lifecycle_reservation_is_owned(
+            LifecycleOperation::Launch,
+            reserved.lifecycle_generation,
+        ));
     }
 
     type AdoptionGate = (
