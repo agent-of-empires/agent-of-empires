@@ -49,6 +49,7 @@ fn spawn_config(env: Vec<(String, String)>) -> SpawnConfig {
         fork_child: None,
         store_agent: Default::default(),
         seed_history_replay: false,
+        require_load: false,
         prior_conversation: false,
         logged_subagents: Default::default(),
         generation: 0,

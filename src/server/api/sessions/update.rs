@@ -929,11 +929,12 @@ pub(crate) async fn set_session_mcp_toggle(
         inst.source_profile.clone()
     };
     let persist_id = id.clone();
-    let committed = commit_profile_update_with_refusal(
+    let writing = state.acp_supervisor.mcp_write();
+    let committed = commit_profile_update_with_store(
         state,
         profile,
         "mcp toggle update",
-        move |instances| {
+        move |instances, _| {
             let inst = instances
                 .iter_mut()
                 .find(|i| i.id == persist_id)
@@ -949,6 +950,9 @@ pub(crate) async fn set_session_mcp_toggle(
             Ok(())
         },
         None,
+        None,
+        // Dropped once the blocking commit is done, even if the caller hangs up.
+        writing,
     )
     .await;
     if let Err(response) = committed {

@@ -66,6 +66,8 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe plugin discover`↴](#aoe-plugin-discover)
 * [`aoe plugin outdated`↴](#aoe-plugin-outdated)
 * [`aoe plugin call`↴](#aoe-plugin-call)
+* [`aoe plugin commands`↴](#aoe-plugin-commands)
+* [`aoe plugin run`↴](#aoe-plugin-run)
 * [`aoe profile`↴](#aoe-profile)
 * [`aoe profile list`↴](#aoe-profile-list)
 * [`aoe profile create`↴](#aoe-profile-create)
@@ -163,6 +165,8 @@ This document contains the help content for the `aoe` command-line program.
 Agent of Empires (aoe) is a terminal session manager that uses tmux to help you manage and monitor AI coding agents like Claude Code and OpenCode.
 
 Run without arguments to launch the TUI dashboard.
+
+Use `aoe plugin commands` to list CLI commands from the selected Daemon.
 
 **Usage:** `aoe [OPTIONS] [COMMAND]`
 
@@ -1024,6 +1028,8 @@ Manage plugins (list, info, enable, disable, install, update, uninstall)
 * `discover` — Search GitHub's `aoe-plugin` topic for installable plugins
 * `outdated` — List installed external plugins that have an update available
 * `call` — Call a provider method the plugin's manifest declares and print its JSON result
+* `commands` — List CLI commands from the selected Daemon, or show help for a plugin alias
+* `run` — Run a plugin command by its declared identity on the selected Daemon
 
 
 
@@ -1188,6 +1194,37 @@ Call a provider method the plugin's manifest declares and print its JSON result
 * `--params <PARAMS>` — Request params as a JSON value
 
   Default value: `{}`
+
+
+
+## `aoe plugin commands`
+
+List CLI commands from the selected Daemon, or show help for a plugin alias
+
+**Usage:** `aoe plugin commands [VERB] [LEAF]`
+
+###### **Arguments:**
+
+* `<VERB>` — Flat verb or command group to show help for
+* `<LEAF>` — Group member to show help for
+
+
+
+## `aoe plugin run`
+
+Run a plugin command by its declared identity on the selected Daemon
+
+**Usage:** `aoe plugin run [OPTIONS] <PLUGIN_ID> <COMMAND_ID> [-- <ARGV>...]`
+
+###### **Arguments:**
+
+* `<PLUGIN_ID>` — Plugin ID
+* `<COMMAND_ID>` — Command ID
+* `<ARGV>` — Arguments forwarded to the plugin after --
+
+###### **Options:**
+
+* `--session <SESSION>` — Session ID, required only for a session-context command
 
 
 
@@ -1841,7 +1878,7 @@ Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMP
 
 Log in to an HTTP MCP server that asks for OAuth. Prints an authorization URL and waits until the browser comes back to the daemon after you sign in. With `--paste`, or when the daemon picks paste mode at startup because the browser cannot reach it, it reads the full address the browser ends up on from the terminal, or a line on stdin when there is none. A callback that fails to arrive does not switch modes: run the same command again with `--paste`.
 
-When several layers define the name, the definition sessions use is logged in. The Daemon keeps the tokens and refreshes them. Running sessions need a respawn to pick the login up. `-p/--profile` or `AGENT_OF_EMPIRES_PROFILE` picks the profile whose servers are resolved.
+When several layers define the name, the definition sessions use is logged in. The Daemon keeps the tokens and refreshes them. Structured-view sessions restart once idle to pick the login up, or ask you to if they cannot resume; terminal-view sessions do not use this login. `-p/--profile` or `AGENT_OF_EMPIRES_PROFILE` picks the profile whose servers are resolved.
 
 **Usage:** `aoe mcp login [OPTIONS] <NAME>`
 

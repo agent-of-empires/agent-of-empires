@@ -3325,6 +3325,7 @@ mod tests {
                 idle: now,
                 rate_limit: now,
                 terminal_repair: now,
+                ..Default::default()
             },
             &mut Default::default(),
             &mut Default::default(),
