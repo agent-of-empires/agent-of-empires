@@ -101,6 +101,27 @@ describe("agentIntegrationDetails", () => {
     expect(displayAgentText("a\u202eb\u001b")).toBe("a\\u{202e}b\\u{1b}");
   });
 
+  it("discloses declared startup-turn tables", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        launch: {
+          startup_turns: {
+            value_options: ["--model"],
+            optional_value_options: ["--plan"],
+            switches: ["--yolo"],
+          },
+        },
+      }),
+    ).toEqual([
+      "startup turns: value options: --model; optional value options: --plan; switches: --yolo",
+      "native replies: no",
+    ]);
+    expect(agentIntegrationDetails({ tool: "agent", launch: { startup_turns: {} } })[0]).toBe(
+      "startup turns: positional words are turns",
+    );
+  });
+
   it("keeps one launch environment entry from reading as two", () => {
     const envLine = (env: Record<string, string>) =>
       agentIntegrationDetails({ tool: "agent", launch: { env } }).find((line) =>

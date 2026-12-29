@@ -165,6 +165,8 @@ pub fn strip_startup_prompt(
         if word == "--" {
             if delivered.is_some() {
                 kept.extend((index..argv.len()).map(raw));
+            } else {
+                kept.push(raw(index));
             }
             break;
         }
@@ -431,7 +433,7 @@ pub(crate) fn flag_takes_value(
         return next.is_some();
     }
     if lists(&declared.optional_value_options) {
-        return next.is_some_and(|value| !value.starts_with('-') && !value.is_empty());
+        return next.is_some_and(|value| !value.starts_with('-'));
     }
     let Some(next) = next else {
         return false;
@@ -581,7 +583,7 @@ mod tests {
             ("TOKEN=local omp", "TOKEN=local omp"),
             ("TOKEN=local omp 'hi'", "TOKEN=local omp"),
             ("TOKEN=local omp --yolo 'hi'", "TOKEN=local omp --yolo"),
-            ("omp -- 'hi'", "omp"),
+            ("omp -- 'hi'", "omp --"),
         ] {
             assert_eq!(
                 strip_startup_prompt(command, "omp", None, &omp()).as_deref(),
@@ -776,7 +778,7 @@ mod tests {
                 "a standalone -- in the command",
                 ("omp --", "'a'"),
                 ("omp --", "'a' 'b'"),
-                ("omp", "'a' 'b'"),
+                ("omp --", "'a' 'b'"),
             ),
             (
                 "a turn added to a command-only launch",

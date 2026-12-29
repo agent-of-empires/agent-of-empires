@@ -59,7 +59,7 @@ pub fn transcript_path(
     Some(store.join(layout.directory).join(cwd).join(pattern))
 }
 
-fn wildcard_matches(pattern: &str, text: &str) -> bool {
+pub(crate) fn wildcard_matches(pattern: &str, text: &str) -> bool {
     let (pattern, text) = (pattern.as_bytes(), text.as_bytes());
     let (mut p, mut t) = (0, 0);
     let (mut star, mut mark) = (None, 0);
@@ -96,19 +96,32 @@ pub fn transcript_lookup(
 ) -> Option<bool> {
     let pattern = transcript_name(layout, session_id).ok()?;
     let directory = store.join(layout.directory);
+    let mut unknown = false;
     let cwd_dirs: Vec<PathBuf> = match layout.cwd {
         TranscriptCwd::Flattened => vec![directory.join(encode_claude_project_path(agent_cwd))],
         TranscriptCwd::Any => match std::fs::read_dir(&directory) {
-            Ok(entries) => entries
-                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|path| path.is_dir())
-                .collect(),
+            Ok(entries) => {
+                let mut dirs = Vec::new();
+                for entry in entries {
+                    let Ok(entry) = entry else {
+                        unknown = true;
+                        continue;
+                    };
+                    let path = entry.path();
+                    match std::fs::metadata(&path) {
+                        Ok(metadata) if metadata.is_dir() => dirs.push(path),
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => unknown = true,
+                    }
+                }
+                dirs
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
             Err(_) => return None,
         },
     };
     let wildcard = pattern.contains('*');
-    let mut unknown = false;
     for dir in cwd_dirs {
         if wildcard {
             let entries = match std::fs::read_dir(&dir) {
@@ -233,7 +246,7 @@ pub fn transcripts_by_id(
     if root.directory_modified(projects)?.is_none() {
         return Ok((Vec::new(), false));
     }
-    let encoded_dirs = root.read_dir(projects, PROJECT_DIR_SCAN_MAX)?;
+    let encoded_dirs = root.read_dir_complete(projects, PROJECT_DIR_SCAN_MAX)?;
     let mut capped = encoded_dirs.len() == PROJECT_DIR_SCAN_MAX;
     if capped {
         tracing::warn!(
@@ -253,9 +266,16 @@ pub fn transcripts_by_id(
             found.push((relative, lookup));
             continue;
         }
-        let files = match root.read_dir(&directory, PROJECT_DIR_SCAN_MAX) {
+        let files = match root.read_dir_complete(&directory, PROJECT_DIR_SCAN_MAX) {
             Ok(files) => files,
-            Err(_) => continue,
+            Err(error) if missing_or_hostile(&error) => continue,
+            Err(error) => {
+                found.push((
+                    directory.clone(),
+                    Err(error.context(format!("listing {}", directory.display()))),
+                ));
+                continue;
+            }
         };
         if files.len() == PROJECT_DIR_SCAN_MAX {
             capped = true;
@@ -468,6 +488,24 @@ mod tests {
                 ("projects", TranscriptCwd::Flattened, "", ".jsonl")
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bucket_that_cannot_be_inspected_is_unknown_not_absent() {
+        let layout = TranscriptLayout {
+            directory: "sessions",
+            cwd: TranscriptCwd::Any,
+            prefix: "*_",
+            suffix: ".jsonl",
+        };
+        let store = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(store.path().join("sessions")).unwrap();
+        std::os::unix::fs::symlink("bucket", store.path().join("sessions/bucket")).unwrap();
+        assert_eq!(
+            transcript_lookup(layout, store.path(), "/work", "sid"),
+            None
+        );
     }
 
     #[test]

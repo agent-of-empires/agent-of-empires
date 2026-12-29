@@ -609,62 +609,77 @@ impl DeclaredAgent {
         if self.is_host_terminal_takeover() {
             return crate::agents::native_definition(&entry.tool).map(use_agent);
         }
-        let data = super::agent_definition::DefinitionData::new(entry);
-        let status = self.reports_status();
-        let mut definition = data.definition(entry, status)?;
-        definition.mounts_hook_dir =
-            status || entry.hooks.is_some() || definition.publishes_sandbox_sidecar();
+        let launch = entry.launch.as_ref();
         // A takeover that declares no fork keeps the fallback's whole fork. The argv
         // grammar and the store, which every route reads by native identity, always
         // stay the fallback's.
         let fallback = super::bundled_agents::definition(&entry.tool);
         let mut kept_fork_flags = Vec::new();
         if let Some(fallback) = fallback {
-            if entry
-                .launch
-                .as_ref()
-                .is_none_or(|launch| launch.fork.is_none())
-            {
+            if launch.is_none_or(|launch| launch.fork.is_none()) {
+                kept_fork_flags = fork_flags(fallback.fork_strategy);
+            }
+        }
+        let declared_capture = launch
+            .filter(|launch| launch.resume.is_some())
+            .and_then(|launch| launch.capture.as_ref())
+            .and_then(|capture| match capture.backend {
+                aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
+                    Some(crate::agents::SessionCaptureBackend::Omp)
+                }
+                aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
+                    Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+                }
+                _ => None,
+            });
+        let grammar = fallback
+            .and_then(|agent| agent.argv_grammar())
+            .or(declared_capture);
+        let argv_source = fallback
+            .filter(|agent| agent.argv_grammar() == grammar)
+            .or_else(|| bundled_agent_for(grammar));
+        let bundled = argv_source.and_then(|agent| agent.managed_argv);
+        let declared = launch.and_then(|launch| launch.managed_argv.as_ref());
+        // The resume and fork flags this takeover launches with, declared or kept from the
+        // fallback, pick a conversation too, whichever table applies. An inherited table
+        // otherwise stays as it is.
+        let floor = match declared {
+            Some(_) => argv_source.map_or_else(Vec::new, |agent| selector_floor(agent)),
+            None => Vec::new(),
+        };
+        let floor = union(&floor, &kept_fork_flags);
+        let floor = union(&floor, &launch.map_or_else(Vec::new, launch_flags));
+        let declared_selectors: Vec<&str> = declared.map_or_else(Vec::new, |argv| {
+            argv.selector_flags.iter().map(String::as_str).collect()
+        });
+        let selectors = union(&floor, &declared_selectors);
+        let mut data = super::agent_definition::DefinitionData::new(entry);
+        if let Some(fallback) = fallback {
+            if launch.is_none_or(|launch| launch.startup_turns.is_none()) {
+                data.inherit_startup_turns(fallback.startup_turns.as_ref(), declared, &selectors);
+            }
+        }
+        let status = self.reports_status();
+        let mut definition = data.definition(entry, status)?;
+        definition.mounts_hook_dir =
+            status || entry.hooks.is_some() || definition.publishes_sandbox_sidecar();
+        if let Some(fallback) = fallback {
+            if launch.is_none_or(|launch| launch.fork.is_none()) {
                 definition.fork_strategy = fallback.fork_strategy;
                 definition.fork_host_only = fallback.fork_host_only;
-                kept_fork_flags = fork_flags(fallback.fork_strategy);
             }
             definition.native_store = fallback.native_store;
             definition.argv_grammar = fallback.argv_grammar();
-            if entry
-                .launch
-                .as_ref()
-                .is_none_or(|launch| launch.startup_turns.is_none())
-            {
-                definition.startup_turns = fallback.startup_turns;
-            }
         } else {
             definition.native_store = None;
         }
         // An undeclared table stays the bundled one, else the generic one. A declared table
         // replaces the switches, value options and refused subcommands; the bundled selector
         // and hook-disabling rules describe the binary, so declared ones only add to them.
-        let grammar = definition.argv_grammar();
-        let argv_source = fallback
-            .filter(|agent| agent.argv_grammar() == grammar)
-            .or_else(|| bundled_agent_for(grammar));
-        let bundled = argv_source.and_then(|agent| agent.managed_argv);
         let table = definition
             .managed_argv
             .or(bundled)
             .unwrap_or(crate::agents::GENERIC_MANAGED_ARGV);
-        // The resume and fork flags this takeover launches with, declared or kept from the
-        // fallback, pick a conversation too, whichever table applies. An inherited table
-        // otherwise stays as it is.
-        let floor = match definition.managed_argv {
-            Some(_) => argv_source.map_or_else(Vec::new, |agent| selector_floor(agent)),
-            None => Vec::new(),
-        };
-        let floor = union(&floor, &kept_fork_flags);
-        let floor = union(
-            &floor,
-            &entry.launch.as_ref().map_or_else(Vec::new, launch_flags),
-        );
         let merged = MergedArgv::new(
             table,
             bundled.unwrap_or(crate::agents::ManagedArgv::EMPTY),
@@ -6937,6 +6952,16 @@ command = "omp"
                 assert!(turns.switches.contains(&"--yolo"));
             })
             .unwrap();
+        agent(
+            "[agent_integrations.launch.managed_argv]\nvalue_options = [\"-t\"]\nswitches = [\"--custom\"]\n",
+        )
+        .with_definition(|definition| {
+            let turns = definition.startup_turns.expect("inherits bundled turns");
+            assert!(turns.value_options.contains(&"-t"));
+            assert!(turns.switches.contains(&"--custom"));
+            assert!(turns.switches.contains(&"--yolo"));
+        })
+        .unwrap();
         agent("[agent_integrations.launch.startup_turns]\nswitches = [\"--custom\"]\n")
             .with_definition(|definition| {
                 let turns = definition.startup_turns.expect("declares turns");

@@ -151,6 +151,49 @@ impl<'a> DefinitionData<'a> {
         }
     }
 
+    /// Fills the startup-turn tables of a takeover that omits its own from the
+    /// fallback's, keeping the option arities its managed argv declares.
+    pub(super) fn inherit_startup_turns(
+        &mut self,
+        fallback: Option<&crate::agents::StartupTurns<'static>>,
+        managed: Option<&'a ManagedArgvDeclaration>,
+        selectors: &[&str],
+    ) {
+        let Some(fallback) = fallback else {
+            return;
+        };
+        let mut value_options: Vec<&'a str> = fallback.value_options.to_vec();
+        let mut optional_value_options: Vec<&'a str> = fallback.optional_value_options.to_vec();
+        let mut switches: Vec<&'a str> = fallback.switches.to_vec();
+        let push_unique = |list: &mut Vec<&'a str>, flag: &'a str| {
+            if !list.contains(&flag) {
+                list.push(flag);
+            }
+        };
+        if let Some(managed) = managed {
+            for flag in managed.value_options.iter().map(String::as_str) {
+                if selectors.contains(&flag) {
+                    continue;
+                }
+                switches.retain(|listed| *listed != flag);
+                optional_value_options.retain(|listed| *listed != flag);
+                push_unique(&mut value_options, flag);
+            }
+            for flag in managed.switches.iter().map(String::as_str) {
+                if selectors.contains(&flag) {
+                    continue;
+                }
+                value_options.retain(|listed| *listed != flag);
+                optional_value_options.retain(|listed| *listed != flag);
+                push_unique(&mut switches, flag);
+            }
+        }
+        self.startup_turns = true;
+        self.turn_value_options = value_options;
+        self.turn_optional_value_options = optional_value_options;
+        self.turn_switches = switches;
+    }
+
     pub(super) fn definition<'b>(
         &'b self,
         entry: &'b AgentIntegrationContribution,
