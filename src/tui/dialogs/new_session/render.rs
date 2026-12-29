@@ -188,7 +188,7 @@ impl NewSessionDialog {
             (Some(selected), _) => ("⚠ Path does not exist. Create?".to_string(), selected),
             (None, Some(selected)) if !lost.is_empty() => (
                 format!(
-                    "⚠ {} changed and would now run {}. Start it that way?",
+                    "⚠ {} would run {}. Start it that way?",
                     self.selected_tool(),
                     lost.join(", ")
                 ),

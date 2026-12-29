@@ -2096,6 +2096,12 @@ fn a_protection_the_user_was_shown_is_not_lost_without_asking() {
     assert_eq!(dialog.selected_tool(), "hostplug");
     assert!(!submitted(submit(&mut dialog)).sandbox);
 
+    // A toggle the user turns off does not ask.
+    let mut dialog = form(vec!["claude"]);
+    focus(&mut dialog, |f| f.worktree);
+    dialog.handle_key(key(KeyCode::Char(' ')));
+    assert!(!submitted(submit(&mut dialog)).worktree_enabled);
+
     // Newly always-Yolo, before the refresh arrives: it asks.
     let mut dialog = form(vec!["locked"]);
     dialog.wanted = [false, false, true, false];
