@@ -5,6 +5,13 @@ import type { Page } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockSessionShellApis, mockStaticApis } from "./helpers/apiMocks";
+import {
+  diffFileResponse,
+  diffFilesResponse,
+  openDiffFile,
+  openDiffSession,
+  setupDiffSession,
+} from "./helpers/diffMocks";
 import { mockSessionsList } from "./helpers/sessions";
 import { clickSidebarSession } from "./helpers/sidebar";
 
@@ -143,3 +150,41 @@ for (const opener of ["group header", "Session row"] as const) {
     await expect(menu).toBeHidden();
   });
 }
+
+test("Escape closes the keyboard switcher, not the file behind it, while a Session link holds focus", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await setupDiffSession(page, {
+    files: diffFilesResponse([{ path: "src/example.ts" }]),
+    contents: diffFileResponse({ path: "src/example.ts" }, "const before = 1;\n", "const after = 2;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const file = page.getByText("const after = 2;").first();
+  await expect(file).toBeVisible({ timeout: 15000 });
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+
+  const link = page.getByTestId("sidebar-session-row").first();
+  await link.focus();
+  await page.keyboard.press("Shift+F10");
+  const menu = page.getByTestId("sidebar-context-menu");
+  await expect(menu.locator(":focus")).toHaveCount(1);
+  await page.keyboard.press("ControlOrMeta+Shift+Backquote");
+  const switcher = page.getByTestId("terminal-switcher-menu");
+  await expect(switcher).toBeVisible();
+  await link.focus();
+
+  await page.keyboard.press("Escape");
+  await expect(switcher).toBeHidden();
+  await expect(menu).toBeVisible();
+  await expect(file).toBeVisible();
+
+  await link.focus();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(file).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(file).toBeHidden();
+});

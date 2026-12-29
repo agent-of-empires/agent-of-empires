@@ -2694,6 +2694,8 @@ function AppContent({
             setShowHelp(false);
             return;
           }
+          // The terminal switcher closes itself, also while focus is outside it.
+          if (document.querySelector("[data-closes-on-escape]")) return;
           if (rightSheetOpen && !showSettings) {
             setDockCollapsed("right", true);
             return;
