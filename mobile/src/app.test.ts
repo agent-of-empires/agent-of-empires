@@ -175,8 +175,31 @@ function page(answer: (path: string) => Promise<Response>) {
   const sent: string[] = [];
   const renamed: string[] = [];
   const heard: Record<string, () => void> = {};
+  const bodies = new WeakMap<Response, Promise<unknown>>();
+  const watched = async (path: string) => {
+    const res = await answer(path);
+    const clone = res.clone.bind(res);
+    res.clone = () => {
+      const copy = clone();
+      const json = copy.json.bind(copy);
+      copy.json = () => {
+        const body = json();
+        bodies.set(res, body);
+        return body;
+      };
+      return copy;
+    };
+    return res;
+  };
+  /** Waits until the bridge is done with an answer: it has waited for the same answer and body for longer. */
+  const read = async (path: string, init?: RequestInit) => {
+    const res: Response = await window.fetch(path, init);
+    await bodies.get(res);
+    return res;
+  };
+  const kinds = () => sent.map((text) => readMessage(text, "k")?.kind).join(" ");
   const window: Record<string, any> = {
-    fetch: answer,
+    fetch: watched,
     addEventListener: (name: string, listener: () => void) => (heard[name] = listener),
     open: () => null,
     dispatchEvent: (event: Event) => renamed.push(`${event.type} ${window.aoeApp.serverName}`),
@@ -199,20 +222,16 @@ function page(answer: (path: string) => Promise<Response>) {
   });
   vm.runInContext(bridgeScript("k", HOME.name), context);
   const first = sent.splice(0).map((text) => readMessage(text, "k"));
-  return { sent, first, renamed, heard, app: window.aoeApp, fetch: window.fetch as typeof fetch, context };
+  return { sent, first, renamed, heard, read, kinds, app: window.aoeApp, fetch: window.fetch as typeof fetch, context };
 }
 
 test("the bridge reports the dashboard's own reads and leaves the answer readable", async () => {
-  const { sent, fetch } = page(async (path) =>
+  const { sent, read } = page(async (path) =>
     Response.json({ sessions: path.endsWith("=trashed") ? [] : [{ status: "Waiting" }] }),
   );
-  const read = async (path: string, init?: RequestInit) => {
-    const res = await fetch(path, init);
-    await res.json();
-    await new Promise(setImmediate);
-  };
   await read("/api/sessions", { method: "POST" });
   assert.equal(sent.length, 0);
+  await (await read("/api/sessions?state=untrashed")).json();
   await read("/api/sessions?state=untrashed");
   await read("/api/sessions?state=trashed");
   await read("/api/sessions?state=untrashed");
@@ -229,11 +248,10 @@ test("signing out brings the app's own row back once, also when the server canno
     async () => new Response("", { status: 401 }),
   ];
   for (const answer of answers) {
-    const { sent, fetch } = page(answer);
+    const { sent, read } = page(answer);
     const want = await answer().then((res) => res.status, String);
-    const got = await fetch("/api/logout", { method: "POST" }).then((res) => res.status, String);
+    const got = await read("/api/logout", { method: "POST" }).then((res) => res.status, String);
     assert.equal(got, want, "the dashboard gets the answer itself");
-    await new Promise(setImmediate);
     assert.deepEqual(
       sent.map((text) => readMessage(text, "k")),
       [{ kind: "sign-in" }],
@@ -245,34 +263,66 @@ test("signing out brings the app's own row back once, also when the server canno
 /** A page whose answers come when the test gives them. */
 function slowPage() {
   const waiting: ((res: Response) => void)[] = [];
-  const { sent, heard, fetch } = page(() => new Promise((resolve) => waiting.push(resolve)));
+  const { first, heard, kinds, read } = page(() => new Promise((resolve) => waiting.push(resolve)));
+  /** Asks now, and returns how to answer. That waits until the bridge is done with the answer. */
   const ask = (path: string) => {
-    void fetch(path);
-    return waiting.at(-1)!;
+    const done = read(path);
+    const give = waiting.at(-1)!;
+    return (res: Response) => {
+      give(res);
+      return done;
+    };
   };
   const list = (body: BodyInit = '{"sessions":[]}') => new Response(body);
-  const kinds = async () => {
-    await new Promise((resolve) => setTimeout(resolve));
-    return sent.map((text) => readMessage(text, "k")?.kind).join(" ");
-  };
-  return { heard, ask, list, kinds };
+  const login = (authenticated: boolean, required = true) => Response.json({ required, authenticated });
+  return { first, heard, ask, list, login, kinds };
 }
+
+test("a ready page that loads again is ready no more, and signed out when it says so", async () => {
+  const ready = slowPage();
+  await ready.ask("/api/sessions")(ready.list());
+  assert.equal(ready.kinds(), "sessions");
+  assert.ok(dashboard("App.tsx").includes("if (loginRequired && !loginAuthenticated) {"));
+  for (const [authenticated, required, want] of [
+    [false, true, "sign-in"],
+    [true, true, ""],
+    [true, false, ""],
+  ] as const) {
+    const { first, ask, login, kinds } = slowPage();
+    assert.deepEqual(first[0], { kind: "connecting" }, "the first word of the new document");
+    await ask("/api/login/status?origin=x")(login(authenticated, required));
+    assert.equal(kinds(), want);
+  }
+});
+
+test("what the sign-in page asked for itself does not undo the sign-in", async () => {
+  const { ask, list, login, kinds } = slowPage();
+  await ask("/api/login/status")(login(false));
+  const slow = ask("/api/login/status");
+  const slower = ask("/api/login/status");
+  const signedIn = ask("/api/sessions");
+  await slow(login(false));
+  await signedIn(list());
+  assert.equal(kinds(), "sign-in sessions");
+  await slower(login(false));
+  assert.equal(kinds(), "sign-in sessions");
+});
 
 test("a wrong passphrase is no sign-out, only the dashboard's own word is", async () => {
   for (const name of ["aoe:login-required", "aoe:token-expired"]) {
     const { heard, ask, list, kinds } = slowPage();
     const first = ask("/api/sessions");
-    ask("/api/login/elevate")(Response.json({ error: "unauthorized" }, { status: 401 }));
-    assert.equal(await kinds(), "");
-    first(list());
-    assert.equal(await kinds(), "sessions", "the list that was on its way still counts");
+    await ask("/api/login/elevate")(Response.json({ error: "unauthorized" }, { status: 401 }));
+    assert.equal(kinds(), "");
+    await first(list());
+    assert.equal(kinds(), "sessions", "the list that was on its way still counts");
     const old = ask("/api/sessions");
     assert.ok(dashboard("lib/fetchInterceptor.ts").includes(`_EVENT = "${name}"`));
     heard[name]!();
-    old(list());
-    assert.equal(await kinds(), "sessions sign-in", name);
-    ask("/api/sessions")(list());
-    assert.equal(await kinds(), "sessions sign-in sessions", "signed in again");
+    await old(list());
+    assert.equal(kinds(), "sessions sign-in", name);
+    await ask("/api/sessions")(list());
+    assert.equal(kinds(), "sessions sign-in sessions", "signed in again");
   }
 });
 
@@ -280,22 +330,20 @@ test("a list from before signing out changes nothing any more", async () => {
   const { ask, list, kinds } = slowPage();
   const slow = ask("/api/sessions");
   const body = new TransformStream();
-  ask("/api/sessions")(list(body.readable));
-  ask("/api/logout")(new Response());
-  assert.equal(await kinds(), "sign-in");
-  slow(list());
+  const stillRead = ask("/api/sessions")(list(body.readable));
+  await ask("/api/logout")(new Response());
+  assert.equal(kinds(), "sign-in");
+  await slow(list());
   const writer = body.writable.getWriter();
   void writer.write(new TextEncoder().encode('{"sessions":[]}'));
   void writer.close();
-  assert.equal(await kinds(), "sign-in", "neither an old list nor one that was still being read");
+  await stillRead;
+  assert.equal(kinds(), "sign-in", "neither an old list nor one that was still being read");
 });
 
 test("the dashboard's own switcher opens the app's list, every time it is tapped", () => {
   const { sent, first, renamed, app, context } = page(async () => new Response());
-  assert.deepEqual(first, [
-    { kind: "switcher", shown: false },
-    { kind: "look", look: LIGHT },
-  ]);
+  assert.deepEqual(first, [{ kind: "connecting" }, { kind: "switcher", shown: false }, { kind: "look", look: LIGHT }]);
   app.hasSwitcher();
   app.openServers();
   app.openServers();

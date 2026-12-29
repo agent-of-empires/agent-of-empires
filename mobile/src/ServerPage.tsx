@@ -89,12 +89,15 @@ export function ServerPage(props: {
     onState(origin, { kind: "unreachable" });
     props.onSwitcher(origin, false);
   };
-  const reload = () => (link ? props.onAgain(origin) : web.current?.reload());
+  const reload = () => {
+    onState(origin, { kind: "connecting" });
+    if (link) props.onAgain(origin);
+    else web.current?.reload();
+  };
   const retry = () => {
     if (!failed.current && !refused) return;
     failed.current = false;
     setRefused(false);
-    onState(origin, { kind: "connecting" });
     reload();
   };
   useEffect(() => {
@@ -170,7 +173,8 @@ export function ServerPage(props: {
           } else if (message.kind === "switcher") props.onSwitcher(origin, message.shown);
           else if (message.kind === "unsaved") answer.current?.(message.unsaved);
           else if (message.kind === "look") props.onLook(origin, message.look);
-          else onState(origin, message);
+          // The answer of a proxy is a document too, and starts after `onHttpError`.
+          else if (message.kind !== "connecting" || !failed.current) onState(origin, message);
         }}
         onError={fail}
         onHttpError={(event) => {

@@ -24,7 +24,8 @@ export function bridgeScript(key: string, serverName: string): string {
     last = text;
     post(message);
   }
-  // Lists are numbered as they start. One from before the newest news, a sign-out above all, says nothing any more.
+  // Lists and sign-in checks are numbered as they start. One from before the newest news, a sign-out above all, says
+  // nothing any more.
   var started = 0;
   var from = 0;
   function news(read, message) {
@@ -46,7 +47,8 @@ export function bridgeScript(key: string, serverName: string): string {
   };
   // For unsavedScript.
   window.aoeAppUnsaved = function (unsaved) { post({ kind: "unsaved", unsaved: unsaved }); };
-  // A page that loads again has none until it says so.
+  // A page that loads again is neither signed in nor signed out, and has no switcher, until it says so.
+  post({ kind: "connecting" });
   post({ kind: "switcher", shown: false });
   // The document, since its root element may not be there yet.
   new MutationObserver(function () {
@@ -107,15 +109,20 @@ export function bridgeScript(key: string, serverName: string): string {
     var list = path === "/api/sessions" && method === "GET" && url.searchParams.get("state") !== "trashed";
     // The page shows its sign-in after this, whatever the answer, and without a word.
     if (path === "/api/logout") answer.then(signedOut, signedOut);
-    if (list) {
+    // The page also shows its sign-in after this answer, without an event.
+    var check = path === "/api/login/status";
+    if (list || check) {
       var read = ++started;
       answer.then(
         function (res) {
-          if (!res.ok) return res.status >= 500 ? news(read, { kind: "unreachable" }) : undefined;
-          return res.clone().json().then(function (body) { news(read, { kind: "sessions", body: body }); });
+          if (!res.ok) return list && res.status >= 500 ? news(read, { kind: "unreachable" }) : undefined;
+          return res.clone().json().then(function (body) {
+            if (list) news(read, { kind: "sessions", body: body });
+            else if (body.required && !body.authenticated) news(read, { kind: "sign-in" });
+          });
         },
         function (err) {
-          if (!(err && err.name === "AbortError")) news(read, { kind: "unreachable" });
+          if (list && !(err && err.name === "AbortError")) news(read, { kind: "unreachable" });
         }
       ).catch(function () {});
     }
@@ -283,6 +290,8 @@ true;`;
 export const closeKeyboardScript = "document.activeElement?.blur(); true;";
 
 export type BridgeMessage =
+  /** The first word of every document. */
+  | { kind: "connecting" }
   | { kind: "sign-in" }
   | { kind: "unreachable" }
   | { kind: "sessions"; waiting: number }
@@ -309,6 +318,7 @@ export function readMessage(data: string, key: string): BridgeMessage | null {
   }
   if (message?.key !== key) return null;
   switch (message.kind) {
+    case "connecting":
     case "sign-in":
     case "unreachable":
     case "open-servers":
