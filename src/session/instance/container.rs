@@ -611,7 +611,7 @@ impl Instance {
 
     /// Names the container a start runs in. The one it ran in before is left behind when that is
     /// another container on another endpoint. A left one on this endpoint may be set aside next
-    /// to it, so only [`Self::forget_left_container_here`] drops that one.
+    /// to it, so only `forget_left_container_here` drops that one.
     pub fn record_sandbox_pin(&mut self, pin: Option<crate::session::SandboxPin>) {
         let before = std::mem::replace(&mut self.sandbox_pin, pin);
         if let Some(now) = &self.sandbox_pin {
