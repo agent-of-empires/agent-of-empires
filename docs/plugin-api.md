@@ -504,6 +504,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `speech.input` | Letting the user dictate into a page, through the user's Speech server (`api_version >= 74`). The page gets the text, never the sound. For ease of use the approval is all it needs: while it is open it can record without asking again or a press. The dashboard draws each recording over the page, with Stop. See [Dictation](#dictation). |
 | `suggestions.read` | Reading suggested-session providers, items, prefs, presets, mappings, links and registered project origins for the served profile, through `suggestions.get`, `suggestions.projects` and `suggestions.prepare` (`api_version >= 75`). See [Suggestions host API](#suggestions-host-api-api_version--75). |
 | `suggestions.write` | Acting on suggested sessions for the served profile: dismiss, restore, source switches, prefs, presets, mappings, auto start, refresh, checks run, provider fix, and starting a Session from an item (`api_version >= 75`). A consumer UI plugin needs this capability, not `session.create`. See [Suggestions host API](#suggestions-host-api-api_version--75). |
+| `search.provide` | Answering the command palette's search for one of its pages (`api_version >= 75`). The plugin gets what the user types there. See [Search in the command palette](#search-in-the-command-palette). |
 
 A capability this host version does not recognize is rejected, not granted.
 
@@ -1284,6 +1285,7 @@ id = "my_pane"
 | `files` | string | no | Page only; requires `api_version >= 63`. Plugin-relative folder whose scripts, styles, images and fonts the page may load. See [Page files](#page-files). |
 | `web_images` | bool | no | Page only; requires `api_version >= 64`. The page may load `https:` images while its plugin is featured. See [Web images](#web-images). |
 | `deep_link` | bool | no | Page only; requires `api_version >= 20`. Opts the page in to receive the `?link=` value of its dashboard URL. See [Deep links](#deep-links). |
+| `search` | string | no | Page only; requires `api_version >= 75`, `deep_link = true` and the `search.provide` capability. The [`provider_calls`](#provider-calls-api_version--30) name that answers a search in the command palette. See [Search in the command palette](#search-in-the-command-palette). |
 | `placement` | string | no | Page only. `"header"` (default) or `"sidebar"`, which requires `api_version >= 41`. Where the page is listed, and how the open page is framed. See [Pages](#pages). |
 | `split_view` | bool | no | Page only; requires `api_version >= 43`. On a wide screen, `openSession` shows the session in a pane below the page or beside it, as the viewer chooses, until the viewer closes it. See [Page bridge](#page-bridge). |
 | `visible_when` | string | no | Page only; requires `api_version >= 50`. The key of one of this plugin's `bool` settings. While it is off, the dashboard leaves the page out of its lists. See [Pages](#pages). |
@@ -1431,7 +1433,7 @@ The dashboard pushes `{ "aoeBridge": 1, "event", "data" }` messages, with no `id
 - `context`, after `ready`, and again whenever `readOnly`, `cityhall`, `pageUpdated` or `speech` changes while the page is open (for example once the dashboard learns the server is writable): `{ "readOnly", "cityhall", "pageUpdated", "pluginId", "pageId", "bridgeVersion", "link", "webLinks", "webImages", "inputBridge", "headerTabs", "inlineMedia", "workerRequests", "speech" }`. `pageUpdated` is `true` once another version of the page's file is installed, see [Page updates](#page-updates); older hosts omit it. `link` is the page's [deep link](#deep-links) value, or `null`; hosts without deep links omit it. `webLinks` is `true` when the page's own [web links](#web-links) open, `webImages` when it may load [web images](#web-images), `inputBridge` `true` when the host accepts the input hints above, `headerTabs` when it accepts `header.tabs`, `inlineMedia` when the page may play `data:` and `blob:` video and audio, `workerRequests` when it accepts `request`, which a read-only or CityHall dashboard still refuses, and `speech` when the page can [dictate](#dictation) now; older hosts omit them.
 - `theme`, after `ready` and on every theme change: `{ "appearance": "dark" | "light", "cssVars": { "--name": "value" } }`, the dashboard's resolved CSS variables.
 - `selection`, after `ready` and whenever either field changes: `{ "sessionId", "splitView" }`. `sessionId` is the session in the split pane, or `null`. `splitView` is `true` while `openSession` would show the session in the pane, and `false` when it navigates instead: the window is too narrow, or the page does not declare `split_view`. With a `null` `sessionId` the page has its full size, which is how it starts and what the viewer gets back by closing the pane, so open a session when the viewer asks for one, not on hearing `true`. It does not say whether the pane is below or beside. An older host omits `splitView`; there the pane also stays open without a session, and `openSession` fills it only while the viewer has the header's Split view toggle on.
-- `link`, whenever the deep link changes while the page is open: `{ "link" }`, the new value or `null`.
+- `link`, whenever the deep link changes while the page is open, and each time the user opens the same one again: `{ "link" }`, the value or `null`.
 - `blur`, when a drawer gesture should drop the page keyboard: `{}`. The bridge script blurs the active element.
 - `tab`, when the user picks one of the page's [header tabs](#header-tabs), the selected one included: `{ "id" }`.
 - `speech`, at each change of the page's recording: see [Dictation](#dictation).
@@ -1537,6 +1539,42 @@ A page with `deep_link = true` can be opened on one item: `/plugins/{id}/{page_i
 The value is opaque to the host and chosen by the plugin, for example an item id. Treat it as untrusted input: look the item up yourself, and show the plain page for an unknown value. It never grants anything, and the dashboard's login is unchanged: a user who is not signed in sees the sign-in screen at the same URL, then the page.
 
 With `api_version >= 20`, `ui.notify` takes an optional `link: { "page", "value" }` naming one of the plugin's own pages with `deep_link = true`; the host builds the URL above, so clicking the toast in the web dashboard opens the page on that item. With a `tone` of `danger` or `warn` the web dashboard shows the message in its error bar instead, with an **Open** button. The TUI shows it without a link. A page that is undeclared or lacks `deep_link`, or a malformed value, is rejected with `invalid_params`. For a message sent outside aoe, use the absolute URL on the dashboard's own origin.
+
+### Search in the command palette
+
+With `api_version >= 75` a page can answer what the user types in the command palette, in the web dashboard and the terminal app. Name the provider call on the page:
+
+```toml
+capabilities = ["runtime.worker", "search.provide"]
+
+[[provider_calls]]
+name = "notes.find"
+
+[[ui]]
+slot = "page"
+id = "notes"
+title = "Notes"
+entry = "page/index.html"
+deep_link = true
+search = "notes.find"
+```
+
+From two characters on, and 200 ms after the last key, the host calls `provider.notes.find` with `{ "page_id", "query", "limit" }`. `query` is trimmed and 2 to 200 characters long, `limit` is 1 to 50. The host waits at most 2 seconds and reads at most 64 KiB, or less where the call declares less. A second question can come before the first is answered. A question must change nothing, and neither side should log its text. Nothing is asked while `visible_when` hides the page, in CityHall mode, or with `--read-only`, which runs no plugin workers.
+
+The worker answers `{ "results", "total"?, "direct"? }`, best result first:
+
+| Field of a result | Rule |
+| --- | --- |
+| `title` | Required, 200 characters. |
+| `link` | Required. The page's `?link=` value, see [Deep links](#deep-links). |
+| `detail` | The second line, 300 characters. Put the matching place near its start. |
+| `meta` | Short facts at the end of the second line, 80 characters. |
+| `status` | `{ "text", "tone"?, "icon"? }`: 24 characters, one of `neutral`, `info`, `success`, `warn`, `danger`, and a lucide icon name. Without a known icon the tone gets a sign of its own. |
+| `at` | An RFC 3339 time. The palette shows the age after the status. |
+
+`total` is how many there are in all. The palette shows the first three results and, on request, the others of the same answer, so never more than `limit`; it doesn't ask for more, but says how many there are. `direct: true` says that the first result is what was typed, such as its number, and puts the page's group first; it doesn't count when the host leaves that result out. All text is plain. The host cuts what is too long, leaves out a result without a title or a valid link, and marks the typed words itself, whatever their case and accents.
+
+Choosing a result opens the page with its `link`. In the terminal app, a page with a [terminal view](#terminal-view) opens there: the host first sends the worker the notification `plugin.page.open` with `{ "page_id", "link" }`, then opens the view, whose program may still be starting. A page without a terminal view opens in the browser.
 
 ### Phone notifications
 

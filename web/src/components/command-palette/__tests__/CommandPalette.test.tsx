@@ -5,6 +5,9 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { CommandPalette } from "../CommandPalette";
 import type { CommandAction } from "../types";
+import type { PluginPage } from "../../../lib/api";
+import { NAVIGATE_EVENT } from "../../../lib/sessionRoute";
+import { buildPluginSearchGroups } from "../../../lib/pluginPages";
 
 function action(over: Partial<CommandAction> = {}): CommandAction {
   return { id: "a1", title: "Do thing", group: "Actions", perform: () => {}, ...over };
@@ -88,6 +91,94 @@ describe("CommandPalette", () => {
     expect(screen.getByRole("option").querySelector("mark")?.textContent).toBe(title);
     type("가나".normalize("NFD"));
     expect(screen.getByRole("option").querySelector("mark")).toBeNull();
+  });
+
+  it("lists three results of a plugin, leads to the rest, and says when one gave no answer", () => {
+    const id = "plugin:acme.notes/notes" as const;
+    const hits = [0, 1, 2, 3].map((n) => action({ id: `${id}:${n}`, title: `Note ${n}`, group: id }));
+    const notes = { id, title: "Notes", total: 23, direct: false, failed: false, stale: false, actions: hits };
+    const failed = {
+      ...notes,
+      id: "plugin:acme.wiki/wiki" as const,
+      title: "Wiki",
+      total: 0,
+      failed: true,
+      actions: [],
+    };
+    const loose = "Copy all chats here";
+    const actions = [
+      action({ id: "a", title: loose, group: "Actions" }),
+      action({ id: "session:s1", title: "Cache", group: "Sessions" }),
+      action({ id: "conversation:s2", title: "Talk", group: "Conversations" }),
+    ];
+    const { rerender } = open(actions, { plugins: [notes, failed] });
+    type("cache");
+    const options = () => screen.getAllByRole("option").map((option) => option.textContent);
+    const list = ["Note 0", "Note 1", "Note 2", "All 23 on Notes"];
+    expect(options()).toEqual(["Cache", ...list, "Wiki didn’t answer.", "Talk", loose]);
+    rerender(<CommandPalette open onClose={() => {}} actions={actions} plugins={[{ ...notes, direct: true }]} />);
+    expect(options()).toEqual([...list, "Cache", "Talk", loose]);
+    // Enter opens what was typed, though another row was on top before the answer came.
+    expect(screen.getByRole("option", { selected: true }).textContent).toBe("Note 0");
+
+    fireEvent.pointerMove(screen.getByText("All 23 on Notes"));
+    fireEvent.click(screen.getByText("All 23 on Notes"));
+    expect(screen.getByRole("tab", { name: "Notes" }).getAttribute("aria-selected")).toBe("true");
+    expect(options()).toEqual(["Note 0", "Note 1", "Note 2", "Note 3"]);
+    expect(screen.getByRole("option", { selected: true }).textContent).toBe("Note 0");
+    expect(screen.getByText("The first 4 of 23")).toBeTruthy();
+  });
+
+  describe("a plugin's results while the user types on", () => {
+    const page = { plugin_id: "acme.notes", id: "notes", title: "Notes" } as PluginPage;
+    const answer = (links: string[], stale: boolean) => {
+      const results = links.map((link) => ({ title: "Zebra", link }));
+      return { plugins: buildPluginSearchGroups([{ page, found: { total: 1, direct: true, results }, stale }]) };
+    };
+    const selected = () => screen.queryByRole("option", { selected: true })?.textContent;
+    const press = (key: string, init = {}) =>
+      fireEvent.keyDown(screen.getByPlaceholderText("Search actions, sessions, settings…"), { key, ...init });
+
+    it("opens no result of an earlier text, and the new one by Enter", async () => {
+      const went = vi.fn();
+      window.addEventListener(NAVIGATE_EVENT, (event) => went((event as CustomEvent).detail), { once: true });
+      const props = { open: true, onClose: vi.fn(), actions: [] };
+      const { rerender } = render(<CommandPalette {...props} {...answer(["n.90"], false)} />);
+      type("90");
+      rerender(<CommandPalette {...props} {...answer(["n.90"], true)} />);
+      type("901");
+      press("ArrowDown");
+      press("Enter");
+      fireEvent.click(screen.getByText("Zebra"));
+      expect(props.onClose).not.toHaveBeenCalled();
+
+      const command = action({ id: "a", title: "Mode 901" });
+      rerender(<CommandPalette {...props} actions={[command]} {...answer(["n.90"], true)} />);
+      expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual(["Mode 901", "Zebra"]);
+      expect(selected()).toBe("Mode 901");
+
+      rerender(<CommandPalette {...props} actions={[command]} {...answer(["n.901"], false)} />);
+      expect(selected()).toBe("Zebra");
+      press("Enter");
+      await Promise.resolve();
+      expect(JSON.stringify(went.mock.calls)).toContain("/plugins/acme.notes/notes?link=n.901");
+    });
+
+    it.each([["ArrowDown"], ["End"], ["n", { ctrlKey: true }], ["j", { ctrlKey: true }]])(
+      "keeps the row chosen with %s when an answer comes",
+      (key, init = {}) => {
+        const actions = [action({ id: "a", title: "Zebra one" }), action({ id: "b", title: "Zebra two" })];
+        const { rerender } = open(actions);
+        type("zebra");
+        expect(selected()).toBe("Zebra one");
+        press(key, init);
+        expect(selected()).toBe("Zebra two");
+        rerender(<CommandPalette open onClose={() => {}} actions={actions} {...answer(["n.1"], false)} />);
+        expect(selected()).toBe("Zebra two");
+        type("zebra ");
+        expect(selected()).toBe("Zebra");
+      },
+    );
   });
 
   describe("category tabs", () => {

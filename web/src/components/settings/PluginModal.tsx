@@ -114,6 +114,11 @@ export function CapabilityList({
           your Speech server; the plugin gets the text.
         </p>
       )}
+      {capabilities.includes("search.provide") && (
+        <p className="mt-1 text-meta text-text-secondary">
+          search.provide: it gets what you type in the search (Ctrl+K), and its results show there.
+        </p>
+      )}
     </ModalSection>
   );
 }

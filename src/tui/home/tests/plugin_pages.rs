@@ -83,6 +83,15 @@ fn a_row_opens_in_the_browser_or_leads_to_the_approval() {
     let opened = recorded_opens(|| env.view.open_plugin_page_in_browser());
     let url = "http://127.0.0.1:8080/plugins/acme.desks/desks?token=secret";
     assert_eq!(opened, [url]);
+    // A search result of a page without a terminal view.
+    let page = crate::tui::dialogs::SearchPage {
+        plugin_id: "acme.notes".into(),
+        id: "notes".into(),
+        title: "Notes".into(),
+    };
+    let opened = recorded_opens(|| env.view.open_page_link(&page, "n.1"));
+    let url = "http://127.0.0.1:8080/plugins/acme.notes/notes?token=secret&link=n.1";
+    assert_eq!(opened, [url]);
     select_row(&mut env, "Board");
     env.view.handle_key(key(KeyCode::Enter), None);
     assert!(env.view.plugin_manager_dialog.is_some());
@@ -405,7 +414,8 @@ async fn restart_and_a_click_ask_for_no_more_than_they_may() {
     let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let open = axum::routing::post(
         |axum::Json(body): axum::Json<PluginPageTerminalBody>| async move {
-            sent.send((body.restart, body.only_if_running)).unwrap();
+            let request = (body.restart, body.only_if_running, body.link);
+            sent.send(request).unwrap();
         },
     );
     let app = axum::Router::new().route("/api/plugins/{id}/pages/{page}/terminal", open);
@@ -422,12 +432,12 @@ async fn restart_and_a_click_ask_for_no_more_than_they_may() {
     assert!(env.view.confirm_dialog.is_none());
     let wait = std::time::Duration::from_secs(10);
     let restart = tokio::time::timeout(wait, requests.recv()).await;
-    assert_eq!(restart.unwrap(), Some((false, false)));
+    assert_eq!(restart.unwrap(), Some((false, false, None)));
 
     env.view.cancel_native_attachment();
     assert!(env.view.activate_plugin_page(PageIntent::Focus));
     let click = tokio::time::timeout(wait, requests.recv()).await;
-    assert_eq!(click.unwrap(), Some((false, true)));
+    assert_eq!(click.unwrap(), Some((false, true, None)));
 
     // Opening the row while the click's answer is out waits for it, then may start the program.
     assert!(env.view.activate_plugin_page(PageIntent::Live));
@@ -440,7 +450,17 @@ async fn restart_and_a_click_ask_for_no_more_than_they_may() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     });
-    assert_eq!(opened.await.unwrap(), (false, false));
+    assert_eq!(opened.await.unwrap(), (false, false, None));
+
+    // A search result of the same page asks again, with where to go.
+    let page = crate::tui::dialogs::SearchPage {
+        plugin_id: "acme.desks".into(),
+        id: "desks".into(),
+        title: "Desks".into(),
+    };
+    env.view.open_page_link(&page, "a.1");
+    let linked = tokio::time::timeout(wait, requests.recv()).await;
+    assert_eq!(linked.unwrap(), Some((false, false, Some("a.1".into()))));
     server.abort();
 }
 

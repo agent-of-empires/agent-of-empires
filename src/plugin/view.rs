@@ -50,6 +50,8 @@ pub struct PluginPageView {
     pub capabilities: Vec<String>,
     /// The page opted in to receive the `?link=` value of its dashboard URL.
     pub deep_link: bool,
+    /// The page's plugin answers the command palette's search.
+    pub search: bool,
     /// `"header"` or `"sidebar"`: where the desktop dashboard lists the page.
     pub placement: &'static str,
     /// The page opted in to showing the session it opens in a split pane.
@@ -112,7 +114,7 @@ impl LoadedPlugin {
 
     /// A `bool` setting's value in the global config, the only layer plugin settings share across
     /// profiles and projects; unset falls back to the declared default, then to off.
-    fn bool_setting(&self, config: &Config, key: &str) -> bool {
+    pub(super) fn bool_setting(&self, config: &Config, key: &str) -> bool {
         config
             .plugins
             .get(self.id())
@@ -141,6 +143,7 @@ impl LoadedPlugin {
                 url: page_url(self.id(), &u.id),
                 capabilities: self.capability_ids(),
                 deep_link: u.deep_link,
+                search: u.search.is_some(),
                 placement: u.placement.unwrap_or_default().as_str(),
                 split_view: u.split_view,
                 // The page is served with them only while its file matches the revision.
@@ -153,6 +156,12 @@ impl LoadedPlugin {
                     .page_revision(&page_url(self.id(), &u.id))
                     .map(str::to_string),
             })
+    }
+
+    /// The `bool` setting that shows the page `page_id`, if it depends on one.
+    pub(super) fn page_setting(&self, page_id: &str) -> Option<&str> {
+        let mut pages = self.manifest.ui.iter().filter(|u| u.slot == UiSlot::Page);
+        pages.find(|u| u.id == page_id)?.visible_when.as_deref()
     }
 
     fn hides(&self, ui: &UiContribution, config: &Config) -> bool {

@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use aoe_plugin_api::UiSlot;
 
 use super::launch::{LaunchResolver, OsLaunchResolver};
-use super::registry::PluginRegistry;
+use super::registry::{LoadedPlugin, PluginRegistry};
 use super::ui_state::{TerminalPage, TerminalPageState};
 use crate::session::environment::shell_escape;
 use crate::session::Config;
@@ -78,6 +78,23 @@ fn session_name(prefix: &str, plugin_id: &str, page_id: &str) -> String {
     )
 }
 
+/// The active plugin of a page with a terminal view, and the view's command.
+pub fn find<'a>(
+    registry: &'a PluginRegistry,
+    plugin_id: &str,
+    page_id: &str,
+) -> Result<(&'a LoadedPlugin, &'a [String]), OpenError> {
+    let plugin = registry.get(plugin_id).ok_or(OpenError::Unknown)?;
+    let command = plugin
+        .manifest
+        .page_terminal(page_id)
+        .ok_or(OpenError::Unknown)?;
+    if !plugin.active() {
+        return Err(OpenError::Inactive);
+    }
+    Ok((plugin, command))
+}
+
 /// The page's tmux session, whether this call started it, and its input pane, read before another
 /// open can replace it. A view that ended starts again, and with `restart` so does a running one;
 /// with `only_if_running` nothing starts.
@@ -90,14 +107,7 @@ pub fn open(
 ) -> Result<Opened, OpenError> {
     let mut may_run = lock();
     let (config, registry) = plugins_on_disk()?;
-    let plugin = registry.get(plugin_id).ok_or(OpenError::Unknown)?;
-    let command = plugin
-        .manifest
-        .page_terminal(page_id)
-        .ok_or(OpenError::Unknown)?;
-    if !plugin.active() {
-        return Err(OpenError::Inactive);
-    }
+    let (plugin, command) = find(&registry, plugin_id, page_id)?;
     super::install::check_recovery_evidence()
         .context("plugin terminal view fenced pending manual recovery")?;
     let name = session_name(&name_prefix()?, plugin_id, page_id);

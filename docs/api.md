@@ -547,17 +547,24 @@ manifest. A completed command returns `200 OK` with `stdout`, `stderr` and
 for limits and context. Read-only allows discovery but not invocation.
 CityHall mode refuses both. No elevation is required.
 
-## Plugin terminal views
+## Plugin pages
 
 `POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
 of a plugin's page. The body is `{}` or `{"size": {"cols": 120, "rows": 40}}`; the answer is
 `{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. With
 `"only_if_running": true` it starts nothing and answers 409 `session_not_running` when the program has
 ended; `/ensure`, `/terminal`, `/container-terminal` and `/tools/ensure` of a session take the same
-field. Errors, as
-`AoE-Error-Code` too: 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
+field. `"link"` is what the page should show; its plugin hears of it just before the view opens. Errors, as
+`AoE-Error-Code` too: 400 `invalid_link`, 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
 socket, 403 `read_only` and `cityhall_mode`, 404 `plugin_terminal_not_found`, 409 `plugin_inactive` when the
-plugin is off or not approved, and 500 `terminal_failed`.
+plugin is off or not approved, and 500 `terminal_failed`, also when the plugin's worker can't hear of the `link`.
+
+`GET /api/plugins/{id}/pages/{page_id}/search?q=&limit=` asks the page's plugin what it finds for `q`,
+and answers `{ total, direct, results }` as in
+[Search in the command palette](plugin-api.md#search-in-the-command-palette). A `q` of
+fewer than two characters finds nothing, and so does a page that its setting hides, or whose setting can't
+be read. Without a running worker the answer is 503, so always with `--read-only`, where no plugin runs. In
+CityHall mode it is 403.
 
 ## Plugin lifecycle
 

@@ -551,6 +551,8 @@ const PAGE_TERMINAL_API_VERSION: u32 = 61;
 const PAGE_FILES_API_VERSION: u32 = 63;
 /// The first schema with `web_images` on a page.
 const PAGE_WEB_IMAGES_API_VERSION: u32 = 64;
+/// The first schema with `search` on a page.
+const PAGE_SEARCH_API_VERSION: u32 = 75;
 
 const SCREENSHOT_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
@@ -689,6 +691,10 @@ pub struct UiContribution {
     /// `page` only: the dashboard hands the page the `?link=` value of its URL.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deep_link: bool,
+    /// `page` only: the provider call that answers what the user types in the command palette. Its results open the
+    /// page with their deep-link value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
     /// `page` only: where the dashboard lists the page, and how the open page is framed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<PagePlacement>,
@@ -2703,6 +2709,13 @@ impl PluginManifest {
             .any(|u| u.slot == UiSlot::Page && u.id == id && u.deep_link)
     }
 
+    /// The provider call that answers a search for page `id`.
+    pub fn page_search(&self, id: &str) -> Option<&ProviderCall> {
+        let page = |u: &&UiContribution| u.slot == UiSlot::Page && u.id == id;
+        let name = self.ui.iter().find(page)?.search.as_deref()?;
+        self.provider_calls.iter().find(|call| call.name == name)
+    }
+
     /// Whether pane `id` is lazy: the host asks the worker for its content when it is opened.
     pub fn pane_lazy(&self, id: &str) -> bool {
         self.ui
@@ -3913,7 +3926,7 @@ impl PluginManifest {
                 "the speech.input capability requires api_version >= 74".into(),
             );
         }
-        for cap in ["suggestions.read", "suggestions.write"] {
+        for cap in ["suggestions.read", "suggestions.write", "search.provide"] {
             if self.capabilities.iter().any(|c| c.as_str() == cap) {
                 check(
                     self.api_version >= 75,
@@ -3948,12 +3961,13 @@ impl PluginManifest {
                         && u.files.is_none()
                         && !u.web_images
                         && !u.deep_link
+                        && u.search.is_none()
                         && u.placement.is_none()
                         && !u.split_view
                         && u.visible_when.is_none()
                         && u.terminal.is_empty(),
                     format!(
-                        "ui[{i}]: title, icon, entry, files, web_images, deep_link, placement, split_view, visible_when and terminal are only valid on a page slot"
+                        "ui[{i}]: title, icon, entry, files, web_images, deep_link, search, placement, split_view, visible_when and terminal are only valid on a page slot"
                     ),
                 );
                 continue;
@@ -3976,6 +3990,28 @@ impl PluginManifest {
                 !u.web_images || self.api_version >= PAGE_WEB_IMAGES_API_VERSION,
                 format!("ui[{i}].web_images requires api_version >= {PAGE_WEB_IMAGES_API_VERSION}"),
             );
+            if let Some(call) = &u.search {
+                check(
+                    self.api_version >= PAGE_SEARCH_API_VERSION,
+                    format!("ui[{i}].search requires api_version >= {PAGE_SEARCH_API_VERSION}"),
+                );
+                check(
+                    self.capabilities
+                        .iter()
+                        .any(|c| c.as_str() == "search.provide"),
+                    format!("ui[{i}].search requires the search.provide capability"),
+                );
+                check(
+                    u.deep_link,
+                    format!("ui[{i}].search requires deep_link = true, which opens its results"),
+                );
+                check(
+                    self.provider_calls.iter().any(|c| &c.name == call),
+                    format!(
+                        "ui[{i}].search {call:?} must name one of this plugin's provider_calls"
+                    ),
+                );
+            }
             if let Some(folder) = &u.files {
                 check(
                     self.api_version >= PAGE_FILES_API_VERSION,
@@ -4526,6 +4562,45 @@ mod tests {
                 "page fields on another slot",
                 format!("{HEAD}16\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nentry = \"x.html\"\n"),
                 "only valid on a page slot",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn page_search_needs_its_permission_a_deep_link_and_a_declared_call() {
+        let page = |version: u32, capabilities: &str, extra: &str| {
+            format!(
+                "{HEAD}{version}\ncapabilities = [\"runtime.worker\"{capabilities}]\n\n\
+                 [runtime]\nkind = \"command\"\ncommand = [\"bin/w\"]\n\n\
+                 [[provider_calls]]\nname = \"notes.find\"\n\n\
+                 [[ui]]\nslot = \"page\"\nid = \"b\"\ntitle = \"B\"\nentry = \"x.html\"\n{extra}"
+            )
+        };
+        let grant = ", \"search.provide\"";
+        let linked = "deep_link = true\nsearch = \"notes.find\"\n";
+        let m = PluginManifest::from_toml_str(&page(75, grant, linked)).expect("parses");
+        assert_eq!(m.page_search("b").unwrap().name, "notes.find");
+        assert!(m.page_search("other").is_none());
+        rejects(&[
+            (
+                "old version",
+                page(74, "", linked),
+                "requires api_version >= 75",
+            ),
+            (
+                "no permission",
+                page(75, "", linked),
+                "search.provide capability",
+            ),
+            (
+                "no deep link",
+                page(75, grant, "search = \"notes.find\"\n"),
+                "requires deep_link",
+            ),
+            (
+                "unknown call",
+                page(75, grant, "deep_link = true\nsearch = \"x\"\n"),
+                "must name one of",
             ),
         ]);
     }

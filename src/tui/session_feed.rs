@@ -2197,6 +2197,37 @@ impl SessionFeed {
         Ok(NativePreparation { lease, result })
     }
 
+    /// Asks the Daemon what each of `pages` finds for `query`. Every page sends its index in
+    /// `pages` and its answer, or `None` when it gave none.
+    pub(crate) fn search_plugin_pages(
+        &self,
+        pages: &[crate::tui::dialogs::SearchPage],
+        query: &str,
+    ) -> std::sync::mpsc::Receiver<(usize, Option<crate::daemon::PluginSearchResults>)> {
+        let (sender, answers) = std::sync::mpsc::channel();
+        let control = self.quit_control.borrow();
+        let Some(client) = control.as_ref().map(|control| control.client.clone()) else {
+            return answers;
+        };
+        for (index, page) in pages.iter().cloned().enumerate() {
+            let (client, sender, query) = (client.clone(), sender.clone(), query.to_owned());
+            tokio::spawn(crate::task_util::supervise(
+                "tui.plugin_search",
+                crate::task_util::PanicPolicy::Log,
+                async move {
+                    let found = client
+                        .search_plugin_page(&page.plugin_id, &page.id, &query)
+                        .await;
+                    if let Err(error) = &found {
+                        tracing::debug!(target: "tui.plugin_ui", plugin = %page.plugin_id, page = %page.id, %error, "plugin search failed");
+                    }
+                    let _ = sender.send((index, found.ok()));
+                },
+            ));
+        }
+        answers
+    }
+
     /// Start the program of a plugin page or the home terminal, or find the running one. It
     /// belongs to no session, so it doesn't wait in a session's queue.
     pub(crate) fn open_plugin_page(
@@ -2205,6 +2236,7 @@ impl SessionFeed {
         size: Option<(u16, u16)>,
         restart: bool,
         only_if_running: bool,
+        link: Option<String>,
     ) -> anyhow::Result<NativePreparation> {
         let generation = self.native_grant.load(Ordering::SeqCst);
         anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
@@ -2242,6 +2274,7 @@ impl SessionFeed {
                         size,
                         restart,
                         only_if_running,
+                        link,
                     };
                     let view = client
                         .open_plugin_page_terminal(&page.plugin_id, &page.id, &body)
