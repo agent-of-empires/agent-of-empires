@@ -281,14 +281,24 @@ pub(crate) async fn attach_project(
             } else {
                 (None, false)
             };
-            if removed {
-                const REMOVED: &str = "The session's sandbox container had already been removed; \
-                                       the next start creates a new one";
+            // With a container left, only the recorded one is known to be lost.
+            let lost = if removed {
+                Some(
+                    "The session's sandbox container had already been removed; the next start \
+                     creates a new one"
+                        .to_owned(),
+                )
+            } else {
+                error
+                    .downcast_ref::<crate::session::attach_project::PinnedContainerRemoved>()
+                    .map(ToString::to_string)
+            };
+            if let Some(lost) = lost {
                 // A client that is not strict shows only the outermost context.
                 let context = if strict {
-                    REMOVED.to_owned()
+                    lost
                 } else {
-                    format!("{error}. {REMOVED}")
+                    format!("{error}. {lost}")
                 };
                 error = error.context(context);
             }

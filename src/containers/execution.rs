@@ -364,20 +364,20 @@ impl RuntimeExecutionSnapshot {
     /// `false` when there is no such container.
     fn stop(&self, id: &str, deadline: Option<std::time::Instant>) -> anyhow::Result<bool> {
         let runtime = self.runtime();
-        let left = |limit: std::time::Duration| {
-            deadline.map_or(limit, |deadline| {
-                limit.min(deadline.saturating_duration_since(std::time::Instant::now()))
-            })
+        // Absolute, so that preparing a command cannot start it after `deadline`.
+        let until = |limit: std::time::Duration| {
+            let own = std::time::Instant::now() + limit;
+            deadline.map_or(own, |deadline| own.min(deadline))
         };
         let mut answered = None;
         let mut args = super::runtime_base::stop_args_for(id, |args, timeout| {
             let timeout = match answered {
-                None if deadline.is_some() => left(RECORDED_PROBE_LIMIT),
-                _ => left(timeout),
+                None if deadline.is_some() => RECORDED_PROBE_LIMIT,
+                _ => timeout,
             };
             let output = runtime
                 .base
-                .probe_output_with_timeout(&mut self.command(args), timeout);
+                .probe_output_until(&mut self.command(args), until(timeout));
             answered.get_or_insert(output.is_ok());
             output.ok()
         });
@@ -388,10 +388,10 @@ impl RuntimeExecutionSnapshot {
         if deadline.is_some() && !args.iter().any(|arg| arg == "-t") {
             args.splice(1..1, ["-t", RECORDED_STOP_GRACE].map(str::to_owned));
         }
-        let limit = left(runtime.base.probe_limit);
+        let until = until(runtime.base.probe_limit);
         let output = runtime
             .base
-            .probe_output_with_timeout(&mut self.command(&args), limit)?;
+            .probe_output_until(&mut self.command(&args), until)?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::ensure!(
             output.status.success() || runtime.base.is_not_found(&stderr),

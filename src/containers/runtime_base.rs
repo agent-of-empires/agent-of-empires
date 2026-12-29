@@ -457,6 +457,17 @@ impl RuntimeBase {
         self.probe_result(crate::process::run_with_timeout(cmd, timeout), timeout)
     }
 
+    /// [`Self::probe_output_with_timeout`] that starts nothing once `deadline` has passed.
+    pub(crate) fn probe_output_until(
+        &self,
+        cmd: &mut Command,
+        deadline: std::time::Instant,
+    ) -> Result<std::process::Output> {
+        cmd.stdin(Stdio::null());
+        let limit = deadline.saturating_duration_since(std::time::Instant::now());
+        self.probe_result(crate::process::run_until_deadline(cmd, deadline), limit)
+    }
+
     /// [`Self::probe_output`] that kills the command's process group once `cancel` fires.
     pub(crate) fn probe_output_until_cancelled(
         &self,

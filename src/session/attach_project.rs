@@ -1835,6 +1835,14 @@ pub struct AttachReplanRefused;
 #[error("the session's worktree could not be moved")]
 pub struct AttachMoveFailed;
 
+/// The failed attach had already deleted the container the session recorded, on this runtime.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "AoE had already removed this session's sandbox container on {0}, with the files the \
+     session wrote outside its mounted folders"
+)]
+pub struct PinnedContainerRemoved(String);
+
 fn rollback_error(error: anyhow::Error, warnings: Vec<String>, confirm: bool) -> anyhow::Error {
     if !warnings.is_empty() {
         error.context(AttachRollbackIncomplete(warnings.join("; ")))
@@ -2368,6 +2376,8 @@ fn set_aside_sandbox_container(
     let mut container = crate::containers::DockerContainer::from_session_id(session_id);
     // First, so a failure there leaves nothing to put back here.
     let elsewhere = super::worktree_edit::pinned_elsewhere(instance.sandbox_pin.as_ref());
+    // Where the recorded container was deleted from, for a failure after that.
+    let mut removed_from = None;
     if let Some(pin) = &elsewhere {
         let route = &pin.runtime;
         route.exists_under_any_name(&container.name)?;
@@ -2377,36 +2387,45 @@ fn set_aside_sandbox_container(
         )?;
         if route.release_stopped_slot(&container.name, &pin.container_id, true, remove)? {
             super::worktree_edit::forget_deleted_pin(storage, session_id, &pin.container_id);
+            removed_from = Some(route.place());
         }
     }
-    if container.is_running()? {
-        container.stop()?;
-    }
-    let set_aside = container.set_aside_for_new_mounts(remove);
-    if let (true, None, Some(pin)) = (remove, &elsewhere, &instance.sandbox_pin) {
-        if set_aside.is_ok() || super::worktree_edit::confirmed_gone(&container, &pin.container_id)
-        {
-            super::worktree_edit::forget_deleted_pin(storage, session_id, &pin.container_id);
+    let set_aside = (|| -> Result<bool> {
+        if container.is_running()? {
+            container.stop()?;
         }
-    }
-    let set_aside = set_aside?;
-    let id = session_id.to_string();
-    let cleared = storage.update(|instances, _groups| {
-        if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-            if let Some(sandbox) = inst.sandbox_info.as_mut() {
-                sandbox.container_id = None;
-                sandbox.container_workdir = None;
+        let set_aside = container.set_aside_for_new_mounts(remove);
+        if let (true, None, Some(pin)) = (remove, &elsewhere, &instance.sandbox_pin) {
+            if set_aside.is_ok()
+                || super::worktree_edit::confirmed_gone(&container, &pin.container_id)
+            {
+                super::worktree_edit::forget_deleted_pin(storage, session_id, &pin.container_id);
+                removed_from = Some(pin.runtime.place());
             }
         }
-        Ok(())
-    });
-    if let Err(error) = cleared {
-        if set_aside {
-            container.restore_after_failed_change()?;
+        let set_aside = set_aside?;
+        let id = session_id.to_string();
+        let cleared = storage.update(|instances, _groups| {
+            if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+                if let Some(sandbox) = inst.sandbox_info.as_mut() {
+                    sandbox.container_id = None;
+                    sandbox.container_workdir = None;
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = cleared {
+            if set_aside {
+                container.restore_after_failed_change()?;
+            }
+            return Err(error.context("could not record that the sandbox container is outdated"));
         }
-        return Err(error.context("could not record that the sandbox container is outdated"));
-    }
-    Ok(set_aside)
+        Ok(set_aside)
+    })();
+    set_aside.map_err(|error| match removed_from {
+        Some(place) => error.context(PinnedContainerRemoved(place)),
+        None => error,
+    })
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -2600,7 +2619,9 @@ mod tests {
             })
             .unwrap();
 
-        assert!(set_aside_sandbox_container(&storage, &row, true).is_err());
+        let error = set_aside_sandbox_container(&storage, &row, true).unwrap_err();
+        // The survivor must not hide what was lost.
+        assert!(error.is::<PinnedContainerRemoved>(), "{error:#}");
         assert!(container_file_names(&pinned).is_empty());
         assert_eq!(container_file_names(&containers), [name.as_str()]);
         assert_eq!(storage.load().unwrap()[0].sandbox_pin, None);
