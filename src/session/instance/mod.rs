@@ -935,6 +935,16 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_create_idempotency: Option<PluginCreateIdempotency>,
 
+    /// Set when the create that wrote this row failed and the rollback meant to
+    /// remove it did not complete, so the row is a leftover rather than a
+    /// Session. The replay of that failure lives only in the Daemon's memory
+    /// (`FAILURE_TTL`), so once it expires or a restart clears it, this mark is
+    /// what keeps a retry of the same `idempotency_key` — or of the same plugin
+    /// create — from reading the leftover as a successful create (#8418).
+    /// Additive: absent in older rows, no migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_failed_at: Option<Timestamp>,
+
     /// Suggestion this session was started from. Additive: absent in older
     /// rows, so no migration is needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]

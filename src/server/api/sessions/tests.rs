@@ -12387,6 +12387,95 @@ async fn a_retry_across_a_daemon_restart_never_reruns_a_failed_create() {
     assert_eq!(effects(), 2);
 }
 
+/// A create that fails while its rollback cannot complete leaves its row behind. The
+/// failure replay that answers the retry lives only in memory, so after a restart (or
+/// `FAILURE_TTL`) the leftover row is the only evidence left — and the retry must not read
+/// it as a successful create (#8418).
+#[tokio::test]
+#[serial_test::serial]
+async fn a_leftover_row_from_an_incomplete_rollback_is_never_replayed_as_a_success() {
+    use crate::server::test_support as support;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .expect("acknowledge the agent hook paths");
+    let app_dir = crate::session::get_app_dir().expect("isolated app dir");
+    crate::session::purge_owners::initialize(&app_dir).unwrap();
+    crate::tmux::tool_retirement::initialize(&app_dir).unwrap();
+    let runs = tempfile::tempdir().unwrap();
+    let side_effects = runs.path().join("hook-runs");
+    let hook = format!("echo run >> '{}'; exit 4", side_effects.display());
+    let project = project_with_on_create_hooks(&[hook.as_str()]);
+    support::seed_instances_on_disk_for_test("test", Vec::new());
+    let (launcher, _) = support::counting_failing_launcher();
+    let before = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+    support::refresh_canonical_metadata_for_test(&before).await;
+    let review = reviewed_creation_trust("test", project.path());
+    let body = serde_json::json!({
+        "title": "incomplete-rollback", "path": project.path(), "tool": "claude",
+        "view": "structured", "profile": "test", "trust_hooks": true,
+        "trust_review": review, "idempotency_key": "incomplete-rollback",
+    });
+    let hook_runs = || {
+        std::fs::read_to_string(&side_effects)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let stored = || {
+        crate::session::Storage::new_unwatched("test")
+            .unwrap()
+            .load()
+            .unwrap()
+    };
+
+    // The rollback of a failed create reads the pending-purge journal, so an unreadable
+    // one leaves the row it should have removed behind, in `Error`.
+    std::fs::write(
+        app_dir.join(crate::session::purge_owners::FILE_NAME),
+        "not a journal",
+    )
+    .unwrap();
+    let (failed, error) = post_create(&before, body.clone()).await;
+    assert_eq!(failed, axum::http::StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"], "hook_failed", "{error}");
+    assert_eq!(hook_runs(), 1);
+    let leftover = stored();
+    assert_eq!(
+        leftover.len(),
+        1,
+        "the incomplete rollback must leave its row behind: {leftover:?}"
+    );
+    assert_eq!(
+        leftover[0].idempotency_key.as_deref(),
+        Some("incomplete-rollback")
+    );
+    assert_eq!(
+        leftover[0].status,
+        crate::session::Status::Error,
+        "the refused rollback leaves the row in Error"
+    );
+
+    // A restart empties the replay map; the leftover is all the retry can see.
+    let (launcher, _) = support::counting_failing_launcher();
+    let after = support::build_test_app_state_with_launcher(stored(), launcher);
+    support::refresh_canonical_metadata_for_test(&after).await;
+    assert_ne!(
+        after.create_progress.boot_id(),
+        before.create_progress.boot_id()
+    );
+    let (retried, refused) = post_create(&after, body).await;
+    assert_eq!(
+        retried,
+        axum::http::StatusCode::CONFLICT,
+        "the leftover must not read as a successful create: {refused}"
+    );
+    assert_eq!(refused["error"], "create_outcome_unknown", "{refused}");
+    assert_eq!(hook_runs(), 1, "the retry must not run the create again");
+}
+
 /// A refusal the caller corrects and resends **under the same idempotency key**
 /// must never reach the replay map. `create_failure` returning `None` is what
 /// keeps such a key live; a recorded failure instead short-circuits every later

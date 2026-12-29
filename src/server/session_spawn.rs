@@ -692,6 +692,11 @@ pub(crate) async fn spawn_structured_session(
         let _namespace = runtime.block_on(worker_state.profile_namespace.read());
         let _submission = runtime.block_on(worker_state.session_service.prompt_submission(&instance.id));
         let _guard = lock.blocking_lock();
+        // Marked before the purge, so a rollback that fails, or cannot even claim
+        // ownership, leaves a row a same-key retry refuses instead of reporting as a
+        // successful create once the in-memory failure replay is gone (#8418). A purge
+        // that removes the row takes the mark with it.
+        mark_create_failed(&native, &instance.id);
         let request = DeletionRequest {
             session_id: instance.id.clone(),
             delete_worktree: created_worktree.as_ref().is_some_and(|worktree| worktree.checkout_created)
@@ -1252,6 +1257,26 @@ pub(crate) async fn spawn_structured_session(
         }
         Ok(Err(e)) => Err(e),
         Err(e) => Err(anyhow::Error::new(SessionBuildPanicked(e.to_string()))),
+    }
+}
+
+/// Records on the row that the create which wrote it failed, so the retry paths that
+/// answer a create with the same `idempotency_key` (`create_session_with`) or the same
+/// plugin create (`find_idempotent_match`) refuse the leftover instead of replaying it as
+/// a success (#8418). Best effort: the create's own error is what its caller sees.
+fn mark_create_failed(native: &super::session_store::NativeSessionStore, id: &str) {
+    use crate::session::SessionStore;
+    let store: &dyn SessionStore = native;
+    let now = crate::time::Timestamp::now();
+    let marked = store.update(|rows, _| {
+        if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
+            row.create_failed_at.get_or_insert(now);
+        }
+        Ok(())
+    });
+    if let Err(error) = marked {
+        tracing::warn!(target: "session.create", session = %id, %error,
+            "Failed to mark the row of a create whose rollback is starting");
     }
 }
 

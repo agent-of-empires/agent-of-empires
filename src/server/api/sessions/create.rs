@@ -1795,16 +1795,23 @@ pub(crate) async fn create_session_with(
                 (
                     inst.id.clone(),
                     inst.status == crate::session::Status::Creating,
+                    inst.create_failed_at.is_some(),
                 )
             })
         };
-        if let Some((id, unfinished)) = existing {
-            if unfinished {
+        if let Some((id, unfinished, abandoned)) = existing {
+            if unfinished || abandoned {
                 if let Some(failure) = state.create_progress.recent_failure(key) {
                     return create_failure_response(failure);
                 }
-                return crate::server::api::api_error_with_code_header(crate::daemon::ApiErrorCode::CreateOutcomeUnknown,
-                    "The prior creation is not finalized. Check its outcome before launching it again.");
+                return crate::server::api::api_error_with_code_header(
+                    crate::daemon::ApiErrorCode::CreateOutcomeUnknown,
+                    if abandoned {
+                        "The prior creation failed and left a Session it could not remove, so this is not a successful create. Check that Session before creating again."
+                    } else {
+                        "The prior creation is not finalized. Check its outcome before launching it again."
+                    },
+                );
             }
             return created_session_response(&state, &id, Vec::new(), StatusCode::OK).await;
         }
