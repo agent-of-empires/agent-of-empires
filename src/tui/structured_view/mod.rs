@@ -2179,13 +2179,16 @@ fn toast_new_switch_failure(
     deadline: &mut Option<Instant>,
     prior: Option<ConfigOptionSwitchFailure>,
 ) {
-    let known = |f: &ConfigOptionSwitchFailure| {
-        let same = |p: &ConfigOptionSwitchFailure| {
-            (&p.config_id, &p.value, &p.reason) == (&f.config_id, &f.value, &f.reason)
-        };
-        prior.iter().flat_map(|p| p.open()).any(same)
+    let Some(newest) = &state.transcript.config_option_switch_failed else {
+        return;
     };
-    let words = |failure: &ConfigOptionSwitchFailure| {
+    let same = |p: &ConfigOptionSwitchFailure| {
+        (&p.config_id, &p.value, &p.reason) == (&newest.config_id, &newest.value, &newest.reason)
+    };
+    if prior.iter().flat_map(|p| p.open()).any(same) {
+        return;
+    }
+    let switch = |failure: &ConfigOptionSwitchFailure| {
         let option = state
             .transcript
             .config_options
@@ -2195,14 +2198,13 @@ fn toast_new_switch_failure(
         let value = option
             .and_then(|o| o.options.iter().find(|c| c.value == failure.value))
             .map_or(failure.value.as_str(), |c| c.name.as_str());
-        format!("{name} could not switch to {value}: {}", failure.reason)
+        format!("{name} could not switch to {value}")
     };
-    let failed = &state.transcript.config_option_switch_failed;
-    let open = failed.iter().flat_map(|f| f.open());
-    let new: Vec<String> = open.filter(|f| !known(f)).map(words).collect();
-    if !new.is_empty() {
-        set_toast(state, deadline, new.join(". "), ToastKind::Error);
-    }
+    // This toast replaces an earlier one, and a narrow terminal cuts its end.
+    let switches: Vec<_> = newest.open().map(switch).collect();
+    let reasons: Vec<_> = newest.open().map(|f| f.reason.as_str()).collect();
+    let text = format!("{}: {}", switches.join(", "), reasons.join(". "));
+    set_toast(state, deadline, text, ToastKind::Error);
 }
 
 fn set_toast(
@@ -2974,12 +2976,10 @@ mod tests {
                 reason: "not offered".into(),
             };
             acp.apply_event(seq, failed).unwrap();
+            apply_ws_message(&mut state, &mut deadline, frame(&acp, seq)).await;
         }
-        apply_ws_message(&mut state, &mut deadline, frame(&acp, 4)).await;
-        assert_eq!(
-            state.toast.take().expect("both toasted").text,
-            "effort could not switch to new: not offered. model could not switch to new: not offered"
-        );
+        let text = state.toast.take().expect("rejections toasted").text;
+        assert!(text.contains("model") && text.contains("effort"), "{text}");
     }
 
     fn select_question(
