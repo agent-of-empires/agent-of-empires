@@ -144,6 +144,7 @@ test.describe("Sidebar project pin/unpin", () => {
   test("Escape closes the project row menu", async ({ page }) => {
     await mockApis(page, [], [{ name: "repo-b", path: "/tmp/repo-b", scope: "global", pinned: false }]);
     await page.goto("/");
+    await page.getByTestId("sidebar-projects-toggle").click();
     await page.getByTestId("sidebar-project-row").filter({ hasText: "repo-b" }).click({ button: "right" });
     const menu = page.getByTestId("sidebar-project-context-menu");
     await expect(menu).toBeVisible();
@@ -155,6 +156,7 @@ test.describe("Sidebar project pin/unpin", () => {
     await mockApis(page, [], [{ name: "repo-b", path: "/tmp/repo-b", scope: "global", pinned: false }]);
     await page.goto("/");
     await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+    await page.getByTestId("sidebar-projects-toggle").click();
     await page.getByTestId("sidebar-project-row").filter({ hasText: "repo-b" }).click({ button: "right" });
     const menu = page.getByTestId("sidebar-project-context-menu");
     await page.getByTestId("sidebar-project-context-menu-edit").focus();

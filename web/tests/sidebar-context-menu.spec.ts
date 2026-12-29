@@ -685,3 +685,38 @@ test("Escape closes the menu of a file row before the open file", async ({ page 
   await page.keyboard.press("Escape");
   await expect(file).toBeHidden();
 });
+
+test("A file menu and a sidebar menu replace each other, so one Escape closes what is open", async ({ page }) => {
+  await setupDiffSession(page, {
+    files: diffFilesResponse([{ path: "src/example.ts" }, { path: "src/other.ts" }]),
+    contents: diffFileResponse({ path: "src/example.ts" }, "const before = 1;\n", "const after = 2;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const file = page.getByText("const after = 2;").first();
+  await expect(file).toBeVisible({ timeout: 15000 });
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+
+  const other = page.getByText("other.ts").first();
+  const fileMenu = page.getByRole("menuitem", { name: "Copy relative path" });
+  const headerButton = page.locator("[data-testid='sidebar-group-header'] button").first();
+  for (const [opener, sidebarMenu] of [
+    [rows(page).first(), menu(page)],
+    [headerButton, page.locator(GROUP_MENU)],
+  ] as const) {
+    await other.click({ button: "right" });
+    await expect(fileMenu).toBeVisible();
+    // The key is handled on keydown, so no contextmenu event reaches the file menu.
+    await opener.focus();
+    await page.keyboard.press("Shift+F10");
+    await expect(sidebarMenu).toBeVisible();
+    await expect(fileMenu).toBeHidden();
+
+    await other.click({ button: "right" });
+    await expect(fileMenu).toBeVisible();
+    await expect(sidebarMenu).toBeHidden();
+    await page.keyboard.press("Escape");
+    await expect(fileMenu).toBeHidden();
+    await expect(file).toBeVisible();
+  }
+});
