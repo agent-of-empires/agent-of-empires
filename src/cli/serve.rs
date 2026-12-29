@@ -671,9 +671,46 @@ pub fn pid_file_path() -> Result<PathBuf> {
 
 pub struct ServeStartup {
     lock: ServeLock,
+    /// `None` for the TUI, which `--stop` must not end. Before the lock, so that dropping this
+    /// removes the report while no other start can write its own.
+    starting: Option<Starting>,
     transaction: crate::daemon::lifecycle::Transaction,
     /// Accepted at the hooks prompt, written once migrations have run.
     approve_hooks: bool,
+}
+
+/// Lets `--stop` find and end this start while it holds the lifecycle lock.
+struct Starting {
+    progress: crate::daemon::lifecycle::StartupProgress,
+    /// `None` for a launcher: it leaves the Daemon to a child, so a signal can just kill it.
+    signals: Option<(crate::server::Termination, tokio::task::JoinHandle<()>)>,
+}
+
+fn exit_on_signal(
+    termination: &crate::server::Termination,
+    code: i32,
+) -> tokio::task::JoinHandle<()> {
+    let token = termination.token.clone();
+    tokio::spawn(async move {
+        token.cancelled().await;
+        std::process::exit(code);
+    })
+}
+
+impl Starting {
+    fn begin(args: &ServeArgs) -> Self {
+        let hosts = !detaches(args, crate::process::supervisor()).unwrap_or(false);
+        let signals = hosts.then(|| {
+            let termination = crate::server::watch_termination_signals();
+            // Success keeps launchd from starting the Daemon again. There is no serve state yet.
+            let exit = exit_on_signal(&termination, 0);
+            (termination, exit)
+        });
+        Self {
+            progress: crate::daemon::lifecycle::StartupProgress::begin(),
+            signals,
+        }
+    }
 }
 
 impl ServeStartup {
@@ -738,6 +775,7 @@ pub async fn lock_for_startup(
     if own_service(args).is_some() {
         record_service(args);
     }
+    let starting = announce.then(|| Starting::begin(args));
     let status = tokio::task::spawn_blocking(daemon_status).await?;
     if let DaemonStatus::Verified(pid) = status {
         if pid != std::process::id() && announce && args.requests_serve_settings() {
@@ -745,6 +783,11 @@ pub async fn lock_for_startup(
                 return Err(serve_settings_unsupported());
             }
             // The Daemon owns the replacement transaction; the request pins its Unix peer.
+            if let Some((termination, exit)) = starting.and_then(|starting| starting.signals) {
+                // This is no start anymore, so a signal must not look like success.
+                exit.abort();
+                exit_on_signal(&termination, 130);
+            }
             drop(transaction);
             let open_browser = args.opens_browser();
             apply_serve_settings(pid, ServeSettingsChange::take(args, profile), open_browser)
@@ -794,6 +837,7 @@ pub async fn lock_for_startup(
         lock,
         transaction,
         approve_hooks,
+        starting,
     }))
 }
 
@@ -1475,8 +1519,10 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     let ServeStartup {
         lock: serve_lock,
         transaction,
+        starting,
         ..
     } = startup;
+    let Starting { progress, signals } = starting.context("serve startup report missing")?;
 
     let auth_mode = validate_launch_args(profile, &args).await?;
     if args.remote {
@@ -1501,6 +1547,8 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     });
     if background {
         drop(serve_lock);
+        // The child reports its own start.
+        drop(progress);
         start_daemon(profile, &args, &transaction, true).await?;
         // The child owns the Daemon now; a text browser can block for as long as it runs.
         drop(transaction);
@@ -1510,13 +1558,15 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     let _serve_lock = serve_lock;
 
     let _lifetime = transaction.lifetime()?;
-    let termination = crate::server::watch_termination_signals();
-    // Before the bundle, which can take long: `--stop` only signals a start it can verify by PID.
+    let (termination, exit_without_state) = signals.context("serve signal handlers missing")?;
+    // From here an exit must clear the serve state. A signal in between stays in the token.
+    exit_without_state.abort();
+    let _ = exit_without_state.await;
     if let Ok(path) = pid_file_path() {
         publish_serve_pid(&path)?;
         tracing::debug!(target: "serve.lifecycle", path = %path.display(), pid = std::process::id(), "wrote pid file");
     }
-    let progress = crate::daemon::lifecycle::StartupProgress::begin();
+    progress.step();
     // The bundle and tmux can block, and nothing needs cleanup yet. Success keeps launchd from
     // starting the Daemon again.
     let exit_on_signal = tokio::spawn({
@@ -3512,16 +3562,13 @@ pub(crate) async fn stop_daemon() -> Result<()> {
     }
 }
 
-/// Stops a Daemon that is still starting, whose start holds the lifecycle lock.
+/// Stops a start that holds the lifecycle lock, be it the Daemon's or its launcher's. Its report is
+/// proof enough: `serve.pid` comes later, and a launcher can also be `aoe daemon start`.
 async fn stop_starting_daemon() -> Result<Option<u32>> {
     let Some((pid, process)) = crate::daemon::lifecycle::starting_process() else {
         return Ok(None);
     };
-    let ours = tokio::task::spawn_blocking(move || {
-        daemon_status() == DaemonStatus::Verified(pid) && !serve_launch_contradicts(pid)
-    })
-    .await?;
-    if !ours || process.exited()? {
+    if process.exited()? {
         return Ok(None);
     }
     // Twice, because the last startup steps finish before the normal shutdown runs.
@@ -5878,6 +5925,7 @@ mod tests {
             transaction: crate::daemon::lifecycle::Transaction::acquire().await?,
             lock: try_lock_serve()?.context("serve lock")?,
             approve_hooks: true,
+            starting: None,
         };
         tokio::task::spawn_blocking(move || startup.run_migrations(None)).await??;
         let state = crate::session::config::AppStateConfig::load()?;

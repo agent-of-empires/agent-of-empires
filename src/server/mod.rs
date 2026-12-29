@@ -101,7 +101,7 @@ pub(crate) use sleep_inhibit::{
     SLEEP_INHIBIT_SNAPSHOT_ENABLED, SLEEP_INHIBIT_SNAPSHOT_SLOT_PRESENT,
 };
 pub(crate) use startup::resolve_auth_mode;
-pub(crate) use startup::{start_server, watch_termination_signals, ServerConfig};
+pub(crate) use startup::{start_server, watch_termination_signals, ServerConfig, Termination};
 pub use state::{AppState, CleanupDefaultsCache};
 pub use token::TokenManager;
 pub(crate) use token::{generate_token, TOKEN_REUSE_MAX_AGE};

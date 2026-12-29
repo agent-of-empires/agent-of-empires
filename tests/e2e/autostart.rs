@@ -535,12 +535,12 @@ fn block_start(app: &std::path::Path) -> fs::File {
     identity
 }
 
-/// Waits for the second step, which follows the signal handlers.
+/// Waits for the third step, which follows the PID file and the bundle.
 #[cfg(target_os = "linux")]
 fn wait_for_blocked_start(app: &std::path::Path) {
     wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
         let progress = fs::read_to_string(app.join("daemon/startup.progress")).unwrap_or_default();
-        progress.ends_with(" 2").then_some(()).ok_or(progress)
+        progress.ends_with(" 3").then_some(()).ok_or(progress)
     });
 }
 
@@ -689,7 +689,55 @@ async fn a_stop_does_not_wait_for_an_unresponsive_tmux() {
         .expect("the stop waited for tmux");
 }
 
-/// The bundle is fetched before the server starts, so this start has only its PID file to be found by.
+/// Migrations and launch checks hold the lifecycle lock before the start has written its PID file.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[parallel]
+async fn a_stop_ends_a_start_that_still_migrates() {
+    let mut service = Supervised::new("autostart_migration_stop");
+    let home = service.h.home_path().to_path_buf();
+    let app = app_dir_in(&home);
+    let bin = service.h.install_path_command("docker");
+    stop(service.start_ready().await).await;
+    let script = "#!/bin/sh\n: > \"$HOME/docker-waiting\"\nexec sleep 60\n";
+    fs::write(bin.join("docker"), script).unwrap();
+
+    for foreground in [true, false] {
+        // Makes the start retry the import of agent logins from Docker volumes.
+        let attempts = app.join(".v002_volume_import_pending");
+        fs::write(&attempts, "1").unwrap();
+        let _ = fs::remove_file(home.join("docker-waiting"));
+        let args: &[_] = match foreground {
+            true => &["serve", "--foreground", "--core-only"],
+            false => &["daemon", "start"],
+        };
+        let mut daemon = match foreground {
+            true => service.start_with(args),
+            false => tokio::process::Command::from(service.h.cli_command(args))
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap(),
+        };
+        wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+            let waiting = home.join("docker-waiting").exists();
+            waiting.then_some(()).ok_or_else(|| "no migration".into())
+        });
+        assert!(!app.join("serve.pid").exists());
+        if foreground {
+            service.name_unit();
+            service.set_unit_state(daemon.id().unwrap(), "activating");
+        }
+        stop_blocked_start(&service.h);
+        let status = daemon.wait().await.unwrap();
+        assert_eq!(status.success(), foreground, "{status}");
+        let attempts = fs::read_to_string(&attempts).unwrap();
+        assert_eq!(attempts, "1", "the stop waited for the migration");
+        assert_eq!(home.join("unit-stopped").exists(), foreground);
+        let _ = fs::remove_file(home.join("unit-stopped"));
+    }
+}
+
+/// The bundle is fetched before the server starts, so this start is found by its startup report.
 /// It is also the first start of this service, which Clients must know about from then on.
 #[cfg(target_os = "linux")]
 #[tokio::test]
