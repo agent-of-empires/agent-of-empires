@@ -4214,6 +4214,61 @@ mod tests {
         assert!(stored().selected_claude_store_pin().is_some());
     }
 
+    /// A pick made during the launch would be lost by the restore, so it is refused.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_selector_pick_is_refused_while_an_agent_switch_launches() {
+        use crate::daemon::ApiErrorCode;
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, entered, release) = held_launcher();
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let mut rows = state.instances.read().await.clone();
+        rows[0].agent_model = Some("old-model".into());
+        rows[0].acp_mode_id = Some("plan".into());
+        state.instances.write().await.clone_from(&rows);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let picks = || {
+            let row =
+                crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+            (row.agent_model, row.acp_mode_id)
+        };
+
+        let switch = tokio::spawn(switch_to_codex(state.clone(), id.clone()));
+        within("target launch starts", entered.notified()).await;
+        let saved = picks();
+        let body = serde_json::json!({"config_id": "model", "value": "new-model"});
+        let option = super::super::acp_set_config_option(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(serde_json::from_value(body).unwrap())),
+        )
+        .await
+        .into_response();
+        let body = serde_json::json!({"mode_id": "default"});
+        let mode = super::super::acp_set_mode(
+            State(state),
+            Path(id),
+            Ok(Json(serde_json::from_value(body).unwrap())),
+        )
+        .await
+        .into_response();
+        for refused in [option, mode] {
+            let code = ApiErrorCode::from_headers(refused.status(), refused.headers(), false);
+            assert_eq!(
+                code,
+                Some(ApiErrorCode::SwitchInProgress),
+                "{}",
+                refused.status()
+            );
+        }
+        assert_eq!(picks(), saved);
+        release.notify_one();
+        within("switch returns", switch).await.unwrap();
+
+        assert_eq!(picks(), (Some("old-model".into()), Some("plan".into())));
+    }
+
     /// A stop advances the lifecycle generation, which must not block the restore.
     #[tokio::test]
     #[serial_test::serial]

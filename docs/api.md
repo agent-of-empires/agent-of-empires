@@ -1991,7 +1991,7 @@ between attempts. If the Session is only saving a prompt's receipt, the edit
 waits for that save first. If the Session stays busy, it returns `409` with
 `AoE-Error-Code: lifecycle_locked`; the edit changes nothing.
 
-While an agent switch of the Session runs, a `profile` change returns `409` with `AoE-Error-Code: switch_in_progress`. So do a group move that would take the Session to another Profile, a rename or delete of its Profile, and `PATCH /api/sessions/{id}/resume-target`.
+While an agent switch of the Session runs, a `profile` change returns `409` with `AoE-Error-Code: switch_in_progress`. So do a group move that would take the Session to another Profile, a rename or delete of its Profile, `PATCH /api/sessions/{id}/resume-target`, `POST /api/sessions/{id}/acp/config-option` and `POST /api/sessions/{id}/acp/mode`.
 
 When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
 
