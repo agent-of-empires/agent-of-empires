@@ -85,6 +85,17 @@ fn unix_transport_error(stage: &'static str, error: impl std::error::Error) -> D
     DaemonClientError::UnixTransport
 }
 
+/// Report the deadline the body stream stopped at, then keep the timeout signal.
+#[cfg(unix)]
+fn body_timeout(deadline: tokio::time::Instant) -> std::io::Error {
+    tracing::debug!(
+        target: "daemon.client",
+        ?deadline,
+        "daemon Unix body deadline passed"
+    );
+    std::io::Error::from(std::io::ErrorKind::TimedOut)
+}
+
 #[cfg(unix)]
 pub async fn connect_unix(
     path: &Path,
@@ -154,7 +165,7 @@ async fn execute_unix(
         let response = response.map(|body| {
             let chunks = futures_util::stream::try_unfold(body, move |mut body| async move {
                 if tokio::time::Instant::now() >= deadline {
-                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                    return Err(body_timeout(deadline));
                 }
                 let next_data = poll_fn(|cx| loop {
                     match ready!(Pin::new(&mut body).poll_frame(cx)) {
@@ -169,7 +180,7 @@ async fn execute_unix(
                 });
                 let data = tokio::time::timeout_at(deadline, next_data)
                     .await
-                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+                    .map_err(|_| body_timeout(deadline))?
                     .map_err(std::io::Error::other)?;
                 Ok(data.map(|data| (data, body)))
             });
