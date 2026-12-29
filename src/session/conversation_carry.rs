@@ -513,11 +513,11 @@ fn a_takeover_of_claude_hands_a_structured_row_back_to_its_store() {
     instance.source_profile = profile;
     instance.tool = "claude".into();
     instance.command = "claude".into();
+    instance.view = crate::session::View::Structured;
     let observed = instance
         .asserted_resume_binding(sid, Some(&source))
         .unwrap()
         .execution;
-    instance.view = crate::session::View::Structured;
     instance.acp_session_id = Some(sid.into());
     let agents = crate::acp::AgentRegistry::with_defaults();
     assert!(instance.record_observed_acp_store(&agents, sid, observed.as_ref()));
