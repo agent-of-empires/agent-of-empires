@@ -57,6 +57,18 @@ impl HomeView {
             self.flash_status("A session is already being created");
             return Err(Box::new(request));
         }
+        // Every create from the New session form passes here, whatever it was asked on the way.
+        if self
+            .new_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.launch_is_stale())
+        {
+            self.set_available_tools(self.available_tools.clone());
+            if let Some(dialog) = &mut self.new_dialog {
+                dialog.interrupt_submit();
+            }
+            return Err(Box::new(request));
+        }
         // The daemon owns the creation, so a disconnected runtime must refuse
         // before a placeholder claims a row that nothing will ever commit.
         if !self.session_feed.mutations_available() {

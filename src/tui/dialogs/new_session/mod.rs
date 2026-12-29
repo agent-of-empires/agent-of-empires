@@ -7,7 +7,9 @@ mod render;
 #[cfg(test)]
 mod tests;
 
+use crate::plugin::PluginRegistry;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::sync::Arc;
 use std::time::Instant;
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
@@ -224,15 +226,18 @@ struct EffectiveLaunch {
     args: String,
     sandbox: Option<(String, Vec<String>)>,
     /// What the agent's plugin declares for a Terminal launch.
-    declared: Option<(
-        Option<String>,
-        Option<aoe_plugin_api::agent_integration::AgentLaunchDeclaration>,
-        Option<aoe_plugin_api::agent_integration::AgentHooksDeclaration>,
-        Option<aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
-    )>,
+    declared: Option<Declared>,
     /// The structured view adapter that would be spawned.
     adapter: Option<Adapter>,
 }
+
+/// The command, launch, hooks and trust a plugin declares for an agent.
+type Declared = (
+    Option<String>,
+    Option<aoe_plugin_api::agent_integration::AgentLaunchDeclaration>,
+    Option<aoe_plugin_api::agent_integration::AgentHooksDeclaration>,
+    Option<aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
+);
 
 /// The spawned agent, its command, and the whole plugin row the Daemon launches it from.
 type Adapter = (
@@ -395,6 +400,9 @@ pub struct NewSessionDialog {
     pub(super) confirm_host_fork: Option<bool>,
     /// What would have launched when the user was last asked, or submitted.
     confirmed_launch: Option<EffectiveLaunch>,
+    /// The plugin registry the form was last built from, which a reload replaces before the
+    /// form hears of it.
+    form_registry: Arc<PluginRegistry>,
     /// The ACP agent the Daemon gives a Structured fork from its source.
     fork_agent_name: Option<String>,
     /// The protections the user asked for or was shown: sandbox, worktree, Yolo off,
@@ -917,6 +925,7 @@ impl NewSessionDialog {
             fork_source_sandboxed: false,
             confirm_host_fork: None,
             confirmed_launch: None,
+            form_registry: crate::plugin::registry(),
             fork_agent_name: None,
             wanted: Default::default(),
             accepted: Default::default(),
@@ -1073,6 +1082,7 @@ impl NewSessionDialog {
     /// Takes a fresh detection while open, keeping the picked agent and what was typed for it.
     /// True when what was last confirmed would now launch differently, so it is stale.
     pub(crate) fn refresh_available_tools(&mut self, tools: AvailableTools) -> bool {
+        let shown = std::mem::replace(&mut self.form_registry, crate::plugin::registry());
         // The registry already changed, so only the drawn layout knows the focused row.
         let before = self.drawn_fields.take();
         let before = before.unwrap_or_else(|| self.field_indices());
@@ -1139,9 +1149,8 @@ impl NewSessionDialog {
         }
         let forced = self.forced();
         self.accepted = std::array::from_fn(|i| self.accepted[i] && forced[i]);
-        let changed = self.confirmed_launch.as_ref().is_some_and(|confirmed| {
-            self.unavailable_agent.is_some() || *confirmed != self.effective_launch()
-        });
+        let changed = self.confirmed_launch.is_some() && self.unavailable_agent.is_some()
+            || self.launch_moved(&shown);
         if changed {
             self.confirmed_launch = None;
             if self.confirm_create_dir.take().is_some() | self.confirm_host_fork.take().is_some() {
@@ -1214,6 +1223,60 @@ impl NewSessionDialog {
         self.worktree_enabled |= self.wanted[1] && !self.scratch;
     }
 
+    /// Whether a create would now launch something the form did not show or the user did not
+    /// accept. HomeView asks this where every creation passes.
+    pub(crate) fn launch_is_stale(&self) -> bool {
+        self.launch_moved(&self.form_registry)
+    }
+
+    /// `shown` is the registry the form was built from when the launch was accepted.
+    fn launch_moved(&self, shown: &Arc<PluginRegistry>) -> bool {
+        self.confirmed_launch.as_ref().is_some_and(|confirmed| {
+            let now = crate::plugin::registry();
+            !Arc::ptr_eq(shown, &now) && self.plugin_rows(shown) != self.plugin_rows(&now)
+                || *confirmed != self.effective_launch()
+        })
+    }
+
+    /// The part of the launch that `plugins` decides.
+    fn plugin_rows(&self, plugins: &Arc<PluginRegistry>) -> (Option<Declared>, Option<Adapter>) {
+        let config = self.resolve_config_for_path(self.selected_profile());
+        let structured = self.structured_enabled && self.structured_capable;
+        (
+            (!structured).then(|| self.declared_rows(plugins)).flatten(),
+            structured.then(|| self.adapter(&config, plugins)),
+        )
+    }
+
+    fn declared_rows(&self, plugins: &Arc<PluginRegistry>) -> Option<Declared> {
+        let agent = self.declared_agent_in(plugins.clone())?;
+        let entry = agent.contribution();
+        Some((
+            entry.command.clone(),
+            entry.launch.clone(),
+            entry.hooks.clone(),
+            entry.trust.clone(),
+        ))
+    }
+
+    /// The structured view adapter `plugins` would spawn.
+    fn adapter(&self, config: &crate::session::Config, plugins: &PluginRegistry) -> Adapter {
+        let session = &config.session;
+        let registry = crate::acp::agent_registry::AgentRegistry::with_snapshot(plugins);
+        let picked = crate::acp::pick_acp_agent_name(
+            &registry,
+            session,
+            &config.acp,
+            self.selected_tool(),
+            self.fork_agent_name.as_deref(),
+        );
+        let spec = registry
+            .resolve_spec(&picked, session)
+            .map(|spec| spec.map(|spec| spec.spec));
+        let row = registry.launched_row(&picked, session).cloned();
+        (picked, spec, row)
+    }
+
     fn effective_launch(&self) -> EffectiveLaunch {
         let config = self.resolve_config_for_path(self.selected_profile());
         let session = &config.session;
@@ -1234,22 +1297,11 @@ impl NewSessionDialog {
                 env.clone(),
             )
         });
-        let declared = self.selected_declared_agent().filter(|_| !structured);
-        let adapter = structured.then(|| {
-            let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
-            let picked = crate::acp::pick_acp_agent_name(
-                &registry,
-                session,
-                &config.acp,
-                &tool,
-                self.fork_agent_name.as_deref(),
-            );
-            let spec = registry
-                .resolve_spec(&picked, session)
-                .map(|spec| spec.map(|spec| spec.spec));
-            let row = registry.launched_row(&picked, session).cloned();
-            (picked, spec, row)
-        });
+        let plugins = crate::plugin::registry();
+        let declared = (!structured)
+            .then(|| self.declared_rows(&plugins))
+            .flatten();
+        let adapter = structured.then(|| self.adapter(&config, &plugins));
         EffectiveLaunch {
             weaker: self.weaker(),
             toggles: [
@@ -1270,15 +1322,7 @@ impl NewSessionDialog {
                     .unwrap_or_default(),
             ),
             sandbox,
-            declared: declared.map(|agent| {
-                let entry = agent.contribution();
-                (
-                    entry.command.clone(),
-                    entry.launch.clone(),
-                    entry.hooks.clone(),
-                    entry.trust.clone(),
-                )
-            }),
+            declared,
             adapter,
             tool,
         }
@@ -1294,7 +1338,7 @@ impl NewSessionDialog {
             " Press Enter to try again."
         };
         self.error_message = Some(format!(
-            "The list of agents was refreshed, so nothing was created.{retry}"
+            "The agent setup changed, so no session was created.{retry}"
         ));
     }
 
@@ -1759,6 +1803,13 @@ impl NewSessionDialog {
     }
 
     fn selected_declared_agent(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        self.declared_agent_in(crate::plugin::registry())
+    }
+
+    fn declared_agent_in(
+        &self,
+        plugins: Arc<PluginRegistry>,
+    ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         let tool = self.selected_tool();
         if self
             .agent_command_override
@@ -1768,7 +1819,7 @@ impl NewSessionDialog {
             return None;
         }
         crate::plugin::agent_integration::declared_agent(
-            crate::plugin::registry(),
+            plugins,
             tool,
             self.custom_agents
                 .iter()
@@ -2092,6 +2143,7 @@ impl NewSessionDialog {
             prefill: Prefill::default(),
             confirm_host_fork: None,
             confirmed_launch: None,
+            form_registry: crate::plugin::registry(),
             fork_agent_name: None,
             wanted: Default::default(),
             accepted: Default::default(),
@@ -2206,6 +2258,7 @@ impl NewSessionDialog {
             prefill: Prefill::default(),
             confirm_host_fork: None,
             confirmed_launch: None,
+            form_registry: crate::plugin::registry(),
             fork_agent_name: None,
             wanted: Default::default(),
             accepted: Default::default(),
@@ -2458,6 +2511,13 @@ impl NewSessionDialog {
         // What a submit reseeds is not the user's, so a question's keys record nothing.
         if !asked && !self.asking() {
             self.note_input(before);
+        }
+        // Back on the form with nothing waiting, so no accepted launch is left to go stale.
+        if matches!(result, DialogResult::Continue)
+            && !self.asking()
+            && self.waiting_message.is_none()
+        {
+            self.confirmed_launch = None;
         }
         result
     }

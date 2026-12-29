@@ -2017,37 +2017,92 @@ fn a_refresh_closes_a_confirmation_when_only_the_structured_adapter_changed() {
     }
 
     // A plugin's profile is read at launch too.
+    install_zeta("a");
+    let mut dialog = zeta_dialog(dir.path().join("new"));
+    dialog.handle_key(key(KeyCode::Enter));
+    for (mode, open) in [("a", true), ("b", false)] {
+        install_zeta(mode);
+        dialog.refresh_available_tools(AvailableTools::with_tools(&["sh"]));
+        assert_eq!(dialog.confirm_create_dir.is_some(), open, "{mode}");
+    }
+}
+
+/// A plugin agent, on a tool found on PATH, whose ACP row changes with `mode`; every call replaces the registry.
+fn install_zeta(mode: &str) {
     let plugin = crate::plugin::plugins_dir().unwrap().join("acme.zeta");
     std::fs::create_dir_all(plugin.join("bin")).unwrap();
     std::fs::write(plugin.join("bin/proxy"), "").unwrap();
-    let profile = |mode: &str| {
-        crate::session::test_support::install_agent_plugin(
-            "acme.zeta",
-            &format!(
-                "id = \"acme.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\napi_version = 57\n\
-                 capabilities = [\"acp.agent.provide\"]\n\
-                 [[agent_integrations]]\ntool = \"zeta\"\ncommand = \"zeta\"\n\
-                 [agent_integrations.profile]\nyolo_mode_id = \"{mode}\"\n\
-                 [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
-                 failure_policy = \"neutral_boot\"\n\
-                 [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
-                 protocol_version = 2\nprimitive_schema_version = 4\n"
-            ),
-        );
-    };
-    profile("a");
-    let missing = dir.path().join("new").display().to_string();
-    let mut dialog = NewSessionDialog::new_with_tools(vec!["zeta"], missing);
+    crate::session::test_support::install_agent_plugin(
+        "acme.zeta",
+        &format!(
+            "id = \"acme.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\napi_version = 57\n\
+             capabilities = [\"acp.agent.provide\"]\n\
+             [[agent_integrations]]\ntool = \"sh\"\ncommand = \"sh\"\n\
+             [agent_integrations.profile]\nyolo_mode_id = \"{mode}\"\n\
+             [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
+             failure_policy = \"neutral_boot\"\n\
+             [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
+             protocol_version = 2\nprimitive_schema_version = 4\n"
+        ),
+    );
+}
+
+fn zeta_dialog(path: std::path::PathBuf) -> NewSessionDialog {
+    let path = path.display().to_string();
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["sh"], path);
     dialog.set_structured_capable(true);
     dialog.set_structured(true);
-    dialog.refresh_available_tools(AvailableTools::with_tools(&["zeta"]));
+    // The test constructor skips the config prefill a first refresh brings.
+    dialog.refresh_available_tools(AvailableTools::with_tools(&["sh"]));
     assert!(dialog.structured_value(), "the plugin agent is installed");
-    dialog.handle_key(key(KeyCode::Enter));
-    for (mode, open) in [("a", true), ("b", false)] {
-        profile(mode);
-        dialog.refresh_available_tools(AvailableTools::with_tools(&["zeta"]));
-        assert_eq!(dialog.confirm_create_dir.is_some(), open, "{mode}");
+    dialog
+}
+
+#[test]
+#[serial_test::serial]
+fn a_launch_the_form_did_not_show_is_stale_until_accepted_again() {
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    // The registry reloaded before Enter, on the question, and after the submit.
+    for (swap_at, mode, stale) in [
+        (0, "b", true),
+        (1, "b", true),
+        (2, "b", true),
+        (0, "a", false),
+        (1, "a", false),
+        (2, "a", false),
+    ] {
+        install_zeta("a");
+        let dir = tempfile::tempdir().unwrap();
+        let mut dialog = zeta_dialog(dir.path().join("new"));
+        let swap = |at| (at == swap_at).then(|| install_zeta(mode));
+        swap(0);
+        dialog.handle_key(key(KeyCode::Enter));
+        swap(1);
+        let result = dialog.handle_key(key(KeyCode::Char('y')));
+        assert!(
+            matches!(result, DialogResult::Submit(_)),
+            "{swap_at} {mode}: {:?}",
+            dialog.error_message
+        );
+        swap(2);
+        assert_eq!(dialog.launch_is_stale(), stale, "{swap_at} {mode}");
     }
+
+    // A refresh that arrives before the answer closes the question.
+    install_zeta("a");
+    let dir = tempfile::tempdir().unwrap();
+    let mut dialog = zeta_dialog(dir.path().join("new"));
+    install_zeta("b");
+    dialog.handle_key(key(KeyCode::Enter));
+    assert!(dialog.refresh_available_tools(AvailableTools::with_tools(&["sh"])));
+    assert!(dialog.confirm_create_dir.is_none());
+
+    // A declined question leaves nothing to go stale under the user's later edits.
+    dialog.handle_key(key(KeyCode::Enter));
+    dialog.handle_key(key(KeyCode::Char('n')));
+    dialog.yolo_mode = !dialog.yolo_mode;
+    assert!(!dialog.refresh_available_tools(AvailableTools::with_tools(&["sh"])));
 }
 
 #[test]
