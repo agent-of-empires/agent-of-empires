@@ -53,7 +53,7 @@ export interface ServerPageHandle {
   signOff: (endpoint: string) => Promise<boolean>;
 }
 
-const ANSWER_LIMIT_MS = 1000;
+const ANSWER_LIMIT_MS = 5000;
 const SIGN_OFF_LIMIT_MS = 3000;
 const THEMES_LIMIT_MS = 8000;
 
@@ -132,6 +132,8 @@ export function ServerPage(props: {
     watch.fails();
   };
   const reload = () => {
+    // iOS may have ended the page in the background: nothing of it is left to lose.
+    loaded.current = false;
     onState(origin, { kind: "connecting" });
     props.onShell(origin, "loading");
     arriving.current = true;
