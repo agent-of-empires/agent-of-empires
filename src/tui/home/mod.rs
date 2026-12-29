@@ -550,7 +550,9 @@ pub struct HomeView {
     pub(crate) hidden_pull: Option<crate::containers::pull_progress::ProgressSnapshot>,
     /// Checkbox keys the last submitted confirm dialog had checked.
     pub(super) confirm_checked: Vec<&'static str>,
-    pub(super) pending_switch_view_session: Option<String>,
+    /// Session id and intended direction of the open Switch view dialog
+    /// (`true` = switch to structured view).
+    pub(super) pending_switch_view_session: Option<(String, bool)>,
 
     pub(in crate::tui) structured_preview:
         Option<crate::tui::structured_view::embedded::EmbeddedView>,

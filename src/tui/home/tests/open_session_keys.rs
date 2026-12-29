@@ -127,8 +127,8 @@ fn switch_view_target_gates_by_view_and_state() {
     );
     let action = env.view.dispatch_confirm_submit("switch_view");
     assert!(
-        matches!(action, Some(Action::SwitchSessionView(ref sid)) if *sid == id),
-        "expected SwitchSessionView({id}), got {action:?}"
+        matches!(action, Some(Action::SwitchSessionView(ref sid, false)) if *sid == id),
+        "expected SwitchSessionView({id}, false), got {action:?}"
     );
     update_config(|config| {
         config.acp.structured_view = crate::session::config::StructuredView::Terminal;
@@ -140,11 +140,36 @@ fn switch_view_target_gates_by_view_and_state() {
         inst.view = crate::session::View::Terminal;
     });
     assert_eq!(env.view.session_switch_view_target(&id), Some(false));
+    env.view.prompt_switch_view_for_selected();
+    let action = env.view.dispatch_confirm_submit("switch_view");
+    assert!(
+        matches!(action, Some(Action::SwitchSessionView(ref sid, true)) if *sid == id),
+        "expected SwitchSessionView({id}, true), got {action:?}"
+    );
     // Mid-lifecycle rows are excluded.
     env.view.mutate_instance(&id, |inst| {
         inst.status = crate::session::Status::Creating;
     });
     assert_eq!(env.view.session_switch_view_target(&id), None);
+}
+
+/// If the Session's view changes while the Switch view dialog is open (for
+/// example a switch completes in the Web dashboard), confirming must not reverse
+/// it from the updated row.
+#[test]
+#[serial]
+fn switch_view_confirmation_is_rejected_after_the_view_changes() {
+    let (mut env, id) = structured_session_env();
+    env.view.prompt_switch_view_for_selected();
+    env.view.mutate_instance(&id, |inst| {
+        inst.view = crate::session::View::Terminal;
+    });
+    let action = env.view.dispatch_confirm_submit("switch_view");
+    assert!(
+        action.is_none(),
+        "a stale confirmation must not reverse the switch, got {action:?}"
+    );
+    assert!(env.view.pending_switch_view_session.is_none());
 }
 
 /// Pressing m on a worker row refuses entry without draining the buffered paste:

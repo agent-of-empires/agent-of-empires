@@ -1650,10 +1650,17 @@ impl HomeView {
                 None
             }
             "pull_sandbox_image" => self.pending_image_pull.take().map(Action::SpawnImagePull),
-            "switch_view" => self
-                .pending_switch_view_session
-                .take()
-                .map(Action::SwitchSessionView),
+            "switch_view" => {
+                let (session_id, to_structured) = self.pending_switch_view_session.take()?;
+                // The row may have changed view while the dialog was open (for example
+                // a switch completed in the Web dashboard). Reject the stale
+                // confirmation instead of reversing it from the updated row.
+                if self.session_switch_view_target(&session_id) != Some(!to_structured) {
+                    self.flash_status("The Session's view changed. Nothing was switched.");
+                    return None;
+                }
+                Some(Action::SwitchSessionView(session_id, to_structured))
+            }
             "quit_during_creation" => Some(Action::Quit),
             "quit" => Some(Action::Quit),
             _ => None,
@@ -4263,7 +4270,7 @@ impl HomeView {
                 ),
             )
         };
-        self.pending_switch_view_session = Some(id.to_string());
+        self.pending_switch_view_session = Some((id.to_string(), to_structured));
         self.confirm_dialog = Some(ConfirmDialog::new(title, &body, "switch_view"));
         true
     }

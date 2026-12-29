@@ -177,7 +177,7 @@ pub struct App {
     mosh_active: bool,
     // Actions that need the async loop, picked up after `execute_action`.
     pending_structured_view_open: Option<String>,
-    pending_view_switch: Option<String>,
+    pending_view_switch: Option<(String, bool)>,
 
     pending_smart_rename: Option<String>,
     daemon_restart: Option<DaemonRestart>,
@@ -1342,8 +1342,11 @@ impl App {
                             // Actions stashed by dialog button clicks.
                             if let Some(action) = self.home.pending_dialog_click_action.take() {
                                 self.execute_action(action, terminal)?;
-                                if let Some(session_id) = self.pending_view_switch.take() {
-                                    self.perform_view_switch(&session_id, terminal).await;
+                                if let Some((session_id, to_structured)) =
+                                    self.pending_view_switch.take()
+                                {
+                                    self.perform_view_switch(&session_id, to_structured, terminal)
+                                        .await;
                                 }
                                 if let Some(session_id) = self.pending_smart_rename.take() {
                                     self.perform_smart_rename(&session_id);
@@ -2617,8 +2620,9 @@ impl App {
         }
 
         // Drained after the key: `execute_action` may have just stashed them.
-        if let Some(session_id) = self.pending_view_switch.take() {
-            self.perform_view_switch(&session_id, terminal).await;
+        if let Some((session_id, to_structured)) = self.pending_view_switch.take() {
+            self.perform_view_switch(&session_id, to_structured, terminal)
+                .await;
         }
 
         if let Some(session_id) = self.pending_structured_view_open.take() {
@@ -2648,13 +2652,17 @@ impl App {
     }
 
     /// Switch views against the located runtime without changing daemon exposure.
-    async fn perform_view_switch(&mut self, session_id: &str, terminal: &mut Terminal<TuiBackend>) {
+    async fn perform_view_switch(
+        &mut self,
+        session_id: &str,
+        to_structured: bool,
+        terminal: &mut Terminal<TuiBackend>,
+    ) {
         use crate::acp::client::{locate_daemon, HttpClient};
 
         let Some(inst) = self.home.get_instance(session_id) else {
             return;
         };
-        let to_structured = !inst.is_structured();
         let title = inst.title.clone();
 
         self.set_status("Connecting to the daemon…");
@@ -3563,7 +3571,7 @@ impl App {
             | Action::AttachToolSession(id, _)
             | Action::RunBackgroundToolSession(id, _)
             | Action::OpenStructuredView(id)
-            | Action::SwitchSessionView(id)
+            | Action::SwitchSessionView(id, _)
             | Action::SmartRenameNow(id)
             | Action::StopSession(id) => Some(id),
             _ => None,
@@ -3670,7 +3678,9 @@ impl App {
                     self.pending_structured_view_open = Some(id);
                 }
             }
-            Action::SwitchSessionView(id) => self.pending_view_switch = Some(id),
+            Action::SwitchSessionView(id, to_structured) => {
+                self.pending_view_switch = Some((id, to_structured))
+            }
             Action::SmartRenameNow(id) => self.pending_smart_rename = Some(id),
         }
         Ok(())
@@ -4136,7 +4146,9 @@ pub enum Action {
     RunBackgroundToolSession(String, String),
     // Stashed for the async loop.
     OpenStructuredView(String),
-    SwitchSessionView(String),
+    /// Session id and intended direction (`true` = to structured view), captured
+    /// when the dialog opened.
+    SwitchSessionView(String, bool),
 
     SmartRenameNow(String),
 }
