@@ -94,7 +94,8 @@ impl Instance {
                     .is_some_and(crate::process::reservation_owner_is_gone))
     }
 
-    fn next_available_lifecycle_generation(
+    /// The generation an operation would take, or why none may start now.
+    pub fn next_available_lifecycle_generation(
         &self,
         ttl: crate::time::Duration,
         now: Timestamp,

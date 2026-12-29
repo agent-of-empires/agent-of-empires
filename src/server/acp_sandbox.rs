@@ -2439,9 +2439,9 @@ mod tests {
         let _env = crate::session::test_support::unset_claude_auth_routes();
         let ends = [
             "saved",
+            "saved, terminal",
             "no start",
             "no start, stopped",
-            "no start, terminal",
             "signed out",
             "signed out, stopped",
             "limited",
@@ -2463,8 +2463,12 @@ mod tests {
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|config| {
                 config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                let probe = toml::from_str("command = 'true'").unwrap();
+                config.tools.insert("probe".into(), probe);
             })
             .unwrap();
+            let app = crate::session::get_app_dir().unwrap();
+            crate::tmux::tool_retirement::initialize(&app).unwrap();
             let (runtime, _path) = construction_runtime();
             let project = runtime.path().join("project");
             std::fs::create_dir(&project).unwrap();
@@ -2511,7 +2515,7 @@ mod tests {
                         start(config, session)
                     }
                     "saved" => start(config, session),
-                    "disconnected" => {
+                    "disconnected" | "saved, terminal" => {
                         let go_on = go_on.clone();
                         started.notify_one();
                         let start = start(config, session);
@@ -2563,14 +2567,6 @@ mod tests {
                         }
                         Ok(client)
                     }),
-                    "no start, terminal" => {
-                        let go_on = go_on.clone();
-                        started.notify_one();
-                        Box::pin(async move {
-                            go_on.notified().await;
-                            Err(crate::acp::acp_client::AcpError::Spawn("no adapter".into()))
-                        })
-                    }
                     cut if cut.starts_with("cut off") => {
                         started.notify_one();
                         Box::pin(std::future::pending())
@@ -2648,9 +2644,28 @@ mod tests {
                 answer = &mut switch => answer,
                 () = launching.notified() => String::new(),
             };
-            if end == "no start, terminal" {
-                open_terminal().await;
+            if end == "saved, terminal" {
                 let mut row = support::load_instances_from_disk_for_test("default").remove(0);
+                let shell = crate::server::pane::ensure_native_container_terminal(
+                    &state, &id, 0, None, false, None,
+                );
+                let refusal = shell.await.expect_err("a shell waits for the switch");
+                let refused = refusal.is::<crate::server::pane::ShellDuringSwitch>();
+                assert!(refused, "{what}: {refusal:#}");
+                // Closing a terminal or a tool does not fail the switch.
+                use crate::server::pane::{stop_native_auxiliary, AuxiliaryStopRequest};
+                let target = crate::session::AuxiliaryTarget::Tool {
+                    tool_name: "probe".into(),
+                };
+                let adoption = None;
+                let body = crate::daemon::StopAuxiliaryBody { target, adoption };
+                for close in [
+                    AuxiliaryStopRequest::PairedTerminals { index: 1 },
+                    AuxiliaryStopRequest::Target(body),
+                ] {
+                    let closed = stop_native_auxiliary(&state, &id, close).await;
+                    closed.unwrap_or_else(|error| panic!("{what}: {error:#}"));
+                }
                 row.terminal_destination_preflight = true;
                 let exclusion = LaunchExclusion::acquire(state.clone(), &id, true).await;
                 let store =
@@ -2687,7 +2702,11 @@ mod tests {
             }
             drop(failure.lock().unwrap().take());
             let succeeded = answer.contains("switch_seq") || answer.contains("model_cleared");
-            assert_eq!(succeeded, end == "saved", "{what}, {end}: {answer}");
+            assert_eq!(
+                succeeded,
+                end.starts_with("saved"),
+                "{what}, {end}: {answer}"
+            );
             let cause = match (end, what) {
                 ("limited", _) => "usage limit",
                 (end, "agent") if end.starts_with("signed out") => "is not signed in",
@@ -2760,7 +2779,7 @@ mod tests {
                         .await;
                 assert!(ensured.is_ok(), "{what}, {end}");
             }
-            let saved = matches!(end, "saved" | "disconnected");
+            let saved = end.starts_with("saved") || end == "disconnected";
             let (kept, gone) = if saved {
                 ("built-target", "built-original")
             } else {
@@ -3181,25 +3200,19 @@ mod tests {
         assert!(resource.join("layer").exists());
     }
 
-    /// The hook runs with the launch guards given up, so another launch can reserve the
-    /// session's worker meanwhile; the old code then discarded the container under it. Its
-    /// own test: the hook is held open on a FIFO while the test reserves the worker.
+    /// Configures a `before_start` hook that creates the returned path once it runs, and ends
+    /// when a line is written to the returned FIFO.
     #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    #[serial_test::serial(hook_base)]
-    async fn a_worker_reserved_during_the_hook_keeps_the_container() {
+    fn held_before_start_hook(dir: &std::path::Path) -> (std::path::PathBuf, std::fs::File) {
         use std::os::unix::fs::OpenOptionsExt as _;
-        let app = crate::session::test_support::isolate_app_dir();
-        let _env = crate::session::test_support::EnvGuard::unset(&[]).and_set("SHELL", "/bin/sh");
-        let (up, go) = (app.path().join("hook-up"), app.path().join("hook-go"));
+        let (up, go) = (dir.join("hook-up"), dir.join("hook-go"));
         assert!(std::process::Command::new("mkfifo")
             .arg(&go)
             .status()
             .unwrap()
             .success());
         // Held read-write, so the hook's open never blocks and its read waits for the line.
-        let mut go_fifo = std::fs::OpenOptions::new()
+        let go_fifo = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -3214,18 +3227,91 @@ mod tests {
             c.host_hooks.before_start = vec![hook];
         })
         .unwrap();
+        (up, go_fifo)
+    }
+
+    /// A stopped container of another agent, which a launch or shell of `instance` would replace.
+    #[cfg(unix)]
+    fn seed_replaceable_resource(
+        root: &std::path::Path,
+        instance: &Instance,
+    ) -> std::path::PathBuf {
+        let name = &instance.sandbox_info.as_ref().unwrap().container_name;
+        seed_running_resource(root, "old", name);
+        let old = root.join("resources/old");
+        std::fs::write(old.join("agent"), "another-tool").unwrap();
+        std::fs::write(old.join("running"), "false").unwrap();
+        std::fs::write(old.join("layer"), "").unwrap();
+        old
+    }
+
+    #[cfg(unix)]
+    async fn hook_runs<T>(up: &std::path::Path, launch: &tokio::task::JoinHandle<T>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !up.exists() {
+            assert!(
+                !launch.is_finished(),
+                "the launch ended before its hook ran"
+            );
+            assert!(std::time::Instant::now() < deadline, "the hook never ran");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A switch can begin while the hook of a sandbox shell runs with the guards given up.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_switch_begun_during_the_hook_keeps_a_shell_out() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let app = crate::session::test_support::isolate_app_dir();
+        let _env = crate::session::test_support::EnvGuard::unset(&[]).and_set("SHELL", "/bin/sh");
+        let (up, mut go_fifo) = held_before_start_hook(app.path());
         let (runtime, _path) = construction_runtime();
         let project = runtime.path().join("project");
         std::fs::create_dir(&project).unwrap();
         let instance = construction_instance(&project);
         let _hooks = ConstructionHookCleanup(instance.id.clone());
-        let name = &instance.sandbox_info.as_ref().unwrap().container_name;
-        seed_running_resource(runtime.path(), "old", name);
-        let old = runtime.path().join("resources/old");
-        // Another agent's, so the launch would replace it.
-        std::fs::write(old.join("agent"), "another-tool").unwrap();
-        std::fs::write(old.join("running"), "false").unwrap();
-        std::fs::write(old.join("layer"), "").unwrap();
+        let old = seed_replaceable_resource(runtime.path(), &instance);
+        let (state, _store) = native(&instance).await;
+        let (at, id) = (state.clone(), instance.id.clone());
+        let shell = tokio::spawn(async move {
+            crate::server::pane::ensure_native_container_terminal(&at, &id, 0, None, false, None)
+                .await
+                .map(|_| ())
+        });
+        hook_runs(&up, &shell).await;
+        let _switch = state.acp_supervisor.begin_switch_request(&instance.id);
+        std::io::Write::write_all(&mut go_fifo, b"go\n").unwrap();
+        let refusal = shell.await.unwrap().expect_err("the shell is refused");
+        let refused = refusal.is::<crate::server::pane::ShellDuringSwitch>();
+        assert!(refused, "{refusal:#}");
+        assert!(old.join("layer").exists());
+        let row =
+            crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+        assert!(row.lifecycle_reservation.is_none());
+    }
+
+    /// The hook runs with the launch guards given up, so another launch can reserve the
+    /// session's worker meanwhile; the old code then discarded the container under it. Its
+    /// own test: the hook is held open on a FIFO while the test reserves the worker.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_worker_reserved_during_the_hook_keeps_the_container() {
+        let app = crate::session::test_support::isolate_app_dir();
+        let _env = crate::session::test_support::EnvGuard::unset(&[]).and_set("SHELL", "/bin/sh");
+        let (up, mut go_fifo) = held_before_start_hook(app.path());
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let instance = construction_instance(&project);
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let old = seed_replaceable_resource(runtime.path(), &instance);
         let (state, store) = native(&instance).await;
         let id = instance.id.clone();
         let exclusion = LaunchExclusion::acquire(state.clone(), &id, false)
@@ -3238,15 +3324,7 @@ mod tests {
             None,
             Vec::new(),
         ));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while !up.exists() {
-            assert!(
-                !launch.is_finished(),
-                "the launch ended before its hook ran"
-            );
-            assert!(std::time::Instant::now() < deadline, "the hook never ran");
-            tokio::task::yield_now().await;
-        }
+        hook_runs(&up, &launch).await;
         let _reservation = state
             .acp_supervisor
             .reserve_spawn(

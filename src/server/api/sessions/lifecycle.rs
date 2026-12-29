@@ -1703,6 +1703,12 @@ pub(crate) fn lifecycle_rejection(
             error.to_string(),
         ));
     }
+    if let Some(refused) = error.downcast_ref::<crate::server::pane::ShellDuringSwitch>() {
+        return Some(crate::server::api::api_error_with_code_header(
+            ApiErrorCode::LifecycleLocked,
+            refused.to_string(),
+        ));
+    }
     let (code, operation, message) = match error
         .downcast_ref::<crate::session::LifecycleReservationError>()
     {
@@ -4182,11 +4188,11 @@ struct StructuredRestartLaunch {
     /// A limit rejecting this launch is the target account's: it comes back on the error and
     /// parks nothing.
     defers_rate_limit: bool,
+    /// A restart the user asked for may begin a new conversation.
+    user_requested: bool,
     /// The row before and after a switch to another agent, and whether that set the container
     /// aside.
     switch: Option<((Box<Instance>, Box<Instance>), bool)>,
-    /// A restart the user asked for may begin a new conversation.
-    user_requested: bool,
 }
 
 /// Whether the launch failed before it started a process of the agent.
@@ -4730,7 +4736,7 @@ pub(super) async fn failover_account_swap_with(
     after_restart: impl std::future::Future<Output = ()>,
 ) -> Result<(), FailoverError> {
     let claim = Arc::new(FailoverClaim::default());
-    let response = prepare_agent_session_inner(
+    let response = Box::pin(prepare_agent_session_inner(
         state.clone(),
         id.to_owned(),
         Ok(None),
@@ -4748,7 +4754,7 @@ pub(super) async fn failover_account_swap_with(
         },
         Some(claim.clone()),
         None,
-    )
+    ))
     .await;
     after_restart.await;
     let status = response.status();

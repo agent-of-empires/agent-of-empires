@@ -417,30 +417,32 @@ impl Instance {
             size,
             &storage,
             false,
-            |_| Ok(()),
+            |_, _| Ok(()),
             Self::mint_before_start_env,
         )
         .map(|_| ())
     }
 
+    /// `admit` also gets whether a new shell would start.
     pub fn start_container_terminal_with_hook_in(
         &mut self,
         index: u32,
         size: Option<(u16, u16)>,
         store: &dyn crate::session::SessionStore,
         only_if_running: bool,
-        admit: impl FnOnce(&Self) -> Result<()>,
+        admit: impl FnOnce(&Self, bool) -> Result<()>,
         mut run_hook: impl BeforeStartHook,
     ) -> Result<(tmux::ContainerTerminalSession, bool)> {
         let mut ownership = Some(self.acquire_auxiliary_locks_in(store)?);
-        admit(self)?;
         anyhow::ensure!(
             self.is_sandboxed(),
             "Cannot create container terminal for non-sandboxed session"
         );
         tmux::refresh_session_cache();
         let session = self.container_terminal_tmux_session_indexed(index)?;
-        if session.exists_live() && !session.is_pane_dead() {
+        let live = session.exists_live() && !session.is_pane_dead();
+        admit(self, !live && !only_if_running)?;
+        if live {
             return Ok((session, false));
         }
         anyhow::ensure!(!only_if_running, refuse_start(session.name()));
