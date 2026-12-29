@@ -53,6 +53,23 @@ describe("CommandPalette", () => {
     expect(screen.queryByText("Some Title")).toBeNull();
   });
 
+  it("marks the typed words in the title and the line below, and says the state", () => {
+    open([
+      action({
+        id: "conversation:s2",
+        title: "Cafè (v2) index",
+        detail: "one café per profile",
+        meta: "2 matches",
+        state: { text: "Idle", at: new Date(Date.now() - 3 * 86_400_000).toISOString() },
+        group: "Conversations",
+      }),
+    ]);
+    type("CAFE (v2");
+    const row = screen.getByRole("option");
+    expect([...row.querySelectorAll("mark")].map((mark) => mark.textContent)).toEqual(["Cafè", "(v2", "café"]);
+    expect(row.textContent).toBe("Cafè (v2) indexIdle · 3done café per profile2 matches");
+  });
+
   describe("category tabs", () => {
     it("scopes the list and footer count to the clicked tab, with no tab for empty groups", () => {
       open([...mixed, action({ id: "s2", title: "Other setting", group: "Settings" })]);
@@ -61,7 +78,7 @@ describe("CommandPalette", () => {
       expect(screen.getByText("Save setting")).toBeTruthy();
       expect(screen.queryByText("Run thing")).toBeNull();
       expect(screen.queryByText("Some session")).toBeNull();
-      expect(screen.getByText("2 actions")).toBeTruthy();
+      expect(screen.getByText("2 results")).toBeTruthy();
     });
 
     it("excludes scatter-only fuzzy matches while keeping real matches", () => {
@@ -76,8 +93,8 @@ describe("CommandPalette", () => {
       ]);
       type("test");
       expect(screen.queryByText("New session")).toBeNull();
-      expect(screen.getByText("plugin-host-test")).toBeTruthy();
-      expect(screen.getByText("1 action")).toBeTruthy();
+      expect(screen.getByRole("option", { name: "plugin-host-test" })).toBeTruthy();
+      expect(screen.getByText("1 result")).toBeTruthy();
     });
   });
 

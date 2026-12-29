@@ -6,6 +6,7 @@ import type { Surface } from "../lib/sessionSurface";
 import type { ConversationSearchHit } from "../lib/api";
 import type { CommandAction } from "../components/command-palette/types";
 import { useLivePanes } from "../lib/liveControl";
+import { sessionState } from "../lib/statusLegend";
 
 export type ConversationActionData = Omit<CommandAction, "perform"> & { sessionId: string };
 
@@ -17,21 +18,14 @@ export function buildConversationActions(
   return hits.flatMap((hit) => {
     const session = sessions.find((s) => s.id === hit.session_id);
     if (!session || session.id === activeSessionId) return [];
-    const state = session.trashed_at
-      ? "trashed"
-      : session.archived_at
-        ? "archived"
-        : session.snoozed_until
-          ? "snoozed"
-          : null;
-    const title = session.title || session.branch || "(untitled)";
-    const count = hit.match_count > 1 ? ` (${hit.match_count} matches)` : "";
     return [
       {
         id: `conversation:${session.id}`,
         sessionId: session.id,
-        title: state ? `${title} · ${state}` : title,
-        subtitle: `${hit.snippet}${count}`,
+        title: session.title || session.branch || "(untitled)",
+        detail: hit.snippet,
+        meta: hit.match_count > 1 ? `${hit.match_count} matches` : undefined,
+        state: sessionState(session),
         group: "Conversations" as const,
         status: session.status,
         statusCreatedAt: session.created_at,
@@ -282,6 +276,7 @@ export function useCommandActions({
         keywords: [s.tool, s.status, s.branch ?? "", repo, s.group_path].filter(Boolean) as string[],
         status: s.status,
         statusCreatedAt: s.created_at,
+        state: sessionState(s),
         perform: () => onSelectSession(s.id),
       });
     }

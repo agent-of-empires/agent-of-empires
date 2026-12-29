@@ -2979,6 +2979,7 @@
       "specs": ["src/components/command-palette/__tests__/CommandPalette.test.tsx"],
       "components": [
         "web/src/components/command-palette/CommandPalette.tsx",
+        "web/src/components/command-palette/Marked.tsx",
         "web/src/components/command-palette/groups.ts"
       ]
     },
