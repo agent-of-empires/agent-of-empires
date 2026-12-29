@@ -6,7 +6,8 @@ const MIN_CHARS = 2;
 
 interface SearchState {
   query: string;
-  results: ConversationSearchHit[];
+  /** Null until this search is answered. */
+  results: ConversationSearchHit[] | null;
 }
 
 interface SearchResult {
@@ -16,9 +17,11 @@ interface SearchResult {
 }
 
 export function useConversationSearch(query: string): SearchResult {
-  const [state, setState] = useState<SearchState>({ query: "", results: [] });
   const normalized = query.trim();
+  const [state, setState] = useState<SearchState>({ query: normalized, results: null });
   const enabled = normalized.length >= MIN_CHARS;
+  // Every change starts a new search, also one back to an earlier text.
+  if (state.query !== normalized) setState({ query: normalized, results: null });
 
   useEffect(() => {
     if (!enabled) return;
@@ -37,6 +40,5 @@ export function useConversationSearch(query: string): SearchResult {
   }, [normalized, enabled]);
 
   if (!enabled) return { results: [], loading: false };
-  const answered = state.query === normalized;
-  return { results: answered ? state.results : [], loading: !answered };
+  return { results: state.results ?? [], loading: state.results === null };
 }

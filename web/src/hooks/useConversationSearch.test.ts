@@ -50,5 +50,10 @@ describe("useConversationSearch", () => {
     expect(result.current.results).toEqual([
       { session_id: "s2", seq: 1, kind: "user", snippet: "second", match_count: 1 },
     ]);
+
+    // The same text again is a new search, not the old answer.
+    rerender({ q: "" });
+    rerender({ q: "second" });
+    expect(result.current).toEqual({ results: [], loading: true });
   });
 });

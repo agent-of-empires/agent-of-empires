@@ -77,6 +77,17 @@ describe("CommandPalette", () => {
     expect(marks()).toEqual(["ΟΔΟΣ"]);
     type("ΟΔΟΣ 가낙");
     expect(marks()).toEqual(["ΟΔΟΣ", "가낙"]);
+    type("가낙".normalize("NFD"));
+    expect(marks()).toEqual(["가낙"]);
+  });
+
+  it("marks a whole Korean syllable that the text writes as separate letters", () => {
+    const title = "가낙".normalize("NFD");
+    open([action({ id: "conversation:s2", title, group: "Conversations" })]);
+    type("가낙");
+    expect(screen.getByRole("option").querySelector("mark")?.textContent).toBe(title);
+    type("가나".normalize("NFD"));
+    expect(screen.getByRole("option").querySelector("mark")).toBeNull();
   });
 
   describe("category tabs", () => {

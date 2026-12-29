@@ -50,7 +50,7 @@ function RowText({ action, words }: { action: CommandAction; words: RegExp | nul
           <Marked text={title} words={words} />
         </span>
         {subtitle && (
-          <span className="min-w-0 flex-auto truncate text-meta text-text-secondary max-md:order-last max-md:basis-full">
+          <span className="truncate text-meta text-text-secondary md:max-w-1/2 md:shrink-0 max-md:order-last max-md:basis-full">
             <Marked text={subtitle} words={words} />
           </span>
         )}

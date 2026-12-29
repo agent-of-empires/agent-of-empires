@@ -22,8 +22,10 @@ test.describe("Command palette", () => {
     await pressShortcut(page, "ControlOrMeta+k");
     await page.getByPlaceholder("Search actions, sessions, settings…").fill("branch-two");
     const branch = page.getByRole("option").locator("mark", { hasText: "branch-two" });
-    const shown = await branch.evaluate((mark) => mark.parentElement!.clientWidth);
-    expect(shown).toBeGreaterThan(80);
+    const cut = await branch.evaluate(
+      (mark) => mark.getBoundingClientRect().right - mark.parentElement!.getBoundingClientRect().right,
+    );
+    expect(cut).toBeLessThanOrEqual(0);
   });
 
   test("mobile: the session list's search pill opens the palette", async ({ page }) => {
