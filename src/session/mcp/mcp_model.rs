@@ -177,7 +177,7 @@ fn resolved_profile_config(profile: Option<&str>) -> crate::session::config::Con
 fn takes_mcp_credentials(scope: &ToggleScope) -> bool {
     let profile =
         crate::session::config::effective_profile(scope.profile.as_deref().unwrap_or_default());
-    let config = match scope.repo_config.as_deref() {
+    let config = match scope.local_config_path() {
         Some(path) => {
             crate::session::config::repo_config::resolve_config_with_repo_or_warn(&profile, path)
         }
