@@ -754,6 +754,26 @@ impl AgentSwitchUndo {
 }
 
 impl Instance {
+    /// Native conversation ids this row owns off its live fields: parked by a tool swap, or
+    /// kept by an unfinished agent switch.
+    pub(crate) fn held_native_ids(
+        &self,
+    ) -> impl Iterator<Item = (Option<&str>, Option<&ConversationBinding>)> {
+        let parked = self.prior_tool_session_ids.values().map(|parked| {
+            (
+                parked.agent_session_id.as_deref(),
+                parked.agent_session_binding.as_ref(),
+            )
+        });
+        let linked = self.agent_switch_undo.iter().map(|link| {
+            (
+                link.agent_session_id.as_deref(),
+                link.agent_session_binding.as_ref(),
+            )
+        });
+        parked.chain(linked)
+    }
+
     /// Every session id an import must not offer back. A fresh switch target holds none of
     /// the outgoing conversation, but the row still owns it through `agent_switch_undo`.
     pub fn owned_session_ids(&self) -> impl Iterator<Item = &str> {

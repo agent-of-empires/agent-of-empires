@@ -3504,6 +3504,23 @@ fn restore_undelivered_arguments(
     }
 }
 
+/// [`admit_restart`] for a row a profile move already renamed to its destination. The outgoing
+/// agent is named from the `source` profile first, so a tool swap parks it as the owner.
+fn admit_moved_restart(
+    row: &mut Instance,
+    source: &str,
+    body: &crate::daemon::RestartSessionBody,
+    account_swap: bool,
+    launched: bool,
+) -> anyhow::Result<()> {
+    let swaps = body.tool.as_ref().is_some_and(|tool| *tool != row.tool);
+    if swaps && !account_swap && row.is_structured() {
+        let agent_name = row.agent_name.take();
+        row.agent_name = Some(row.spawned_acp_agent(source, agent_name));
+    }
+    admit_restart(row, body, account_swap, launched, false)
+}
+
 fn admit_restart(
     row: &mut Instance,
     body: &crate::daemon::RestartSessionBody,
@@ -5316,7 +5333,8 @@ async fn prepare_agent_session_inner(
                         return Err(duplicate_session_error(&candidate.title));
                     }
                     restart_before = Some(Box::new(candidate.clone()));
-                    admit_restart(candidate, body, account_swap, launched, false)?;
+                    let source = outgoing.effective_profile();
+                    admit_moved_restart(candidate, &source, body, account_swap, launched)?;
                     moved = Some(candidate.clone());
                     Ok(())
                 },
@@ -6288,6 +6306,32 @@ mod restart_reason_tests {
 
     #[test]
     #[serial_test::serial]
+    fn a_moved_restart_parks_the_agent_the_source_profile_picked() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        std::fs::write(
+            crate::session::get_profile_dir("source")
+                .unwrap()
+                .join("config.toml"),
+            "[session.agent_detect_as]\nmy-codex = \"codex\"\n",
+        )
+        .unwrap();
+        let mut row = Instance::new("moved", "/tmp/x");
+        row.tool = "my-codex".into();
+        row.view = crate::session::View::Structured;
+        row.source_profile = "destination".into();
+        row.acp_session_id = Some("codex-acp".into());
+        let body = crate::daemon::RestartSessionBody {
+            tool: Some("claude".into()),
+            ..Default::default()
+        };
+        admit_moved_restart(&mut row, "source", &body, false, false).unwrap();
+        row.swap_tool("my-codex");
+        assert_eq!(row.agent_name.as_deref(), Some("codex"));
+        assert_eq!(row.acp_session_id.as_deref(), Some("codex-acp"));
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn a_profile_move_keeps_the_repair_decided_before_it() {
         let _app = crate::session::test_support::isolate_app_dir();
         // A kept repair leaves the id live; a parked one files it under the launched account.
@@ -6295,6 +6339,7 @@ mod restart_reason_tests {
         {
             let mut row = Instance::new("repair", "/tmp/x");
             row.tool = "b".into();
+            row.view = crate::session::View::Structured;
             row.agent_name = Some("a".into());
             row.agent_session_id = Some("sid".into());
             let body = crate::daemon::RestartSessionBody {
@@ -6305,6 +6350,9 @@ mod restart_reason_tests {
             assert_eq!(row.agent_name, None, "account_swap={account_swap}");
             assert_eq!(row.agent_session_id.as_deref(), live);
             assert_eq!(row.prior_tool_session_ids.contains_key("a"), !account_swap);
+            // The account owns its own ids, whatever profile resolves them.
+            let entry = serde_json::to_value(row.prior_tool_session_ids.get("a")).unwrap();
+            assert_eq!(entry.get("agent_name"), None, "account_swap={account_swap}");
             row.swap_tool("a");
             assert_eq!(row.agent_session_id.as_deref(), parked);
         }

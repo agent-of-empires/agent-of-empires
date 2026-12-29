@@ -221,12 +221,9 @@ impl Instance {
                         refuses_transfer(
                             peer.agent_session_id.as_deref(),
                             peer.agent_session_binding.as_ref(),
-                        ) || peer.prior_tool_session_ids.values().any(|parked| {
-                            refuses_transfer(
-                                parked.agent_session_id.as_deref(),
-                                parked.agent_session_binding.as_ref(),
-                            )
-                        })
+                        ) || peer
+                            .held_native_ids()
+                            .any(|(id, owner)| refuses_transfer(id, owner))
                     })
                 {
                     return Ok(SidWrite::Skipped);
@@ -251,6 +248,16 @@ impl Instance {
                         }
                         !parked.is_empty()
                     });
+                    if let Some(link) = peer.agent_switch_undo.as_mut().filter(|link| {
+                        owns(
+                            link.agent_session_id.as_deref(),
+                            link.agent_session_binding.as_ref(),
+                        )
+                    }) {
+                        link.agent_session_id = None;
+                        link.agent_session_binding = None;
+                        link.pi_session_path = None;
+                    }
                 }
             }
             let instance = &mut instances[index];
@@ -507,12 +514,7 @@ pub fn persist_session_guarded(
                 && (owns(
                     peer.agent_session_id.as_deref(),
                     peer.agent_session_binding.as_ref(),
-                ) || peer.prior_tool_session_ids.values().any(|parked| {
-                    owns(
-                        parked.agent_session_id.as_deref(),
-                        parked.agent_session_binding.as_ref(),
-                    )
-                }))
+                ) || peer.held_native_ids().any(|(id, owner)| owns(id, owner)))
         });
         if conflict {
             // A peer durably owns this sid, so the publication is a conflict to
@@ -920,22 +922,31 @@ mod tests {
             );
         }
         let profile = "sid-foreign-on-disk";
-        let mut owner = make_inst(profile, "owner");
-        owner.agent_session_id = Some(sid.into());
-        let claimant = make_inst(profile, "claimant");
-        let (_tmp, _home, storage) = seeded(profile, &[&owner, &claimant]);
-        assert_eq!(
-            persist_session_with_storage(
-                &storage,
-                &claimant.id,
-                &observation(sid),
-                &claimant.conversation_state(),
-            )
-            .outcome,
-            SidWrite::OwnershipConflict
-        );
-        assert_eq!(disk_sid(profile, &claimant.id), None);
-        assert_eq!(disk_sid(profile, &owner.id).as_deref(), Some(sid));
+        for held_by_link in [false, true] {
+            let mut owner = make_inst(profile, "owner");
+            if held_by_link {
+                owner.agent_switch_undo = Some(Box::new(crate::session::AgentSwitchUndo {
+                    agent_session_id: Some(sid.into()),
+                    ..Default::default()
+                }));
+            } else {
+                owner.agent_session_id = Some(sid.into());
+            }
+            let claimant = make_inst(profile, "claimant");
+            let (_tmp, _home, storage) = seeded(profile, &[&owner, &claimant]);
+            assert_eq!(
+                persist_session_with_storage(
+                    &storage,
+                    &claimant.id,
+                    &observation(sid),
+                    &claimant.conversation_state(),
+                )
+                .outcome,
+                SidWrite::OwnershipConflict,
+                "held_by_link={held_by_link}"
+            );
+            assert_eq!(disk_sid(profile, &claimant.id), None);
+        }
     }
 
     #[test]
@@ -973,11 +984,17 @@ mod tests {
                 ..Default::default()
             },
         );
+        let mut linked = make_inst(profile, "linked");
+        linked.agent_switch_undo = Some(Box::new(crate::session::AgentSwitchUndo {
+            agent_session_id: Some(sid.into()),
+            agent_session_binding: Some(binding.clone()),
+            ..Default::default()
+        }));
         let mut pinned = make_inst(profile, "pinned");
         pinned.resume_intent = ResumeIntent::Use(sid.into());
         pinned.resume_binding = Some(binding.clone());
         let expected = pinned.conversation_state();
-        let (_tmp, _home, storage) = seeded(profile, &[&first, &second, &parked, &pinned]);
+        let (_tmp, _home, storage) = seeded(profile, &[&first, &second, &parked, &linked, &pinned]);
         let mut live = pinned.clone();
         live.set_agent_conversation(Some(sid.into()), Some(binding.clone()), None);
         live.identity_publisher_launched = true;
@@ -1012,6 +1029,11 @@ mod tests {
         assert_eq!(
             parked_state.acp_session_id.as_deref(),
             Some("unrelated-acp")
+        );
+        let link = disk.iter().find(|row| row.id == linked.id).unwrap();
+        assert_eq!(
+            link.agent_switch_undo.as_ref().unwrap().agent_session_id,
+            None
         );
 
         parked

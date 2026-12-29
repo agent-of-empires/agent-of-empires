@@ -478,6 +478,7 @@ fn retained_resources(
     if row.agent_session_id.is_some()
         || row.agent_session_binding.is_some()
         || !row.prior_tool_session_ids.is_empty()
+        || row.agent_switch_undo.is_some()
         || row.resume_binding.is_some()
         || matches!(
             row.resume_intent,

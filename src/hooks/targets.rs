@@ -129,17 +129,10 @@ pub(crate) fn iter_hook_targets() -> Vec<HookTarget> {
                             .as_ref()
                             .map(|active| &active.binding),
                     ];
-                    let prior_bindings =
-                        instance
-                            .prior_tool_session_ids
-                            .values()
-                            .filter_map(|prior| {
-                                prior
-                                    .agent_session_binding
-                                    .as_ref()
-                                    .and_then(|binding| binding.execution.as_ref())
-                            });
-                    for binding in bindings.into_iter().flatten().chain(prior_bindings) {
+                    let held_bindings = instance
+                        .held_native_ids()
+                        .filter_map(|(_, binding)| binding?.execution.as_ref());
+                    for binding in bindings.into_iter().flatten().chain(held_bindings) {
                         if binding.filesystem != "host"
                             || crate::session::capture::store::declared_store(&binding.agent)
                                 .is_none()
