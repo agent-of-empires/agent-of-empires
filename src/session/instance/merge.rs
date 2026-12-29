@@ -435,6 +435,29 @@ impl Instance {
         self.acp_load_session_capable = None;
     }
 
+    /// Drop the agent switch link, parking any ids it holds under the current tool: after an
+    /// unfinished switch it is their only copy. The row's own parked ids win.
+    pub fn park_agent_switch_link(&mut self) {
+        let Some(link) = self.agent_switch_undo.take() else {
+            return;
+        };
+        if link.acp_session_id.is_none()
+            && link.agent_session_id.is_none()
+            && link.agent_session_binding.is_none()
+            && link.pi_session_path.is_none()
+        {
+            return;
+        }
+        self.prior_tool_session_ids
+            .entry(self.tool.clone())
+            .or_insert(PriorToolSession {
+                agent_session_id: link.agent_session_id,
+                agent_session_binding: link.agent_session_binding,
+                pi_session_path: link.pi_session_path,
+                acp_session_id: link.acp_session_id,
+            });
+    }
+
     /// Take on `new_tool`'s identity: the name plus the `agent_detect_as`
     /// alias resolved for it.
     ///
@@ -448,8 +471,7 @@ impl Instance {
     /// lookup rather than a config load, and the row ends up exactly as if it
     /// had been built on the new tool.
     fn adopt_tool(&mut self, new_tool: &str) {
-        // The link belongs to the tool it was saved under.
-        self.agent_switch_undo = None;
+        self.park_agent_switch_link();
         self.tool = new_tool.to_string();
         self.detect_as =
             tmux::status_rules::effective_detect_as(&self.source_profile, new_tool, "")
@@ -1426,6 +1448,22 @@ mod tests {
             inst.swap_account("claude");
             assert_eq!(inst.agent_name.as_deref(), expected, "{agent_name}");
         }
+    }
+
+    /// An unfinished switch leaves the row blank and the old ids only in the link.
+    #[test]
+    fn swap_tool_parks_the_ids_only_the_switch_link_holds() {
+        let mut inst = tool_instance("claude", "/home/user/project");
+        inst.agent_switch_undo = Some(Box::new(crate::session::AgentSwitchUndo {
+            acp_session_id: Some("acp-old".to_string()),
+            ..Default::default()
+        }));
+
+        inst.swap_tool("pi");
+        assert!(inst.agent_switch_undo.is_none());
+        inst.swap_tool("claude");
+
+        assert_eq!(inst.acp_session_id.as_deref(), Some("acp-old"));
     }
 
     /// A tool swap gives the row no execution, so the poller it may still hold watches files the
