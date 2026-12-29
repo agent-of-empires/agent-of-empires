@@ -2163,13 +2163,28 @@ pub async fn deliver<T: Serialize>(
     payload: &T,
     ttl_secs: u32,
 ) -> super::push_send::SendOutcome {
+    let may = std::future::ready(true);
+    deliver_while(push, login, client, sub, payload, ttl_secs, may).await
+}
+
+/// Like `deliver`, for a message that something else can hold back too: `still_may` is asked
+/// before the second try.
+pub async fn deliver_while<T: Serialize>(
+    push: &PushState,
+    login: &super::login::LoginManager,
+    client: &reqwest::Client,
+    sub: &Subscription,
+    payload: &T,
+    ttl_secs: u32,
+    still_may: impl std::future::Future<Output = bool>,
+) -> super::push_send::SendOutcome {
     let outcome = deliver_once(push, login, client, sub, payload, ttl_secs).await;
     if outcome != super::push_send::SendOutcome::Failed
         || super::push_expo::token(&sub.endpoint).is_none()
     {
         return outcome;
     }
-    if !push.expo.may_retry().await {
+    if !push.expo.may_retry().await || !still_may.await {
         return outcome;
     }
     deliver_once(push, login, client, sub, payload, ttl_secs).await

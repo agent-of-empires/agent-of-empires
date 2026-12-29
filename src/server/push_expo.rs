@@ -56,6 +56,8 @@ struct Ticket {
     endpoint: String,
     generation: u64,
     sent: Instant,
+    /// When to ask for the answer next.
+    ask: Instant,
 }
 
 impl Default for Expo {
@@ -73,13 +75,15 @@ impl Expo {
         let Some(id) = reply["data"]["id"].as_str() else {
             return;
         };
+        let sent = Instant::now();
         let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
         if tickets.len() < MAX_TICKETS {
             tickets.push(Ticket {
                 id: id.to_string(),
                 endpoint: subscription.endpoint.clone(),
                 generation: subscription.generation,
-                sent: Instant::now(),
+                sent,
+                ask: sent + RECEIPT_AFTER,
             });
         }
     }
@@ -98,16 +102,19 @@ impl Expo {
         let (due, wait) = tickets
             .drain(..)
             .filter(|t| now.duration_since(t.sent) < RECEIPT_KEPT)
-            .partition(|t| now.duration_since(t.sent) >= RECEIPT_AFTER);
+            .partition(|t| now >= t.ask);
         *tickets = wait;
         due
     }
 
-    /// Keep `due` for the next request, as far as there is room.
-    fn put_back(&self, due: Vec<Ticket>) {
+    /// Ask for these again later, as far as there is room.
+    fn put_back(&self, mut open: Vec<Ticket>, now: Instant) {
+        for ticket in &mut open {
+            ticket.ask = now + RECEIPT_AFTER;
+        }
         let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
         let room = MAX_TICKETS.saturating_sub(tickets.len());
-        tickets.extend(due.into_iter().take(room));
+        tickets.extend(open.into_iter().take(room));
     }
 }
 
@@ -135,7 +142,6 @@ pub(super) fn spawn_receipts(state: Arc<super::AppState>) {
             }
             if let Err(e) = check_receipts(&push, &client, Instant::now()).await {
                 tracing::warn!(target: "push", error = %e, "push: no receipts from Expo");
-                tick.reset_after(RECEIPT_AFTER);
             }
         }
     });
@@ -160,11 +166,16 @@ async fn check_receipts(push: &PushState, client: &reqwest::Client, now: Instant
     let reply = match fetch_receipts(&push.expo, client, &due).await {
         Ok(reply) => reply,
         Err(e) => {
-            push.expo.put_back(due);
+            push.expo.put_back(due, now);
             return Err(e);
         }
     };
-    for ticket in &due {
+    // Expo leaves out an answer it does not have yet.
+    let (answered, open): (Vec<_>, Vec<_>) = due
+        .into_iter()
+        .partition(|t| reply["data"][&t.id].is_object());
+    push.expo.put_back(open, now);
+    for ticket in &answered {
         let receipt = &reply["data"][&ticket.id];
         if receipt["status"] != "error" {
             continue;
@@ -270,7 +281,11 @@ pub(super) async fn send(
 fn classify(status: u16, reply: &Value) -> SendOutcome {
     match status {
         200..=299 if reply["data"]["status"] == "ok" => SendOutcome::Delivered,
-        200..=299 if error_code(&reply["data"]) == "DeviceNotRegistered" => SendOutcome::Gone,
+        200..=299 => match error_code(&reply["data"]) {
+            "DeviceNotRegistered" => SendOutcome::Gone,
+            "MessageRateExceeded" => SendOutcome::Failed,
+            _ => SendOutcome::Rejected,
+        },
         413 => SendOutcome::TooLarge,
         429 | 500.. => SendOutcome::Failed,
         _ => SendOutcome::Rejected,
@@ -295,7 +310,9 @@ fn error_code(ticket: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::super::login::LoginManager;
-    use super::super::push::{deliver, deliver_all, login_binding, PushState};
+    use super::super::push::{
+        base64_url_decode, deliver, deliver_all, deliver_while, login_binding, PushState,
+    };
     use super::*;
     use axum::{extract::State, http::StatusCode, http::Uri, Json};
     use tokio::sync::{mpsc, oneshot};
@@ -371,6 +388,38 @@ mod tests {
         (dir, push, logins, login, expo)
     }
 
+    /// Open a message with the phone's keys, as the app does.
+    fn open(message: &Value) -> Value {
+        use aes_gcm::{aead::Aead, Aes128Gcm, KeyInit};
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        use sha2::Sha256;
+        let body = base64_url_decode(message.as_str().unwrap()).unwrap();
+        let (salt, sender, sealed) = (&body[..16], &body[21..86], &body[86..]);
+        let key = p256::SecretKey::from_slice(&[7; 32]).unwrap();
+        let sender_key = p256::PublicKey::from_sec1_bytes(sender).unwrap();
+        let shared = p256::ecdh::diffie_hellman(key.to_nonzero_scalar(), sender_key.as_affine());
+        let mut info = b"WebPush: info\0".to_vec();
+        info.extend_from_slice(key.public_key().to_sec1_point(false).as_bytes());
+        info.extend_from_slice(sender);
+        let derive = |salt: &[u8], secret: &[u8], info: &[u8], out: &mut [u8]| {
+            let kdf = hkdf::Hkdf::<Sha256>::new(Some(salt), secret);
+            kdf.expand(info, out).unwrap();
+        };
+        let (mut secret, mut cek, mut nonce) = ([0u8; 32], [0u8; 16], [0u8; 12]);
+        derive(
+            &[9; 16],
+            shared.raw_secret_bytes().as_ref(),
+            &info,
+            &mut secret,
+        );
+        derive(salt, &secret, b"Content-Encoding: aes128gcm\0", &mut cek);
+        derive(salt, &secret, b"Content-Encoding: nonce\0", &mut nonce);
+        let cipher = Aes128Gcm::new((&cek).into());
+        let mut opened = cipher.decrypt((&nonce).into(), sealed).unwrap();
+        assert_eq!(opened.pop(), Some(2), "the end mark");
+        serde_json::from_slice(&opened).unwrap()
+    }
+
     #[tokio::test]
     async fn a_signed_in_phone_gets_unreadable_content_and_a_signed_out_one_nothing() {
         let (_dir, push, logins, login, mut expo) = signed_in_phone().await;
@@ -391,6 +440,8 @@ mod tests {
             (&message["ttl"], &message["mutableContent"]),
             (&json!(60), &json!(true))
         );
+        assert_eq!(message["data"]["key"], device_id(&phone.p256dh));
+        assert_eq!(open(&message["data"]["message"]), payload);
         let sent = message.to_string();
         for private in ["Claude", "notes.txt", "aoe.example", "session-s-1"] {
             assert!(!sent.contains(private), "{private} is readable");
@@ -428,6 +479,7 @@ mod tests {
             ),
             (200, error("DeviceNotRegistered"), Gone),
             (200, error("InvalidCredentials"), Rejected),
+            (200, error("MessageRateExceeded"), Failed),
             (200, Value::Null, Rejected),
             (404, Value::Null, Rejected),
             (410, Value::Null, Rejected),
@@ -470,18 +522,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_second_try_goes_only_to_a_signed_in_phone_and_not_while_aoe_stops() {
-        for (signs_out, stops, want) in [
-            (false, false, SendOutcome::Delivered),
-            (true, false, SendOutcome::Gone),
-            (false, true, SendOutcome::Failed),
+    async fn a_second_try_goes_only_to_a_signed_in_phone_while_it_may() {
+        for (signs_out, stops, may, want) in [
+            (false, false, true, SendOutcome::Delivered),
+            (true, false, true, SendOutcome::Gone),
+            (false, true, true, SendOutcome::Failed),
+            (false, false, false, SendOutcome::Failed),
         ] {
             let (_dir, push, logins, login, mut expo) = signed_in_phone().await;
             let phone = push.store.get(PHONE).await.unwrap();
             let client = super::super::push_send::build_client().unwrap();
             let payload = json!({"tag": "session-s-1"});
+            let may = std::future::ready(may);
             let (outcome, ()) = tokio::join!(
-                deliver(&push, &logins, &client, &phone, &payload, 60),
+                deliver_while(&push, &logins, &client, &phone, &payload, 60, may),
                 async {
                     let (.., answer) = expo.next().await;
                     if signs_out {
@@ -505,11 +559,14 @@ mod tests {
     #[tokio::test]
     async fn a_phone_whose_app_is_gone_is_removed_unless_it_signed_up_again() {
         for signs_up_again in [false, true] {
-            let (_dir, push, _logins, _login, mut expo) = signed_in_phone().await;
+            let (_dir, push, logins, _login, mut expo) = signed_in_phone().await;
             let phone = push.store.get(PHONE).await.unwrap();
             let client = super::super::push_send::build_client().unwrap();
-            push.expo
-                .keep_ticket(&json!({"data": {"id": "ticket"}}), &phone);
+            let payload = json!({"tag": "session-s-1"});
+            tokio::join!(
+                deliver(&push, &logins, &client, &phone, &payload, 60),
+                expo.answer(200, json!({"data": {"status": "ok", "id": "ticket"}}))
+            );
             if signs_up_again {
                 let mut again = phone.clone();
                 again.auth = b64url(&[8; 16]);
@@ -521,12 +578,18 @@ mod tests {
                 .unwrap();
             assert!(expo.0.try_recv().is_err(), "asked too early");
 
-            let later = Instant::now() + RECEIPT_AFTER;
-            let (failed, _) = tokio::join!(
-                check_receipts(&push, &client, later),
-                expo.answer(503, Value::Null)
-            );
-            failed.unwrap_err();
+            let mut later = Instant::now() + RECEIPT_AFTER;
+            // Expo has a fault, then no answer from Apple yet.
+            for (status, reply) in [(503, Value::Null), (200, json!({"data": {}}))] {
+                let (checked, _) = tokio::join!(
+                    check_receipts(&push, &client, later),
+                    expo.answer(status, reply)
+                );
+                assert_eq!(checked.is_ok(), status == 200);
+                check_receipts(&push, &client, later).await.unwrap();
+                assert!(expo.0.try_recv().is_err(), "asked again at once");
+                later += RECEIPT_AFTER;
+            }
 
             let gone = json!({"status": "error", "details": {"error": "DeviceNotRegistered"}});
             let (checked, (path, body)) = tokio::join!(
@@ -540,8 +603,9 @@ mod tests {
             );
             assert_eq!(push.store.get(PHONE).await.is_some(), signs_up_again);
 
+            later += RECEIPT_AFTER;
             check_receipts(&push, &client, later).await.unwrap();
-            assert!(expo.0.try_recv().is_err(), "asked twice");
+            assert!(expo.0.try_recv().is_err(), "asked after the answer");
 
             if !signs_up_again {
                 let failure = || push.store.delivery(PHONE).and_then(|d| d.last_failure);

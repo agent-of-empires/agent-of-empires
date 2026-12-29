@@ -76,11 +76,12 @@ async function removeFromServer(endpoint: string): Promise<void> {
 
 /**
  * A browser's address dies with its subscription. The app's address stays alive, so its keys go
- * only after the server has let go; until then they are needed to read what still arrives.
+ * only after the server has let go; until then they are needed to read what still arrives. Keys
+ * left behind after that do no harm: nothing is sent to them.
  */
 async function removeAppDevice(sub: DeviceSubscription): Promise<void> {
   await removeFromServer(sub.endpoint);
-  await sub.unsubscribe();
+  await sub.unsubscribe().catch(() => {});
 }
 
 async function testFailureMessage(resp: Response): Promise<string | null> {
@@ -159,15 +160,18 @@ async function refresh() {
       status = await fetchStatus(sub?.endpoint);
     } catch {
       if (!live()) return;
-      if (perm === "granted" && sub) writePushWanted(true);
+      const on = perm === "granted" && !!sub && (!inPhoneApp() || readPushWanted());
+      if (on) writePushWanted(true);
       if (perm === "denied") publish(gen, { state: { kind: "denied" } });
-      else publish(gen, { state: perm === "granted" && sub ? { kind: "enabled" } : { kind: "off" } });
+      else publish(gen, { state: { kind: on ? "enabled" : "off" } });
       return;
     }
     if (!live()) return;
     if (!status.enabled) return publish(gen, { state: { kind: "disabled-by-server" }, health: "unknown" });
-    // Subscriptions made before intent was recorded count as wanted.
-    const wanted = readPushWanted() || (perm === "granted" && !!sub);
+    // Subscriptions made before intent was recorded count as wanted. The app's keys alone do not:
+    // turning off can leave them behind.
+    const known = !inPhoneApp() || status.subscription?.registered === true;
+    const wanted = readPushWanted() || (perm === "granted" && !!sub && known);
     if (wanted) writePushWanted(true);
     let next = classifyPushHealth({
       wanted,
@@ -182,6 +186,7 @@ async function refresh() {
     const unbound = status.subscription?.session_bound === false;
     if (
       sub &&
+      wanted &&
       perm === "granted" &&
       (next === "server-forgot" || (next === "healthy" && !status.subscription) || unbound)
     ) {
@@ -195,7 +200,7 @@ async function refresh() {
       else if (!ok && next === "healthy") next = "server-forgot";
     }
     if (perm === "denied") publish(gen, { health: next, state: { kind: "denied" } });
-    else publish(gen, { health: next, state: perm === "granted" && sub ? { kind: "enabled" } : { kind: "off" } });
+    else publish(gen, { health: next, state: { kind: perm === "granted" && sub && wanted ? "enabled" : "off" } });
   } catch (e) {
     publish(gen, { state: errorState(e) });
   }

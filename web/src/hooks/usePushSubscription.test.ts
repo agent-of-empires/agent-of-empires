@@ -297,16 +297,41 @@ describe("usePushSubscription in the phone app", () => {
     expect(localStorage.getItem("aoe.push.wanted")).toBe(problem ? "1" : null);
   });
 
-  it("frees the buttons when the app never answers", async () => {
+  it("stays off when the server let go but the app kept its keys", async () => {
+    const app = installApp("granted");
+    installFetch(statusWith(serverSub({ registered: false, owned: false, session_bound: false })));
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    app.unsubscribe.mockRejectedValue(new Error("keychain"));
+    expect(await act_(result, "disable")).toEqual({ kind: "off" });
+
+    calls = [];
+    expect(await act_(result, "refresh")).toEqual({ kind: "off" });
+    expect(called("/api/push/subscribe")).toBe(false);
+    installFetch({ statusError: new Error("offline") });
+    expect(await act_(result, "refresh")).toEqual({ kind: "off" });
+  });
+
+  it("registers no keys the app is still about to forget", async () => {
     const app = installApp("granted");
     const { result } = await mountAndSettle();
     await act_(result, "enable");
-    app.unsubscribe.mockReturnValue(new Promise(() => {}));
+    const forget = app.unsubscribe.getMockImplementation()!;
+    let finish = () => {};
+    app.unsubscribe.mockImplementation(() => new Promise<void>((done) => (finish = done)).then(forget));
     vi.useFakeTimers();
     try {
       const disabled = act_(result, "disable");
       await vi.advanceTimersByTimeAsync(APP_ANSWER_MS);
-      expect(await disabled).toEqual({ kind: "enabled", problem: "The app did not answer." });
+      expect(await disabled).toEqual({ kind: "off" });
+
+      calls = [];
+      const enabled = act_(result, "enable");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(called("/api/push/subscribe")).toBe(false);
+      finish();
+      expect(await enabled).toEqual({ kind: "enabled" });
+      expect(app.subscribe).toHaveBeenCalledTimes(2); // new keys
     } finally {
       vi.useRealTimers();
     }

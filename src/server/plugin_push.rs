@@ -7,7 +7,7 @@ use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Semaphore;
 
-use super::push::{build_push_url, deliver, live_subscriptions, PushState, Subscription};
+use super::push::{build_push_url, deliver_while, live_subscriptions, PushState, Subscription};
 use super::push_send::{build_client, PushPayload, PUSH_TTL_SECS};
 use super::state::WebWatch;
 use super::AppState;
@@ -175,13 +175,14 @@ async fn send(
         return;
     }
     let body = body(sub, message);
-    let outcome = deliver(
+    let outcome = deliver_while(
         push,
         &state.login_manager,
         client,
         sub,
         &body,
         PUSH_TTL_SECS,
+        async { held_back(state, request).await.is_none() },
     )
     .await;
     if request.clear && outcome == crate::server::push_send::SendOutcome::Delivered {

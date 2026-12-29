@@ -57,20 +57,31 @@ function answered<T>(call: Promise<T>): Promise<T> {
   return Promise.race([call, late]).finally(() => clearTimeout(timer));
 }
 
+// What the app is still changing, also after the page gave up waiting. Until that has ended, nothing here knows which
+// keys the app has.
+const changes = new WeakMap<AppPush, Promise<unknown>>();
+
 function appDevice(app: AppPush): PushDevice {
+  const change = <T>(call: Promise<T>): Promise<T> => {
+    changes.set(
+      app,
+      call.catch(() => {}),
+    );
+    return answered(call);
+  };
   const wrap = (sub: AppSubscription): DeviceSubscription => ({
     endpoint: sub.endpoint,
     body: sub,
     keyMatches: () => true, // the app's messages are not signed with the server key
-    unsubscribe: () => answered(app.unsubscribe()),
+    unsubscribe: () => change(app.unsubscribe()),
   });
   return {
     status: async () => {
-      const { permission, subscription } = await answered(app.status());
+      const { permission, subscription } = await answered(Promise.resolve(changes.get(app)).then(() => app.status()));
       return { permission, sub: subscription && wrap(subscription) };
     },
     requestPermission: () => app.requestPermission(), // no limit: it waits for the person
-    subscribe: async () => wrap(await answered(app.subscribe())),
+    subscribe: async () => wrap(await change(app.subscribe())),
   };
 }
 
