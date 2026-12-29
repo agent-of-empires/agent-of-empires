@@ -15,6 +15,8 @@ public class AoePushModule: Module {
     AsyncFunction("create") { (origin: String, endpoint: String, name: String) -> [String: String] in
       try PushStore.dropEarlierInstall()
       let record = PushRecord(origin: origin, name: name, endpoint: endpoint, keys: PushKeys())
+      // One that was left over would count again.
+      try PushStore.clearCount(origin: origin)
       try PushStore.save(record)
       return try AoePushModule.subscription(record)
     }

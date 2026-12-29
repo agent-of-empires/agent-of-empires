@@ -81,9 +81,9 @@ enum PushStore {
     switch SecItemCopyMatching(all as CFDictionary, &found) {
     case errSecItemNotFound: return 0
     case errSecSuccess:
-      return (found as? [[String: Any]])?.reduce(0) { sum, item in
+      return try? (found as? [[String: Any]])?.reduce(0) { sum, item in
         guard let origin = item[kSecAttrAccount as String] as? String, let data = item[kSecValueData as String] as? Data,
-          (try? record(origin: origin)) != nil, let count = try? JSONDecoder().decode(PushCount.self, from: data)
+          try record(origin: origin) != nil, let count = try? JSONDecoder().decode(PushCount.self, from: data)
         else { return sum }
         return sum + count.badge
       }

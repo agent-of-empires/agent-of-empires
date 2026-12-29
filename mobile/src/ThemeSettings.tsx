@@ -4,6 +4,7 @@ import type { Server } from "./servers.ts";
 import { Initial } from "./ServerSheet";
 import {
   chooseHow,
+  isBuiltin,
   isSame,
   lookOf,
   mergeThemes,
@@ -58,8 +59,11 @@ export function ThemeSettings(props: {
 
   // The picks too, whose server may be away.
   const picks = [theming.one, theming.light, theming.dark].filter((pick) => pick !== null);
-  // A pick keeps its own server, also when another one has the same theme.
-  const themes = mergeThemes([...found, ...picks]).map((c) => ({ ...c, ...picks.find((pick) => isSame(pick, c)) }));
+  // A pick of a server's own theme keeps that server, also when another one has the same.
+  const themes = mergeThemes([...found, ...picks]).map((c) => ({
+    ...c,
+    ...picks.find((pick) => !isBuiltin(pick.theme) && isSame(pick, c)),
+  }));
 
   const how = (value: Theming["how"], label: string) => {
     const checked = theming.how === value;
