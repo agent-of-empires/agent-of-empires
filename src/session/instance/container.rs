@@ -982,6 +982,7 @@ impl Instance {
                         &self.container_workdir(),
                         self.is_yolo_mode(),
                     )?;
+                    anyhow::ensure!(!self.keep_container, ContainerHeldByWorker);
                     container.start()?;
                     container.ensure_up_over_aside()?;
                     self.finish_container_reuse(
@@ -1020,6 +1021,7 @@ impl Instance {
         if replace.is_none() {
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
         }
+        anyhow::ensure!(!self.keep_container, ContainerHeldByWorker);
         // A `before_start` hook may have reloaded the row, which records the
         // requested image again.
         if let Some(sandbox) = self.sandbox_info.as_mut() {

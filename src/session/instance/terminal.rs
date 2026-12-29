@@ -464,7 +464,7 @@ impl Instance {
             crate::session::AgentStillStarting
         );
         anyhow::ensure!(
-            !self.keep_container || !exists || attach,
+            !self.keep_container || attach,
             crate::session::ContainerHeldByWorker
         );
         let generation = (!attach)

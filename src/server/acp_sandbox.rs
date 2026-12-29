@@ -3117,8 +3117,9 @@ mod tests {
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
     async fn a_container_terminal_leaves_another_workers_container() {
-        // (the agent; the container was built for another tool)
+        // (the agent; the container was built for another tool, or is absent)
         for (agent, rebuild) in [
+            ("running without a container", true),
             ("running", true),
             ("starting", true),
             ("starting", false),
@@ -3136,17 +3137,20 @@ mod tests {
             std::fs::create_dir(&project).unwrap();
             let instance = construction_instance(&project);
             let name = &instance.sandbox_info.as_ref().unwrap().container_name;
-            seed_running_resource(runtime.path(), "old", name);
+            let absent = agent == "running without a container";
             let old = runtime.path().join("resources/old");
-            if rebuild {
-                std::fs::write(old.join("agent"), "another-tool").unwrap();
+            if !absent {
+                seed_running_resource(runtime.path(), "old", name);
+                if rebuild {
+                    std::fs::write(old.join("agent"), "another-tool").unwrap();
+                }
+                std::fs::write(old.join("layer"), "").unwrap();
             }
-            std::fs::write(old.join("layer"), "").unwrap();
             let (state, store) = native(&instance).await;
             let supervisor = &state.acp_supervisor;
             let (mut lease, mut in_hook) = (None, None);
             match agent {
-                "running" => {
+                "running" | "running without a container" => {
                     supervisor.test_insert_worker(&instance.id).await;
                 }
                 "starting" => {
@@ -3181,7 +3185,13 @@ mod tests {
             )
             .await;
             drop((lease, in_hook));
-            assert!(old.join("layer").exists(), "{case}");
+            if absent {
+                let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
+                let created = calls.lines().any(|line| line.starts_with("run "));
+                assert!(!created, "{case}: {calls}");
+            } else {
+                assert!(old.join("layer").exists(), "{case}");
+            }
             assert_eq!(generation(), admitted, "{case}: the launch stays valid");
             // A running container of this tool is attached to, which ends no start.
             if !rebuild {
@@ -3194,7 +3204,7 @@ mod tests {
                 continue;
             }
             let error = opened.expect_err("the terminal is refused");
-            let refused = if agent == "running" {
+            let refused = if agent.starts_with("running") {
                 error.is::<crate::session::ContainerHeldByWorker>()
             } else {
                 error.is::<crate::session::AgentStillStarting>()
@@ -3417,6 +3427,56 @@ mod tests {
                     let refused = error.is::<crate::session::LifecycleReservationError>();
                     assert!(refused, "{change}: {error:#}");
                 }
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_terminal_brings_up_no_container_for_a_worker_that_arrived_in_its_hook() {
+        for stopped in [false, true] {
+            let _app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|c| {
+                c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                c.host_hooks.before_start = vec!["true".into()];
+            })
+            .unwrap();
+            let (runtime, _path) = construction_runtime();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut terminal = construction_instance(&project);
+            let _hooks = ConstructionHookCleanup(terminal.id.clone());
+            if stopped {
+                let name = &terminal.sandbox_info.as_ref().unwrap().container_name;
+                seed_running_resource(runtime.path(), "old", name);
+                std::fs::write(runtime.path().join("resources/old/running"), "false").unwrap();
+            }
+            let (state, _store) = native(&terminal).await;
+            tokio::task::spawn_blocking(move || {
+                let native =
+                    NativeSessionStore::open(state.clone(), &terminal.source_profile, None)
+                        .unwrap();
+                let opened = terminal.start_container_terminal_with_hook_in(
+                    0,
+                    None,
+                    &native,
+                    false,
+                    |_| Ok(()),
+                    |launch: &mut Instance, config: &crate::session::LaunchConfig| {
+                        launch.keep_container = true;
+                        launch.mint_before_start_env(config)
+                    },
+                );
+                let error = opened.err().expect("refused");
+                let held = error.is::<crate::session::ContainerHeldByWorker>();
+                assert!(held, "stopped={stopped}: {error:#}");
+                let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
+                let came_up = |line: &str| line.starts_with("run ") || line.starts_with("start ");
+                assert!(!calls.lines().any(came_up), "stopped={stopped}: {calls}");
             })
             .await
             .unwrap();
