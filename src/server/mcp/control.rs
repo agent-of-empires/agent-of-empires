@@ -873,6 +873,15 @@ impl McpServer {
                 ),
                 None,
             ),
+            PaneReadiness::OmpUnreadable => (
+                false,
+                PromptDelivery::BlockedWaiting,
+                Some(
+                    "AoE could not read Oh My Pi's screen, so the prompt was not typed. Install the Oh My Pi plugin with `aoe plugin install gh:agent-of-empires/plugin-omp`, or update it to 0.9.1 or later. You can also type the prompt in the session's terminal."
+                        .to_string(),
+                ),
+                None,
+            ),
             PaneReadiness::DeclaredBlock => (
                 false,
                 PromptDelivery::BlockedWaiting,
@@ -990,6 +999,10 @@ impl McpServer {
                 AGENT_BLOCKED,
                 TerminalPromptBlocker::DeclaredBlock.to_string(),
             ))),
+            PaneReadiness::OmpUnreadable => Err(Box::new(tool_error(
+                "waiting",
+                "AoE could not read Oh My Pi's screen, so the prompt was not typed. Install the Oh My Pi plugin with `aoe plugin install gh:agent-of-empires/plugin-omp`, or update it to 0.9.1 or later. You can also type the prompt in the session's terminal.",
+            ))),
             readiness if refuses_send(readiness) => Err(Box::new(tool_error(
                 "waiting",
                 "The agent is waiting on a dialog or question in its terminal, or its pane could \
@@ -1078,6 +1091,9 @@ enum PaneReadiness {
     AtPrompt,
     /// A rule matched a dialog or question waiting for a person.
     Waiting,
+    /// A bundled fallback without a pane detector could not read its screen, so AoE
+    /// could not rule out a dialog.
+    OmpUnreadable,
     /// The screen matched a blocked marker the agent's plugin integration declares, so the
     /// input box is not what takes input, whatever its status rules say.
     DeclaredBlock,
@@ -1184,17 +1200,28 @@ fn readiness_without_detector(
     if declared_block {
         return PaneReadiness::DeclaredBlock;
     }
+    let matched_waiting_rule = screen.and_then(|screen| {
+        let rules_tool = crate::tmux::status_rules::detection_tool(
+            &instance.source_profile,
+            &instance.tool,
+            &instance.detect_as,
+        );
+        crate::tmux::status_rules::matched_rule(&instance.source_profile, &rules_tool, screen)
+    }) == Some(crate::session::Status::Waiting);
     match crate::tmux::no_detector_verdict(
         &instance.source_profile,
         &instance.tool,
         &instance.detect_as,
         screen,
     ) {
-        crate::tmux::NoDetectorVerdict::Waiting => PaneReadiness::Waiting,
+        crate::tmux::NoDetectorVerdict::Waiting if matched_waiting_rule => PaneReadiness::Waiting,
+        crate::tmux::NoDetectorVerdict::Waiting => PaneReadiness::OmpUnreadable,
         crate::tmux::NoDetectorVerdict::Allowed if input_line == crate::tmux::InputLine::Draft => {
             PaneReadiness::Drafted
         }
-        crate::tmux::NoDetectorVerdict::Allowed => PaneReadiness::AtPrompt,
+        // A configured Idle match is not proof of the composer. Nothing here has a
+        // prompt-box rule, so answer at once instead of waiting for a timeout.
+        crate::tmux::NoDetectorVerdict::Allowed => PaneReadiness::NoPromptRule,
         crate::tmux::NoDetectorVerdict::NotYet => PaneReadiness::NotYet,
         crate::tmux::NoDetectorVerdict::NoRule => PaneReadiness::NoPromptRule,
     }
@@ -1207,6 +1234,7 @@ fn refuses_send(readiness: PaneReadiness) -> bool {
     matches!(
         readiness,
         PaneReadiness::Waiting
+            | PaneReadiness::OmpUnreadable
             | PaneReadiness::DeclaredBlock
             | PaneReadiness::Drafted
             | PaneReadiness::Unreadable
@@ -1812,7 +1840,13 @@ blocked_markers = ["reached the concurrent session limit"]
                 false,
                 PaneReadiness::NoPromptRule,
             ),
-            ("omp-no-detector", "omp", 0, false, PaneReadiness::Waiting),
+            (
+                "omp-no-detector",
+                "omp",
+                0,
+                false,
+                PaneReadiness::OmpUnreadable,
+            ),
         ] {
             let mut instance = Instance::new(
                 &format!("mcp-one-capture-{case}"),
@@ -1974,6 +2008,48 @@ blocked_markers = ["reached the concurrent session limit"]
                 "{detected:?} {input_line:?}"
             );
             assert_eq!(refuses_send(want), refused, "{want:?}");
+        }
+    }
+
+    #[test]
+    fn readiness_without_detector_maps_configured_rules_to_their_own_readiness() {
+        use crate::tmux::InputLine::Empty;
+        const PROFILE: &str = "mcp-no-detector-readiness-test";
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let rule =
+            |status: crate::agents::HookStatus, text: &str| crate::session::config::StatusRule {
+                status,
+                contains: Some(text.to_string()),
+                regex: None,
+            };
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("custom-agent".to_string())
+            .or_default()
+            .status_rules = vec![
+            rule(crate::agents::HookStatus::Idle, "composer ready"),
+            rule(crate::agents::HookStatus::Waiting, "confirm?"),
+            rule(crate::agents::HookStatus::Running, "working"),
+        ];
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+        let mut instance = Instance::new("mcp-ready-map", "/tmp/aoe-mcp-ready-map");
+        instance.source_profile = PROFILE.into();
+        instance.tool = "custom-agent".into();
+        // (screen, readiness)
+        let cases = [
+            ("composer ready", PaneReadiness::NoPromptRule),
+            ("confirm?", PaneReadiness::Waiting),
+            ("working", PaneReadiness::NotYet),
+            ("plain output", PaneReadiness::NoPromptRule),
+        ];
+        for (screen, want) in cases {
+            assert_eq!(
+                readiness_without_detector(&instance, Some(screen), Empty, false),
+                want,
+                "{screen}"
+            );
         }
     }
 

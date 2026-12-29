@@ -5,9 +5,10 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup } from "@testing-library/react";
-import { openInNewTab } from "../../../lib/openInNewTab";
+import { openInNewTab, openWebTab } from "../../../lib/openInNewTab";
 
 const URL_ANY = "/api/sessions/s1/artifacts/shot.png";
+const APP = "Mozilla/5.0 (iPhone) Mobile/15E148 AoEApp/1";
 
 beforeEach(() => {
   vi.stubGlobal("URL", {
@@ -21,6 +22,21 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe("openWebTab", () => {
+  it.each([
+    ["the app opened a web address", APP, "https://example.org/", true],
+    ["the app ignored another scheme", APP, "data:text/html,x", false],
+    ["a browser blocked the tab", "Mozilla/5.0 (iPhone) Safari/604.1", "https://example.org/", false],
+  ])("tells whether %s when window.open answers null", (_, userAgent, url, opened) => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(userAgent);
+    vi.stubGlobal(
+      "open",
+      vi.fn(() => null),
+    );
+    expect(openWebTab(url)).toBe(opened);
+  });
 });
 
 describe("openInNewTab", () => {
@@ -77,5 +93,16 @@ describe("openInNewTab", () => {
     expect(URL.revokeObjectURL).not.toHaveBeenCalled();
     vi.runAllTimers();
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:mock-url");
+  });
+
+  it("saves a file under its own name in the phone app, which has no tab to show it", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(APP);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("x")));
+    const open = vi.fn(() => null);
+    vi.stubGlobal("open", open);
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    expect(await openInNewTab("/api/sessions/s1/acp/attachments/7f3a", "plan.txt")).toEqual({ ok: true });
+    expect((click.mock.contexts[0] as HTMLAnchorElement).download).toBe("plan.txt");
+    expect(open.mock.calls).toEqual([["about:blank", "_blank"]]);
   });
 });

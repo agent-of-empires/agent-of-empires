@@ -39,9 +39,21 @@ pub fn idle_reap_candidates(
             .tmux_session()
             .ok()
             .is_some_and(|s| attached.contains(s.name()));
+        let is_fallback = crate::tmux::is_bundled_fallback_without_pane_detector(
+            &crate::tmux::status_rules::detection_tool(
+                &inst.source_profile,
+                &inst.tool,
+                &inst.detect_as,
+            ),
+        );
+        let status = if is_fallback {
+            inst.shown_status()
+        } else {
+            inst.status
+        };
         if should_auto_stop_session(
             now,
-            inst.status,
+            status,
             inst.idle_entered_at,
             inst.last_accessed_at,
             is_attached,
@@ -111,9 +123,21 @@ pub fn claim_idle_stop(
         if inst.is_structured() {
             return Ok(None);
         }
+        let is_fallback = crate::tmux::is_bundled_fallback_without_pane_detector(
+            &crate::tmux::status_rules::detection_tool(
+                &inst.source_profile,
+                &inst.tool,
+                &inst.detect_as,
+            ),
+        );
+        let status = if is_fallback {
+            inst.shown_status()
+        } else {
+            inst.status
+        };
         let eligible = should_auto_stop_session(
             now,
-            inst.status,
+            status,
             inst.idle_entered_at,
             inst.last_accessed_at,
             false,
@@ -216,5 +240,34 @@ mod tests {
 
         let stored = storage.load().unwrap();
         assert_eq!(stored[0].status, Status::Stopped);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_live_pane_without_detection_is_never_an_idle_candidate() {
+        // A live pane whose tool has no detector shows as Running to Clients while the stored
+        // status is Idle; idle auto-stop and the sleep inhibitor must read the shown status.
+        let _registry = crate::plugin::install_test_registry(vec![]);
+        let mut inst = idle_instance("unreadable-live-pane");
+        inst.tool = "omp".into();
+        assert_eq!(
+            inst.shown_status(),
+            Status::Running,
+            "shown as Running while stored Idle"
+        );
+        let candidates = idle_reap_candidates(
+            std::slice::from_ref(&inst),
+            Timestamp::now(),
+            &HashSet::new(),
+            |_| 60,
+        );
+        assert!(
+            candidates.is_empty(),
+            "an unreadable live pane is never auto-stopped"
+        );
+        assert!(
+            inst.has_recent_activity(std::time::Duration::from_secs(5)),
+            "an unreadable live pane counts as active"
+        );
     }
 }
