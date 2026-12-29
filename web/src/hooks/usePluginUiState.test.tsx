@@ -141,6 +141,34 @@ describe("usePluginUiState generation", () => {
     expect(result.current.generation).toBe(1);
   });
 
+  it("leaves out a page's read that the server answered before the poll shown meanwhile", async () => {
+    const seeded = { ...revised({ "acme.kit": { "": 1 } }), notifications: [note(1, "seed")] };
+    const newer = {
+      ...revised({ "acme.kit": { "": 2 } }),
+      notifications: [note(1, "seed"), note(2, "Build failed", { tone: "danger" })],
+    };
+    const { result } = mountPolling(seeded);
+    await tick(0);
+    let answerRead!: (state: PluginUiState) => void;
+    let answerPoll!: (state: PluginUiState) => void;
+    fetchMock.mockReset();
+    fetchMock
+      .mockReturnValueOnce(new Promise((r) => (answerPoll = r)))
+      .mockReturnValueOnce(new Promise((r) => (answerRead = r)))
+      .mockResolvedValue(newer);
+    await tick(3000);
+    const read = result.current.read();
+    await act(async () => answerPoll(newer));
+    await act(async () => {
+      answerRead(seeded);
+      await read;
+    });
+    expect(result.current.revisions).toEqual(newer.revisions);
+    expect(result.current.generation).toBe(0);
+    await tick(3000);
+    expect(vi.mocked(reportError).mock.calls).toEqual([["Build failed"]]);
+  });
+
   it.each([
     { name: "keeps an open pane when the same Daemon comes back", restarted: false, pollFails: false, extraLoads: 0 },
     {

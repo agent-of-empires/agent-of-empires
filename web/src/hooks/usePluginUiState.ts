@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { fetchPluginUiState, type PluginPage, type PluginUiEntry, type PluginUiNotification } from "../lib/api";
+import {
+  fetchPluginUiState,
+  type PluginPage,
+  type PluginUiEntry,
+  type PluginUiNotification,
+  type PluginUiState,
+} from "../lib/api";
 import { onDaemonChanged } from "../lib/connectionState";
 import { reportError, reportInfo, reportOpenLink } from "../lib/toastBus";
 
@@ -41,6 +47,7 @@ export function usePluginUiState() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const lastNotifySeqRef = useRef<number | null>(null);
   const pokeRef = useRef<() => void>(() => {});
+  const readRef = useRef<(init?: RequestInit) => Promise<PluginUiState | null>>(async () => null);
 
   useEffect(() => {
     let cancelled = false;
@@ -50,6 +57,8 @@ export function usePluginUiState() {
     let boostUntil = 0;
     let outage = false;
     let lastRevisions: Record<string, Record<string, number>> = {};
+    let started = 0;
+    let shown = 0;
 
     const apply = (notifications: PluginUiNotification[]) => {
       const maxSeq = notifications.reduce((m, n) => Math.max(m, n.seq), 0);
@@ -71,7 +80,34 @@ export function usePluginUiState() {
       timer = setTimeout(() => void tick(), delay);
     };
 
-    // Recursive setTimeout so polls never overlap and a slow response can't roll back state.
+    // A page's read can overlap the poll, so an answer older than the one shown is not applied.
+    const read = async (init?: RequestInit) => {
+      const order = ++started;
+      const before = shown;
+      const state = await fetchPluginUiState(init);
+      if (cancelled || state === null || order < shown) return state;
+      const nextRevisions = state.revisions ?? {};
+      // The daemon restarts its revision counters at zero, so after an outage or a step back equal numbers no longer mean unchanged content.
+      const wentBack = Object.entries(lastRevisions).some(([plugin, scopes]) =>
+        Object.entries(scopes).some(([scope, rev]) => (nextRevisions[plugin]?.[scope] ?? -1) < rev),
+      );
+      const lastSeq = state.notifications.reduce((m, n) => Math.max(m, n.seq), 0);
+      // Another answer came meanwhile: a step back then means this one is older, not that the daemon restarted.
+      if (shown !== before && (wentBack || lastSeq < (lastNotifySeqRef.current ?? 0))) return state;
+      shown = order;
+      if (outage || wentBack) setGeneration((g) => g + 1);
+      outage = false;
+      lastRevisions = nextRevisions;
+      setEntries((prev) => keepIfEqual(prev, state.entries));
+      setRevisions((prev) => keepIfEqual(prev, nextRevisions));
+      setRegistryRevision(state.registry_revision ?? 0);
+      setConfigRevision(state.config_revision ?? 0);
+      setPages((prev) => keepIfEqual(prev, state.pages ?? []));
+      apply(state.notifications);
+      return state;
+    };
+
+    // Recursive setTimeout so polls never overlap.
     const tick = async () => {
       if (inFlight) return; // a poke during an in-flight fetch; scheduleNext re-fires
       inFlight = true;
@@ -79,26 +115,8 @@ export function usePluginUiState() {
         if (!cancelled) setIsRefreshing(true);
       }, REFRESH_INDICATOR_DELAY);
       try {
-        const state = await fetchPluginUiState({ signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-        if (cancelled) return;
-        if (state === null) {
-          outage = true;
-          return;
-        }
-        const nextRevisions = state.revisions ?? {};
-        // The daemon restarts its revision counters at zero, so after an outage or a step back equal numbers no longer mean unchanged content.
-        const wentBack = Object.entries(lastRevisions).some(([plugin, scopes]) =>
-          Object.entries(scopes).some(([scope, rev]) => (nextRevisions[plugin]?.[scope] ?? -1) < rev),
-        );
-        if (outage || wentBack) setGeneration((g) => g + 1);
-        outage = false;
-        lastRevisions = nextRevisions;
-        setEntries((prev) => keepIfEqual(prev, state.entries));
-        setRevisions((prev) => keepIfEqual(prev, nextRevisions));
-        setRegistryRevision(state.registry_revision ?? 0);
-        setConfigRevision(state.config_revision ?? 0);
-        setPages((prev) => keepIfEqual(prev, state.pages ?? []));
-        apply(state.notifications);
+        const state = await read({ signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+        if (state === null) outage = true;
       } finally {
         if (slowTimer) clearTimeout(slowTimer);
         inFlight = false;
@@ -109,6 +127,7 @@ export function usePluginUiState() {
       }
     };
 
+    readRef.current = read;
     pokeRef.current = () => {
       boostUntil = Date.now() + BOOST_MS;
       if (inFlight) return; // the in-flight fetch's scheduleNext picks up the boost
@@ -133,6 +152,7 @@ export function usePluginUiState() {
   }, []);
 
   const poke = useCallback(() => pokeRef.current(), []);
+  const read = useCallback(() => readRef.current(), []);
 
-  return { entries, revisions, generation, registryRevision, configRevision, pages, isRefreshing, poke };
+  return { entries, revisions, generation, registryRevision, configRevision, pages, isRefreshing, poke, read };
 }
