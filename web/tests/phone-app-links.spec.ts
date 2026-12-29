@@ -35,6 +35,16 @@ test("a tapped notification opens its session in the same page, and an unsaved f
   const editor = page.getByRole("textbox", { name: "Edit notes.txt" });
   await editor.fill("not saved");
 
+  // On a tablet the pane with the editor is a sheet over the session. Cancel leaves it open, and is asked once.
+  await page.setViewportSize({ width: 820, height: 1180 });
+  let questions = 0;
+  page.on("dialog", () => questions++);
+  const asked = page.waitForEvent("dialog");
+  await tap(page.url().replace(/^https?:\/\/[^/]+/, ""));
+  await (await asked).dismiss();
+  await expect(page.getByTestId("right-dock-sheet")).toBeVisible();
+  await expect(editor).toHaveValue("not saved");
+
   for (const answer of ["dismiss", "accept"] as const) {
     const asked = page.waitForEvent("dialog");
     expect(await tap("/session/two")).toBe(true);
@@ -45,6 +55,7 @@ test("a tapped notification opens its session in the same page, and an unsaved f
     if (answer === "dismiss") await expect(editor).toHaveValue("not saved");
   }
   await expect(editor).toHaveCount(0);
+  expect(questions).toBe(3);
 
   // The person sees the session, whatever covered it, also when it was open already. The form keeps what was typed.
   await page.setViewportSize({ width: 390, height: 844 });

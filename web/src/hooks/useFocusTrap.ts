@@ -29,15 +29,17 @@ export function shownModals(selector = '[aria-modal="true"]'): Element[] {
   return Array.from(document.querySelectorAll(selector)).filter((modal) => !modal.closest("[hidden], [inert]"));
 }
 
-/** Closes the menus and modals from the top down, as Escape does, except one that `stays`. False when another remains. */
+/** Closes the menus and modals from the top down, as Escape does, except one that `stays`. False once one refuses. */
 export function closeModals(stays?: string): boolean {
   const top = () => shownModals('[aria-modal="true"], [role="menu"]').findLast((el) => !stays || !el.closest(stays));
   // Some take more than one: the first ends a dictation, for example.
   for (let presses = 0; presses < 10; presses++) {
     const modal = top();
     if (!modal) return true;
+    const before = modal.outerHTML;
     const escape = new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true });
     flushSync(() => modal.dispatchEvent(escape));
+    if (top() === modal && modal.outerHTML === before) return false;
   }
   return !top();
 }

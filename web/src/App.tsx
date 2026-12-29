@@ -2358,6 +2358,7 @@ function AppContent({
     const here = path === currentPath();
     if (!here && !confirmFileEditNavigation()) return;
     if (here && singlePane && rightPanelView !== "agent" && !confirmFileEditPanes([null])) return;
+    if (here && !singlePane && rightSheetOpen && !setDockCollapsed("right", true)) return;
     // The sheet with a Session's own questions is what its notification is about.
     if (!closeModals(here ? "[data-needs-you]" : undefined)) return here ? reloadDocument() : replaceDocument(path);
     if (!here) navigate(path);
