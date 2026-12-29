@@ -2435,7 +2435,7 @@ impl HomeView {
                     TerminalMode::Host => " [host]",
                 })
             } else if show_structured {
-                Some(" [structured]")
+                Some(" [Web]")
             } else {
                 None
             };

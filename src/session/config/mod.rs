@@ -1873,15 +1873,15 @@ pub struct SessionConfig {
     )]
     pub show_activity_age: bool,
 
-    /// Show the `[structured]` badge on Structured view rows in the TUI
-    /// session list. Hiding it returns that width to the title and plugin row
-    /// badges; the row still opens the Structured view.
+    /// Show the `[Web]` badge on worker-runtime rows in the TUI session list.
+    /// Those Sessions open in the Web dashboard. Hiding it returns that width
+    /// to the title and plugin row badges.
     #[serde(default = "default_true")]
     #[setting(
-        label = "Show Structured view badge",
+        label = "Show Web-only badge",
         widget = "toggle",
         tui_only,
-        summary = "The [structured] marker on Structured view rows in the session list."
+        summary = "The [Web] marker on worker-runtime rows in the TUI session list."
     )]
     pub show_structured_badge: bool,
 

@@ -3659,7 +3659,21 @@ impl App {
                 self.run_background_tool_session(&id, &tool_name);
             }
             // These need the async loop, which drains them after this returns.
-            Action::OpenStructuredView(id) => self.pending_structured_view_open = Some(id),
+            // The TUI draws only a terminal surface. A worker-runtime Session has
+            // none, so it stays Web-only here and opens in the Web dashboard.
+            Action::OpenStructuredView(id) => {
+                if self
+                    .home
+                    .get_instance(&id)
+                    .is_some_and(|inst| inst.is_structured())
+                {
+                    self.set_status(
+                        "This Session runs in Structured view. Open it in the Web dashboard.",
+                    );
+                } else {
+                    self.pending_structured_view_open = Some(id);
+                }
+            }
             Action::SwitchSessionView(id) => self.pending_view_switch = Some(id),
             Action::SmartRenameNow(id) => self.pending_smart_rename = Some(id),
         }
@@ -3681,7 +3695,7 @@ impl App {
             return Ok(());
         };
         if structured {
-            self.pending_structured_view_open = Some(session_id.to_string());
+            self.set_status("This Session runs in Structured view. Open it in the Web dashboard.");
             return Ok(());
         }
         self.execute_action(Action::EnterLiveSend(session_id.to_string()), terminal)
@@ -4134,6 +4148,29 @@ mod tests {
     fn app_on_a_structured_row() -> (App, crate::session::test_support::AppDirGuard, String) {
         let (app, guard, ids) = app_on_two_structured_rows();
         (app, guard, ids[0].clone())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn entering_a_worker_row_is_refused_and_points_to_the_web_dashboard() {
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.execute_action(Action::OpenStructuredView(id), &mut terminal)
+            .unwrap();
+
+        assert_eq!(
+            app.update_status.as_ref().map(|s| s.text.as_str()),
+            Some("This Session runs in Structured view. Open it in the Web dashboard.")
+        );
+        assert!(app.pending_structured_view_open.is_none());
+        assert!(app.structured_mount.is_none());
+        assert!(app.home.structured_preview.is_none());
     }
 
     /// Two structured rows, with the first selected.
