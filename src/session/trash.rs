@@ -399,7 +399,8 @@ fn moved_back_record(inst: &Instance, original: &Path) -> Option<PathBuf> {
 /// there, as an interrupted restore leaves it. The user can have made that one, so nothing that leads
 /// to a purge may accept it.
 fn is_own_checkout(inst: &Instance, original: &Path) -> bool {
-    is_moved_back_by_hand(inst, original)
+    moved_back_record(inst, original)
+        .is_some_and(|admin| is_marked(inst, &admin) || matches!(marked_record(inst), Ok(None)))
         || (checkout_record(inst, original).is_some()
             && trashed_worktree_location_is_verified(&at_path(inst, original)))
 }
@@ -478,39 +479,35 @@ fn is_marked(inst: &Instance, admin: &Path) -> bool {
     marked_session(admin).is_ok_and(|id| id.as_ref() == Some(&inst.id))
 }
 
-/// Whether Trash marked a record for this session, wherever its checkout is now.
-fn has_marked_record(inst: &Instance) -> std::io::Result<bool> {
+/// The record that Trash marked for this session, wherever its checkout is now. While there is one,
+/// no other record's checkout is the session's.
+fn marked_record(inst: &Instance) -> std::io::Result<Option<PathBuf>> {
     for admin in worktree_records(inst)? {
         if marked_session(&admin)?.as_ref() == Some(&inst.id) {
-            return Ok(true);
+            return Ok(Some(admin));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
-/// Whether the record that Trash marked is for a checkout that is not at `original`.
-fn is_marked_elsewhere(inst: &Instance, original: &Path) -> std::io::Result<bool> {
-    if checkout_record(inst, original).is_some_and(|admin| is_marked(inst, &admin)) {
-        return Ok(false);
-    }
-    let original = original.canonicalize()?;
-    for admin in worktree_records(inst)? {
-        if marked_session(&admin)?.as_ref() == Some(&inst.id) {
-            let recorded = recorded_path(&admin)?.and_then(|path| path.canonicalize().ok());
-            return Ok(recorded != Some(original));
-        }
-    }
-    Ok(false)
+/// Where git records the marked checkout, when that is not the holding area.
+fn marked_outside_holding(inst: &Instance) -> Option<PathBuf> {
+    let path = recorded_path(&marked_record(inst).ok()??).ok()??;
+    (!is_holding_path(&path, &inst.id)).then_some(path)
+}
+
+fn is_same_path(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 pub(crate) fn records_are_readable(inst: &Instance) -> bool {
     holding_record(inst).is_ok()
 }
 
-/// Where Trash moved the checkout when a crash lost that path. While git keeps that record, only the
-/// directory whose `.git` file names it is the checkout, also when the holding path is gone: the
-/// checkout can have been moved again. A record that cannot be read counts as that one. When git
-/// records the marked checkout somewhere else, other files at the original path are not it either.
+/// Where Trash moved the checkout when a crash lost that path. The files at the original path are
+/// the checkout when their record has the mark. With no marked record at all, they must be the ones
+/// that a record in the holding area names, if git has such a record. A record that cannot be read
+/// counts as that one.
 pub(crate) fn unsaved_move(inst: &Instance) -> Option<PathBuf> {
     let original = Path::new(&inst.project_path);
     if inst.pre_trash_project_path.is_some()
@@ -521,8 +518,16 @@ pub(crate) fn unsaved_move(inst: &Instance) -> Option<PathBuf> {
     }
     let holding = trash_holding_path(original, &inst.id)?;
     let is_checkout = match holding_record(inst) {
-        Ok(Some(moved)) => checkout_record(inst, original) == Some(moved),
-        Ok(None) => !original.exists() || matches!(is_marked_elsewhere(inst, original), Ok(false)),
+        Ok(moved) => match checkout_record(inst, original) {
+            Some(admin) if is_marked(inst, &admin) => true,
+            admin => {
+                let unmarked = || matches!(marked_record(inst), Ok(None));
+                match moved {
+                    Some(moved) => admin == Some(moved) && unmarked(),
+                    None => !original.exists() || unmarked(),
+                }
+            }
+        },
         Err(_) => false,
     };
     (!is_checkout).then_some(holding)
@@ -536,6 +541,15 @@ pub(crate) fn unproven_checkout(inst: &Instance, holding: &Path) -> String {
             "git's worktree records in {} cannot be read ({error}), so aoe cannot tell whether \
              {original} is this session's checkout",
             main_repo_arg(inst)
+        );
+    }
+    if let Some(path) = marked_outside_holding(inst) {
+        if is_same_path(&path, Path::new(original)) {
+            return format!("the files at {original} are not this session's checkout");
+        }
+        return format!(
+            "git records this session's checkout at {}, so it is not taken from {original}",
+            path.display()
         );
     }
     if !Path::new(original).exists() {
@@ -590,6 +604,19 @@ fn unproven_checkout_advice(inst: &Instance, holding: &Path, retry_with: Retry) 
         return format!("{why}. Make them readable and {retry}");
     }
     let occupied = Path::new(original).exists();
+    if let Some(path) = marked_outside_holding(inst) {
+        let repo = main_repo_arg(inst);
+        // Not `git worktree move`: it refuses submodules, and files that git records elsewhere.
+        return format!(
+            "{why}. Move any files at {original} and {} somewhere else with `mv` (for a worktree, \
+             then run `git -C {repo} worktree repair '<new path>'`). Then move the session's \
+             checkout back to {original} with `mv`, run `git -C {repo} worktree repair {}` and \
+             {retry}. If you deleted it, run `{}` to free the branch",
+            holding.display(),
+            shell_escape(original),
+            remove_record(inst, &path)
+        );
+    }
     if occupied && matches!(holding_record(inst), Ok(None)) {
         return format!(
             "{why}. Move those files somewhere else and the session's checkout to {original}, both \
@@ -653,18 +680,32 @@ fn main_repo_arg(inst: &Instance) -> String {
 
 /// The git commands that update the record of a checkout that left `holding` without git.
 pub(crate) fn settle_record(inst: &Instance, holding: &Path) -> String {
-    match holding_record(inst) {
-        Ok(Some(admin)) if !holding.exists() || is_marked(inst, &admin) => {}
-        Ok(_) => return "Check the files before you delete them".to_string(),
-        Err(error) => {
+    // A record in the holding area is then another worktree's.
+    if let Some(path) = marked_outside_holding(inst) {
+        if checkout_record(inst, &path).is_some_and(|admin| is_marked(inst, &admin)) {
             return format!(
-                "Git's worktree records in {} cannot be read ({error})",
-                main_repo_arg(inst)
-            )
+                "The session's checkout at {} was not changed",
+                path.display()
+            );
         }
+        return finish_record(inst, &path);
     }
+    match holding_record(inst) {
+        Ok(Some(admin)) if !holding.exists() || is_marked(inst, &admin) => {
+            finish_record(inst, holding)
+        }
+        Ok(_) => "Check the files before you delete them".to_string(),
+        Err(error) => format!(
+            "Git's worktree records in {} cannot be read ({error})",
+            main_repo_arg(inst)
+        ),
+    }
+}
+
+/// What to run for a checkout that is no longer at `recorded`, where git has it.
+fn finish_record(inst: &Instance, recorded: &Path) -> String {
     // Git would remove another worktree that is there now.
-    let first = if holding.exists() {
+    let first = if recorded.exists() {
         "move the files that are there now somewhere else and "
     } else {
         ""
@@ -673,7 +714,7 @@ pub(crate) fn settle_record(inst: &Instance, holding: &Path) -> String {
         "If you moved the checkout, run `git -C {} worktree repair '<new path>'`. If you deleted \
          it, {first}run `{}` to free the branch",
         main_repo_arg(inst),
-        remove_record(inst, holding)
+        remove_record(inst, recorded)
     )
 }
 
@@ -943,7 +984,7 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
     // Without any mark it is trash from an older version, which must stay restorable.
     if current.exists()
         && !holds_own_checkout(inst, &current)
-        && !matches!(has_marked_record(inst), Ok(false))
+        && !matches!(marked_record(inst), Ok(None))
     {
         if !records_are_readable(inst) {
             let at_current = at_path(inst, &current);
@@ -2443,6 +2484,8 @@ mod tests {
             "wrong_branch",
             "same_branch",
             "same_branch_at_original",
+            "same_branch_moved_back",
+            "same_branch_before_move",
         ] {
             let (tmp, mut inst) = real_worktree_instance();
             let original = PathBuf::from(&inst.project_path);
@@ -2468,14 +2511,27 @@ mod tests {
             );
             git.move_worktree(&holding, &tmp.path().join("actual-checkout"))
                 .unwrap();
-            let taken = if collision == "same_branch_at_original" {
-                &original
-            } else {
-                &holding
+            let taken = match collision {
+                "same_branch_at_original"
+                | "same_branch_moved_back"
+                | "same_branch_before_move" => &original,
+                _ => &holding,
             };
             match collision {
                 "same_branch" | "same_branch_at_original" => {
                     git.move_worktree(&spare, taken).unwrap();
+                }
+                // Registered at the empty holding path, then moved back without git.
+                "same_branch_moved_back" => {
+                    git.move_worktree(&spare, &holding).unwrap();
+                    std::fs::rename(&holding, &original).unwrap();
+                }
+                // Git still has the marked checkout at the original path, as before the move.
+                "same_branch_before_move" => {
+                    let actual = tmp.path().join("actual-checkout");
+                    git.move_worktree(&actual, &original).unwrap();
+                    std::fs::rename(&original, &actual).unwrap();
+                    std::fs::rename(&spare, &original).unwrap();
                 }
                 "wrong_branch" => {
                     git.create_worktree("unrelated", &holding, true, None)
@@ -2512,6 +2568,25 @@ mod tests {
                 std::fs::read(taken.join("sentinel")).unwrap(),
                 b"unrelated files"
             );
+            // What the message says brings the session's checkout back.
+            if collision == "same_branch_moved_back" {
+                let RelocateOutcome::Failed { reason } = relocate_worktree_to_trash(&mut inst)
+                else {
+                    panic!("Trash took over the replacement");
+                };
+                assert!(reason.contains("worktree repair"), "{reason}");
+                let aside = tmp.path().join("aside");
+                std::fs::rename(&original, &aside).unwrap();
+                git.repair_moved_worktree(&aside).unwrap();
+                git.move_worktree(&tmp.path().join("actual-checkout"), &original)
+                    .unwrap();
+                let retried = relocate_worktree_to_trash(&mut inst);
+                assert!(
+                    matches!(retried, RelocateOutcome::Relocated { .. }),
+                    "{retried:?}"
+                );
+                assert!(aside.join("sentinel").exists());
+            }
         }
     }
 
