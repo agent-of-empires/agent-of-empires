@@ -280,14 +280,17 @@ pub async fn keep_mcp_server(
             let Some(path) = served_store_path(profile, &body.agent, &body.store)? else {
                 return Ok(None);
             };
-            // A server added back since the list was shown is not kept. A broken native file
-            // can't say, so it does not block the Keep.
-            let read = mcp_model::read_native_at(&body.agent, path, None).ok();
-            // The path can change between the check above and this read.
-            if read.as_ref().is_some_and(|read| read.store != body.store) {
+            // A list with this row can't be current while the native file is broken, and the
+            // path can change between the check above and this read.
+            let Ok(read) = mcp_model::read_native_at(&body.agent, path, None) else {
+                return Ok(None);
+            };
+            // Keeping a server added back since the list was shown would promote the old
+            // definition over the new one.
+            if read.store != body.store || mcp_state::is_added_back(&read, &name) {
                 return Ok(None);
             }
-            mcp_state::keep_removed(&body.agent, &body.store, &name, read.as_ref()).map(Some)
+            mcp_state::keep_removed(&body.agent, &body.store, &name).map(Some)
         })
         .await;
     match result {
@@ -1089,7 +1092,7 @@ mod tests {
             ["mcp_state.json", "mcp.json"]
                 .map(|file| std::fs::read_to_string(app_dir.join(file)).unwrap_or_default())
         };
-        // A broken native file blocks neither action and changes nothing.
+        // Neither action applies to a store that is not served, broken or not.
         std::fs::create_dir_all(&b).unwrap();
         for dir in [&a, &b] {
             std::fs::write(dir.join(".claude.json"), "{").unwrap();
@@ -1104,9 +1107,51 @@ mod tests {
                 assert_eq!(stored(), before, "{uri}");
             }
         }
-        for uri in uris {
+        // A broken native file can't say whether `k` was added back, so Keep refuses. Drop
+        // promotes nothing and still applies.
+        let reply = call(&f.app, Method::POST, uris[0], body.clone()).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+        assert_eq!(stored(), before);
+        let reply = call(&f.app, Method::POST, uris[1], body.clone()).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn keep_refuses_a_server_added_back_since_the_list_was_shown() {
+        let f = fixture().await;
+        let dir = f._guard.path().join("a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let _serve =
+            crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", dir.clone())]);
+        let mut view = Value::Null;
+        for native in [r#"{"fs":{"command":"old"}}"#, "{}"] {
+            let native = format!(r#"{{"mcpServers":{native}}}"#);
+            std::fs::write(dir.join(".claude.json"), native).unwrap();
+            let uri = "/api/mcp/servers?agent=claude";
+            view = call(&f.app, Method::GET, uri, Value::Null).await.body;
+        }
+        let body = json!({"agent": "claude", "store": view["nativeStore"]});
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let stored = || {
+            ["mcp_state.json", "mcp.json"]
+                .map(|file| std::fs::read_to_string(app_dir.join(file)).unwrap_or_default())
+        };
+        let before = stored();
+
+        // Added back as a valid entry, then as a malformed one the read skips.
+        let uri = "/api/mcp/servers/fs/keep";
+        for entry in [r#"{"command":"new"}"#, r#"{"command":7}"#] {
+            let native = format!(r#"{{"mcpServers":{{"fs":{entry}}}}}"#);
+            std::fs::write(dir.join(".claude.json"), native).unwrap();
             let reply = call(&f.app, Method::POST, uri, body.clone()).await;
-            assert_eq!(reply.status, StatusCode::OK, "{uri}: {}", reply.body);
+            assert_eq!(
+                reply.status,
+                StatusCode::CONFLICT,
+                "{entry}: {}",
+                reply.body
+            );
+            assert_eq!(stored(), before, "{entry}");
         }
     }
 
