@@ -1174,8 +1174,8 @@ export function useAcpSession(
   );
 
   // Reports what the submission did, including the prompt id the daemon files the row under,
-  // so a caller that has to follow this one send (voice mode) can find its turn; refused when
-  // nothing was submitted, with the sender's reason when there is one.
+  // so a caller that has to follow this one send can find its turn; refused when nothing was
+  // submitted, with the sender's reason when there is one.
   const sendPrompt = useCallback(
     async (text: string, attachments?: PromptAttachmentInput[]): Promise<PromptSendOutcome> => {
       if (!sessionId) return { kind: "refused", message: null };

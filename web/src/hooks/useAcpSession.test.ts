@@ -965,9 +965,9 @@ describe("pendingRowsChanged", () => {
 });
 
 describe("sendPrompt outcomes", () => {
-  // A caller that has to follow this one send (voice mode) waits for the row the prompt lands
-  // under, so the id has to come back with the submission, and a refusal has to come back as
-  // one with its reason rather than as an id.
+  // A caller that has to follow this one send waits for the row the prompt lands under, so the
+  // id has to come back with the submission, and a refusal has to come back as one with its
+  // reason rather than as an id.
   it.each<[string, () => Response, (outcome: PromptSendOutcome) => void]>([
     [
       "an accepted prompt",
