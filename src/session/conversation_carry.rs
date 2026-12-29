@@ -817,6 +817,44 @@ fn carry_preserves_known_conversation_already_in_destination() {
     );
 }
 
+/// Claude reports its id before it writes a transcript (#8178).
+#[cfg(test)]
+#[test]
+#[serial_test::serial]
+fn an_account_swap_carries_a_known_id_that_was_never_written() {
+    let (_guards, home, profile) = two_accounts("claude");
+    let source = home.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    let mut row = Instance::new("unwritten", home.to_str().unwrap());
+    row.source_profile = profile.clone();
+    row.tool = "claude".into();
+    row.command = "claude".into();
+    row.agent_session_id = Some("sid".into());
+    row.agent_session_binding = Some(crate::session::ConversationBinding {
+        session_id: "sid".into(),
+        provenance: crate::session::ConversationProvenance::Observed,
+        transcript_path: None,
+        execution: Some(crate::session::ExecutionBinding {
+            agent: "claude".into(),
+            stores: vec![source.canonicalize().unwrap()],
+            configuration: vec![],
+            cwd: home.clone(),
+            cwd_filesystem: "host".into(),
+            filesystem: "host".into(),
+            exported_default_store: None,
+        }),
+    });
+    let ToolSwap::KeepConversation(Some(carry)) = classify(&row, &profile, "b") else {
+        panic!("different configured roots must plan a carry");
+    };
+    row.swap_account("b");
+    carry
+        .run_for(&mut row)
+        .expect("an unwritten id has nothing to lose");
+    let binding = row.agent_session_binding.as_ref().unwrap();
+    let stores = &binding.execution.as_ref().unwrap().stores;
+    assert_eq!(stores, &[home.join("destination").canonicalize().unwrap()]);
+}
 #[cfg(test)]
 #[test]
 #[serial_test::serial]
@@ -1238,10 +1276,17 @@ fn relocate_known_bindings(
         // the binding carries the physical host cwd while the agent wrote
         // the transcript under the container's cwd namespace, so a
         // cwd-derived path would miss the very file the store holds.
-        let (found, _) = transcripts_by_id(layout, &source, &binding.session_id)?;
+        let (found, capped) = transcripts_by_id(layout, &source, &binding.session_id)?;
         let (relatives, unknown) = regular_transcripts(found);
         if let Some(error) = unknown {
             return Err(error);
+        }
+        // Claude reports its id before it writes a transcript. An id with no transcript
+        // anywhere in its store has nothing to lose, so it moves with the account.
+        if relatives.is_empty() && !capped {
+            execution.stores[0] = target_root;
+            relocated = true;
+            continue;
         }
         anyhow::ensure!(
             !relatives.is_empty(),
