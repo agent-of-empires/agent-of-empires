@@ -1112,6 +1112,11 @@ mod tests {
                 .await
                 .expect("the original creation and load capability reach the idle row");
                 assert_eq!(supervisor.running_lease(id), Some(managed.lease.clone()));
+                assert_eq!(
+                    state.acp_event_store.holds_live_work(id).unwrap(),
+                    Known(false),
+                    "sealing the first Native conversation does not forget its known idle state"
+                );
 
                 // A busy stop fence may defer the same check, but no new MCP signal may queue it.
                 let requests = tokio::time::timeout(Duration::from_secs(10), async {

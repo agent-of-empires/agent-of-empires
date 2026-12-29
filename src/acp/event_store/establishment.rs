@@ -854,6 +854,7 @@ impl EventStore {
                 let mut conn = self.conn();
                 let tx =
                     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let mut retired_autonomous = false;
                 if let Some(mut previous) =
                     Self::autonomous_commit(&tx, &receipt.attempt.session_id)?
                 {
@@ -869,6 +870,7 @@ impl EventStore {
                             disposition: AutonomousBoundaryDisposition::Retired,
                         });
                         Self::write_autonomous_commit(&tx, &receipt.attempt.session_id, &previous)?;
+                        retired_autonomous = true;
                     }
                 }
                 tx.execute(
@@ -879,7 +881,9 @@ impl EventStore {
                     params![receipt.attempt.session_id, serde_json::to_string(&seal.0)?],
                 )?;
                 tx.commit()?;
-                *cached = None;
+                if retired_autonomous {
+                    *cached = None;
+                }
                 Ok(())
             })?;
         Ok(seal)
