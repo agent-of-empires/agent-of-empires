@@ -19,8 +19,8 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("StructuredViewDisplaySettings localStorage contract", () => {
-  it("keeps conversations alive off by default and clamps the limit once enabled", () => {
-    const { getByRole, queryByLabelText, getByLabelText } = render(<StructuredViewDisplaySettings />);
+  it("keeps conversations alive off by default, and refuses a limit outside its range once enabled", () => {
+    const { getByRole, queryByLabelText, getByLabelText, getByText } = render(<StructuredViewDisplaySettings />);
     expect(queryByLabelText("Conversation keep-alive limit")).toBeNull();
 
     fireEvent.click(getByRole("switch", { name: /Keep conversations alive/ }));
@@ -31,8 +31,9 @@ describe("StructuredViewDisplaySettings localStorage contract", () => {
     fireEvent.blur(limit);
     expect(readStored().maxPersistentStructuredViews).toBe(4);
     fireEvent.change(limit, { target: { value: "99" } });
+    expect(getByText("From 1 to 5")).toBeTruthy();
     fireEvent.blur(limit);
-    expect(readStored().maxPersistentStructuredViews).toBe(5);
+    expect(readStored().maxPersistentStructuredViews).toBe(4);
   });
 
   it("backfills settings saved before these fields existed, and clamps junk", () => {
