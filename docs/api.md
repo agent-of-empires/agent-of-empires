@@ -33,7 +33,8 @@ Native HTTP operation deadlines cover connection, headers, and the complete body
 stream with one absolute budget, including explicit longer operation timeouts.
 
 Read-only mode (`aoe serve --read-only`) blocks every write endpoint
-with `403 read_only`. Read endpoints work normally.
+with `403 read_only`. Read endpoints work normally. One write stays allowed:
+`POST /api/push/unsubscribe`, with which a device ends its own notifications.
 
 ## Device sign-in
 

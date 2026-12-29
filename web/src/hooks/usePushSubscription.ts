@@ -166,7 +166,7 @@ async function refresh() {
       status = await fetchStatus(sub?.endpoint);
     } catch {
       if (!live()) return;
-      const on = perm === "granted" && !!sub && (!inPhoneApp() || readPushWanted());
+      const on = perm === "granted" && !!sub && (readPushWanted() ?? !inPhoneApp());
       if (on) writePushWanted(true);
       if (perm === "denied") publish(gen, { state: { kind: "denied" } });
       else publish(gen, { state: { kind: on ? "enabled" : "off" } });
@@ -174,9 +174,9 @@ async function refresh() {
     }
     if (!live()) return;
     if (!status.enabled) return publish(gen, { state: { kind: "disabled-by-server" }, health: "unknown" });
-    // Subscriptions made before intent was recorded count as wanted. The app's keys alone do not:
-    // turning off can leave them behind.
-    const known = !inPhoneApp() || status.subscription?.registered === true;
+    // Subscriptions made before intent was recorded count as wanted. The app's keys alone do not, nor
+    // does what the browser kept when it was turned off.
+    const known = status.subscription?.registered === true || (readPushWanted() === null && !inPhoneApp());
     const wanted = readPushWanted() || (perm === "granted" && !!sub && known);
     if (wanted) writePushWanted(true);
     let next = classifyPushHealth({
@@ -301,14 +301,14 @@ async function disable() {
     const { sub } = await pushDevice().status();
     if (sub && inPhoneApp()) {
       await removeAppDevice(sub);
+    } else if (sub && (await sub.unsubscribe().catch(() => false))) {
+      await postPush("unsubscribe", { endpoint: sub.endpoint }).catch(() => {});
     } else if (sub) {
-      const endpoint = sub.endpoint;
-      await sub.unsubscribe().catch(() => {});
-      await postPush("unsubscribe", { endpoint }).catch(() => {});
+      // The browser kept it, so only the server can end the messages.
+      await removeFromServer(sub.endpoint);
     }
     publish(gen, { state: { kind: "off" } });
   } catch (e) {
-    if (!inPhoneApp()) return publish(gen, { state: errorState(e) });
     writePushWanted(true);
     publish(gen, { health, state: { kind: "enabled", problem: messageOf(e) } });
   } finally {

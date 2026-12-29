@@ -381,8 +381,8 @@ pub struct SubscriptionStore {
     /// cannot be overwritten by an older write. Owned into the blocking task so a cancelled
     /// caller cannot release it mid-write.
     persist_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
-    /// Latest send result per endpoint. In memory only: it is diagnostic, and a restart
-    /// resets it to "unknown" rather than writing the store file on every push.
+    /// Latest send result per endpoint. A restart keeps only that a device is gone
+    /// ([`GONE_FILE`]); the rest is diagnostic and not worth a write on every push.
     delivery: std::sync::Mutex<HashMap<String, DeliveryRecord>>,
 }
 
@@ -392,6 +392,50 @@ pub struct DeliveryRecord {
     pub last_success_at: Option<Timestamp>,
     pub last_failure_at: Option<Timestamp>,
     pub last_failure: Option<&'static str>,
+}
+
+impl DeliveryRecord {
+    /// Whether the push service gave the device up after the last message it took.
+    fn is_gone(&self) -> bool {
+        self.last_failure == Some(super::push_send::SendOutcome::Gone.as_str())
+            && self.last_success_at < self.last_failure_at
+    }
+}
+
+/// The removed devices whose push service gave them up, beside the subscriptions. Without it, a
+/// page opened after a restart would sign up the same dead address again.
+const GONE_FILE: &str = "push.gone.json";
+
+/// Most devices kept there. A forgotten one is found out again by the next message.
+const MAX_GONE: usize = 100;
+
+#[derive(Serialize, Deserialize)]
+struct GoneDevice {
+    endpoint: String,
+    at: Timestamp,
+}
+
+fn read_gone(path: &Path) -> HashMap<String, DeliveryRecord> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(error) => {
+            tracing::warn!(target: "push", error = %error, "push: gone devices not read");
+            return HashMap::new();
+        }
+    };
+    let gone = serde_json::from_str::<Vec<GoneDevice>>(&raw).unwrap_or_else(|error| {
+        tracing::warn!(target: "push", error = %error, "push: gone devices not read");
+        Vec::new()
+    });
+    let record = |at| DeliveryRecord {
+        last_success_at: None,
+        last_failure_at: Some(at),
+        last_failure: Some(super::push_send::SendOutcome::Gone.as_str()),
+    };
+    gone.into_iter()
+        .map(|device| (device.endpoint, record(device.at)))
+        .collect()
 }
 
 /// Short, stable name for one subscription. Its endpoint is a capability, so notification
@@ -470,6 +514,13 @@ fn write_private_file(target: &Path, body: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn replace_private_file(path: &Path, body: &str) -> anyhow::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    write_private_file(&tmp, body)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 impl SubscriptionStore {
     fn new(path: PathBuf, subs: HashMap<String, Subscription>) -> Self {
         let next_generation = subs
@@ -477,6 +528,7 @@ impl SubscriptionStore {
             .map(|s| s.generation.saturating_add(1))
             .max()
             .unwrap_or(0);
+        let gone = read_gone(&path.with_file_name(GONE_FILE));
         Self {
             path,
             subs: RwLock::new(subs),
@@ -486,7 +538,7 @@ impl SubscriptionStore {
             endpoint_dirty_revision: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             saved_mutation_revision: std::sync::Arc::new(AtomicU64::new(0)),
             persist_lock: Default::default(),
-            delivery: Default::default(),
+            delivery: std::sync::Mutex::new(gone),
         }
     }
 
@@ -589,6 +641,24 @@ impl SubscriptionStore {
     pub fn delivery(&self, endpoint: &str) -> Option<DeliveryRecord> {
         let map = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         map.get(endpoint).cloned()
+    }
+
+    /// The gone devices that have no row in `subs`, the latest first.
+    fn gone_devices(&self, subs: &HashMap<String, Subscription>) -> Vec<GoneDevice> {
+        let map = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gone: Vec<GoneDevice> = map
+            .iter()
+            .filter(|(endpoint, record)| record.is_gone() && !subs.contains_key(*endpoint))
+            .filter_map(|(endpoint, record)| {
+                Some(GoneDevice {
+                    endpoint: endpoint.clone(),
+                    at: record.last_failure_at?,
+                })
+            })
+            .collect();
+        gone.sort_by_key(|device| std::cmp::Reverse(device.at));
+        gone.truncate(MAX_GONE);
+        gone
     }
 
     /// Drops the records of subscriptions removed on purpose. A dead subscription's
@@ -785,8 +855,15 @@ impl SubscriptionStore {
         // Load the mutation counter before cloning the rows: a mutation that marks dirty after
         // this load but is not in the snapshot below must not be counted as saved.
         let snapshot_mutation = self.mutation_counter.load(Ordering::SeqCst);
-        let all: Vec<Subscription> = self.subs.read().await.values().cloned().collect();
+        let (all, gone) = {
+            let subs = self.subs.read().await;
+            let all: Vec<Subscription> = subs.values().cloned().collect();
+            (all, self.gone_devices(&subs))
+        };
         let body = serde_json::to_string_pretty(&all)?;
+        let gone_body = (!gone.is_empty())
+            .then(|| serde_json::to_string_pretty(&gone))
+            .transpose()?;
         let path = self.path.clone();
         let pending = self.pending_persist.clone();
         let saved_mutation = self.saved_mutation_revision.clone();
@@ -794,9 +871,18 @@ impl SubscriptionStore {
         let mutation_counter = self.mutation_counter.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _serialized = serialized;
-            let tmp = path.with_extension("json.tmp");
-            write_private_file(&tmp, &body)?;
-            std::fs::rename(&tmp, &path)?;
+            // First, so that no row disappears without its note.
+            let gone_path = path.with_file_name(GONE_FILE);
+            match gone_body {
+                Some(gone) => replace_private_file(&gone_path, &gone)?,
+                None => match std::fs::remove_file(&gone_path) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(anyhow::Error::from(error))
+                    }
+                    _ => {}
+                },
+            }
+            replace_private_file(&path, &body)?;
             saved_mutation.store(snapshot_mutation, Ordering::SeqCst);
             // Prune endpoints whose mutations are now saved, including removed ones, so the
             // map does not grow without bound.
@@ -3962,6 +4048,41 @@ mod tests {
         assert_eq!(all[0].generation, 2);
         assert!(!store.gc_stale(&sub.endpoint, 1).await.unwrap());
         assert_eq!(store.snapshot().await.len(), 1);
+    }
+
+    /// Only an address that is gone waits for Re-subscribe. A device missing for another reason,
+    /// such as a login that ended, signs up again by itself.
+    #[tokio::test]
+    async fn a_restart_keeps_only_that_a_device_is_gone() {
+        use super::super::push_send::SendOutcome;
+        let dir = tempfile::tempdir().unwrap();
+        let start = || SubscriptionStore::load(dir.path().join(SUBSCRIPTIONS_FILE)).unwrap();
+        let phone = "expo:ExponentPushToken[example]";
+        let store = start();
+        for (endpoint, login) in [
+            (phone, None),
+            ("https://p/ended", Some("a")),
+            ("https://p/healthy", None),
+        ] {
+            store.upsert(subscription(endpoint, login)).await.unwrap();
+        }
+        let row = store.get(phone).await.unwrap();
+        assert!(store.gc_gone(phone, row.generation).await.unwrap());
+        store.drop_login_sessions(&["a".into()]).await.unwrap();
+        // It was gone once, but took a message since. Its row ends for another reason.
+        let row = store.get("https://p/healthy").await.unwrap();
+        store.record_delivery(&row, SendOutcome::Gone).await;
+        store.record_delivery(&row, SendOutcome::Delivered).await;
+        store.gc_stale(&row.endpoint, row.generation).await.unwrap();
+
+        let store = start();
+        assert!(store.snapshot().await.is_empty());
+        assert!(store.delivery(phone).unwrap().is_gone());
+        assert_eq!(store.delivery("https://p/ended"), None);
+        assert_eq!(store.delivery("https://p/healthy"), None);
+
+        store.upsert(subscription(phone, None)).await.unwrap();
+        assert_eq!(start().delivery(phone), None);
     }
 
     #[tokio::test]

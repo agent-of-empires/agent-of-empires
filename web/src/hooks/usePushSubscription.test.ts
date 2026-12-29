@@ -285,7 +285,7 @@ describe("usePushSubscription in the phone app", () => {
     const state = await act_(result, "disable");
     expect(state).toEqual(problem ? { kind: "enabled", problem } : { kind: "off" });
     expect(app.unsubscribe).toHaveBeenCalledTimes(problem ? 0 : 1);
-    expect(localStorage.getItem("aoe.push.wanted")).toBe(problem ? "1" : null);
+    expect(localStorage.getItem("aoe.push.wanted")).toBe(problem ? "1" : "0");
   });
 
   it("stays off when the server let go but the app kept its keys", async () => {
@@ -665,11 +665,26 @@ describe("usePushSubscription health", () => {
     const { result } = await mountAndSettle();
     expect(localStorage.getItem("aoe.push.wanted")).toBe("1");
     await act_(result, "disable");
-    expect(localStorage.getItem("aoe.push.wanted")).toBeNull();
+    expect(localStorage.getItem("aoe.push.wanted")).toBe("0");
     expect(result.current.health).toBe("not-wanted");
     await act_(result, "enable");
     expect(localStorage.getItem("aoe.push.wanted")).toBe("1");
     expect(result.current.health).toBe("healthy");
+  });
+
+  it.each([
+    { kept: true, server: 500, state: { kind: "enabled", problem: "Server returned 500" } },
+    { kept: true, server: 200, state: { kind: "off" } },
+    { kept: false, server: 500, state: { kind: "off" } },
+  ])("turning off fails only when browser and server both keep it: $kept, $server", async ({ kept, server, state }) => {
+    installFetch({ unsubscribeResponses: () => server });
+    const { result } = await mountAndSettle();
+    if (kept) currentSub!.unsubscribe.mockRejectedValue(new Error("offline"));
+    expect(await act_(result, "disable")).toEqual(state);
+    // Off stays off, also when the browser still has its subscription.
+    calls = [];
+    expect(await act_(result, "refresh")).toEqual({ kind: state.kind });
+    if (state.kind === "off") expect(called("/api/push/subscribe")).toBe(false);
   });
 
   it.each([

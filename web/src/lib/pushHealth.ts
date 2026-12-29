@@ -2,7 +2,7 @@
 
 import { isIOS } from "./platform";
 import { inPhoneApp } from "./pushDevice";
-import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
+import { safeGetItem, safeSetItem } from "./safeStorage";
 
 export type PushHealth =
   | "unknown"
@@ -95,11 +95,12 @@ export function deniedGuidance(): string {
 // Per device: the key is deliberately not in webUiSync's synced set.
 const WANTED_KEY = "aoe.push.wanted";
 
-export function readPushWanted(): boolean {
-  return safeGetItem(WANTED_KEY) === "1";
+/** Null when this device was never asked, or asked before intent was recorded. */
+export function readPushWanted(): boolean | null {
+  const stored = safeGetItem(WANTED_KEY);
+  return stored === null ? null : stored === "1";
 }
 
 export function writePushWanted(wanted: boolean): void {
-  if (wanted) safeSetItem(WANTED_KEY, "1");
-  else safeRemoveItem(WANTED_KEY);
+  safeSetItem(WANTED_KEY, wanted ? "1" : "0");
 }
