@@ -51,24 +51,28 @@ pub(super) fn stop_unready_service(service: &super::Service, pid: u32) -> bool {
         return false;
     };
     let mut query = systemctl(service.manager);
-    query.args(["show", "-p", "MainPID", "--value", unit]);
-    let main_pid = match super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) {
-        Ok(Some(output)) if output.status.success() => String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse::<u32>(),
-        _ => return false,
+    query.args(["show", "-p", "MainPID", "-p", "ActiveState", unit]);
+    let Ok(Some(output)) = super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) else {
+        return false;
     };
-    match main_pid {
-        Ok(main_pid) if main_pid == pid => {}
-        // The unit does not run this process, so it does not start it again either.
-        Ok(_) => return true,
-        Err(_) => return false,
+    let output = String::from_utf8_lossy(&output.stdout);
+    let property = |name: &str| {
+        let mut lines = output.lines();
+        lines.find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+    };
+    let (Some(main_pid), Some(state)) = (property("MainPID"), property("ActiveState")) else {
+        return false;
+    };
+    // A unit that runs another process does not start this one again, and one that is ready takes
+    // its exit for a success.
+    if main_pid != pid.to_string() || matches!(state, "active" | "reloading") {
+        return true;
     }
     let mut stop = systemctl(service.manager);
-    stop.args(["--no-ask-password", "stop", unit]);
-    // The stop stays queued in systemd when it outlasts the wait.
+    // It succeeds once systemd has queued the stop, which also cancels a restart.
+    stop.args(["--no-ask-password", "--no-block", "stop", unit]);
     super::run_with_timeout(&mut stop, super::SERVICE_QUERY_TIMEOUT)
-        .is_ok_and(|output| output.is_none_or(|output| output.status.success()))
+        .is_ok_and(|output| output.is_some_and(|output| output.status.success()))
 }
 
 pub(super) fn service_state(manager: super::ServiceManager, unit: &str) -> super::ServiceState {

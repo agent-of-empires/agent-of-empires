@@ -214,8 +214,9 @@ impl Service {
         }
     }
 
-    /// Stops the service whose process `pid` ends before it was ready, if its manager takes even
-    /// a successful exit at that point for a failure. False if the manager may start it again.
+    /// Asks the manager to stop the service if it runs `pid` and does not see it as ready: it can
+    /// take even a successful exit at that point for a failure. False if the manager may start the
+    /// service again.
     pub fn stop_unready(&self, pid: u32) -> bool {
         platform::stop_unready_service(self, pid)
     }

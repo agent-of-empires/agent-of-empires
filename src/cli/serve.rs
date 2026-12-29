@@ -3521,25 +3521,36 @@ async fn stop_starting_daemon() -> Result<Option<u32>> {
     if !ours || process.exited()? {
         return Ok(None);
     }
-    if let Some(service) = crate::daemon::serve_files::recorded_service() {
-        let manager = service.manager.name();
-        if !tokio::task::spawn_blocking(move || service.stop_unready(pid)).await? {
-            eprintln!("Note: {manager} may start aoe again. If it does, stop its service there.");
-        }
-    }
-    if !process.exited()? {
-        tracing::info!(target: "serve.shutdown", pid, "sending SIGTERM to starting daemon");
-        // Twice, because the last startup steps finish before the normal shutdown runs.
-        terminate(&process, 2 * UNREADY_DAEMON_GRACE).await?;
-    }
+    // Twice, because the last startup steps finish before the normal shutdown runs.
+    terminate(&process, pid, 2 * UNREADY_DAEMON_GRACE, true).await?;
     Ok(Some(pid))
 }
 
-/// SIGTERM, then SIGKILL after `grace`; returns once the process has exited.
+/// SIGTERM, then SIGKILL after `grace`; returns once the process has exited. A service manager that
+/// does not see the Daemon as ready is asked first. The lifecycle lock does not tell: a Daemon
+/// releases it even if READY could not be sent.
 async fn terminate(
     process: &crate::process::CapturedProcess,
+    pid: u32,
     grace: std::time::Duration,
+    announce: bool,
 ) -> Result<()> {
+    if let Some(service) = crate::daemon::serve_files::recorded_service() {
+        let manager = service.manager.name();
+        if !tokio::task::spawn_blocking(move || service.stop_unready(pid)).await? {
+            tracing::warn!(target: "serve.shutdown", pid, manager, "service stop not confirmed");
+            if announce {
+                eprintln!(
+                    "Note: {manager} did not confirm the stop and may start aoe again. If it does, \
+                     stop its service there."
+                );
+            }
+        }
+    }
+    if process.exited()? {
+        return Ok(());
+    }
+    tracing::info!(target: "serve.shutdown", pid, "sending SIGTERM to daemon");
     process.signal(nix::libc::SIGTERM)?;
     let term_deadline = std::time::Instant::now() + grace;
     let mut kill_deadline = None;
@@ -3696,8 +3707,13 @@ async fn stop_daemon_locked(
             && !process.exited()?,
         "Daemon incarnation changed during authorization; preserving serve state"
     );
-    tracing::info!(target: "serve.shutdown", pid, "sending SIGTERM to daemon");
-    terminate(&process, std::time::Duration::from_secs(7)).await?;
+    terminate(
+        &process,
+        pid as u32,
+        std::time::Duration::from_secs(7),
+        announce,
+    )
+    .await?;
     // Held so the state is deleted only while nothing else owns the namespace.
     let _lifetime = lifetime_after_exit(transaction, next).await?.context(
         "Daemon exited, but another process holds the serve lifetime lease; preserving serve state",

@@ -371,8 +371,9 @@ impl Supervised {
         let loaded = h.home_path().join("unit-loaded");
         fs::write(&loaded, "").unwrap();
         let script = format!(
-            "#!/bin/sh\ncase \"$*\" in\n*MainPID*) cat \"$HOME/main-pid\"; exit ;;\n\
-             *' stop '*) echo \"$*\" > \"$HOME/unit-stopped\"; exit ;;\nesac\n\
+            "#!/bin/sh\ncase \"$*\" in\n*MainPID*) cat \"$HOME/unit-state\"; exit ;;\n\
+             *' stop '*) echo \"$*\" > \"$HOME/unit-stopped\"\n\
+             [ ! -e \"$HOME/stop-hangs\" ] || exec sleep 60; exit ;;\nesac\n\
              [ -e '{}' ] && echo loaded || echo not-found\n",
             loaded.display()
         );
@@ -434,6 +435,11 @@ impl Supervised {
         record["manager"] = "SystemdUser".into();
         record["name"] = "aoe.service".into();
         fs::write(path, record.to_string()).unwrap();
+    }
+
+    fn set_unit_state(&self, main_pid: u32, state: &str) {
+        let state = format!("MainPID={main_pid}\nActiveState={state}\n");
+        fs::write(self.h.home_path().join("unit-state"), state).unwrap();
     }
 
     fn wait_for_log(&self, line: &str) {
@@ -556,11 +562,14 @@ async fn a_signal_or_stop_ends_a_daemon_that_is_still_starting() {
         if command {
             service.name_unit();
             let home = service.h.home_path();
-            fs::write(home.join("main-pid"), daemon.id().unwrap().to_string()).unwrap();
+            service.set_unit_state(daemon.id().unwrap(), "activating");
             stop_blocked_start(&service.h);
             // Else systemd starts it again: no exit before READY is a success to it.
             let stopped = fs::read_to_string(home.join("unit-stopped")).unwrap();
-            assert_eq!(stopped.trim(), "--user --no-ask-password stop aoe.service");
+            assert_eq!(
+                stopped.trim(),
+                "--user --no-ask-password --no-block stop aoe.service"
+            );
         } else {
             terminate(&daemon);
         }
@@ -601,7 +610,7 @@ async fn a_stop_while_the_tunnel_starts_is_no_failure_to_restart() {
     });
     service.name_unit();
     let home = service.h.home_path();
-    fs::write(home.join("main-pid"), "1").unwrap();
+    service.set_unit_state(1, "activating");
 
     stop_blocked_start(&service.h);
     let stopped = home.join("unit-stopped");
@@ -611,6 +620,42 @@ async fn a_stop_while_the_tunnel_starts_is_no_failure_to_restart() {
     );
     let status = daemon.wait().await.unwrap();
     assert!(status.success(), "systemd would start it again: {status}");
+}
+
+/// A Daemon whose READY got lost serves Clients, but systemd still takes its exit for a failure.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[parallel]
+async fn a_stop_asks_systemd_while_it_does_not_see_the_daemon_as_ready() {
+    let service = Supervised::new("autostart_lost_ready");
+    let home = service.h.home_path();
+    let app = app_dir_in(home);
+    fs::remove_file(&service.notify_path).unwrap();
+    // The state that systemd reports, whether it answers the stop, and what is expected of aoe.
+    for (state, hangs, asked, noted) in [
+        ("activating", false, true, false),
+        ("activating", true, true, true),
+        ("active", false, false, false),
+    ] {
+        let _ = fs::remove_file(app.join("client.log"));
+        let mut daemon = service.start();
+        service.wait_for_log("sd_notify READY failed");
+        service.name_unit();
+        service.set_unit_state(daemon.id().unwrap(), state);
+        if hangs {
+            fs::write(home.join("stop-hangs"), "").unwrap();
+        }
+        let stop = service.h.spawn_cli(&["serve", "--stop"]);
+        let output = stop.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{state}: {stderr}");
+        let note = stderr.contains("systemd did not confirm the stop");
+        assert_eq!(note, noted, "{state}: {stderr}");
+        let stopped = fs::remove_file(home.join("unit-stopped")).is_ok();
+        assert_eq!(stopped, asked, "{state}");
+        let _ = fs::remove_file(home.join("stop-hangs"));
+        assert!(daemon.wait().await.unwrap().success(), "{state}");
+    }
 }
 
 /// The start clears secrets from tmux before the server can watch for a signal.
