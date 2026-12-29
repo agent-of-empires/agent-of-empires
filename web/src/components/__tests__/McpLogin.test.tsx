@@ -32,7 +32,15 @@ const docs: McpServerView = {
 };
 
 function surface(effective: McpServerView[]): McpServersResponse {
-  return { agent: "claude", effective, keptOnRemoval: [], disabled: [], conflicts: [], driftPaused: false };
+  return {
+    agent: "claude",
+    effective,
+    keptOnRemoval: [],
+    disabled: [],
+    conflicts: [],
+    driftPaused: false,
+    nativeStore: "/h/.claude.json",
+  };
 }
 
 function login(overrides: Partial<McpLoginSummary> = {}): McpLoginSummary {

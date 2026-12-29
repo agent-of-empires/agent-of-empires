@@ -91,7 +91,7 @@ pub(super) async fn wait_for_handshake(
             );
             if let Some(child) = child {
                 let mut guard = child.lock().await;
-                let _ = guard.kill().await;
+                super::spawn::kill_agent(&mut guard).await;
             }
             let install_hint = crate::acp::install_hints::install_hint_for(install_binary)
                 .unwrap_or("install the connector for the configured agent and re-run");
@@ -109,9 +109,11 @@ pub(super) async fn wait_for_handshake(
 
 pub(super) async fn collect_child_failure(child: Option<&Arc<Mutex<tokio::process::Child>>>) {
     if let Some(child) = child {
-        let mut guard = child.lock().await;
-        if let Ok(Some(status)) = guard.try_wait() {
-            warn!(target: "acp.protocol", "agent process exited early: status={status}");
+        if let Some(status) = super::spawn::kill_agent(&mut *child.lock().await).await {
+            warn!(
+                target: "acp.protocol",
+                "agent process ended after its failed start: status={status}"
+            );
         }
     }
 }

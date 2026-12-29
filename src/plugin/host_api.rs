@@ -659,13 +659,11 @@ fn session_meta_set(
 
 /// Adopt a session id the declaring plugin captured for one of its rows.
 ///
-/// The plugin owns the provider's store, so it reports what it found; the host
-/// keeps the write on the capture path the pollers use, which refuses a sid
-/// another row owns, honours capture excludes and the launch pin.
-///
-/// The report names no execution and no launch, so the id is stored unscoped
-/// and a late report for an earlier launch is applied to whatever the row holds
-/// now. See `docs/plugin-api.md` for the contract this places on a worker.
+/// The write takes the pollers' capture path: peer ownership, excludes and the
+/// pin hold. A `launch_id` must name the current launch. It is required while a fork
+/// is pending, and by a plugin's own fork once a launch recorded one. A named report, or
+/// one for a pending or retained fork parent, answers `active` while a start holds the
+/// session. See `docs/plugin-api.md`.
 fn session_capture_set(
     state: &HostApiState,
     ctx: &PluginRpcContext,
@@ -678,35 +676,129 @@ fn session_capture_set(
             "\"agent_session_id\" is not a session id",
         ));
     }
+    let launch_id = optional_str_param(params, "launch_id")?;
     let storage = state
         .storage()
         .map_err(|error| DispatchError::internal(error.to_string()))?;
-    let instance = storage
+    let instance = load_row(&storage, &session_id)?;
+    capture_set_from(&storage, &ctx.plugin_id, instance, captured, launch_id)
+}
+
+fn load_row(
+    storage: &crate::session::Storage,
+    session_id: &str,
+) -> Result<crate::session::Instance, DispatchError> {
+    storage
         .load()
         .map_err(|error| DispatchError::internal(error.to_string()))?
         .into_iter()
         .find(|instance| instance.id == session_id)
-        .ok_or_else(|| DispatchError::invalid_params(format!("unknown session {session_id:?}")))?;
-    if !super::agent_integration::owns_capture(&instance, &ctx.plugin_id) {
+        .ok_or_else(|| DispatchError::invalid_params(format!("unknown session {session_id:?}")))
+}
+
+/// Whether the row still keeps a fork's parent because its child is unconfirmed.
+fn retains_fork_parent(row: &crate::session::Instance) -> bool {
+    matches!(row.resume_intent, crate::session::ResumeIntent::Default)
+        && row.resume_binding.is_some()
+}
+
+/// The rest of `session.capture.set`, from the row snapshot it read.
+fn capture_set_from(
+    storage: &crate::session::Storage,
+    plugin_id: &str,
+    mut instance: crate::session::Instance,
+    captured: &str,
+    launch_id: Option<&str>,
+) -> Result<Value, DispatchError> {
+    let session_id = instance.id.clone();
+    if !super::agent_integration::owns_capture(&instance, plugin_id) {
         return Err(DispatchError::with_kind(
             codes::FORBIDDEN,
             "not_capture_owner",
             "this plugin does not own session-id capture for the session's tool",
         ));
     }
+    let agent = instance.declared_agent();
+    let host_fork = agent
+        .as_ref()
+        .and_then(|agent| agent.with_definition(|def| def.fork_host_only))
+        .unwrap_or(false);
+    // Not an inherited one: that worker may predate `launch_id`.
+    let declares_fork = agent.is_some_and(|agent| {
+        let launch = agent.contribution().launch.as_ref();
+        launch.is_some_and(|launch| launch.fork.is_some())
+    });
+    let pending_fork = host_fork
+        && matches!(
+            instance.resume_intent,
+            crate::session::ResumeIntent::Fork { .. }
+        );
+    // A retry keeps the old launch id recorded until it publishes its own.
+    let _lifecycle_lock = if pending_fork || launch_id.is_some() || retains_fork_parent(&instance) {
+        let lock = storage
+            .try_acquire_instance_lifecycle_lock(&session_id)
+            .map_err(|error| DispatchError::internal(error.to_string()))?;
+        if lock.is_some() {
+            instance = load_row(storage, &session_id)?;
+        }
+        if lock.is_none() || instance.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
+        {
+            return Ok(json!({ "applied": false, "reason": "active" }));
+        }
+        lock
+    } else {
+        None
+    };
+    // The row's execution, if the report names its launch and this plugin's capture ran it.
+    let reported_execution = |row: &crate::session::Instance| {
+        row.active_execution
+            .as_ref()
+            .filter(|a| {
+                launch_id == Some(a.launch_id.as_str())
+                    && a.capture_plugin.as_deref() == Some(plugin_id)
+            })
+            .map(|a| a.binding.clone())
+    };
+    // Judged again on the live row: `expected` does not cover the fallback sandbox launch id.
+    let launch_current = |row: &crate::session::Instance| {
+        let active = super::agent_integration::active_launch(row);
+        // A fork is only spent on a child that can be bound.
+        if matches!(row.resume_intent, crate::session::ResumeIntent::Fork { .. })
+            && reported_execution(row).is_none()
+        {
+            return false;
+        }
+        match launch_id {
+            Some(id) => active == Some(id),
+            // An unnamed report could be from an earlier attempt, also after the child is adopted.
+            None => !(pending_fork || (declares_fork && active.is_some())),
+        }
+    };
+    if !launch_current(&instance) {
+        return Ok(json!({ "applied": false, "reason": "stale" }));
+    }
     let expected = instance.conversation_state();
     let mut observation =
         crate::session::poller::SessionIdObservation::unguarded(captured.to_string());
-    // The report carries no launch identity, so stamp the row's current launch:
+    // Stamp the row's current launch:
     // the observation's own launch check would otherwise refuse every row that
     // has an active execution. The transaction CAS against `expected` still
     // covers a relaunch that lands between this read and the write.
     observation.execution = expected.active.clone();
-    let commit = crate::session::persist_session_with_storage(
-        &storage,
+    // A known binding keeps its own scope; a reserved one is qualified by a verified report.
+    let held = instance
+        .agent_session_binding
+        .as_ref()
+        .is_some_and(|binding| binding.session_id == captured && binding.is_known());
+    if let Some(source) = reported_execution(&instance).filter(|_| !held) {
+        observation.scope_to(source);
+    }
+    let commit = crate::session::persist_session_guarded(
+        storage,
         &session_id,
         &observation,
         &expected,
+        &launch_current,
     );
     match commit.outcome {
         crate::session::SidWrite::Applied => Ok(json!({ "applied": true })),
@@ -729,10 +821,9 @@ const CAPTURE_EXISTS_API_VERSION: u32 = 75;
 /// Presence promotes the row's reserved binding so the conversation can be forked and
 /// resumed as known. Absence, for an id no report has confirmed that the launch the row last
 /// ran minted, once that launch has ended, makes the next launch start that id fresh instead
-/// of resuming it. Both need the row's reserved
-/// binding (reserved, or published by the sidecar) and the `launch_id` it last ran, and neither
-/// applies while a start is in progress; a report that does not fit is refused with
-/// `applied = false` and a reason.
+/// of resuming it. Both need the row to hold that id under a binding of an execution and the
+/// `launch_id` it last ran, and neither applies while a start is in progress; a report that
+/// does not fit is refused with `applied = false` and a reason.
 fn session_capture_exists(
     state: &HostApiState,
     ctx: &PluginRpcContext,
@@ -803,18 +894,8 @@ fn session_capture_exists(
                 .as_ref()
                 .filter(|binding| binding.session_id == sid && binding.execution.is_some())
                 .map(|binding| &binding.provenance);
-            // A sidecar poll can publish the minted id as Observed before any conversation
-            // exists, so absence must also apply to that.
-            let accepted = match provenance {
-                Some(&ConversationProvenance::Preallocated | &ConversationProvenance::Observed) => {
-                    true
-                }
-                Some(&ConversationProvenance::Asserted | &ConversationProvenance::Imported) => {
-                    exists
-                }
-                Some(&ConversationProvenance::Unknown) | None => false,
-            };
-            if !accepted {
+            // Any provenance but Unknown: the minted-launch check below is what guards absence.
+            if matches!(provenance, Some(&ConversationProvenance::Unknown) | None) {
                 return Ok(Some("unbound"));
             }
             if super::agent_integration::active_launch(row) != Some(launch_id.as_str()) {
@@ -2518,7 +2599,7 @@ pub(crate) mod tests {
 name = "Capture"
 version = "1.0.0"
 api_version = {api_version}
-capabilities = ["runtime.worker"]
+capabilities = ["runtime.worker", "session.write"]
 
 [runtime]
 kind = "command"
@@ -2542,6 +2623,12 @@ method = "{tool}.session_id"
         let dir = crate::plugin::plugins_dir().unwrap().join(plugin_id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        let parsed: aoe_plugin_api::PluginManifest = toml::from_str(manifest).unwrap();
+        let capabilities: Vec<String> = parsed
+            .capabilities
+            .iter()
+            .map(|c| c.as_str().to_string())
+            .collect();
         // Only a dev install may use the reserved namespace here.
         let reserved = aoe_plugin_api::PluginId::new(plugin_id)
             .unwrap()
@@ -2556,7 +2643,7 @@ method = "{tool}.session_id"
                         manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
                             manifest.as_bytes(),
                         ),
-                        capabilities: vec!["runtime.worker".into()],
+                        capabilities: capabilities.clone(),
                         env_policy: None,
                         run_files: Default::default(),
                         takeover_policy: None,
@@ -2762,6 +2849,178 @@ method = "{tool}.session_id"
         assert_eq!(row(&id).agent_session_id, None);
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn a_pending_fork_takes_only_the_current_launchs_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
+        // The fixture's last declaration is `plain-helper`, so the fork lands on it.
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.capture");
+        let manifest = std::fs::read_to_string(dir.join("aoe-plugin.toml")).unwrap();
+        let fork = "\n[agent_integrations.launch.fork]\nargs = \"--fork {parent}\"\n";
+        install_plugin_manifest("acme.capture", &(manifest + fork));
+        let id = seed_reserved(tmp.path(), "plain-helper", crate::session::Status::Running);
+        let pending = crate::session::ResumeIntent::Fork {
+            from: "parent".into(),
+        };
+        let edit = |f: &dyn Fn(&mut crate::session::Instance)| {
+            crate::session::Storage::new_unwatched("default")
+                .unwrap()
+                .update(|instances, _groups| {
+                    f(&mut instances[0]);
+                    Ok(())
+                })
+                .unwrap();
+        };
+        edit(&|inst| {
+            inst.resume_intent = pending.clone();
+            inst.agent_session_id = None;
+            inst.agent_session_binding = None;
+            inst.lifecycle_generation = 1;
+            inst.lifecycle_reservation = Some(crate::session::LifecycleReservation {
+                op: crate::session::LifecycleOperation::Launch,
+                generation: 1,
+                at: crate::time::Timestamp::now(),
+                owner: None,
+            });
+        });
+        let state = state(tmp.path());
+        let set = |launch: Option<&str>| {
+            let ctx = ctx_for("acme.capture", &[CAP_SESSION_WRITE]);
+            let params =
+                json!({ "session_id": id, "agent_session_id": "child", "launch_id": launch });
+            dispatch(&state, &ctx, "session.capture.set", &params).unwrap()
+        };
+
+        // A retry has reserved and not yet published its launch id.
+        assert_eq!(
+            set(Some("launch-1")),
+            json!({ "applied": false, "reason": "active" })
+        );
+        assert_eq!(row(&id).resume_intent, pending);
+        edit(&|inst| {
+            inst.lifecycle_reservation = None;
+            inst.active_execution.as_mut().unwrap().launch_id = "launch-2".into();
+        });
+
+        for launch in [Some("launch-1"), None] {
+            assert_eq!(set(launch), json!({ "applied": false, "reason": "stale" }));
+            assert_eq!(row(&id).resume_intent, pending);
+        }
+        assert_eq!(set(Some("launch-2")), json!({ "applied": true }));
+        let child = row(&id);
+        assert_eq!(child.agent_session_id.as_deref(), Some("child"));
+        let binding = child.agent_session_binding.as_ref().unwrap();
+        assert!(binding.is_known());
+        let active = child.active_execution.as_ref().unwrap();
+        assert_eq!(binding.execution.as_ref(), Some(&active.binding));
+        let parent = child.fork_parent_ref().unwrap();
+        crate::session::fork::terminal_fork_seed(parent, "next".into(), &child).unwrap();
+        // A delayed unnamed report cannot replace the adopted child.
+        let late = json!({ "session_id": id, "agent_session_id": "other-child" });
+        let ctx = ctx_for("acme.capture", &[CAP_SESSION_WRITE]);
+        assert_eq!(
+            dispatch(&state, &ctx, "session.capture.set", &late).unwrap(),
+            json!({ "applied": false, "reason": "stale" })
+        );
+        assert_eq!(row(&id).agent_session_id.as_deref(), Some("child"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_with_an_inherited_fork_takes_an_unnamed_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let manifest = r#"
+id = "aoe.omp-takeover"
+name = "OMP takeover"
+version = "1.0.0"
+api_version = 75
+capabilities = ["runtime.worker"]
+[runtime]
+kind = "command"
+system = true
+command = ["node"]
+[[agent_integrations]]
+tool = "omp"
+command = "omp"
+[agent_integrations.session_id]
+method = "omp.session_id"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--resume"
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#;
+        crate::session::test_support::install_agent_plugin("aoe.omp-takeover", manifest);
+        let id = seed_reserved(tmp.path(), "omp", crate::session::Status::Running);
+        let seeded = row(&id);
+        let inherited = seeded
+            .declared_agent()
+            .and_then(|agent| agent.with_definition(|def| def.fork_host_only));
+        assert_eq!(inherited, Some(true));
+        assert!(crate::plugin::agent_integration::active_launch(&seeded).is_some());
+
+        let report = json!({ "session_id": id, "agent_session_id": "next" });
+        let ctx = ctx_for("aoe.omp-takeover", &[CAP_SESSION_WRITE]);
+        assert_eq!(
+            dispatch(&state(tmp.path()), &ctx, "session.capture.set", &report).unwrap(),
+            json!({ "applied": true })
+        );
+        assert_eq!(row(&id).agent_session_id.as_deref(), Some("next"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_fallback_launch_replaced_after_the_read_refuses_the_old_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin("acme.capture", "capture-helper");
+        let id = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Running,
+        );
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let relaunch = |launch: &str| {
+            let record = crate::session::test_support::sandbox_launch_record(tmp.path(), launch);
+            storage
+                .update(|instances, _groups| {
+                    instances[0].active_execution = None;
+                    instances[0].sandbox_launch = Some(record.clone());
+                    Ok(())
+                })
+                .unwrap();
+        };
+        relaunch("fallback-a");
+        let snapshot = row(&id);
+        relaunch("fallback-b");
+        assert!(snapshot.conversation_state().matches(&row(&id)));
+        assert_eq!(
+            crate::plugin::agent_integration::active_launch(&snapshot),
+            Some("fallback-a")
+        );
+
+        let set = |launch| {
+            let snapshot = snapshot.clone();
+            capture_set_from(&storage, "acme.capture", snapshot, "next", Some(launch)).unwrap()
+        };
+        assert_eq!(
+            set("fallback-a"),
+            json!({ "applied": false, "reason": "stale" })
+        );
+        assert_eq!(row(&id).agent_session_id.as_deref(), Some("minted"));
+        // Positive control: no other gate refuses this write.
+        relaunch("fallback-a");
+        assert_eq!(set("fallback-a"), json!({ "applied": true }));
+    }
+
     /// A stopped row whose launch `launch-1` minted `minted` and left it reserved.
     pub(crate) fn seed_reserved(
         cwd: &std::path::Path,
@@ -2826,6 +3085,19 @@ method = "{tool}.session_id"
             .unwrap();
     }
 
+    /// A context holding what the installed `acme.capture` manifest declares.
+    fn capture_ctx() -> PluginRpcContext {
+        let registry = crate::plugin::registry();
+        let plugin = registry.get("acme.capture").unwrap();
+        let caps: Vec<&str> = plugin
+            .manifest
+            .capabilities
+            .iter()
+            .map(|c| c.as_str())
+            .collect();
+        ctx_for("acme.capture", &caps)
+    }
+
     pub(crate) fn report(
         state: &HostApiState,
         id: &str,
@@ -2834,7 +3106,7 @@ method = "{tool}.session_id"
     ) -> Result<Value, DispatchError> {
         dispatch(
             state,
-            &ctx_for("acme.capture", &[CAP_SESSION_WRITE]),
+            &capture_ctx(),
             "session.capture.exists",
             &json!({
                 "session_id": id,
@@ -2842,6 +3114,19 @@ method = "{tool}.session_id"
                 "launch_id": launch,
                 "exists": exists,
             }),
+        )
+    }
+
+    pub(crate) fn set_capture(
+        state: &HostApiState,
+        id: &str,
+        launch: &str,
+    ) -> Result<Value, DispatchError> {
+        dispatch(
+            state,
+            &capture_ctx(),
+            "session.capture.set",
+            &json!({ "session_id": id, "agent_session_id": "minted", "launch_id": launch }),
         )
     }
 
@@ -2946,8 +3231,10 @@ method = "{tool}.session_id"
         );
         assert_eq!(
             report(&state, &asserted, "launch-1", false).unwrap(),
-            json!({ "applied": false, "reason": "unbound" })
+            json!({ "applied": true }),
+            "asserted, minted again by this launch"
         );
+        assert!(row(&asserted).unwritten_pin.is_some());
         assert_eq!(
             report(&state, &unbound, "launch-1", false).unwrap(),
             json!({ "applied": false, "reason": "unbound" })
@@ -2999,7 +3286,7 @@ method = "{tool}.session_id"
             crate::session::fork::terminal_fork_seed(
                 inst.fork_parent_ref().unwrap(),
                 "child".into(),
-                false,
+                inst,
             )
             .unwrap_err()
         };
@@ -3012,7 +3299,7 @@ method = "{tool}.session_id"
             }
         ));
         report(&state, &id, "launch-1", true).unwrap();
-        // The reservation no longer refuses; a declared agent has no fork strategy yet.
+        // The reservation no longer refuses; this declaration has no `launch.fork`.
         assert!(matches!(
             refusal(&row(&id)),
             crate::session::fork::ForkDenied::AgentCannotFork { .. }

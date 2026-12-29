@@ -657,6 +657,7 @@ async fn build_spawn_request(
         claude_store_pin,
         proxy: None,
         account,
+        minted_host_env: None,
     })
 }
 

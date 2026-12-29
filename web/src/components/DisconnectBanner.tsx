@@ -3,6 +3,7 @@ import type { ConnectionBannerState } from "../hooks/useConnectionBanner";
 import { useOnline } from "../hooks/useOnline";
 import { StrokeIcon } from "./icons";
 import { isQuickTunnelHost } from "../lib/quickTunnel";
+import { reloadDocument } from "../lib/sessionRoute";
 import { BUTTON_INLINE } from "../lib/surfaces";
 import type { AuthLockout } from "../lib/connectionState";
 
@@ -84,7 +85,7 @@ function DownBanner({ onRetry, restarting }: { onRetry: () => void; restarting: 
       )}
       <button
         type="button"
-        onClick={stuckInRestart ? () => window.location.reload() : onRetry}
+        onClick={stuckInRestart ? reloadDocument : onRetry}
         className={`${BUTTON_INLINE} ml-1 -my-1`}
       >
         {stuckInRestart ? "Reload" : "Try again"}
