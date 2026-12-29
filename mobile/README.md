@@ -59,6 +59,8 @@ npm test
 - The app takes its colors from the dashboard in front (`src/theme.ts`). One theme can go over the servers' pages, with
   a switch for each, under Settings in the list. `src/themePage.ts` puts its colors into each page, and each server
   keeps its own theme.
+- One server can turn speech into text for the others that you switch on, under Settings in the list. The app carries
+  the sound between their pages; `src/speech.ts` holds the rules for that.
 - On a Mac, macOS shows the app at about 77 percent. There the app draws everything larger by as much (`src/Sized.tsx`),
   and Cmd +, Cmd - and Cmd 0 change the size, as does View in the menu bar from macOS 26 on. A page gets no microphone
   from its web view there, so the app records for it (`modules/page-top/ios/PageSound.m`).

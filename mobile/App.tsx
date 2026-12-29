@@ -4,6 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import {
   Alert,
   Appearance,
+  AppState,
   Keyboard,
   KeyboardAvoidingView,
   Pressable,
@@ -37,6 +38,7 @@ import {
   type AppTheme,
   type Theming,
 } from "./src/sharedTheme.ts";
+import { EACH_ITS_OWN, keepListed, readStoredSharing, SpeechDesk, type PageState, type Sharing } from "./src/speech.ts";
 import { ColorsContext, DEFAULT_LOOK, readStoredLooks, type Colors, type Look } from "./src/theme.ts";
 import { loadAgain } from "./src/unsaved.ts";
 
@@ -44,7 +46,16 @@ const SERVERS_KEY = "servers";
 const LAST_KEY = "last-server";
 const LOOKS_KEY = "looks";
 const SWITCHERS_KEY = "switchers";
+const SPEECH_KEY = "speech";
+const SPEECH_DAYS_KEY = "speechDays";
 const THEME_KEY = "theme";
+
+const PAGE_STATE: Record<ServerState["kind"], PageState> = {
+  connecting: "loading",
+  "sign-in": "signed-out",
+  unreachable: "no-answer",
+  ready: "ready",
+};
 
 export default function App() {
   return (
@@ -87,6 +98,7 @@ function Home() {
   const [panel, setPanel] = useState<Panel | null>(null);
   useEffect(() => coverPages(panel !== null), [panel]);
   const [scanning, setScanning] = useState(false);
+  const [sharing, setSharing] = useState<Sharing>(EACH_ITS_OWN);
   const [theming, setTheming] = useState<Theming>(EACH_ITS_THEME);
   // Part of a page's key: the dashboard reads a code only while it loads.
   const [scans, setScans] = useState<Record<string, number>>({});
@@ -105,13 +117,16 @@ function Home() {
   // All or nothing: what could not be read would be taken for empty, and then written over.
   const read = () => {
     setUnread(null);
-    const keys = [SERVERS_KEY, LAST_KEY, LOOKS_KEY, THEME_KEY, SWITCHERS_KEY];
+    const keys = [SERVERS_KEY, LAST_KEY, LOOKS_KEY, SPEECH_KEY, SPEECH_DAYS_KEY, THEME_KEY, SWITCHERS_KEY];
     void Promise.all(keys.map((key) => AsyncStorage.getItem(key))).then(
-      ([stored, used, looked, theme, buttons]) => {
+      ([stored, used, looked, speech, speechDays, theme, buttons]) => {
         if (!list.read(stored ?? null)) return setUnread("damaged");
         setLooks(readStoredLooks(looked ?? null));
         setSwitchers(readStoredOrigins(buttons ?? null));
         setLast(used ?? null);
+        const store = (json: string) => void AsyncStorage.setItem(SPEECH_KEY, json).catch(() => {});
+        setSharing(readStoredSharing(speech ?? null, list.now(), store));
+        desk.remember(speechDays ?? null);
         setTheming(readStoredTheming(theme ?? null));
       },
       () => setUnread("failed"),
@@ -123,6 +138,10 @@ function Home() {
     AsyncStorage.setItem(key, JSON.stringify(value)).catch(() =>
       Alert.alert("Not saved", "This setting could not be saved on this phone. It counts until the app closes."),
     );
+  const saveSharing = (next: Sharing) => {
+    setSharing(next);
+    void saveSetting(SPEECH_KEY, next);
+  };
   const saveTheming = (next: Theming) => {
     setTheming(next);
     void saveSetting(THEME_KEY, next);
@@ -134,12 +153,41 @@ function Home() {
         .map(({ origin }) => pages.current[origin]?.listThemes().then(found)),
     );
 
-  // The newest, for what follows a question.
-  const now = useRef({ theming });
+  // The newest, for what the speech desk reads at the moment a page asks, and for what follows a question.
+  const now = useRef({ sharing, theming, servers: servers ?? [], shown: null as string | null });
+  const [desk] = useState(
+    () =>
+      new SpeechDesk({
+        sharing: () => now.current.sharing,
+        servers: () => now.current.servers,
+        shown: () => now.current.shown,
+        inFront: () =>
+          new Promise((resolve) => {
+            // iOS says "inactive" while it asks for the microphone, over the app.
+            if (AppState.currentState !== "background") return resolve();
+            const back = AppState.addEventListener("change", (state) => {
+              if (state === "background") return;
+              back.remove();
+              resolve();
+            });
+          }),
+        lend: (origin, id, request) => pages.current[origin]?.lend(id, request),
+        retry: (origin) => pages.current[origin]?.retry(),
+        storeDays: (json) => void AsyncStorage.setItem(SPEECH_DAYS_KEY, json).catch(() => {}),
+      }),
+  );
+  const [lookAtSpeech] = useState(() => (origin: string) => desk.look(origin));
+  useEffect(() => {
+    const gone = AppState.addEventListener("change", (state) => state === "background" && desk.left());
+    return () => gone.remove();
+  }, [desk]);
 
   const onState = useCallback(
-    (origin: string, state: ServerState) => setStates((all) => ({ ...all, [origin]: state })),
-    [],
+    (origin: string, state: ServerState) => {
+      setStates((all) => ({ ...all, [origin]: state }));
+      desk.pageIs(origin, PAGE_STATE[state.kind]);
+    },
+    [desk],
   );
   const hadSwitcher = useCallback(
     (origin: string, had: boolean) =>
@@ -176,19 +224,25 @@ function Home() {
 
   const remove = async (server: Server) => {
     const unsaved = (await pages.current[server.origin]?.unsaved()) ? "Something there may not be saved yet. " : "";
+    const speech =
+      sharing.from === server.origin && sharing.on.length > 0
+        ? " The servers that use its speech go back to their own."
+        : "";
     const theme = leavesTheme(theming, server.origin)
       ? " The theme you picked from it stays until you pick another."
       : "";
     const kept =
       "This phone keeps the sign-in and drafts of its page. To end the sign-in, sign out in its dashboard first.";
-    Alert.alert(`Remove ${server.name}?`, `${unsaved}${kept}${theme}`, [
+    Alert.alert(`Remove ${server.name}?`, `${unsaved}${kept}${speech}${theme}`, [
       { text: "Cancel", style: "cancel" },
       {
         text: "Remove",
         style: "destructive",
         onPress: () => {
           list.change((all) => all.filter((s) => s.origin !== server.origin));
+          saveSharing(keepListed(now.current.sharing, list.now()));
           saveTheming(keepSwitches(now.current.theming, list.now()));
+          desk.forget(server.origin);
           setStates(({ [server.origin]: _, ...rest }) => rest);
           setShells(({ [server.origin]: _, ...rest }) => rest);
           setAway(({ [server.origin]: _, ...rest }) => rest);
@@ -238,8 +292,12 @@ function Home() {
 
   const current = servers?.find((s) => s.origin === last) ?? servers?.[0];
   useLayoutEffect(() => {
-    now.current = { theming };
+    now.current = { sharing, theming, servers: servers ?? [], shown: (!scanning && current?.origin) || null };
   });
+  // Whether speech is set up for the page in front can change with it. The others look when they come to the front.
+  useEffect(() => {
+    if (now.current.shown) pages.current[now.current.shown]?.lookAgain();
+  }, [sharing]);
   // The name from the list, never one that the page gives itself.
   useEffect(() => setWindowTitle(current?.name ?? "aoe"), [current?.name]);
   const phoneIsLight = useColorScheme() === "light";
@@ -359,6 +417,9 @@ function Home() {
               onLook={onLook}
               onOpenServers={openServers}
               onSwitch={show}
+              onStart={(origin) => desk.pageIs(origin, "loading")}
+              onSpeech={(origin, request) => desk.handle(origin, request)}
+              onSpeechAnswer={(origin, id, answer) => desk.answered(origin, id, answer)}
               keyboard={server === current && panel === null ? keyboard : "closed"}
             />
           </View>
@@ -401,6 +462,9 @@ function Home() {
         onScan={scan}
         onRename={(origin, name) => list.change((all) => all.map((s) => (s.origin === origin ? { ...s, name } : s)))}
         onRemove={remove}
+        sharing={sharing}
+        onSharing={saveSharing}
+        onLookAtSpeech={lookAtSpeech}
         theming={theming}
         look={look}
         onTheming={saveTheming}

@@ -5,6 +5,7 @@ import { WebView } from "react-native-webview";
 import {
   bridgeScript,
   closeKeyboardScript,
+  lookAgainScript,
   hideInstallCardScript,
   readMessage,
   renameScript,
@@ -19,7 +20,9 @@ import { onMac } from "./mac.ts";
 import { macScript } from "./macPage.ts";
 import type { Shell } from "./opening.ts";
 import type { Server } from "./servers.ts";
+import type { LendRequest, SpeechReply, SpeechRequest } from "./speech.ts";
 import { SizeContext } from "./Sized";
+import { speechAnswerScript, lendScript } from "./speechPage.ts";
 import type { ServerState } from "./sessions.ts";
 import { readThemes, type AppTheme, type PageTheme } from "./sharedTheme.ts";
 import { useStyles, type Colors, type Look } from "./theme.ts";
@@ -32,8 +35,11 @@ export interface ServerPageHandle {
   retry: () => void;
   goBack: () => void;
   closeKeyboard: () => void;
+  lookAgain: () => void;
   /** Whether loading the page again could lose something. A page that loaded but does not answer counts as yes. */
   unsaved: () => Promise<boolean>;
+  /** Has the page ask its server for another one (speech.ts). */
+  lend: (id: string, request: LendRequest) => void;
   /** The themes its server has. None when the page does not answer. */
   listThemes: () => Promise<AppTheme[]>;
 }
@@ -72,6 +78,8 @@ export function ServerPage(props: {
   onLoaded: (origin: string) => void;
   /** Has this page made anew. */
   onAgain: (origin: string) => void;
+  /** The page loads, for the first time or again. */
+  onStart: (origin: string) => void;
   onState: (origin: string, state: ServerState) => void;
   onShell: (origin: string, shell: Shell) => void;
   /** Whether the page shows something else than the dashboard it came from. */
@@ -82,6 +90,8 @@ export function ServerPage(props: {
   onLook: (origin: string, look: Look) => void;
   onOpenServers: () => void;
   onSwitch: (origin: string) => void;
+  onSpeech: (origin: string, request: SpeechRequest) => Promise<SpeechReply>;
+  onSpeechAnswer: (origin: string, id: unknown, answer: unknown) => void;
   /** Closed for a page that is not in front. */
   keyboard: KeyboardState;
 }) {
@@ -172,7 +182,9 @@ export function ServerPage(props: {
     goBack: () => web.current?.goBack(),
     unsaved,
     listThemes,
+    lend: (id, request) => web.current?.injectJavaScript(lendScript(origin, id, request)),
     closeKeyboard: () => web.current?.injectJavaScript(closeKeyboardScript),
+    lookAgain: () => web.current?.injectJavaScript(lookAgainScript),
   }));
 
   const follow = (url: string, isTopFrame: boolean) => {
@@ -242,7 +254,13 @@ export function ServerPage(props: {
           } else if (message.kind === "unsaved") asked.current?.(message.unsaved);
           else if (message.kind === "look") props.onLook(origin, message.look);
           else if (message.kind === "themes") listed.current?.(readThemes(message.themes, origin));
-          else if (message.kind !== "connecting") onState(origin, message);
+          else if (message.kind === "speech-answer") props.onSpeechAnswer(origin, message.id, message.answer);
+          else if (message.kind === "speech") {
+            const { request } = message;
+            void props
+              .onSpeech(origin, request)
+              .then((reply) => web.current?.injectJavaScript(speechAnswerScript(origin, request.id, reply)));
+          } else if (message.kind !== "connecting") onState(origin, message);
           else {
             arriving.current = false;
             setLedTo(null);
@@ -253,6 +271,7 @@ export function ServerPage(props: {
               onState(origin, message);
               props.onShell(origin, "started");
             }
+            props.onStart(origin);
           }
         }}
         onError={fail}

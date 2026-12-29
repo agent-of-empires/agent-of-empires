@@ -4,22 +4,25 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import type { Server } from "./servers.ts";
 import { describe, type ServerState } from "./sessions.ts";
 import { Sized } from "./Sized";
+import { SpeechSettings } from "./SpeechSettings";
 import { themeName, type AppTheme, type Theming } from "./sharedTheme.ts";
+import type { OwnSpeech, Problem, Sharing } from "./speech.ts";
 import { useStyles, type Colors, type Look } from "./theme.ts";
 import { ThemeSettings } from "./ThemeSettings";
 
-export type Panel = "list" | "add" | "manage" | "settings" | "theme";
+export type Panel = "list" | "add" | "manage" | "settings" | "speech" | "theme";
 
 const TITLE: Record<Panel, string> = {
   list: "Switch server",
   add: "Add server",
   manage: "Manage servers",
   settings: "Settings",
+  speech: "Speech",
   theme: "Theme",
 };
 
 /** The panels that fill the screen, and where their back button leads. */
-const BACK: Partial<Record<Panel, Panel>> = { settings: "list", theme: "settings" };
+const BACK: Partial<Record<Panel, Panel>> = { settings: "list", speech: "settings", theme: "settings" };
 
 /** The app's one list of servers, in the look of the dashboard's own (web/src/components/ServerSwitcher.tsx). */
 export function ServerSheet(props: {
@@ -33,16 +36,20 @@ export function ServerSheet(props: {
   onScan: () => void;
   onRename: (origin: string, name: string) => void;
   onRemove: (server: Server) => void;
+  sharing: Sharing;
+  onSharing: (sharing: Sharing) => void;
+  onLookAtSpeech: (origin: string) => Promise<OwnSpeech | Problem>;
   theming: Theming;
   look: Look;
   onTheming: (theming: Theming) => void;
   onListThemes: (found: (themes: AppTheme[]) => void) => Promise<unknown>;
 }) {
   const styles = useStyles(makeStyles);
-  const { panel, onPanel, servers, theming } = props;
+  const { panel, onPanel, servers, sharing, theming } = props;
   const back = panel && BACK[panel];
   const close = () => onPanel(back ?? null);
   const several = servers.length > 1;
+  const speechFrom = servers.find((s) => s.origin === sharing.from)?.name ?? "Each server's own";
   return (
     <Modal
       visible={panel !== null}
@@ -99,8 +106,9 @@ export function ServerSheet(props: {
                     <Text style={styles.icon}>☰</Text>
                     <Label name="Settings">
                       {several && (
-                        <Text style={styles.detail} numberOfLines={2}>
+                        <Text style={styles.detail} numberOfLines={3}>
                           Theme: {themeName(theming, servers)}
+                          {"\n"}Speech: {speechFrom}
                         </Text>
                       )}
                     </Label>
@@ -125,7 +133,35 @@ export function ServerSheet(props: {
                     </Label>
                     <Text style={styles.detail}>›</Text>
                   </Pressable>
+
+                  {several && (
+                    <Pressable
+                      accessibilityRole="button"
+                      style={[styles.row, styles.card]}
+                      onPress={() => onPanel("speech")}
+                    >
+                      <Label name="Speech">
+                        <Text style={styles.detail} numberOfLines={2}>
+                          {speechFrom}
+                          {sharing.on.length > 0 &&
+                            `, also on ${servers
+                              .filter((s) => sharing.on.includes(s.origin))
+                              .map((s) => s.name)
+                              .join(", ")}`}
+                        </Text>
+                      </Label>
+                      <Text style={styles.detail}>›</Text>
+                    </Pressable>
+                  )}
                 </>
+              )}
+              {panel === "speech" && (
+                <SpeechSettings
+                  servers={servers}
+                  sharing={sharing}
+                  onSharing={props.onSharing}
+                  look={props.onLookAtSpeech}
+                />
               )}
               {panel === "theme" && (
                 <ThemeSettings

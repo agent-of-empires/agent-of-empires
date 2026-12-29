@@ -1,15 +1,17 @@
 import type { KeyboardState } from "./keyboard.ts";
 import { countWaiting } from "./sessions.ts";
+import { readSpeechRequest, type SpeechRequest } from "./speech.ts";
 import type { SizeStep } from "./size.ts";
+import { speechScript } from "./speechPage.ts";
 import type { PageTheme } from "./sharedTheme.ts";
 import { PAGE_COLORS, readLook, type Look } from "./theme.ts";
 import { themeScript } from "./themePage.ts";
 
 /**
- * Runs in the dashboard before its own code and listens to what it reads and says anyway. The list of themes is all it
- * asks for itself, and only on a page that is signed in, so it does not count toward the Daemon's sign-in lockout. It
- * also gives the page `window.aoeApp` (web/src/lib/phoneApp.ts), through which the dashboard's own switcher opens the
- * app's list.
+ * Runs in the dashboard before its own code and listens to what it reads and says anyway. Speech for another server
+ * (speech.ts) and the list of themes are all it asks for itself, and only on a page that is signed in, so it does not
+ * count toward the Daemon's sign-in lockout. It also gives the page `window.aoeApp` (web/src/lib/phoneApp.ts), through which the
+ * dashboard's own switcher opens the app's list.
  *
  * `key` stays inside this closure. Every frame of the page can reach the message handler, plugin pages too, so a
  * message without it is dropped.
@@ -78,6 +80,7 @@ export function bridgeScript(key: string, serverName: string, theme: PageTheme |
   };
   // For unsavedScript.
   window.aoeAppUnsaved = function (unsaved) { post({ kind: "unsaved", unsaved: unsaved }); };
+  ${speechScript}
   ${themeScript(theme)}
   // A page that loads again is neither signed in nor signed out, and has no switcher, until it says so.
   post({ kind: "connecting" });
@@ -140,11 +143,14 @@ export function bridgeScript(key: string, serverName: string, theme: PageTheme |
   window.fetch = function (input, init) {
     var path = "";
     var method = "GET";
+    var search = "";
     try {
       var url = new URL(typeof input === "string" ? input : input.url || String(input), location.href);
-      if (url.origin === location.origin) path = url.pathname;
+      if (url.origin === location.origin) { path = url.pathname; search = url.search; }
       method = String((init && init.method) || input.method || "GET").toUpperCase();
     } catch (e) {}
+    var spoken = path.indexOf("/api/speech") === 0 ? speech(path, method, init) : null;
+    if (spoken) return spoken;
     var answer = original.apply(window, arguments);
     if (url && (opens || cut[url.href])) {
       delete cut[url.href];
@@ -172,7 +178,10 @@ export function bridgeScript(key: string, serverName: string, theme: PageTheme |
       });
     }
     if (appTheme && path === "/api/theme/current" && method === "GET") return coverAnswer(answer);
-    return answer;
+    if (path !== "/api/speech" || search === "?own") return answer;
+    if (method === "GET") return withApp(answer, init && init.signal);
+    // It has its own setup now, and shows it.
+    return answer.then(function (res) { if (res.ok) lent = false; return res; });
   };
 })();
 true;`;
@@ -333,6 +342,9 @@ export const unsavedScript = `(function () {
 })();
 true;`;
 
+/** Has the page look again at what can change outside it, as after a look at another window. */
+export const lookAgainScript = 'window.dispatchEvent(new Event("focus")); true;';
+
 export const closeKeyboardScript = "document.activeElement?.blur(); true;";
 
 export type BridgeMessage =
@@ -349,8 +361,11 @@ export type BridgeMessage =
   /** The page is no dashboard. */
   | { kind: "other" }
   | { kind: "look"; look: Look }
+  | { kind: "speech"; request: SpeechRequest }
   /** The answer to `listThemesScript`. sharedTheme.ts reads it. */
   | { kind: "themes"; themes: unknown }
+  /** What came of `lendScript`. Whether it is one, speech.ts decides. */
+  | { kind: "speech-answer"; id: unknown; answer: unknown }
   /** The answer to `unsavedScript`. */
   | { kind: "unsaved"; unsaved: boolean };
 
@@ -379,8 +394,14 @@ export function readMessage(data: string, key: string): BridgeMessage | null {
       // Not the server's own, but the one the app has put over it.
       return look && message.own === true ? { kind: "look", look } : null;
     }
+    case "speech": {
+      const request = readSpeechRequest(message);
+      return request && { kind: "speech", request };
+    }
     case "themes":
       return { kind: "themes", themes: message.themes };
+    case "speech-answer":
+      return { kind: "speech-answer", id: message.id, answer: message.answer };
     case "sessions": {
       const waiting = countWaiting(message.body);
       return waiting === null ? null : { kind: "sessions", waiting };
