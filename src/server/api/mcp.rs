@@ -623,7 +623,7 @@ async fn toggle_scope(
     if let Some(id) = query.session {
         let (
             profile,
-            tool,
+            session_agent,
             project_path,
             launch_cwd,
             repo_config,
@@ -649,7 +649,7 @@ async fn toggle_scope(
                 std::path::PathBuf::from(&inst.project_path),
             )
         };
-        let agent = query.agent.unwrap_or(tool);
+        let agent = query.agent.unwrap_or(session_agent);
         return tokio::task::spawn_blocking(move || ToggleScope {
             toggles: mcp_toggle::load_toggle_layers(
                 &session_toggles,

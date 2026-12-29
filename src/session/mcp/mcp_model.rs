@@ -183,13 +183,13 @@ fn takes_mcp_credentials(scope: &ToggleScope) -> bool {
         }
         None => crate::session::config::profile_config::resolve_config_or_warn(&profile),
     };
-    let adapter = crate::acp::agent_registry::pick_own_acp_agent_name(
+    let adapter = crate::acp::pick_acp_agent_name(
         &crate::acp::AgentRegistry::with_defaults(),
         &config.session,
+        &config.acp,
         &scope.agent,
         None,
-    )
-    .unwrap_or_else(|| scope.agent.clone());
+    );
     crate::acp::agent_profiles::resolve(&adapter)
         .mcp_env_refs
         .is_some()
@@ -1813,7 +1813,8 @@ mod tests {
     }
 
     /// A custom agent that runs its base adapter through `agent_detect_as` gets the built-in
-    /// `aoe` row the base gets, since a launch sends it the server.
+    /// `aoe` row the base gets, since a launch sends it the server. A tool no adapter serves
+    /// follows the configured default agent, as a launch does.
     #[tokio::test]
     #[serial_test::serial]
     async fn toggle_rows_show_the_builtin_server_for_a_wrapper_of_an_agent_that_takes_credentials()
@@ -1825,25 +1826,26 @@ mod tests {
                 .insert("work-omp".into(), "omp".into());
         })
         .unwrap();
+        let keys = |mut scope: ToggleScope| async move {
+            let rows = toggle_rows(scope).await.rows;
+            rows.into_iter().map(|r| r.key).collect::<Vec<_>>()
+        };
         let mut omp_wrapper = scope(None, OwnedToggleLayers::default());
         omp_wrapper.agent = "work-omp".into();
-        let keys: Vec<String> = toggle_rows(omp_wrapper)
-            .await
-            .rows
-            .into_iter()
-            .map(|r| r.key)
-            .collect();
-        assert!(keys.iter().any(|k| k == "aoe"), "{keys:?}");
+        assert!(keys(omp_wrapper).await.iter().any(|k| k == "aoe"));
 
-        let mut unknown = scope(None, OwnedToggleLayers::default());
-        unknown.agent = "work-other".into();
-        let keys: Vec<String> = toggle_rows(unknown)
-            .await
-            .rows
-            .into_iter()
-            .map(|r| r.key)
-            .collect();
-        assert!(!keys.iter().any(|k| k == "aoe"), "{keys:?}");
+        let mut opencode = scope(None, OwnedToggleLayers::default());
+        opencode.agent = "opencode".into();
+        assert!(!keys(opencode).await.iter().any(|k| k == "aoe"));
+
+        // A tool no adapter serves picks the configured default, as a launch does.
+        crate::session::update_config(|c| {
+            c.acp.default_agent = Some("opencode".into());
+        })
+        .unwrap();
+        let mut unsupported = scope(None, OwnedToggleLayers::default());
+        unsupported.agent = "work-other".into();
+        assert!(!keys(unsupported).await.iter().any(|k| k == "aoe"));
     }
 
     #[tokio::test]
