@@ -814,7 +814,8 @@ is `200 {"ok": true}` with the mutation receipt headers.
 | `404` | | A profile does not exist, or, in a move within one profile without a non-empty `expected_session_ids`, the source Group does not exist. |
 | `409` | `group_membership_changed` | The Sessions under the source Group are not the ones named (a missing source Group with a non-empty list included), or changed before the move committed. |
 | `409` | | The target Group exists, a moved Session would duplicate one in the target profile, a Session is being created or deleted, or, in a move to another profile without a non-empty `expected_session_ids`, the source Group does not exist. |
-| `503` | | The runtime is not healthy, or the move failed after it started. |
+| `500` | | The move failed after it started, with the runtime still healthy. |
+| `503` | | The runtime is not healthy, before the move or after it failed. |
 
 Nothing is written when a request is refused with a `4xx` status. A `500` or
 `503` can come after the move was written in full or in part, so read the

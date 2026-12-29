@@ -95,7 +95,27 @@ fn membership_changed() -> anyhow::Error {
     )
 }
 
-fn check_members(rows: &[Instance], root: &str, ids: &[String], cityhall: bool) -> Result<()> {
+/// `membership_first`, set when the client named its Sessions, compares ids before any state check, as prepare does.
+fn check_members(
+    rows: &[Instance],
+    root: &str,
+    ids: &[String],
+    cityhall: bool,
+    membership_first: bool,
+) -> Result<()> {
+    if membership_first {
+        let members: Vec<_> = rows
+            .iter()
+            .filter(|row| belongs(&row.group_path, root))
+            .collect();
+        if members.len() != ids.len()
+            || members
+                .iter()
+                .any(|row| ids.binary_search(&row.id).is_err())
+        {
+            return Err(membership_changed());
+        }
+    }
     let mut count = 0;
     for row in rows.iter().filter(|row| belongs(&row.group_path, root)) {
         check_row(row, cityhall)?;
@@ -249,7 +269,13 @@ pub async fn move_group(
         }
         if let Some(target) = target {
             let rows = source.load()?;
-            check_members(&rows, &body.source.path, &ids, cityhall)?;
+            check_members(
+                &rows,
+                &body.source.path,
+                &ids,
+                cityhall,
+                body.expected_session_ids.is_some(),
+            )?;
             let changes: Vec<_> = rows
                 .into_iter()
                 .filter(|row| belongs(&row.group_path, &body.source.path))
@@ -287,7 +313,13 @@ pub async fn move_group(
             )?;
         } else {
             (&source as &dyn SessionStore).update(|rows, groups| {
-                check_members(rows, &body.source.path, &ids, cityhall)?;
+                check_members(
+                    rows,
+                    &body.source.path,
+                    &ids,
+                    cityhall,
+                    body.expected_session_ids.is_some(),
+                )?;
                 let mut tree = GroupTree::new_with_groups(rows, groups);
                 if !tree.group_exists(&body.source.path) {
                     return Err(reject(
@@ -671,7 +703,7 @@ async fn delete_group_owned(
         }
         let mut detached = Vec::with_capacity(ids.len());
         (&store as &dyn SessionStore).update(|rows, groups| {
-            check_members(rows, &body.group.path, &ids, cityhall)?;
+            check_members(rows, &body.group.path, &ids, cityhall, false)?;
             let mut tree = GroupTree::new_with_groups(rows, groups);
             if !tree.group_exists(&body.group.path) {
                 return Err(reject(StatusCode::NOT_FOUND, "Group no longer exists"));
@@ -1334,6 +1366,34 @@ fn apply_canonical_reorder(
                     path: destination.clone(),
                 }),
             })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_named_move_reports_a_joining_session_as_a_membership_change() {
+        let known = Instance::new("known", "/tmp/group-known");
+        let mut joining = Instance::new("joining", "/tmp/group-joining");
+        joining.status = Status::Creating;
+        let mut rows = [known, joining];
+        for row in &mut rows {
+            row.group_path = "team/a".into();
+        }
+        let ids = [rows[0].id.clone()];
+        for (membership_first, code) in [
+            (true, Some(ApiErrorCode::GroupMembershipChanged)),
+            (false, None),
+        ] {
+            let error = check_members(&rows, "team/a", &ids, false, membership_first).unwrap_err();
+            let rejected = error.downcast_ref::<GroupRejected>().unwrap();
+            assert_eq!(
+                (rejected.status, rejected.code),
+                (StatusCode::CONFLICT, code)
+            );
         }
     }
 }
