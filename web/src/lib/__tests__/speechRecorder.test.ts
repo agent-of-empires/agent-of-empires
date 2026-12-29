@@ -320,8 +320,7 @@ describe("where a page has no microphone and the phone app records", () => {
     expect(recorder.levels).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map((n) => n / 16));
     expect(onEnded).not.toHaveBeenCalled();
     say(null);
-    await settle();
-    expect(onEnded).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(onEnded).toHaveBeenCalledOnce());
     const final = recorder.stop()!();
     expect(close).toHaveBeenCalledOnce();
     await vi.waitFor(() => expect(answers).toHaveLength(1));
@@ -341,17 +340,22 @@ describe("where a page has no microphone and the phone app records", () => {
     expect(microphoneInUse()).toBe(false);
   });
 
-  it("says that the recording is over, also when it ended while it opened", async () => {
-    const { open, say } = app();
-    const onEnded = vi.fn();
-    const opening = open(undefined, onEnded);
-    say(new Float32Array(2048));
-    say(null);
-    const recorder = await opening;
-    expect(onEnded).not.toHaveBeenCalled();
-    await settle();
-    expect(onEnded).toHaveBeenCalledOnce();
-    recorder.cancel();
+  it("says that the recording is over only to a caller that has it, however early it ended", async () => {
+    for (let turns = 0; turns < 20; turns++) {
+      const { open, say } = app();
+      const heard: string[] = [];
+      const opening = open(undefined, () => heard.push("over")).then((recorder) => {
+        heard.push("recorder");
+        return recorder;
+      });
+      say(new Float32Array(2048));
+      for (let turn = 0; turn < turns; turn++) await Promise.resolve();
+      say(null);
+      const recorder = await opening;
+      await vi.waitFor(() => expect(heard).toContain("over"));
+      expect(heard, `after ${turns} turns`).toEqual(["recorder", "over"]);
+      recorder.cancel();
+    }
   });
 
   it.each(["the limit", "a cancel"])("is allowed only after %s: closes the microphone at once", async (after) => {

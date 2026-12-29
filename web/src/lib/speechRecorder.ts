@@ -214,7 +214,7 @@ export async function startRecorder(
   /** What came before the recording began. */
   const early: Float32Array<ArrayBuffer>[] = [];
   let onBlock: (block: Float32Array<ArrayBuffer>) => void = (block) => early.push(block);
-  let onOver = () => {};
+  let onOver: () => void = () => {};
   /** The app has ended its recording. */
   let over = false;
   /** Resolves with the first block. */
@@ -387,12 +387,12 @@ export async function startRecorder(
     if (silent !== (!cutter.heard && blocks.length >= SILENT_S * perSecond)) onSilent?.((silent = !silent));
     if (blocks.length >= LONGEST_S * perSecond) finish();
   };
-  onOver = finish;
+  // Later, as the caller can hear of it only once it has the recorder.
+  onOver = () => setTimeout(finish);
   for (const track of stream?.getAudioTracks() ?? []) track.onended = finish;
   onBlock = take;
   early.forEach(take);
-  // It ended while it opened. The caller can hear of it only once it has the recorder.
-  if (over) setTimeout(finish);
+  if (over) onOver();
 
   return {
     levels,
