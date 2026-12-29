@@ -253,6 +253,7 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
             check.announced = supervisor.publish_notice(
                 &fence,
                 id,
+                "info",
                 "MCP change pending",
                 "AoE could not verify that this conversation has been saved. The agent kept its current MCP servers. The change can apply after AoE verifies the save. Start a new session to use the changed servers now.",
             );

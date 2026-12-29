@@ -1684,7 +1684,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         .ok_or_else(|| SupervisorError::Superseded(session_id.into()))
     }
 
-    pub(crate) async fn waits_for_native_save(&self, lease: &Lease) -> bool {
+    pub async fn waits_for_native_save(&self, lease: &Lease) -> bool {
         let client = self
             .workers
             .lock()
@@ -1799,11 +1799,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             {
                 McpStamp::establish_reload(session_id, &receipt);
             }
-            Ok(Some(_)) => {
-                if McpStamp::discard_reload(session_id).is_ok() {
-                    self.note_mcp_changed();
-                }
-            }
+            Ok(Some(_)) if McpStamp::discard_reload(session_id).is_ok() => self.note_mcp_changed(),
             _ => {}
         }
     }
