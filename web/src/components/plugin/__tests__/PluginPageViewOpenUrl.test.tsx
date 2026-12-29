@@ -16,7 +16,7 @@ vi.mock("../../../lib/sessionRoute", () => ({
   requestOpenSession: vi.fn(),
   openSessionTab: vi.fn(),
 }));
-vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages }));
+vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages, usePluginUiRead: () => vi.fn() }));
 vi.mock("../../../lib/toastBus", () => ({
   reportOpenLink: (message: string, href: string) => h.openLink(message, href),
 }));

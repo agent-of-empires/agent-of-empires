@@ -3659,14 +3659,19 @@
       "id": "plugins.page-count",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/plugin/__tests__/PluginPageButtons.test.tsx"],
+      "specs": [
+        "src/components/plugin/__tests__/PluginPageButtons.test.tsx",
+        "src/components/plugin/__tests__/PluginPageView.test.tsx",
+        "src/hooks/usePluginUiState.test.tsx"
+      ],
       "components": [
+        "web/src/hooks/usePluginUiState.ts",
         "web/src/lib/pluginPages.tsx",
         "web/src/components/plugin/PluginPageButtons.tsx",
         "web/src/components/plugin/TopBarPluginStrip.tsx",
         "web/src/components/CornerCount.tsx"
       ],
-      "notes": "The aoe.count of a page's pushed state shows on its sidebar row, drawer row and header button while the page is closed, and on the icon on the compact rail. A malformed one shows nothing."
+      "notes": "The aoe.count of a page's pushed state shows on its sidebar row, drawer row and header button while the page is closed, and on the icon on the compact rail. A malformed one shows nothing. The open page's own read of the state updates it at once."
     },
     {
       "id": "plugins.pages",
