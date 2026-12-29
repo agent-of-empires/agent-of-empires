@@ -56,9 +56,10 @@ import AppPublisher from '../../components/AppPublisher.astro';
         the server a new token. On its computer:
       </p>
       <ol>
+        <li>Run <code>aoe url</code> and note the token, the part after <code>token=</code>.</li>
         <li>Run <code>aoe theme dir</code>. It shows a path that ends in <code>themes</code>. The file <code>serve.token</code> is in the folder just above that.</li>
         <li>Run <code>aoe serve --stop</code>, delete <code>serve.token</code>, and start aoe again as before.</li>
-        <li>Run <code>aoe url</code>. It shows the new address, which every device needs now. If the token in it is still the old one, it was the wrong file.</li>
+        <li>Run <code>aoe url</code> again. It shows the new address, which every device needs now. If the token is still the one you noted, it was the wrong file.</li>
       </ol>
 
       <h2>Your sessions and your passphrase</h2>
