@@ -19,6 +19,7 @@ export function asToolPresentation(value: unknown): ToolPresentation | undefined
     ...(chips.length > 0 && { chips }),
     ...(role && { role }),
     ...(omitArgs.length > 0 && { omit_args: omitArgs }),
+    ...(o.output_format === "markdown" && { output_format: "markdown" as const }),
     ...(o.synthesized === true && { synthesized: true as const }),
   };
 }

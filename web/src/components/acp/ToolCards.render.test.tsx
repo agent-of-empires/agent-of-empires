@@ -327,6 +327,22 @@ describe("presentation icon", () => {
   });
 });
 
+describe("presented card output", () => {
+  it.each<["markdown" | undefined, boolean]>([
+    ["markdown", true],
+    [undefined, false],
+  ])("output_format %s draws markdown: %s", (output_format, drawn) => {
+    const tool = makeToolCall({
+      kind: "other",
+      args_preview: "{}",
+      tool_presentation: { label: "Consult", output_format },
+    });
+    const { container, toggle } = renderCard(tool, makeCompletion({ text: "Use a **queue**." }));
+    toggle();
+    expect(container.querySelector("strong") !== null).toBe(drawn);
+  });
+});
+
 describe("ToolCard expanded bodies", () => {
   it.each<[string, ToolCall, ActivityRow | undefined, RenderOpts, string[], string[]]>([
     ["bash output", fixtures.bash, makeCompletion({ text: "hello world\n" }), {}, ["hello world"], []],

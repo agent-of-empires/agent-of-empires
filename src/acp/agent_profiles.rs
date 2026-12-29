@@ -88,6 +88,7 @@ pub fn tool_presentation(
         chips,
         role: decl.role.map(Into::into),
         omit_args: decl.omit_args.clone(),
+        output_format: decl.output_format,
         synthesized: true,
     })
 }

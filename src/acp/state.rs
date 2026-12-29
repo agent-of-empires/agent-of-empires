@@ -101,6 +101,9 @@ pub struct ToolPresentation {
     /// Input arguments the card leaves out of its input block.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_args: Vec<String>,
+    /// How the card draws the output; absent draws it as sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_format: Option<aoe_plugin_api::agent_integration::AgentToolOutputFormat>,
     /// Built by AoE rather than sent by the agent, so it never replaces the agent's own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub synthesized: bool,
