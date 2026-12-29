@@ -181,7 +181,7 @@ impl NewSessionDialog {
             "in the terminal view",
         ]
         .into_iter()
-        .zip(self.unconfirmed)
+        .zip(self.weaker())
         .filter_map(|(words, lost)| lost.then_some(words))
         .collect();
         let (text, selected) = match (self.confirm_create_dir, self.confirm_host_fork) {

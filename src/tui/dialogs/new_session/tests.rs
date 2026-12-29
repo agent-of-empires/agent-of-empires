@@ -1822,6 +1822,8 @@ fn an_agent_that_turns_host_only_drops_the_hidden_sandbox_and_worktree() {
         NewSessionDialog::new_with_tools(vec!["hostplug", "claude"], TEST_PATH.to_string());
     dialog.sandbox_enabled = true;
     dialog.worktree_enabled = true;
+    // What `new` records for a form that opens like this.
+    dialog.wanted = [true, true, true, false];
     dialog.extra_args = Input::new("--typed".to_string());
 
     crate::session::test_support::install_host_only_agent_plugin();
@@ -1846,7 +1848,7 @@ fn an_agent_that_turns_host_only_drops_the_hidden_sandbox_and_worktree() {
     // The question closes when the agent it asks about goes away.
     // As on a first Enter, with nothing saved from the submit above.
     dialog.confirmed_launch = None;
-    dialog.unconfirmed = [true, false, false, false];
+    dialog.wanted = [true, false, false, false];
     dialog.handle_key(key(KeyCode::Enter));
     for (tools, open) in [(&["hostplug", "claude"][..], true), (&["claude"], false)] {
         dialog.refresh_available_tools(AvailableTools::with_tools(tools));
@@ -2016,4 +2018,127 @@ fn a_refresh_closes_a_confirmation_when_only_the_structured_adapter_changed() {
         dialog.refresh_available_tools(AvailableTools::with_tools(&["zeta"]));
         assert_eq!(dialog.confirm_create_dir.is_some(), open, "{mode}");
     }
+}
+
+#[test]
+#[serial_test::serial]
+fn a_protection_the_user_was_shown_is_not_lost_without_asking() {
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let host_only = crate::session::test_support::install_host_only_agent_plugin;
+    let remove = || {
+        crate::session::config::update_config(|config| {
+            config.plugins.remove("acme.host-only");
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+    };
+    let form = |tools: Vec<&str>| {
+        let mut dialog = NewSessionDialog::new_with_tools(tools, TEST_PATH.to_string());
+        dialog.sandbox_enabled = true;
+        dialog.worktree_enabled = true;
+        // What `new` records for a form that opens like this.
+        dialog.wanted = [true, true, true, false];
+        dialog
+    };
+    let refresh = |dialog: &mut NewSessionDialog, tools: &[&str]| {
+        dialog.refresh_available_tools(AvailableTools::with_tools(tools));
+    };
+    let tab_off_the_path = |dialog: &mut NewSessionDialog| {
+        dialog.focused_field = dialog.path_field();
+        dialog.handle_key(key(KeyCode::Tab));
+    };
+    let submit = |dialog: &mut NewSessionDialog| {
+        dialog.focus_title();
+        dialog.handle_key(key(KeyCode::Enter))
+    };
+    let both = ["hostplug", "claude"];
+
+    // The path reseeds while the agent is host-only, then another agent is picked, or the
+    // same one turns sandboxable again: the sandbox and worktree come back.
+    for pick_another in [true, false] {
+        remove();
+        let mut dialog = form(both.to_vec());
+        host_only();
+        refresh(&mut dialog, &both);
+        tab_off_the_path(&mut dialog);
+        if pick_another {
+            focus(&mut dialog, |f| f.tool);
+            dialog.handle_key(key(KeyCode::Right));
+        } else {
+            remove();
+            refresh(&mut dialog, &both);
+        }
+        let data = submitted(submit(&mut dialog));
+        assert!(data.sandbox && data.worktree_enabled, "{pick_another}");
+    }
+
+    // Enter before the refresh arrives, or on a form that had no agent: it asks.
+    for (tools, refreshed) in [(vec!["hostplug"], false), (vec![], true)] {
+        remove();
+        let mut dialog = form(tools);
+        host_only();
+        if refreshed {
+            refresh(&mut dialog, &["hostplug"]);
+        } else {
+            dialog.available_tools = vec!["hostplug".into()];
+            tab_off_the_path(&mut dialog);
+        }
+        assert!(matches!(submit(&mut dialog), DialogResult::Continue));
+        assert_eq!(dialog.weaker(), [true, true, false, false], "{refreshed}");
+    }
+
+    // A host-only agent the user picks does not ask.
+    let mut dialog = form(both.to_vec());
+    focus(&mut dialog, |f| f.tool);
+    dialog.handle_key(key(KeyCode::Right));
+    dialog.handle_key(key(KeyCode::Left));
+    assert_eq!(dialog.selected_tool(), "hostplug");
+    assert!(!submitted(submit(&mut dialog)).sandbox);
+
+    // Newly always-Yolo, before the refresh arrives: it asks.
+    let mut dialog = form(vec!["locked"]);
+    dialog.wanted = [false, false, true, false];
+    crate::session::test_support::install_agent_plugin(
+        "acme.locked",
+        "id = \"acme.locked\"\nname = \"Locked\"\nversion = \"1.0.0\"\napi_version = 21\n\
+         [[agent_integrations]]\ntool = \"locked\"\ncommand = \"locked\"\n\
+         [agent_integrations.launch.yolo]\nkind = \"always\"\n",
+    );
+    assert!(matches!(submit(&mut dialog), DialogResult::Continue));
+    assert_eq!(dialog.weaker(), [false, false, true, false]);
+}
+
+#[test]
+#[serial_test::serial]
+fn a_structured_view_that_goes_away_and_returns_without_an_adapter_asks() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let adapter = |present: bool| {
+        crate::session::config::update_config(|config| {
+            let session = &mut config.session;
+            if present {
+                session
+                    .agent_acp_cmd
+                    .insert("mine".into(), "mine-acp".into());
+                session.custom_agents.insert("mine".into(), "mine".into());
+            } else {
+                session.agent_acp_cmd.clear();
+                session.custom_agents.clear();
+            }
+        })
+        .unwrap();
+    };
+    adapter(true);
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["mine"], TEST_PATH.to_string());
+    dialog.set_structured_capable(true);
+    dialog.set_structured(true);
+    // What `new` records for a form that opens like this.
+    dialog.wanted = [false, false, false, true];
+    adapter(false);
+    dialog.refresh_available_tools(AvailableTools::with_tools(&[]));
+    dialog.refresh_available_tools(AvailableTools::with_tools(&["mine"]));
+    dialog.focus_title();
+    let asked = dialog.handle_key(key(KeyCode::Enter));
+    assert!(matches!(asked, DialogResult::Continue));
+    assert_eq!(dialog.weaker(), [false, false, false, true]);
 }

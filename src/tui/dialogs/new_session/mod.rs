@@ -219,6 +219,7 @@ struct EffectiveLaunch {
     tool: String,
     /// Yolo, sandbox, fork leaving it, worktree, workspace, structured view.
     toggles: [bool; 6],
+    weaker: [bool; 4],
     command: String,
     args: String,
     sandbox: Option<(String, Vec<String>)>,
@@ -396,8 +397,9 @@ pub struct NewSessionDialog {
     confirmed_launch: Option<EffectiveLaunch>,
     /// The ACP agent the Daemon gives a Structured fork from its source.
     fork_agent_name: Option<String>,
-    /// What a refresh would take from the form: sandbox, worktree, Yolo off, Structured view.
-    pub(super) unconfirmed: [bool; 4],
+    /// The protections the user asked for or was shown: sandbox, worktree, Yolo off,
+    /// Structured view. Only the user's own input lowers one.
+    pub(super) wanted: [bool; 4],
     /// The picked agent a refresh no longer found: still listed, refused on submit.
     pub(super) unavailable_agent: Option<String>,
     /// The path at the last refresh, which may not reseed the agent.
@@ -914,7 +916,7 @@ impl NewSessionDialog {
             confirm_host_fork: None,
             confirmed_launch: None,
             fork_agent_name: None,
-            unconfirmed: Default::default(),
+            wanted: Default::default(),
             unavailable_agent: None,
             tool_held_path: None,
             scratch: false,
@@ -939,6 +941,7 @@ impl NewSessionDialog {
         }
         dialog.apply_structured_default();
         dialog.reset_yolo();
+        dialog.wanted = dialog.protections();
         dialog
     }
 
@@ -950,6 +953,7 @@ impl NewSessionDialog {
             let config = self.resolve_config_for_path(self.selected_profile());
             self.refresh_path_agent_config(&config);
         }
+        self.wanted = self.protections();
     }
 
     /// Leaves the path empty and focused until the user picks a project.
@@ -999,6 +1003,7 @@ impl NewSessionDialog {
             self.yolo_mode = true;
             self.yolo_choice = Some(true);
         }
+        self.wanted = self.protections();
     }
 
     /// Prefill the extra repos of a worktree Session; they are sent only while worktree mode is on.
@@ -1028,6 +1033,7 @@ impl NewSessionDialog {
         }
         self.apply_structured_default();
         self.reset_yolo();
+        self.wanted = self.protections();
     }
 
     /// Call after [`Self::set_fork_from`] for a sandboxed source of a Structured view fork.
@@ -1035,6 +1041,7 @@ impl NewSessionDialog {
         self.fork_source_sandboxed = true;
         self.fork_leaves_sandbox = false;
         self.set_sandbox_enabled(true);
+        self.wanted = self.protections();
     }
 
     pub fn set_fork_agent_name(&mut self, agent_name: Option<String>) {
@@ -1069,10 +1076,6 @@ impl NewSessionDialog {
         let selected = self.selected_tool().to_string();
         let profile = self.selected_profile().to_string();
         let config = self.resolve_config_for_path(&profile);
-        let held = self.unconfirmed;
-        // Stored values, so the form as it was shown before this refresh.
-        let shown_yolo = self.yolo_mode;
-        let shown_structured = self.structured_enabled && self.structured_capable;
         let mut available = tools.for_session(&config.session).into_list();
         // A refresh never switches agent: a vanished one stays where it was.
         self.unavailable_agent =
@@ -1124,24 +1127,15 @@ impl NewSessionDialog {
         self.yolo_mode_default = config.session.yolo_mode_default;
         self.reset_yolo();
         self.follow_focus(&before);
-        if self.unavailable_agent.is_none() {
-            // Kept until confirmed: a later path pick may already have dropped the toggle.
-            let host_only = self.selected_tool_host_only();
-            let [sandbox, worktree, yolo, view] = self.unconfirmed;
-            self.unconfirmed = [
-                // The Daemon sandboxes a fork of a sandboxed Session whatever the form says.
-                host_only
-                    && !self.fork_source_sandboxed
-                    && (sandbox || self.sandbox_enabled && !self.sandbox_required),
-                host_only && (worktree || self.worktree_enabled),
-                self.yolo_locked() && (yolo || !shown_yolo),
-                !self.structured_capable && !self.structured_fork() && (view || shown_structured),
-            ];
+        self.restore_wanted_toggles();
+        if self.wanted[2] && !self.selected_tool_always_yolo() {
+            self.yolo_mode = false;
+        }
+        if self.wanted[3] && self.structured_capable {
+            self.structured_enabled = true;
         }
         let changed = self.confirmed_launch.as_ref().is_some_and(|confirmed| {
-            self.unavailable_agent.is_some()
-                || self.unconfirmed != held
-                || *confirmed != self.effective_launch()
+            self.unavailable_agent.is_some() || *confirmed != self.effective_launch()
         });
         if changed {
             self.confirmed_launch = None;
@@ -1150,6 +1144,65 @@ impl NewSessionDialog {
             }
         }
         changed
+    }
+
+    /// The protections of what would launch now, in the order of `wanted`.
+    fn protections(&self) -> [bool; 4] {
+        let host_only = self.selected_tool_host_only();
+        [
+            self.fork_source_sandboxed
+                || self.sandbox_enabled && (!host_only || self.sandbox_required),
+            self.worktree_enabled && !self.scratch && !host_only,
+            !(self.effective_yolo() || self.selected_tool_always_yolo()),
+            self.structured_enabled && self.structured_capable,
+        ]
+    }
+
+    /// Where the launch protects less than the user asked for.
+    pub(super) fn weaker(&self) -> [bool; 4] {
+        let launch = self.protections();
+        std::array::from_fn(|i| self.wanted[i] && !launch[i])
+    }
+
+    /// Opens the question for a weaker launch. Every submit passes here.
+    fn asks_about_weaker(&mut self) -> bool {
+        // Covers every prompt from here on, and whatever HomeView asks about the data.
+        self.confirmed_launch = Some(self.effective_launch());
+        let asks = self.weaker() != [false; 4];
+        if asks {
+            self.confirm_host_fork = Some(false);
+        }
+        asks
+    }
+
+    /// Records what the user's input changed. A change the agent forced is not theirs.
+    fn note_input(&mut self, before: [bool; 4]) {
+        let after = self.protections();
+        let host_only = self.selected_tool_host_only();
+        let forced = [
+            host_only,
+            host_only,
+            self.selected_tool_always_yolo(),
+            !self.structured_capable,
+        ];
+        self.wanted =
+            std::array::from_fn(|i| after[i] || self.wanted[i] && (forced[i] || !before[i]));
+    }
+
+    /// Puts back a sandbox or worktree an agent had forced off.
+    fn restore_wanted_toggles(&mut self) {
+        if self.selected_tool_host_only() {
+            return;
+        }
+        if self.wanted[0] && !self.sandbox_enabled && !self.structured_fork() {
+            // A typed environment is still here, and loading the defaults would drop it.
+            if self.extra_env_overridden {
+                self.sandbox_enabled = true;
+            } else {
+                self.set_sandbox_enabled(true);
+            }
+        }
+        self.worktree_enabled |= self.wanted[1] && !self.scratch;
     }
 
     fn effective_launch(&self) -> EffectiveLaunch {
@@ -1189,6 +1242,7 @@ impl NewSessionDialog {
             (picked, spec, row)
         });
         EffectiveLaunch {
+            weaker: self.weaker(),
             toggles: [
                 self.effective_yolo(),
                 self.sandbox_enabled,
@@ -1255,10 +1309,15 @@ impl NewSessionDialog {
     /// from the default for a different tool.
     fn pick_tool(&mut self, index: usize) {
         self.tool_dirty = true;
-        if self.switches_tool(index) {
+        let switches = self.switches_tool(index);
+        if switches {
             self.yolo_choice = None;
         }
         self.select_tool_index(index);
+        if switches {
+            // Picking an agent accepts what it launches with.
+            self.wanted = self.protections();
+        }
     }
 
     /// Whether selecting `index` changes the tool. A structured fork runs its parent's agent:
@@ -1274,10 +1333,10 @@ impl NewSessionDialog {
             return;
         }
         self.tool_index = index;
-        self.unconfirmed = Default::default();
         self.drop_host_only_toggles();
         self.reload_tool_config();
         self.reset_yolo();
+        self.restore_wanted_toggles();
     }
 
     /// A host-only agent hides the sandbox and worktree rows, so neither may stay on.
@@ -1351,6 +1410,7 @@ impl NewSessionDialog {
             self.set_sandbox_enabled(true);
             self.sandbox_dirty = true;
         }
+        self.wanted = self.protections();
     }
 
     fn toggle_sandbox(&mut self) {
@@ -1843,7 +1903,6 @@ impl NewSessionDialog {
         self.confirm_create_dir = None;
         self.unavailable_agent = None;
         self.tool_held_path = None;
-        self.unconfirmed = Default::default();
         let profile = self.selected_profile().to_string();
         self.profile = profile.clone();
         let config = self.resolve_config_for_path(&profile);
@@ -2021,7 +2080,7 @@ impl NewSessionDialog {
             confirm_host_fork: None,
             confirmed_launch: None,
             fork_agent_name: None,
-            unconfirmed: Default::default(),
+            wanted: Default::default(),
             unavailable_agent: None,
             tool_held_path: None,
             scratch: false,
@@ -2134,7 +2193,7 @@ impl NewSessionDialog {
             confirm_host_fork: None,
             confirmed_launch: None,
             fork_agent_name: None,
-            unconfirmed: Default::default(),
+            wanted: Default::default(),
             unavailable_agent: None,
             tool_held_path: None,
             scratch: false,
@@ -2167,6 +2226,13 @@ impl NewSessionDialog {
     /// Picker, then config overlay, then main form. Rows act as Space or Enter
     /// would; text fields only take focus. `None` when nothing was hit.
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<DialogResult<NewSessionData>> {
+        let before = self.protections();
+        let result = self.click(col, row);
+        self.note_input(before);
+        result
+    }
+
+    fn click(&mut self, col: u16, row: u16) -> Option<DialogResult<NewSessionData>> {
         if self.show_help {
             self.show_help = false;
             return Some(DialogResult::Continue);
@@ -2366,6 +2432,13 @@ impl NewSessionDialog {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<NewSessionData> {
+        let before = self.protections();
+        let result = self.key_press(key);
+        self.note_input(before);
+        result
+    }
+
+    fn key_press(&mut self, key: KeyEvent) -> DialogResult<NewSessionData> {
         if self.show_help {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
                 self.show_help = false;
@@ -2415,8 +2488,8 @@ impl NewSessionDialog {
         }
         if self.confirm_host_fork.is_some() {
             return match confirm_answer(&mut self.confirm_host_fork, key) {
-                Some(true) if self.unconfirmed != [false; 4] => {
-                    self.unconfirmed = Default::default();
+                Some(true) if self.weaker() != [false; 4] => {
+                    self.wanted = self.protections();
                     self.drop_host_only_toggles();
                     if self.structured_fork() && self.fork_leaves_sandbox {
                         self.confirm_host_fork = Some(false);
@@ -2549,7 +2622,10 @@ impl NewSessionDialog {
             KeyCode::Enter => {
                 self.error_message = None;
                 if self.focused_field == self.path_field() {
+                    let before = self.protections();
                     self.seed_defaults_for_path();
+                    // What the project's own defaults lower is the user's pick of it.
+                    self.note_input(before);
                 }
                 if self.refuses_agent() {
                     return DialogResult::Continue;
@@ -2563,7 +2639,7 @@ impl NewSessionDialog {
                     if self.submission_blocked_by_unresolved_overrides() {
                         return DialogResult::Continue;
                     }
-                    if self.fork_leaves_sandbox && self.unconfirmed == [false; 4] {
+                    if self.fork_leaves_sandbox && self.weaker() == [false; 4] {
                         self.confirm_host_fork = Some(false);
                         self.confirmed_launch = Some(self.effective_launch());
                         return DialogResult::Continue;
@@ -3473,10 +3549,8 @@ impl NewSessionDialog {
     }
 
     fn check_path_and_submit(&mut self) -> DialogResult<NewSessionData> {
-        // Covers every prompt from here on, and whatever HomeView asks about the submitted data.
-        self.confirmed_launch = Some(self.effective_launch());
-        if self.unconfirmed != [false; 4] {
-            self.confirm_host_fork = Some(false);
+        // Before the question: a retried lookup can reseed the toggles.
+        if self.submission_blocked_by_unresolved_overrides() || self.asks_about_weaker() {
             return DialogResult::Continue;
         }
         // The server provisions the scratch dir, so no path check.
@@ -3488,7 +3562,7 @@ impl NewSessionDialog {
                 return DialogResult::Continue;
             }
         }
-        if !self.validate_structured() || self.submission_blocked_by_unresolved_overrides() {
+        if !self.validate_structured() {
             return DialogResult::Continue;
         }
         self.build_submit_result()
@@ -3509,16 +3583,14 @@ impl NewSessionDialog {
         if self.refuses_agent()
             || !self.validate_structured()
             || self.submission_blocked_by_unresolved_overrides()
+            || self.asks_about_weaker()
         {
             return DialogResult::Continue;
         }
         let path_str = self.path.value().trim().to_string();
         let resolved = path_input::expand_tilde(&path_str);
         match std::fs::create_dir_all(&resolved) {
-            Ok(()) => {
-                self.confirmed_launch = Some(self.effective_launch());
-                self.build_submit_result()
-            }
+            Ok(()) => self.build_submit_result(),
             Err(e) => {
                 self.error_message = Some(format!("Failed to create directory: {}", e));
                 self.focused_field = self.path_field();
