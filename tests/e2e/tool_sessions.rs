@@ -907,10 +907,10 @@ fn native_attach_has_one_input_reader_and_survives_peer_delete_on_detach() {
     use agent_of_empires::tmux::{Session, TerminalSession, ToolSession};
     for kind in ["agent", "terminal", "tool"] {
         require_tmux!();
-        let mut h = TuiTestHarness::new(&format!("attach_reader_{kind}"));
+        let mut h = TuiTestHarness::new_in_tmp(&format!("attach_reader_{kind}"));
         h.set_env("AGENT_OF_EMPIRES_PROFILE", "default");
         h.set_env("SHELL", "/bin/sh");
-        h.set_env("DISPLAY", "daemon-display");
+        h.set_env("SSH_AUTH_SOCK", "daemon-agent.sock");
         h.stop_daemon_on_drop();
         let receipt = h.home_path().join("child-input.receipt");
         let bin = h.install_path_command("fake-agent");
@@ -926,23 +926,22 @@ fn native_attach_has_one_input_reader_and_survives_peer_delete_on_detach() {
         let peer = h.add_session(&[project.to_str().unwrap(), "-t", "DeleteWhileAttached"]);
         let id = h.add_session(&[project.to_str().unwrap(), "-t", "ExactAttachTarget"]);
         h.run_cli_ok(&["session", "start", &id]);
-        let agent = format!("={}", Session::generate_name(&id, "ExactAttachTarget"));
         tmux_output(
             &h,
-            &[
-                "set-option",
-                "-g",
-                "update-environment",
-                "DISPLAY",
-                ";",
-                "set-environment",
-                "-t",
-                &agent,
-                "DISPLAY",
-                "daemon-display",
-            ],
+            &["set-option", "-g", "update-environment", "SSH_AUTH_SOCK"],
         );
-        h.set_env("DISPLAY", "client-display");
+        let agent = format!("={}:", Session::generate_name(&id, "ExactAttachTarget"));
+        let refreshes = !tmux_output(
+            &h,
+            &["display-message", "-pt", &agent, "#{update-environment}"],
+        )
+        .is_empty();
+        let expected = if refreshes {
+            "client-agent.sock"
+        } else {
+            "daemon-agent.sock"
+        };
+        h.set_env("SSH_AUTH_SOCK", "client-agent.sock");
         h.spawn_tui();
         h.wait_for_runtime_ready();
         h.send_keys("/");
@@ -978,13 +977,11 @@ fn native_attach_has_one_input_reader_and_survives_peer_delete_on_detach() {
                 .then_some(())
                 .ok_or_else(|| format!("no native client attached to {target}: {clients}"))
         });
+        let scope = format!("={target}:");
         assert_eq!(
-            tmux_output(
-                &h,
-                &["show-environment", "-t", &format!("={target}"), "DISPLAY"]
-            ),
-            "DISPLAY=daemon-display",
-            "{kind} attach replaced the Daemon's session environment"
+            tmux_output(&h, &["show-environment", "-t", &scope, "SSH_AUTH_SOCK"]),
+            format!("SSH_AUTH_SOCK={expected}"),
+            "{kind} attach used the wrong SSH agent socket"
         );
         if kind != "terminal" {
             h.wait_for("HANDOFF_CHILD_READY");
@@ -1080,6 +1077,10 @@ fn native_attach_has_one_input_reader_and_survives_peer_delete_on_detach() {
         h.send_keys("Escape");
         h.assert_screen_contains("ExactAttachTarget");
         h.assert_screen_not_contains("DeleteWhileAttached");
+
+        if kind == "agent" {
+            check_guarded_switch(&h, &target, &receipt, expected);
+        }
     }
 }
 
@@ -1089,87 +1090,59 @@ fn tmux_output(h: &TuiTestHarness, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-#[test]
-#[parallel]
-fn native_attach_switches_an_existing_client_without_updating_environment() {
+fn check_guarded_switch(h: &TuiTestHarness, target: &str, receipt: &Path, expected: &str) {
     use crate::harness::wait_until;
-    use agent_of_empires::tmux::Session;
-
-    require_tmux!();
-    let mut h = TuiTestHarness::new_in_tmp("switch_attach_environment");
-    h.set_env("SHELL", "/bin/sh");
-    h.stop_daemon_on_drop();
-    let bin = h.install_path_command("fake-agent");
-    fs::write(
-        bin.join("fake-agent"),
-        "#!/bin/sh\nwhile IFS= read -r line; do printf 'received:%s\\n' \"$line\"; done\n",
-    )
-    .unwrap();
-    let title = "Switch Attach";
-    let id = h.add_session(&[h.project_path().to_str().unwrap(), "-t", title]);
-    h.run_cli_ok(&["session", "start", &id]);
-    h.spawn_tui();
-    h.wait_for_runtime_ready();
-    h.wait_for(title);
-
-    let target = Session::generate_name(&id, title);
-    let agent = format!("={target}:");
-    tmux_output(
-        &h,
-        &[
-            "set-option",
-            "-t",
-            &agent,
-            "update-environment",
-            "DISPLAY",
-            ";",
-            "set-environment",
-            "-t",
-            &agent,
-            "DISPLAY",
-            "daemon-display",
-        ],
-    );
-    let sessions = tmux_output(&h, &["list-sessions", "-F", "#{session_name}"]);
+    let scope = format!("={target}:");
+    let sessions = tmux_output(h, &["list-sessions", "-F", "#{session_name}"]);
     let tui = sessions.lines().find(|name| *name != target).unwrap();
     let socket = shell_quote_path(&h.home_path().join("tmux.sock"));
     let origin = shell_quote_path(Path::new(tui));
+    tmux_output(
+        h,
+        &[
+            "set-option",
+            "-t",
+            &scope,
+            "update-environment",
+            "SSH_AUTH_SOCK AOE_ATTACH_PROBE",
+        ],
+    );
     h.tmux_new_detached(
         "switch-input",
-        &format!("exec env -u TMUX -u TMUX_PANE DISPLAY=client-display tmux -S {socket} attach-session -t {origin}"),
+        &format!("exec env -u TMUX -u TMUX_PANE SSH_AUTH_SOCK=reconnect-agent.sock tmux -S {socket} attach-session -t {origin}"),
     );
     let attached = |session: &str| {
+        let prefix = format!("{session} ");
         wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
-            let clients = tmux_output(
-                &h,
+            let client = tmux_output(
+                h,
                 &["list-clients", "-F", "#{client_session} #{client_pid}"],
             );
-            clients
-                .strip_prefix(&format!("{session} "))
+            client
+                .strip_prefix(&prefix)
                 .and_then(|pid| pid.parse::<u32>().ok())
-                .ok_or(clients)
+                .ok_or(client)
         })
     };
     let pid = attached(tui);
     h.send_session_keys("switch-input", "Tab");
     assert_eq!(
-        attached(&target),
+        attached(target),
         pid,
         "expected the existing tmux client to switch"
     );
     assert_eq!(
-        tmux_output(&h, &["show-environment", "-t", &agent, "DISPLAY"]),
-        "DISPLAY=daemon-display"
+        tmux_output(h, &["show-environment", "-t", &scope, "SSH_AUTH_SOCK"]),
+        format!("SSH_AUTH_SOCK={expected}"),
+        "the attach must not refresh an update list containing an AoE name"
     );
-
     h.send_session_keys("switch-input", "switched-input");
     h.send_session_keys("switch-input", "Enter");
     wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
-        let screen = h.capture_session_screen(&target);
-        screen
-            .contains("received:switched-input")
+        let input = fs::read_to_string(receipt).map_err(|error| error.to_string())?;
+        (input == "child-input-once\nswitched-input\n")
             .then_some(())
-            .ok_or(screen)
+            .ok_or(input)
     });
 }
 

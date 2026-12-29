@@ -867,10 +867,10 @@ impl Session {
         self.attach_if(false, || Ok(()))
     }
 
-    /// Attach after `check` passes, optionally preserving the session environment.
+    /// Attach after `check` passes. Guarded attaches only refresh literal, non-AoE names.
     pub fn attach_if(
         &self,
-        preserve_environment: bool,
+        guard_environment: bool,
         check: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         if !self.exists() {
@@ -889,19 +889,27 @@ impl Session {
             false
         };
         let mut command = crate::tmux::tmux_command();
-        if switch_existing {
-            command.arg("switch-client");
+        let verb = if switch_existing {
+            "switch-client"
         } else {
             // An inherited TMUX without a caller client must not block a fresh client.
-            command
-                .arg("attach-session")
-                .env_remove("TMUX")
-                .env_remove("TMUX_PANE");
+            command.env_remove("TMUX").env_remove("TMUX_PANE");
+            "attach-session"
+        };
+        if guard_environment {
+            let [refresh, preserve] = Self::attach_commands(verb, &InputPane::word(&target));
+            command.args([
+                "if-shell",
+                "-t",
+                &target,
+                "-F",
+                Self::SAFE_ATTACH_ENV,
+                &refresh,
+                &preserve,
+            ]);
+        } else {
+            command.args([verb, "-t", &target]);
         }
-        if preserve_environment {
-            command.arg("-E");
-        }
-        command.args(["-t", &target]);
         check()?;
         let status = command.status()?;
         if !status.success() {
@@ -915,6 +923,17 @@ impl Session {
         }
 
         Ok(())
+    }
+
+    // Older tmux formats cannot expose the full array. Check it in the attach command queue.
+    const SAFE_ATTACH_ENV: &str =
+        "#{&&:#{update-environment},#{==:#{m/r:(^| )AOE_|[^A-Za-z0-9_ ],#{update-environment}},0}}";
+
+    fn attach_commands(verb: &str, target_word: &str) -> [String; 2] {
+        [
+            format!("{verb} -t {target_word}"),
+            format!("{verb} -E -t {target_word}"),
+        ]
     }
 
     fn native_attach_scope(
@@ -1079,16 +1098,13 @@ impl Session {
         let (target, condition) = Self::native_attach_scope(receipt)?;
         let target_word = InputPane::word(&target);
         let refuse = "display-message -p aoe-attach-refused";
-        // Only a complete list of literal, non-AoE names is safe to refresh. Older tmux
-        // formats cannot expose the full array. Check it in the same queue as the effect.
-        const SAFE_ENV: &str =
-            "#{&&:#{update-environment},#{==:#{m/r:(^| )AOE_|[^A-Za-z0-9_ ],#{update-environment}},0}}";
         let native = |verb: &str| {
+            let [refresh, preserve] = Self::attach_commands(verb, &target_word);
             format!(
                 "if-shell -t {target_word} -F {} {} {}",
-                InputPane::quoted(SAFE_ENV),
-                InputPane::quoted(&format!("{verb} -t {target_word}")),
-                InputPane::quoted(&format!("{verb} -E -t {target_word}")),
+                InputPane::quoted(Self::SAFE_ATTACH_ENV),
+                InputPane::quoted(&refresh),
+                InputPane::quoted(&preserve),
             )
         };
         if let Some(caller) = caller {
