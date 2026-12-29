@@ -331,7 +331,7 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
 
 /// Whether a takeover's `sandbox_mounts` would replace the fallback's rows at
 /// launch, which is what consent may list as copied.
-pub(crate) fn sandbox_mounts_apply(entry: &Declaration) -> bool {
+pub fn sandbox_mounts_apply(entry: &Declaration) -> bool {
     declares_bundled_mounts(entry) && pinned_declared_rows(entry).is_some()
 }
 

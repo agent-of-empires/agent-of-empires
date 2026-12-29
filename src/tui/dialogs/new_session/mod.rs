@@ -231,12 +231,13 @@ struct EffectiveLaunch {
     adapter: Option<Adapter>,
 }
 
-/// The command, launch, hooks and trust a plugin declares for an agent.
+/// The command, launch, hooks, trust and, when sandboxed, mounts a plugin declares for an agent.
 type Declared = (
     Option<String>,
     Option<aoe_plugin_api::agent_integration::AgentLaunchDeclaration>,
     Option<aoe_plugin_api::agent_integration::AgentHooksDeclaration>,
     Option<aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
+    Option<Vec<aoe_plugin_api::agent_integration::AgentSandboxMount>>,
 );
 
 /// The spawned agent, its command, and the whole plugin row the Daemon launches it from.
@@ -1233,18 +1234,27 @@ impl NewSessionDialog {
     fn launch_moved(&self, shown: &Arc<PluginRegistry>) -> bool {
         self.confirmed_launch.as_ref().is_some_and(|confirmed| {
             let now = crate::plugin::registry();
-            !Arc::ptr_eq(shown, &now) && self.plugin_rows(shown) != self.plugin_rows(&now)
-                || *confirmed != self.effective_launch()
+            let moved = !Arc::ptr_eq(shown, &now) && {
+                let config = self.resolve_config_for_path(self.selected_profile());
+                self.plugin_rows(&config, shown) != self.plugin_rows(&config, &now)
+            };
+            moved || *confirmed != self.effective_launch()
         })
     }
 
     /// The part of the launch that `plugins` decides.
-    fn plugin_rows(&self, plugins: &Arc<PluginRegistry>) -> (Option<Declared>, Option<Adapter>) {
-        let config = self.resolve_config_for_path(self.selected_profile());
+    fn plugin_rows(
+        &self,
+        config: &crate::session::Config,
+        plugins: &Arc<PluginRegistry>,
+    ) -> (Option<Declared>, Option<Adapter>) {
         let structured = self.structured_enabled && self.structured_capable;
+        // A sandbox container reads the declaration in either view.
         (
-            (!structured).then(|| self.declared_rows(plugins)).flatten(),
-            structured.then(|| self.adapter(&config, plugins)),
+            (!structured || self.sandbox_enabled)
+                .then(|| self.declared_rows(plugins))
+                .flatten(),
+            structured.then(|| self.adapter(config, plugins)),
         )
     }
 
@@ -1256,6 +1266,9 @@ impl NewSessionDialog {
             entry.launch.clone(),
             entry.hooks.clone(),
             entry.trust.clone(),
+            (self.sandbox_enabled
+                && crate::session::config::container_config::sandbox_mounts_apply(entry))
+            .then(|| entry.sandbox_mounts.clone()),
         ))
     }
 
@@ -1297,11 +1310,7 @@ impl NewSessionDialog {
                 env.clone(),
             )
         });
-        let plugins = crate::plugin::registry();
-        let declared = (!structured)
-            .then(|| self.declared_rows(&plugins))
-            .flatten();
-        let adapter = structured.then(|| self.adapter(&config, &plugins));
+        let (declared, adapter) = self.plugin_rows(&config, &crate::plugin::registry());
         EffectiveLaunch {
             weaker: self.weaker(),
             toggles: [

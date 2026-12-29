@@ -2107,6 +2107,39 @@ fn a_launch_the_form_did_not_show_is_stale_until_accepted_again() {
 
 #[test]
 #[serial_test::serial]
+fn a_changed_sandbox_mount_makes_a_sandboxed_launch_stale() {
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    // Only a takeover of a bundled agent replaces what the sandbox copies.
+    let install = |files: &str| {
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            &format!(
+                "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 55\n\
+                 [[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-next\"\n\
+                 [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
+                 [[agent_integrations.sandbox_mounts]]\nhost_dir = \".claude\"\n\
+                 container_dir = \".claude\"\ncopy_files = [{files}]\n"
+            ),
+        );
+    };
+    for sandboxed in [true, false] {
+        install("\"settings.json\"");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().display().to_string();
+        let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], path);
+        dialog.sandbox_enabled = sandboxed;
+        dialog.sandbox_dirty = true;
+        let result = dialog.handle_key(key(KeyCode::Enter));
+        let data = submitted(result);
+        assert_eq!(data.sandbox, sandboxed);
+        install("");
+        assert_eq!(dialog.launch_is_stale(), sandboxed, "{sandboxed}");
+    }
+}
+
+#[test]
+#[serial_test::serial]
 fn a_protection_the_user_was_shown_is_not_lost_without_asking() {
     let _registry = crate::plugin::ReloadRegistryOnDrop;
     let _home = crate::session::test_support::isolate_app_dir();
