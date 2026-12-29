@@ -491,8 +491,8 @@ pub async fn reconcile_acp_workers(
                 && worker_state == AcpWorkerState::Absent;
             // A restart marker can land after the reaper ran: add-project (#3103)
             // writes it only once the moved workspace is durable.
-            let restart_marker =
-                worker_state != AcpWorkerState::Stopping && supervisor.take_late_restart_marker(&id);
+            let restart_marker = worker_state != AcpWorkerState::Stopping
+                && supervisor.take_late_restart_marker(&id);
             if !retry_for_queue && !restart_marker {
                 continue;
             }
@@ -1117,9 +1117,7 @@ mod tests {
         let success = fixtures::succeeding_launcher();
         let launcher: Launcher = Arc::new(move |config, id| {
             if counted.fetch_add(1, Ordering::Relaxed) == 0 {
-                Box::pin(async {
-                    Err(AcpError::InitializeTimedOut("initialize timed out".into()))
-                })
+                Box::pin(async { Err(AcpError::InitializeTimedOut("initialize timed out".into())) })
             } else {
                 success(config, id)
             }
@@ -1834,7 +1832,10 @@ mod tests {
             assert!(tick.capacity_deferred.contains("s-cap"));
             assert!(!tick.parked.contains("s-cap"));
         }
-        assert_eq!(tick.respawn_history.recent.get("s-cap").map(Vec::len), Some(2));
+        assert_eq!(
+            tick.respawn_history.recent.get("s-cap").map(Vec::len),
+            Some(2)
+        );
         assert_eq!(capacity_startup_errors(&state, "s-cap"), 1);
     }
 
@@ -3003,7 +3004,10 @@ mod tests {
                 std::fs::remove_file(file).unwrap();
             }
         }
-        assert!(tick.respawn_history.recent.is_empty(), "and both still wait");
+        assert!(
+            tick.respawn_history.recent.is_empty(),
+            "and both still wait"
+        );
     }
 
     /// A launch-prep race (here: memory and disk disagree on the row) must not
@@ -3067,7 +3071,11 @@ mod tests {
             assert_eq!(count_messages(&state, id, STOP_FENCE_MESSAGE), 0);
             assert!(!tick.stop_notified.contains(id));
             assert!(tick.parked.is_empty());
-            assert!(tick.respawn_history.recent.get(id).is_none_or(Vec::is_empty));
+            assert!(tick
+                .respawn_history
+                .recent
+                .get(id)
+                .is_none_or(Vec::is_empty));
 
             *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
             for _ in 0..=2 * RECONCILER_MAX_RESPAWNS_IN_WINDOW {
@@ -3075,7 +3083,10 @@ mod tests {
             }
 
             assert!(
-                tick.respawn_history.recent.get(id).is_none_or(Vec::is_empty),
+                tick.respawn_history
+                    .recent
+                    .get(id)
+                    .is_none_or(Vec::is_empty),
                 "{status:?}: a fenced session must not charge the budget"
             );
             assert_eq!(
@@ -3100,7 +3111,10 @@ mod tests {
                 "{status:?}: the fence survives the restart"
             );
             assert!(
-                tick.respawn_history.recent.get(id).is_none_or(Vec::is_empty),
+                tick.respawn_history
+                    .recent
+                    .get(id)
+                    .is_none_or(Vec::is_empty),
                 "{status:?}: a restart must not charge the budget either"
             );
             assert_eq!(
