@@ -1184,13 +1184,21 @@ pub struct AcpAgentInfo {
     pub command: String,
     #[serde(skip_serializing_if = "crate::agents::AgentLifecycle::is_active")]
     pub lifecycle: crate::agents::AgentLifecycle,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_launch: Option<crate::acp::version_probe::PathLaunch>,
 }
 
 /// Built-in ACP registry entries the operator policy permits.
 pub async fn list_acp_agents(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let registry = state.acp_supervisor.registry_snapshot().await;
     let policy = super::super::agent_policy().await;
-    Json(acp_agent_entries(&registry, &policy)).into_response()
+    match tokio::task::spawn_blocking(move || acp_agent_entries(&registry, &policy)).await {
+        Ok(entries) => Json(entries).into_response(),
+        Err(e) => {
+            tracing::error!(target: "http.api.acp", "listing ACP agents failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 fn acp_agent_entries(
@@ -1206,6 +1214,7 @@ fn acp_agent_entries(
             description: spec.description.clone(),
             command: spec.command.clone(),
             lifecycle: crate::agents::registry_lifecycle(name),
+            path_launch: crate::acp::version_probe::PathLaunch::of(spec),
         })
         .collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));

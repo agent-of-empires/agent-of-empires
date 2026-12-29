@@ -9,6 +9,7 @@ use crate::acp::command_lookup::{command_present, doctor_environment, find_in_pa
 use crate::acp::install_hints::install_hint_for;
 use crate::acp::node;
 use crate::acp::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
+use crate::acp::version_probe::PathLaunch;
 use crate::agents::registry_lifecycle;
 
 #[derive(Subcommand)]
@@ -435,16 +436,35 @@ fn config_may_change_copy(config: &crate::session::Config) -> bool {
         || !config.environment.is_empty()
 }
 
-/// Whether a session of `spec` gets a variable the version probe doesn't: a plugin's
-/// default, or an exported one on the allowlist.
-fn probe_lacks_session_env(spec: &crate::acp::agent_registry::AgentSpec) -> bool {
-    use crate::acp::{acp_client::allowlisted_env_pairs_for, version_probe::forwards_env_key};
-    spec.plugin_env
-        .as_ref()
-        .is_some_and(|env| !env.defaults.is_empty())
-        || allowlisted_env_pairs_for(spec.env_allowlist.as_deref())
-            .iter()
-            .any(|(key, _)| !forwards_env_key(key.as_ref()))
+type PathLaunches = std::collections::HashMap<String, PathLaunch>;
+
+/// How this host's running Daemon starts each `PATH` tool: `None` without a Daemon, empty
+/// when it doesn't answer or predates the field.
+async fn daemon_path_launches() -> Option<PathLaunches> {
+    use crate::daemon::status::{daemon_status, DaemonStatus};
+    if matches!(daemon_status(), DaemonStatus::Absent) {
+        return None;
+    }
+    let launches = async {
+        let endpoint = crate::acp::client::discovery::discover_local().ok()?;
+        HttpClient::new(endpoint).ok()?.path_launches().await.ok()
+    };
+    Some(launches.await.unwrap_or_default())
+}
+
+/// Whether a session's own lookup of `row` finds the binary doctor probes, with no variable
+/// the probe lacks. A Daemon started later inherits this shell, so without one this process
+/// answers.
+fn probe_matches_launch(row: &ResolvedAcpAgent, daemon: Option<&PathLaunches>) -> bool {
+    let Some(here) = PathLaunch::of(&row.spec) else {
+        return false;
+    };
+    match daemon {
+        None => !here.env_beyond_probe,
+        Some(launches) => launches
+            .get(&row.id)
+            .is_some_and(|there| !there.env_beyond_probe && here.same_binary(there)),
+    }
 }
 
 /// What `row` runs for each agent name `policy` allows and `config` still sends to it, and
@@ -504,6 +524,7 @@ async fn check_version(
     registry: &AgentRegistry,
     config: &crate::session::Config,
     policy: &AgentPolicy,
+    daemon: Option<&PathLaunches>,
     row: &ResolvedAcpAgent,
     command_present: bool,
     prebuilt: bool,
@@ -531,7 +552,7 @@ async fn check_version(
             && (pinned || spec.args == row.spec.args && !has_config_dir)
     });
     let provisional = !runs_checked_copy
-        || !pinned && (config_may_change_copy(config) || probe_lacks_session_env(&row.spec));
+        || !pinned && (config_may_change_copy(config) || !probe_matches_launch(row, daemon));
     version_verdict(row, command_present, prebuilt, provisional, probe.as_ref())
 }
 
@@ -652,7 +673,7 @@ fn version_verdict(
             };
             if provisional {
                 notes.push(format!(
-                    "{why}, but your config, a plugin or an exported variable may make a session run another copy; only its handshake checks >={min}"
+                    "{why}, but your config, a plugin, an exported variable or the Daemon's `PATH` may make a session run another copy; only its handshake checks >={min}"
                 ));
                 None
             } else if plugin.is_some() {
@@ -863,12 +884,21 @@ async fn doctor(
         &crate::session::config::effective_profile(profile),
     );
     let policy = AgentPolicy::load();
+    let daemon = daemon_path_launches().await;
     let mut agent_entries: Vec<AgentDoctorEntry> = Vec::new();
     for row in &rows {
         let (name, spec) = (&row.id, &row.spec);
         let command_present = command_present(spec);
-        let version =
-            check_version(&registry, &config, &policy, row, command_present, prebuilt).await;
+        let version = check_version(
+            &registry,
+            &config,
+            &policy,
+            daemon.as_ref(),
+            row,
+            command_present,
+            prebuilt,
+        )
+        .await;
         agent_entries.push(AgentDoctorEntry {
             lifecycle: registry_lifecycle(name),
             name: name.clone(),
@@ -1914,7 +1944,7 @@ mod tests {
                     issue,
                     notes,
                     maybe_too_old,
-                } = check_version(&reg, &config, &unrestricted, &row, true, false).await;
+                } = check_version(&reg, &config, &unrestricted, None, &row, true, false).await;
                 assert_eq!(
                     (issue.is_some(), maybe_too_old),
                     (too_old && !deferred, too_old && deferred),
@@ -1933,8 +1963,62 @@ mod tests {
             row.spec.env_allowlist = None;
             let config = crate::session::Config::default();
             let VersionCheck { issue, .. } =
-                check_version(&reg, &config, &unrestricted, &row, true, false).await;
+                check_version(&reg, &config, &unrestricted, None, &row, true, false).await;
             assert_eq!(issue.is_some(), too_old, "wraptool {host}: {issue:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn doctor_judges_a_path_tool_only_when_the_daemon_runs_the_same_copy() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let reg =
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
+        let row = reg.resolved("opencode").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let bins = ["old", "new"].map(|name| dir.path().join(name));
+        for (bin, version) in bins.iter().zip(["1.15.0", "99.0.0"]) {
+            std::fs::create_dir(bin).unwrap();
+            let tool = bin.join("opencode");
+            crate::session::test_support::write_script(&tool, &format!("echo {version}"));
+        }
+        let allowlist = crate::acp::install_hints::env_allowlist_for("opencode");
+        let as_daemon = |bin: &std::path::Path, key: Option<&'static str>| {
+            let mut env = crate::session::test_support::EnvGuard::unset(allowlist)
+                .and_set("PATH", bin.to_str().unwrap());
+            if let Some(key) = key {
+                env = env.and_set(key, "key");
+            }
+            let launch = PathLaunch::of(&row.spec).unwrap();
+            drop(env);
+            PathLaunches::from([(row.id.clone(), launch)])
+        };
+        let same = as_daemon(&bins[0], None);
+        let other = as_daemon(&bins[1], None);
+        let exported = as_daemon(&bins[0], Some("GEMINI_API_KEY"));
+        let silent = PathLaunches::new();
+        let _env = crate::session::test_support::EnvGuard::unset(allowlist)
+            .and_set("PATH", bins[0].to_str().unwrap());
+        let config = crate::session::Config::default();
+        let policy = AgentPolicy::for_test(false, &[]);
+        for (label, daemon, definitive) in [
+            ("no daemon", None, true),
+            ("same copy", Some(&same), true),
+            ("another PATH", Some(&other), false),
+            ("daemon's variable", Some(&exported), false),
+            ("no answer", Some(&silent), false),
+        ] {
+            let VersionCheck {
+                issue,
+                maybe_too_old,
+                ..
+            } = check_version(&reg, &config, &policy, daemon, row, true, false).await;
+            assert_eq!(
+                (issue.is_some(), maybe_too_old),
+                (definitive, !definitive),
+                "{label}: {issue:?}"
+            );
         }
     }
 
@@ -1985,7 +2069,7 @@ mod tests {
             }
             session.agent_config_dir = [(name.into(), config_dir.into())].into();
             let VersionCheck { issue, notes, .. } =
-                check_version(&reg, &config, &unrestricted, &row, true, false).await;
+                check_version(&reg, &config, &unrestricted, None, &row, true, false).await;
             let label =
                 format!("{id} {replaced} {wrapped} {name} {config_dir}: {issue:?} {notes:?}");
             assert_eq!(issue.is_none(), deferred, "{label}");
@@ -2055,7 +2139,7 @@ mod tests {
                 .collect();
             let policy = AgentPolicy::for_test(allowed.is_some(), allowed.unwrap_or_default());
             let VersionCheck { issue, notes, .. } =
-                check_version(&reg, &config, &policy, &row, true, false).await;
+                check_version(&reg, &config, &policy, None, &row, true, false).await;
             let label =
                 format!("{tool} {commands:?} {detect_as:?} {allowed:?}: {issue:?} {notes:?}");
             assert_eq!(issue.is_none(), skipped, "{label}");
@@ -2091,7 +2175,7 @@ mod tests {
             config.session.agent_command_override = [("omp".into(), command.into())].into();
             config.session.agent_config_dir = [("omp".into(), "/opt/omp".into())].into();
             let VersionCheck { issue, notes, .. } =
-                check_version(&reg, &config, &unrestricted, &row, true, false).await;
+                check_version(&reg, &config, &unrestricted, None, &row, true, false).await;
             let label = format!("{aliases:?} {command:?}: {issue:?} {notes:?}");
             assert_eq!(issue.is_none(), deferred, "{label}");
             assert_eq!(notes.len(), usize::from(deferred), "{label}");

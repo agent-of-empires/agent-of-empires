@@ -1415,6 +1415,27 @@ impl HttpClient {
         Ok(about.acp_show_message_times)
     }
 
+    /// How the Daemon starts each listed agent it finds on its `PATH`, by registry id.
+    pub async fn path_launches(
+        &self,
+    ) -> Result<std::collections::HashMap<String, crate::acp::version_probe::PathLaunch>, HttpError>
+    {
+        #[derive(serde::Deserialize)]
+        struct Agent {
+            name: String,
+            #[serde(default)]
+            path_launch: Option<crate::acp::version_probe::PathLaunch>,
+        }
+        let url = format!("{}/api/acp/agents", self.endpoint.base_url);
+        let response = self.execute(self.http.get(&url)).await?;
+        let response = check_status(response, "<agents>")?;
+        let agents = crate::daemon::decode_json::<Vec<Agent>>(response).await?;
+        Ok(agents
+            .into_iter()
+            .filter_map(|agent| Some((agent.name, agent.path_launch?)))
+            .collect())
+    }
+
     /// The daemon's notice display policy, for the same reason as
     /// [`Self::compaction_reminder`].
     pub async fn notice_policy(&self) -> Result<crate::session::config::NoticePolicy, HttpError> {

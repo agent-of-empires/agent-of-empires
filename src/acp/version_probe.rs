@@ -36,9 +36,45 @@ pub async fn probe_binary_version(binary: &str) -> ProbeStatus {
 }
 
 /// Whether the probe gets the host's `key`, as every default session does.
-pub fn forwards_env_key(key: &std::ffi::OsStr) -> bool {
+fn forwards_env_key(key: &std::ffi::OsStr) -> bool {
     use crate::session::environment::{host_env_key_inherited, HOST_BASE_ENV_KEYS};
     HOST_BASE_ENV_KEYS.iter().any(|name| key == *name) || host_env_key_inherited(key, false)
+}
+
+/// How the process that builds this starts a tool found on `PATH`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PathLaunch {
+    pub path: Option<String>,
+    /// The session gets a variable the version probe doesn't: a plugin's default, or an
+    /// exported one on the allowlist.
+    pub env_beyond_probe: bool,
+}
+
+impl PathLaunch {
+    /// `None` for an adapter aoe installs, which never runs from `PATH`.
+    pub fn of(spec: &super::AgentSpec) -> Option<Self> {
+        use super::acp_client::{allowlisted_env_pairs_for, find_agent_binary};
+        if spec.adapter_ref().is_some() {
+            return None;
+        }
+        let plugin_defaults = spec
+            .plugin_env
+            .as_ref()
+            .is_some_and(|env| !env.defaults.is_empty());
+        Some(Self {
+            path: find_agent_binary(&spec.command)
+                .and_then(|path| path.into_os_string().into_string().ok()),
+            env_beyond_probe: plugin_defaults
+                || allowlisted_env_pairs_for(spec.env_allowlist.as_deref())
+                    .iter()
+                    .any(|(key, _)| !forwards_env_key(key.as_ref())),
+        })
+    }
+
+    pub fn same_binary(&self, other: &Self) -> bool {
+        let real = |launch: &Self| std::fs::canonicalize(launch.path.as_ref()?).ok();
+        real(self).is_some_and(|path| Some(path) == real(other))
+    }
 }
 
 async fn probe_path_version(path: &std::path::Path) -> ProbeStatus {
