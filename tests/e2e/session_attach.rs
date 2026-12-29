@@ -250,6 +250,28 @@ fn cli_session_attach_refuses_a_tmux_client_with_a_private_active_pane() {
     assert!(tmux(&h, &["list-clients", "-t", &format!("={name}")]).is_empty());
 }
 
+#[test]
+#[parallel]
+fn cli_session_attach_refuses_an_ambiguous_linked_caller_pane() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_attach_linked_pane");
+    h.stop_daemon_on_drop();
+    let id = stopped_session(&h, "Attach linked caller");
+    h.run_cli_ok(&["session", "start", &id]);
+    h.tmux_new_detached("caller", "exec /bin/sh");
+    tmux(&h, &["new-session", "-d", "-t", "caller", "-s", "linked"]);
+    let status = h.home_path().join("attach-exit");
+    let attach = attach_command(&h, &id, &status);
+    tmux(&h, &["send-keys", "-t", "=caller:", "-l", &attach]);
+    tmux(&h, &["send-keys", "-t", "=caller:", "Enter"]);
+    assert_eq!(wait_for_exit(&status), 1);
+    let output = tmux(&h, &["capture-pane", "-pt", "=caller:"]);
+    assert!(
+        output.contains("The caller's pane is not unique to one tmux session"),
+        "{output}"
+    );
+}
+
 struct ReleaseOnDrop<'a>(&'a Path);
 
 impl Drop for ReleaseOnDrop<'_> {
