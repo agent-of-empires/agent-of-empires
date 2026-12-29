@@ -956,10 +956,9 @@ declares none (`409 provider_switch_unsupported`). Its response carries
 `provider`, `model_cleared`, `status` and `context_reset`. `model_cleared` is
 `true` when the switch reset a model the session had chosen; the adapter's
 configured default or a model pin can still decide the next one. `context_reset` is `true` when
-the new provider starts a fresh conversation because the session's adapter
-reported it cannot load one; `aoe acp switch-provider` then prints a warning. `false` is not proof of a resume: the provider loads the conversation
-after the response, and a load it refuses also starts a fresh one, which the
-transcript shows as a context reset. A plugin row's `acp_names`
+the agent opened a fresh conversation on the new provider, because its adapter
+cannot load the session's one or the load failed; the transcript then shows a
+context reset, and `aoe acp switch-provider` prints a warning. A plugin row's `acp_names`
 lists the ACP agent id and aliases its structured sessions run under, which
 share its `providers`.
 

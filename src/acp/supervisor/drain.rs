@@ -29,7 +29,7 @@ use super::{
 use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, SpawnConfig};
 use crate::acp::runner_lifecycle::{
     InstallError, Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity,
-    WorkerPhase,
+    SwitchConversation, WorkerPhase,
 };
 
 /// Bounds recovery of a live runner whose control channel closed.
@@ -441,6 +441,7 @@ impl<S: BroadcastSink> Drain<S> {
         let mut end = StreamEnd::default();
         let mut rate_limit_write = None;
         let mut established = false;
+        let mut context_reset = false;
         let retirement = lease.retirement();
         loop {
             let _received = retirement.drain_event.lock().await;
@@ -519,6 +520,7 @@ impl<S: BroadcastSink> Drain<S> {
                         end.superseded = true;
                         return (end, rate_limit_write);
                     }
+                    context_reset = true;
                     let id = self.session_id.clone();
                     let assigned = acp_session_id.clone();
                     let generation = lease.epoch();
@@ -582,13 +584,17 @@ impl<S: BroadcastSink> Drain<S> {
                     "stored_session_rejected" => end.startup_failed = true,
                     _ => {}
                 },
+                Event::SessionContextReset { .. } => context_reset = true,
                 Event::AgentStartupError { cause, .. } => {
                     end.startup_failed |= !established;
                     end.auth_required |= *cause == Some(StartupCause::AuthRequired);
                 }
                 Event::AcpSessionAssigned { acp_session_id } => {
                     established = true;
-                    lease.answer_switch(Ok(acp_session_id.clone()));
+                    lease.answer_switch(Ok(SwitchConversation {
+                        id: acp_session_id.clone(),
+                        context_reset,
+                    }));
                     self.recovery = None;
                     // A new connection retires the degraded notice, so a degraded worker re-asserts it.
                     let degraded = worker_registry::load(&self.session_id)

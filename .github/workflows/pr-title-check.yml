@@ -12,10 +12,20 @@ on:
 permissions:
   pull-requests: read
 
+# An edit that keeps the title gets a group of its own, so that it can't cancel a real check.
+concurrency:
+  group: pr-title-check-${{ github.event.action == 'edited' && !github.event.changes.title && github.run_id || github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   lint:
-    name: Lint PR title
-    runs-on: ubuntu-latest
+    # A skipped job reports success under this name, not evaluated. So it never
+    # hides a failed `Lint PR title`.
+    name: ${{ github.event.action == 'edited' && !github.event.changes.title && 'PR title unchanged' || 'Lint PR title' }}
+    if: github.event.action != 'edited' || github.event.changes.title
+    # Only PRs from this repository use RunsOn: anyone can open a fork PR, and
+    # this event needs no approval.
+    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && vars.RUNS_ON_DISABLED != 'true' && format('runs-on={0}-pr-title-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: amannn/action-semantic-pull-request@v6.1.4

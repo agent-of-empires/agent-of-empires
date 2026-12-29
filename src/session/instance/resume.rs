@@ -71,7 +71,7 @@ pub struct PreparedLaunchReservation {
     pub generation: u64,
     pub(super) revival: Option<RevivalTarget>,
     retired: Option<Option<PrimeRootPublication>>,
-    /// Whether the session's container was set aside for one of another agent.
+    /// Whether the session's container was set aside for one of another agent, or it had none.
     pub set_aside: bool,
 }
 
@@ -1565,7 +1565,8 @@ impl Instance {
     }
 
     /// A failure fails the restart: relaunching into the old container would run the new tool
-    /// against the previous tool's config store. Whether the container was set aside.
+    /// against the previous tool's config store. Whether the launch has to create one for the
+    /// new tool, which a failed switch removes again.
     fn clear_old_sandbox_container(
         &mut self,
         storage: &dyn crate::session::SessionStore,
@@ -1587,7 +1588,7 @@ impl Instance {
             container.recover_aside(recorded)?;
             // One already built for this agent stays: an earlier switch away from it failed.
             if !container.yields_to_agent(&self.container_agent_identity()?)? {
-                return Ok(false);
+                return Ok(!container.exists()?);
             }
             // The launch tells a labelled container's tool itself. It takes an unlabelled one for
             // the session's, so that one comes back only for the tool it was built for.
