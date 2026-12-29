@@ -2876,8 +2876,8 @@ impl Storage {
 
     /// Serialize both files before writing groups, then sessions, under the storage locks. A
     /// change to the groups alone leaves the sessions file alone, and a failed sessions write
-    /// restores the groups; notifications follow each write. Unlike the snapshot updates, an
-    /// unchanged save is written, which drops the corrupt rows its read set aside.
+    /// restores the groups; notifications follow each write. An unchanged
+    /// save is still written, which drops the corrupt rows its read set aside.
     pub fn update<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut Vec<Instance>, &mut Vec<Group>) -> Result<R>,
@@ -2895,6 +2895,7 @@ impl Storage {
     }
 
     /// Return the committed rows and groups without rereading after releasing the flock.
+    /// Unchanged rows are not written again unless the file is missing.
     pub fn update_with_snapshot<F, R>(&self, f: F) -> Result<(R, Vec<Instance>, Vec<Group>)>
     where
         F: FnOnce(&mut Vec<Instance>, &mut Vec<Group>) -> Result<R>,
@@ -3052,13 +3053,13 @@ impl Storage {
                 }
                 return Err(error);
             }
-        }
-        // Even without a write: an earlier replacement may have failed to sync its folder.
-        if let Some(files) = self.profile_files(policy) {
-            files.sessions.sync_parent()?;
-        }
-        if write_sessions {
             self.file_watch.notify_local_change(&self.sessions_path);
+        }
+        // A skipped write syncs too: an earlier replacement may have failed to.
+        if write_sessions || !groups_changed {
+            if let Some(files) = self.profile_files(policy) {
+                files.sessions.sync_parent()?;
+            }
         }
         if staged != groups {
             if let Err(error) = write_groups(&groups) {
@@ -5061,7 +5062,7 @@ mod tests {
 
         let failure = storage.fail_writes_for_test();
         let ((), rows, _) = storage.update_with_snapshot(|_, _| Ok(()))?;
-        assert_eq!(rows[0].title, "kept");
+        assert_eq!(rows.len(), 1);
         assert!(storage
             .update_with_snapshot(|rows, _| {
                 rows[0].title = "renamed".into();
@@ -5069,6 +5070,12 @@ mod tests {
             })
             .is_err());
         drop(failure);
+
+        super::super::anchored_fs::FAIL_SYNC_ONCE.set(Some(root.path().to_path_buf()));
+        assert!(
+            storage.update_with_snapshot(|_, _| Ok(())).is_err(),
+            "a skipped write still syncs the folder"
+        );
 
         fs::remove_file(storage.sessions_path())?;
         storage.update_with_snapshot(|_, _| Ok(()))?;
