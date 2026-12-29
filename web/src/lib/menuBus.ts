@@ -10,14 +10,15 @@ export function closeOtherContextMenus(): void {
   menuBus.dispatchEvent(new Event("close"));
 }
 
-let dragActive = false;
+const activeDrags = new Set<object>();
 
-/** Set while a sidebar or pane drag runs. Escape then cancels the drag, whether a menu was open before it or
- *  opened during it. */
-export function setDragActive(active: boolean): void {
-  dragActive = active;
+/** Set by a sidebar or pane drag while it runs. Escape then cancels the drag, whether a menu was open before it
+ *  or opened during it. Each owner releases only its own drag. */
+export function setDragActive(owner: object, active: boolean): void {
+  if (active) activeDrags.add(owner);
+  else activeDrags.delete(owner);
 }
 
 export function isDragActive(): boolean {
-  return dragActive;
+  return activeDrags.size > 0;
 }

@@ -97,6 +97,7 @@ export function ContextMenu({
   const [dialogsBehind] = useState(() => new Set(document.querySelectorAll('[aria-modal="true"]')));
   // A desktop menu leaves focus where it was, so its own onKeyDown never sees Escape. Listen in
   // the capture phase, so the key closes the menu and reaches nothing behind it.
+  // The openers have no Escape handler of their own: whoever is in front is decided here only.
   useEffect(() => {
     if (modal || !onClose) return;
     const closeOnEscape = (e: globalThis.KeyboardEvent) => {

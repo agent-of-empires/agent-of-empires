@@ -113,3 +113,33 @@ test("Escape closes the keyboard switcher first while a group menu item holds fo
   await expect(groupMenu).toBeHidden();
   await expect(page.locator("body")).not.toBeFocused();
 });
+
+for (const opener of ["group header", "Session row"] as const) {
+  test(`Escape closes the keyboard switcher first while the ${opener} that opened a menu holds focus`, async ({
+    page,
+  }) => {
+    await boot(page);
+    await clickSidebarSession(page, "alpha");
+    await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+    const inHeader = opener === "group header";
+    const button = inHeader
+      ? page.getByTestId("sidebar-group-header").first().locator("[aria-keyshortcuts='Shift+F10']")
+      : page.getByTestId("sidebar-row-actions").first();
+    await button.focus();
+    await page.keyboard.press("Shift+F10");
+    const menu = page.getByTestId(inHeader ? "sidebar-group-context-menu" : "sidebar-context-menu");
+    await expect(menu.locator(":focus")).toHaveCount(1);
+    await page.keyboard.press("ControlOrMeta+Shift+Backquote");
+    const switcher = page.getByTestId("terminal-switcher-menu");
+    await expect(switcher).toBeVisible();
+    await button.focus();
+
+    await page.keyboard.press("Escape");
+    await expect(switcher).toBeHidden();
+    await expect(menu).toBeVisible();
+
+    await button.focus();
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+  });
+}

@@ -22,12 +22,12 @@ export function newDragClickGuard(): DragClickGuard {
 
 export function dragStarted(guard: DragClickGuard): void {
   guard.dragging = true;
-  setDragActive(true);
+  setDragActive(guard, true);
 }
 
 export function dragEnded(guard: DragClickGuard, now = Date.now()): void {
   guard.dragging = false;
-  setDragActive(false);
+  setDragActive(guard, false);
   guard.armedUntil = now + RELEASE_CLICK_MS;
 }
 
