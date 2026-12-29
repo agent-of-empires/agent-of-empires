@@ -147,24 +147,20 @@ fn switch_view_target_gates_by_view_and_state() {
     assert_eq!(env.view.session_switch_view_target(&id), None);
 }
 
-/// A second buffered paste for the same structured session appends instead of replacing:
-/// the earlier paste belongs to a failed activation still waiting to drain.
+/// Pressing m on a worker row refuses entry without draining the buffered paste:
+/// the paste stays in the home buffer, so the user can still see and use it.
 #[test]
 #[serial]
-fn send_message_merges_buffered_paste_for_same_session() {
+fn send_message_on_a_worker_row_keeps_buffered_paste() {
     let (mut env, id) = structured_session_env();
-    env.view.pending_paste = Some("first ".to_string());
-    env.view.handle_key(key(KeyCode::Char('m')), None);
-    env.view.pending_paste = Some("second".to_string());
-    env.view.handle_key(key(KeyCode::Char('m')), None);
-    assert_eq!(
-        env.view
-            .pending_paste_for_structured_view
-            .get(&id)
-            .map(crate::tui::home::PendingStructuredInput::text),
-        Some("first second".to_string()),
-        "same-target paste must merge into the buffered text"
+    env.view.pending_paste = Some("queued draft".to_string());
+    let action = env.view.handle_key(key(KeyCode::Char('m')), None);
+    assert!(
+        matches!(action, Some(Action::OpenStructuredView(ref sid)) if *sid == id),
+        "expected OpenStructuredView({id}), got {action:?}"
     );
+    assert_eq!(env.view.pending_paste.as_deref(), Some("queued draft"));
+    assert!(env.view.pending_paste_for_structured_view.is_empty());
 }
 
 /// A whitespace-only Enter freezes nothing: the composer trims the text and
@@ -180,40 +176,5 @@ fn a_whitespace_only_enter_freezes_no_segment() {
     assert_eq!(
         draft.text, "   ",
         "the text stays the draft the reader can edit"
-    );
-}
-
-/// A paste captured for another structured session gets its own entry, so the earlier
-/// target's unsent draft survives and neither session's draft leaks into the other.
-#[test]
-#[serial]
-fn send_message_keeps_buffered_paste_per_session() {
-    let (mut env, id_a) = structured_session_env();
-    env.view.pending_paste = Some("session a draft".to_string());
-    env.view.handle_key(key(KeyCode::Char('m')), None);
-    let other = add_session(&mut env.view, "acp-two");
-    env.view.mutate_instance(&other, |inst| {
-        inst.view = crate::session::View::Structured;
-    });
-    env.view.flat_items = env.view.build_flat_items();
-    env.view.pending_paste = Some("session b draft".to_string());
-    // Select the other structured session and press 'm' again.
-    env.view.select_session_by_id(&other);
-    env.view.handle_key(key(KeyCode::Char('m')), None);
-    assert_eq!(
-        env.view
-            .pending_paste_for_structured_view
-            .get(&other)
-            .map(crate::tui::home::PendingStructuredInput::text),
-        Some("session b draft".to_string()),
-        "the new target owns its own draft"
-    );
-    assert_eq!(
-        env.view
-            .pending_paste_for_structured_view
-            .get(&id_a)
-            .map(crate::tui::home::PendingStructuredInput::text),
-        Some("session a draft".to_string()),
-        "the previous target's unsent draft must survive the switch"
     );
 }

@@ -50,7 +50,7 @@ Answering the card writes the plugin's reply and sends its declared keys into th
 
 ### Approving from the TUI home list
 
-Select a structured session and press `a` to answer its first pending approval without entering the transcript. The dialog shows the session, tool, target, and any destructive warning; long text is elided, so open the structured view when you need the full request. `a` allows, `A` allows always, `d` denies; arrows or Tab select a button, Enter submits, Escape closes without answering. Requests whose options are answers rather than allow/deny send you to the structured view, so the home action never picks an answer implicitly.
+Select a worker Session and press `a` to answer its first pending approval without entering its view. The dialog shows the session, tool, target, and any destructive warning; long text is elided, so open the Session in the Web dashboard when you need the full request. `a` allows, `A` allows always, `d` denies; arrows or Tab select a button, Enter submits, Escape closes without answering. Requests whose options are answers rather than allow/deny cannot be answered from the home action; open the Session in the Web dashboard, so the home action never picks an answer implicitly.
 
 ## Questions (AskUserQuestion)
 
@@ -61,10 +61,10 @@ Some agents ask a structured question mid-turn rather than guessing. The daemon 
 - **Submit** sends your answers and the turn continues. **Skip** answers nothing and leaves a short note; **Cancel** aborts the tool call.
 - Your answer is recorded in the transcript as your turn, so the history shows what you chose.
 - A URL-mode elicitation renders as an **Open link** card in the web dashboard, showing the link's host and full URL. Open link opens it in a new tab and confirms with an explicit `open` action: that means you opened the link (consent), not that the sign-in finished. A generic `accept` on a URL request is rejected. The card never opens the link by itself, and only `http` and `https` links open (`http` shows a warning). If the browser blocks the popup, the request stays pending and the card shows the link to open by hand, then an **I opened the link** button confirms. When the dashboard is not on a loopback host, the card warns that sign-in returning to localhost may not finish from another machine. **Decline** and **Cancel** behave as above.
-- In the TUI a URL request never opens anything by itself. A toast and a status-line hint mark it pending. `a` in the transcript pane opens a picker with the full URL and the agent's message. Enter on **Open link** opens it in the browser and confirms with `open`, **Decline** declines, and Esc dismisses the picker and leaves the request pending. A failed open toasts and leaves the request pending. After a disconnect or lag, Open keeps the picker open until fresh session state arrives and asks you to try again.
+- In the TUI, worker Sessions open only in the Web dashboard, so answer URL requests there. The home-list `a` dialog answers approvals only.
 - Required fields and every schema constraint (selection min/max, text length, pattern, numeric range) are enforced before Submit, and the daemon re-validates, so a stale or malformed answer never reaches the agent.
 
-The rich form is web-first. The TUI answers the common case natively: when every required question is single-select, `a` in the transcript pane opens a picker per question and submits the choices (the free-text box is omitted). Forms with required text, multi-select, or number fields point at the dashboard, and `s` / `c` skip or cancel, so a TUI-only session never stalls on a question.
+The rich form is web-first. Answer questions in the Web dashboard, where the TUI points you when you select a worker Session; the home-list `a` dialog does not answer questions.
 
 ## Notifications and sound
 

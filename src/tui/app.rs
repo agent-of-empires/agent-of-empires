@@ -3667,9 +3667,7 @@ impl App {
                     .get_instance(&id)
                     .is_some_and(|inst| inst.is_structured())
                 {
-                    self.set_status(
-                        "This Session runs in Structured view. Open it in the Web dashboard.",
-                    );
+                    self.set_status("Open it in the Web dashboard. This Session has no terminal.");
                 } else {
                     self.pending_structured_view_open = Some(id);
                 }
@@ -3695,7 +3693,7 @@ impl App {
             return Ok(());
         };
         if structured {
-            self.set_status("This Session runs in Structured view. Open it in the Web dashboard.");
+            self.set_status("Open it in the Web dashboard. This Session has no terminal.");
             return Ok(());
         }
         self.execute_action(Action::EnterLiveSend(session_id.to_string()), terminal)
@@ -4166,7 +4164,7 @@ mod tests {
 
         assert_eq!(
             app.update_status.as_ref().map(|s| s.text.as_str()),
-            Some("This Session runs in Structured view. Open it in the Web dashboard.")
+            Some("Open it in the Web dashboard. This Session has no terminal.")
         );
         assert!(app.pending_structured_view_open.is_none());
         assert!(app.structured_mount.is_none());

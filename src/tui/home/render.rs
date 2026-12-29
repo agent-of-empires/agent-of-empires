@@ -4798,10 +4798,12 @@ impl HomeView {
                 format!("\"{title}\"")
             };
             match agent {
-                Some(agent) => {
-                    format!("{name} runs {agent} as a structured transcript, not a terminal pane.")
-                }
-                None => format!("{name} renders as a structured transcript, not a terminal pane."),
+                Some(agent) => format!(
+                    "{name} runs {agent} as a structured transcript, not a terminal pane. Open it in the Web dashboard."
+                ),
+                None => format!(
+                    "{name} renders as a structured transcript, not a terminal pane. Open it in the Web dashboard."
+                ),
             }
         };
         render_placeholder(
@@ -4812,8 +4814,8 @@ impl HomeView {
                 heading: "Structured view",
                 body: body.into(),
                 inst: None,
-                hint: self.activate_hint(theme, " to open the transcript."),
-                wrap: false,
+                hint: None,
+                wrap: true,
             },
         );
     }
@@ -5156,7 +5158,7 @@ impl HomeView {
                 }
             }
 
-            // A structured view keeps the plain "Attach" label. Mirrors `HelpOverlay`'s wording.
+            // A worker row opens in the Web dashboard, so its key says so.
             // The Suggested row and a plugin row open with both keys, so they advertise only
             // Enter. Neither is a session: view, tool and group keys do not apply.
             let no_session_keys = self.on_suggested_row() || self.plugin_page_at_cursor().is_some();
@@ -5169,7 +5171,7 @@ impl HomeView {
                 }) => (Some("Collapse"), None),
                 Some(Item::Session { id, .. }) => {
                     if self.structured_view_selected(id) {
-                        (Some("Attach"), None)
+                        (Some("Open Web"), None)
                     } else {
                         (Some("Live"), Some("Attach"))
                     }

@@ -171,7 +171,8 @@ fn an_offline_daemon_takes_over_the_home_screen_as_connections() {
     assert!(!screen.contains("Runtime unavailable"), "{screen}");
 }
 
-/// Enter opens a structured Session's transcript, but goes live in its terminal.
+/// A worker row in Structured view points at the Web dashboard; in Terminal view it
+/// goes live in its terminal.
 #[test]
 #[serial]
 fn opening_hints_follow_the_view_on_screen() {
@@ -180,11 +181,14 @@ fn opening_hints_follow_the_view_on_screen() {
     env.view.mutate_instance(&id, |inst| {
         inst.view = crate::session::View::Structured;
     });
-    for (mode, live) in [(ViewMode::Structured, false), (ViewMode::Terminal, true)] {
+    for (mode, label, live) in [
+        (ViewMode::Structured, "Open Web", false),
+        (ViewMode::Terminal, "Attach", true),
+    ] {
         env.view.view_mode = mode;
         let shown = render_home_to_string(&mut env.view, 160, 24);
         let footer = shown.lines().last().unwrap_or_default();
-        assert!(footer.contains("Attach"), "{footer}");
+        assert!(footer.contains(label), "{footer}");
         assert_eq!(footer.contains("Live"), live, "{footer}");
     }
 }
