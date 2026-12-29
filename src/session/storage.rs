@@ -2876,7 +2876,8 @@ impl Storage {
 
     /// Serialize both files before writing groups, then sessions, under the storage locks. A
     /// change to the groups alone leaves the sessions file alone, and a failed sessions write
-    /// restores the groups; notifications follow each write.
+    /// restores the groups; notifications follow each write. Unlike the snapshot updates, an
+    /// unchanged save is written, which drops the corrupt rows its read set aside.
     pub fn update<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut Vec<Instance>, &mut Vec<Group>) -> Result<R>,
@@ -3005,8 +3006,13 @@ impl Storage {
         // Serialization failure must leave both files untouched.
         let instances_buf = serde_json::to_vec_pretty(&instances)?;
         let groups_changed = groups != groups_before;
+        let saves_unchanged = !groups_changed
+            && match policy {
+                ReadPolicy::Complete(files) => files.sessions.stamp()?.is_none(),
+                _ => true,
+            };
         let write_sessions =
-            !groups_changed || instances_buf != serde_json::to_vec_pretty(&rows_before)?;
+            saves_unchanged || instances_buf != serde_json::to_vec_pretty(&rows_before)?;
         let write_groups = |groups: &[Group]| -> Result<()> {
             let buf = serde_json::to_vec_pretty(groups)?;
             let path = self.sessions_path.with_file_name("groups.json");
@@ -3046,9 +3052,12 @@ impl Storage {
                 }
                 return Err(error);
             }
-            if let Some(files) = self.profile_files(policy) {
-                files.sessions.sync_parent()?;
-            }
+        }
+        // Even without a write: an earlier replacement may have failed to sync its folder.
+        if let Some(files) = self.profile_files(policy) {
+            files.sessions.sync_parent()?;
+        }
+        if write_sessions {
             self.file_watch.notify_local_change(&self.sessions_path);
         }
         if staged != groups {
