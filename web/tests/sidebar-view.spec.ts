@@ -5,8 +5,9 @@
 import { test, expect, pressShortcut, waitForResponseBody } from "./helpers/mockedTest";
 import type { Page } from "@playwright/test";
 import { installSidebarMocks, workspaceId, type MockSessionInput } from "./helpers/sidebarMocks";
-import { dragRow, readVisibleSessionTitles } from "./helpers/sidebar";
+import { dragRow, openMobileSidebar, readVisibleSessionTitles } from "./helpers/sidebar";
 import { sessionResponse } from "./helpers/sessions";
+import { iPhone13 } from "./helpers/viewports";
 
 const TOGGLE = "[data-testid='sidebar-view-toggle']";
 const WRAPPERS = "[aria-roledescription='Press and hold to reorder']";
@@ -291,6 +292,59 @@ test("registers the first project from the palette, with the same form available
   await expect(section.getByTestId("sidebar-projects-add")).toBeVisible();
   await section.getByTestId("sidebar-projects-toggle").click();
   await expect(section.getByTestId("sidebar-project-row")).toContainText(project.name);
+});
+
+test("the palette cannot replace an open project edit draft", async ({ page }) => {
+  await page.route(/\/api\/projects(?:\?.*)?$/, (route) =>
+    route.fulfill({ json: [{ path: "/tmp/saved", name: "saved", scope: "global" }] }),
+  );
+  await open(page, { sessions: [] });
+  await page.getByTestId("sidebar-projects-toggle").click();
+  await page.getByTestId("sidebar-project-row").click({ button: "right" });
+  await page.getByTestId("sidebar-project-context-menu-edit").click();
+  const edit = page.getByRole("dialog", { name: "Edit project 'saved'" });
+  await edit.getByRole("button", { name: "More options for new sessions in this project" }).click();
+  const branch = edit.getByPlaceholder("Global default, then the repo's");
+  await branch.fill("draft-branch");
+
+  await pressShortcut(page, "ControlOrMeta+k");
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  await expect(palette.getByRole("combobox")).toBeFocused();
+  await expect(palette.getByRole("option", { name: "Add project", exact: true })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(palette).toHaveCount(0);
+  await expect(branch).toHaveValue("draft-branch");
+});
+
+test("the palette leaves project registration unavailable while Help is open", async ({ page }) => {
+  await open(page);
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  const add = palette.getByRole("option", { name: "Add project", exact: true });
+  await pressShortcut(page, "ControlOrMeta+k");
+  await expect(add).toBeVisible();
+  await palette.getByRole("option", { name: "Show help" }).click();
+  const help = page.getByRole("dialog", { name: "Help", exact: true });
+  await expect(help).toBeVisible();
+  await pressShortcut(page, "ControlOrMeta+k");
+  await expect(palette.getByRole("combobox")).toBeFocused();
+  await expect(add).toHaveCount(0);
+});
+
+test.describe("on a phone", () => {
+  test.use(iPhone13);
+
+  test("adding a project from the drawer focuses the dialog, not a text field", async ({ page }) => {
+    await installSidebarMocks(page, { sessions });
+    await page.goto("/");
+    await openMobileSidebar(page);
+    const toggle = page.locator(TOGGLE);
+    await toggle.tap();
+    await page.getByRole("menuitem", { name: "+ Add project…" }).tap();
+    const dialog = page.getByRole("dialog", { name: "Add project" });
+    await expect(dialog).toBeFocused();
+    await dialog.getByRole("button", { name: "Cancel" }).tap();
+    await expect(toggle).toBeFocused();
+  });
 });
 
 test("losing the daemon hides project registration in the open palette and the sidebar", async ({ page }) => {

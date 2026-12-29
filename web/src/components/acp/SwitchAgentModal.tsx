@@ -227,7 +227,7 @@ export function SwitchAgentModal({
                 <li key={a.name}>
                   <label
                     className={`${selected === a.name ? CHOICE_SELECTED : CHOICE} flex items-start gap-3 ${
-                      isCurrent ? "cursor-not-allowed opacity-60" : "cursor-pointer"
+                      isCurrent ? "cursor-not-allowed" : "cursor-pointer"
                     }`}
                   >
                     <input
@@ -238,14 +238,14 @@ export function SwitchAgentModal({
                       onChange={() => {
                         if (!isCurrent) setSelected(a.name);
                       }}
-                      className="mt-0.5 disabled:cursor-not-allowed"
+                      className={`mt-0.5 disabled:cursor-not-allowed ${isCurrent ? "opacity-60" : ""}`}
                       disabled={submitting || isCurrent}
                     />
                     <span className="flex-1">
                       <span className="block text-[15px] md:text-sm">
-                        {agentName(a.name)}
+                        <span className={isCurrent ? "opacity-60" : undefined}>{agentName(a.name)}</span>
                         {isCurrent && (
-                          <span className="ml-2 text-xs md:text-meta text-text-muted">
+                          <span className="ml-2 text-xs md:text-meta text-text-muted opacity-60">
                             {rateLimited ? "current · limit reached" : "(current)"}
                           </span>
                         )}
@@ -259,7 +259,9 @@ export function SwitchAgentModal({
                         )}
                       </span>
                       {a.description !== agentName(a.name) && (
-                        <span className="block text-meta text-text-secondary">{a.description}</span>
+                        <span className={`block text-meta text-text-secondary ${isCurrent ? "opacity-60" : ""}`}>
+                          {a.description}
+                        </span>
                       )}
                     </span>
                   </label>

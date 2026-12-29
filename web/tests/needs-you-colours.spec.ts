@@ -210,6 +210,47 @@ test("Latte warning text and compaction actions read against their fills", async
   }
 });
 
+test("Latte deprecation warning stays readable when switching away from the current agent", async ({ page }) => {
+  const name = "catppuccin-latte";
+  const { appearance, cssVars } = THEMES[name];
+  await serveTheme(name, appearance, cssVars)(page);
+  const session = await mockAcpSession(page, { about: { read_only: false } });
+  await page.route("**/api/acp/agents", (route) =>
+    route.fulfill({
+      json: [
+        {
+          name: "fake-agent",
+          description: "Current agent",
+          command: "fake-agent",
+          lifecycle: { state: "deprecated", since: "2026-06-18", note: "No longer supported", replacement: null },
+        },
+        { name: "codex", description: "Codex", command: "codex" },
+      ],
+    }),
+  );
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openStructuredSession(page, session);
+  await expect(page.locator("html")).toHaveAttribute("data-theme", name);
+  await page.getByRole("button", { name: `Actions for ${session.title}` }).click();
+  await page.getByTestId("sidebar-context-menu-more").click();
+  await page.getByTestId("sidebar-context-menu-switch-agent").click();
+  const warning = page.getByTestId("switch-agent-deprecated-fake-agent");
+  await expect(warning).toHaveCSS("color", rgb(cssVars["--color-status-warning-text"]));
+  // The contrast helper composes backgrounds, not whole layers painted with reduced opacity.
+  await expect
+    .poll(() =>
+      warning.evaluate((el) => {
+        let product = 1;
+        for (let node: Element | null = el; node; node = node.parentElement) {
+          product *= Number(getComputedStyle(node).opacity);
+        }
+        return product;
+      }),
+    )
+    .toBe(1);
+  expect((await ink(warning)).contrast).toBeGreaterThanOrEqual(4.5);
+});
+
 // A user palette whose unread text stays white because no step reads on both its grey page and darker sidebar: at
 // 4.17:1 on the toggles' page-coloured fill, so their counts take the token stepped for that fill (resolved.rs).
 test.describe("a grey custom palette", () => {

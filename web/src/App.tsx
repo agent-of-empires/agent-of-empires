@@ -2190,8 +2190,10 @@ function AppContent({
 
   const [projectForm, setProjectForm] = useState<{ editProject: ProjectInfo | null; profile: string } | null>(null);
   const handleAddProject = useCallback(() => {
+    // The palette closes before running the action; any remaining modal blocks registration.
+    if (shownModals().length > 0) return;
     const profile = requireProjectProfile();
-    if (profile) setProjectForm({ editProject: null, profile });
+    if (profile) setProjectForm((current) => current ?? { editProject: null, profile });
   }, [requireProjectProfile]);
   const addProject = canAddProject ? handleAddProject : undefined;
   const handleEditProject = useCallback(
@@ -2919,7 +2921,7 @@ function AppContent({
     readOnly: caps.readOnly,
     onNewSession: handleNewSession,
     onNewScratch: handleNewScratch,
-    onAddProject: addProject,
+    onAddProject: projectForm || showHelp || tips.isOpen || showAbout ? undefined : addProject,
     onSelectSession: handleSelectSession,
     onSessionStateAction: handleSessionStateAction,
     onToggleDiff: toggleDiff,

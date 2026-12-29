@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { AgentInfo, McpAccessChoice, ProjectInfo } from "../lib/types";
@@ -50,6 +50,10 @@ const asBool = (v: unknown): boolean | undefined => (typeof v === "boolean" ? v 
 export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
   useFocusTrap(() => dialogRef.current, { restoreFocus: true });
+  useLayoutEffect(() => {
+    // Move focus into the dialog without bringing up the software keyboard.
+    if (!hasFinePointer()) dialogRef.current?.focus();
+  }, []);
   const pathId = useId();
   const isEdit = initial != null;
   const [path, setPath] = useState(initial?.path ?? "");
@@ -196,6 +200,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
       title={isEdit ? `Edit project '${initial.name}'` : "Add project"}
       describedBy={false}
       rootRef={dialogRef}
+      rootTabIndex={-1}
       panelClassName="md:w-[32rem] md:max-h-[90vh]"
       onDismiss={close}
       footer={
