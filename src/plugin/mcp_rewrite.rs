@@ -118,7 +118,10 @@ pub async fn run_chain(
                 entries = apply_tracked_edit(entries, &mut contributors, &hook.plugin_id, edit)
             }
             Err(cause) => {
-                caller.report_failure(&hook.plugin_id, &cause);
+                crate::acp::mcp_rewrite::note_unanswered();
+                if !crate::acp::mcp_rewrite::probing() {
+                    caller.report_failure(&hook.plugin_id, &cause);
+                }
                 return Err(RewriteError {
                     plugin: hook.plugin_id.clone(),
                     cause,
@@ -174,7 +177,8 @@ fn resolve_served(
         match (entry, target) {
             (McpEntry::Server(server), _) => out.servers.push(server),
             (McpEntry::Serve { served }, Ok((secret, route))) => {
-                for p in plugin_entries(secret, route, &ctx.session_id, &[served]) {
+                let refs = crate::plugin::mcp_serve::minting_refs(ctx.env_refs);
+                for p in plugin_entries(secret, refs, route, &ctx.session_id, &[served]) {
                     out.served_by.insert(p.server.name.clone(), p.plugin_id);
                     out.servers.push(p.server);
                     out.credentials.push(p.credential);
@@ -189,7 +193,8 @@ fn resolve_served(
     out.servers.retain(|s| !omitted.contains(&s.name));
     if let Err(cause) = target {
         for plugin_id in unreachable {
-            if !ctx.unreachable_notified.contains(&plugin_id) {
+            if !ctx.unreachable_notified.contains(&plugin_id) && !crate::acp::mcp_rewrite::probing()
+            {
                 caller.report_serve_failure(&plugin_id, cause.notice());
             }
         }
@@ -490,6 +495,7 @@ mod tests {
         McpRewriteContext {
             session_id: "s".into(),
             agent: "a".into(),
+            env_refs: Some(crate::acp::mcp_rewrite::McpEnvRefs::Braced),
             sandbox: Some(crate::acp::mcp_rewrite::McpSandbox {
                 container_workdir: None,
                 mounts: Vec::new(),
@@ -933,7 +939,8 @@ command = "agy-next"
             };
             let secret = &ep.as_ref().unwrap().secret;
             let served = ServedServer::new("acme.a", "fs".into(), false);
-            let entry = plugin_entries(secret, route, "s", &[served])
+            let refs = crate::plugin::mcp_serve::minting_refs(c.env_refs);
+            let entry = plugin_entries(secret, refs, route, "s", &[served])
                 .remove(0)
                 .server;
             assert_eq!(out.servers, [stdio("keep"), entry], "{label}");
@@ -1055,8 +1062,10 @@ command = "agy-next"
             .map(|i| ServedServer::new("acme.a", format!("d{i:03}"), true))
             .collect();
         let mut c = host_ctx();
+        let refs = crate::plugin::mcp_serve::minting_refs(c.env_refs);
         c.plugin_served = plugin_entries(
             &ep.secret,
+            refs,
             crate::session::mcp::daemon_endpoint::PluginRoute::Http("http://127.0.0.1:4321"),
             "s",
             &discovered,

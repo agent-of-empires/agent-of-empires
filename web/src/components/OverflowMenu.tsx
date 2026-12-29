@@ -2,6 +2,7 @@ import { Fragment, useEffect, useRef, useState } from "react";
 import { type LucideIcon } from "lucide-react";
 import { DropdownMenu, MenuItem, MenuSeparator } from "./ContextMenu";
 import { StrokeIcon } from "./icons";
+import { useFitInList } from "./sidebar/useFitInList";
 
 export interface OverflowItem {
   label: string;
@@ -71,6 +72,9 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
   const announcement = tapped?.hold ? "" : (tapped?.note ?? tapped?.said ?? "");
   const ref = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  // Only the sidebar's opens inside a scrolling list.
+  useFitInList(menuRef, open && phoneFloating);
 
   useEffect(() => {
     if (!openOn) return;
@@ -103,7 +107,7 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
         onClick={() => setOpen((o) => !o)}
         className={`w-8 h-8 flex items-center justify-center rounded-md cursor-pointer text-text-muted hover:text-text-secondary hover:bg-surface-700/50 transition-colors ${
           phoneFloating
-            ? "max-md:w-10 max-md:h-10 max-md:rounded-full max-md:float-control max-md:text-text-secondary"
+            ? "max-md:relative max-md:w-10 max-md:h-10 max-md:rounded-full max-md:float-control max-md:tap-44 max-md:text-text-secondary"
             : ""
         }`}
         aria-label={label}
@@ -128,6 +132,7 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
       )}
       {open && (
         <DropdownMenu
+          menuRef={menuRef}
           phoneGlass={phoneFloating}
           className={`absolute right-0 top-full mt-1 min-w-[180px] z-50 ${
             phoneFloating

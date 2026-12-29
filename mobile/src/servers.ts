@@ -1,0 +1,81 @@
+export interface Server {
+  /** Scheme, host and port: the key, and all that is stored besides the name. */
+  origin: string;
+  name: string;
+}
+
+export type ParsedServer =
+  | { ok: true; server: Server; /** May carry a token; load it once and never store it. */ firstUrl: string }
+  | { ok: false; error: string };
+
+export function parseServer(address: string, name: string, existing: readonly Server[]): ParsedServer {
+  const text = address.trim();
+  let url: URL;
+  try {
+    url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
+  } catch {
+    return { ok: false, error: "That is not a web address." };
+  }
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && url.hostname === "localhost")) {
+    return { ok: false, error: "The address must start with https://." };
+  }
+  if (existing.some((s) => s.origin === url.origin)) return { ok: false, error: "This server is already in the list." };
+  // Cookies ignore the port, so the second server's sign-in would replace the first one's.
+  if (existing.some((s) => new URL(s.origin).hostname === url.hostname)) {
+    return { ok: false, error: "Another server in the list uses this host name. They would sign each other out." };
+  }
+  // The first part of a name says enough, that of an address of numbers does not.
+  const isNumbers = /^[\d.]+$|^\[/.test(url.hostname);
+  const short = isNumbers ? url.host : url.hostname.split(".")[0] || url.hostname;
+  const taken = existing.some((s) => s.name.toLowerCase() === short.toLowerCase());
+  const label = name.trim() || (taken ? url.host : short);
+  return { ok: true, server: { origin: url.origin, name: label }, firstUrl: url.href };
+}
+
+function isOrigin(text: string): boolean {
+  try {
+    return new URL(text).origin === text;
+  } catch {
+    return false;
+  }
+}
+
+/** Null for a list that is damaged as a whole. A single broken server is left out. */
+export function readStoredServers(json: string | null): Server[] | null {
+  if (json === null) return [];
+  try {
+    const data: unknown = JSON.parse(json);
+    if (!Array.isArray(data)) return null;
+    const servers = data.flatMap((s: Partial<Server> | null) =>
+      typeof s?.origin === "string" && typeof s.name === "string" && isOrigin(s.origin)
+        ? [{ origin: s.origin, name: s.name }]
+        : [],
+    );
+    return servers.length === 0 && data.length > 0 ? null : servers;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The list the user keeps. Each change works on the newest list, also after a question or a wait, and there is none
+ * before the stored list was read: it would be written over.
+ */
+export function serverList(show: (servers: Server[]) => void, store: (json: string) => void) {
+  let servers: Server[] | null = null;
+  return {
+    now: (): readonly Server[] => servers ?? [],
+    /** False for a damaged list, which stays as it is. */
+    read(json: string | null): boolean {
+      servers = readStoredServers(json);
+      if (servers) show(servers);
+      return !!servers;
+    },
+    change(edit: (servers: readonly Server[]) => Server[]) {
+      if (!servers) return;
+      servers = edit(servers);
+      show(servers);
+      store(JSON.stringify(servers));
+    },
+  };
+}

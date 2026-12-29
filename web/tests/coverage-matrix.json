@@ -115,7 +115,7 @@
         "web/src/components/settings/PluginUpdateConsentModal.tsx",
         "web/src/components/settings/agentIntegrationDetails.ts"
       ],
-      "notes": "Install and update consent expose agent launch, detection, sandbox report location and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible and a one-shot flag that takes the prompt. Declared pane rules (status and contains or regex matcher) are listed too. The declared launch environment is listed too, each value quoted and escaped so one entry whose value holds a comma and an equals sign cannot read as two. Each declared sandbox mount is listed with its source, destination and copied files. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only, and the execution fields, marked as applying only to a featured or core plugin) is listed too, so a profile-only update is visible, and so is an ACP declaration, with each adapter argument quoted when its boundaries would otherwise be ambiguous; acp.agent-profile covers how the served profile then drives the dashboard."
+      "notes": "Install and update consent expose agent launch, detection, sandbox report location and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible and a one-shot flag that takes the prompt. Declared pane rules (status and contains or regex matcher) are listed too. The declared launch environment is listed too, each value quoted and escaped so one entry whose value holds a comma and an equals sign cannot read as two. Each declared sandbox mount is listed with its source, destination and copied files. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only, and the execution fields, marked as applying only to a featured or core plugin) is listed too, so a profile-only update is visible, and so is an ACP declaration, with each adapter argument quoted when its boundaries would otherwise be ambiguous. The terminal fork arguments and the ACP Structured view fork yes/no line (absent when undeclared) are listed too; acp.agent-profile covers how the served profile then drives the dashboard."
     },
     {
       "id": "settings.plugin-agent-consent-browser",
@@ -391,7 +391,7 @@
         "web/src/components/sidebar/sessionActionTargets.ts",
         "web/src/components/McpServers.tsx"
       ],
-      "notes": "Inherit, on and off per layer with the deciding layer; PUT payload per layer; reset sends enabled null; unknown keys offer removal; plugin listing states, including one line per plugin that listed no servers; the shadowed-name note; the next-agent-start hint on a running Session; 403 elevation_required opens the passphrase prompt; read-only renders no controls; the Session menu entry only for structured-view Sessions and never in CityHall mode; a switched-off server stays in the MCP servers list as Off with edit and delete; on the global tab the default control sits on each own server's row (not on agent-native or project-local rows), a write reloads servers and toggles, focus returns to the managed row's selected choice in both toggle directions even when a same-named native server appears or disappears without stealing focus if the user moved it, and only plugin servers, unknown keys and silent plugins remain in the separate section, which is absent when empty."
+      "notes": "Inherit, on and off per layer with the deciding layer; PUT payload per layer; reset sends enabled null; unknown keys offer removal; plugin listing states, including one line per plugin that listed no servers; the shadowed-name note; the restart-when-idle hint on a running Session; 403 elevation_required opens the passphrase prompt; read-only renders no controls; the Session menu entry only for structured-view Sessions and never in CityHall mode; a switched-off server stays in the MCP servers list as Off with edit and delete; on the global tab the default control sits on each own server's row (not on agent-native or project-local rows), a write reloads servers and toggles, focus returns to the managed row's selected choice in both toggle directions even when a same-named native server appears or disappears without stealing focus if the user moved it, and only plugin servers, unknown keys and silent plugins remain in the separate section, which is absent when empty."
     },
     {
       "id": "settings.mcp-toggles.browser",
@@ -547,10 +547,11 @@
     },
     {
       "id": "app-shell.loading-skeleton",
-      "kind": "out-of-scope",
+      "kind": "mocked-playwright",
       "risk": "low",
-      "reason": "Static placeholder shown until the first load; no user flow",
-      "components": ["web/src/components/AppShellSkeleton.tsx"]
+      "specs": ["tests/start-placeholder.spec.ts"],
+      "components": ["web/src/components/AppShellSkeleton.tsx"],
+      "notes": "Holds the start's three requests one after the other: the loading shape stays, without a fade, until the dashboard opens."
     },
     {
       "id": "terminal.mobile-live-view",
@@ -1918,14 +1919,15 @@
         "src/components/__tests__/SidebarGroupHeader.test.tsx",
         "src/lib/__tests__/sidebarSort.test.ts",
         "src/hooks/useNeedsYouCount.test.tsx",
-        "tests/sidebar-waiting.spec.ts"
+        "tests/sidebar-waiting.spec.ts",
+        "tests/needs-you-colours.spec.ts"
       ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/RowBadges.tsx",
         "web/src/lib/sidebarCounts.ts"
       ],
-      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen. `web.show_sidebar_counts` hides the counts on the headers and the sidebar toggle."
+      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen. A header shows one count of these besides errors, in the unread colour, or in the waiting colour while one of them waits; errors keep a red pill (#7679). `web.show_sidebar_counts` hides the counts on the headers and the sidebar toggle."
     },
     {
       "id": "sidebar.group-expand",
@@ -1988,13 +1990,17 @@
       "id": "app-shell.topbar-needs-you-badge",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/__tests__/TopBar.test.tsx", "src/hooks/useNeedsYouCount.test.tsx"],
+      "specs": [
+        "src/components/__tests__/TopBar.test.tsx",
+        "src/hooks/useNeedsYouCount.test.tsx",
+        "tests/needs-you-colours.spec.ts"
+      ],
       "components": [
         "web/src/components/TopBar.tsx",
         "web/src/hooks/useNeedsYouCount.ts",
         "web/src/lib/sidebarSort.ts"
       ],
-      "notes": "The sidebar toggle, and a phone's Show sessions button, show one needs-you count, counting what the headers count: Waiting, Error, urgent, plugin-flagged, and unread while the unread indicator is on (the TUI's needs_you). The desktop toggle shows it only while the sidebar is hidden; its accessible name and a persistent live region carry the count (#5896)."
+      "notes": "The sidebar toggle, and a phone's Show sessions button, show one needs-you count, counting what the headers count: Waiting, Error, urgent, plugin-flagged, and unread while the unread indicator is on (the TUI's needs_you). The desktop toggle shows it only while the sidebar is hidden; its accessible name and a persistent live region carry the count (#5896). Both badges draw it in the unread colour, as text that reads at 4.5:1 (#7679)."
     },
     {
       "id": "app-shell.topbar-header-start",
@@ -2979,6 +2985,7 @@
       "specs": ["src/components/command-palette/__tests__/CommandPalette.test.tsx"],
       "components": [
         "web/src/components/command-palette/CommandPalette.tsx",
+        "web/src/components/command-palette/Marked.tsx",
         "web/src/components/command-palette/groups.ts"
       ]
     },
@@ -3110,7 +3117,11 @@
       "id": "sidebar.system-health",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/api.test.ts", "src/components/__tests__/SystemHealthStrip.test.tsx"],
+      "specs": [
+        "src/lib/api.test.ts",
+        "src/components/__tests__/SystemHealthStrip.test.tsx",
+        "tests/sidebar-chrome.spec.ts"
+      ],
       "components": [
         "web/src/lib/systemHealth.ts",
         "web/src/lib/sessionFlagGate.ts",
@@ -3556,7 +3567,8 @@
         "web/src/components/sidebar/SidebarGroupHeader.tsx",
         "web/src/components/sidebar/FilterMenu.tsx",
         "web/src/components/sidebar/FilterChips.tsx",
-        "web/src/components/sidebar/useMenuFilters.ts"
+        "web/src/components/sidebar/useMenuFilters.ts",
+        "web/src/components/sidebar/useFitInList.ts"
       ],
       "notes": "The result line, Needs you's global count, the empty state with Clear filters, and Escape kept from the app. The Filter menu (#6451): a Status pick combining with the text, and its chip, which says so and removes it. An open bar comes back with its filters after a reload."
     },
@@ -3644,14 +3656,19 @@
       "id": "plugins.page-count",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/plugin/__tests__/PluginPageButtons.test.tsx"],
+      "specs": [
+        "src/components/plugin/__tests__/PluginPageButtons.test.tsx",
+        "src/components/plugin/__tests__/PluginPageView.test.tsx",
+        "src/hooks/usePluginUiState.test.tsx"
+      ],
       "components": [
+        "web/src/hooks/usePluginUiState.ts",
         "web/src/lib/pluginPages.tsx",
         "web/src/components/plugin/PluginPageButtons.tsx",
         "web/src/components/plugin/TopBarPluginStrip.tsx",
         "web/src/components/CornerCount.tsx"
       ],
-      "notes": "The aoe.count of a page's pushed state shows on its sidebar row, drawer row and header button while the page is closed, and on the icon on the compact rail. A malformed one shows nothing."
+      "notes": "The aoe.count of a page's pushed state shows on its sidebar row, drawer row and header button while the page is closed, and on the icon on the compact rail. A malformed one shows nothing. The open page's own read of the state updates it at once."
     },
     {
       "id": "plugins.pages",
@@ -3683,7 +3700,7 @@
         "web/src/components/sidebar/SidebarNav.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "TopBar page buttons and palette entries appear only with a declared page, the button marking the open page; a page whose `visible_when` setting is off is in none of the lists, still opens by its URL, and returns on the next poll after the setting goes on (each list unit-tested in PluginPageButtons.test.tsx and pluginPages.test.tsx); a page with `placement = \"sidebar\"` is a row under Search in a wide screen's sidebar, icon only on the compact rail, and the open row is marked current; opening it keeps the sidebar and the session header, with no Back button, and puts the title in the header page slot; focus stays on the row, and hiding the sidebar moves it to the page's TopBar button, which is where a sidebar page is listed while the sidebar is hidden (split, fallback and both focus handoffs unit-tested in PluginPageButtons.test.tsx); on a phone it uses the session header, Show sessions at the top left, with no Back button and the page title in a heading pill, and the drawer row is marked current; a phone's Session view has no header buttons and lists each page as a 44px row in the session drawer, which opens the page and closes the drawer; a header page hides the sidebar, mints a page ticket before framing, and the app header's Back pops history; a wide deep link shows the sidebar toggle with no Back, no raw page id and no sidebar while ui-state is pending or has failed, then the sidebar page once the poll succeeds; a header page draws nothing of its own on a wide screen, and a phone heads it with a round back button and its title (unit-tested in PluginPageView.test.tsx). A page click that calls openSession with newTab opens `/session/<id>` in a new tab, in split view too, leaving the page and the split as they were. A fixture page served under the daemon's page CSP proves the sandboxed frame cannot read storage, cookies or call the API and fills the screen only on a click, and another plays a `data:` and a `blob:` video under it while a network video is refused without a request. A bridge fixture page round-trips ready, sessions.list, plugins.uiState, its own action, a worker request with a 2 MiB reply (the cap of four at a time and failed calls are unit-tested in PluginPageView.test.tsx), session.archive, session.trash and openSession, openUrl opens the parsed form of `http:example.org/docs` in a new tab whose opener is null, and when the tab is blocked it replies opened false and the toast opens the same URL in a new tab, leaving the page in place; a page without session.write is refused both lifecycle calls, and it receives a theme change without reloading; on a page without `split_view`, or in a window under 768px, openSession navigates by route, also to a session the dashboard has not loaded, such as one in Trash, and an old split bookmark's `?session=` on it never opens that session or marks it read; a page that declares it starts at full size, and openSession opens the session below it with its docks, in `?session=` rather than navigating, and pushes the selection, which also says whether openSession would open the split; the pane maximizes over the page without reloading it, Open full navigates, and Close clears `?session=`, gives the page its full size back without reloading it and returns focus to it; from the pane's header the viewer can move the session beside the page and back, dragging the vertical divider (beside a 480px sidebar the pane still fits its buttons, and Panels open over a narrow session as a sheet) and narrowing below 1024px (which shows it below), with the frame, the terminal's socket and its typed text kept and the terminal refitted; the legacy redirect rewrites only the root path, so a reload of that URL keeps `?session=` and the split (redirect unit-tested in legacySessionRedirect.test.ts); session.contextMenu opens the sidebar's session menu at the frame-relative point, resolves with a picked page item or null, opens the snooze picker and a rename dialog that PATCHes the title, and a click over the frame dismisses it; a page that navigates to another plugin's page before ready never hands that page the bridge; a page that declares `deep_link` gets the URL's `?link=` value over the bridge (never in the frame URL), a page without it or an unsafe value gets null, and a notification toast carrying a link keeps its tone and opens the page on that item. Mint ordering, empty states, the nonce-checked ready-only channel handoff, theme pushes, teardown on a second load, the frame staying invisible until its first load, the Retry state for a frame that never loads, and remount resets are unit-tested in PluginPageView.test.tsx; envelope validation and gating, openUrl's canonical href and its refusal of the dashboard's own origin in pluginBridge.test.ts and PluginPageViewOpenUrl.test.tsx; the ticket's server side in src/server/api/plugins.rs. Session lists carry canonical runtime epoch/revision headers, and rename completion consumes a matching advancing receipt and outcome. plugin-page-gestures.spec.ts: a right swipe on a sidebar page body opens the phone session drawer; a host chord in the frame opens the palette from a text field. A real press of n in the page opens New session, and the same press stays in the page when a document or window listener calls preventDefault."
+      "notes": "TopBar page buttons and palette entries appear only with a declared page, the button marking the open page; a page whose `visible_when` setting is off is in none of the lists, still opens by its URL, and returns on the next poll after the setting goes on (each list unit-tested in PluginPageButtons.test.tsx and pluginPages.test.tsx); a page with `placement = \"sidebar\"` is a row pinned above the footer of a wide screen's sidebar, in view however long the session list, icon only on the compact rail, and the open row is marked current; opening it keeps the sidebar and the session header, with no Back button, and puts the title in the header page slot; focus stays on the row, and hiding the sidebar moves it to the page's TopBar button, which is where a sidebar page is listed while the sidebar is hidden (split, fallback and both focus handoffs unit-tested in PluginPageButtons.test.tsx); on a phone it uses the session header, Show sessions at the top left, with no Back button and the page title in a heading pill, and the drawer row is marked current; a phone's Session view has no header buttons and lists each page as a 44px row in the session drawer, which opens the page and closes the drawer; a header page hides the sidebar, mints a page ticket before framing, and the app header's Back pops history; a wide deep link shows the sidebar toggle with no Back, no raw page id and no sidebar while ui-state is pending or has failed, then the sidebar page once the poll succeeds; a header page draws nothing of its own on a wide screen, and a phone heads it with a round back button and its title (unit-tested in PluginPageView.test.tsx). A page click that calls openSession with newTab opens `/session/<id>` in a new tab, in split view too, leaving the page and the split as they were. A fixture page served under the daemon's page CSP proves the sandboxed frame cannot read storage, cookies or call the API and fills the screen only on a click, and another plays a `data:` and a `blob:` video under it while a network video is refused without a request. A bridge fixture page round-trips ready, sessions.list, plugins.uiState, its own action, a worker request with a 2 MiB reply (the cap of four at a time and failed calls are unit-tested in PluginPageView.test.tsx), session.archive, session.trash and openSession, openUrl opens the parsed form of `http:example.org/docs` in a new tab whose opener is null, and when the tab is blocked it replies opened false and the toast opens the same URL in a new tab, leaving the page in place; a page without session.write is refused both lifecycle calls, and it receives a theme change without reloading; on a page without `split_view`, or in a window under 768px, openSession navigates by route, also to a session the dashboard has not loaded, such as one in Trash, and an old split bookmark's `?session=` on it never opens that session or marks it read; a page that declares it starts at full size, and openSession opens the session below it with its docks, in `?session=` rather than navigating, and pushes the selection, which also says whether openSession would open the split; the pane maximizes over the page without reloading it, Open full navigates, and Close clears `?session=`, gives the page its full size back without reloading it and returns focus to it; from the pane's header the viewer can move the session beside the page and back, dragging the vertical divider (beside a 480px sidebar the pane still fits its buttons, and Panels open over a narrow session as a sheet) and narrowing below 1024px (which shows it below), with the frame, the terminal's socket and its typed text kept and the terminal refitted; the legacy redirect rewrites only the root path, so a reload of that URL keeps `?session=` and the split (redirect unit-tested in legacySessionRedirect.test.ts); session.contextMenu opens the sidebar's session menu at the frame-relative point, resolves with a picked page item or null, opens the snooze picker and a rename dialog that PATCHes the title, and a click over the frame dismisses it; a page that navigates to another plugin's page before ready never hands that page the bridge; a page that declares `deep_link` gets the URL's `?link=` value over the bridge (never in the frame URL), a page without it or an unsafe value gets null, and a notification toast carrying a link keeps its tone and opens the page on that item. Mint ordering, empty states, the nonce-checked ready-only channel handoff, theme pushes, teardown on a second load, the frame staying invisible until its first load, the Retry state for a frame that never loads, and remount resets are unit-tested in PluginPageView.test.tsx; envelope validation and gating, openUrl's canonical href and its refusal of the dashboard's own origin in pluginBridge.test.ts and PluginPageViewOpenUrl.test.tsx; the ticket's server side in src/server/api/plugins.rs. Session lists carry canonical runtime epoch/revision headers, and rename completion consumes a matching advancing receipt and outcome. plugin-page-gestures.spec.ts: a right swipe on a sidebar page body opens the phone session drawer; a host chord in the frame opens the palette from a text field. A real press of n in the page opens New session, and the same press stays in the page when a document or window listener calls preventDefault."
     },
     {
       "id": "plugins.topbar-strip",
@@ -4349,6 +4366,14 @@
         "web/src/components/diff/pierre/DiffWorkerPoolProvider.tsx"
       ],
       "notes": "The find bar ignores Enter while an IME composes."
+    },
+    {
+      "id": "settings.number-units",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/settings/__tests__/UnitNumberField.test.tsx"],
+      "components": ["web/src/components/settings/UnitNumberField.tsx"],
+      "notes": "A number shows in the largest unit that divides it and saves in its stored unit; a 0 that is not an amount gets a switch."
     },
     {
       "id": "settings.diff-section",
@@ -7007,6 +7032,14 @@
         "web/src/hooks/useSidebarTriage.ts"
       ],
       "notes": "Hidden rows fold into the Hidden section above the footer, which counts them but none that need you; a query opens it and lists matches under their hidden Group's header, while Needs you leaves hidden rows out. Selection ranges walk the section in render order. A shared worktree splits into a row per hiding mark, and Archive all takes only the live Sessions its header lists. A snoozed Session lists in the footer while its hidden sibling stays in the section. Hiding the only Group or row moves focus to the section's toggle; unhiding or pinning a row out of it keeps focus on the row. Hide sends PATCH /hidden; a row hidden by its Group sends PATCH /api/groups/hide for that Group. The daemon side is covered by the Rust hide tests in #7368."
+    },
+    {
+      "id": "triage.unused-sessions",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/__tests__/WorkspaceSidebarView.test.tsx"],
+      "components": ["web/src/components/sidebar/UnusedLine.tsx", "web/src/components/sidebar/rowModel.ts"],
+      "notes": "Rows the Daemon marks as unused say so, and one click archives them all in one request, then offers to do it automatically. Which Sessions are unused, and leaving out one used in the meantime, is covered by the Rust tests in src/session/unused.rs and src/server/unused.rs."
     },
     {
       "id": "triage.api-wire-format",

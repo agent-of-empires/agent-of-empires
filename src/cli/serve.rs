@@ -365,9 +365,7 @@ impl ServeArgs {
             Some(mode) => (mode, None),
             None => {
                 let config = crate::session::config::Config::load()?;
-                if (config.mcp.enabled || config.serve.enabled)
-                    && !crate::cli::graft::web_disabled(&config)
-                {
+                if (config.mcp.enabled || config.serve.enabled) && !web_disabled(&config) {
                     let mut serve = config.serve;
                     if serve.remote && !config.mcp.enabled && !serve.tunnel_opt_in {
                         eprintln!("Remote access is configured but has not been enabled. Run `aoe serve --remote` to open a tunnel.");
@@ -1361,9 +1359,7 @@ pub(crate) fn web_daemon_pid() -> Option<u32> {
 /// Replacement callers retain the lifecycle transaction through successor startup.
 async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMode> {
     crate::session::require_known_profile(profile)?;
-    if !args.core_only
-        && crate::cli::graft::web_disabled(&crate::session::config::Config::load_or_warn())
-    {
+    if !args.core_only && web_disabled(&crate::session::config::Config::load_or_warn()) {
         bail!(
             "Web serving is disabled; run `aoe plugin enable aoe.web` before starting a TCP daemon"
         );
@@ -1685,6 +1681,48 @@ async fn fetch_cityhall_bundle(url: &str, token: &str) -> Result<String> {
         .into());
     }
     Ok(daemon::decode_text(response).await?)
+}
+
+/// Whether global configuration disables the registered Web plugin.
+fn web_disabled(config: &crate::session::Config) -> bool {
+    config
+        .plugins
+        .get("aoe.web")
+        .is_some_and(|plugin| !plugin.enabled)
+        && crate::plugin::registry().get("aoe.web").is_some()
+}
+
+/// Reject a fresh Web start without loading plugin config for other commands.
+pub fn serve_start_blocked(cli: &crate::cli::Cli) -> bool {
+    requests_web_start(cli) && web_disabled(&crate::session::Config::load_or_warn())
+}
+
+fn requests_web_start(cli: &crate::cli::Cli) -> bool {
+    let Some(crate::cli::Commands::Serve(args)) = &cli.command else {
+        return false;
+    };
+    !(args.core_only || args.stop || args.status || args.restart || args.rollback)
+}
+
+#[cfg(test)]
+#[test]
+fn web_start_guard_skips_core_and_lifecycle_commands() {
+    use clap::Parser;
+    let parse = |args: &[&str]| crate::cli::Cli::try_parse_from(args).unwrap();
+    assert!(requests_web_start(&parse(&["aoe", "serve"])));
+    for flag in [
+        "--core-only",
+        "--stop",
+        "--status",
+        "--restart",
+        "--rollback",
+    ] {
+        assert!(
+            !requests_web_start(&parse(&["aoe", "serve", flag])),
+            "{flag}"
+        );
+    }
+    assert!(!requests_web_start(&parse(&["aoe", "agents"])));
 }
 
 #[derive(Debug, thiserror::Error)]

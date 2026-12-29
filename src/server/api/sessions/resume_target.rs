@@ -709,6 +709,19 @@ mod session_mutation_tests {
                 Ok(())
             })
             .unwrap();
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "claude",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let _takeover = super::super::tests::claude_takeover();
+        let before = std::fs::read(storage.sessions_path()).unwrap();
+        let error = set_session_id_for_test(profile, &id, SID_A, None)
+            .await
+            .unwrap_err();
+        assert!(error.is::<super::ResumeRefused>(), "{error:#}");
+        assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
+
         let args = || SetSessionIdArgs {
             identifier: id.clone(),
             session_id: String::new(),

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::daemon::{ApiErrorCode, StopTerminalBody, StopTerminalOutcome};
+use crate::server::unused::{still_unused, ArchivedBy};
 
 pub async fn update_session_pin(
     State(state): State<Arc<AppState>>,
@@ -600,10 +601,19 @@ pub async fn update_session_archive(
     if state.read_only {
         return crate::server::api::read_only_response();
     }
-    let Json(body) = match body {
-        Ok(body) => body,
-        Err(rejection) => return rejection.into_response(),
-    };
+    match body {
+        Ok(Json(body)) => set_archived(state, id, body, None).await,
+        Err(rejection) => rejection.into_response(),
+    }
+}
+
+/// With `if_unused`, a Session in use after all counts as not found.
+pub(super) async fn set_archived(
+    state: Arc<AppState>,
+    id: String,
+    body: UpdateArchiveBody,
+    if_unused: Option<ArchivedBy>,
+) -> axum::response::Response {
     let namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -637,7 +647,11 @@ pub async fn update_session_archive(
         let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&worker_id)?;
         tracing::info!(target: "session.lifecycle", session = %worker_id, elapsed = ?started.elapsed(), "archive locks acquired");
         let mut candidate = None;
-        let reserved = store.update(|rows, _| {
+        let reserved = store.update(|rows, groups| {
+            if let Some(by) = if_unused {
+                let unused = still_unused(&worker_state, &worker_id, by, rows, groups)?;
+                anyhow::ensure!(unused, LifecycleTargetError::Missing);
+            }
             let row = rows.iter_mut().find(|row| row.id == worker_id)
                 .ok_or(LifecycleTargetError::Missing)?;
             if worker_state.cityhall_mode && !row.is_structured() {
@@ -701,6 +715,8 @@ pub async fn update_session_archive(
         let Some((generation, mut instance)) = reserved else {
             return Ok(());
         };
+        // Here too, since a later step can fail.
+        crate::server::push::clear_session_pushes(&worker_state, &worker_id);
         let mut release = ArchiveReservationRelease {
             native: Some(native), id: worker_id.clone(), generation: Some(generation),
         };
@@ -771,12 +787,7 @@ pub async fn update_session_archive(
     }
     if archived {
         tracing::info!(target: "session.lifecycle", session = %id, kill_pane, "session archived");
-        let state = state.clone();
-        let id = id.clone();
-        let work = state.runtime.work.clone();
-        work.spawn("server.push_clear_session", async move {
-            crate::server::push::fire_clear_push(state, &format!("session-{}", id), &id).await;
-        });
+        crate::server::push::clear_session_pushes(&state, &id);
     } else {
         tracing::info!(target: "session.lifecycle", session = %id, kill_pane, "session unarchived");
     }
@@ -930,6 +941,8 @@ pub async fn trash_session(
         let Some((mut instance, retrying)) = instance else {
             return Ok((crate::session::trash::RelocateOutcome::Skipped, None));
         };
+        // Here too, since a later step can fail.
+        crate::server::push::clear_session_pushes(&worker_state, &worker_id);
         instance.source_profile = profile;
         instance.file_watch = Some(worker_state.file_watch.clone());
         let generation = instance.lifecycle_generation;
@@ -1039,6 +1052,7 @@ pub async fn trash_session(
     }).await.map_err(anyhow::Error::from).and_then(|result| result);
     if result.is_ok() {
         tracing::info!(target: "session.trash", session = %id, "session trashed");
+        crate::server::push::clear_session_pushes(&state, &id);
     }
     let relocation = match result {
         Ok((_, Some(reason))) => {
@@ -3969,6 +3983,8 @@ struct StructuredRestartLaunch {
     /// A limit rejecting this launch is the target account's: it comes back on the error and
     /// parks nothing.
     defers_rate_limit: bool,
+    /// A restart the user asked for may begin a new conversation.
+    user_requested: bool,
 }
 
 /// Without auto-resume a terminal launch starts a fresh conversation and still reports success,
@@ -4037,6 +4053,7 @@ async fn finish_structured_restart(
             admission,
             reason: _,
             defers_rate_limit,
+            user_requested,
         } = launch;
         // Read before the spawn: the new worker's session assignment retires the park.
         let resumes_rate_limit = if account_swap {
@@ -4157,6 +4174,7 @@ async fn finish_structured_restart(
             generation,
             namespace: Some(state.profile_namespace.clone()),
         });
+        request.minted_host_env = Some(started.minted_host_env());
         if defers_rate_limit {
             reservation.lease().defer_rate_limit_rejection();
         }
@@ -4164,6 +4182,9 @@ async fn finish_structured_restart(
         drop(guard);
         drop(submission);
         drop(namespace);
+        if user_requested {
+            crate::acp::mcp_stamp::McpStamp::release_reload(id);
+        }
         let spawned = state
             .acp_supervisor
             .spawn_inner(request, reservation)
@@ -5648,6 +5669,7 @@ async fn prepare_agent_session_inner(
                     admission: carry.3,
                     reason,
                     defers_rate_limit: failover_claim.is_some(),
+                    user_requested: matches!(restart_origin, RestartOrigin::Explicit),
                 },
             )
             .await;

@@ -342,7 +342,9 @@ impl Instance {
     }
 
     pub fn unarchive(&mut self) {
-        self.archived_at = None;
+        if self.archived_at.take().is_some() {
+            self.restart_unused_count();
+        }
         self.idle_dormant_since = None;
     }
 
@@ -412,7 +414,9 @@ impl Instance {
     /// Restore a trashed session back to its prior bucket (active or
     /// archived, depending on the preserved sibling flags). Idempotent.
     pub fn untrash(&mut self) {
-        self.trashed_at = None;
+        if self.trashed_at.take().is_some() {
+            self.restart_unused_count();
+        }
         self.failed_purge = None;
         self.trash_lifecycle_id = None;
     }
@@ -502,7 +506,9 @@ impl Instance {
     }
 
     pub fn unsnooze(&mut self) {
-        self.snoozed_until = None;
+        if self.snoozed_until.take().is_some() {
+            self.restart_unused_count();
+        }
     }
 
     /// Mark a managed session ignored: it stays live and present, but drops
@@ -627,6 +633,7 @@ impl Instance {
         self.ignored_at = None;
         self.snoozed_until = None;
         self.hidden_at = None;
+        self.restart_unused_count();
     }
 
     pub fn unpin(&mut self) {
@@ -682,6 +689,24 @@ impl Instance {
     /// while `Starting` is bounded by the ~3s `last_start_time` guard in
     /// `update_status_with_metadata_inner` and then re-resolves.
     pub fn has_recent_activity(&self, window: std::time::Duration) -> bool {
+        // Only a bundled fallback without a pane detector (such as OMP) borrows
+        // shown_status for activity; other agents keep their stored status.
+        let is_fallback = crate::tmux::is_bundled_fallback_without_pane_detector(
+            &crate::tmux::status_rules::detection_tool(
+                &self.source_profile,
+                &self.tool,
+                &self.detect_as,
+            ),
+        );
+        let shown = if is_fallback {
+            self.shown_status()
+        } else {
+            self.status
+        };
+        if shown != self.status {
+            // A live session AoE cannot read is never idle.
+            return true;
+        }
         matches!(
             self.status,
             Status::Running | Status::Waiting | Status::Starting | Status::Creating

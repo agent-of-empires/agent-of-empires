@@ -200,6 +200,10 @@ impl NativeRuntime {
         self.tmux_socket.as_deref()
     }
 
+    pub(in crate::server) fn epoch(&self) -> &str {
+        &self.epoch
+    }
+
     pub(crate) async fn purge_namespace_lease(
         &self,
         namespace: &Arc<tokio::sync::RwLock<()>>,
@@ -570,6 +574,7 @@ impl NativeRuntime {
             cli_no_sandbox: true,
             cli_terminal_stop: true,
             cli_terminal_start: true,
+            cli_terminal_attach: true,
             cli_terminal_restart_all: true,
             cli_orphan_session_cleanup: true,
             cli_session_import_per_target: true,

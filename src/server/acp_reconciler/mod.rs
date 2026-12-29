@@ -1,6 +1,7 @@
 //! Structured view worker reconciler: each 2s tick brings on-disk session state and the supervisor's worker pool into agreement.
 
 mod idle;
+mod mcp_reload;
 mod rate_limit;
 mod resume;
 #[cfg(test)]
@@ -22,6 +23,7 @@ use crate::acp::state::StartupCause;
 use crate::daemon::AcpWorkerState;
 use crate::session::Instance;
 
+pub(crate) use idle::holds_worker;
 pub(crate) use rate_limit::MAX_SCHEDULED_WAKE_FAILURES;
 pub(crate) use rate_limit::{
     discard_restart_continuation, install_rate_limit_continuation, prepare_restart_continuation,
@@ -173,6 +175,8 @@ pub struct ReapCadence {
     pub idle: Option<Instant>,
     pub rate_limit: Option<Instant>,
     pub terminal_repair: Option<Instant>,
+    pub plugin_revision: Option<u64>,
+    pub mcp_pass_running: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn due(last: &mut Option<Instant>, interval: Duration) -> bool {
@@ -283,6 +287,11 @@ pub async fn reconcile_acp_workers(
 
     // Before the reaper, so this tick's reaper tears down the drained handle.
     resume::respawn_drained_stale_workers(state).await;
+    mcp_reload::start_pass(
+        state,
+        &mut cadence.plugin_revision,
+        &cadence.mcp_pass_running,
+    );
 
     // Retire stopped workers and re-arm sessions with pending restart markers.
     let mut restart_requested = HashSet::new();
@@ -400,6 +409,14 @@ pub async fn reconcile_acp_workers(
     let login = &state.session_service.sandbox_login;
     for id in release_logged_in(state, login.held_ids()).await {
         login.release(&id);
+        let seq = crate::time::Timestamp::now().as_millis();
+        let (push_state, held_id) = (Arc::clone(state), id.clone());
+        state
+            .runtime
+            .work
+            .spawn("server.push_clear_login", async move {
+                crate::server::push::clear_sandbox_login_push(&push_state, &held_id, seq).await;
+            });
         forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
         // A turn kept for the login waits on this resume; a rate-limit park must not strand it.
         if with_queued_prompts.contains(&id) {

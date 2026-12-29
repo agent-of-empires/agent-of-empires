@@ -250,11 +250,11 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
                 ..page("hooks", "Hooks")
             },
             SettingsPage {
-                blurb: Some("When idle Sessions stop, keeping the computer awake, and keeping Sessions running on Linux."),
+                blurb: Some("When idle Sessions stop, what happens to unused ones, keeping the computer awake, and keeping Sessions running on Linux."),
                 intro: Some(
-                    "When Idle Sessions stop, and whether the computer stays awake while they work.",
+                    "When Idle Sessions stop, what happens to unused ones, and whether the computer stays awake while they work.",
                 ),
-                keywords: &["idle", "sleep", "awake", "auto-stop"],
+                keywords: &["idle", "sleep", "awake", "auto-stop", "unused", "archive"],
                 replaces: &["systemd"],
                 linux_only_sections: &["systemd"],
                 sections: &["systemd"],

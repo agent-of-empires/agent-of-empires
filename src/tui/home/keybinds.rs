@@ -129,7 +129,7 @@ pub fn from_config(config: &crate::session::Config) -> (Keymap, Vec<EntryWarning
 
 /// Bare keys the home view's navigation arms handle after the registry, which an
 /// override would take from them, and the Ctrl chords handled before the registry runs.
-fn navigation_owner(c: &Chord) -> Option<&'static str> {
+pub(super) fn navigation_owner(c: &Chord) -> Option<&'static str> {
     if c.ctrl && !c.alt {
         match c.code {
             KeyCode::Char('c') => return Some("quit"),

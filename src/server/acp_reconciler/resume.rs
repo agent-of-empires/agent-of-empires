@@ -263,6 +263,8 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                         if !worker_registry::is_build_current(&record) {
                             state.acp_supervisor.mark_build_respawn_pending(&id);
                         }
+                        // Its MCP set may have changed while no daemon was watching.
+                        state.acp_supervisor.note_mcp_changed();
                         tracing::info!(
                             target: "acp.supervisor",
                             session = %id,
@@ -662,6 +664,7 @@ async fn build_spawn_request(
         claude_store_pin,
         proxy: None,
         account,
+        minted_host_env: None,
     })
 }
 
@@ -778,32 +781,7 @@ pub(crate) async fn trigger_resume_observing(
 /// Mark adopted, build-stale workers for respawn before retiring them once their turn drains.
 pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
     for id in state.acp_supervisor.respawn_pending_ids() {
-        let row = {
-            let instances = state.instances.read().await;
-            instances
-                .iter()
-                .find(|row| row.id == id)
-                .map(|row| (row.terminal_handoff.is_some(), row.is_sandboxed()))
-        };
-        if row.is_some_and(|(handing_off, _)| handing_off) {
-            continue;
-        }
-        // A failed probe counts as busy so a live turn is never killed.
-        let busy = query_flushed(
-            &state.acp_supervisor,
-            &state.acp_event_store,
-            &id,
-            "draining stale worker live work",
-            |s, id| s.holds_live_work(id),
-        )
-        .await
-        .flatten()
-        .unwrap_or(true);
-        // Checked after the probe's wait: `sandbox.required` would refuse the replacement.
-        let refused = row.is_some_and(|(_, sandboxed)| {
-            crate::session::config::enforce_sandbox(sandboxed).is_err()
-        });
-        if busy || refused {
+        if !respawnable_now(state, &id).await {
             continue;
         }
         // A worker started since the mark already runs this build.
@@ -836,6 +814,36 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
         }
         state.acp_supervisor.clear_respawn_pending(&id);
     }
+}
+
+/// Idle, not handed to a terminal, and allowed a replacement launch. A failed probe counts as
+/// busy so a live turn is never killed.
+pub(super) async fn respawnable_now(state: &Arc<AppState>, id: &str) -> bool {
+    let row = {
+        let instances = state.instances.read().await;
+        instances
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| (row.terminal_handoff.is_some(), row.is_sandboxed()))
+    };
+    if row.is_some_and(|(handing_off, _)| handing_off) {
+        return false;
+    }
+    let busy = query_flushed(
+        &state.acp_supervisor,
+        &state.acp_event_store,
+        id,
+        "draining stale worker live work",
+        |s, id| s.holds_live_work(id),
+    )
+    .await
+    .flatten()
+    .unwrap_or(true);
+    // Checked after the probe's wait: `sandbox.required` would refuse the replacement.
+    !busy
+        && !row.is_some_and(|(_, sandboxed)| {
+            crate::session::config::enforce_sandbox(sandboxed).is_err()
+        })
 }
 
 #[cfg(test)]

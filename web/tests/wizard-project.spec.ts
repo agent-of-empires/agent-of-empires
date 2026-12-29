@@ -94,6 +94,7 @@ test.describe("project new session", () => {
       settings: { session: { default_tool: "vibe" } },
       project: false,
     });
+    await page.getByTestId("sidebar-projects-toggle").click();
     await page.getByRole("button", { name: "New session in example" }).click();
     await expect(wizard(page).getByTestId("wizard-agent-row")).toContainText("vibe");
   });
@@ -106,6 +107,7 @@ test.describe("project new session", () => {
       settings: { session: { yolo_mode_default: true }, sandbox: { enabled_by_default: true } },
       project: false,
     });
+    await page.getByTestId("sidebar-projects-toggle").click();
     await page.getByRole("button", { name: "New session in example" }).click();
     await showMoreOptions(page);
     for (const label of ["Run in a safe container", "Yolo mode"]) {

@@ -12,8 +12,8 @@ const MIN_SEARCH_CHARS: usize = 2;
 /// Cap on query length so a pathological input can't build a huge LIKE pattern.
 const MAX_SEARCH_CHARS: usize = 128;
 const MAX_SEARCH_RESULTS: usize = 20;
-/// Rows the LIKE prefilter may scan, so a no-match query cannot walk a huge table.
-const SEARCH_ROW_SCAN_CAP: usize = 2000;
+/// Newest LIKE matches loaded and decoded per search.
+const MAX_SEARCH_CANDIDATES: usize = 2000;
 const SNIPPET_RADIUS_CHARS: usize = 60;
 
 /// One session's newest matching event plus how many of its events matched.
@@ -44,10 +44,15 @@ impl EventStore {
         let pattern = format!("%{}%", escape_like(&needle));
 
         let conn = self.read_conn();
+        // Sort row ids first: sorting every match with its JSON is slow for a common word.
         let mut stmt = match conn.prepare(
             "SELECT session_id, seq, event_json FROM acp_events
-             WHERE event_json LIKE ?1 ESCAPE '\\'
-             ORDER BY created_at DESC LIMIT ?2",
+             WHERE rowid IN (
+                 SELECT rowid FROM acp_events
+                 WHERE event_json LIKE ?1 ESCAPE '\\'
+                 ORDER BY created_at DESC LIMIT ?2
+             )
+             ORDER BY created_at DESC",
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -55,7 +60,7 @@ impl EventStore {
                 return Vec::new();
             }
         };
-        let rows = match stmt.query_map(params![pattern, SEARCH_ROW_SCAN_CAP as i64], |row| {
+        let rows = match stmt.query_map(params![pattern, MAX_SEARCH_CANDIDATES as i64], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
@@ -192,6 +197,11 @@ mod tests {
             ],
         );
 
+        store
+            .conn()
+            .execute("UPDATE acp_events SET created_at = seq", [])
+            .unwrap();
+
         let hits = store.search_content("reconciler", 10);
         assert!(ids(&hits).contains(&"s1") && ids(&hits).contains(&"s3"));
         assert!(!ids(&hits).contains(&"s2"));
@@ -204,6 +214,7 @@ mod tests {
         let quick = store.search_content("QUICK", 10);
         assert_eq!(ids(&quick), ["s4"], "case-insensitive, one hit per session");
         assert_eq!(quick[0].match_count, 2);
+        assert_eq!(quick[0].seq, 2, "the newest match is the one shown");
 
         // The limit caps distinct sessions, not raw rows.
         record_from(
