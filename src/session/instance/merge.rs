@@ -352,22 +352,32 @@ impl Instance {
         if !matches!(self.resume_intent, ResumeIntent::Fork { .. }) {
             // Before the outgoing park, so the row's own ids win over the link's.
             self.park_agent_switch_link();
+            let agent_name = self.agent_name.take().filter(|name| *name != self.tool);
             let outgoing = PriorToolSession {
                 agent_session_id: self.agent_session_id.take(),
                 agent_session_binding: self.agent_session_binding.take(),
                 pi_session_path: self.pi_session_path.take(),
                 acp_session_id: self.acp_session_id.take(),
-                agent_name: self.agent_name.take().filter(|name| *name != self.tool),
-                terminal_rebind_pending: self.terminal_rebind_pending,
+                // A flag without its owner leaves the Terminal handoff stuck.
+                terminal_rebind_pending: self.terminal_rebind_pending && agent_name.is_some(),
+                agent_name,
             };
             if !outgoing.is_empty() {
                 self.prior_tool_session_ids
                     .insert(self.tool.clone(), outgoing);
             }
-            let restored = self
+            // A Terminal launch can't run another agent's ids, so they stay parked.
+            let owned = self
                 .prior_tool_session_ids
-                .remove(new_tool)
-                .unwrap_or_default();
+                .get(new_tool)
+                .is_some_and(|parked| parked.agent_name.is_some());
+            let restored = if owned && !self.is_structured() {
+                PriorToolSession::default()
+            } else {
+                self.prior_tool_session_ids
+                    .remove(new_tool)
+                    .unwrap_or_default()
+            };
             self.set_agent_conversation(
                 restored.agent_session_id,
                 restored.agent_session_binding,
@@ -457,13 +467,14 @@ impl Instance {
         {
             return;
         }
+        let agent_name = link.agent_name.filter(|name| *name != self.tool);
         let parked = PriorToolSession {
             agent_session_id: link.agent_session_id,
             agent_session_binding: link.agent_session_binding,
             pi_session_path: link.pi_session_path,
             acp_session_id: link.acp_session_id,
-            agent_name: link.agent_name.filter(|name| *name != self.tool),
-            terminal_rebind_pending: link.terminal_rebind_pending,
+            terminal_rebind_pending: link.terminal_rebind_pending && agent_name.is_some(),
+            agent_name,
         };
         self.prior_tool_session_ids
             .insert(self.tool.clone(), parked);
@@ -1286,6 +1297,7 @@ mod tests {
         inst.acp_effort = Some("high".to_string());
         inst.agent_model = Some("claude-opus-4-7".to_string());
         inst.agent_name = Some("claude-code".to_string());
+        inst.view = View::Structured;
         inst.acp_mode_id = Some("plan".to_string());
         inst.agent_switch_undo = Some(Default::default());
         inst.unwritten_pin = Some(super::UnwrittenPin {
@@ -1348,6 +1360,7 @@ mod tests {
         ] {
             let case = format!("switch_link={switch_link} owner={owner}");
             let mut inst = tool_instance("claude", "/home/user/project");
+            inst.view = View::Structured;
             let stale = PriorToolSession {
                 acp_session_id: Some("stale".into()),
                 ..Default::default()
@@ -1378,6 +1391,16 @@ mod tests {
                 "{case}"
             );
             assert_eq!(inst.terminal_rebind_pending, pending, "{case}");
+
+            inst.swap_tool("pi");
+            inst.view = View::Terminal;
+            inst.swap_tool("claude");
+            assert_eq!(
+                (&inst.agent_name, &inst.acp_session_id),
+                (&None, &None),
+                "{case}"
+            );
+            assert!(inst.prior_tool_session_ids.contains_key("claude"), "{case}");
         }
     }
 
