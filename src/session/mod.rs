@@ -56,6 +56,7 @@ pub mod test_support;
 #[cfg(test)]
 pub(crate) use instance::persisted_sample::instance as persisted_instance_sample;
 pub mod trash;
+pub mod unused;
 pub mod worktree_edit;
 pub mod worktree_reconcile;
 
@@ -1056,7 +1057,7 @@ fn probe<T, E: std::fmt::Display>(
             ignored_keys: ignored(&cfg),
         },
         Err(e) => ConfigProbe {
-            load_err: Some(e.to_string()),
+            load_err: Some(format!("{e:#}").trim_end().to_string()),
             ignored_keys: Vec::new(),
         },
     }

@@ -162,6 +162,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(super::orphan_session_cleanup::apply_orphan_session_plan).layer(read_only.clone()),
         )
         .route(
+            "/api/sessions/archive-unused",
+            post(api::archive_unused_sessions).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/empty-trash",
             post(api::empty_trash).layer(read_only.clone()),
         )

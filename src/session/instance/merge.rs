@@ -89,6 +89,7 @@ impl Instance {
         self.before_start_minted_for_launch = prior.before_start_minted_for_launch;
         self.pi_extension_launched = prior.pi_extension_launched;
         self.identity_publisher_launched = prior.identity_publisher_launched;
+        self.checked_hook_root = prior.checked_hook_root;
         self.file_watch = self.file_watch.take().or(prior.file_watch);
         if let (Some(fresh), Some(previous)) = (self.sandbox_info.as_mut(), prior.sandbox_info) {
             fresh.before_start_env = previous.before_start_env;
@@ -577,6 +578,9 @@ impl Instance {
         }
         if pre.snoozed_until != post.snoozed_until {
             self.snoozed_until = post.snoozed_until;
+        }
+        if pre.unused_reset_at != post.unused_reset_at {
+            self.unused_reset_at = post.unused_reset_at;
         }
         if pre.pinned_at != post.pinned_at {
             self.pinned_at = post.pinned_at;

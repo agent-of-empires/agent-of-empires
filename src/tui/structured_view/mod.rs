@@ -3,7 +3,7 @@
 //! Consumes the same daemon HTTP / WebSocket surface as the web frontend; the
 //! per-frame reducer mirrors the activity semantics of `web/src/hooks/useAcp.ts`.
 
-mod dashboard_href;
+pub(crate) mod dashboard_href;
 pub mod embedded;
 pub mod input;
 pub mod mention;
@@ -378,6 +378,7 @@ pub async fn run_for_endpoint(
         mut plugin_rx,
         mut session_info_rx,
     } = setup_view(endpoint, session_id).await?;
+    state.set_opened(true);
 
     let mut toast_deadline: Option<Instant> = None;
     if let Some(text) = startup_toast {
@@ -631,6 +632,15 @@ fn apply_reconnect(
     match result {
         Ok(handle) => {
             state.ws = Some(handle);
+            // A new stream counts as a preview.
+            let opened = state.opened;
+            let missed = std::mem::take(&mut state.opened_offline);
+            if opened || missed {
+                state.set_opened(true);
+            }
+            if missed && !opened {
+                state.set_opened(false);
+            }
             // A prompt sent while disconnected may have no turn edge left to
             // release its lock.
             state.in_flight = false;
@@ -2463,7 +2473,7 @@ async fn load_newest_turn(state: &mut StructuredViewState) -> Option<String> {
     let error = load_tail_rows(state).await;
     let older = async {
         for _ in 0..5 {
-            let has_prompt = state.transcript.rows().iter().any(render::is_prompt);
+            let has_prompt = state.transcript.rows().iter().any(render::is_sent_prompt);
             if has_prompt
                 || !state.transcript.has_more_older
                 || load_older_page(state).await.is_err()
@@ -3735,13 +3745,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_long_answer_opens_with_its_prompt() {
+        use crate::acp::state::test_support;
         let event = |seq| match seq {
-            500 => crate::acp::state::test_support::prompt("Fix the build"),
+            301 => test_support::prompt("Fix the build"),
+            1301 => test_support::prompt("Not sent"),
+            1302 => test_support::handoff_failed(1301),
             _ => chunk_event(seq),
         };
         let (mut state, queries, server) = history_server_of(2300, event).await;
         assert_eq!(load_newest_turn(&mut state).await, None);
-        assert!(state.transcript.rows().iter().any(render::is_prompt));
+        assert!(state.transcript.rows().iter().any(render::is_sent_prompt));
         assert_eq!(queries.lock().unwrap().len(), 2, "no page more than needed");
         server.abort();
     }
@@ -3813,6 +3826,7 @@ mod tests {
         }
         let log = [prompt.clone(), failed, prompt];
         let served = log.clone();
+        let (heard_tx, mut heard) = tokio::sync::mpsc::unbounded_channel();
         let app = axum::Router::new().route(
             "/sessions/{id}/acp/ws",
             axum::routing::get(move |RawQuery(query): RawQuery, ws: WebSocketUpgrade| {
@@ -3840,12 +3854,15 @@ mod tests {
                     "base_seq": since,
                     "has_more_history": false,
                 });
+                let heard_tx = heard_tx.clone();
                 async move {
                     ws.on_upgrade(move |mut socket| async move {
                         for frame in [hello, snapshot] {
                             let _ = socket.send(Message::Text(frame.to_string().into())).await;
                         }
-                        let _ = socket.recv().await;
+                        while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                            let _ = heard_tx.send(text.contains("true"));
+                        }
                     })
                 }
             }),
@@ -3877,6 +3894,8 @@ mod tests {
         apply_ws_message(&mut state, &mut None, control).await;
         apply_ws_message(&mut state, &mut None, Err(WsError::Transport)).await;
         assert!(state.ws.is_none(), "the drop waited for the reconnect");
+        state.set_opened(true);
+        state.set_opened(false);
         state.in_flight = true;
         state.file_index = FileIndex::Failed("connection refused".into());
         let mut view = EmbeddedView::over(state);
@@ -3893,6 +3912,9 @@ mod tests {
         assert_eq!(row_ids(state), ["p1"]);
         assert_eq!(state.transcript.rows()[0].prompt_seq, Some(3));
         assert_eq!(state.transcript.rows()[0].handoff_failure, None);
+        let told = async { [heard.recv().await, heard.recv().await] };
+        let told = tokio::time::timeout(Duration::from_secs(5), told).await;
+        assert_eq!(told, Ok([Some(true), Some(false)]), "the visit meanwhile");
         server.abort();
     }
 

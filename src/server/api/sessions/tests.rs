@@ -5130,7 +5130,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
 }
 
 /// Installs a plugin that takes over `claude` and declares no store of its own.
-fn claude_takeover() -> crate::plugin::TestRegistryGuard {
+pub(super) fn claude_takeover() -> crate::plugin::TestRegistryGuard {
     let manifest = "id = \"aoe.takeover\"\nname = \"Takeover\"\nversion = \"1.0.0\"\n\
          api_version = 68\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude\"\n\
          [agent_integrations.launch]\n";
