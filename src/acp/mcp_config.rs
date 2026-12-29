@@ -247,14 +247,19 @@ fn mentions_credential_namespace(transport: &ProjectMcpTransport) -> bool {
     }
 }
 
-/// Whether any env or header value of `server` mentions `needle`.
-pub fn mentions(server: &McpServer, needle: &str) -> bool {
-    match server {
-        McpServer::Stdio(s) => s.env.iter().any(|e| e.value.contains(needle)),
-        McpServer::Http(s) => s.headers.iter().any(|h| h.value.contains(needle)),
-        McpServer::Sse(s) => s.headers.iter().any(|h| h.value.contains(needle)),
-        _ => false,
-    }
+/// Whether any env or header value of `server` carries `refs`' reference to `name`.
+pub fn references(
+    server: &McpServer,
+    refs: crate::acp::mcp_rewrite::McpEnvRefs,
+    name: &str,
+) -> bool {
+    let values: Vec<&str> = match server {
+        McpServer::Stdio(s) => s.env.iter().map(|e| e.value.as_str()).collect(),
+        McpServer::Http(s) => s.headers.iter().map(|h| h.value.as_str()).collect(),
+        McpServer::Sse(s) => s.headers.iter().map(|h| h.value.as_str()).collect(),
+        _ => Vec::new(),
+    };
+    values.iter().any(|value| refs.references(value, name))
 }
 
 fn to_env(env: BTreeMap<String, String>) -> Vec<EnvVariable> {

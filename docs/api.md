@@ -107,14 +107,16 @@ daemon-wide bearer keeps working unchanged. A session credential has the same
 authority as the daemon-wide bearer on `/mcp`: `list_sessions` is not scoped to the
 caller, so one session can list every session.
 
-With `[mcp] enabled`, every Session AoE launches under an agent that expands
-`${VAR}` in MCP entries (Claude Code, `claude` and `claude-code`) gets an `aoe`
-entry pointing at `/mcp`, unless a server already holds that key. It carries a
-second credential, derived from the same secret but distinct from the one above:
+With `[mcp] enabled`, every Session AoE launches under an agent that takes a
+credential by reference in MCP entries (Claude Code, `claude` and `claude-code`,
+and OMP, `omp`) gets an `aoe` entry pointing at `/mcp`, unless a server already
+holds that key. It carries a second credential, derived from the same secret but
+distinct from the one above:
 `hex(HMAC-SHA256(secret, "aoe-scoped-mcp-v1" ‖ len(session_id) ‖ session_id))`,
-sent with `X-AoE-Session`, by reference (`Authorization: Bearer ${AOE_PLUGIN_MCP_CRED_<id>}`),
-so the value lives in the agent's environment and not on its command line. Like
-the one above it works only while the session is neither archived nor trashed.
+sent with `X-AoE-Session`, by reference (`Authorization: Bearer ${AOE_PLUGIN_MCP_CRED_<id>}`
+for Claude Code, the bare `AOE_PLUGIN_MCP_CRED_<id>` for OMP), so the value lives in
+the agent's environment and not on its command line. Like the one above it works
+only while the session is neither archived nor trashed.
 Unlike it, this one passes the passphrase login, from any source, on exactly
 `/mcp`, so a Session works under `--auth=passphrase` and `--behind-proxy`. Anyone
 holding the value can use it that way, including through a tunnel, which is why

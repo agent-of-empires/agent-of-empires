@@ -555,7 +555,9 @@ fn rows_for(scope: &ToggleScope, listings: &[PluginListing]) -> Vec<ToggleRow> {
     }
 
     if !rows.contains_key(aoe_key)
-        && crate::acp::agent_profiles::resolve(&scope.agent).expands_mcp_env_refs
+        && crate::acp::agent_profiles::resolve(&scope.agent)
+            .mcp_env_refs
+            .is_some()
     {
         let mut r = row(aoe_key, ToggleRowKind::Builtin);
         if !r.enabled {

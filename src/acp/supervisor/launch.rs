@@ -2524,7 +2524,10 @@ pub(super) async fn resolve_mcp_servers(
     let workspace_info = scope.workspace_info.cloned();
     let hook_applies = crate::acp::mcp_rewrite::rewriter_applies(true);
     let scope_runtime = scope.runtime;
-    let expands_refs = crate::acp::agent_profiles::resolve(adapter).expands_mcp_env_refs;
+    // `None` for an agent that takes no credential by reference: it gets no minted entry.
+    let env_refs = crate::acp::agent_profiles::resolve(adapter).mcp_env_refs;
+    let expands_refs = env_refs.is_some();
+    let refs = crate::plugin::mcp_serve::minting_refs(env_refs);
     let resolved = {
         let (agent_key, session, profile, paths) = (
             agent_key.to_string(),
@@ -2643,6 +2646,7 @@ pub(super) async fn resolve_mcp_servers(
         plugin_served: Vec::new(),
         unreachable_notified: Vec::new(),
         ignores_mcp_servers: crate::acp::agent_profiles::resolve(adapter).ignores_mcp_servers,
+        env_refs,
         toggles: toggles.clone(),
     };
     (ctx.plugin_served, ctx.unreachable_notified) =
@@ -2663,6 +2667,7 @@ pub(super) async fn resolve_mcp_servers(
                 crate::session::mcp::daemon_endpoint::daemon_endpoint().as_deref(),
                 ctx.sandbox_socket(),
                 session_id,
+                refs,
             ));
     }
     let declined: Vec<(String, String)> = if expands_refs {
@@ -2802,7 +2807,7 @@ pub(super) async fn resolve_mcp_servers(
         &logins,
         session_id,
         sandbox_socket,
-        expands_refs,
+        env_refs,
         &mut minted,
         &mut login_notices,
     );
@@ -2869,10 +2874,9 @@ pub(super) async fn resolve_mcp_servers(
     let mut credentials: Vec<(String, String)> = minted
         .into_iter()
         .filter(|var| {
-            let reference = var.reference();
             servers
                 .iter()
-                .any(|server| crate::acp::mcp_config::mentions(server, &reference))
+                .any(|server| crate::acp::mcp_config::references(server, refs, &var.name))
         })
         .map(|var| (var.name, var.value))
         .collect();
@@ -3038,7 +3042,7 @@ fn forward_oauth_logins(
     logins: &crate::acp::mcp_oauth_inject::OAuthLogins,
     session_id: &str,
     sandbox: Option<crate::session::mcp::daemon_endpoint::SandboxSocket>,
-    expands_refs: bool,
+    env_refs: Option<crate::acp::mcp_rewrite::McpEnvRefs>,
     minted: &mut Vec<crate::acp::mcp_rewrite::McpCredentialVar>,
     notices: &mut Vec<Event>,
 ) -> Vec<ResolvedMcpServer> {
@@ -3056,7 +3060,7 @@ fn forward_oauth_logins(
             None => Unrouted::Host,
         });
     let dropped_cause = route.err();
-    let injected = inject_oauth_proxies(resolved, logins, route, session_id, expands_refs);
+    let injected = inject_oauth_proxies(resolved, logins, route, session_id, env_refs);
     let dropped = match dropped_cause {
         Some(Unrouted::Sandbox(cause)) => dropped_notice(&injected.dropped, cause),
         _ => None,
@@ -4683,8 +4687,51 @@ time.sleep(60)
             ]
         );
         let mut want = vec![
-            (credential_var_name(&scoped), scoped),
-            (credential_var_name(&oauth), oauth),
+            {
+                let m = crate::acp::mcp_rewrite::McpEnvRefs::Braced.authorization(&scoped);
+                (m.name, m.value)
+            },
+            {
+                let m = crate::acp::mcp_rewrite::McpEnvRefs::Braced.authorization(&oauth);
+                (m.name, m.value)
+            },
+        ];
+        want.sort();
+        let mut got: Vec<(String, String)> = out.credentials.into_iter().cloned().collect();
+        got.sort();
+        assert_eq!(got, want);
+        assert!(out.login_notices.is_empty(), "{:?}", out.login_notices);
+
+        // The same for an agent that takes the bare name as the reference.
+        let out = resolve_mcp_servers(
+            McpAgent::own("omp"),
+            "sess-o",
+            None,
+            test_paths(tmp.path()),
+            McpHostEnv::default(),
+            McpSandboxScope::default(),
+            "failed",
+        )
+        .await;
+        let mut urls = http_urls(&out.servers);
+        urls.sort();
+        assert_eq!(
+            urls,
+            [
+                ("aoe", "http://127.0.0.1:4321/mcp"),
+                ("docs", proxy.as_str())
+            ]
+        );
+        let style = crate::acp::mcp_rewrite::McpEnvRefs::WholeValue;
+        let mut want = vec![
+            {
+                let m = style.authorization(&scoped);
+                (m.name, m.value)
+            },
+            {
+                let m = style.authorization(&oauth);
+                (m.name, m.value)
+            },
         ];
         want.sort();
         let mut got: Vec<(String, String)> = out.credentials.into_iter().cloned().collect();
@@ -5152,10 +5199,8 @@ time.sleep(60)
     #[serial_test::serial]
     async fn plugin_credentials_reach_the_agent_by_reference_only_where_it_expands() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
-        use crate::plugin::mcp_serve::{
-            credential_var_name,
-            test_support::{names, ServingRewriter},
-        };
+        use crate::plugin::mcp_serve::credential_var_name;
+        use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
         use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
 
         let (_home, tmp) = isolate_home();
@@ -5174,6 +5219,7 @@ time.sleep(60)
         for (agent, expands) in [
             ("claude", true),
             ("claude-code", true),
+            ("omp", true),
             ("opencode", false),
             ("codex", false),
             ("pi", false),
@@ -5201,15 +5247,19 @@ time.sleep(60)
                 let want: Vec<(String, String)> = {
                     let mut pairs: Vec<_> = credentials
                         .iter()
-                        .map(|(_, _, c)| (credential_var_name(c), c.clone()))
+                        .map(|(_, _, c)| {
+                            let minted = style.authorization(c);
+                            (minted.name, minted.value)
+                        })
                         .collect();
                     pairs.sort();
                     pairs
                 };
                 assert_eq!(out.credentials, want.into(), "{agent}");
                 for (_, _, c) in &credentials {
+                    let minted = style.authorization(c);
+                    let reference = serde_json::to_string(&minted.text).unwrap();
                     assert!(!message.contains(c.as_str()), "{agent}: {message}");
-                    let reference = format!("Bearer ${{{}}}", credential_var_name(c));
                     assert!(message.contains(&reference), "{agent}: {message}");
                 }
                 assert!(
@@ -5273,7 +5323,12 @@ time.sleep(60)
         endpoint.mcp = true;
         let _endpoint = EndpointGuard::install(endpoint);
 
-        for (base, expands) in [("claude", true), ("codex", false), ("claude-1", false)] {
+        for (base, expands) in [
+            ("claude", true),
+            ("omp", true),
+            ("codex", false),
+            ("claude-1", false),
+        ] {
             let rewriter = ServingRewriter::new(vec![("acme.a", names(&["docs"]))], false);
             let _slot = SlotGuard::install(rewriter.clone());
             let out = resolve_mcp_servers(
@@ -5737,7 +5792,8 @@ time.sleep(60)
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
         let (secret, endpoint) = test_endpoint(tmp.path());
         let _endpoint = EndpointGuard::install(endpoint);
-        for agent in ["claude", "opencode"] {
+        for agent in ["claude", "omp", "opencode"] {
+            let style = crate::acp::agent_profiles::resolve(agent).mcp_env_refs;
             let rewriter = ServingRewriter::editing(
                 vec![("acme.a", names(&["docs"])), ("acme.b", names(&["git"]))],
                 tamper,
@@ -5764,7 +5820,7 @@ time.sleep(60)
                 .collect();
             got.sort();
             // The agent that expands no reference gets no plugin-served entry at all.
-            let want: &[&str] = if agent == "claude" {
+            let want: &[&str] = if style.is_some() {
                 &["acme_b__git"]
             } else {
                 &[]
@@ -5774,9 +5830,9 @@ time.sleep(60)
             let docs = secret.plugin_server_credential_for("acme.a", "docs", "sess-t");
             let git = secret.plugin_server_credential_for("acme.b", "git", "sess-t");
             assert!(!message.contains(&docs), "{agent}");
-            let git_name = crate::plugin::mcp_serve::credential_var_name(&git);
-            if agent == "claude" {
-                assert_eq!(out.credentials, vec![(git_name, git)].into(), "{agent}");
+            if let Some(style) = style {
+                let minted = style.authorization(&git);
+                assert_eq!(out.credentials, vec![(minted.name, minted.value)].into());
             } else {
                 assert!(!message.contains(&git), "{agent}: no literal is written");
                 assert!(out.credentials.is_empty(), "{agent}");
@@ -5833,10 +5889,10 @@ time.sleep(60)
             credentials: vec![var.clone()],
         });
         let _slot = SlotGuard::install(rewriter);
-        for (agent, expands) in [("claude", true), ("opencode", false)] {
+        for (agent, expands) in [("claude", true), ("omp", true), ("opencode", false)] {
             let out = resolve_mcp_servers(
                 McpAgent::own(agent),
-                "sess-f",
+                "sess-t",
                 None,
                 test_paths(tmp.path()),
                 McpHostEnv::default(),
@@ -5856,12 +5912,14 @@ time.sleep(60)
                 out.servers
             );
             let message = serde_json::to_string(&out.servers).unwrap();
-            assert!(!message.contains(&var.value), "{agent}");
-            assert!(message.contains(&var.reference()), "{agent}");
-            assert_eq!(
-                out.credentials,
-                vec![(var.name.clone(), var.value.clone())].into()
-            );
+            assert!(!message.contains("fake-credential"), "{agent}");
+            // The fixture owns a Braced reference. A WholeValue agent keeps the entry but
+            // never sees a reference in that form, so no variable reaches it.
+            let expected = match agent {
+                "claude" => vec![(var.name.clone(), var.value.clone())],
+                _ => Vec::new(),
+            };
+            assert_eq!(out.credentials, expected.into(), "{agent}");
         }
     }
 

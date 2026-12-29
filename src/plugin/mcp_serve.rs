@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::acp::mcp_rewrite::{
-    context_params, McpCredentialVar, McpRewriteContext, McpSandbox, PluginServed,
+    context_params, McpCredentialVar, McpEnvRefs, McpRewriteContext, McpSandbox, PluginServed,
 };
 use crate::plugin::worker_call::WorkerCall;
 use crate::plugin::worker_requests::{WorkerRef, WorkerRequestError};
@@ -329,6 +329,7 @@ pub async fn list_plugin_servers(
         plugin_served: Vec::new(),
         unreachable_notified: Vec::new(),
         ignores_mcp_servers: false,
+        env_refs: crate::acp::agent_profiles::resolve(agent).mcp_env_refs,
         toggles: toggles.clone(),
     };
     crate::acp::mcp_rewrite::listed_servers(&ctx).await
@@ -358,10 +359,11 @@ pub async fn session_plugin_entries(ctx: &McpRewriteContext) -> (Vec<PluginServe
         return (Vec::new(), Vec::new());
     }
     let served = crate::acp::mcp_rewrite::served_servers(ctx).await;
+    let refs = minting_refs(ctx.env_refs);
     let endpoint = crate::session::mcp::daemon_endpoint::daemon_endpoint();
     match plugin_route(endpoint.as_deref(), ctx.sandbox_socket()) {
         Ok((secret, route)) => (
-            plugin_entries(secret, route, &ctx.session_id, &served),
+            plugin_entries(secret, refs, route, &ctx.session_id, &served),
             Vec::new(),
         ),
         Err(cause) => {
@@ -375,10 +377,17 @@ pub async fn session_plugin_entries(ctx: &McpRewriteContext) -> (Vec<PluginServe
     }
 }
 
+/// The reference style to mint entries with. Launch drops and reports every entry for an agent
+/// that takes none before projecting, so its style never reaches the agent.
+pub(crate) fn minting_refs(env_refs: Option<McpEnvRefs>) -> McpEnvRefs {
+    env_refs.unwrap_or(McpEnvRefs::Braced)
+}
+
 /// One entry per served server, authenticated with the credential for exactly that server,
 /// which the entry names by reference and `PluginServed::credential` carries by value.
 pub fn plugin_entries(
     secret: &McpSessionSecret,
+    refs: McpEnvRefs,
     route: PluginRoute<'_>,
     session_id: &str,
     served: &[ServedServer],
@@ -388,40 +397,45 @@ pub fn plugin_entries(
         .iter()
         .map(|s| {
             let value = secret.plugin_server_credential_for(&s.plugin_id, &s.name, session_id);
-            let name = credential_var_name(&value);
-            let reference = format!("${{{name}}}");
-            let transport = match route {
-                PluginRoute::Http(base_url) => ProjectMcpTransport::Http {
-                    url: format!("{base_url}/mcp/plugins/{}/{}", s.plugin_id, s.name),
-                    headers: [
-                        ("Authorization".to_string(), format!("Bearer {reference}")),
-                        ("X-AoE-Session".to_string(), session_id.to_string()),
-                    ]
-                    .into(),
-                },
-                PluginRoute::Socket => ProjectMcpTransport::Stdio {
-                    command: "node".to_string(),
-                    args: vec![
-                        socket::container_forwarder(),
-                        socket::container_socket(),
-                        s.plugin_id.clone(),
-                        s.name.clone(),
-                    ],
-                    env: [
-                        (socket::TOKEN_ENV.to_string(), reference),
-                        (socket::SESSION_ENV.to_string(), session_id.to_string()),
-                    ]
-                    .into(),
-                },
+            let (minted, transport) = match route {
+                PluginRoute::Http(base_url) => {
+                    let minted = refs.authorization(&value);
+                    let transport = ProjectMcpTransport::Http {
+                        url: format!("{base_url}/mcp/plugins/{}/{}", s.plugin_id, s.name),
+                        headers: [
+                            ("Authorization".to_string(), minted.text.clone()),
+                            ("X-AoE-Session".to_string(), session_id.to_string()),
+                        ]
+                        .into(),
+                    };
+                    (minted, transport)
+                }
+                PluginRoute::Socket => {
+                    let minted = refs.stdio_env(&value);
+                    let transport = ProjectMcpTransport::Stdio {
+                        command: "node".to_string(),
+                        args: vec![
+                            socket::container_forwarder(),
+                            socket::container_socket(),
+                            s.plugin_id.clone(),
+                            s.name.clone(),
+                        ],
+                        env: [
+                            (socket::TOKEN_ENV.to_string(), minted.text.clone()),
+                            (socket::SESSION_ENV.to_string(), session_id.to_string()),
+                        ]
+                        .into(),
+                    };
+                    (minted, transport)
+                }
             };
             PluginServed {
                 plugin_id: s.plugin_id.clone(),
-                credential: McpCredentialVar {
-                    name,
-                    value,
-                    owner: s.entry_key.clone(),
-                    expected: transport.clone(),
-                },
+                credential: McpCredentialVar::for_entry(
+                    s.entry_key.clone(),
+                    transport.clone(),
+                    minted,
+                ),
                 server: ProjectMcpServer {
                     name: s.entry_key.clone(),
                     transport,
@@ -443,6 +457,7 @@ pub fn aoe_entry(
     endpoint: Option<&crate::session::mcp::daemon_endpoint::DaemonEndpoint>,
     sandbox: Option<crate::session::mcp::daemon_endpoint::SandboxSocket>,
     session_id: &str,
+    refs: McpEnvRefs,
 ) -> Option<PluginServed> {
     let endpoint = endpoint.filter(|e| e.mcp)?;
     let base_url = match sandbox {
@@ -451,23 +466,22 @@ pub fn aoe_entry(
     };
     let secret = &endpoint.secret;
     let value = secret.scoped_mcp_credential_for(session_id);
-    let name = credential_var_name(&value);
+    let minted = refs.authorization(&value);
     let transport = ProjectMcpTransport::Http {
         url: format!("{base_url}/mcp"),
         headers: [
-            ("Authorization".to_string(), format!("Bearer ${{{name}}}")),
+            ("Authorization".to_string(), minted.text.clone()),
             ("X-AoE-Session".to_string(), session_id.to_string()),
         ]
         .into(),
     };
     Some(PluginServed {
         plugin_id: AOE_SERVER_KEY.to_string(),
-        credential: McpCredentialVar {
-            name,
-            value,
-            owner: AOE_SERVER_KEY.to_string(),
-            expected: transport.clone(),
-        },
+        credential: McpCredentialVar::for_entry(
+            AOE_SERVER_KEY.to_string(),
+            transport.clone(),
+            minted,
+        ),
         server: ProjectMcpServer {
             name: AOE_SERVER_KEY.to_string(),
             transport,
@@ -780,6 +794,7 @@ mod tests {
             plugin_served: Vec::new(),
             unreachable_notified: Vec::new(),
             ignores_mcp_servers: false,
+            env_refs: Some(crate::acp::mcp_rewrite::McpEnvRefs::Braced),
             toggles: Default::default(),
         }
     }
@@ -1058,6 +1073,7 @@ mod tests {
         let secret = McpSessionSecret::load_or_generate(&dir.path().join("secret")).unwrap();
         let out = plugin_entries(
             &secret,
+            McpEnvRefs::Braced,
             PluginRoute::Http("http://127.0.0.1:4321"),
             "sess-1",
             &[served("acme.a", "docs"), served("acme.b", "git.v2")],
@@ -1091,6 +1107,7 @@ mod tests {
         assert_eq!(out, [entry("acme.a", "docs"), entry("acme.b", "git.v2")]);
         let again = plugin_entries(
             &secret,
+            McpEnvRefs::Braced,
             PluginRoute::Http("http://127.0.0.1:4321"),
             "sess-1",
             &[served("acme.a", "docs"), served("acme.b", "git.v2")],
@@ -1171,7 +1188,13 @@ mod tests {
             oauth_local_only: false,
         };
 
-        let entry = aoe_entry(Some(&endpoint(true, None, false)), None, "sess-1").unwrap();
+        let entry = aoe_entry(
+            Some(&endpoint(true, None, false)),
+            None,
+            "sess-1",
+            McpEnvRefs::Braced,
+        )
+        .unwrap();
         let value = secret.scoped_mcp_credential_for("sess-1");
         let var = credential_var_name(&value);
         let transport = ProjectMcpTransport::Http {
@@ -1193,6 +1216,7 @@ mod tests {
             Some(&endpoint(true, sandbox_url, true)),
             Some(SandboxSocket::Reachable),
             "sess-1",
+            McpEnvRefs::Braced,
         )
         .expect("a reachable plugin socket does not hide the sandbox HTTP route");
         let ProjectMcpTransport::Http { url, .. } = with_socket.server.transport else {
@@ -1203,6 +1227,7 @@ mod tests {
             Some(&endpoint(true, sandbox_url, false)),
             Some(SandboxSocket::Unmounted),
             "sess-1",
+            McpEnvRefs::Braced,
         )
         .unwrap();
         let ProjectMcpTransport::Http { url, .. } = sandboxed.server.transport else {
@@ -1225,12 +1250,14 @@ mod tests {
             ),
         ] {
             assert!(
-                aoe_entry(endpoint.as_ref(), sandbox, "sess-1").is_none(),
+                aoe_entry(endpoint.as_ref(), sandbox, "sess-1", McpEnvRefs::Braced).is_none(),
                 "{case}"
             );
         }
     }
 
+    /// `omp acp` replaces a value that is exactly an environment variable name with its value,
+    /// so its entries carry the bare name and the variable carries the header's value.
     #[test]
     fn credential_var_names_are_valid_unique_stable_and_unguessable() {
         use sha2::{Digest, Sha256};
@@ -1295,6 +1322,7 @@ mod listing_tests {
             plugin_served: Vec::new(),
             unreachable_notified: Vec::new(),
             ignores_mcp_servers: false,
+            env_refs: Some(crate::acp::mcp_rewrite::McpEnvRefs::Braced),
             toggles: Default::default(),
         }
     }

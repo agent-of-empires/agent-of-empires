@@ -23,6 +23,9 @@ pub const METHOD: &str = "mcp.rewrite";
 pub struct McpRewriteContext {
     pub session_id: String,
     pub agent: String,
+    /// How this session's agent takes a minted credential by reference, `None` when it takes
+    /// none and never gets one.
+    pub env_refs: Option<McpEnvRefs>,
     /// Present exactly when the session is sandboxed.
     pub sandbox: Option<McpSandbox>,
     pub profile: Option<String>,
@@ -38,8 +41,78 @@ pub struct McpRewriteContext {
     pub toggles: crate::session::mcp::mcp_toggle::OwnedToggleLayers,
 }
 
-/// A session entry for a server a plugin serves through the daemon. The entry carries
-/// `credential.reference()` where the bearer goes, never the credential itself.
+/// How an agent takes a minted credential from its own process environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpEnvRefs {
+    /// `${NAME}` anywhere in a value. The variable holds the bare credential.
+    Braced,
+    /// A value that is exactly `NAME`. The variable holds `Bearer <credential>` in an HTTP
+    /// header and the bare credential in a stdio `env`, since the agent replaces the whole
+    /// value with the variable's.
+    WholeValue,
+}
+
+/// The variable name, its value in the agent's environment, and the text the entry carries in
+/// its place, for one minted credential.
+pub struct McpCredentialRef {
+    pub name: String,
+    pub value: String,
+    pub text: String,
+}
+
+impl McpEnvRefs {
+    fn mint(&self, credential: &str, http_bearer: bool) -> McpCredentialRef {
+        match self {
+            Self::Braced => {
+                let name = crate::plugin::mcp_serve::credential_var_name(credential);
+                let text = if http_bearer {
+                    format!("Bearer ${{{name}}}")
+                } else {
+                    format!("${{{name}}}")
+                };
+                McpCredentialRef {
+                    value: credential.to_string(),
+                    name,
+                    text,
+                }
+            }
+            Self::WholeValue => {
+                let value = if http_bearer {
+                    format!("Bearer {credential}")
+                } else {
+                    credential.to_string()
+                };
+                let name = crate::plugin::mcp_serve::credential_var_name(&value);
+                McpCredentialRef {
+                    text: name.clone(),
+                    name,
+                    value,
+                }
+            }
+        }
+    }
+
+    /// The reference for an HTTP `Authorization` value.
+    pub fn authorization(&self, credential: &str) -> McpCredentialRef {
+        self.mint(credential, true)
+    }
+
+    /// The reference for a stdio `env` value, such as the socket forwarder's token.
+    pub fn stdio_env(&self, credential: &str) -> McpCredentialRef {
+        self.mint(credential, false)
+    }
+
+    /// Whether an entry value is this style's reference to `name`.
+    pub fn references(&self, value: &str, name: &str) -> bool {
+        match self {
+            Self::Braced => value.contains(&format!("${{{name}}}")),
+            Self::WholeValue => value == name,
+        }
+    }
+}
+
+/// A session entry for a server a plugin serves through the daemon. The entry carries the
+/// credential's reference where the bearer goes, never the credential itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginServed {
     pub plugin_id: String,
@@ -47,8 +120,8 @@ pub struct PluginServed {
     pub credential: McpCredentialVar,
 }
 
-/// One minted plugin credential, held in the agent's environment as `name`. It belongs to
-/// exactly the entry `owner` whose transport is still `expected`, the transport aoe minted.
+/// One minted credential, held in the agent's environment as `name`. It belongs to exactly
+/// the entry `owner` whose transport is still `expected`, the transport aoe minted.
 #[derive(Clone, PartialEq, Eq)]
 pub struct McpCredentialVar {
     pub name: String,
@@ -58,9 +131,18 @@ pub struct McpCredentialVar {
 }
 
 impl McpCredentialVar {
-    /// The `${NAME}` form an MCP entry carries in place of the value.
-    pub fn reference(&self) -> String {
-        format!("${{{}}}", self.name)
+    /// Binds a minted reference to the entry it was written into.
+    pub fn for_entry(
+        owner: impl Into<String>,
+        transport: ProjectMcpTransport,
+        minted: McpCredentialRef,
+    ) -> Self {
+        Self {
+            name: minted.name,
+            value: minted.value,
+            owner: owner.into(),
+            expected: transport,
+        }
     }
 
     /// Whether the entry is the one aoe minted this credential for, unmodified.
@@ -952,6 +1034,7 @@ mod tests {
             plugin_served: Vec::new(),
             unreachable_notified: Vec::new(),
             ignores_mcp_servers: false,
+            env_refs: Some(McpEnvRefs::Braced),
             toggles: Default::default(),
         }
     }
