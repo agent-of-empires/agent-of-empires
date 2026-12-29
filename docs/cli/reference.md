@@ -1582,13 +1582,13 @@ Inspect resolved settings and their provenance
 
 ###### **Subcommands:**
 
-* `explain` — Explain where a setting's effective value comes from. KEY is a core `section.field` (e.g. `acp.default_agent`) or a plugin `plugin:<id>.<field>` (e.g. `plugin:acme.kit.retries`)
+* `explain` — Explain where a setting's effective value comes from. KEY is a core `section.field` (e.g. `acp.default_agent`) or a plugin `plugin:<id>.<field>` (e.g. `plugin:acme.kit.retries`). Answers for the profile that `-p` or `AGENT_OF_EMPIRES_PROFILE` names, and from the global config alone without one
 
 
 
 ## `aoe settings explain`
 
-Explain where a setting's effective value comes from. KEY is a core `section.field` (e.g. `acp.default_agent`) or a plugin `plugin:<id>.<field>` (e.g. `plugin:acme.kit.retries`)
+Explain where a setting's effective value comes from. KEY is a core `section.field` (e.g. `acp.default_agent`) or a plugin `plugin:<id>.<field>` (e.g. `plugin:acme.kit.retries`). Answers for the profile that `-p` or `AGENT_OF_EMPIRES_PROFILE` names, and from the global config alone without one
 
 **Usage:** `aoe settings explain <KEY>`
 

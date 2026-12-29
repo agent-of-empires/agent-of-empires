@@ -1544,7 +1544,7 @@ pub fn close_descriptors_on_exec(cmd: &mut Command) {
 
 /// Collect all descendant PIDs of `pid` using a pre-built parent -> children map.
 /// Shared by the per-OS `collect_pid_tree` implementations, which each build the map
-/// their own way (a `/proc` scan on Linux, a `ps` parse on macOS).
+/// their own way (a `/proc` scan on Linux, the kernel process list on macOS).
 fn collect_descendants_from_map(
     pid: u32,
     children_map: &HashMap<u32, Vec<u32>>,
@@ -1561,12 +1561,18 @@ fn collect_descendants_until(
     deadline: Option<Instant>,
     pids: &mut Vec<u32>,
 ) -> bool {
+    if pid == 0 {
+        return true;
+    }
     let mut stack = vec![pid];
     while let Some(parent) = stack.pop() {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return false;
         }
         for &child in children_map.get(&parent).into_iter().flatten().rev() {
+            if child == 0 {
+                continue;
+            }
             pids.push(child);
             stack.push(child);
         }
@@ -3277,15 +3283,30 @@ pub fn kill_process_tree(pid: u32) {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const KILL_ROUNDS: usize = 3;
 
+/// Convert a process id to a positive `Pid`, rejecting 0 and values that would wrap negative.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn positive_pid(pid: u32) -> Option<Pid> {
+    i32::try_from(pid)
+        .ok()
+        .filter(|&pid| pid > 0)
+        .map(Pid::from_raw)
+}
+
 /// SIGTERM the tree children first, wait briefly for graceful shutdown, then SIGKILL in rounds,
 /// each reading the process table again for what the survivors forked. A pid that exits and is
 /// reused within the wait is walked like a survivor; nothing here can tell them apart.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn kill_with_fallback(root: u32) {
+    let Some(root_pid) = positive_pid(root) else {
+        return;
+    };
     let first = platform::collect_pid_tree(root);
+    if first.is_empty() {
+        return;
+    }
     // Neither Linux nor XNU reuses a pid while it is a live session's id, so a process whose
     // session is `root` is in the session `root` started.
-    let session = nix::unistd::getsid(Some(Pid::from_raw(root as i32)))
+    let session = nix::unistd::getsid(Some(root_pid))
         .ok()
         .map(|sid| sid.as_raw() as u32)
         .filter(|&sid| sid == root);
@@ -3297,8 +3318,11 @@ fn kill_with_fallback(root: u32) {
     );
 
     for &p in first.iter().rev() {
+        let Some(target) = positive_pid(p) else {
+            continue;
+        };
         tracing::debug!(target: "process.signal", pid = p, signal = "SIGTERM", "sending signal");
-        let _ = kill(Pid::from_raw(p as i32), Signal::SIGTERM);
+        let _ = kill(target, Signal::SIGTERM);
     }
 
     std::thread::sleep(Duration::from_millis(100));
@@ -3316,6 +3340,9 @@ fn kill_with_fallback(root: u32) {
         }
         for &p in found.iter().rev() {
             sent.insert(p);
+            let Some(target) = positive_pid(p) else {
+                continue;
+            };
             if !process_exists(p) {
                 continue;
             }
@@ -3333,7 +3360,7 @@ fn kill_with_fallback(root: u32) {
                 );
             }
             tracing::info!(target: "process.signal", pid = p, signal = "SIGKILL", "sending signal");
-            let _ = kill(Pid::from_raw(p as i32), Signal::SIGKILL);
+            let _ = kill(target, Signal::SIGKILL);
         }
         walked.extend(found);
     }
@@ -3358,10 +3385,11 @@ fn tree_members(
         collect_descendants_from_map(p, children_map, &mut descendants);
         members.extend(descendants.into_iter().filter(|&d| seen.insert(d)));
     }
-    if let Some(session) = session {
+    if let Some(session) = session.filter(|&sid| positive_pid(sid).is_some()) {
         let in_session = |p: u32| {
-            nix::unistd::getsid(Some(Pid::from_raw(p as i32)))
-                .is_ok_and(|sid| sid.as_raw() as u32 == session)
+            positive_pid(p)
+                .and_then(|pid| nix::unistd::getsid(Some(pid)).ok())
+                .is_some_and(|sid| sid.as_raw() as u32 == session)
         };
         let all = children_map.values().flatten().copied();
         members.extend(all.filter(|&p| in_session(p) && seen.insert(p)));
@@ -3373,28 +3401,28 @@ fn tree_members(
 /// root it was set for only.
 #[cfg(test)]
 pub(crate) mod tree_stop_test_hook {
-    type Hook = (u32, Box<dyn FnOnce() + Send>);
-    static HOOK: std::sync::Mutex<Option<Hook>> = std::sync::Mutex::new(None);
+    use std::collections::HashMap;
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: std::sync::Mutex<Option<HashMap<u32, Hook>>> = std::sync::Mutex::new(None);
 
     /// Clears the hook when dropped, run or not.
-    pub(crate) struct Armed;
+    pub(crate) struct Armed(u32);
 
     pub fn set(root: u32, hook: impl FnOnce() + Send + 'static) -> Armed {
-        *HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some((root, Box::new(hook)));
-        Armed
+        HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(root, Box::new(hook));
+        Armed(root)
     }
 
     pub fn run(root: u32) {
-        let hook = {
-            let mut slot = HOOK.lock().unwrap_or_else(|e| e.into_inner());
-            match slot.take() {
-                Some((armed, hook)) if armed == root => Some(hook),
-                other => {
-                    *slot = other;
-                    None
-                }
-            }
-        };
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|hooks| hooks.remove(&root));
         if let Some(hook) = hook {
             hook();
         }
@@ -3402,7 +3430,9 @@ pub(crate) mod tree_stop_test_hook {
 
     impl Drop for Armed {
         fn drop(&mut self) {
-            *HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if let Some(hooks) = HOOKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                hooks.remove(&self.0);
+            }
         }
     }
 }
@@ -3436,7 +3466,10 @@ pub(crate) fn runner_group_executing(pid: u32) -> anyhow::Result<bool> {
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn process_exists(pid: u32) -> bool {
-    match kill(Pid::from_raw(pid as i32), None) {
+    let Some(pid) = positive_pid(pid) else {
+        return false;
+    };
+    match kill(pid, None) {
         Ok(()) => true,
         Err(Errno::EPERM) => true,
         Err(_) => false,
@@ -3476,10 +3509,13 @@ pub fn continue_process_tree(pid: u32) {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn signal_process_tree(pid: u32, signal: Signal) {
-    #[cfg(target_os = "linux")]
-    let pids = linux::collect_pid_tree(pid);
-    #[cfg(target_os = "macos")]
-    let pids = macos::collect_pid_tree(pid);
+    if positive_pid(pid).is_none() {
+        return;
+    }
+    let pids = platform::collect_pid_tree(pid);
+    if pids.is_empty() {
+        return;
+    }
 
     tracing::debug!(
         target: "process.tree",
@@ -3488,7 +3524,10 @@ fn signal_process_tree(pid: u32, signal: Signal) {
         "signaling process tree"
     );
     for &p in pids.iter().rev() {
-        if let Err(e) = kill(Pid::from_raw(p as i32), signal) {
+        let Some(target) = positive_pid(p) else {
+            continue;
+        };
+        if let Err(e) = kill(target, signal) {
             if e != Errno::ESRCH {
                 tracing::debug!(
                     target: "process.signal",
@@ -4359,6 +4398,42 @@ mod tests {
             collect_descendants_from_map(100, &children_map, &mut pids);
             pids.sort_unstable();
             assert_eq!(pids, expected, "{edges:?}");
+        }
+    }
+
+    #[test]
+    fn zero_and_out_of_range_roots_are_rejected_without_walking_or_signaling() {
+        let children_map = HashMap::from([(0, vec![0, 1]), (1, vec![2]), (100, vec![0, 101])]);
+        let mut from_zero = Vec::new();
+        collect_descendants_from_map(0, &children_map, &mut from_zero);
+        assert!(from_zero.is_empty());
+
+        let mut from_root = vec![100];
+        collect_descendants_from_map(100, &children_map, &mut from_root);
+        assert_eq!(from_root, vec![100, 101]);
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            for invalid in [0, (i32::MAX as u32) + 1, u32::MAX] {
+                assert!(!process_exists(invalid));
+                assert!(platform::collect_pid_tree(invalid).is_empty());
+                assert!(platform::collect_descendant_pids(invalid, deadline).is_none());
+                assert!(tree_members(&[invalid], Some(invalid), &children_map).is_empty());
+
+                let hook_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let flag = hook_ran.clone();
+                let _armed = tree_stop_test_hook::set(invalid, move || {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                kill_process_tree(invalid);
+                assert!(
+                    !hook_ran.load(std::sync::atomic::Ordering::SeqCst),
+                    "kill_process_tree({invalid}) must return before walking or signaling"
+                );
+                stop_process_tree(invalid);
+                continue_process_tree(invalid);
+            }
         }
     }
 

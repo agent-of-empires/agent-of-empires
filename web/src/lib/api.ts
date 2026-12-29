@@ -1120,6 +1120,7 @@ export interface PluginAgentLaunch {
     hook_disabling?: string[];
     hook_disabling_unless?: { option: string; contains: string }[];
   };
+  fork?: { args: string };
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
   /** Environment the launch adds on the host and in a sandbox, templated over
@@ -1180,6 +1181,7 @@ export interface PluginAcpDeclaration {
   };
   adapter_args?: string[];
   provider_switch_model?: string;
+  structured_fork?: boolean;
   env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
   compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
   profile?: { modes?: { id: string; approval_class: string }[]; initial_mode?: string };

@@ -211,7 +211,9 @@ pub(crate) async fn project_sessions(
             .acp_agent
             .as_deref()
             .is_some_and(|agent| inst.needs_execution_identity(&acp_registry, agent));
-        if !resp.acp_capable || needs_identity {
+        // Config can replace any adapter but a built-in one, so it decides both ways.
+        let configured_fork = inst.is_structured() && acp_registry.builtin_row(agent_key).is_none();
+        if !resp.acp_capable || needs_identity || configured_fork {
             let cfg = session_cfg_cache.resolve(
                 &inst.source_profile,
                 &inst.repo_config_path().to_string_lossy(),
@@ -219,7 +221,8 @@ pub(crate) async fn project_sessions(
             if !resp.acp_capable {
                 resp.acp_capable = custom_agent_acp_capable(&acp_registry, cfg, agent_key);
             }
-            resp.acp_can_fork = crate::session::fork::offers_structured_fork(inst, cfg);
+            resp.acp_can_fork =
+                crate::session::fork::offers_structured_fork(&acp_registry, inst, cfg);
             resp.keeps_context = inst.acp_transcript_cli_resumable_with(
                 &acp_registry,
                 &inst.effective_acp_agent_with(|| cfg),

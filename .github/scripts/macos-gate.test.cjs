@@ -60,6 +60,7 @@ test('path and cfg rules', async () => {
     ['peer server', [{ filename: 'src/server/peer.rs', patch: '+x' }], 'true'],
     ['server startup', [{ filename: 'src/server/startup.rs', patch: '+x' }], 'true'],
     ['status hooks', [{ filename: 'src/status_hooks.rs', patch: '+x' }], 'true'],
+    ['CLI group Unix-socket test', [{ filename: 'src/cli/group.rs', patch: '+x' }], 'true'],
     ['session storage', [{ filename: 'src/session/storage.rs', patch: '+x' }], 'true'],
     ['session deletion', [{ filename: 'src/session/deletion.rs', patch: '+x' }], 'true'],
     ['session trash', [{ filename: 'src/session/trash.rs', patch: '+x' }], 'true'],

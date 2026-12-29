@@ -8,10 +8,12 @@ import { UrlElicitationCard } from "./UrlElicitationCard";
 
 const launched = () => ({ opener: {} }) as unknown as Window;
 const openSpy = vi.spyOn(window, "open").mockImplementation(launched);
+const uaSpy = vi.spyOn(navigator, "userAgent", "get");
 
 afterEach(() => {
   setServerDown(false);
   vi.unstubAllGlobals();
+  uaSpy.mockReset();
   openSpy.mockClear();
   cleanup();
 });
@@ -71,6 +73,15 @@ describe("UrlElicitationCard", () => {
     expect(link.rel).toBe("noopener noreferrer");
     expect(button("I opened the link")).toBeTruthy();
     expect((button("Decline") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("takes the link as opened in the phone app, where window.open always answers null", async () => {
+    uaSpy.mockReturnValue("Mozilla/5.0 (iPhone) Mobile/15E148 AoEApp/1");
+    openSpy.mockReturnValueOnce(null);
+    const onResolve = renderCard();
+    fireEvent.click(button("Open link"));
+    await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
+    expect(screen.queryByText(/blocked the popup/)).toBeNull();
   });
 
   it("keeps Open disabled and inert until the first session snapshot, but not Decline", () => {

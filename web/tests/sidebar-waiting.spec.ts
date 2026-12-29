@@ -1,5 +1,5 @@
 // A Session waiting for you stands out in the sidebar (#6427): its row is tinted and says so to a screen
-// reader, and its group's header counts it in an amber pill that stays when the group is collapsed.
+// reader, and its group's header counts it in the waiting colour, a count that stays when the group is collapsed.
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
@@ -27,11 +27,11 @@ test("a waiting row stands out, and its group counts it even when collapsed", as
   await expect(row("Build")).not.toHaveAccessibleName(/waiting for you/);
 
   const header = page.getByTestId("sidebar-group-header").filter({ hasText: "shop" });
-  const pill = header.getByTestId("sidebar-group-waiting-badge");
+  const pill = header.getByTestId("sidebar-group-needs-you-badge");
   await expect(pill).toBeVisible();
   await expect(pill).toContainText("1 waiting for you");
   await expect(
-    page.getByTestId("sidebar-group-header").filter({ hasText: "docs" }).getByTestId("sidebar-group-waiting-badge"),
+    page.getByTestId("sidebar-group-header").filter({ hasText: "docs" }).getByTestId("sidebar-group-needs-you-badge"),
   ).toHaveCount(0);
 
   await header.locator("[aria-expanded]").first().click();
@@ -77,38 +77,43 @@ test("Settings turns the counts off at once, leaving a folded group's plain coun
   await page.goto("/");
   const header = page.getByTestId("sidebar-group-header").filter({ hasText: "shop" });
   await header.locator("[aria-expanded]").first().click();
-  await expect(header.getByTestId("sidebar-group-waiting-badge")).toBeVisible();
+  await expect(header.getByTestId("sidebar-group-needs-you-badge")).toBeVisible();
 
   await page.goto("/settings/layout");
   await page.getByRole("switch", { name: "Show counts in the sidebar" }).click();
   await page.getByRole("button", { name: "Back", exact: true }).click();
   await expect(header.getByTestId("sidebar-group-session-count")).toHaveText("(2)");
-  await expect(header.getByTestId("sidebar-group-waiting-badge")).toHaveCount(0);
+  await expect(header.getByTestId("sidebar-group-needs-you-badge")).toHaveCount(0);
   await header.locator("[aria-expanded]").first().click();
   await expect(page.getByTestId("sidebar-session-row").filter({ hasText: "Plan" })).toHaveAccessibleName(
     /waiting for you/,
   );
 });
 
-for (const [waitingCount, errorCount] of [
-  [1, 1],
-  [12, 123],
-  [123, 12],
+for (const [waiting, unread, errors] of [
+  [1, 0, 1],
+  [12, 0, 123],
+  [123, 0, 12],
+  [22, 0, 0],
+  [1, 9, 0],
 ] as const) {
-  test(`the compact rail keeps both pills inside marked and nested headers (waiting ${waitingCount}, errors ${errorCount})`, async ({
+  test(`the compact rail keeps every count inside marked and nested headers (waiting ${waiting}, unread ${unread}, errors ${errors})`, async ({
     page,
   }) => {
+    const statuses = [
+      ...Array<{ status: string; unread?: boolean }>(waiting).fill({ status: "Waiting" }),
+      ...Array(unread).fill({ status: "Idle", unread: true }),
+      ...Array(errors).fill({ status: "Error" }),
+    ];
     await installSidebarMocks(page, {
-      sessions: (["Waiting", "Error"] as const).flatMap((status) =>
-        Array.from({ length: status === "Waiting" ? waitingCount : errorCount }, (_, index) => ({
-          id: `${status}-${index}`,
-          title: `${status}-${index}`,
-          project_path: "/repo/shop",
-          branch: "shared",
-          group: "nested",
-          fields: { status },
-        })),
-      ),
+      sessions: statuses.map((fields, index) => ({
+        id: `s-${index}`,
+        title: `s-${index}`,
+        project_path: "/repo/shop",
+        branch: "shared",
+        group: "nested",
+        fields,
+      })),
     });
     await page.route("**/api/projects*", (route) =>
       route.fulfill({ json: [{ name: "shop", path: "/repo/shop", scope: "global", pinned: true }] }),
@@ -125,20 +130,19 @@ for (const [waitingCount, errorCount] of [
     await page.getByRole("separator", { name: "Resize sidebar" }).focus();
     await page.keyboard.press("Home");
     await expect(rail).toHaveAttribute("data-compact", "true");
+    const needsYou = waiting + unread;
+    const needsYouText =
+      waiting === needsYou ? `${needsYou} waiting for you` : `${needsYou} need you · ${waiting} waiting`;
     for (const fontSize of ["100%", "150%", "200%"]) {
       await page.locator("html").evaluate((el, size) => (el.style.fontSize = size), fontSize);
       for (const header of [marked, nested]) {
-        const attention = header.getByTestId("sidebar-group-attention-badge");
-        const waiting = header.getByTestId("sidebar-group-waiting-badge");
-        await expect(attention).toBeVisible();
-        await expect(waiting).toBeVisible();
-        await expect(attention).toHaveAttribute("aria-label", `${errorCount} needing attention`);
-        await expect(waiting).toContainText(`${waitingCount} waiting for you`);
-        await expect(header.locator("button[aria-expanded]")).toHaveAccessibleName(
-          new RegExp(`${errorCount} needing attention.*${waitingCount} waiting for you`),
-        );
+        const count = header.getByTestId("sidebar-group-needs-you-badge");
+        const error = header.getByTestId("sidebar-group-error-badge");
+        await expect(count.locator("[data-count]")).toHaveText(String(needsYou));
+        await expect(count).toContainText(needsYouText);
+        await expect(error).toHaveCount(errors > 0 ? 1 : 0);
         const railBox = (await rail.boundingBox())!;
-        for (const pill of [attention, waiting]) {
+        for (const pill of errors > 0 ? [count, error] : [count]) {
           const box = (await pill.boundingBox())!;
           expect(box.x).toBeGreaterThanOrEqual(railBox.x);
           expect(box.x + box.width).toBeLessThanOrEqual(railBox.x + railBox.width);
