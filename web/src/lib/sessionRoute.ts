@@ -3,6 +3,7 @@
 // `navigate`.
 
 import { focusSessionOfUrl } from "./focusMode";
+import { isNativeApp } from "./platform";
 
 export const OPEN_SESSION_EVENT = "aoe-open-session";
 
@@ -36,17 +37,25 @@ export function enterFocusWindow(sessionId: string): void {
   replaceDocument(focusSessionPath(sessionId));
 }
 
+/** The phone app's web view does not ask when a `beforeunload` listener objects, so ask here. */
+function mayUnload(): boolean {
+  if (!isNativeApp()) return true;
+  const leaving = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(leaving);
+  return !leaving.defaultPrevented || window.confirm("Discard unsaved changes?");
+}
+
 /** Loads `path` as a new document in place of the current history entry. Unlike a router navigation, this updates
  *  the URL the service worker sees for this window (`Client.url`). */
 export function replaceDocument(path: string): void {
-  if (typeof window === "undefined") return;
+  if (typeof window === "undefined" || !mayUnload()) return;
   window.location.replace(path);
 }
 
-/** Loads the current URL as a new document, for a router navigation the service worker must see (`Client.url`).
- *  `replaceDocument` to that same URL would only scroll to its fragment when it has one. */
+/** Loads the current URL as a new document. `replaceDocument` to that same URL would only scroll to its fragment when
+ *  it has one. */
 export function reloadDocument(): void {
-  if (typeof window === "undefined") return;
+  if (typeof window === "undefined" || !mayUnload()) return;
   window.location.reload();
 }
 
