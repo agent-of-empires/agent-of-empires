@@ -753,6 +753,23 @@ impl AgentSwitchUndo {
     }
 }
 
+impl Instance {
+    /// Every session id an import must not offer back. A fresh switch target holds none of
+    /// the outgoing conversation, but the row still owns it through `agent_switch_undo`.
+    pub fn owned_session_ids(&self) -> impl Iterator<Item = &str> {
+        let link = self.agent_switch_undo.as_deref();
+        [
+            self.acp_session_id.as_ref(),
+            self.agent_session_id.as_ref(),
+            link.and_then(|link| link.acp_session_id.as_ref()),
+            link.and_then(|link| link.agent_session_id.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,

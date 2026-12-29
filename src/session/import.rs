@@ -70,12 +70,8 @@ impl Owned {
     pub fn new(instances: &[Instance], worktree_markers: Vec<String>) -> Self {
         let ids = instances
             .iter()
-            .flat_map(|i| {
-                i.acp_session_id
-                    .iter()
-                    .chain(i.agent_session_id.iter())
-                    .cloned()
-            })
+            .flat_map(Instance::owned_session_ids)
+            .map(str::to_owned)
             .collect();
         let dirs = instances
             .iter()
