@@ -681,12 +681,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         let (
             resolved_cfg,
             LaunchDefinition {
-                spec,
+                mut spec,
                 proxy,
                 command_override,
                 resolved,
                 wrapper_substitution,
                 admitted,
+                yolo_flag,
             },
         ) = launch_definition(
             &req.agent,
@@ -725,6 +726,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         let claude_store_pin = req.claude_store_pin.clone().filter(|_| {
             req.sandbox_info.is_none() && matches!(req.agent.as_str(), "claude" | "claude-code")
         });
+        // Cached with the spec, so a respawn keeps it.
+        if req.yolo_mode {
+            spec.args.extend(yolo_flag.map(String::from));
+        }
+
         let (target, native) = launch_keys(&req.agent, &wrapper_substitution);
         let claude_config_dir =
             apply_claude_store_pin(&mut host_environment, claude_store_pin.as_ref()).or_else(
@@ -1540,8 +1546,14 @@ async fn launch_definition(
         .launched_row(agent, &resolved_cfg.session)
         .filter(|row| row.source != AcpAgentSource::Builtin)
         .map(|row| Box::new(row.clone()));
+    let (_, native) = launch_keys(agent, &wrapper_substitution);
+    // Not a plugin's adapter or the user's own command, which may not take the flag.
+    let yolo_flag = (spec_from_registry && registry.builtin_row(native).is_some())
+        .then(|| crate::acp::agent_profiles::resolve(native).acp_yolo_flag)
+        .flatten();
     let definition = LaunchDefinition {
         spec,
+        yolo_flag,
         proxy: proxy.or(registry_proxy),
         command_override: command_override.cloned().filter(|_| spec_from_registry),
         resolved,
@@ -1658,6 +1670,8 @@ struct LaunchDefinition {
     wrapper_substitution: Option<(String, String)>,
     /// The plugin row the launch runs, which its startup checks again.
     admitted: Option<Box<ResolvedAcpAgent>>,
+    /// What a YOLO launch appends to `spec`'s argv.
+    yolo_flag: Option<&'static str>,
 }
 
 pub(super) enum AdapterSetup {
@@ -3461,6 +3475,20 @@ time.sleep(60)
         });
         let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
         assert_eq!(exported(&config), Some(recorded));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_yolo_omp_launch_passes_auto_approve() {
+        let (_home, _temp) = isolate_home();
+        let supervisor = Supervisor::new(VecSink::new());
+        let mut request = spawn_request("omp-yolo");
+        request.agent = "omp".into();
+        for (yolo, args) in [(false, &["acp"][..]), (true, &["acp", "--auto-approve"])] {
+            request.yolo_mode = yolo;
+            let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+            assert_eq!(config.spec.args, args);
+        }
     }
 
     /// The execution the worker is pinned with comes back with the config, before any worker
