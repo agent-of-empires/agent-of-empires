@@ -10,20 +10,23 @@ pub enum SettingsCommands {
     /// Explain where a setting's effective value comes from. KEY is a core
     /// `section.field` (e.g. `acp.default_agent`) or a plugin
     /// `plugin:<id>.<field>` (e.g. `plugin:acme.kit.retries`).
+    /// Answers for the profile that `-p` or `AGENT_OF_EMPIRES_PROFILE` names, and from
+    /// the global config alone without one.
     Explain {
         /// The setting key to explain.
         key: String,
     },
 }
 
-pub fn run(command: SettingsCommands) -> Result<()> {
+pub fn run(profile: &str, command: SettingsCommands) -> Result<()> {
     match command {
-        SettingsCommands::Explain { key } => run_explain(&key),
+        SettingsCommands::Explain { key } => run_explain(profile, &key),
     }
 }
 
 fn source_label(source: &SettingSource) -> String {
     match source {
+        SettingSource::Profile { profile } => format!("profile value ({profile})"),
         SettingSource::User => "user value".to_string(),
         SettingSource::PluginDefault { plugin } => {
             format!("plugin default ({plugin}, declared, not yet applied at runtime)")
@@ -33,7 +36,10 @@ fn source_label(source: &SettingSource) -> String {
     }
 }
 
-fn run_explain(key: &str) -> Result<()> {
+fn run_explain(profile: &str, key: &str) -> Result<()> {
+    if !profile.is_empty() {
+        crate::session::resolve_existing_profile(profile)?;
+    }
     let probe = crate::session::probe_global_config();
     if let Some(err) = probe.load_err.as_deref() {
         eprintln!(
@@ -46,13 +52,33 @@ fn run_explain(key: &str) -> Result<()> {
             probe.ignored_keys.join(", ")
         );
     }
+    if !profile.is_empty() {
+        let probe = crate::session::probe_profile_config(profile);
+        if let Some(err) = probe.load_err {
+            eprintln!(
+                "warning: the config of profile '{profile}' failed to load; its overrides are ignored.\n  reason: {err}\n"
+            );
+        } else if !probe.ignored_keys.is_empty() {
+            eprintln!(
+                "note: some keys in the config of profile '{profile}' were not recognized and were ignored: {}\n",
+                probe.ignored_keys.join(", ")
+            );
+        }
+    }
 
-    let Some(resolved) = resolve(key) else {
+    let Some(resolved) = resolve(key, profile) else {
         bail!("'{key}' is not a known setting. Use a core `section.field` or a `plugin:<id>.<field>` key.");
     };
     let value = serde_json::to_string(&resolved.value).unwrap_or_else(|_| "null".to_string());
     println!("{key} = {value}");
     println!("  source: {}", source_label(&resolved.source));
+    // Only a profile's value can stand before the user value.
+    if let [profile, user, ..] = &resolved.candidates[..] {
+        let tables = profile.value.is_object() && user.value.is_object();
+        if tables && user.source == SettingSource::User {
+            println!("  merged key by key with the user value");
+        }
+    }
     println!("  candidates (highest precedence first):");
     for c in &resolved.candidates {
         let v = serde_json::to_string(&c.value).unwrap_or_else(|_| "null".to_string());

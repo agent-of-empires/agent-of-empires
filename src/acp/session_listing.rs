@@ -87,6 +87,7 @@ async fn list_with_spec(
         source_profile: Some(profile.to_string()),
         mcp_servers: Vec::new(),
         seed_history_replay: false,
+        require_load: false,
         prior_conversation: false,
         logged_subagents: Default::default(),
         generation: 0,
