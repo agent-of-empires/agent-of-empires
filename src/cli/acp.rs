@@ -1988,11 +1988,12 @@ mod tests {
         }
         let allowlist = crate::acp::install_hints::env_allowlist_for("opencode");
         let as_daemon = |bin: &std::path::Path, key: Option<&'static str>| {
-            let mut env = crate::session::test_support::EnvGuard::unset(allowlist)
+            let env = crate::session::test_support::EnvGuard::unset(allowlist)
                 .and_set("PATH", bin.to_str().unwrap());
-            if let Some(key) = key {
-                env = env.and_set(key, "key");
-            }
+            let _env = match key {
+                Some(key) => env.and_set(key, "key"),
+                None => env,
+            };
             let launch = PathLaunch::of(&row.spec).unwrap();
             PathLaunches::from([(row.id.clone(), launch)])
         };
