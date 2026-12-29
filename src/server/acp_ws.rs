@@ -1826,17 +1826,16 @@ async fn send_acp_push<T, F>(
             return;
         }
     };
-    for sub in subs {
-        let Some(url) = super::push::build_push_url(&sub, &path) else {
-            continue;
-        };
-        let payload = make_payload(&sub, url);
-        let outcome =
-            super::push::deliver(push, &state.login_manager, &client, &sub, &payload, 60).await;
-        if silent && outcome == super::push_send::SendOutcome::Delivered {
-            push.count_silent(&sub.endpoint, false);
-        }
-    }
+    let messages = subs
+        .into_iter()
+        .filter_map(|sub| {
+            let url = super::push::build_push_url(&sub, &path)?;
+            let payload = make_payload(&sub, url);
+            Some((sub, payload))
+        })
+        .collect();
+    let login = &state.login_manager;
+    super::push::deliver_all(push, login, &client, messages, 60, silent).await;
 }
 
 #[cfg(test)]
@@ -3495,6 +3494,7 @@ mod tests {
             login: None,
             registration: "reg-1".into(),
             client: None,
+            silent: None,
         }
     }
 

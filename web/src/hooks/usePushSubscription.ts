@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { onDaemonChanged } from "../lib/connectionState";
 import { isIOS, isNativeApp, isSecureOrigin, isStandalone, supportsPush } from "../lib/platform";
+import { inPhoneApp, pushDevice, type DeviceSubscription } from "../lib/pushDevice";
 import {
   classifyPushHealth,
   hasFreshGoneFailure,
@@ -15,7 +16,8 @@ export type PushState =
   | { kind: "off" }
   | { kind: "asking" }
   | { kind: "subscribing" }
-  | { kind: "enabled" }
+  /** `problem`: why turning off failed. */
+  | { kind: "enabled"; problem?: string }
   | { kind: "sending-test" }
   | { kind: "disabling" }
   | { kind: "denied" }
@@ -26,17 +28,19 @@ export type PushState =
   | { kind: "disabled-by-server" }
   | { kind: "error"; message: string };
 
-const iosTab = () => isIOS() && !isStandalone();
+const iosTab = () => isIOS() && !isStandalone() && !inPhoneApp();
 
 /** Null when push can be used; otherwise the reason it can't. */
 function unsupportedState(): PushState | null {
+  if (inPhoneApp()) return null;
   if (isNativeApp()) return { kind: "unsupported", reason: "native-app" };
   if (!isSecureOrigin()) return { kind: "unsupported", reason: "insecure-origin" };
   if (supportsPush()) return null;
   return { kind: "unsupported", reason: iosTab() ? "ios-not-standalone" : "no-api" };
 }
 
-const errorState = (e: unknown): PushState => ({ kind: "error", message: e instanceof Error ? e.message : String(e) });
+const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const errorState = (e: unknown): PushState => ({ kind: "error", message: messageOf(e) });
 
 function postPush(path: string, body: unknown): Promise<Response> {
   return fetch(`/api/push/${path}`, {
@@ -44,16 +48,6 @@ function postPush(path: string, body: unknown): Promise<Response> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-}
-
-function subscribeBody(sub: PushSubscription) {
-  const json = sub.toJSON();
-  return { endpoint: json.endpoint, keys: json.keys };
-}
-
-async function currentSubscription(): Promise<PushSubscription | null> {
-  const reg = await navigator.serviceWorker.ready;
-  return reg.pushManager.getSubscription();
 }
 
 interface PushStatus {
@@ -71,13 +65,22 @@ async function fetchStatus(endpoint: string | undefined): Promise<PushStatus> {
   return (await resp.json()) as PushStatus;
 }
 
-/** Null when the browser does not expose the key the subscription was made with. */
-function keyMatches(sub: PushSubscription, publicKey: string): boolean | null {
-  const key = sub.options?.applicationServerKey;
-  if (!key) return null;
-  const have = new Uint8Array(key);
-  const want = base64UrlToUint8Array(publicKey);
-  return have.length === want.length && have.every((b, i) => b === want[i]);
+/** Throws unless the server no longer has this device. */
+async function removeFromServer(endpoint: string): Promise<void> {
+  const resp = await postPush("unsubscribe", { endpoint });
+  if (resp.ok) return;
+  // 403 also means that there was nothing to remove.
+  if (resp.status === 403 && (await fetchStatus(endpoint)).subscription?.registered === false) return;
+  throw new Error(`Server returned ${resp.status}`);
+}
+
+/**
+ * A browser's address dies with its subscription. The app's address stays alive, so its keys go
+ * only after the server has let go; until then they are needed to read what still arrives.
+ */
+async function removeAppDevice(sub: DeviceSubscription): Promise<void> {
+  await removeFromServer(sub.endpoint);
+  await sub.unsubscribe();
 }
 
 async function testFailureMessage(resp: Response): Promise<string | null> {
@@ -95,15 +98,6 @@ async function testFailureMessage(resp: Response): Promise<string | null> {
     default:
       return `The push service did not deliver the test (${result.reason}).`;
   }
-}
-
-function base64UrlToUint8Array(b64: string): Uint8Array<ArrayBuffer> {
-  const padding = "=".repeat((4 - (b64.length % 4)) % 4);
-  const raw = atob((b64 + padding).replace(/-/g, "+").replace(/_/g, "/"));
-  const buffer = new ArrayBuffer(raw.length);
-  const out = new Uint8Array(buffer);
-  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
-  return out;
 }
 
 interface Snapshot {
@@ -158,8 +152,7 @@ async function refresh() {
   const unsupported = unsupportedState();
   if (unsupported) return publish(gen, { state: unsupported, health: "unknown" });
   try {
-    const perm = Notification.permission;
-    const sub = await currentSubscription();
+    const { permission: perm, sub } = await pushDevice().status();
     if (!live()) return;
     let status: PushStatus;
     try {
@@ -180,7 +173,7 @@ async function refresh() {
       wanted,
       permission: perm,
       subscribed: !!sub,
-      keyMatches: sub && status.public_key ? keyMatches(sub, status.public_key) : null,
+      keyMatches: sub && status.public_key ? sub.keyMatches(status.public_key) : null,
       server: status.subscription ?? null,
     });
     // Re-binds the sub to the current token (#3386), restores one the server dropped, or
@@ -192,7 +185,7 @@ async function refresh() {
       perm === "granted" &&
       (next === "server-forgot" || (next === "healthy" && !status.subscription) || unbound)
     ) {
-      const post = postPush("subscribe", subscribeBody(sub)).catch(() => null);
+      const post = postPush("subscribe", sub.body).catch(() => null);
       registration = Promise.all([registration, post]);
       // Re-posting only restores the server binding; it does not fix a browser key mismatch
       // or a permanent delivery failure, so those health states must survive a successful POST.
@@ -233,9 +226,9 @@ async function enable() {
   const gen = beginAction();
   if (gen === null) return;
   publish(gen, { state: { kind: "asking" } });
+  const device = pushDevice();
   try {
-    // WebKit resolves "denied" for a gestureless request even when already granted.
-    if (Notification.permission !== "granted" && (await Notification.requestPermission()) !== "granted") {
+    if ((await device.requestPermission()) !== "granted") {
       return publish(gen, {
         state: iosTab() ? { kind: "unsupported", reason: "ios-not-standalone" } : { kind: "denied" },
       });
@@ -247,17 +240,16 @@ async function enable() {
       return publish(gen, { state: { kind: "error", message: `Server returned ${vapidResp.status} for VAPID key` } });
     }
     const { public_key } = (await vapidResp.json()) as { public_key: string };
-    const reg = await navigator.serviceWorker.ready;
-    let sub = await reg.pushManager.getSubscription();
+    let { sub } = await device.status();
     // A 404/410 permanently retires a browser endpoint. Re-subscribing the same
     // endpoint only stores a dead subscription again, so renew it before posting.
     const status = sub ? await fetchStatus(sub.endpoint) : null;
-    const keyMismatch = sub && keyMatches(sub, public_key) !== true;
+    const keyMismatch = sub && sub.keyMatches(public_key) !== true;
     const gone = hasFreshGoneFailure(status?.subscription ?? null);
     if (sub && (keyMismatch || gone)) {
       const stale = sub.endpoint;
       const unsubscribed = await sub.unsubscribe().catch(() => false);
-      if (!unsubscribed && (await reg.pushManager.getSubscription())?.endpoint === stale) {
+      if (!unsubscribed && (await device.status()).sub?.endpoint === stale) {
         throw new Error("Could not unsubscribe the expired notification subscription");
       }
       // Browser ownership is already retired; a failed server cleanup must
@@ -265,15 +257,12 @@ async function enable() {
       await postPush("unsubscribe", { endpoint: stale }).catch(() => {});
       sub = null;
     }
-    sub ??= await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: base64UrlToUint8Array(public_key),
-    });
+    sub ??= await device.subscribe(public_key);
     // Also refreshes the server-side origin after the dashboard moved (#1188).
-    const subscribeResp = await postPush("subscribe", subscribeBody(sub));
+    const subscribeResp = await postPush("subscribe", sub.body);
     if (!subscribeResp.ok) {
-      // Don't keep a browser subscription the server has no record of.
-      await sub.unsubscribe().catch(() => {});
+      // Don't keep a subscription the server has no record of.
+      await (inPhoneApp() ? removeAppDevice(sub) : sub.unsubscribe()).catch(() => {});
       return publish(gen, {
         state: { kind: "error", message: `Server returned ${subscribeResp.status} on subscribe` },
       });
@@ -290,19 +279,24 @@ async function enable() {
 async function disable() {
   const gen = beginAction();
   if (gen === null) return;
+  const { health } = snapshot;
   writePushWanted(false);
   publish(gen, { health: "not-wanted", state: { kind: "disabling" } });
   try {
     await registration;
-    const sub = await currentSubscription();
-    if (sub) {
+    const { sub } = await pushDevice().status();
+    if (sub && inPhoneApp()) {
+      await removeAppDevice(sub);
+    } else if (sub) {
       const endpoint = sub.endpoint;
       await sub.unsubscribe().catch(() => {});
       await postPush("unsubscribe", { endpoint }).catch(() => {});
     }
     publish(gen, { state: { kind: "off" } });
   } catch (e) {
-    publish(gen, { state: errorState(e) });
+    if (!inPhoneApp()) return publish(gen, { state: errorState(e) });
+    writePushWanted(true);
+    publish(gen, { health, state: { kind: "enabled", problem: messageOf(e) } });
   } finally {
     endAction(gen);
   }
@@ -314,7 +308,7 @@ async function sendTest() {
   publish(gen, { state: { kind: "sending-test" } });
   try {
     await registration;
-    const sub = await currentSubscription();
+    const { sub } = await pushDevice().status();
     if (!sub) return publish(gen, { state: { kind: "error", message: "No active subscription" } });
     const resp = await postPush("test", { endpoint: sub.endpoint });
     if (!resp.ok)

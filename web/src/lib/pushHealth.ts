@@ -1,6 +1,7 @@
 // Web Push health: whether a device that asked for notifications still gets them.
 
 import { isIOS } from "./platform";
+import { inPhoneApp } from "./pushDevice";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 
 export type PushHealth =
@@ -84,6 +85,8 @@ export function needsAttention(health: PushHealth): boolean {
 
 /** Blocked-permission guidance; a page cannot re-prompt once permission is denied. */
 export function deniedGuidance(): string {
+  // The app also runs on a Mac.
+  if (inPhoneApp()) return "Notifications are blocked. Allow them for aoe in your device's settings.";
   return isIOS()
     ? "Notifications are blocked. Turn them on in iOS Settings > Notifications > Agent of Empires."
     : "Notifications are blocked. Allow them in this site's browser settings.";

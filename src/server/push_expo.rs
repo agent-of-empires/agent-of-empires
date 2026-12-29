@@ -1,0 +1,554 @@
+//! Notifications to the phone app through Expo's push service, which hands them to Apple.
+//!
+//! Unused until the app asks for them: only its `expo:` address leads here. Expo and Apple see
+//! that address and the neutral text; the notification itself is encrypted for the phone.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+use super::push::{device_id, PushState, Subscription};
+use super::push_send::{b64url, encrypt_aes128gcm, SendOutcome};
+
+/// The phone app's name.
+pub(super) const APP_NAME: &str = "aoe";
+
+/// Fixed, so a stored address can never choose where a message goes. Tests reach only the
+/// pretend service they start.
+#[cfg(not(test))]
+const SERVICE: &str = "https://exp.host/--/api/v2/push";
+#[cfg(test)]
+const SERVICE: &str = "http://127.0.0.1:1";
+
+/// Largest content whose encrypted form still fits the 4,096 bytes Apple allows a message,
+/// next to the neutral text and what Expo adds.
+const MAX_CONTENT_BYTES: usize = 2_500;
+
+/// Expo asks senders to wait a few seconds before they try again.
+#[cfg(not(test))]
+const RETRY_AFTER: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const RETRY_AFTER: Duration = Duration::ZERO;
+
+/// Apple's answer to a message is ready by then.
+const RECEIPT_AFTER: Duration = Duration::from_secs(15 * 60);
+
+/// Expo drops the answers after a day.
+const RECEIPT_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Most receipts Expo gives in one request.
+const MAX_TICKETS: usize = 1_000;
+
+pub struct Expo {
+    service: String,
+    /// In memory only: after a restart the next message brings a new one.
+    tickets: Mutex<Vec<Ticket>>,
+    /// Cancelled when aoe stops.
+    pub shutdown: CancellationToken,
+}
+
+/// Expo took a message for a phone; Apple's answer can be fetched under `id`.
+struct Ticket {
+    id: String,
+    endpoint: String,
+    generation: u64,
+    sent: Instant,
+}
+
+impl Default for Expo {
+    fn default() -> Self {
+        Self {
+            service: SERVICE.to_string(),
+            tickets: Default::default(),
+            shutdown: Default::default(),
+        }
+    }
+}
+
+impl Expo {
+    fn keep_ticket(&self, reply: &Value, subscription: &Subscription) {
+        let Some(id) = reply["data"]["id"].as_str() else {
+            return;
+        };
+        let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+        if tickets.len() < MAX_TICKETS {
+            tickets.push(Ticket {
+                id: id.to_string(),
+                endpoint: subscription.endpoint.clone(),
+                generation: subscription.generation,
+                sent: Instant::now(),
+            });
+        }
+    }
+
+    /// Wait until a message may be tried again. False when aoe stops, which leaves no time for it.
+    pub(super) async fn may_retry(&self) -> bool {
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => false,
+            _ = tokio::time::sleep(RETRY_AFTER) => true,
+        }
+    }
+
+    fn take_due(&self, now: Instant) -> Vec<Ticket> {
+        let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+        let (due, wait) = tickets
+            .drain(..)
+            .filter(|t| now.duration_since(t.sent) < RECEIPT_KEPT)
+            .partition(|t| now.duration_since(t.sent) >= RECEIPT_AFTER);
+        *tickets = wait;
+        due
+    }
+
+    /// Keep `due` for the next request, as far as there is room.
+    fn put_back(&self, due: Vec<Ticket>) {
+        let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+        let room = MAX_TICKETS.saturating_sub(tickets.len());
+        tickets.extend(due.into_iter().take(room));
+    }
+}
+
+/// Fetch Apple's answers to the messages.
+pub(super) fn spawn_receipts(state: Arc<super::AppState>) {
+    let Some(push) = state.push.clone() else {
+        return;
+    };
+    let work = state.runtime.work.clone();
+    work.spawn("server.push_receipts", async move {
+        let client = match super::push_send::build_client() {
+            Ok(client) => client,
+            Err(e) => {
+                tracing::error!(target: "push", error = %e, "push: receipts have no reqwest client");
+                return;
+            }
+        };
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = state.shutdown.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            if let Err(e) = check_receipts(&push, &client, Instant::now()).await {
+                tracing::warn!(target: "push", error = %e, "push: no receipts from Expo");
+                tick.reset_after(RECEIPT_AFTER);
+            }
+        }
+    });
+}
+
+async fn fetch_receipts(expo: &Expo, client: &reqwest::Client, due: &[Ticket]) -> Result<Value> {
+    let ids: Vec<&str> = due.iter().map(|t| t.id.as_str()).collect();
+    let response = client
+        .post(format!("{}/getReceipts", expo.service))
+        .json(&json!({ "ids": ids }))
+        .send()
+        .await?;
+    Ok(response.error_for_status()?.json().await?)
+}
+
+/// Remove the phones whose app is gone. One that signed up again since then stays.
+async fn check_receipts(push: &PushState, client: &reqwest::Client, now: Instant) -> Result<()> {
+    let due = push.expo.take_due(now);
+    if due.is_empty() {
+        return Ok(());
+    }
+    let reply = match fetch_receipts(&push.expo, client, &due).await {
+        Ok(reply) => reply,
+        Err(e) => {
+            push.expo.put_back(due);
+            return Err(e);
+        }
+    };
+    for ticket in &due {
+        let receipt = &reply["data"][&ticket.id];
+        if receipt["status"] != "error" {
+            continue;
+        }
+        let code = error_code(receipt);
+        tracing::warn!(target: "push", code, "push: Apple did not take the message");
+        if code != "DeviceNotRegistered" {
+            continue;
+        }
+        let store = &push.store;
+        match store.gc_stale(&ticket.endpoint, ticket.generation).await {
+            Ok(true) => store.record_delivery(&ticket.endpoint, SendOutcome::Gone),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(target: "push", error = %e, "push: phone not removed"),
+        }
+    }
+    Ok(())
+}
+
+/// The phone's Expo token in an `expo:ExponentPushToken[...]` address. Whoever has the token can
+/// notify that phone, so it is never logged.
+pub fn token(endpoint: &str) -> Option<&str> {
+    let token = endpoint.strip_prefix("expo:")?;
+    let id = token
+        .strip_prefix("ExponentPushToken[")?
+        .strip_suffix(']')?;
+    let valid = (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    valid.then_some(token)
+}
+
+/// What the phone decrypts: the payload, without its buttons when it is too big with them.
+/// `None` when it is too big either way.
+fn content(mut payload: Value) -> Result<Option<Vec<u8>>> {
+    let whole = serde_json::to_vec(&payload)?;
+    if whole.len() <= MAX_CONTENT_BYTES {
+        return Ok(Some(whole));
+    }
+    if let Some(fields) = payload.as_object_mut() {
+        fields.remove("actions");
+    }
+    let bare = serde_json::to_vec(&payload)?;
+    Ok((bare.len() <= MAX_CONTENT_BYTES).then_some(bare))
+}
+
+/// `token` is the one in the subscription's address.
+pub(super) async fn send(
+    client: &reqwest::Client,
+    expo: &Expo,
+    subscription: &Subscription,
+    token: &str,
+    payload: Value,
+    ttl_secs: u32,
+) -> Result<SendOutcome> {
+    // A phone has one token for all its computers, but a key pair for each. The key's name tells
+    // the app which one to use, and keeps one computer's notification from replacing another's.
+    let key = &subscription.p256dh;
+    let tag = payload["tag"].as_str().unwrap_or_default();
+    let collapse_id = device_id(&format!("{key}\n{tag}"));
+    let Some(content) = content(payload)? else {
+        tracing::warn!(target: "push", "push: content too big for the phone app");
+        return Ok(SendOutcome::TooLarge);
+    };
+    let message = json!({
+        "to": token,
+        "title": APP_NAME,
+        "body": "You have a new notification",
+        "sound": "default",
+        "mutableContent": true,
+        "ttl": ttl_secs,
+        "collapseId": collapse_id,
+        "data": {
+            "key": device_id(key),
+            "message": b64url(&encrypt_aes128gcm(subscription, &content)?),
+        },
+    });
+    let response = client
+        .post(format!("{}/send", expo.service))
+        .json(&message)
+        .send()
+        .await?;
+    let status = response.status().as_u16();
+    let reply = response.json().await.unwrap_or(Value::Null);
+    let outcome = classify(status, &reply);
+    if outcome == SendOutcome::Delivered {
+        expo.keep_ticket(&reply, subscription);
+    } else {
+        // Expo repeats the phone's token in its messages, so only the code is logged.
+        tracing::warn!(target: "push",
+            status,
+            code = error_code(&reply["data"]),
+            outcome = outcome.as_str(),
+            "push: Expo did not take the message"
+        );
+    }
+    Ok(outcome)
+}
+
+/// Read Expo's answer to one message. Only `DeviceNotRegistered` speaks about the phone; a 404
+/// or 410 is about Expo's own address.
+fn classify(status: u16, reply: &Value) -> SendOutcome {
+    match status {
+        200..=299 if reply["data"]["status"] == "ok" => SendOutcome::Delivered,
+        200..=299 if error_code(&reply["data"]) == "DeviceNotRegistered" => SendOutcome::Gone,
+        413 => SendOutcome::TooLarge,
+        429 | 500.. => SendOutcome::Failed,
+        _ => SendOutcome::Rejected,
+    }
+}
+
+/// The error code of a ticket or receipt, as one of the documented names.
+fn error_code(ticket: &Value) -> &'static str {
+    let code = ticket["details"]["error"].as_str().unwrap_or_default();
+    [
+        "DeviceNotRegistered",
+        "MessageTooBig",
+        "MessageRateExceeded",
+        "MismatchSenderId",
+        "InvalidCredentials",
+    ]
+    .into_iter()
+    .find(|known| *known == code)
+    .unwrap_or("other")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::login::LoginManager;
+    use super::super::push::{deliver, deliver_all, login_binding, PushState};
+    use super::*;
+    use axum::{extract::State, http::StatusCode, http::Uri, Json};
+    use tokio::sync::{mpsc, oneshot};
+
+    const PHONE: &str = "expo:ExponentPushToken[example]";
+
+    /// A request to the pretend service: its path, its body, and where the answer goes.
+    type Request = (String, Value, oneshot::Sender<(u16, Value)>);
+
+    /// Stands in for Expo; the test answers each request itself.
+    struct FakeExpo(mpsc::UnboundedReceiver<Request>);
+
+    impl FakeExpo {
+        async fn start(push: &mut PushState) -> Self {
+            async fn ask(
+                State(requests): State<mpsc::UnboundedSender<Request>>,
+                uri: Uri,
+                body: axum::body::Bytes,
+            ) -> (StatusCode, Json<Value>) {
+                let (reply, answer) = oneshot::channel();
+                // A browser's message is not JSON.
+                let body = serde_json::from_slice(&body).unwrap_or_default();
+                requests.send((uri.path().into(), body, reply)).unwrap();
+                let (status, body) = answer.await.unwrap();
+                (StatusCode::from_u16(status).unwrap(), Json(body))
+            }
+            let (requests, received) = mpsc::unbounded_channel();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            push.expo.service = format!("http://{}", listener.local_addr().unwrap());
+            let app = axum::Router::new().fallback(ask).with_state(requests);
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            Self(received)
+        }
+
+        async fn next(&mut self) -> Request {
+            let wait = std::time::Duration::from_secs(10);
+            let next = tokio::time::timeout(wait, self.0.recv()).await;
+            next.expect("a request to Expo").unwrap()
+        }
+
+        /// Answer the next request, and return its path and body.
+        async fn answer(&mut self, status: u16, reply: Value) -> (String, Value) {
+            let (path, body, answer) = self.next().await;
+            answer.send((status, reply)).unwrap();
+            (path, body)
+        }
+    }
+
+    /// A signed-in phone, and the pretend service its notifications go to.
+    async fn signed_in_phone() -> (tempfile::TempDir, PushState, LoginManager, String, FakeExpo) {
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        let dir = tempfile::tempdir().unwrap();
+        let mut push = PushState::init(dir.path()).unwrap();
+        let expo = FakeExpo::start(&mut push).await;
+        let logins = LoginManager::new(Some("pass"));
+        let login = logins.create_session(&[1; 32], "203.0.113.7", "UA").await;
+        let key = p256::SecretKey::from_slice(&[7; 32]).unwrap().public_key();
+        let phone = Subscription {
+            endpoint: PHONE.into(),
+            p256dh: b64url(key.to_sec1_point(false).as_bytes()),
+            auth: b64url(&[9; 16]),
+            owner_token_hash: [0; 32],
+            user_agent: String::new(),
+            created_at: crate::time::Timestamp::now(),
+            generation: 0,
+            origin: "https://aoe.example.test".into(),
+            login: Some(login_binding(&login)),
+            registration: "reg-1".into(),
+            client: None,
+            silent: Some(false),
+        };
+        push.store.upsert(phone).await.unwrap();
+        (dir, push, logins, login, expo)
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_phone_gets_unreadable_content_and_a_signed_out_one_nothing() {
+        let (_dir, push, logins, login, mut expo) = signed_in_phone().await;
+        let phone = push.store.get(PHONE).await.unwrap();
+        let client = super::super::push_send::build_client().unwrap();
+        let payload = json!({"title": "Claude is waiting", "body": "rm notes.txt",
+            "url": "https://aoe.example.test/session/s-1", "tag": "session-s-1"});
+
+        let (outcome, (path, message)) = tokio::join!(
+            deliver(&push, &logins, &client, &phone, &payload, 60),
+            expo.answer(200, json!({"data": {"status": "ok", "id": "ticket"}}))
+        );
+        assert_eq!(outcome, SendOutcome::Delivered);
+        assert_eq!(path, "/send");
+        assert_eq!(message["to"], "ExponentPushToken[example]");
+        assert_eq!(message["title"], "aoe");
+        assert_eq!(
+            (&message["ttl"], &message["mutableContent"]),
+            (&json!(60), &json!(true))
+        );
+        let sent = message.to_string();
+        for private in ["Claude", "notes.txt", "aoe.example", "session-s-1"] {
+            assert!(!sent.contains(private), "{private} is readable");
+        }
+
+        logins.invalidate_session(&login).await;
+        let outcome = deliver(&push, &logins, &client, &phone, &payload, 60).await;
+        assert_eq!(outcome, SendOutcome::Gone);
+        assert!(expo.0.try_recv().is_err(), "sent after the sign-out");
+    }
+
+    #[test]
+    fn content_too_big_with_its_buttons_goes_without_them() {
+        let payload = |body: usize, token: usize| json!({"body": "b".repeat(body), "actions": [{"token": "t".repeat(token)}]});
+        let sent = |payload| {
+            content(payload)
+                .unwrap()
+                .map(|c| String::from_utf8(c).unwrap())
+        };
+        assert!(sent(payload(100, 100)).unwrap().contains("actions"));
+        let bare = sent(payload(100, MAX_CONTENT_BYTES)).unwrap();
+        assert!(bare.contains("bbb") && !bare.contains("actions"));
+        assert_eq!(sent(payload(MAX_CONTENT_BYTES, 100)), None);
+    }
+
+    #[test]
+    fn only_expos_word_about_the_phone_counts_as_gone() {
+        use SendOutcome::*;
+        let error = |code| json!({"data": {"status": "error", "details": {"error": code}}});
+        let cases = [
+            (
+                200,
+                json!({"data": {"status": "ok", "id": "ticket"}}),
+                Delivered,
+            ),
+            (200, error("DeviceNotRegistered"), Gone),
+            (200, error("InvalidCredentials"), Rejected),
+            (200, Value::Null, Rejected),
+            (404, Value::Null, Rejected),
+            (410, Value::Null, Rejected),
+            (413, Value::Null, TooLarge),
+            (429, Value::Null, Failed),
+            (503, Value::Null, Failed),
+        ];
+        for (status, reply, want) in cases {
+            assert_eq!(classify(status, &reply), want, "{status} {reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_phone_whose_expo_hangs_does_not_hold_up_a_browser() {
+        let (_dir, push, logins, _login, mut expo) = signed_in_phone().await;
+        let phone = push.store.get(PHONE).await.unwrap();
+        let mut browser = phone.clone();
+        browser.endpoint = format!("{}/browser", push.expo.service);
+        push.store.upsert(browser.clone()).await.unwrap();
+        let browser = push.store.get(&browser.endpoint).await.unwrap();
+        let client = super::super::push_send::build_client().unwrap();
+
+        let payload = json!({"tag": "session-s-1"});
+        let messages = vec![(phone, payload.clone()), (browser, payload)];
+        tokio::join!(
+            deliver_all(&push, &logins, &client, messages, 60, false),
+            async {
+                // Neither is answered before both have arrived.
+                let (first, second) = (expo.next().await, expo.next().await);
+                let mut paths = [first.0, second.0];
+                paths.sort();
+                assert_eq!(paths, ["/browser", "/send"]);
+                for answer in [first.2, second.2] {
+                    answer
+                        .send((200, json!({"data": {"status": "ok"}})))
+                        .unwrap();
+                }
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_try_goes_only_to_a_signed_in_phone_and_not_while_aoe_stops() {
+        for (signs_out, stops, want) in [
+            (false, false, SendOutcome::Delivered),
+            (true, false, SendOutcome::Gone),
+            (false, true, SendOutcome::Failed),
+        ] {
+            let (_dir, push, logins, login, mut expo) = signed_in_phone().await;
+            let phone = push.store.get(PHONE).await.unwrap();
+            let client = super::super::push_send::build_client().unwrap();
+            let payload = json!({"tag": "session-s-1"});
+            let (outcome, ()) = tokio::join!(
+                deliver(&push, &logins, &client, &phone, &payload, 60),
+                async {
+                    let (.., answer) = expo.next().await;
+                    if signs_out {
+                        logins.invalidate_session(&login).await;
+                    }
+                    if stops {
+                        push.expo.shutdown.cancel();
+                    }
+                    answer.send((503, Value::Null)).unwrap();
+                    if want == SendOutcome::Delivered {
+                        expo.answer(200, json!({"data": {"status": "ok", "id": "ticket"}}))
+                            .await;
+                    }
+                }
+            );
+            assert_eq!(outcome, want);
+            assert!(expo.0.try_recv().is_err(), "one more try too many");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_phone_whose_app_is_gone_is_removed_unless_it_signed_up_again() {
+        for signs_up_again in [false, true] {
+            let (_dir, push, _logins, _login, mut expo) = signed_in_phone().await;
+            let phone = push.store.get(PHONE).await.unwrap();
+            let client = super::super::push_send::build_client().unwrap();
+            push.expo
+                .keep_ticket(&json!({"data": {"id": "ticket"}}), &phone);
+            if signs_up_again {
+                let mut again = phone.clone();
+                again.auth = b64url(&[8; 16]);
+                push.store.upsert(again).await.unwrap();
+            }
+
+            check_receipts(&push, &client, Instant::now())
+                .await
+                .unwrap();
+            assert!(expo.0.try_recv().is_err(), "asked too early");
+
+            let later = Instant::now() + RECEIPT_AFTER;
+            let (failed, _) = tokio::join!(
+                check_receipts(&push, &client, later),
+                expo.answer(503, Value::Null)
+            );
+            failed.unwrap_err();
+
+            let gone = json!({"status": "error", "details": {"error": "DeviceNotRegistered"}});
+            let (checked, (path, body)) = tokio::join!(
+                check_receipts(&push, &client, later),
+                expo.answer(200, json!({"data": {"ticket": gone}}))
+            );
+            checked.unwrap();
+            assert_eq!(
+                (path.as_str(), body),
+                ("/getReceipts", json!({"ids": ["ticket"]}))
+            );
+            assert_eq!(push.store.get(PHONE).await.is_some(), signs_up_again);
+
+            check_receipts(&push, &client, later).await.unwrap();
+            assert!(expo.0.try_recv().is_err(), "asked twice");
+
+            if !signs_up_again {
+                let failure = || push.store.delivery(PHONE).and_then(|d| d.last_failure);
+                assert_eq!(failure(), Some("gone"));
+                push.store.upsert(phone).await.unwrap();
+                assert_eq!(failure(), None, "installed again");
+            }
+        }
+    }
+}

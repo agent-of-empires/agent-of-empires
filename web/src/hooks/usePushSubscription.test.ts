@@ -4,6 +4,8 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setServerDown } from "../lib/connectionState";
+import { APP_ANSWER_MS } from "../lib/pushDevice";
+import { deniedGuidance } from "../lib/pushHealth";
 import { usePushSubscription, type PushState } from "./usePushSubscription";
 
 type Hook = ReturnType<typeof usePushSubscription>;
@@ -224,6 +226,92 @@ async function act_(result: { current: Hook }, action: keyof Omit<Hook, "state">
   });
   return result.current.state;
 }
+
+describe("usePushSubscription in the phone app", () => {
+  const subscription = { endpoint: "expo:example", keys: { p256dh: "key", auth: "auth" }, silent: false };
+
+  function installApp(permission: NotificationPermission) {
+    let held: typeof subscription | null = null;
+    const app = {
+      status: async () => ({ permission, subscription: held }),
+      requestPermission: async () => permission,
+      subscribe: vi.fn(async () => (held = subscription)),
+      unsubscribe: vi.fn(async () => {
+        held = null;
+      }),
+    };
+    vi.stubGlobal("aoeAppPush", app);
+    removePushManager();
+    setUserAgent(IOS_UA);
+    setInsecureHost("192.168.1.5");
+    return app;
+  }
+
+  it("names the app, and not a web page, in the way to the settings, also on a Mac", () => {
+    setUserAgent(IOS_UA);
+    expect(deniedGuidance()).toMatch(/> Agent of Empires\.$/);
+    installApp("denied");
+    expect(deniedGuidance()).toMatch(/for aoe in your device's settings/);
+    setUserAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15");
+    expect(deniedGuidance()).toMatch(/for aoe in your device's settings/);
+  });
+
+  it("makes no keys when the phone refuses", async () => {
+    const app = installApp("denied");
+    const { result } = await mountAndSettle();
+    expect(await act_(result, "enable")).toEqual({ kind: "denied" });
+    expect(app.subscribe).not.toHaveBeenCalled();
+    expect(called("/api/push/subscribe")).toBe(false);
+  });
+
+  it("forgets the keys when the server rejects the phone", async () => {
+    const app = installApp("granted");
+    installFetch({ subscribe: 403 });
+    const { result } = await mountAndSettle();
+    expect(await act_(result, "enable")).toEqual(error("Server returned 403 on subscribe"));
+    expect(app.unsubscribe).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the keys when the server may still send after a failed enable", async () => {
+    const app = installApp("granted");
+    installFetch({ subscribe: 500, unsubscribe: 500 });
+    const { result } = await mountAndSettle();
+    expect(await act_(result, "enable")).toEqual(error("Server returned 500 on subscribe"));
+    expect(app.unsubscribe).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { answer: 500, registered: true, problem: "Server returned 500" },
+    { answer: 500, registered: false, problem: "Server returned 500" }, // removed, but not saved
+    { answer: new Error("offline"), registered: true, problem: "offline" },
+    { answer: 403, registered: true, problem: "Server returned 403" },
+    { answer: 403, registered: false, problem: null }, // already gone
+  ])("is off only when the server let go: $answer, registered $registered", async ({ answer, registered, problem }) => {
+    const app = installApp("granted");
+    installFetch({ unsubscribeResponses: () => answer, ...statusWith(serverSub({ registered })) });
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    const state = await act_(result, "disable");
+    expect(state).toEqual(problem ? { kind: "enabled", problem } : { kind: "off" });
+    expect(app.unsubscribe).toHaveBeenCalledTimes(problem ? 0 : 1);
+    expect(localStorage.getItem("aoe.push.wanted")).toBe(problem ? "1" : null);
+  });
+
+  it("frees the buttons when the app never answers", async () => {
+    const app = installApp("granted");
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    app.unsubscribe.mockReturnValue(new Promise(() => {}));
+    vi.useFakeTimers();
+    try {
+      const disabled = act_(result, "disable");
+      await vi.advanceTimersByTimeAsync(APP_ANSWER_MS);
+      expect(await disabled).toEqual({ kind: "enabled", problem: "The app did not answer." });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("usePushSubscription enable()", () => {
   it("requests permission, fetches the VAPID key, subscribes, and registers", async () => {

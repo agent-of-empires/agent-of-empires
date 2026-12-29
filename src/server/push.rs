@@ -349,6 +349,10 @@ pub struct Subscription {
     /// `None` on subscriptions stored before device tracking.
     #[serde(default)]
     pub client: Option<[u8; 32]>,
+    /// Whether the device takes messages that show nothing, as it said when it subscribed.
+    /// `None` when it did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent: Option<bool>,
 }
 
 impl Subscription {
@@ -679,6 +683,10 @@ impl SubscriptionStore {
                     sub.generation = existing.generation;
                 }
             }
+            // A phone keeps its address when the app is installed again; a browser gets a new one.
+            if !guard.contains_key(&endpoint) && super::push_expo::token(&endpoint).is_some() {
+                self.forget_deliveries([&endpoint]);
+            }
             let generation = sub.generation;
             guard.insert(sub.endpoint.clone(), sub);
             generation
@@ -707,6 +715,9 @@ impl SubscriptionStore {
         if removed {
             self.forget_deliveries([&endpoint.to_string()]);
             self.mark_dirty(std::slice::from_ref(&endpoint.to_string()));
+        }
+        // Also when an earlier removal was not saved: a restart would bring the device back.
+        if removed || self.has_unsaved_changes_for(endpoint) {
             self.persist().await?;
         }
         Ok(removed)
@@ -779,6 +790,7 @@ impl SubscriptionStore {
 /// The push feature's mutable state, owned by `AppState.push`.
 pub struct PushState {
     pub vapid: VapidKeypair,
+    pub expo: super::push_expo::Expo,
     pub store: SubscriptionStore,
     /// Random key used to sign notification action tokens, stored beside
     /// `push.vapid.json`. Kept separate from the VAPID keypair so a VAPID
@@ -1011,6 +1023,7 @@ impl PushState {
         let store = SubscriptionStore::load_or_empty(app_dir.join(SUBSCRIPTIONS_FILE));
         Ok(Self {
             vapid,
+            expo: Default::default(),
             action_key,
             store,
             subject: VAPID_SUBJECT.to_string(),
@@ -2132,15 +2145,61 @@ pub fn is_apple_endpoint(endpoint: &str) -> bool {
 }
 
 /// Whether a push that the service worker handles without showing anything may go to
-/// this subscription.
+/// this subscription. Everything sent through Expo shows at least its neutral text.
 pub fn accepts_silent_push(sub: &Subscription) -> bool {
-    !is_apple_endpoint(&sub.endpoint)
+    super::push_expo::token(&sub.endpoint).is_none()
+        && sub
+            .silent
+            .unwrap_or_else(|| !is_apple_endpoint(&sub.endpoint))
+}
+
+/// Send one push. When Expo can't take one for the phone app, try once more, with every check
+/// again.
+pub async fn deliver<T: Serialize>(
+    push: &PushState,
+    login: &super::login::LoginManager,
+    client: &reqwest::Client,
+    sub: &Subscription,
+    payload: &T,
+    ttl_secs: u32,
+) -> super::push_send::SendOutcome {
+    let outcome = deliver_once(push, login, client, sub, payload, ttl_secs).await;
+    if outcome != super::push_send::SendOutcome::Failed
+        || super::push_expo::token(&sub.endpoint).is_none()
+    {
+        return outcome;
+    }
+    if !push.expo.may_retry().await {
+        return outcome;
+    }
+    deliver_once(push, login, client, sub, payload, ttl_secs).await
+}
+
+/// Send each device its message, side by side: one whose push service is slow holds up no other.
+/// `silent` messages show nothing, so each that arrives is counted.
+pub async fn deliver_all<T: Serialize>(
+    push: &PushState,
+    login: &super::login::LoginManager,
+    client: &reqwest::Client,
+    messages: Vec<(Subscription, T)>,
+    ttl_secs: u32,
+    silent: bool,
+) {
+    use futures_util::StreamExt;
+    futures_util::stream::iter(messages)
+        .for_each_concurrent(SEND_CONCURRENCY, |(sub, payload)| async move {
+            let outcome = deliver(push, login, client, &sub, &payload, ttl_secs).await;
+            if silent && outcome == super::push_send::SendOutcome::Delivered {
+                push.count_silent(&sub.endpoint, false);
+            }
+        })
+        .await;
 }
 
 /// Send one push, record its outcome, and drop the subscription when the push service
 /// says it can never be delivered. Skips a device removed or signed out since the caller read
 /// the list.
-pub async fn deliver<T: Serialize>(
+async fn deliver_once<T: Serialize>(
     push: &PushState,
     login: &super::login::LoginManager,
     client: &reqwest::Client,
@@ -2192,6 +2251,9 @@ use super::AppState;
 pub struct SubscribeBody {
     pub endpoint: String,
     pub keys: SubscribeKeys,
+    /// [`Subscription::silent`]. Browsers do not send it.
+    #[serde(default)]
+    pub silent: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2352,24 +2414,9 @@ pub async fn subscribe(
         return Err(StatusCode::BAD_REQUEST.into_response());
     }
 
-    // The daemon POSTs to whatever is stored here, so an unvalidated endpoint
-    // turns this route into a request forwarder into anything the daemon can
-    // reach. A push service is always https, and never a literal loopback,
-    // private or link-local address: same address rules as callbacks, which
-    // `callback::validate_callback_url` already encodes.
-    let endpoint_url =
-        reqwest::Url::parse(&body.endpoint).map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
-    if endpoint_url.scheme() != "https" {
-        return Err(StatusCode::BAD_REQUEST.into_response());
-    }
-    if let Some(host) = endpoint_url.host_str() {
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            if crate::server::callback::is_forbidden_target(ip) {
-                return Err(StatusCode::BAD_REQUEST.into_response());
-            }
-        }
-    }
+    // The endpoint path is a capability; only its host may be logged.
+    let endpoint_host =
+        push_service(&body.endpoint).ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
 
     let user_agent = headers
         .get(axum::http::header::USER_AGENT)
@@ -2380,8 +2427,6 @@ pub async fn subscribe(
 
     let externally_secure = state.ingress(peer, &headers).externally_secure;
     let origin = extract_request_origin(&headers, externally_secure).unwrap_or_default();
-    // The endpoint path is a capability; only its host may be logged.
-    let endpoint_host = endpoint_url.host_str().unwrap_or_default().to_string();
 
     let _gate = state.push_login_gate.lock().await;
     let login_session = session.map(|Extension(session)| session.0);
@@ -2407,6 +2452,7 @@ pub async fn subscribe(
         login: login_session.as_deref().map(login_binding),
         registration: new_registration_id(),
         client: Some(client),
+        silent: body.silent,
     };
     push.store
         .upsert(sub)
@@ -2414,6 +2460,32 @@ pub async fn subscribe(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     tracing::info!(target: "push", origin = %endpoint_host, "push subscription added");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The host that takes messages for `endpoint`, or `None` when it may not be stored.
+///
+/// The daemon POSTs to whatever is stored here, so an unvalidated endpoint
+/// turns this route into a request forwarder into anything the daemon can
+/// reach. A push service is always https, and never a literal loopback,
+/// private or link-local address: same address rules as callbacks, which
+/// `callback::validate_callback_url` already encodes. The phone app's address names no host.
+fn push_service(endpoint: &str) -> Option<String> {
+    if super::push_expo::token(endpoint).is_some() {
+        return Some("expo".to_string());
+    }
+    let url = reqwest::Url::parse(endpoint).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let host = url.host_str().unwrap_or_default();
+    let ip = host.trim_start_matches('[').trim_end_matches(']');
+    if ip
+        .parse()
+        .is_ok_and(crate::server::callback::is_forbidden_target)
+    {
+        return None;
+    }
+    Some(host.to_string())
 }
 
 /// Extract the client's origin (scheme + host + optional port) from the request headers.
@@ -2548,9 +2620,13 @@ pub async fn test(
         );
         return Err(StatusCode::CONFLICT.into_response());
     };
+    let title = match super::push_expo::token(&subscription.endpoint) {
+        Some(_) => super::push_expo::APP_NAME,
+        None => "Agent of Empires",
+    };
     let payload = super::push_send::PushPayload {
         kind: None,
-        title: "Agent of Empires".to_string(),
+        title: title.to_string(),
         body: "Test notification. If you see this on your lock screen, push is working."
             .to_string(),
         url,
@@ -2843,6 +2919,7 @@ mod tests {
             login: login.map(login_binding),
             registration: TEST_REGISTRATION.into(),
             client: None,
+            silent: None,
         }
     }
 
@@ -3018,6 +3095,7 @@ mod tests {
                     p256dh: "pk".into(),
                     auth: "auth".into(),
                 },
+                silent: None,
             })),
         )
         .await;
@@ -3061,6 +3139,7 @@ mod tests {
                     p256dh: "pk".into(),
                     auth: "auth".into(),
                 },
+                silent: None,
             })),
         )
         .await;
@@ -3750,6 +3829,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         store.upsert(sub.clone()).await.unwrap();
         store.upsert(sub.clone()).await.unwrap();
@@ -3772,7 +3852,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persist_failure_keeps_pending_flag_set() {
+    async fn a_removal_that_was_not_saved_is_saved_by_the_next_try() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("push.subscriptions.json");
         let store = SubscriptionStore::load_or_empty(path.clone());
@@ -3789,6 +3869,7 @@ mod tests {
                 login: None,
                 registration: String::new(),
                 client: None,
+                silent: None,
             })
             .await
             .unwrap();
@@ -3797,13 +3878,15 @@ mod tests {
         // Make the store path a directory so the next write fails.
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(store.persist().await.is_err());
+        let remove = || store.remove_if_owner("https://push.example/abc", &[1u8; 32], None);
+        assert!(remove().await.is_err());
         assert!(store.has_unsaved_changes());
 
-        // Restore the path and retry; pending clears on success.
+        // The row is already gone from memory, but a restart would bring it back.
         std::fs::remove_dir(&path).unwrap();
-        store.persist().await.unwrap();
+        assert!(!remove().await.unwrap());
         assert!(!store.has_unsaved_changes());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
     }
 
     #[tokio::test]
@@ -3854,6 +3937,7 @@ mod tests {
             login: None,
             registration: "reg-1".into(),
             client,
+            silent: None,
         };
         let all = || {
             vec![
@@ -3900,18 +3984,29 @@ mod tests {
     }
 
     #[test]
-    fn silent_pushes_skip_apple_endpoints_only() {
+    fn silent_pushes_skip_apple_the_app_and_a_device_that_refused_them() {
         let cases = [
-            ("https://web.push.apple.com/QGuQyavXutnMH8r", false),
-            ("https://api.push.apple.com/3/device/abc", false),
-            ("https://fcm.googleapis.com/fcm/send/abc", true),
-            ("https://updates.push.services.mozilla.com/wpush/v2/x", true),
-            ("https://wns2-bn3p.notify.windows.com/w/?token=x", true),
-            ("https://push.apple.com.evil.example/x", true),
-            ("https://notpush.apple.com/x", true),
-            ("not a url", true),
+            ("https://web.push.apple.com/QGuQyavXutnMH8r", None, false),
+            ("https://api.push.apple.com/3/device/abc", None, false),
+            ("https://fcm.googleapis.com/fcm/send/abc", None, true),
+            (
+                "https://updates.push.services.mozilla.com/wpush/v2/x",
+                None,
+                true,
+            ),
+            (
+                "https://wns2-bn3p.notify.windows.com/w/?token=x",
+                None,
+                true,
+            ),
+            ("https://push.apple.com.evil.example/x", None, true),
+            ("https://notpush.apple.com/x", None, true),
+            ("not a url", None, true),
+            ("https://push.example/x", Some(false), false),
+            ("expo:ExponentPushToken[example]", None, false),
+            ("expo:ExponentPushToken[example]", Some(true), false),
         ];
-        for (endpoint, silent_ok) in cases {
+        for (endpoint, silent, silent_ok) in cases {
             let sub = Subscription {
                 endpoint: endpoint.into(),
                 p256dh: "pk".into(),
@@ -3924,6 +4019,7 @@ mod tests {
                 login: None,
                 registration: String::new(),
                 client: None,
+                silent,
             };
             assert_eq!(accepts_silent_push(&sub), silent_ok, "{endpoint}");
         }
@@ -3970,6 +4066,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         for endpoint in ["https://p/unsub", "https://p/dead"] {
             store.upsert(sub(endpoint)).await.unwrap();
@@ -4014,6 +4111,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         store.upsert(sub).await.unwrap();
 
@@ -4048,6 +4146,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         assert_eq!(
             build_push_url(&sub, "/session/abc").as_deref(),
@@ -4069,6 +4168,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         assert_eq!(
             build_push_url(&sub, "/").as_deref(),
@@ -4090,6 +4190,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         assert_eq!(build_push_url(&sub, "/session/abc"), None);
     }
@@ -4616,6 +4717,7 @@ mod tests {
                 p256dh: "key".into(),
                 auth: "auth".into(),
             },
+            silent: None,
         };
         let result = subscribe(
             State(state.clone()),
@@ -4632,7 +4734,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn subscribe_refuses_endpoints_that_are_not_public_https() {
+    async fn subscribe_takes_only_public_https_and_the_phone_apps_address() {
         let _home = crate::session::test_support::isolate_app_dir();
         let tmp = tempfile::tempdir().unwrap();
         let state = push_test_state(tmp.path());
@@ -4640,13 +4742,20 @@ mod tests {
             "http://push.example/x",
             "https://127.0.0.1/x",
             "https://[::1]/x",
+            "expo:https://push.example/x",
+            "expo:ExponentPushToken[]",
+            "expo:ExponentPushToken[a]/x",
         ] {
             let status = subscribe_as_first_owner(&state, endpoint).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint}");
         }
-        let accepted =
-            subscribe_as_first_owner(&state, "https://fcm.googleapis.com/fcm/send/x").await;
-        assert_eq!(accepted, StatusCode::NO_CONTENT);
+        for endpoint in [
+            "https://fcm.googleapis.com/fcm/send/x",
+            "expo:ExponentPushToken[example]",
+        ] {
+            let accepted = subscribe_as_first_owner(&state, endpoint).await;
+            assert_eq!(accepted, StatusCode::NO_CONTENT, "{endpoint}");
+        }
     }
 
     #[tokio::test]
@@ -4735,6 +4844,7 @@ mod tests {
             login: None,
             registration: "reg-test".into(),
             client: None,
+            silent: None,
         };
         store.upsert(sub).await.unwrap();
         for path in [vapid, subs] {
