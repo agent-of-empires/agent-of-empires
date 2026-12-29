@@ -3,6 +3,7 @@
 // on a phone and a desktop, and the toggles' counts in a grey user palette.
 
 import type { Locator } from "@playwright/test";
+import { mockAcpSession, openStructuredSession, usageUpdated } from "./helpers/acpMock";
 import { test, expect } from "./helpers/mockedTest";
 import { sessionResponse } from "./helpers/sessions";
 import { iPhone13 } from "./helpers/viewports";
@@ -43,6 +44,8 @@ const THEMES = {
       "--color-surface-850": "#f5f6f9",
       "--color-surface-800": "#e8eaee",
       "--color-surface-700": "#bcc0cc",
+      "--color-status-warning": "#fe640b",
+      "--color-status-warning-text": "#9d3e07",
       "--color-status-waiting": "#da5609",
       "--color-status-waiting-text": "#943a06",
       "--color-status-unread": "#7287fd",
@@ -177,6 +180,35 @@ for (const [name, theme] of Object.entries(THEMES)) {
     });
   });
 }
+
+test("Latte warning text and compaction actions read against their fills", async ({ page }) => {
+  const name = "catppuccin-latte";
+  const { appearance, cssVars } = THEMES[name];
+  await serveTheme(name, appearance, cssVars)(page);
+  const session = await mockAcpSession(page, {
+    about: { read_only: false, build_flavor: "debug", acp_compaction_reminder: true },
+    reducedState: { available_commands: [{ name: "compact", description: "Compact the context" }] },
+    initialEvents: [usageUpdated({ used: 80, size: 100, cost: null })],
+  });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openStructuredSession(page, session);
+  await expect(page.locator("html")).toHaveAttribute("data-theme", name);
+  const warningColor = rgb(cssVars["--color-status-warning-text"]);
+  const compact = page.getByRole("button", { name: "Compact now" });
+  const dismiss = page.getByRole("button", { name: "Dismiss compaction reminder" });
+  await expect(page.getByTestId("compaction-reminder")).toBeVisible();
+  const badge = page.getByLabel("Debug build", { exact: true });
+  await expect(badge).toHaveCSS("color", warningColor);
+  expect((await ink(badge)).contrast).toBeGreaterThanOrEqual(4.5);
+  for (const control of [compact, dismiss]) {
+    await expect(control).toHaveCSS("color", warningColor);
+    expect((await ink(control)).contrast).toBeGreaterThanOrEqual(4.5);
+    await control.hover();
+    await expect(control).toHaveCSS("background-color", rgb(cssVars["--color-surface-850"]));
+    expect((await ink(control)).contrast).toBeGreaterThanOrEqual(4.5);
+    await page.mouse.move(0, 0);
+  }
+});
 
 // A user palette whose unread text stays white because no step reads on both its grey page and darker sidebar: at
 // 4.17:1 on the toggles' page-coloured fill, so their counts take the token stepped for that fill (resolved.rs).

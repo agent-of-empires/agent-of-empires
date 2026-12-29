@@ -593,7 +593,7 @@ function QueuedPromptRow({
               {prompt.text}
             </button>
           </div>
-          {prompt.held && <p className="mt-0.5 text-[11px] text-status-warning">Delivery unconfirmed</p>}
+          {prompt.held && <p className="mt-0.5 text-[11px] text-status-warning-text">Delivery unconfirmed</p>}
           {isLong && (
             <button
               type="button"

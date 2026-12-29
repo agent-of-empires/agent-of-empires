@@ -2,7 +2,7 @@
 
 import type { ReactNode } from "react";
 
-import { CAPTION } from "../lib/surfaces";
+import { CAPTION, WARNING_CONTROL_COLORS } from "../lib/surfaces";
 
 /** A section's caption with an optional line under it, as Settings captions its groups. */
 export function SectionHeading({
@@ -24,7 +24,7 @@ export function SectionHeading({
 
 const NOTICE_TONE = {
   error: "border-status-error/40 bg-status-error/10 text-status-error-text",
-  warning: "border-status-warning/40 bg-status-warning/10 text-status-warning",
+  warning: "border-status-warning/40 bg-status-warning/10 text-status-warning-text",
   info: "border-surface-700/50 bg-surface-800 text-text-secondary",
 } as const;
 
@@ -71,7 +71,11 @@ export function PanelMessage({
   className?: string;
 }) {
   const color =
-    tone === "error" ? "text-status-error-text" : tone === "warning" ? "text-status-warning" : "text-text-secondary";
+    tone === "error"
+      ? "text-status-error-text"
+      : tone === "warning"
+        ? "text-status-warning-text"
+        : "text-text-secondary";
   return (
     <p role={role} data-testid={testId} className={`text-[13px] md:text-body leading-normal ${color} ${className}`}>
       {children}
@@ -112,7 +116,7 @@ export function WarningStrip({
         type="button"
         onClick={onDismiss}
         aria-label={dismissLabel}
-        className="flex h-7 w-7 max-md:h-11 max-md:w-11 shrink-0 cursor-pointer items-center justify-center rounded-md text-base text-status-warning/80 transition-colors hover:bg-status-warning/20 hover:text-status-warning"
+        className={`flex h-7 w-7 max-md:h-11 max-md:w-11 shrink-0 cursor-pointer items-center justify-center rounded-md text-base transition-colors ${WARNING_CONTROL_COLORS}`}
       >
         &times;
       </button>

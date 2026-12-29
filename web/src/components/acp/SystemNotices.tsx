@@ -76,7 +76,7 @@ export function SystemNotices({
   const lost = (exhausted && !daemonDown && !offlineCardInView) || !!reconnectHere;
   if (lines.length === 0 && !lost) return null;
   return (
-    <div className="bg-status-warning/15 border-b border-status-warning/30 px-4 py-1.5 space-y-1 text-xs md:text-meta text-status-warning">
+    <div className="bg-status-warning/15 border-b border-status-warning/30 px-4 py-1.5 space-y-1 text-xs md:text-meta text-status-warning-text">
       {lines.map((text) => (
         <div key={text}>{text}</div>
       ))}
