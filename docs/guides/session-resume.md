@@ -129,6 +129,8 @@ An explicit `--store` requires the Daemon's local Unix socket. Pi/OMP transcript
 For other agents that support sandboxed pinning, keep the container running so AoE
 can resolve its environment and canonical paths.
 
+If a plugin launches the agent without declaring `resume`, AoE refuses to pin a conversation to a terminal session, or to one with a pending switch to Terminal view, because the plugin's terminal launch can't open it.
+
 This records an assertion about the intended native target, separately from any observed conversation. The pin is sticky. If the execution context changes, restore it or explicitly rebind the intended conversation before retrying. Legacy IDs and IDs from old unqualified publishers remain unknown after migration; current configuration does not relabel them.
 
 When a launch requests resume, AoE preserves an unknown stored ID and attempts it only when native execution resolves. A qualified capture can establish its binding. If the native resume probe fails, AoE preserves the ID, records a durable failure marker, and returns `resume_failed` without starting fresh in that call. The probe watches a host resume for about 2 seconds. A sandboxed resume of an agent whose detection can read idle from the screen, by a manifest rule other than its hook or title, is watched for up to 10 seconds, until the screen reads idle, because the agent starts inside the container after `docker exec` does. Other sandboxed agents get the host's probe.

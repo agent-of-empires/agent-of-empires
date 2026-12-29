@@ -242,6 +242,7 @@ pub(crate) fn instance() -> Value {
                 "options": ["overlay.mountopt=nodev"],
             },
         },
+        "unsaved_container": "s",
         "sandbox_store_generation": 200_u8,
         "sandbox_store_transition_paths": [{"source": "/a", "destination": "/b"}],
         "sandbox_content_policy": 200_u8,
