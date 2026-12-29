@@ -301,6 +301,70 @@ async fn plugin_cli_never_posts_to_a_missing_legacy_or_denied_catalog() {
 
 #[tokio::test]
 #[parallel]
+async fn rejected_catalog_cookie_is_evicted_without_replaying_discovery() {
+    use axum::{
+        http::{header, HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::json;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let fixture = Fixture::new();
+    let logins = Arc::new(AtomicUsize::new(0));
+    let gets = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/api/login",
+            post({
+                let logins = logins.clone();
+                move || async move {
+                    let serial = logins.fetch_add(1, Ordering::SeqCst);
+                    (
+                        [(header::SET_COOKIE, format!("aoe_session=cookie-{serial}"))],
+                        Json(json!({})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/plugins/commands",
+            get({
+                let gets = gets.clone();
+                move |headers: HeaderMap| async move {
+                    let request = gets.fetch_add(1, Ordering::SeqCst);
+                    let cookie = headers.get(header::COOKIE).unwrap();
+                    if request == 0 && cookie == "aoe_session=cookie-0"
+                        || request == 2 && cookie == "aoe_session=cookie-1"
+                    {
+                        Json(json!({"commands":[]})).into_response()
+                    } else {
+                        StatusCode::UNAUTHORIZED.into_response()
+                    }
+                }
+            }),
+        );
+    let (url, server) = plugin_http_fixture(app).await;
+    for (code, expected_logins) in [(0, 1), (125, 1), (0, 2)] {
+        let cmd = fixture.command(&["plugin", "commands", "--daemon-url", &url]);
+        let result = tokio::process::Command::from(cmd)
+            .env("AOE_DAEMON_PASSPHRASE", "configured")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(result.status.code(), Some(code), "{result:?}");
+        assert_eq!(logins.load(Ordering::SeqCst), expected_logins);
+    }
+    assert_eq!(gets.load(Ordering::SeqCst), 3);
+    fixture.assert_not_started();
+    server.abort();
+}
+
+#[tokio::test]
+#[parallel]
 async fn plugin_cli_interruption_and_connection_loss_do_not_replay() {
     use axum::{
         body::Body,
@@ -372,6 +436,13 @@ fn only_a_valid_explicit_local_plugin_run_can_start_the_daemon() {
         vec!["plugin", "commands"],
         vec!["plugin", "run", "acme.missing"],
         vec!["--daemon-url=", "plugin", "run", "acme.missing", "status"],
+        vec![
+            "--no-autostart=oops",
+            "plugin",
+            "run",
+            "acme.missing",
+            "status",
+        ],
         vec!["--no-autostart", "plugin", "run", "acme.missing", "status"],
     ] {
         let answer = fixture.run(&args);

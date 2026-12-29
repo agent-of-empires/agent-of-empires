@@ -360,16 +360,27 @@ impl DaemonClient {
         cookie: &str,
         binding_secret: &str,
     ) -> Result<Self, DaemonClientError> {
-        Self::with_credentials(
-            base_url,
-            vec![
-                (COOKIE, sensitive_header(cookie)?),
-                (
-                    HeaderName::from_static("x-aoe-device-binding"),
-                    sensitive_header(binding_secret)?,
-                ),
-            ],
-        )
+        Self::with_session_and_bearer(base_url, cookie, binding_secret, None)
+    }
+
+    /// Offer a session and a bearer together when the Daemon's auth mode may have changed.
+    pub fn with_session_and_bearer(
+        base_url: &str,
+        cookie: &str,
+        binding_secret: &str,
+        bearer_token: Option<&str>,
+    ) -> Result<Self, DaemonClientError> {
+        let mut credentials = vec![
+            (COOKIE, sensitive_header(cookie)?),
+            (
+                HeaderName::from_static("x-aoe-device-binding"),
+                sensitive_header(binding_secret)?,
+            ),
+        ];
+        if let Some(authorization) = authorization_header(bearer_token)? {
+            credentials.push((AUTHORIZATION, authorization));
+        }
+        Self::with_credentials(base_url, credentials)
     }
 
     fn with_credentials(

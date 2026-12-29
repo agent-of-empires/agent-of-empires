@@ -608,7 +608,11 @@ impl PluginHost {
                 None
             };
             if RequestInstant::now() >= deadline {
-                return Err(WorkerRequestError::AdmissionTimeout);
+                return Err(if require_active {
+                    WorkerRequestError::AdmissionTimeout
+                } else {
+                    WorkerRequestError::Timeout
+                });
             }
             table.running.get(plugin_id).is_some_and(|w| {
                 w.inbound.as_ref().is_some_and(|tx| {
@@ -1439,10 +1443,13 @@ async fn write_stdin(
                     }
                     if let Some(active) = active {
                         let worker = WorkerRef { plugin_id: &active.plugin_id, manifest_hash: &active.manifest_hash };
-                        if active_worker_registry(worker).is_none() {
+                        let Some(_registry) = active_worker_registry(worker) else {
                             pending.resolve(worker.plugin_id, active.generation, protocol::WorkerReply {
                                 id, outcome: Err(WorkerRequestError::Superseded),
                             });
+                            continue;
+                        };
+                        if RequestInstant::now() >= deadline || !pending.is_registered(&id) {
                             continue;
                         }
                     }

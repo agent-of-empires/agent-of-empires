@@ -177,6 +177,16 @@ pub fn handle_parse_error(args: &[OsString], error: clap::Error) -> i32 {
             .mut_arg("daemon_url", |arg| {
                 arg.value_parser(clap::value_parser!(OsString))
             })
+            .mut_arg("profile", |arg| {
+                arg.value_parser(clap::value_parser!(OsString))
+            })
+            .mut_arg("no_autostart", |arg| {
+                arg.action(clap::ArgAction::Set)
+                    .num_args(0..=1)
+                    .require_equals(true)
+                    .default_missing_value("1")
+                    .value_parser(clap::value_parser!(OsString))
+            })
             .ignore_errors(true)
             .try_get_matches_from(args)
             .ok()
@@ -419,34 +429,35 @@ async fn catalog(
         }
         result => result?,
     };
-    timeout_at(deadline, async move {
+    let (auth, client, catalog) = timeout_at(deadline, async move {
         let auth = HttpClient::new(endpoint)?;
         let client = auth.single_attempt_daemon_client().await?;
         let catalog = client.plugin_command_catalog().await;
-        if matches!(
-            &catalog,
-            Err(DaemonClientError::Status {
-                status: StatusCode::UNAUTHORIZED,
-                ..
-            })
-        ) {
-            auth.forget_passphrase_session().await;
-        }
-        let catalog = catalog.map_err(|error| match error {
-            DaemonClientError::Status {
-                status: StatusCode::NOT_FOUND,
-                code: None,
-                ..
-            } => CatalogError::Client(
-                "this Daemon does not provide a plugin command catalog; upgrade the Daemon",
-            ),
-            DaemonClientError::Timeout => CatalogError::Timeout,
-            other => CatalogError::Client(client_error(&other).0),
-        })?;
-        Ok((client, catalog))
+        Ok::<_, CatalogError>((auth, client, catalog))
     })
     .await
-    .map_err(|_| CatalogError::Timeout)?
+    .map_err(|_| CatalogError::Timeout)??;
+    if matches!(
+        &catalog,
+        Err(DaemonClientError::Status {
+            status: StatusCode::UNAUTHORIZED,
+            ..
+        })
+    ) {
+        auth.forget_passphrase_session().await;
+    }
+    let catalog = catalog.map_err(|error| match error {
+        DaemonClientError::Status {
+            status: StatusCode::NOT_FOUND,
+            code: None,
+            ..
+        } => CatalogError::Client(
+            "this Daemon does not provide a plugin command catalog; upgrade the Daemon",
+        ),
+        DaemonClientError::Timeout => CatalogError::Timeout,
+        other => CatalogError::Client(client_error(&other).0),
+    })?;
+    Ok((client, catalog))
 }
 
 async fn invoke(
@@ -605,11 +616,12 @@ fn client_error(error: &DaemonClientError) -> (&'static str, bool) {
 }
 
 fn failure(message: &str, unknown: bool) -> i32 {
-    if unknown {
-        eprintln!("{message} {UNKNOWN}");
+    let mut err = io::stderr().lock();
+    let _ = if unknown {
+        writeln!(err, "{message} {UNKNOWN}")
     } else {
-        eprintln!("{message}");
-    }
+        writeln!(err, "{message}")
+    };
     FAILED
 }
 

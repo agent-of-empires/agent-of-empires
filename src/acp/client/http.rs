@@ -1353,10 +1353,11 @@ impl HttpClient {
                 Err(error) => return Err(error),
             },
         };
-        Ok(crate::daemon::DaemonClient::with_session(
+        Ok(crate::daemon::DaemonClient::with_session_and_bearer(
             &self.endpoint.base_url,
             &session.cookie,
             &session.binding_secret,
+            self.endpoint.bearer_token(),
         )?)
     }
 
@@ -1365,7 +1366,8 @@ impl HttpClient {
         if passphrase_session::can_login(&self.endpoint) {
             let endpoint = self.endpoint.clone();
             let cache = self.passphrase_session.clone();
-            let _ = tokio::task::spawn_blocking(move || cache.invalidate(&endpoint)).await;
+            let cleanup = tokio::task::spawn_blocking(move || cache.invalidate(&endpoint));
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(100), cleanup).await;
         }
     }
 
