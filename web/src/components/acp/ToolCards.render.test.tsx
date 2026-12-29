@@ -27,6 +27,7 @@ import {
   type ToolOutputBlock,
 } from "../../lib/acpTypes";
 import { highlightSnippet } from "../../lib/snippetHighlighter";
+import { asToolPresentation } from "../../lib/toolPresentation";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
 import { profileFor } from "../../lib/__tests__/agentProfileFixtures";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
@@ -335,7 +336,7 @@ describe("presented card output", () => {
     const tool = makeToolCall({
       kind: "other",
       args_preview: "{}",
-      tool_presentation: { label: "Consult", output_format },
+      tool_presentation: asToolPresentation({ label: "Consult", output_format }),
     });
     const { container, toggle } = renderCard(tool, makeCompletion({ text: "Use a **queue**." }));
     toggle();
