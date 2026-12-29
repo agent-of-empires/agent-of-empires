@@ -327,7 +327,7 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
                 .take(row_fills),
         );
         if role == "error" {
-            surfaces.extend(top_bar_surfaces(bg, deeper, theme.border));
+            surfaces.extend(top_bar_surfaces(bg, deeper, theme.border, elevated_2));
         }
         let text = lift_until(hue, bg, &surfaces, TEXT_CONTRAST_RATIO);
         css.insert(format!("--color-status-{role}-text"), hex(text));
@@ -537,15 +537,16 @@ fn group_header_backdrops(bg: Color, deeper: Color, elevated_2: Color) -> [Color
     ]
 }
 
-/// What the top bar's error count sits on (`ErrorBar.tsx`): the canvas's top on a wide screen, the page on a phone,
-/// each also under the count's hover fill.
-fn top_bar_surfaces(bg: Color, deeper: Color, border: Color) -> [Color; 4] {
+/// What the top bar's error count sits on (`ErrorBar.tsx`): the canvas's top on a wide screen, each also under the
+/// count's hover fill, and on a phone its own surface-800 (`float-control`), which a tap replaces or keeps.
+fn top_bar_surfaces(bg: Color, deeper: Color, border: Color, elevated_2: Color) -> [Color; 5] {
     let top = mix(bg, deeper, 0.45);
     [
         top,
         bg,
         composite(border, top, 0.5),
         composite(border, bg, 0.5),
+        elevated_2,
     ]
 }
 
@@ -1095,29 +1096,44 @@ mod tests {
             let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
             assert_counts_readable(palette, &vars, |role| tinted.filter(|_| role == "error"));
         }
-        // The top bar's error count on a dark user theme, which read 4.39:1 hovered.
-        let theme = Theme {
-            background: Color::Rgb(0x10, 0x10, 0x10),
-            error: Color::Rgb(0xc3, 0x41, 0x41),
-            border: Color::Rgb(0x30, 0x30, 0x30),
-            ..Theme::default()
-        };
-        let ratio = top_bar_error_contrast(&web_projection(&theme, ThemeAppearance::Dark).css_vars);
-        assert!(
-            ratio >= TEXT_CONTRAST_RATIO,
-            "the top bar's error count is {ratio:.2}"
-        );
+        // The top bar's error count on dark user themes: the first read 4.39:1 hovered, the second 4.27:1 on a phone.
+        for (background, error, border) in [
+            (
+                Color::Rgb(0x10, 0x10, 0x10),
+                Color::Rgb(0xc3, 0x41, 0x41),
+                Color::Rgb(0x30, 0x30, 0x30),
+            ),
+            (
+                Color::Rgb(0x16, 0x16, 0x16),
+                Color::Rgb(0xc3, 0x5f, 0x5f),
+                Color::Rgb(0x20, 0x20, 0x20),
+            ),
+        ] {
+            let theme = Theme {
+                background,
+                error,
+                border,
+                ..Theme::default()
+            };
+            let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
+            let ratio = top_bar_error_contrast(&vars);
+            assert!(
+                ratio >= TEXT_CONTRAST_RATIO,
+                "the top bar's error count is {ratio:.2} with {}",
+                vars["--color-surface-900"]
+            );
+        }
     }
 
-    /// The shared error text's lowest contrast on the top bar, at rest and under its hover fill.
+    /// The shared error text's lowest contrast on the top bar, at rest, hovered, and on a phone's surface-800,
+    /// which is read here, not through `top_bar_surfaces`.
     fn top_bar_error_contrast(vars: &BTreeMap<String, String>) -> f32 {
         let var = |k: &str| color_from_hex(&vars[k]);
-        let [page, sidebar, border] =
-            ["900", "950", "700"].map(|s| var(&format!("--color-surface-{s}")));
-        worst_contrast(
-            var("--color-status-error-text"),
-            &top_bar_surfaces(page, sidebar, border),
-        )
+        let [page, sidebar, border, phone] =
+            ["900", "950", "700", "800"].map(|s| var(&format!("--color-surface-{s}")));
+        let text = var("--color-status-error-text");
+        worst_contrast(text, &top_bar_surfaces(page, sidebar, border, phone))
+            .min(contrast_ratio(text, phone))
     }
 
     #[test]
