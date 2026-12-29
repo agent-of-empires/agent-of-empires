@@ -5961,6 +5961,7 @@ mod tests {
             "-codex @claude =@codex claude codex",
             "-codex *claude =*codex claude codex!",
             "*claude claude! codex! -claude",
+            "*claude *codex claude! codex!",
             "@claude -view claude codex!",
             "work ~work! claude codex!",
             "@work work codex! ~work! claude",
@@ -6015,6 +6016,7 @@ mod tests {
                 let config = crate::session::Config::load().unwrap();
                 let mut next = instance.clone();
                 if launch.starts_with('&') {
+                    next.detect_as = "codex".into();
                     admit_as_v1_31(&next, tool, true, &config);
                     continue;
                 }
@@ -6024,6 +6026,7 @@ mod tests {
                 next.swap_tool(tool);
                 if launch.starts_with('^') {
                     next.command = "claude --model x".into();
+                    next.detect_as = "codex".into();
                     admit_as_v1_31(&next, tool, true, &config);
                     instance = next;
                     continue;
