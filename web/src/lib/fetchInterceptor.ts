@@ -88,8 +88,9 @@ export function installFetchErrorToasts(): void {
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     const login = signIns;
     const route = path.split("?")[0]!;
+    const isPageSearch = method === "GET" && PAGE_SEARCH.test(route);
     const isSelfReported =
-      method === "GET" ? SELF_REPORTED.has(route) || PAGE_SEARCH.test(route) : SELF_REPORTED_ACTIONS.test(path);
+      isPageSearch || (method === "GET" ? SELF_REPORTED.has(route) : SELF_REPORTED_ACTIONS.test(path));
     const toastFailures = isApi && !isSelfReported;
 
     // `init.headers` replaces a Request's own headers, as in fetch.
@@ -124,7 +125,7 @@ export function installFetchErrorToasts(): void {
       try {
         return await original(input, patchedInit);
       } catch (err) {
-        if (method !== "GET" || !sameOrigin || !toastFailures || isSentOnce(init)) throw err;
+        if (method !== "GET" || !sameOrigin || !(toastFailures || isPageSearch) || isSentOnce(init)) throw err;
         if (gaveUp(err) || !mayReachServer()) throw err;
         quiet = isPageLifecycleNetworkGlitch();
         if (Date.now() - lastPageLifecycleChangeAt < RESUME_RETRY_WINDOW_MS) await pauseMs(READ_RETRY_PAUSE_MS, signal);

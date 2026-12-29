@@ -551,14 +551,15 @@ CityHall mode refuses both. No elevation is required.
 
 `POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
 of a plugin's page. The body is `{}` or `{"size": {"cols": 120, "rows": 40}}`; the answer is
-`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. With
+`{"tmux_session": "…", "status": "created", "input_pane": {…}}`, or `"exists"` when it still runs. With
 `"only_if_running": true` it starts nothing and answers 409 `session_not_running` when the program has
-ended; `/ensure`, `/terminal`, `/container-terminal` and `/tools/ensure` of a session take the same
-field. `"link"` is what the page should show; its plugin gets it once the view is open. The answer has
-`"link_refused": true` when the plugin didn't take it within 2 seconds; the view is open then too. Errors,
-as `AoE-Error-Code` too: 400 `invalid_link`, 403 `local_owner_required` for any caller but the Daemon's
-owner on its Unix socket, 403 `read_only` and `cityhall_mode`, 404 `plugin_terminal_not_found`, 409
-`plugin_inactive` when the plugin is off or not approved, and 500 `terminal_failed`.
+ended; `/ensure`, `/terminal`, `/container-terminal` and `/tools/ensure` of a session take the same field.
+`"link"` is what the page should show; its plugin gets it once the view is open. The answer has
+`"link_refused": true` when the plugin didn't take it within 2 seconds; the view is open then too. Without
+`input_pane` the program isn't running, and the plugin did not get the link. Errors, as `AoE-Error-Code`
+too: 400 `invalid_link`, 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
+socket, 403 `read_only` and `cityhall_mode`, 404 `plugin_terminal_not_found`, 409 `plugin_inactive` when the
+plugin is off or not approved, and 500 `terminal_failed`.
 
 `GET /api/plugins/{id}/pages/{page_id}/search?q=` asks the page's plugin what it finds for `q`,
 and answers `{ total, results }` as in

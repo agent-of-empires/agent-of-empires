@@ -180,6 +180,16 @@ describe("CommandPalette", () => {
       expect(JSON.stringify(went.mock.calls)).toContain("/plugins/acme.notes/notes?link=n.901");
     });
 
+    it("puts only the settings whose title has the typed word above a plugin's results", () => {
+      const settings = ["Theme", "Unused sessions"].map((title) =>
+        action({ id: title, title, group: "Settings", keywords: ["session"] }),
+      );
+      render(<CommandPalette open onClose={() => {}} actions={settings} plugins={[pluginGroup("Notes", "acme.a")]} />);
+      type("session");
+      const rows = screen.getAllByRole("option").map((option) => option.textContent);
+      expect(rows).toEqual(["Unused sessions", "From Notes", "Theme"]);
+    });
+
     it("keeps the highlight on a setting that is named, and on a result, when another answer comes", () => {
       const [notes, tasks] = [pluginGroup("Notes", "acme.a"), pluginGroup("Tasks", "acme.b")];
       const props = { open: true, onClose: () => {} };

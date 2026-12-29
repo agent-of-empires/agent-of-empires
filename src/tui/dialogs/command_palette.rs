@@ -392,10 +392,10 @@ impl CommandPaletteDialog {
             self.stale.fill(false);
         } else {
             for (answer, stale) in self.answers.iter_mut().zip(&mut self.stale) {
-                if matches!(answer, Answer::Failed) {
+                *stale = answer.found().is_some();
+                if !*stale {
                     *answer = Answer::None;
                 }
-                *stale = answer.found().is_some();
             }
             self.search_at = Some(Instant::now() + SEARCH_PAUSE);
         }
@@ -716,12 +716,11 @@ impl CommandPaletteDialog {
             }
         }
         if self.matches.is_empty() {
-            let text = if self.is_searching() {
-                "Searching…"
-            } else {
-                "No matches"
-            };
-            lines.push((note(text.into()), None));
+            if self.is_searching() {
+                lines.push((note("Searching…".into()), None));
+            } else if notes.is_empty() {
+                lines.push((note("No matches".into()), None));
+            }
         }
         // However many rows there are, the notes stay in sight below them.
         let notes_room = visible.saturating_sub(lines.len()).max(visible / 2);

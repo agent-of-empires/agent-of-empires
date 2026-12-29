@@ -107,19 +107,29 @@ interface Section {
 
 const NO_PLUGINS: PluginSearchGroup[] = [];
 
-/** With results of a plugin, what lacks a typed word and only has the letters scattered goes below them. */
+/** With results of a plugin, what lacks a typed word and only has the letters scattered goes below them. So do settings
+ *  whose title lacks one: they have many keywords. */
 function rankSections(sections: Section[], search: string): Section[] {
   if (!sections.some(({ plugin, items }) => plugin && items.length > 0)) return sections;
   const typed = search.trim().toLowerCase().split(/\s+/);
   const isNamed = (text: string) => typed.every((word) => text.toLowerCase().includes(word));
+  const split = sections.flatMap((section) => {
+    if (section.id !== "Settings") return section;
+    const named = section.items.filter((action) => isNamed(action.title));
+    const rest = section.items.filter((action) => !named.includes(action));
+    if (named.length === 0 || rest.length === 0) return section;
+    return [
+      { ...section, items: named },
+      { ...section, title: "More settings", items: rest },
+    ];
+  });
   const rank = ({ id, items, plugin }: Section) => {
     if (plugin) return plugin.stale ? 3 : 1;
     if (id === "Conversations") return 2;
     if (!items.some((action) => isNamed(actionText(action)))) return 4;
-    // Settings have many keywords, so only a title puts them on top.
-    return id !== "Settings" || items.some((action) => isNamed(action.title)) ? 0 : 2;
+    return id !== "Settings" || isNamed(items[0]!.title) ? 0 : 2;
   };
-  return [...sections].sort((a, b) => rank(a) - rank(b));
+  return split.sort((a, b) => rank(a) - rank(b));
 }
 
 export function CommandPalette({
@@ -243,9 +253,10 @@ export function CommandPalette({
   // An old result on top leaves nothing highlighted, so Enter waits for the answer.
   const topSection = visibleSections.find(({ items }) => items.length > 0);
   const top = topSection && !topSection.plugin?.stale ? topSection.items[0]!.id : "";
-  // A result the user may be about to open keeps the highlight when another plugin answers above it.
+  // A result the user may be about to open keeps the highlight when a plugin answers above it.
+  const isResult = ({ id, plugin }: Section) => (plugin ? !plugin.stale : id === "Conversations");
   const keepsHit =
-    !!lastTop && visibleSections.some(({ plugin, items }) => plugin && !plugin.stale && items[0]?.id === selected);
+    !!lastTop && visibleSections.some((section) => isResult(section) && section.items[0]?.id === selected);
   if (top !== lastTop) {
     setLastTop(top);
     if (!moved && !keepsHit) setSelected(top);
@@ -377,7 +388,7 @@ export function CommandPalette({
             const shown = plugin && !inTab ? items.slice(0, PLUGIN_HITS_SHOWN) : items;
             return (
               <Command.Group
-                key={id}
+                key={`${id} ${title}`}
                 heading={
                   plugin ? (
                     <span className="flex">

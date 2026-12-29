@@ -116,7 +116,8 @@ export function CapabilityList({
       )}
       {capabilities.includes("search.provide") && (
         <p className="mt-1 text-meta text-text-secondary">
-          search.provide: it gets what you type in the search (Ctrl+K), and its results show there.
+          search.provide: it gets everything you type in the search (Ctrl+K), also when you look for a Session or a
+          command, and its results show there.
         </p>
       )}
     </ModalSection>

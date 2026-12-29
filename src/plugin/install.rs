@@ -877,7 +877,7 @@ fn ui_views(ui: &[UiContribution]) -> Vec<UiView> {
 pub fn capability_note(id: &str) -> Option<&'static str> {
     match id {
         "speech.input" => Some("While one of its pages is open, it can start your microphone without a press. The sound goes to your Speech server; the plugin gets the text."),
-        "search.provide" => Some("It gets what you type in the search (Ctrl+K), and its results show there."),
+        "search.provide" => Some("It gets everything you type in the search (Ctrl+K), also when you look for a Session or a command, and its results show there."),
         _ => None,
     }
 }

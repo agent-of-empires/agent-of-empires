@@ -289,7 +289,9 @@ impl HomeView {
                 .and_then(|view| view.input_pane.clone()),
         );
         // A failed start is shown, also to a click that waited behind it.
-        let settled = pending.only_if_running || opened.is_ok();
+        // So is a link the plugin didn't take: opening again would lose it.
+        let refused = opened.as_ref().is_ok_and(|view| view.link_refused);
+        let settled = pending.only_if_running || (opened.is_ok() && !refused);
         if settled && pending.only_if_running != (pending.intent == PageIntent::Focus) {
             let page = self.plugin_page_at_cursor()?.clone();
             let held = self.held_input.take();
@@ -320,9 +322,9 @@ impl HomeView {
         self.note_view(&pending.key, running.then_some(&*tmux_name));
         if link_refused {
             self.info_dialog = Some(InfoDialog::sized_to_fit(
-                "Could not show this result",
+                "Result not confirmed",
                 &format!(
-                    "{} is open, but its plugin didn't take the result to show. Choose it again in a moment.",
+                    "{0} is open, but its plugin didn't confirm the result. If {0} doesn't show it, choose it again.",
                     pending.title
                 ),
             ));

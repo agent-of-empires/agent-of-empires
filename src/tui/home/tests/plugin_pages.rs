@@ -202,14 +202,21 @@ fn open_desks(env: &mut TestEnv, pane: &TmuxTestSession) {
 }
 
 fn open_row(env: &mut TestEnv, title: &str, intent: PageIntent, pane: &TmuxTestSession) {
-    select_row(env, title);
-    let (answer, result) = tokio::sync::oneshot::channel();
-    let view = PreparedTerminal {
+    open_row_with(env, title, intent, prepared(pane));
+}
+
+fn prepared(pane: &TmuxTestSession) -> PreparedTerminal {
+    PreparedTerminal {
         tmux_name: pane.name().to_owned(),
         recovery: None,
         input_pane: crate::plugin::page_terminal::input_pane(pane.name()),
         link_refused: false,
-    };
+    }
+}
+
+fn open_row_with(env: &mut TestEnv, title: &str, intent: PageIntent, view: PreparedTerminal) {
+    select_row(env, title);
+    let (answer, result) = tokio::sync::oneshot::channel();
     assert!(answer.send(Ok(view)).is_ok());
     env.view.pending_plugin_page = Some(PendingPluginPage {
         key: PageKey::of(env.view.plugin_page_at_cursor().unwrap()),
@@ -221,6 +228,25 @@ fn open_row(env: &mut TestEnv, title: &str, intent: PageIntent, pane: &TmuxTestS
             result,
         },
     });
+}
+
+#[test]
+#[serial]
+fn a_click_into_the_view_keeps_the_message_that_its_plugin_did_not_take_the_link() {
+    require_tmux!();
+    let pane = running_program();
+    for intent in [PageIntent::Live, PageIntent::Focus] {
+        let mut env = env_with_rows();
+        env.view.refresh_projection_presentation();
+        let view = PreparedTerminal {
+            link_refused: true,
+            ..prepared(&pane)
+        };
+        open_row_with(&mut env, "Desks", intent, view);
+        assert!(env.view.take_plugin_page().is_some());
+        let said = env.view.info_dialog.as_ref().map(|dialog| dialog.title());
+        assert_eq!(said, Some("Result not confirmed"));
+    }
 }
 
 #[test]
