@@ -1383,6 +1383,25 @@ fn a_worker_only_tool_reseeded_from_project_overrides_is_refused() {
     assert!(message.contains("Web dashboard"), "{message}");
 }
 
+/// A custom agent configured with only an ACP command is listed in the dialog so choosing
+/// it can be refused, rather than missing from the picker.
+#[test]
+#[serial_test::serial]
+fn a_worker_only_tool_configured_for_acp_only_is_listed_in_the_dialog() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    crate::session::config::update_config(|config| {
+        config
+            .session
+            .agent_acp_cmd
+            .insert("aoe-agent".into(), "aoe-agent --acp".into());
+    })
+    .unwrap();
+    let dialog = dialog_on_profile(&["claude"], "default", &["default"]);
+    assert!(dialog.available_tools.iter().any(|t| t == "claude"));
+    assert!(dialog.available_tools.iter().any(|t| t == "aoe-agent"));
+}
+
 #[test]
 fn only_a_title_the_user_typed_is_marked_typed() {
     let mut dialog = single_tool_dialog();
