@@ -1319,8 +1319,38 @@ pub(super) async fn with_left_container_warning<T>(
     identifier: Option<&str>,
     start: impl std::future::Future<Output = T>,
 ) -> T {
+    warn_of_left_container_if(profile, identifier, start, |_| true).await
+}
+
+/// [`with_left_container_warning`] for a prompt. A queued one starts nothing before its answer,
+/// so it returns at once.
+pub(super) async fn with_left_container_warning_unless_queued<E>(
+    identifier: &str,
+    prompt: impl std::future::Future<
+        Output = std::result::Result<crate::acp::client::http::PromptDispatchWire, E>,
+    >,
+) -> std::result::Result<crate::acp::client::http::PromptDispatchWire, E> {
+    use crate::acp::client::http::PromptDispositionWire::Queued;
+    warn_of_left_container_if(
+        None,
+        Some(identifier),
+        prompt,
+        |outcome| !matches!(outcome, Ok(answer) if answer.disposition == Queued),
+    )
+    .await
+}
+
+async fn warn_of_left_container_if<T>(
+    profile: Option<&str>,
+    identifier: Option<&str>,
+    start: impl std::future::Future<Output = T>,
+    started: impl FnOnce(&T) -> bool,
+) -> T {
     let before = left_containers(profile, identifier).await;
     let outcome = start.await;
+    if !started(&outcome) {
+        return outcome;
+    }
     for (id, (count, title, warning)) in left_containers(profile, identifier).await {
         if before.get(&id).is_none_or(|(known, ..)| *known != count) {
             eprintln!(

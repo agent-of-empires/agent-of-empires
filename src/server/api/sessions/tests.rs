@@ -3880,8 +3880,14 @@ async fn purge_receipt_publishes_removal_and_committed_peer_rows() -> anyhow::Re
     let mut row = Instance::new("purge receipt", "/tmp/purge-receipt");
     row.source_profile = "receipt".into();
     row.status = Status::Stopped;
+    row.left_container_count = 1;
     row.trash();
     let id = row.id.clone();
+    let dismissal = format!("left-container:{id}");
+    crate::session::update_app_state(|app| {
+        app.left_containers_shown.insert(id.clone(), 1);
+        app.web_ui_state.insert(dismissal, "1".into());
+    })?;
     let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
     let storage = Storage::new("receipt", state.file_watch.clone())?;
     storage.update(|rows, _| {
@@ -3921,6 +3927,8 @@ async fn purge_receipt_publishes_removal_and_committed_peer_rows() -> anyhow::Re
         .sessions
         .iter()
         .any(|row| row.id == peer_id));
+    let app = crate::session::Config::load()?.app_state;
+    assert!(app.left_containers_shown.is_empty() && app.web_ui_state.is_empty());
     Ok(())
 }
 

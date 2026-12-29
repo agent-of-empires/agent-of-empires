@@ -622,7 +622,8 @@ impl Instance {
     }
 
     /// Forgets the container that an earlier start left on the configured endpoint, or that
-    /// `container` is when another address of that engine reached it. Whether there was one.
+    /// `container` is, under any of its names, when another address of that engine reached it.
+    /// Whether there was one.
     pub(super) fn forget_left_container_here(
         &mut self,
         store: &dyn SessionStore,
@@ -637,15 +638,12 @@ impl Instance {
                     "AoE could not tell which container engine it is set to use, so it removed no \
                      container. Check that the engine is running, then try again.",
                 )?;
-        let id = match container.id() {
-            Err(containers::error::DockerError::ContainerNotFound(_)) => None,
-            id => Some(id.context(
-                "AoE could not check which container this session has, so it removed none. Check \
-                 that the container engine is running, then try again.",
-            )?),
-        };
+        let ids = container.every_id().context(
+            "AoE could not check which container this session has, so it removed none. Check that \
+             the container engine is running, then try again.",
+        )?;
         let elsewhere = |left: &crate::session::SandboxPin| {
-            Some(&left.container_id) != id.as_ref() && !left.runtime.same_endpoint(&here)
+            !ids.contains(&left.container_id) && !left.runtime.same_endpoint(&here)
         };
         if self.left_sandbox_pins.iter().all(elsewhere) {
             return Ok(false);

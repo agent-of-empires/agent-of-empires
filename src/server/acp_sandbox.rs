@@ -934,17 +934,19 @@ mod tests {
     async fn a_start_on_another_endpoint_leaves_the_old_container_there() {
         const OLD: &str = "fake://old";
         const HERE: &str = "fake://here";
+        const ASIDE: &str = "set aside";
         // (case, pinned container, left container, container here, recreates, reused, left after)
         type Pin = Option<(&'static str, &'static str)>;
         type Case = (&'static str, Pin, Pin, Pin, usize, bool, Pin);
         #[rustfmt::skip]
-        let cases: [Case; 9] = [
+        let cases: [Case; 10] = [
             ("moved", Some((OLD, "old")), None, None, 0, false, Some((OLD, "old"))),
             ("gone here", Some((HERE, "old")), None, None, 0, false, None),
             ("other address of one engine", Some((OLD, "old")), None, Some((HERE, "old")), 0, true, None),
             ("recreate", Some((HERE, "old")), None, Some((HERE, "old")), 1, false, None),
             ("recreate on the way back", Some((OLD, "old")), Some((HERE, "left")), Some((HERE, "left")), 1, true, Some((OLD, "old"))),
             ("recreate through another address", Some((OLD, "old")), Some(("fake://alias", "left")), Some((HERE, "left")), 1, true, Some((OLD, "old"))),
+            ("recreate through another address, set aside", Some((OLD, "old")), Some(("fake://alias", "left")), Some((ASIDE, "left")), 1, true, Some((OLD, "old"))),
             ("recreate, second try", None, Some((HERE, "left")), Some((HERE, "left")), 1, true, None),
             ("recreate again, no start between", Some((OLD, "old")), Some((HERE, "left")), Some((HERE, "left")), 2, false, Some((OLD, "old"))),
             ("recreated through another address", Some((OLD, "new")), Some((HERE, "gone")), Some((HERE, "new")), 0, true, None),
@@ -971,8 +973,10 @@ mod tests {
             instance.left_sandbox_pins = left.map(pin).into_iter().collect();
             let sandbox = instance.sandbox_info.as_mut().unwrap();
             sandbox.container_id = pinned.map(|(_, id)| id.to_owned());
-            if let Some((_, id)) = here {
-                seed_running_resource(runtime.path(), id, &sandbox.container_name);
+            if let Some((at, id)) = here {
+                let aside = if at == ASIDE { "old-" } else { "" };
+                let name = format!("{aside}{}", sandbox.container_name);
+                seed_running_resource(runtime.path(), id, &name);
             }
             let (state, store) = native(&instance).await;
             let exclusion = LaunchExclusion::acquire(state, &instance.id, false)

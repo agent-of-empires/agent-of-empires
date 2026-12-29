@@ -151,6 +151,19 @@ impl DockerContainer {
         list(&self.runtime, &mut self.runtime.base.command(), &self.name)
     }
 
+    /// The ID of every container that [`Self::discard`] removes.
+    pub(crate) fn every_id(&self) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for name in std::iter::once(self.name.clone()).chain(self.asides()?) {
+            match self.runtime.inspect_container_id(&name) {
+                Ok(id) => ids.push(id),
+                Err(DockerError::ContainerNotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(ids)
+    }
+
     /// Whether the session has a container under any of its names.
     pub fn exists_under_any_name(&self) -> Result<bool> {
         Ok(self.exists()? || !self.asides()?.is_empty())

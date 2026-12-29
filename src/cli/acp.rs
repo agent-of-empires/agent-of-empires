@@ -1232,9 +1232,8 @@ async fn prompt(session: &str, text: &str) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
     let origin = crate::daemon::PromptOrigin::Cli;
-    super::session::with_left_container_warning(
-        None,
-        Some(session),
+    super::session::with_left_container_warning_unless_queued(
+        session,
         client.prompt(session, &body, None, false, origin),
     )
     .await
