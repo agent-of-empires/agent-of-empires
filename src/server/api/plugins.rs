@@ -1671,19 +1671,23 @@ pub async fn open_plugin_page_terminal(
     if let Some(link) = &body.link {
         // The plugin keeps the link for its view, so it must not hear of one when no view can open.
         let registry = plugin::registry();
-        let takes_links = match find(&registry, &id, &page_id) {
-            Ok((plugin, _)) => plugin.manifest.page_deep_link(&page_id),
+        let page_plugin = match find(&registry, &id, &page_id) {
+            Ok((plugin, _)) => plugin,
             Err(error) => return page_terminal_error(&id, error),
         };
-        if !takes_links || !aoe_plugin_api::deep_link_value_ok(link) {
+        if !page_plugin.manifest.page_deep_link(&page_id)
+            || !aoe_plugin_api::deep_link_value_ok(link)
+        {
             return super::api_error_with_code_header(
                 ApiErrorCode::PluginLinkInvalid,
                 "This page can't open that link",
             );
         }
-        link_params = Some(json!({ "page_id": page_id, "link": link }));
+        let params = json!({ "page_id": page_id, "link": link });
+        link_params = Some((page_plugin.manifest_hash.clone(), params));
     }
-    // A view that starts finds the link there; one that must run already may turn out not to.
+    // Told first, so that a view that starts can soon ask its worker for the link. One that must run
+    // already may turn out not to.
     let (before, after) = if body.only_if_running {
         (None, link_params)
     } else {
@@ -1717,15 +1721,23 @@ pub async fn open_plugin_page_terminal(
     .into_response()
 }
 
-/// Sends the plugin the link to show, if there is one. The answer to give when it can't hear of it.
+/// Sends the plugin the link to show, if there is one, with the hash of the manifest that takes it.
+/// The answer to give when it can't hear of it.
 async fn tell_page_link(
     state: &AppState,
-    plugin: &str,
-    params: Option<serde_json::Value>,
+    plugin_id: &str,
+    link: Option<(String, serde_json::Value)>,
 ) -> Option<Response> {
-    let params = params?;
+    let (manifest_hash, params) = link?;
     if let Some(host) = &state.plugin_host {
-        if host.notify_worker(plugin, "plugin.page.open", params).await {
+        let worker = WorkerRef {
+            plugin_id,
+            manifest_hash: &manifest_hash,
+        };
+        if host
+            .notify_worker_of(worker, "plugin.page.open", params)
+            .await
+        {
             return None;
         }
     }

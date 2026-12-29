@@ -1574,7 +1574,7 @@ The worker answers `{ "results", "total"?, "direct"? }`, best result first:
 
 `total` is how many there are in all. The palette shows the first three results and, on request, the others of the same answer, so never more than `limit`; it doesn't ask for more, but says how many there are. `direct: true` says that the first result is what was typed, such as its number, and puts the page's group first; it doesn't count when the host leaves that result out. All text is plain. The host cuts what is too long, leaves out a result without a title or a valid link, and marks the typed words itself, whatever their case and accents.
 
-Choosing a result opens the page with its `link`. In the terminal app, a page with a [terminal view](#terminal-view) opens there: the host first sends the worker the notification `plugin.page.open` with `{ "page_id", "link" }`, then opens the view, whose program may still be starting. A page without a terminal view opens in the browser.
+Choosing a result opens the page with its `link`. In the terminal app, a page with a [terminal view](#terminal-view) opens there: the host first sends the worker the notification `plugin.page.open` with `{ "page_id", "link" }`, then opens the view. The view can run already, or ask its worker before the worker has read the notification, so keep the link in the worker for about a minute and let the view ask for it regularly. A page without a terminal view opens in the browser.
 
 ### Phone notifications
 

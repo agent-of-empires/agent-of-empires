@@ -49,6 +49,15 @@ it("asks each listed page with a search, and tells an answer to an earlier text 
   await pause();
   expect(spy).toHaveBeenCalledTimes(2);
 
+  // An update replaces a page at its address; the old page's answer goes.
+  const updated = pages.map((p) => (p.id === "notes" ? { ...p, revision: "2" } : p));
+  rerender({ query: "cache", pages: updated });
+  expect(answers()).toEqual([["wiki", null, false]]);
+  expect(result.current.loading).toBe(true);
+  await pause();
+  expect(answers()[0]).toEqual(["notes", found, false]);
+  rerender({ query: "cache", pages });
+
   rerender({ query: "zebra", pages });
   expect(answers()).toEqual([["notes", found, true]]);
   expect(result.current.loading).toBe(true);
