@@ -47,8 +47,16 @@ import AppPublisher from '../../components/AppPublisher.astro';
       <h2>Switch, rename or remove a server</h2>
       <p>
         Tap the name of the server you are on to open the list. <strong>Manage servers</strong> lets you rename and remove
-        them. From version 6.0 on, removing a server also ends its sign-in on this device, and messages you have not sent
-        there are lost. In an earlier version, sign out in its dashboard before you remove it.
+        them. From version 6.0 on, removing a server also ends its sign-in to aoe on this device, and messages you have not
+        sent there are lost.
+      </p>
+      <p>
+        A test version before 6.0 can keep the sign-in. If the server has a passphrase, sign out in its dashboard before you
+        remove it. A server with only a token has no Sign out: delete the app, or, to be sure, give
+        the server a new token. For that, on its computer, run{' '}
+        <code>aoe serve --stop</code>, delete the file <code>serve.token</code> in aoe's folder, and start aoe again as before.
+        Every device then needs the new address. The folder is <code>~/.agent-of-empires</code> on a Mac and{' '}
+        <code>~/.config/agent-of-empires</code> on Linux.
       </p>
 
       <h2>Your sessions and your passphrase</h2>
