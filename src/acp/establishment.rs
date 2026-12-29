@@ -2602,7 +2602,7 @@ impl Instance {
     }
 
     /// A finalized, unissued creation can be admitted to launch but cannot receive prompts yet.
-    pub(crate) fn ready_acp_creation(&self) -> bool {
+    pub fn ready_acp_creation(&self) -> bool {
         self.is_structured()
             && self.launch_is_finalized()
             && matches!(&self.acp_establishment,
@@ -2613,7 +2613,7 @@ impl Instance {
     }
 
     /// The caller must still check that the exact admitted producer is live.
-    pub(crate) fn pending_acp_first_start(&self) -> Option<&EstablishmentAttempt> {
+    pub fn pending_acp_first_start(&self) -> Option<&EstablishmentAttempt> {
         match &self.acp_establishment {
             Some(AcpEstablishment::Pending {
                 attempt,
