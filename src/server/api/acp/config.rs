@@ -114,6 +114,7 @@ async fn persist_with(
     let profile = {
         let instances = state.instances.read().await;
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
+            anyhow::ensure!(!stopped, "the Session is gone");
             return Ok(());
         };
         inst.source_profile.clone()
@@ -347,7 +348,7 @@ pub async fn acp_set_config_option(
                 );
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "Couldn't save your choice. This Session keeps the one it had. Try again.",
+                    "Couldn't save your choice, so nothing was changed. Try again.",
                 )
                     .into_response();
             }
@@ -701,7 +702,7 @@ mod tests {
             let _failure = support::fail_session_writes_for_test("default");
             let (status, text) = answer(&state, "model", "other").await;
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-            assert!(text.starts_with("Couldn't save your choice."), "{text}");
+            assert!(text.starts_with("Couldn't save your choice"), "{text}");
             assert!(state.acp_supervisor.take_respawn_requests().is_empty());
         }
         let path = crate::session::get_app_dir().unwrap().join("config.toml");
@@ -735,7 +736,7 @@ mod tests {
             .unwrap();
         let (status, text) = answer(&state, "model", "pinned").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(text.starts_with("Couldn't save your choice."), "{text}");
+        assert!(text.starts_with("Couldn't save your choice"), "{text}");
     }
 
     /// The answer reports a pick that couldn't be shown. No agent failed to start.
