@@ -341,28 +341,46 @@ describe("where a page has no microphone and the phone app records", () => {
     expect(microphoneInUse()).toBe(false);
   });
 
-  it.each([
-    ["a cancel", 1000],
-    ["the limit", 30_000],
-  ])("is allowed only after %s: closes the microphone at once", async (_, ms) => {
+  it("says that the recording is over, also when it ended while it opened", async () => {
+    const { open, say } = app();
+    const onEnded = vi.fn();
+    const opening = open(undefined, onEnded);
+    say(new Float32Array(2048));
+    say(null);
+    const recorder = await opening;
+    expect(onEnded).not.toHaveBeenCalled();
+    await settle();
+    expect(onEnded).toHaveBeenCalledOnce();
+    recorder.cancel();
+  });
+
+  it.each(["the limit", "a cancel"])("is allowed only after %s: closes the microphone at once", async (after) => {
     vi.useFakeTimers();
     const { close, openMicrophone } = app();
     const allowed = Promise.withResolvers<Awaited<ReturnType<typeof openMicrophone>>>();
     openMicrophone.mockReturnValueOnce(allowed.promise);
     const abort = new AbortController();
-    const refused = expect(
-      startRecorder(
-        { hints: [], policy: async () => CLOUD, signal: abort.signal },
-        { onDraft: () => {}, onEnded: () => {} },
-      ),
-    ).rejects.toThrow();
-    await vi.advanceTimersByTimeAsync(ms);
-    abort.abort();
+    const failed = vi.fn();
+    startRecorder(
+      { hints: [], policy: async () => CLOUD, signal: abort.signal },
+      { onDraft: () => {}, onEnded: () => {} },
+    ).catch(failed);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(microphoneInUse()).toBe(true);
+    if (after === "a cancel") abort.abort();
+    else {
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(failed).toHaveBeenCalledOnce();
+    }
+    expect(microphoneInUse()).toBe(false);
     expect(close).not.toHaveBeenCalled();
-    allowed.resolve({ rate: 16_000, read: async () => null, close });
-    await refused;
+    // It would go on for as long as someone reads it.
+    const read = vi.fn(() => new Promise<never>(() => {}));
+    allowed.resolve({ rate: 16_000, read, close });
     await vi.advanceTimersByTimeAsync(0);
+    expect(failed).toHaveBeenCalledOnce();
     expect(close).toHaveBeenCalledOnce();
+    expect(read).not.toHaveBeenCalled();
   });
 });
 

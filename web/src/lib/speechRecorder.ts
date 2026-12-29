@@ -215,11 +215,13 @@ export async function startRecorder(
   const early: Float32Array<ArrayBuffer>[] = [];
   let onBlock: (block: Float32Array<ArrayBuffer>) => void = (block) => early.push(block);
   let onOver = () => {};
+  /** The app has ended its recording. */
+  let over = false;
   /** Resolves with the first block. */
   const firstBlock = () =>
-    new Promise<void>((come, over) => {
+    new Promise<void>((come, fail) => {
       onBlock = (block) => come(void early.push(block));
-      onOver = () => over(new NoSound());
+      onOver = () => fail(new NoSound());
     });
   const openAppSound = async (open: () => Promise<AppSound>) => {
     const given = open().then((sound) => {
@@ -232,7 +234,10 @@ export async function startRecorder(
     const first = firstBlock();
     readBlocks(sound, (block) => onBlock(block))
       .catch(() => {})
-      .then(() => onOver());
+      .then(() => {
+        over = true;
+        onOver();
+      });
     await inTime(first, SOUND_MS);
     return sound.rate;
   };
@@ -386,6 +391,8 @@ export async function startRecorder(
   for (const track of stream?.getAudioTracks() ?? []) track.onended = finish;
   onBlock = take;
   early.forEach(take);
+  // It ended while it opened. The caller can hear of it only once it has the recorder.
+  if (over) setTimeout(finish);
 
   return {
     levels,
