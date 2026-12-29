@@ -1124,7 +1124,7 @@ fn sync_shared_credential(
 
 /// Refuse the come-up [`sync_shared_credential`] would refuse once `store`
 /// holds the credential copy now in `source`, whose links staging follows when
-/// it is `retired`. Writes no credential.
+/// it is `retired`. Leaves every credential file as it is.
 fn check_shared_credential(
     mount: &AgentConfigMount,
     host_dir: &Path,
@@ -1163,7 +1163,7 @@ fn check_shared_credential(
         let write =
             shared_credential_write(credential, &shared, copy, &candidates, fold, needs_shared)?;
         if write.is_some() && shared.is_file() {
-            open_shared_credential(&shared)?;
+            probe_shared_credential(&shared)?;
         }
         Ok(())
     };
@@ -1636,6 +1636,27 @@ fn open_shared_credential(path: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("opening shared credential {}", path.display()))?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     Ok(file)
+}
+
+/// Fail where [`open_shared_credential`] would on the file at `path`, changing
+/// neither it nor its mode.
+fn probe_shared_credential(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let owner = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .and_then(|file| file.metadata())
+        .with_context(|| format!("opening shared credential {}", path.display()))?
+        .uid();
+    // Only the owner, or root, may set the mode the write sets.
+    let euid = nix::unistd::geteuid();
+    anyhow::ensure!(
+        euid.is_root() || owner == euid.as_raw(),
+        "{} belongs to another user",
+        path.display()
+    );
+    Ok(())
 }
 
 /// Return a sandbox config path. A supplied instance ID creates the physically
@@ -3692,6 +3713,7 @@ pub fn preview_glob_volume_ignores(
 fn git_exec_surface_overlays(
     project_volumes: &[VolumeMount],
     repo_paths: &[PathBuf],
+    create: bool,
 ) -> Result<Vec<VolumeMount>> {
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let mut overlays: Vec<VolumeMount> = Vec::new();
@@ -3732,10 +3754,20 @@ fn git_exec_surface_overlays(
             else {
                 continue;
             };
-            if is_dir {
+            let needed = is_dir || path.file_name().is_some_and(|n| n == "config.worktree");
+            if needed && !create {
+                // Fail where creating it would.
+                if !path.exists() {
+                    let parent = path.parent().context("git path has no parent")?;
+                    nix::unistd::access(parent, nix::unistd::AccessFlags::W_OK)
+                        .with_context(|| format!("creating {}", path.display()))?;
+                } else if is_dir && !path.is_dir() {
+                    anyhow::bail!("{} is not a directory", path.display());
+                }
+            } else if is_dir {
                 std::fs::create_dir_all(&path)
                     .with_context(|| format!("creating {}", path.display()))?;
-            } else if path.file_name().is_some_and(|n| n == "config.worktree") {
+            } else if needed {
                 // Create-new: an existing file, or one a host git just wrote, is kept.
                 match std::fs::OpenOptions::new()
                     .write(true)
@@ -4220,8 +4252,8 @@ fn home_seed_mountable(
 /// What a config build may touch.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfigPass<'a> {
-    /// Refuse what the build would, seeding no store: it may still have to move,
-    /// which removes the container it is mounted in. `legacy_store` holds the
+    /// Refuse what the build would, writing nothing in a store or a repository:
+    /// the store may still have to move, which removes the container it is mounted in. `legacy_store` holds the
     /// plan recorded for a move out of the store its agent's sandboxes shared.
     Check {
         legacy_store: Option<&'a [crate::session::SandboxStoreTransitionPath]>,
@@ -4310,7 +4342,12 @@ pub(crate) fn build_container_config(
     };
     // A runtime that mounts read-only volumes read-write would get no-op overlays.
     if crate::containers::get_container_runtime().supports_read_only_volumes() {
-        volumes.extend(git_exec_surface_overlays(&volumes, &git_candidates)?);
+        let create = !matches!(pass, ConfigPass::Check { .. });
+        volumes.extend(git_exec_surface_overlays(
+            &volumes,
+            &git_candidates,
+            create,
+        )?);
     }
 
     let sandbox_config = launch_config.sandbox();
@@ -5360,6 +5397,16 @@ mod tests {
             .unwrap()
             .path();
 
+        // A preflight creates nothing, even where an overlay is due.
+        let covered = [VolumeMount {
+            host_path: main.to_string_lossy().to_string(),
+            container_path: "/workspace/main".into(),
+            read_only: false,
+        }];
+        git_exec_surface_overlays(&covered, &[], false).unwrap();
+        assert!(!main.join(".git/hooks").exists());
+        assert!(!main.join(".git/config.worktree").exists());
+
         // Only the worktree is mounted: its main repo's `.git` has no overlay,
         // so nothing may be created there.
         let volumes = vec![VolumeMount {
@@ -5367,7 +5414,7 @@ mod tests {
             container_path: "/workspace/wt".into(),
             read_only: false,
         }];
-        git_exec_surface_overlays(&volumes, std::slice::from_ref(&worktree)).unwrap();
+        git_exec_surface_overlays(&volumes, std::slice::from_ref(&worktree), true).unwrap();
         assert!(!main.join(".git/hooks").exists());
         assert!(!main.join(".git/config.worktree").exists());
         assert!(!admin.join("config.worktree").exists());
@@ -5379,7 +5426,7 @@ mod tests {
             read_only: false,
         }];
         std::fs::write(main.join(".git/config.worktree"), "[core]\n").unwrap();
-        git_exec_surface_overlays(&volumes, &[]).unwrap();
+        git_exec_surface_overlays(&volumes, &[], true).unwrap();
         assert_eq!(
             std::fs::read_to_string(main.join(".git/config.worktree")).unwrap(),
             "[core]\n"
@@ -5389,7 +5436,7 @@ mod tests {
     #[test]
     fn git_exec_surface_overlays_cover_config_pointers_and_worktree_config() {
         let overlays_of = |volumes: &[VolumeMount], repos: &[PathBuf]| {
-            let overlays = git_exec_surface_overlays(volumes, repos).unwrap();
+            let overlays = git_exec_surface_overlays(volumes, repos, true).unwrap();
             assert!(overlays.iter().all(|o| o.read_only));
             let mut got: Vec<String> = overlays.into_iter().map(|o| o.container_path).collect();
             got.sort();
@@ -6134,6 +6181,31 @@ mod tests {
             assert_eq!(fs::read_to_string(&shared).unwrap(), credential(5));
             fs::remove_file(&shared).unwrap();
         }
+
+        // A preflight that would write the file changes neither it nor its mode.
+        fs::write(&shared, "{}").unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(
+            store.join(".credentials.json"),
+            credential(now_ms() + 3_600_000),
+        )
+        .unwrap();
+        let source = (store.as_path(), false);
+        check_shared_credential(
+            &mount,
+            &host,
+            &store,
+            source,
+            CredentialFold::Freshest,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&shared).unwrap(), "{}");
+        assert_eq!(
+            fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        fs::remove_file(&shared).unwrap();
 
         // A path that is not a plain file is not seeded over either.
         fs::create_dir(&shared).unwrap();

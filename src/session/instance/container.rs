@@ -1883,7 +1883,9 @@ impl Instance {
         declaration: Option<&container_config::LaunchDeclaration>,
         pass: container_config::ConfigPass<'_>,
     ) -> Result<Option<crate::containers::ContainerConfig>> {
-        self.ensure_container_hook_mount_source();
+        if !matches!(pass, container_config::ConfigPass::Check { .. }) {
+            self.ensure_container_hook_mount_source();
+        }
 
         let sandbox = self
             .sandbox_info
