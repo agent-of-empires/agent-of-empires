@@ -229,7 +229,8 @@ pub fn reconcile_agent(agent: &str, read: &NativeRead) -> Result<McpReconcile> {
 /// (the web client never holds the unredacted definition). Returns `false` if
 /// no such kept entry exists (already kept or dropped by another surface), or
 /// `native`, the store's current read, has the server again: a Keep from an old
-/// list would otherwise promote the old definition over the one added back.
+/// list would otherwise promote the old definition over the one added back. A
+/// malformed entry the read skipped counts as added back too.
 /// `None` when the native file could not be read, which does not block a Keep.
 /// One locked step (drift store, then global `mcp.json`), so a concurrent drop
 /// cannot land in between; a failed global write leaves the entry keepable.
@@ -239,7 +240,11 @@ pub fn keep_removed(
     name: &str,
     native: Option<&NativeRead>,
 ) -> Result<bool> {
-    if native.is_some_and(|read| read.servers.iter().any(|server| server.name == name)) {
+    let added_back = native.is_some_and(|read| {
+        read.servers.iter().any(|server| server.name == name)
+            || read.skipped.iter().any(|skipped| skipped == name)
+    });
+    if added_back {
         return Ok(false);
     }
     let kept = with_promotion(name, |state, promoted| {
@@ -507,6 +512,28 @@ mod tests {
             .join("mcp.json")
             .exists());
         assert_eq!(reconcile_agent("claude", &back).unwrap().conflicts.len(), 1);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn keep_refuses_a_server_added_back_with_a_malformed_definition() {
+        let _home = set_tmp_home();
+        reconcile_agent(
+            "claude",
+            &read(r#"{ "mcpServers": { "fs": { "command": "old" } } }"#),
+        )
+        .unwrap();
+        reconcile_agent("claude", &read(r#"{ "mcpServers": {} }"#)).unwrap();
+        let back = NativeRead {
+            skipped: vec!["fs".to_string()],
+            ..read(r#"{ "mcpServers": {} }"#)
+        };
+
+        assert!(!keep_removed("claude", "store", "fs", Some(&back)).unwrap());
+        assert!(!crate::session::get_app_dir()
+            .unwrap()
+            .join("mcp.json")
+            .exists());
     }
 
     #[test]
