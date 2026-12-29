@@ -267,10 +267,13 @@ async fn fetch_published_sha256(client: &reqwest::Client, tarball_url: &str) -> 
         response.text().await
     }
     .await
-    .context(
-        "Could not download the checksum for this update, so nothing was installed. \
-         Your current aoe is unchanged. Try the update again later.",
-    )?;
+    .map_err(|error: reqwest::Error| {
+        tracing::warn!(target: "update", %url, ?error, "update checksum download failed");
+        anyhow::anyhow!(
+            "Could not download the checksum for this update, so nothing was installed. \
+             Your current aoe is unchanged. Try the update again later."
+        )
+    })?;
     Ok(body
         .split_whitespace()
         .next()
