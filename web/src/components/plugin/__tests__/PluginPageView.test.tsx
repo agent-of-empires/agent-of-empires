@@ -257,7 +257,7 @@ describe("PluginPageView", () => {
       notifications: [],
     });
     let answerPoll!: (state: unknown) => void;
-    h.uiState.mockReturnValueOnce(new Promise((r) => (answerPoll = r))).mockResolvedValueOnce(counted(2));
+    h.uiState.mockReturnValueOnce(new Promise((r) => (answerPoll = r))).mockResolvedValue(counted(2));
     const { request } = await readyFrame(
       <PluginUiProvider>
         <PageRowCount page={board} />

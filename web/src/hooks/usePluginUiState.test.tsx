@@ -141,32 +141,31 @@ describe("usePluginUiState generation", () => {
     expect(result.current.generation).toBe(1);
   });
 
-  it("leaves out a page's read that the server answered before the poll shown meanwhile", async () => {
-    const seeded = { ...revised({ "acme.kit": { "": 1 } }), notifications: [note(1, "seed")] };
-    const newer = {
-      ...revised({ "acme.kit": { "": 2 } }),
-      notifications: [note(1, "seed"), note(2, "Build failed", { tone: "danger" })],
-    };
-    const { result } = mountPolling(seeded);
+  it.each([
+    { name: "the page's older answer comes last", first: "poll", poll: 2, page: 1, shown: 2 },
+    { name: "the poll's newer answer comes last", first: "page", poll: 2, page: 1, shown: 1 },
+    { name: "the poll fails last", first: "page", poll: null, page: 2, shown: 2 },
+  ])("shows one of two reads that cross, then asks again: $name", async ({ first, poll, page, shown }) => {
+    const at = (config_revision: number) => ({ ...revised({ "acme.kit": { s1: 1 } }), config_revision });
+    const { result } = mountPolling(at(1));
     await tick(0);
-    let answerRead!: (state: PluginUiState) => void;
-    let answerPoll!: (state: PluginUiState) => void;
-    fetchMock.mockReset();
+    const answers: Record<string, (state: PluginUiState | null) => void> = {};
     fetchMock
-      .mockReturnValueOnce(new Promise((r) => (answerPoll = r)))
-      .mockReturnValueOnce(new Promise((r) => (answerRead = r)))
-      .mockResolvedValue(newer);
+      .mockReturnValueOnce(new Promise((r) => (answers.poll = r)))
+      .mockReturnValueOnce(new Promise((r) => (answers.page = r)))
+      .mockResolvedValue(at(2));
     await tick(3000);
-    const read = result.current.read();
-    await act(async () => answerPoll(newer));
-    await act(async () => {
-      answerRead(seeded);
-      await read;
-    });
-    expect(result.current.revisions).toEqual(newer.revisions);
+    void result.current.read();
+    const answer = (who: string) => {
+      const config = who === "poll" ? poll : page;
+      return act(async () => answers[who]!(config === null ? null : at(config)));
+    };
+    await answer(first);
+    await answer(first === "poll" ? "page" : "poll");
+    expect(result.current.configRevision).toBe(shown);
+    await tick(poll === null ? 3000 : 0);
+    expect(result.current.configRevision).toBe(2);
     expect(result.current.generation).toBe(0);
-    await tick(3000);
-    expect(vi.mocked(reportError).mock.calls).toEqual([["Build failed"]]);
   });
 
   it.each([

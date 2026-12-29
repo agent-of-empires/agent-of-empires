@@ -47,7 +47,7 @@ export function usePluginUiState() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const lastNotifySeqRef = useRef<number | null>(null);
   const pokeRef = useRef<() => void>(() => {});
-  const readRef = useRef<(init?: RequestInit) => Promise<PluginUiState | null>>(async () => null);
+  const readRef = useRef<() => Promise<PluginUiState | null>>(async () => null);
 
   useEffect(() => {
     let cancelled = false;
@@ -57,8 +57,8 @@ export function usePluginUiState() {
     let boostUntil = 0;
     let outage = false;
     let lastRevisions: Record<string, Record<string, number>> = {};
-    let started = 0;
     let shown = 0;
+    let askAgain = false;
 
     const apply = (notifications: PluginUiNotification[]) => {
       const maxSeq = notifications.reduce((m, n) => Math.max(m, n.seq), 0);
@@ -76,25 +76,28 @@ export function usePluginUiState() {
 
     const scheduleNext = () => {
       if (cancelled) return;
-      const delay = Date.now() < boostUntil ? BOOST_INTERVAL : POLL_INTERVAL;
+      const delay = askAgain ? 0 : Date.now() < boostUntil ? BOOST_INTERVAL : POLL_INTERVAL;
+      askAgain = false;
       timer = setTimeout(() => void tick(), delay);
     };
 
-    // A page's read can overlap the poll, so an answer older than the one shown is not applied.
-    const read = async (init?: RequestInit) => {
-      const order = ++started;
-      const before = shown;
-      const state = await fetchPluginUiState(init);
-      if (cancelled || state === null || order < shown) return state;
+    // Reads that overlap can be answered in either order. So one counts only if no other was shown since it was asked
+    // for (`before`), and the poll asks again at once.
+    const show = (state: PluginUiState, before: number) => {
+      if (cancelled) return;
+      if (shown !== before) {
+        askAgain = true;
+        if (inFlight) return;
+        if (timer) clearTimeout(timer);
+        scheduleNext();
+        return;
+      }
+      shown += 1;
       const nextRevisions = state.revisions ?? {};
       // The daemon restarts its revision counters at zero, so after an outage or a step back equal numbers no longer mean unchanged content.
       const wentBack = Object.entries(lastRevisions).some(([plugin, scopes]) =>
         Object.entries(scopes).some(([scope, rev]) => (nextRevisions[plugin]?.[scope] ?? -1) < rev),
       );
-      const lastSeq = state.notifications.reduce((m, n) => Math.max(m, n.seq), 0);
-      // Another answer came meanwhile: a step back then means this one is older, not that the daemon restarted.
-      if (shown !== before && (wentBack || lastSeq < (lastNotifySeqRef.current ?? 0))) return state;
-      shown = order;
       if (outage || wentBack) setGeneration((g) => g + 1);
       outage = false;
       lastRevisions = nextRevisions;
@@ -104,7 +107,6 @@ export function usePluginUiState() {
       setConfigRevision(state.config_revision ?? 0);
       setPages((prev) => keepIfEqual(prev, state.pages ?? []));
       apply(state.notifications);
-      return state;
     };
 
     // Recursive setTimeout so polls never overlap.
@@ -115,8 +117,10 @@ export function usePluginUiState() {
         if (!cancelled) setIsRefreshing(true);
       }, REFRESH_INDICATOR_DELAY);
       try {
-        const state = await read({ signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-        if (state === null) outage = true;
+        const before = shown;
+        const state = await fetchPluginUiState({ signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+        if (state) show(state, before);
+        else if (shown === before) outage = true;
       } finally {
         if (slowTimer) clearTimeout(slowTimer);
         inFlight = false;
@@ -127,7 +131,12 @@ export function usePluginUiState() {
       }
     };
 
-    readRef.current = read;
+    readRef.current = async () => {
+      const before = shown;
+      const state = await fetchPluginUiState();
+      if (state) show(state, before);
+      return state;
+    };
     pokeRef.current = () => {
       boostUntil = Date.now() + BOOST_MS;
       if (inFlight) return; // the in-flight fetch's scheduleNext picks up the boost
