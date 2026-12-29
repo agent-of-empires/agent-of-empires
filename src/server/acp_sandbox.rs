@@ -2668,6 +2668,17 @@ mod tests {
                 let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
                 assert!(calls.lines().any(|call| call.starts_with("run ")), "{case}");
                 assert!(!built.exists(), "{case}");
+                // The row may still hold the id of the switch. A container that a paired terminal
+                // creates later does not carry it, so the next one keeps it.
+                let row = support::load_instances_from_disk_for_test("default").remove(0);
+                assert!(row.unsaved_container.is_some(), "{case}: precondition");
+                let (_next, store) = native(&row).await;
+                construct_for_test(store.clone(), row.clone()).await;
+                std::fs::write(built.join("shared"), "/root/.claude/.credentials.json").unwrap();
+                std::fs::write(built.join("running"), "false").unwrap();
+                std::fs::write(built.join("file"), "").unwrap();
+                let (_, _, created) = construct_for_test(store, row).await;
+                assert!(!created && built.join("file").exists(), "{case}");
             }
             assert_eq!(stored(), before, "{case}");
         }
