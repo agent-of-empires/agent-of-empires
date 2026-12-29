@@ -9,7 +9,6 @@ use super::state::AppState;
 pub(super) type SessionIdentityBaseline = (
     crate::session::ConversationState,
     Option<String>,
-    Option<String>,
     Option<std::time::Instant>,
     Option<std::time::SystemTime>,
     u64,
@@ -22,10 +21,9 @@ pub(super) fn apply_drained_identity_if_unchanged(
     drained: &Instance,
     baseline: &SessionIdentityBaseline,
 ) {
-    let (baseline_conversation, baseline_marker, baseline_generation, _, _, _, _) = baseline;
-    if baseline_conversation.matches(live) && live.omp_capture_generation == *baseline_generation {
+    let (baseline_conversation, baseline_marker, _, _, _, _) = baseline;
+    if baseline_conversation.matches(live) {
         live.adopt_conversation_state(drained.conversation_state());
-        live.omp_capture_generation = drained.omp_capture_generation.clone();
         if live.resume_probe_failed_sid == *baseline_marker {
             live.resume_probe_failed_sid = drained.resume_probe_failed_sid.clone();
         }
@@ -40,9 +38,8 @@ fn apply_poller_repair_if_lifecycle_unchanged(
     backoff: &crate::session::poller::PollerRepairBackoff,
     baseline: &SessionIdentityBaseline,
 ) {
-    if live.lifecycle_generation == baseline.5
+    if live.lifecycle_generation == baseline.4
         && live.active_execution == baseline.0.active
-        && live.omp_capture_generation == baseline.2
         && live.tool == baseline.0.tool
     {
         live.capture_poller.set_repair(backoff.clone());
@@ -56,11 +53,10 @@ fn apply_poller_runtime_if_unchanged(
 ) {
     if live.tool == repaired.tool
         && live.active_execution == repaired.active_execution
-        && live.omp_capture_generation == repaired.omp_capture_generation
-        && live.capture_poller.retry_after() == baseline.3
-        && live.capture_started_at == baseline.4
-        && live.lifecycle_generation == baseline.5
-        && live.status == baseline.6
+        && live.capture_poller.retry_after() == baseline.2
+        && live.capture_started_at == baseline.3
+        && live.lifecycle_generation == baseline.4
+        && live.status == baseline.5
         && !live.capture_poller.is_running()
     {
         live.capture_poller.adopt_repaired(&repaired.capture_poller);
@@ -72,7 +68,7 @@ fn apply_drained_lifecycle_if_unchanged(
     drained: &Instance,
     baseline: &SessionIdentityBaseline,
 ) {
-    let baseline_generation = baseline.5;
+    let baseline_generation = baseline.4;
     if live.lifecycle_generation == baseline_generation {
         live.lifecycle_generation = drained.lifecycle_generation;
         live.lifecycle_reservation = drained.lifecycle_reservation.clone();
@@ -93,7 +89,6 @@ pub(super) async fn drain_session_id_updates_in_state(state: &Arc<AppState>) {
                     (
                         inst.conversation_state(),
                         inst.resume_probe_failed_sid.clone(),
-                        inst.omp_capture_generation.clone(),
                         inst.capture_poller.retry_after(),
                         inst.capture_started_at,
                         inst.lifecycle_generation,
@@ -504,14 +499,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drained_identity_reapply_honors_concurrent_generation_and_marker_writes() {
+    fn drained_identity_reapply_honors_concurrent_conversation_and_marker_writes() {
         let baseline = (
             crate::session::ConversationState {
                 session_id: Some("old-sid".into()),
                 ..Instance::new("session", "/tmp/project").conversation_state()
             },
             Some("old-marker".to_string()),
-            Some("generation-a".to_string()),
             None,
             None,
             0,
@@ -520,23 +514,10 @@ mod tests {
         let mut drained = Instance::new("session", "/tmp/project");
         drained.agent_session_id = Some("captured-sid".to_string());
         drained.resume_probe_failed_sid = None;
-        drained.omp_capture_generation = Some("generation-a".to_string());
-
-        let mut relaunched = Instance::new("session", "/tmp/project");
-        relaunched.agent_session_id = Some("old-sid".to_string());
-        relaunched.resume_probe_failed_sid = Some("old-marker".to_string());
-        relaunched.omp_capture_generation = Some("generation-b".to_string());
-        apply_drained_identity_if_unchanged(&mut relaunched, &drained, &baseline);
-        assert_eq!(
-            relaunched.omp_capture_generation.as_deref(),
-            Some("generation-b")
-        );
-        assert_eq!(relaunched.agent_session_id.as_deref(), Some("old-sid"));
 
         let mut marker_changed = Instance::new("session", "/tmp/project");
         marker_changed.agent_session_id = Some("old-sid".to_string());
         marker_changed.resume_probe_failed_sid = Some("peer-marker".to_string());
-        marker_changed.omp_capture_generation = Some("generation-a".to_string());
         apply_drained_identity_if_unchanged(&mut marker_changed, &drained, &baseline);
         assert_eq!(
             marker_changed.agent_session_id.as_deref(),
@@ -548,7 +529,6 @@ mod tests {
         );
         let mut peer = Instance::new("session", "/tmp/project");
         peer.adopt_conversation_state(baseline.0.clone());
-        peer.omp_capture_generation = baseline.2.clone();
         peer.pi_session_path = Some("/peer/transcript.jsonl".into());
         let expected = peer.conversation_state();
         apply_drained_identity_if_unchanged(&mut peer, &drained, &baseline);
@@ -562,7 +542,6 @@ mod tests {
         live.tool = "claude".into();
         let baseline = (
             live.conversation_state(),
-            None,
             None,
             None,
             None,
@@ -582,7 +561,6 @@ mod tests {
         live.lifecycle_generation = 7;
         let baseline: SessionIdentityBaseline = (
             live.conversation_state(),
-            None,
             None,
             None,
             None,
@@ -632,7 +610,6 @@ mod tests {
             None,
             None,
             None,
-            None,
             0,
             crate::session::Status::Idle,
         );
@@ -674,7 +651,6 @@ mod tests {
     fn drained_lifecycle_reapply_keeps_a_concurrent_reservation() {
         let baseline: SessionIdentityBaseline = (
             Instance::new("session", "/tmp/project").conversation_state(),
-            None,
             None,
             None,
             None,
@@ -742,7 +718,6 @@ mod tests {
             None,
             None,
             None,
-            None,
             7,
             crate::session::Status::Idle,
         );
@@ -788,7 +763,6 @@ mod tests {
         live.lifecycle_generation = 7;
         let baseline: SessionIdentityBaseline = (
             live.conversation_state(),
-            None,
             None,
             None,
             None,

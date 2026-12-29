@@ -159,27 +159,22 @@ impl Instance {
         if src.lifecycle_generation < self.lifecycle_generation {
             return;
         }
-        // A relaunch snapshot describes the agent it launched. A swap moves neither the lifecycle
-        // counter nor the capture generation, so nothing else would keep this stale snapshot's
-        // execution, and the row's capture would then be resolved from the wrong agent.
+        // A relaunch snapshot describes the agent it launched. A swap does not move the lifecycle
+        // counter, so nothing else would keep out this stale snapshot's execution, and the row's
+        // capture would then be resolved from the wrong agent.
         if src.tool != self.tool {
             return;
         }
         self.merge_post_start(src);
-        let generation_can_merge = self.omp_capture_generation == before.omp_capture_generation
-            || self.omp_capture_generation == src.omp_capture_generation;
         self.lifecycle_generation = src.lifecycle_generation;
         let conversation_unchanged = before.conversation_state().matches(self);
         let marker_unchanged = self.resume_probe_failed_sid == before.resume_probe_failed_sid;
 
-        if generation_can_merge {
-            self.omp_capture_generation = src.omp_capture_generation.clone();
-            if conversation_unchanged {
-                self.adopt_conversation_state(src.conversation_state());
-            } else {
-                // The pane is the relaunch's whatever became of the conversation.
-                self.adopt_active_execution(src);
-            }
+        if conversation_unchanged {
+            self.adopt_conversation_state(src.conversation_state());
+        } else {
+            // The pane is the relaunch's whatever became of the conversation.
+            self.adopt_active_execution(src);
         }
         self.capture_poller.adopt_relaunch(
             &src.capture_poller,
@@ -187,8 +182,7 @@ impl Instance {
             src.last_start_time != before.last_start_time,
             Held::new(&self.tool, self.active_execution.as_ref()),
         );
-        if generation_can_merge && marker_unchanged && self.agent_session_id == src.agent_session_id
-        {
+        if marker_unchanged && self.agent_session_id == src.agent_session_id {
             self.resume_probe_failed_sid = src.resume_probe_failed_sid.clone();
         }
     }
@@ -1476,9 +1470,9 @@ mod tests {
         assert!(inst.capture_poller.handle().is_none());
     }
 
-    /// A tool swap moves neither the lifecycle counter nor the capture generation, so a relaunch
-    /// snapshot for the previous agent still looks mergeable. Applying it would leave the row
-    /// holding that agent's execution, and its capture would be resolved from it.
+    /// A tool swap does not move the lifecycle counter, so a relaunch snapshot for the previous
+    /// agent still looks mergeable. Applying it would leave the row holding that agent's
+    /// execution, and its capture would be resolved from it.
     #[test]
     fn a_relaunch_snapshot_for_another_agent_is_refused() {
         let execution = ActiveExecution {
@@ -1500,10 +1494,8 @@ mod tests {
         let mut before = Instance::new("swapped-tool", "/tmp/swapped-tool");
         before.tool = "claude".to_string();
         before.agent_session_id = Some("old-sid".to_string());
-        before.omp_capture_generation = Some("generation-a".to_string());
         let mut relaunched = before.clone();
         relaunched.agent_session_id = Some("launch-sid".to_string());
-        relaunched.omp_capture_generation = Some("generation-b".to_string());
         relaunched.active_execution = Some(execution);
         relaunched.last_start_time = Some(std::time::Instant::now());
 

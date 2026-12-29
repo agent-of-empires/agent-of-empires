@@ -27,8 +27,8 @@ use crate::session::capture::{
     codex_poll_fn_sandboxed_store, gemini_poll_fn_sandboxed_store, generate_session_uuid,
     hermes_poll_fn_sandboxed_store, is_valid_session_id, kimi_poll_fn_sandboxed_store,
     omp_host_routing_environment, omp_sandbox_launch_marker, prime_agent_poll_fn_sandboxed,
-    reject_omp_secret_args, validated_session_id, OmpCaptureMetadata, OmpCapturePlan,
-    OmpCliCaptureOptions, PrimeRootPublication,
+    reject_omp_secret_args, validated_session_id, OmpCapturePlan, OmpCliCaptureOptions,
+    PrimeRootPublication,
 };
 mod accessors;
 pub use accessors::generate_id;
@@ -478,7 +478,6 @@ pub struct TerminalHandoffLaunch {
     pub(crate) prior: ConversationState,
     pub(crate) launched: ConversationState,
     pub(crate) capture_started_at: Option<SystemTime>,
-    pub(crate) omp_capture_metadata: Option<OmpCaptureMetadata>,
     pub(crate) confirm_desired_conversation: bool,
     pub receipt: Option<std::sync::Arc<LegacyToolObservation>>,
     /// Negative evidence only; never substitutes for the launch's birth receipt.
@@ -499,7 +498,6 @@ pub struct NativeBirthCheckpoint {
     launch_executable: Option<std::path::PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch_declaration: Option<LaunchDeclaration>,
-    omp_capture_metadata: Option<OmpCaptureMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1067,9 +1065,6 @@ pub struct Instance {
     /// Set by a capture owner's absence report; consumed by the next launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unwritten_pin: Option<UnwrittenPin>,
-    /// Poller observations must carry this through the storage CAS to update the sid.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub omp_capture_generation: Option<String>,
     /// Monotone token for pane lifecycle commits. Async/CLI result merges may
     /// update lifecycle-owned fields only when they are at least this recent.
     #[serde(default, skip_serializing_if = "is_zero_u64")]

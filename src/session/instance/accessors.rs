@@ -132,7 +132,6 @@ impl Instance {
             sandbox_launch: None,
             minted_launch: None,
             unwritten_pin: None,
-            omp_capture_generation: None,
             lifecycle_generation: 0,
             resume_probe_failed_sid: None,
             resume_intent: ResumeIntent::Default,

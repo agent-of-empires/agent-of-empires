@@ -20,10 +20,17 @@ pub(crate) fn profile_locks() -> Result<Vec<crate::session::StorageFlock>> {
             .canonicalize()?;
         let file = crate::session::ResolvedDataFile::open(&path)?;
         let raw = file.read()?;
-        let rows: Vec<crate::session::Instance> = match raw.as_deref() {
-            Some(raw) => serde_json::from_str(raw).with_context(|| {
-                format!("Inventorying {} for ownership recovery", path.display())
-            })?,
+        // A backup can be restored before v092 has run.
+        let rows = match raw.as_deref() {
+            Some(raw) => serde_json::from_str::<Vec<serde_json::Value>>(raw)
+                .and_then(|rows| {
+                    rows.iter()
+                        .map(super::v092_retire_omp_capture_state::decode_row)
+                        .collect::<serde_json::Result<Vec<_>>>()
+                })
+                .with_context(|| {
+                    format!("Inventorying {} for ownership recovery", path.display())
+                })?,
             None => Vec::new(),
         };
         let ids: BTreeSet<_> = rows.into_iter().map(|row| row.id).collect();

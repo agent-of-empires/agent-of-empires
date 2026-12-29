@@ -1358,7 +1358,6 @@ mod tests {
                     tmux.name(),
                     profile,
                     &expected_state(&inst.tool, prior, prior_intent),
-                    None,
                     false,
                 )
                 .unwrap();

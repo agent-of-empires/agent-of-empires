@@ -22,19 +22,6 @@ pub(crate) fn instance() -> Value {
         "provenance": "observed",
         "transcript_path": "/t.jsonl",
     });
-    let omp = json!({
-        "layout": {
-            "sessions": "/s",
-            "managed_sessions": "/m",
-            "terminal_sessions": "/t",
-            "kind": "managed",
-        },
-        "launched_at_ms": 5_000_000_000_u64,
-        "launch_id": "l",
-        "launch_marker": "m",
-        "routing_fingerprint": "f",
-        "container_runtime": "docker",
-    });
     let container = json!({
         "runtime": crate::containers::persisted_sample(),
         "name": "aoe-c",
@@ -45,7 +32,7 @@ pub(crate) fn instance() -> Value {
     let active = json!({
         "launch_id": "l",
         "binding": binding,
-        "capture": {"Omp": omp},
+        "capture": {"Store": {"root": "/s", "cwd": "/work"}},
         "container": container,
         "container_cwd": "/workspace",
         "capture_plugin": "p",
@@ -101,7 +88,6 @@ pub(crate) fn instance() -> Value {
             "prior": state,
             "launched": state,
             "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
-            "omp_capture_metadata": omp,
             "confirm_desired_conversation": true,
             "launch_declaration": {"plugin": "agent-of-empires.claude", "command": "claude"},
             "receipt": {"identity": pane, "server": server},
@@ -262,7 +248,6 @@ pub(crate) fn instance() -> Value {
         "minted_launch": {"session_id": "sid", "launch_id": "l", "confirmed": true},
         "unwritten_pin": {"session_id": "sid", "launch_id": "l"},
         "host_terminal_takeover_owner": "agent-of-empires.prime-agent",
-        "omp_capture_generation": "g",
         "lifecycle_generation": 5_000_000_000_u64,
         "unproven_native_birth_generation": 5_000_000_000_u64,
         "native_birth_checkpoint": {
@@ -274,7 +259,6 @@ pub(crate) fn instance() -> Value {
             "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
             "launch_executable": "/bin/claude",
             "launch_declaration": {"plugin": "agent-of-empires.claude", "command": "claude"},
-            "omp_capture_metadata": omp,
         },
         "prior_tool_session_ids": {"claude": {
             "agent_session_id": "sid",

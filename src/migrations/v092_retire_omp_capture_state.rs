@@ -1,0 +1,212 @@
+//! Drop the launch metadata core saved for its deleted OMP breadcrumb reader. plugin-omp
+//! captures the session id. A saved `Omp` capture no longer decodes, so migrations that read
+//! typed rows before this one decode a stripped copy.
+
+use anyhow::{Context, Result};
+use serde_json::{Map, Value};
+use std::path::Path;
+
+type Object = Map<String, Value>;
+
+pub fn run() -> Result<()> {
+    for path in super::sessions_file::session_files(&crate::session::get_app_dir()?)? {
+        migrate_file(&path)?;
+    }
+    Ok(())
+}
+
+fn migrate_file(path: &Path) -> Result<()> {
+    // Follows links, so a dangling link is skipped like v045.
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let directory = path.parent().context("sessions file has no parent")?;
+    let _lock =
+        crate::session::acquire_storage_flock(directory, crate::session::STORAGE_LOCK_FILENAME)?;
+    let super::sessions_file::SessionList::Rows(_, mut rows) =
+        super::sessions_file::read_rows(path, "v092")
+    else {
+        return Ok(());
+    };
+    let mut stripped = 0;
+    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+        stripped += usize::from(strip_row(row));
+    }
+    // A profile directory may be a link, which `ResolvedDataFile` refuses to open.
+    let file = crate::session::ResolvedDataFile::open(
+        &directory
+            .canonicalize()?
+            .join(path.file_name().context("sessions file has no name")?),
+    )?;
+    if stripped > 0 {
+        crate::session::backup_before_migration(path)?;
+        file.replace_preserving_permissions(&serde_json::to_vec_pretty(&rows)?)?;
+        tracing::info!(target: "migrations.v092", path = %path.display(), stripped, "Removed saved OMP capture state");
+    }
+    // Also on a rerun: an earlier attempt may have rewritten the file and failed to sync it.
+    file.sync_parent()
+}
+
+/// Decode a row that may predate this migration.
+pub(super) fn decode_row(row: &Value) -> serde_json::Result<crate::session::Instance> {
+    let mut row = row.clone();
+    if let Some(fields) = row.as_object_mut() {
+        strip_row(fields);
+    }
+    serde_json::from_value(row)
+}
+
+fn strip_row(row: &mut Object) -> bool {
+    let mut changed = row.remove("omp_capture_generation").is_some();
+    changed |= strip_execution(row, "active_execution");
+    if let Some(handoff) = object(row, "terminal_handoff") {
+        changed |= strip_handoff(handoff);
+    }
+    if let Some(checkpoint) = object(row, "native_birth_checkpoint") {
+        changed |= strip_launch(checkpoint);
+    }
+    changed
+}
+
+pub(super) fn strip_handoff(handoff: &mut Object) -> bool {
+    let mut changed = strip_conversation(handoff, "source_conversation");
+    changed |= strip_conversation(handoff, "terminal");
+    if let Some(launch) = object(handoff, "launch") {
+        changed |= strip_launch(launch);
+    }
+    changed
+}
+
+fn strip_launch(launch: &mut Object) -> bool {
+    let mut changed = launch.remove("omp_capture_metadata").is_some();
+    changed |= strip_conversation(launch, "prior");
+    changed |= strip_conversation(launch, "launched");
+    changed
+}
+
+fn strip_conversation(parent: &mut Object, key: &str) -> bool {
+    object(parent, key).is_some_and(|conversation| strip_execution(conversation, "active"))
+}
+
+fn strip_execution(parent: &mut Object, key: &str) -> bool {
+    let Some(capture) = object(parent, key)
+        .and_then(|execution| execution.get_mut("capture"))
+        .filter(|capture| capture.get("Omp").is_some())
+    else {
+        return false;
+    };
+    *capture = Value::Null;
+    true
+}
+
+fn object<'a>(parent: &'a mut Object, key: &str) -> Option<&'a mut Object> {
+    parent.get_mut(key).and_then(Value::as_object_mut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::Instance;
+    use serde_json::json;
+
+    fn metadata() -> Value {
+        json!({
+            "layout": {"sessions": "/s", "managed_sessions": "/s", "terminal_sessions": "/t", "kind": "managed"},
+            "launched_at_ms": 1, "launch_id": "l", "launch_marker": "m",
+            "routing_fingerprint": "f", "container_runtime": null,
+        })
+    }
+
+    fn execution(capture: Value) -> Value {
+        json!({
+            "launch_id": "l",
+            "binding": {
+                "agent": "omp", "stores": ["/s"], "configuration": [], "cwd": "/tmp",
+                "cwd_filesystem": "host", "filesystem": "host", "exported_default_store": null,
+            },
+            "capture": capture, "container": null, "container_cwd": null,
+        })
+    }
+
+    #[test]
+    fn strips_every_saved_location_once_and_nothing_else() -> Result<()> {
+        let row = |capture: Value| {
+            let state = json!({"session_id": "sid", "active": execution(capture.clone())});
+            json!({
+                "id": "a",
+                "active_execution": execution(capture),
+                "terminal_handoff": {
+                    "source_conversation": state, "terminal": state,
+                    "launch": {"generation": 1, "prior": state, "launched": state},
+                },
+                "native_birth_checkpoint": {"generation": 1, "prior": state, "launched": state},
+                // A name match outside the known places is not ours to touch.
+                "opaque": {"omp_capture_metadata": 1, "capture": {"Omp": 2}},
+            })
+        };
+        let mut old = row(json!({"Omp": metadata()}));
+        old["omp_capture_generation"] = json!("g");
+        old["terminal_handoff"]["launch"]["omp_capture_metadata"] = metadata();
+        old["native_birth_checkpoint"]["omp_capture_metadata"] = metadata();
+        let other = row(json!({"Hooks": "/hooks"}));
+
+        // Through a linked profile directory, as an account switcher makes.
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("default"))?;
+        std::os::unix::fs::symlink("default", root.path().join("alias"))?;
+        let path = root.path().join("alias/sessions.json");
+        std::fs::write(&path, serde_json::to_vec(&json!([old, other]))?)?;
+        for _ in 0..2 {
+            migrate_file(&path)?;
+            let migrated: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            assert_eq!(migrated, json!([row(Value::Null), other]));
+            assert_eq!(crate::session::migration_backups(&path)?.len(), 1);
+        }
+        Ok(())
+    }
+
+    /// v045 skips a file with a row it cannot decode; v048 and v060 fail on such a handoff.
+    /// Handoffs did not exist before v048's release.
+    #[test]
+    #[serial_test::serial]
+    fn an_older_install_upgrades_with_a_saved_omp_launch() -> Result<()> {
+        for (version, with_handoff) in [("44", false), ("47", true)] {
+            let home = tempfile::tempdir()?;
+            let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+            let app = crate::session::get_app_dir()?;
+            crate::session::purge_owners::initialize(&app)?;
+            let storage = crate::session::Storage::new_unwatched("default")?;
+            let mut instance = Instance::new("omp", "/tmp/repo");
+            instance.agent_session_id = Some("sid".into());
+            let saved = execution(json!({"Omp": metadata()}));
+            let mut row = serde_json::to_value(&instance)?;
+            row["active_execution"] = saved.clone();
+            row.as_object_mut().unwrap().remove("terminal_scopes");
+            if with_handoff {
+                let mut intent = crate::session::test_support::launch_owed_handoff(&instance);
+                intent.terminal = Some(instance.conversation_state());
+                let mut handoff = serde_json::to_value(&intent)?;
+                handoff["terminal"]["active"] = saved;
+                handoff.as_object_mut().unwrap().remove("outcome");
+                row["terminal_handoff"] = handoff;
+            }
+            std::fs::write(storage.sessions_path(), serde_json::to_vec(&json!([row]))?)?;
+            std::fs::write(app.join(".schema_version"), version)?;
+
+            crate::migrations::run_migrations()?;
+
+            let raw: Value = serde_json::from_slice(&std::fs::read(storage.sessions_path())?)?;
+            if with_handoff {
+                assert_eq!(raw[0]["terminal_handoff"]["outcome"], "continue", "v060");
+            } else {
+                assert_eq!(raw[0].get("terminal_scopes"), Some(&Value::Null), "v045");
+            }
+            let loaded = storage.load()?;
+            let active = loaded[0].active_execution.as_ref().expect("kept execution");
+            assert_eq!(active.launch_id, "l");
+            assert!(active.capture.is_none());
+            assert_eq!(loaded[0].agent_session_id.as_deref(), Some("sid"));
+        }
+        Ok(())
+    }
+}

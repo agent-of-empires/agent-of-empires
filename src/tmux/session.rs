@@ -670,8 +670,7 @@ impl Session {
                 PaneEnvMutation::Set { key, value }
                     if matches!(
                         key.as_str(),
-                        crate::tmux::env::AOE_OMP_LAUNCH_ID_KEY
-                            | crate::tmux::env::AOE_TERMINAL_HANDOFF_ID_KEY
+                        crate::tmux::env::AOE_TERMINAL_HANDOFF_ID_KEY
                             | crate::tmux::env::AOE_TERMINAL_HANDOFF_GENERATION_KEY
                     ) =>
                 {

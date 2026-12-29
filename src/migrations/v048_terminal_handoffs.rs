@@ -51,6 +51,7 @@ fn migrate_file(path: &Path) -> Result<()> {
                 // v060 records the outcome; these relationships don't read it.
                 let mut intent = intent.clone();
                 if let Some(fields) = intent.as_object_mut() {
+                    super::v092_retire_omp_capture_state::strip_handoff(fields);
                     fields.entry("outcome").or_insert_with(|| "fresh".into());
                 }
                 let intent: crate::session::TerminalHandoffIntent =

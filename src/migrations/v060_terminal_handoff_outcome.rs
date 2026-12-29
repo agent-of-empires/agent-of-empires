@@ -67,13 +67,14 @@ fn migrate_file(path: &Path) -> Result<()> {
         })?;
         let recorded_already = fields.get("outcome").cloned();
         let outcome = (|| -> Result<Value> {
-            let outcome = match recorded_already.clone() {
-                Some(outcome) => outcome,
-                None => serde_json::to_value(outcome_of(fields)?)?,
-            };
             // Validate a copy of every handoff, as v048 does, so a malformed one is refused before
             // any other row is rewritten.
             let mut copy = fields.clone();
+            super::v092_retire_omp_capture_state::strip_handoff(&mut copy);
+            let outcome = match recorded_already.clone() {
+                Some(outcome) => outcome,
+                None => serde_json::to_value(outcome_of(&copy)?)?,
+            };
             copy.insert("outcome".into(), outcome.clone());
             let intent: crate::session::TerminalHandoffIntent =
                 serde_json::from_value(Value::Object(copy))

@@ -416,22 +416,11 @@ impl Instance {
         let rows = storage
             .load()
             .map_err(|error| self.probe_failure_cause(error))?;
-        if let Some(row) = rows.iter().find(|row| {
+        if rows.iter().any(|row| {
             row.id == self.id
                 && row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation)
-                && probe.expected.matches_launch_observation(row)
+                && probe.expected.matches(row)
         }) {
-            if probe.expected.intent != row.resume_intent {
-                // OMP deliberately clears the local anchor while awaiting confirmation.
-                // Restore the exact fenced anchor too, or the first different capture loses its CAS.
-                self.set_agent_conversation(
-                    row.agent_session_id.clone(),
-                    row.agent_session_binding.clone(),
-                    row.pi_session_path.clone(),
-                );
-                self.resume_intent.clone_from(&row.resume_intent);
-                self.resume_binding.clone_from(&row.resume_binding);
-            }
             Ok(())
         } else {
             Err(LaunchIndeterminateCause::OwnershipUnproven)
@@ -1443,7 +1432,6 @@ impl Instance {
                         && row
                             .lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation)
                         && expected.matches(row)
-                        && row.omp_capture_generation == self.omp_capture_generation
                 }),
             LaunchIndeterminateCause::OwnershipUnproven
         );
@@ -1836,7 +1824,6 @@ mod tests {
         inst.command = "omp".into();
         inst.source_profile = "managed-resume-refusal".into();
         inst.agent_session_id = Some(sid.into());
-        inst.omp_capture_generation = Some("original-generation".into());
         let store = temp.path().join("store");
         std::fs::create_dir(&store).unwrap();
         inst.extra_args = format!("--session-dir {}", shell_escape(store.to_str().unwrap()));
@@ -1940,10 +1927,6 @@ mod tests {
                 assert_eq!(inst.conversation_state(), before);
                 let stored = storage.load().unwrap().remove(0);
                 assert_eq!(stored.conversation_state(), before);
-                assert_eq!(
-                    stored.omp_capture_generation.as_deref(),
-                    Some("original-generation")
-                );
                 assert_eq!(
                     stored.resume_probe_failed_sid.as_deref(),
                     failed_probe.then_some(sid)
@@ -2870,7 +2853,6 @@ command = "prime-agent"
                             capture_started_at: None,
                             launch_executable: None,
                             launch_declaration: Some(declaration.clone()),
-                            omp_capture_metadata: None,
                         })
                     });
                     Ok(())

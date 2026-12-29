@@ -1,8 +1,5 @@
 //! Oh My Pi (OMP) store layout and launch instrumentation.
 //!
-//! Store layout and launch identity live in tmux and are reloaded at launch so
-//! a restarted process cannot attach to a superseded pane generation.
-//!
 //! Launch marker, exactly 4 lines: terminal id (tty leaf, `/` as `-`), launch id,
 //! non-empty pending pre-launch session path, routing fingerprint (64 hex).
 //! `wrap_omp_launch` (sh) and OMP itself must change together.
@@ -12,7 +9,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
 
 mod layout;
 mod options;
@@ -45,8 +41,7 @@ pub(crate) const OMP_STORE_ENV_KEYS: [&str; 9] = [
 ];
 
 /// Shape of the effective OMP session store.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OmpStoreKind {
     /// OMP's normal bucket-per-cwd `sessions/<bucket>/<session>.jsonl` layout.
     Managed,
@@ -55,8 +50,7 @@ pub enum OmpStoreKind {
 }
 
 /// Absolute roots used by one OMP process.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OmpStoreLayout {
     pub sessions: PathBuf,
     /// Managed store retained even when `sessions` is an explicit custom store.
@@ -82,30 +76,13 @@ fn omp_routing_values(environment: &HashMap<String, String>) -> Vec<(String, Opt
         .collect()
 }
 
-/// Transient launch snapshot; only the routing fingerprint reaches pane metadata.
+/// Transient launch snapshot, held in memory only.
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct OmpCapturePlan {
     pub layout: OmpStoreLayout,
     pub routing_fingerprint: String,
     pub launch_id: String,
     pub launch_marker: String,
-    pub container_runtime: Option<crate::session::config::ContainerRuntimeName>,
-}
-
-/// Stable capture inputs persisted with a tmux session.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct OmpCaptureMetadata {
-    pub layout: OmpStoreLayout,
-    pub launched_at_ms: u64,
-    #[serde(default)]
-    pub launch_id: String,
-    #[serde(default)]
-    pub launch_marker: String,
-    #[serde(default)]
-    pub routing_fingerprint: String,
-    #[serde(default)]
-    pub container_runtime: Option<crate::session::config::ContainerRuntimeName>,
 }
 
 /// The per-instance sandbox launch marker path, reused across relaunches and

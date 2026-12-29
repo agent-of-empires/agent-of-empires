@@ -31,27 +31,6 @@ fn agent_session_id(h: &TuiTestHarness, title: &str) -> Option<String> {
     session_field(h, title, "agent_session_id")
 }
 
-fn clear_omp_capture_generation(h: &TuiTestHarness, title: &str) {
-    let path = h.sessions_path();
-    let mut sessions = h.read_sessions();
-    let session = sessions
-        .as_array_mut()
-        .and_then(|rows| {
-            rows.iter_mut()
-                .find(|row| row["title"].as_str() == Some(title))
-        })
-        .expect("find OMP session row");
-    session
-        .as_object_mut()
-        .expect("session row is an object")
-        .remove("omp_capture_generation");
-    fs::write(
-        path,
-        serde_json::to_vec_pretty(&sessions).expect("serialize sessions"),
-    )
-    .expect("write legacy sessions row");
-}
-
 fn sh_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
@@ -70,9 +49,6 @@ const OMP_SID_FIRST: &str = "019342ab-1234-7def-8901-cccccccccccc";
 const OMP_SID_SECOND: &str = "019342ab-1234-7def-8901-dddddddddddd";
 const OMP_SID_THIRD: &str = "019342ab-1234-7def-8901-ffffffffffff";
 const OMP_STALE_SID: &str = "019342ab-1234-7def-8901-eeeeeeeeeeee";
-const OMP_CAPTURE_META_KEY: &str = "AOE_OMP_CAPTURE_META";
-const OMP_LAUNCH_ID_KEY: &str = "AOE_OMP_LAUNCH_ID";
-const OMP_CAPTURE_READY_KEY: &str = "AOE_OMP_CAPTURE_READY";
 const OMP_ROUTING_SECRET: &str = "/aoe-e2e-sensitive-routing-value";
 
 fn write_project_omp_dotenv(project: &Path, store: &Path) {
@@ -112,20 +88,6 @@ fn tmux_query(h: &TuiTestHarness, title: &str, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn unset_tmux_environment(h: &TuiTestHarness, title: &str, key: &str) {
-    let name = launched_tmux_name(h, title);
-    let output = h
-        .tmux()
-        .args(["set-environment", "-h", "-u", "-t", &name, key])
-        .output()
-        .expect("unset tmux environment");
-    assert!(
-        output.status.success(),
-        "tmux set-environment -u failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 fn wait_past_tmux_creation_second(h: &TuiTestHarness, title: &str) {
@@ -210,8 +172,7 @@ fn write_stale_omp_session(store: &Path, old_project: &Path) -> PathBuf {
 
 fn install_reconstructing_fake_omp(
     h: &mut TuiTestHarness,
-    metadata_store: &Path,
-    legacy_store: &Path,
+    store: &Path,
     project: &Path,
     old_project: &Path,
 ) {
@@ -219,20 +180,15 @@ fn install_reconstructing_fake_omp(
     install_path_preserving_test_shell(h, &bin);
     let control = h.home_path().join("omp-control");
     fs::create_dir_all(&control).expect("create fake OMP control directory");
-    let metadata_stale = write_stale_omp_session(metadata_store, old_project);
-    let legacy_stale = write_stale_omp_session(legacy_store, old_project);
+    let stale = write_stale_omp_session(store, old_project);
     let script = format!(
         "#!/bin/sh\n\
-         control={control}\n\
+         control={control}; stale={stale}; store={store}\n\
          if [ ! -f \"$control/launched-metadata\" ]; then\n\
            : > \"$control/launched-metadata\"\n\
-           slot=metadata; sid={first}; stale={metadata_stale}; store={metadata_store}\n\
-         elif [ ! -f \"$control/launched-legacy\" ]; then\n\
-           : > \"$control/launched-legacy\"\n\
-           slot=legacy; sid={second}; stale={legacy_stale}; store={legacy_store}\n\
+           slot=metadata; sid={first}\n\
          else\n\
-           : > \"$control/launched-resident\"\n\
-           slot=resident; sid={third}; stale={metadata_stale}; store={metadata_store}\n\
+           slot=resident; sid={second}\n\
          fi\n\
          sessions_dir=\"$store/sessions/home-project\"\n\
          terminal_dir=\"$store/terminal-sessions\"\n\
@@ -257,13 +213,10 @@ fn install_reconstructing_fake_omp(
          : > \"$control/switched-$slot\"\n\
          exec sleep 300\n",
         control = sh_quote(&control),
-        metadata_stale = sh_quote(&metadata_stale),
-        legacy_stale = sh_quote(&legacy_stale),
-        metadata_store = sh_quote(metadata_store),
-        legacy_store = sh_quote(legacy_store),
+        stale = sh_quote(&stale),
+        store = sh_quote(store),
         first = OMP_SID_FIRST,
         second = OMP_SID_SECOND,
-        third = OMP_SID_THIRD,
         old_cwd = sh_quote(old_project),
         cwd = sh_quote(project),
     );
@@ -272,30 +225,21 @@ fn install_reconstructing_fake_omp(
 
 #[test]
 #[parallel]
-fn omp_reconstruction_rejects_cross_project_and_unqualified_legacy_publications() {
+fn omp_publications_are_not_captured_by_core() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("cli_sid_omp_reconstruction");
     let project = h.project_path();
     let old_project = h.home_path().join("unrelated-old-project");
     fs::create_dir_all(&old_project).expect("create unrelated old project");
-    let metadata_store = h.home_path().join("metadata-omp-store");
-    let legacy_store = h.home_path().join("legacy-omp-store");
-    install_reconstructing_fake_omp(
-        &mut h,
-        &metadata_store,
-        &legacy_store,
-        &project,
-        &old_project,
-    );
+    let store = h.home_path().join("metadata-omp-store");
+    install_reconstructing_fake_omp(&mut h, &store, &project, &old_project);
     let control = h.home_path().join("omp-control");
-    for (slot, store, title) in [
-        ("metadata", &metadata_store, "OmpCrossProject"),
-        ("legacy", &legacy_store, "OmpUnqualifiedLegacy"),
-        // Same project, post-launch, current generation: what the removed
-        // built-in capture would have adopted.
-        ("resident", &metadata_store, "OmpResidentPublication"),
+    write_project_omp_dotenv(&project, &store);
+    for (slot, title) in [
+        ("metadata", "OmpCrossProject"),
+        // Same project, post-launch: what the removed built-in capture would have adopted.
+        ("resident", "OmpResidentPublication"),
     ] {
-        write_project_omp_dotenv(&project, store);
         h.run_cli_ok(&["add", project.to_str().unwrap(), "-c", "omp", "-t", title]);
         h.run_cli_ok(&["session", "start", title]);
         let _stop = StopSessionOnDrop { h: &h, title };
@@ -305,12 +249,6 @@ fn omp_reconstruction_rejects_cross_project_and_unqualified_legacy_publications(
             None,
             "pre-launch breadcrumb was adopted"
         );
-        if slot == "legacy" {
-            unset_tmux_environment(&h, title, OMP_CAPTURE_META_KEY);
-            unset_tmux_environment(&h, title, OMP_LAUNCH_ID_KEY);
-            unset_tmux_environment(&h, title, OMP_CAPTURE_READY_KEY);
-            clear_omp_capture_generation(&h, title);
-        }
         wait_past_tmux_creation_second(&h, title);
         fs::write(control.join(format!("release-{slot}")), "").unwrap();
         wait_for_path(&control.join(format!("switched-{slot}")));

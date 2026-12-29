@@ -1,5 +1,5 @@
-//! Oh My Pi (`omp`) launch instrumentation: resolving a capture plan, gating
-//! the launch marker, and recording the launch generation.
+//! Oh My Pi (`omp`) launch instrumentation: resolving a launch plan and gating
+//! the launch marker.
 
 use super::*;
 
@@ -25,9 +25,8 @@ fn omp_routing_fingerprint_check(plan: &OmpCapturePlan) -> String {
     )
 }
 
-/// Wait briefly for the parent to publish this launch generation's hidden
-/// capture metadata. A timeout runs the uninstrumented command, so capture
-/// fails closed without preventing the agent from starting.
+/// Wait briefly for the parent to publish this launch id. A timeout runs the
+/// uninstrumented command, so the agent always starts.
 pub(super) fn gate_omp_launch(
     raw_command: &str,
     marked_command: &str,
@@ -199,7 +198,6 @@ impl Instance {
     pub(super) fn resolve_omp_capture_plan(
         &self,
         context: &crate::session::capture::OmpResolvedContext,
-        container_runtime: Option<crate::session::config::ContainerRuntimeName>,
     ) -> Option<OmpCapturePlan> {
         let launch_marker = if self.is_sandboxed() {
             omp_sandbox_launch_marker(&self.id)
@@ -221,69 +219,7 @@ impl Instance {
             routing_fingerprint: context.routing_fingerprint.clone(),
             launch_id: Uuid::new_v4().to_string(),
             launch_marker,
-            container_runtime,
         })
-    }
-
-    /// Publish the capture plan's generation, or mint a tombstone generation
-    /// for an OMP launch whose capture plan could not be resolved.
-    pub(super) fn publish_omp_launch_generation_with_store(
-        &mut self,
-        storage: &dyn crate::session::SessionStore,
-        metadata: Option<&OmpCaptureMetadata>,
-        expected_prior: Option<&str>,
-    ) -> Result<bool> {
-        if let Some(metadata) = metadata {
-            return self.persist_omp_capture_generation(
-                storage,
-                &metadata.launch_id,
-                expected_prior,
-            );
-        }
-        if self.resolved_capture_backend() != Some(crate::agents::SessionCaptureBackend::Omp) {
-            return Ok(true);
-        }
-        // A tombstone rejects observations carrying the previous generation.
-        let tombstone = format!("tombstone-{}", Uuid::new_v4());
-        self.persist_omp_capture_generation(storage, &tombstone, expected_prior)
-    }
-
-    /// CAS-persist one OMP capture generation and reload the durable winner
-    /// when another writer has already advanced it.
-    fn persist_omp_capture_generation(
-        &mut self,
-        storage: &dyn crate::session::SessionStore,
-        generation: &str,
-        expected_prior: Option<&str>,
-    ) -> Result<bool> {
-        let applied = storage.update(|instances, _| {
-            let instance = instances
-                .iter_mut()
-                .find(|row| row.id == self.id)
-                .ok_or(LifecycleReservationError::Superseded)?;
-            if instance.omp_capture_generation.as_deref() != expected_prior {
-                return Ok(false);
-            }
-            instance.omp_capture_generation = Some(generation.to_owned());
-            Ok(true)
-        })?;
-        if applied {
-            self.omp_capture_generation = Some(generation.to_owned());
-            return Ok(true);
-        }
-        let winner = storage
-            .load()?
-            .into_iter()
-            .find(|row| row.id == self.id)
-            .ok_or(LifecycleReservationError::Superseded)?;
-        self.omp_capture_generation = winner.omp_capture_generation;
-        tracing::warn!(
-            target: "session.store",
-            instance = %self.id,
-            generation,
-            "OMP generation CAS failed; launch continues with capture disabled"
-        );
-        Ok(false)
     }
 }
 #[cfg(test)]
@@ -386,7 +322,6 @@ mod tests {
             routing_fingerprint: context.routing_fingerprint.clone(),
             launch_id: "native-wrapper-test".to_string(),
             launch_marker: root.join("marker").to_string_lossy().into_owned(),
-            container_runtime: None,
         };
         let victim = root.join("victim");
         let attempted = root.join("collision-attempted");
@@ -639,7 +574,6 @@ mod tests {
             routing_fingerprint: context.routing_fingerprint,
             launch_id: "wrapper-extra-test".to_string(),
             launch_marker: root.join("marker").to_string_lossy().into_owned(),
-            container_runtime: None,
         };
         let breadcrumb = plan.layout.terminal_sessions.join("pts-omp-extra-test");
         let launched = root.join("launched");

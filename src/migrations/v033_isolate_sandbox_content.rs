@@ -326,8 +326,8 @@ pub(crate) fn prepare_terminal_launch_context(
     }
     let generation = instance.lifecycle_generation;
     let storage = crate::session::Storage::new_unwatched(&instance.source_profile)?;
-    let (resets, notice, sid, sid_binding, pi_path, intent, resume_binding, floor, omp_generation) =
-        storage.update(|instances, _| {
+    let (resets, notice, sid, sid_binding, pi_path, intent, resume_binding, floor) = storage
+        .update(|instances, _| {
             let row = instances
                 .iter_mut()
                 .find(|row| row.id == instance.id)
@@ -346,7 +346,6 @@ pub(crate) fn prepare_terminal_launch_context(
                 row.resume_intent.clone(),
                 row.resume_binding.clone(),
                 row.capture_started_at,
-                row.omp_capture_generation.clone(),
             ))
         })?;
     instance.sandbox_content_resets = resets;
@@ -357,7 +356,6 @@ pub(crate) fn prepare_terminal_launch_context(
         instance.resume_intent = intent;
         instance.resume_binding = resume_binding;
         instance.capture_started_at = floor;
-        instance.omp_capture_generation = omp_generation;
     }
     Ok(notice)
 }
@@ -1874,7 +1872,6 @@ fn reset_row(row: &mut Value, receipt: &Receipt) -> Result<()> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let mut reset_current = false;
     if receipt.retired_tools.contains_key(&current_tool) {
         if let Some(prior) = original_for(&current_tool) {
             let same_id = object
@@ -1913,16 +1910,14 @@ fn reset_row(row: &mut Value, receipt: &Receipt) -> Result<()> {
                     "capture_started_at".into(),
                     serde_json::to_value(std::time::SystemTime::now())?,
                 );
-                reset_current = true;
             }
         }
     }
-    let mut retired_parked_omp = false;
     if let Some(parked) = object
         .get_mut("prior_tool_session_ids")
         .and_then(Value::as_object_mut)
     {
-        for (tool, agent) in &receipt.retired_tools {
+        for tool in receipt.retired_tools.keys() {
             if let (Some(current), Some(prior)) = (
                 parked.get_mut(tool).and_then(Value::as_object_mut),
                 original_for(tool),
@@ -1939,28 +1934,11 @@ fn reset_row(row: &mut Value, receipt: &Receipt) -> Result<()> {
                         prior.get("agent_session_id").and_then(Value::as_str),
                     )
                 {
-                    let removed = current.remove("agent_session_id").is_some();
+                    current.remove("agent_session_id");
                     current.remove("agent_session_binding");
-                    retired_parked_omp |= agent == "omp" && removed;
                 }
             }
         }
-    }
-    if (reset_current
-        && receipt
-            .retired_tools
-            .get(&current_tool)
-            .is_some_and(|agent| agent == "omp"))
-        || (retired_parked_omp
-            && receipt
-                .retired_tools
-                .get(&current_tool)
-                .is_none_or(|agent| agent != "omp"))
-    {
-        object.insert(
-            "omp_capture_generation".into(),
-            uuid::Uuid::new_v4().to_string().into(),
-        );
     }
     object.insert("sandbox_content_policy".into(), CONTENT_POLICY.into());
     Ok(())

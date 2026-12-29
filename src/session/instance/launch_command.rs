@@ -32,7 +32,6 @@ pub(super) struct PreparedLaunch {
     pub(super) expected_conversation: ConversationState,
     pub(super) sandbox_context_reset: Option<(String, Vec<String>)>,
     pub(super) canonical_conversation: Option<ConversationState>,
-    pub(super) expected_prior_omp_generation: Option<String>,
     pub(super) execution: Option<super::execution::NativeExecution>,
     pub(super) sandbox_launch: Option<super::SandboxLaunch>,
     /// The takeover declaration the launch branch taken runs, recorded on commit.
@@ -1214,7 +1213,6 @@ impl Instance {
         } else {
             expected_conversation
         };
-        let expected_prior_omp_generation = self.omp_capture_generation.clone();
         let prior_probe_failed_sid = self.resume_probe_failed_sid.clone();
         let preparation = (|| -> Result<_> {
             if matches!(self.resume_intent, ResumeIntent::Default) {
@@ -1311,7 +1309,6 @@ impl Instance {
             Err(error) => {
                 self.adopt_conversation_state(expected_conversation);
                 self.resume_probe_failed_sid = prior_probe_failed_sid;
-                self.omp_capture_generation = expected_prior_omp_generation;
                 return Err(error);
             }
         };
@@ -1343,7 +1340,6 @@ impl Instance {
             fork_child_capturable,
             expected_conversation,
             canonical_conversation,
-            expected_prior_omp_generation,
             sandbox_context_reset,
             execution,
             sandbox_launch,
@@ -1394,7 +1390,6 @@ impl Instance {
         let mut refreshed =
             self.prepare_launch_command_in(stores, prepared.expected_conversation)?;
         refreshed.require_conversation_publication |= prepared.require_conversation_publication;
-        refreshed.expected_prior_omp_generation = prepared.expected_prior_omp_generation;
         Ok(refreshed)
     }
 
@@ -1708,12 +1703,7 @@ impl Instance {
 
             let omp_capture_plan = execution
                 .and_then(|execution| execution.omp.as_ref())
-                .and_then(|context| {
-                    self.resolve_omp_capture_plan(
-                        context,
-                        snapshot.map(|snapshot| snapshot.runtime.kind),
-                    )
-                });
+                .and_then(|context| self.resolve_omp_capture_plan(context));
 
             // The guard is about the text the user or declaration wrote, before
             // AoE renders and pins it: quoting AoE adds for a model value or a
@@ -2034,7 +2024,7 @@ impl Instance {
             .flatten();
         let omp_capture_plan = execution
             .and_then(|execution| execution.omp.as_ref())
-            .and_then(|context| self.resolve_omp_capture_plan(context, None));
+            .and_then(|context| self.resolve_omp_capture_plan(context));
 
         let fallback_profile;
         let profile = if let Some(execution) = execution {
@@ -3219,17 +3209,12 @@ mod tests {
             for binding in [None, Some(ConversationBinding::unknown(sid))] {
                 let mut inst = tool_instance(tool, project.to_str().unwrap());
                 inst.set_agent_conversation(Some(sid.into()), binding, None);
-                inst.omp_capture_generation = Some("original-generation".into());
                 inst.resume_probe_failed_sid = Some(sid.into());
                 let before = inst.conversation_state();
                 let result = inst.prepare_launch_command(before.clone());
                 assert!(result.is_err(), "{tool} must not delegate an unattested ID");
                 assert_eq!(inst.conversation_state(), before);
                 assert_eq!(inst.resume_probe_failed_sid.as_deref(), Some(sid));
-                assert_eq!(
-                    inst.omp_capture_generation.as_deref(),
-                    Some("original-generation")
-                );
             }
             if tool == "omp" {
                 let mut inst = tool_instance(tool, project.to_str().unwrap());

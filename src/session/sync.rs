@@ -63,7 +63,6 @@ struct Rollback {
     id: String,
     conversation: ConversationState,
     disk_failed_sid: Option<String>,
-    disk_omp_capture_generation: Option<String>,
 }
 
 impl CaptureStorage<'_> {
@@ -524,7 +523,6 @@ fn drain_and_persist_session_ids_inner(
             }
             inst.adopt_conversation_state(rb.conversation.clone());
             inst.resume_probe_failed_sid = rb.disk_failed_sid.clone();
-            inst.omp_capture_generation = rb.disk_omp_capture_generation.clone();
             if let Some(update) = update {
                 if !stale_same_sid && stores.persist_pi_observation(inst, &update.observation)? {
                     acknowledge_poller_observation(inst, &update.observation);
@@ -873,7 +871,6 @@ fn reload_skipped_from_disk(storage: &dyn SessionStore, id: &str) -> anyhow::Res
         id: id.to_string(),
         conversation: disk_inst.conversation_state(),
         disk_failed_sid: disk_inst.resume_probe_failed_sid,
-        disk_omp_capture_generation: disk_inst.omp_capture_generation,
     })
 }
 

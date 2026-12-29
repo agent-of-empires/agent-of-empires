@@ -296,7 +296,7 @@ impl Instance {
                 return Ok(false);
             }
             anyhow::ensure!(
-                expected.is_none_or(|expected| expected.matches_launch_observation(stored)),
+                expected.is_none_or(|expected| expected.matches(stored)),
                 LaunchIndeterminateCause::OwnershipUnproven
             );
             stored.status = self.status;
@@ -448,7 +448,7 @@ impl Instance {
         sandbox_prior: Option<&resume::LaunchSandboxSnapshot>,
         birth_proven: bool,
     ) {
-        if expected.matches_launch_observation(row) {
+        if expected.matches(row) {
             if birth_proven && row.unproven_native_birth_generation == Some(generation) {
                 row.unproven_native_birth_generation = None;
                 row.native_birth_checkpoint = None;
@@ -944,8 +944,7 @@ impl Instance {
             !error.is::<super::kill::RuntimeRemovedCleanupFailed>()
                 && !error.is::<crate::session::NativeStoreUnavailable>()
                 && !error.is::<crate::session::SessionCommitApplied>()
-                && (probe.expected.matches_launch_observation(row)
-                    || prior.is_some_and(|prior| prior.matches(row)))
+                && (probe.expected.matches(row) || prior.is_some_and(|prior| prior.matches(row)))
         });
         let scope_failure = cleanup.and_then(|probe| self.clean_failed_launch_runtime(probe).err());
         self.last_error_evidence = None;

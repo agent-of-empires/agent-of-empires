@@ -43,7 +43,7 @@ pub fn run() -> Result<()> {
         }
         if rows
             .iter()
-            .any(|row| crate::session::Instance::deserialize(row).is_err())
+            .any(|row| super::v092_retire_omp_capture_state::decode_row(row).is_err())
         {
             tracing::warn!(target: "migrations.v045", path = %path.display(), "Quarantined invalid session rows; repair them and run aoe migrate");
             continue;

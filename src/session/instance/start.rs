@@ -656,14 +656,6 @@ impl Instance {
                     == Some(generation.as_str()),
             "pane does not match the original terminal handoff attempt; replacement retained"
         );
-        if let Some(metadata) = launch.omp_capture_metadata.as_ref() {
-            anyhow::ensure!(
-                crate::tmux::env::get_env(session_name, crate::tmux::env::AOE_OMP_LAUNCH_ID_KEY)
-                    .as_deref()
-                    == Some(metadata.launch_id.as_str()),
-                "pane has different OMP launch identity"
-            );
-        }
         Ok(observed.state)
     }
 
@@ -694,7 +686,7 @@ impl Instance {
                 session.name(),
                 storage,
                 &launch.prior,
-                launch.omp_capture_metadata,
+                None,
                 launch.confirm_desired_conversation,
             )?;
         } else {
@@ -857,48 +849,20 @@ impl Instance {
                     "could not clear the previous process's status");
             }
 
-            let mut omp_capture_metadata = if let Some(plan) = prepared.omp_capture_plan.take() {
-                let launched_at_ms = SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .context("system clock predates UNIX_EPOCH during OMP launch")
-                    .and_then(|elapsed| {
-                        u64::try_from(elapsed.as_millis())
-                            .context("OMP launch timestamp does not fit in u64")
-                    })?;
-                Some(OmpCaptureMetadata {
-                    layout: plan.layout,
-                    launched_at_ms,
-                    launch_id: plan.launch_id,
-                    launch_marker: plan.launch_marker,
-                    routing_fingerprint: plan.routing_fingerprint,
-                    container_runtime: plan.container_runtime,
-                })
-            } else {
-                None
-            };
-            let omp_generation_published = self.publish_omp_launch_generation_with_store(
-                storage,
-                omp_capture_metadata.as_ref(),
-                prepared.expected_prior_omp_generation.as_deref(),
-            )?;
-            if let Some(metadata) = omp_capture_metadata.as_ref() {
-                // The launch preamble (`wrap_omp_launch`) rewrites OMP's breadcrumb and writes the
-                // capture marker only if the store's terminal-sessions directory already exists.
+            let omp_launch_id = prepared.omp_capture_plan.take().map(|plan| {
+                // The launch preamble (`wrap_omp_launch`) rewrites OMP's breadcrumb only if the
+                // store's terminal-sessions directory already exists.
                 if !self.is_sandboxed() {
-                    if let Err(error) = std::fs::create_dir_all(&metadata.layout.terminal_sessions)
-                    {
+                    if let Err(error) = std::fs::create_dir_all(&plan.layout.terminal_sessions) {
                         tracing::warn!(
                             target: "session.store",
                             instance = %self.id,
-                            "OMP capture may no-op: could not ensure terminal-sessions dir: {error}"
+                            "OMP launch marker may be skipped: could not ensure terminal-sessions dir: {error}"
                         );
                     }
                 }
-                prepared.launch_env.pane.push(tmux::PaneEnvMutation::set(
-                    crate::tmux::env::AOE_OMP_LAUNCH_ID_KEY.to_string(),
-                    metadata.launch_id.clone(),
-                ));
-            }
+                plan.launch_id
+            });
             if let (Some((reason, _)), Some(command)) = (
                 prepared.sandbox_context_reset.as_ref(),
                 prepared.command.as_mut(),
@@ -911,10 +875,6 @@ impl Instance {
             self.capture_started_at = Some(SystemTime::now());
             let handoff_launch = if let Some(key) = handoff_key {
                 self.validate_terminal_handoff(storage, key)?;
-                anyhow::ensure!(
-                    omp_capture_metadata.is_none() || omp_generation_published,
-                    "handoff OMP launch generation was not durably published"
-                );
                 let birth_inventory = crate::tmux::utils::capture_pane_birth_inventory(
                     None,
                     &crate::tmux::TmuxCommandDeadline::new(),
@@ -923,7 +883,7 @@ impl Instance {
                     self.launch_executable.take(),
                     self.launch_declaration.take(),
                 ));
-                self.apply_prepared_launch_state(&mut prepared, omp_capture_metadata.as_ref());
+                self.apply_prepared_launch_state(&mut prepared);
                 prepared.launch_env.pane.push(tmux::PaneEnvMutation::set(
                     crate::tmux::env::AOE_TERMINAL_HANDOFF_ID_KEY.to_owned(),
                     key.id.to_string(),
@@ -937,7 +897,6 @@ impl Instance {
                     prior: prepared.expected_conversation.clone(),
                     launched: self.conversation_state(),
                     capture_started_at: self.capture_started_at,
-                    omp_capture_metadata: omp_capture_metadata.clone(),
                     confirm_desired_conversation: canonicalized
                         || prepared.require_conversation_publication,
                     receipt: None,
@@ -1036,20 +995,8 @@ impl Instance {
             // The pane runs the command from here on, so its startup prompt may be read before
             // any later step of this launch can still fail.
             self.launch_created_pane = true;
-            if let Some(metadata) = omp_capture_metadata.as_ref() {
-                let pane_generation = crate::tmux::env::get_env(
-                    session.name(),
-                    crate::tmux::env::AOE_OMP_LAUNCH_ID_KEY,
-                );
-                if !omp_generation_published
-                    || pane_generation.as_deref() != Some(metadata.launch_id.as_str())
-                {
-                    omp_capture_metadata = None;
-                }
-            }
-
             if handoff_key.is_none() {
-                self.apply_prepared_launch_state(&mut prepared, omp_capture_metadata.as_ref());
+                self.apply_prepared_launch_state(&mut prepared);
             }
             let pane = std::sync::Arc::new(pane);
             let receipt = handoff_key.map(|_| std::sync::Arc::clone(&pane));
@@ -1117,7 +1064,6 @@ impl Instance {
                     capture_started_at: self.capture_started_at,
                     launch_executable: self.launch_executable.clone(),
                     launch_declaration: self.launch_declaration.clone(),
-                    omp_capture_metadata: omp_capture_metadata.clone(),
                 };
                 storage.update(|rows, _| {
                     let row = rows
@@ -1141,7 +1087,7 @@ impl Instance {
                 session.name(),
                 storage,
                 &prepared.expected_conversation,
-                omp_capture_metadata,
+                omp_launch_id.as_deref(),
                 canonicalized || prepared.require_conversation_publication,
             )?;
 
@@ -1216,7 +1162,7 @@ impl Instance {
                 &checkpoint.session_name,
                 storage,
                 &checkpoint.prior,
-                checkpoint.omp_capture_metadata,
+                None,
                 true,
             )?;
         }
@@ -1232,11 +1178,7 @@ impl Instance {
         desired
     }
 
-    fn apply_prepared_launch_state(
-        &mut self,
-        prepared: &mut PreparedLaunch,
-        omp_capture_metadata: Option<&OmpCaptureMetadata>,
-    ) {
+    fn apply_prepared_launch_state(&mut self, prepared: &mut PreparedLaunch) {
         if let Some(canonical) = prepared.canonical_conversation.take() {
             self.adopt_conversation_state(canonical);
         }
@@ -1270,9 +1212,7 @@ impl Instance {
                 capture_plugin,
                 launch_id: execution.inputs.launch_id,
                 binding: execution.binding.clone(),
-                capture: execution
-                    .capture
-                    .or_else(|| omp_capture_metadata.cloned().map(CaptureContext::Omp)),
+                capture: execution.capture,
                 container: execution.inputs.container,
                 container_cwd: container_cwd.clone(),
             });
@@ -1409,32 +1349,25 @@ impl Instance {
     }
 
     /// Post-launch setup: persist state, start pollers, and apply tmux options.
+    /// `omp_launch_id` releases the pane `gate_omp_launch` holds.
     pub(super) fn finalize_launch_with_store(
         &mut self,
         session_name: &str,
         storage: &dyn crate::session::SessionStore,
         expected: &ConversationState,
-        omp_capture_metadata: Option<OmpCaptureMetadata>,
+        omp_launch_id: Option<&str>,
         confirm_desired_conversation: bool,
     ) -> Result<()> {
         let profile = storage.storage().profile();
-        if let Some(metadata) = omp_capture_metadata.as_ref() {
-            let published = serde_json::to_string(metadata).ok().and_then(|encoded| {
-                crate::tmux::env::set_hidden_env(
-                    session_name,
-                    crate::tmux::env::AOE_OMP_CAPTURE_META_KEY,
-                    &encoded,
-                )
-                .and_then(|()| {
-                    crate::tmux::env::set_hidden_env(
-                        session_name,
-                        crate::tmux::env::AOE_OMP_CAPTURE_READY_KEY,
-                        &metadata.launch_id,
-                    )
-                })
-                .ok()
-            });
-            let _ = published;
+        if let Some(launch_id) = omp_launch_id {
+            if let Err(error) = crate::tmux::env::set_hidden_env(
+                session_name,
+                crate::tmux::env::AOE_OMP_CAPTURE_READY_KEY,
+                launch_id,
+            ) {
+                tracing::warn!(target: "session.store", instance = %self.id, %error,
+                    "could not release the OMP launch gate; it opens on its own timeout");
+            }
         }
 
         self.launched_startup_turns = self
@@ -1577,7 +1510,6 @@ impl Instance {
         session_name: &str,
         profile: &str,
         expected: &ConversationState,
-        omp_capture_metadata: Option<OmpCaptureMetadata>,
         confirm_desired_conversation: bool,
     ) -> Result<()> {
         let storage = crate::session::storage::Storage::new_unwatched(profile)?;
@@ -1585,7 +1517,7 @@ impl Instance {
             session_name,
             &storage,
             expected,
-            omp_capture_metadata,
+            None,
             confirm_desired_conversation,
         )
     }
@@ -1694,13 +1626,12 @@ mod tests {
                 expected_conversation: inst.conversation_state(),
                 sandbox_context_reset: None,
                 canonical_conversation: None,
-                expected_prior_omp_generation: None,
                 execution: None,
                 sandbox_launch: launched.clone(),
                 launch_declaration: None,
                 require_conversation_publication: false,
             };
-            inst.apply_prepared_launch_state(&mut prepared, None);
+            inst.apply_prepared_launch_state(&mut prepared);
             assert_eq!(inst.sandbox_launch, want, "{launched:?}");
             assert!(inst.active_execution.is_none());
         }
@@ -1749,13 +1680,12 @@ mod tests {
             expected_conversation: inst.conversation_state(),
             sandbox_context_reset: None,
             canonical_conversation: None,
-            expected_prior_omp_generation: None,
             execution: Some(execution),
             sandbox_launch: None,
             launch_declaration: None,
             require_conversation_publication: false,
         };
-        inst.apply_prepared_launch_state(&mut prepared, None);
+        inst.apply_prepared_launch_state(&mut prepared);
         let minted = inst.minted_launch.unwrap();
         assert_eq!(
             (minted.launch_id.as_str(), minted.confirmed),
@@ -1823,7 +1753,7 @@ mod tests {
             .inputs
             .launch_id
             .clone();
-        inst.apply_prepared_launch_state(&mut prepared, None);
+        inst.apply_prepared_launch_state(&mut prepared);
         assert!(inst.unwritten_pin.is_some(), "memory only until the commit");
         assert_eq!(
             inst.persist_session_id_with_storage(&storage, &prepared.expected_conversation),
@@ -1941,7 +1871,7 @@ preassign = true
             let mut prepared = row
                 .prepare_launch_command(row.conversation_state())
                 .unwrap();
-            row.apply_prepared_launch_state(&mut prepared, None);
+            row.apply_prepared_launch_state(&mut prepared);
             row.record_abandoned_launch_conversation(&prepared);
             (row, prepared)
         };
@@ -2079,7 +2009,7 @@ preassign = true
             .inputs
             .launch_id
             .clone();
-        inst.apply_prepared_launch_state(&mut prepared, None);
+        inst.apply_prepared_launch_state(&mut prepared);
         inst.record_abandoned_launch_conversation(&prepared);
         assert_eq!(
             inst.persist_session_id_with_storage(&storage, &prepared.expected_conversation),
@@ -2131,7 +2061,7 @@ preassign = true
             .inputs
             .launch_id
             .clone();
-        inst.apply_prepared_launch_state(&mut prepared, None);
+        inst.apply_prepared_launch_state(&mut prepared);
 
         let sid = inst.agent_session_id.clone().unwrap();
         assert!(
@@ -2204,7 +2134,7 @@ preassign = true
                 "CLAUDE_CONFIG_DIR".into(),
                 Some(recorded.to_str().unwrap().into())
             )));
-            inst.apply_prepared_launch_state(&mut prepared, None);
+            inst.apply_prepared_launch_state(&mut prepared);
             assert_eq!(
                 inst.agent_session_binding.as_ref().unwrap().provenance,
                 provenance
@@ -2238,7 +2168,7 @@ preassign = true
                 .inputs
                 .launch_id
                 .clone();
-            inst.apply_prepared_launch_state(&mut prepared, None);
+            inst.apply_prepared_launch_state(&mut prepared);
             assert!(inst.launch_declaration.is_some());
             assert_eq!(
                 inst.active_execution
@@ -2276,7 +2206,7 @@ preassign = true
         let mut prepared = inst
             .prepare_launch_command(inst.conversation_state())
             .unwrap();
-        inst.apply_prepared_launch_state(&mut prepared, None);
+        inst.apply_prepared_launch_state(&mut prepared);
         assert!(inst.launch_declaration.is_some());
         assert_eq!(inst.active_execution.as_ref().unwrap().capture_plugin, None);
     }
@@ -2293,7 +2223,7 @@ preassign = true
         let mut prepared = inst
             .prepare_launch_command(inst.conversation_state())
             .unwrap();
-        inst.apply_prepared_launch_state(&mut prepared, None);
+        inst.apply_prepared_launch_state(&mut prepared);
         let active = inst.active_execution.as_mut().unwrap();
         active.binding.stores.clear();
         let launch_id = active.launch_id.clone();
@@ -2317,7 +2247,7 @@ preassign = true
             .prepare_launch_command(inst.conversation_state())
             .unwrap();
         // The launch records the store, so later observations compare it.
-        inst.apply_prepared_launch_state(&mut prepared, None);
+        inst.apply_prepared_launch_state(&mut prepared);
         let recorded = inst.agent_session_binding.unwrap().execution.unwrap();
         assert_eq!(recorded.stores, std::slice::from_ref(&store));
     }
@@ -2347,7 +2277,7 @@ preassign = true
             prepared.execution.as_ref().unwrap().agent,
             NativeAgent::Declared(_)
         ));
-        inst.apply_prepared_launch_state(&mut prepared, None);
+        inst.apply_prepared_launch_state(&mut prepared);
         assert!(inst.launch_declaration.is_some());
         assert_eq!(inst.active_execution.as_ref().unwrap().capture_plugin, None);
         assert_eq!(
@@ -2399,7 +2329,7 @@ preassign = true
             .unwrap();
         assert!(!prepared.is_existing);
         assert!(!prepared.command.as_ref().unwrap().contains(sid));
-        inst.apply_prepared_launch_state(&mut prepared, None);
+        inst.apply_prepared_launch_state(&mut prepared);
         assert!(inst.launch_declaration.is_some());
         assert_eq!(inst.agent_session_id, None);
     }
@@ -2424,7 +2354,7 @@ preassign = true
             .prepare_launch_command(inst.conversation_state())
             .unwrap();
         assert!(!prepared.is_existing);
-        inst.apply_prepared_launch_state(&mut prepared, None);
+        inst.apply_prepared_launch_state(&mut prepared);
         assert_eq!(inst.active_execution.as_ref().unwrap().capture_plugin, None);
         assert_eq!(inst.agent_session_id.as_deref(), Some(sid));
 
@@ -2485,7 +2415,7 @@ preassign = true
             prepared.is_existing && command.contains("--resume minted"),
             "{command}"
         );
-        inst.apply_prepared_launch_state(&mut prepared, None);
+        inst.apply_prepared_launch_state(&mut prepared);
         assert_eq!(inst.minted_launch.unwrap().launch_id, "launch-1");
     }
 
@@ -2537,7 +2467,7 @@ preassign = true
             prepared.is_existing && command.contains("--resume minted"),
             "{command}"
         );
-        inst.apply_prepared_launch_state(&mut prepared, None);
+        inst.apply_prepared_launch_state(&mut prepared);
         assert!(inst.unwritten_pin.is_some());
         assert_eq!(inst.minted_launch.unwrap().launch_id, "launch-1");
     }
@@ -2658,7 +2588,7 @@ preassign = true
         let mut prepared = row
             .prepare_launch_command(row.conversation_state())
             .unwrap();
-        row.apply_prepared_launch_state(&mut prepared, None);
+        row.apply_prepared_launch_state(&mut prepared);
         let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
         assert_eq!(
             row.persist_session_id_with_storage(&storage, &prepared.expected_conversation),
@@ -2948,7 +2878,7 @@ preassign = true
         let mut prepared = row
             .prepare_launch_command(row.conversation_state())
             .unwrap();
-        row.apply_prepared_launch_state(&mut prepared, None);
+        row.apply_prepared_launch_state(&mut prepared);
     }
 
     /// An isolated tmux server with host hooks approved, or `None` without tmux.
@@ -3458,7 +3388,7 @@ preassign = true
             "{command}"
         );
         assert!(prepared.fork_mints_child && !prepared.fork_child_capturable);
-        inst.apply_prepared_launch_state(&mut prepared, None);
+        inst.apply_prepared_launch_state(&mut prepared);
         let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
         let _ = inst.persist_session_id_with_storage(&storage, &prepared.expected_conversation);
 
@@ -3706,7 +3636,6 @@ preassign = true
         let sid = "11111111-2222-4333-8444-555555555555";
         seed_claude_transcript(&mut instance, sid);
         instance.resume_probe_failed_sid = Some(sid.into());
-        instance.omp_capture_generation = Some("outgoing-generation".into());
         instance.extra_args = "--resume unexpected-conversation".into();
         assert!(instance.supports_native_resume());
         let before = instance.conversation_state();
@@ -3779,10 +3708,6 @@ preassign = true
         let stored = store.load().unwrap().remove(0);
         assert_eq!(stored.conversation_state(), before);
         assert_eq!(stored.resume_probe_failed_sid.as_deref(), Some(sid));
-        assert_eq!(
-            stored.omp_capture_generation.as_deref(),
-            Some("outgoing-generation")
-        );
         assert!(stored.lifecycle_reservation.is_none());
 
         store

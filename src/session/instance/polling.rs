@@ -623,8 +623,8 @@ impl Instance {
     }
 
     /// Whether this row runs `tool` on `execution`. State stamped for another agent or another
-    /// launch describes a row this one no longer is: a swap moves neither the lifecycle counter nor
-    /// the capture generation, so nothing else would say the two are different rows.
+    /// launch describes a row this one no longer is: a swap does not move the lifecycle counter,
+    /// so nothing else would say the two are different rows.
     pub(crate) fn runs(&self, tool: &str, execution: Option<&ActiveExecution>) -> bool {
         self.tool == tool && self.active_execution.as_ref() == execution
     }
@@ -637,9 +637,6 @@ impl Instance {
     }
 
     /// Replace a missing or finished poller once its tmux pane is live.
-    ///
-    /// OMP pollers reload pane metadata on every tick, so a replacement binds
-    /// to the durable generation that won any concurrent restart race.
     pub fn reconcile_capture_poller(
         &mut self,
         snapshot: &crate::tmux::LiveSessionSnapshot,
@@ -770,7 +767,6 @@ impl Instance {
                 if let Some(row) = rows.into_iter().find(|row| row.id == self.id) {
                     self.adopt_conversation_state(row.conversation_state());
                     self.resume_probe_failed_sid = row.resume_probe_failed_sid;
-                    self.omp_capture_generation = row.omp_capture_generation;
                 }
             }
         }
