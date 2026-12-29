@@ -618,11 +618,11 @@ fn client_error(error: &DaemonClientError) -> (&'static str, bool) {
 }
 
 fn failure(message: &str, unknown: bool) -> i32 {
-    super::output::diagnostic(if unknown {
-        format_args!("{message} {UNKNOWN}")
+    if unknown {
+        super::output::diagnostic(format_args!("{message} {UNKNOWN}"));
     } else {
-        format_args!("{message}")
-    });
+        super::output::diagnostic(format_args!("{message}"));
+    }
     FAILED
 }
 
