@@ -25,7 +25,7 @@ import AppPublisher from '../../components/AppPublisher.astro';
       <h2>What stays on your device</h2>
       <ul>
         <li>The app keeps the names, addresses and colors of the servers you add, which of them may use the microphone, and which one you used last.</li>
-        <li>Each server's page keeps its sign-in, a copy of conversations you opened, your drafts and files you attached but did not send, as in a browser. "Sign out" in the dashboard's menu deletes the copy; "Sign out all devices" does not. aoe also deletes a copy that has not changed for 7 days, when you next open a conversation there.</li>
+        <li>Each server's page keeps its sign-in, a copy of conversations you opened, your drafts and files you attached but did not send, as in a browser. "Sign out" in the dashboard's menu deletes the copy; "Sign out all devices" does not. aoe clears copies that have not changed for 7 days from time to time, not on a fixed day.</li>
         <li>Removing a server from the list ends its sign-in on this device. Messages you have not sent there are lost. Signing out there first also takes this device off the server's list.</li>
       </ul>
 
@@ -36,8 +36,8 @@ import AppPublisher from '../../components/AppPublisher.astro';
       </p>
       <ul>
         <li>If you reach your server through a service such as Tailscale or Cloudflare, your data passes through that service.</li>
-        <li>If your server has a passphrase, it keeps a list of signed-in devices: the kind of device, its internet address, and when it signed in and was last used. An entry leaves the list after 30 days without use, or at once when you sign out or revoke it in the dashboard under Settings, Devices &amp; passkeys. After the 30 days, it leaves the file behind the list when aoe next saves that file or starts.</li>
-        <li>aoe's log on your server can name the internet address too. The log has no limit in days: by default aoe starts a new file at 50 MB and keeps the last five.</li>
+        <li>If your server has a passphrase, it keeps a list of signed-in devices: the kind of device, its internet address, and when it signed in and was last used. An entry leaves the list after 30 days without use, or when you sign out or revoke it in the dashboard under Settings, Devices &amp; passkeys. aoe clears old entries from the file behind the list from time to time, not on a fixed day.</li>
+        <li>aoe's log on your server can name the internet address too. The log has no limit in days: by default aoe starts a new file at about 50 MB and keeps the last five.</li>
         <li>aoe hands your messages to the coding agents on your server. What an agent sends to an AI service depends on the agent and that service.</li>
       </ul>
 
@@ -91,7 +91,7 @@ import AppPublisher from '../../components/AppPublisher.astro';
       <p>
         Turning notifications off in that server's dashboard, or signing out there, removes the address and the kind of device
         from the server. Turning them off only in the settings of your device does not. If you delete the app, the server
-        keeps both until a notification can no longer be delivered.
+        can still keep both.
       </p>
       <p>
         Expo handles updates and notifications for us. <a href="https://expo.dev/privacy">Its privacy policy</a> says how it
@@ -119,7 +119,7 @@ import AppPublisher from '../../components/AppPublisher.astro';
       </p>
       <p>
         Your sessions stay on your server, where you can delete them. By default a deleted session first goes to the Trash,
-        and aoe deletes it from there at its first check after 30 days. An agent can keep its own record of a conversation. For
+        and aoe deletes it from there some time after 30 days. An agent can keep its own record of a conversation. For
         questions, write to the address above.
       </p>
     </div>
