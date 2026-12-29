@@ -561,7 +561,21 @@ impl SubscriptionStore {
         self.subs.read().await.get(endpoint).cloned()
     }
 
-    pub fn record_delivery(&self, endpoint: &str, outcome: super::push_send::SendOutcome) {
+    /// Notes how a send to `sub` ended, unless another row took its address meanwhile.
+    pub async fn record_delivery(
+        &self,
+        sub: &Subscription,
+        outcome: super::push_send::SendOutcome,
+    ) {
+        // Held until it is noted, so that no other row can come in between.
+        let subs = self.subs.read().await;
+        let current = subs.get(&sub.endpoint);
+        if current.is_some_and(|row| row.generation == sub.generation) {
+            self.note_delivery(&sub.endpoint, outcome);
+        }
+    }
+
+    fn note_delivery(&self, endpoint: &str, outcome: super::push_send::SendOutcome) {
         if outcome == super::push_send::SendOutcome::TooLarge {
             return; // the device takes the next, smaller message
         }
@@ -676,12 +690,13 @@ impl SubscriptionStore {
                     && existing.login == sub.login
                     && existing.p256dh == sub.p256dh
                     && existing.auth == sub.auth
-                    && existing.silent == sub.silent
                     && !existing.registration.is_empty()
                 {
-                    // Sends queued for the unchanged row stay valid.
                     sub.registration = existing.registration.clone();
-                    sub.generation = existing.generation;
+                    // Sends queued for the unchanged row stay valid.
+                    if existing.silent == sub.silent {
+                        sub.generation = existing.generation;
+                    }
                 }
             }
             // A phone keeps its address when the app is installed again; a browser gets a new one.
@@ -750,7 +765,7 @@ impl SubscriptionStore {
                 Some(s) if s.generation == observed_generation => {
                     guard.remove(endpoint);
                     if let Some(outcome) = outcome {
-                        self.record_delivery(endpoint, outcome);
+                        self.note_delivery(endpoint, outcome);
                     }
                     true
                 }
@@ -1095,6 +1110,17 @@ impl PushState {
         tag.cleared_at = now;
         let withdrawn = tag.devices.extract_if(|_, sent| *sent <= seq);
         withdrawn.collect()
+    }
+
+    /// Whether a clear withdrew `message` after it was made.
+    fn is_withdrawn<T: Serialize>(&self, message: &T) -> bool {
+        let message = serde_json::to_value(message).unwrap_or_default();
+        let (Some(tag), Some(seq)) = (message["tag"].as_str(), message["seq"].as_i64()) else {
+            return false;
+        };
+        let shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let cleared = shown.get(tag).and_then(|tag| tag.cleared);
+        cleared.is_some_and(|cleared| seq <= cleared)
     }
 
     /// Remembers a device again whose clear failed, so a later one reaches it.
@@ -2207,7 +2233,8 @@ pub async fn deliver_while<T: Serialize>(
     {
         return outcome;
     }
-    if !push.expo.may_retry().await || !still_may.await {
+    // The app gets no clears, so a notification withdrawn meanwhile would stay on the phone.
+    if !push.expo.may_retry().await || push.is_withdrawn(payload) || !still_may.await {
         return outcome;
     }
     deliver_once(push, login, client, sub, payload, ttl_secs).await
@@ -2250,7 +2277,7 @@ async fn deliver_once<T: Serialize>(
     }
     let outcome = super::push_send::send_one(client, push, sub, payload, ttl_secs).await;
     tracing::debug!(target: "push", status = outcome.as_str(), "push delivered");
-    push.store.record_delivery(&sub.endpoint, outcome);
+    push.store.record_delivery(sub, outcome).await;
     if outcome.is_dead() {
         match push.store.gc_stale(&sub.endpoint, sub.generation).await {
             Ok(true) => tracing::info!(target: "push", "dead push subscription removed"),
@@ -4087,22 +4114,24 @@ mod tests {
 
     /// A later success does not erase the last failure, so the client can compare the
     /// two timestamps; a failure keeps the most recent reason. Too large a message is neither.
-    #[test]
-    fn delivery_record_tracks_latest_success_and_failure() {
+    #[tokio::test]
+    async fn delivery_record_tracks_latest_success_and_failure() {
         use super::super::push_send::SendOutcome;
         let tmp = tempfile::tempdir().unwrap();
         let store = SubscriptionStore::load_or_empty(tmp.path().join("s.json"));
         let ep = "https://push.example/abc";
+        store.upsert(subscription(ep, None)).await.unwrap();
+        let sub = store.get(ep).await.unwrap();
         assert_eq!(store.delivery(ep), None);
 
-        store.record_delivery(ep, SendOutcome::Failed);
-        store.record_delivery(ep, SendOutcome::KeyMismatch);
-        store.record_delivery(ep, SendOutcome::TooLarge);
+        store.record_delivery(&sub, SendOutcome::Failed).await;
+        store.record_delivery(&sub, SendOutcome::KeyMismatch).await;
+        store.record_delivery(&sub, SendOutcome::TooLarge).await;
         let rec = store.delivery(ep).unwrap();
         assert_eq!(rec.last_failure, Some("key-mismatch"));
         assert!(rec.last_success_at.is_none() && rec.last_failure_at.is_some());
 
-        store.record_delivery(ep, SendOutcome::Delivered);
+        store.record_delivery(&sub, SendOutcome::Delivered).await;
         let after = store.delivery(ep).unwrap();
         assert!(after.last_success_at >= rec.last_failure_at);
         assert_eq!(after.last_failure, Some("key-mismatch"));
@@ -4130,7 +4159,8 @@ mod tests {
         };
         for endpoint in ["https://p/unsub", "https://p/dead"] {
             store.upsert(sub(endpoint)).await.unwrap();
-            store.record_delivery(endpoint, SendOutcome::Failed);
+            let row = store.get(endpoint).await.unwrap();
+            store.record_delivery(&row, SendOutcome::Failed).await;
         }
 
         let dead_generation = store.get("https://p/dead").await.unwrap().generation;
@@ -4931,6 +4961,14 @@ mod tests {
         sub.silent = Some(false);
         push.store.upsert(sub.clone()).await.unwrap();
         assert!(!subscription_is_current(&push, &login, &queued).await);
+        let row = push.store.get(endpoint).await.unwrap();
+        assert_eq!(
+            row.registration, TEST_REGISTRATION,
+            "its buttons still work"
+        );
+        let late = super::super::push_send::SendOutcome::Failed;
+        push.store.record_delivery(&queued, late).await;
+        assert_eq!(push.store.delivery(endpoint), None, "said of the old row");
 
         let queued = push.store.get(endpoint).await.unwrap();
         sub.auth = "new-auth".into();

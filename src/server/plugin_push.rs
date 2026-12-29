@@ -210,6 +210,8 @@ async fn clear_messages(
     request: &PhonePush,
     seq: i64,
 ) -> Vec<(Subscription, Message)> {
+    // For a message to the phone app that waits for its second try.
+    push.take_shown(&request.tag, seq);
     let session_id = request.session_id.clone().unwrap_or_default();
     let subs = live_subscriptions(push, &state.login_manager, push.store.snapshot().await).await;
     subs.into_iter()

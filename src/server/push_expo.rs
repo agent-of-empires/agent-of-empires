@@ -525,16 +525,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_try_goes_only_to_a_signed_in_phone_while_it_may() {
-        for (signs_out, stops, may, want) in [
-            (false, false, true, SendOutcome::Delivered),
-            (true, false, true, SendOutcome::Gone),
-            (false, true, true, SendOutcome::Failed),
-            (false, false, false, SendOutcome::Failed),
+        for (signs_out, stops, cleared, may, want) in [
+            (false, false, 6, true, SendOutcome::Delivered),
+            (true, false, 6, true, SendOutcome::Gone),
+            (false, true, 6, true, SendOutcome::Failed),
+            (false, false, 7, true, SendOutcome::Failed),
+            (false, false, 6, false, SendOutcome::Failed),
         ] {
             let (_dir, push, logins, login, mut expo) = signed_in_phone().await;
             let phone = push.store.get(PHONE).await.unwrap();
             let client = super::super::push_send::build_client().unwrap();
-            let payload = json!({"tag": "session-s-1"});
+            let payload = json!({"tag": "session-s-1", "seq": 7});
             let may = std::future::ready(may);
             let (outcome, ()) = tokio::join!(
                 deliver_while(&push, &logins, &client, &phone, &payload, 60, may),
@@ -546,6 +547,7 @@ mod tests {
                     if stops {
                         push.expo.shutdown.cancel();
                     }
+                    push.take_shown("session-s-1", cleared);
                     answer.send((503, Value::Null)).unwrap();
                     if want == SendOutcome::Delivered {
                         expo.answer(200, json!({"data": {"status": "ok", "id": "ticket"}}))
