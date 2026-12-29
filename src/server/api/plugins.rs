@@ -1667,6 +1667,7 @@ pub async fn open_plugin_page_terminal(
             "Only the Daemon's owner on its own machine can open a plugin's terminal view",
         );
     }
+    let mut link_params = None;
     if let Some(link) = &body.link {
         // The plugin keeps the link for its view, so it must not hear of one when no view can open.
         let registry = plugin::registry();
@@ -1680,37 +1681,58 @@ pub async fn open_plugin_page_terminal(
                 "This page can't open that link",
             );
         }
-        let params = json!({ "page_id": page_id, "link": link });
-        let told = match &state.plugin_host {
-            Some(host) => host.notify_worker(&id, "plugin.page.open", params).await,
-            None => false,
-        };
-        if !told {
-            return super::api_error_with_code_header(
-                ApiErrorCode::PluginTerminalFailed,
-                "The plugin isn't running right now, so this result can't be opened. Try again in a moment.",
-            );
-        }
+        link_params = Some(json!({ "page_id": page_id, "link": link }));
+    }
+    // A view that starts finds the link there; one that must run already may turn out not to.
+    let (before, after) = if body.only_if_running {
+        (None, link_params)
+    } else {
+        (link_params, None)
+    };
+    if let Some(failed) = tell_page_link(&state, &id, before).await {
+        return failed;
     }
     let size = body.size.map(|s| (s.cols.get(), s.rows.get()));
     let plugin = id.clone();
     let opened = tokio::task::spawn_blocking(move || {
         open(&id, &page_id, size, body.restart, body.only_if_running)
     });
-    match opened.await {
-        Ok(Ok((tmux_session, created, input_pane))) => Json(PluginPageTerminal {
-            tmux_session,
-            input_pane,
-            status: if created {
-                crate::daemon::TerminalTargetStatus::Created
-            } else {
-                crate::daemon::TerminalTargetStatus::Exists
-            },
-        })
-        .into_response(),
-        Ok(Err(error)) => page_terminal_error(&plugin, error),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    let (tmux_session, created, input_pane) = match opened.await {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(error)) => return page_terminal_error(&plugin, error),
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    };
+    if let Some(failed) = tell_page_link(&state, &plugin, after).await {
+        return failed;
     }
+    Json(PluginPageTerminal {
+        tmux_session,
+        input_pane,
+        status: if created {
+            crate::daemon::TerminalTargetStatus::Created
+        } else {
+            crate::daemon::TerminalTargetStatus::Exists
+        },
+    })
+    .into_response()
+}
+
+/// Sends the plugin the link to show, if there is one. The answer to give when it can't hear of it.
+async fn tell_page_link(
+    state: &AppState,
+    plugin: &str,
+    params: Option<serde_json::Value>,
+) -> Option<Response> {
+    let params = params?;
+    if let Some(host) = &state.plugin_host {
+        if host.notify_worker(plugin, "plugin.page.open", params).await {
+            return None;
+        }
+    }
+    Some(super::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::PluginTerminalFailed,
+        "The plugin isn't running right now, so this result can't be opened. Try again in a moment.",
+    ))
 }
 
 fn page_terminal_error(plugin: &str, error: plugin::page_terminal::OpenError) -> Response {
@@ -2671,20 +2693,22 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let sent = tempfile::NamedTempFile::new().unwrap();
         let (state, host) = notes_plugin(sent.path()).await;
-        let open = |page: &str, link: &str| {
+        let open = |page: &str, link: &str, only_if_running: bool| {
             let owner = Some(axum::Extension(Principal::LocalPeer { uid: 1000 }));
             let page = Path(("acme.notes".to_string(), page.to_string()));
-            let body = json!({ "link": link, "only_if_running": true });
+            let body = json!({ "link": link, "only_if_running": only_if_running });
             let body = Json(serde_json::from_value(body).unwrap());
             open_plugin_page_terminal(State(state.clone()), owner, page, body)
         };
-        let no_view = open("notes", "n.1").await.status();
+        let no_view = open("notes", "n.1", true).await.status();
         assert_eq!(no_view, StatusCode::NOT_FOUND);
-        let bad = open("view", "a/b").await;
+        let bad = open("view", "a/b", true).await;
         let code = crate::daemon::ApiErrorCode::from_headers(bad.status(), bad.headers(), true);
         assert_eq!(code, Some(crate::daemon::ApiErrorCode::PluginLinkInvalid));
-        // The view isn't running, but it could be started.
-        open("view", "n.2").await;
+        // The view isn't running, so only the open that may start it reaches the plugin.
+        let refused = open("view", "n.2", true).await.status();
+        assert!(!refused.is_success(), "{refused}");
+        open("view", "n.3", false).await;
         let received = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let lines = std::fs::read_to_string(sent.path()).unwrap();
@@ -2699,9 +2723,9 @@ mod tests {
         let received: serde_json::Value = serde_json::from_str(&received).unwrap();
         assert_eq!(
             received["params"],
-            json!({ "page_id": "view", "link": "n.2" })
+            json!({ "page_id": "view", "link": "n.3" })
         );
-        let gone = open("view", "n.3").await.status();
+        let gone = open("view", "n.4", false).await.status();
         assert_eq!(gone, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
