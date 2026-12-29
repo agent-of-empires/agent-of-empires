@@ -48,6 +48,14 @@ describe("loading a new document with something unsaved", () => {
     { where: "the phone app, answered yes", ua: "AoEApp/1", unsaved: true, yes: true, asked: 1, loads: 1 },
     { where: "the phone app, nothing unsaved", ua: "AoEApp/1", unsaved: false, yes: false, asked: 0, loads: 1 },
     {
+      where: "Safari on the iPhone, answered no",
+      ua: "(iPhone) Safari/604.1",
+      unsaved: true,
+      yes: false,
+      asked: 1,
+      loads: 0,
+    },
+    {
       where: "a desktop browser, which asks by itself",
       ua: "Safari/604.1",
       unsaved: true,

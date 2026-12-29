@@ -3,7 +3,7 @@
 // `navigate`.
 
 import { focusSessionOfUrl } from "./focusMode";
-import { isNativeApp } from "./platform";
+import { isIOS, isNativeApp } from "./platform";
 
 export const OPEN_SESSION_EVENT = "aoe-open-session";
 
@@ -37,9 +37,10 @@ export function enterFocusWindow(sessionId: string): void {
   replaceDocument(focusSessionPath(sessionId));
 }
 
-/** The phone app's web view does not ask when a `beforeunload` listener objects, so ask here. */
+/** Neither the phone app's web view nor a browser on iOS (WebKit bug 219102) asks when a `beforeunload` listener objects,
+ *  so ask here. */
 function mayUnload(): boolean {
-  if (!isNativeApp()) return true;
+  if (!isNativeApp() && !isIOS()) return true;
   const leaving = new Event("beforeunload", { cancelable: true });
   window.dispatchEvent(leaving);
   return !leaving.defaultPrevented || window.confirm("Discard unsaved changes?");
