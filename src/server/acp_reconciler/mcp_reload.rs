@@ -384,7 +384,9 @@ mod tests {
     use crate::acp::mcp_rewrite::{
         set_rewriter, McpRewriteContext, McpRewriter, RewriteError, RewriteFuture,
     };
-    use crate::acp::protocol::AcpOperationMetadata;
+    use crate::acp::protocol::{
+        AcpOperationMetadata, AcpOriginalRequestResult, AcpPromptObservation, AcpPromptWindowId,
+    };
     use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
     use crate::acp::runner_lifecycle::RunnerIdentity;
     use crate::acp::state::NativeEventOrigin;
@@ -947,7 +949,12 @@ mod tests {
                     ended_at: Some(crate::time::Timestamp::now()),
                 },
             };
-            if let Some(metadata) = turn {
+            if let Some(mut metadata) = turn {
+                metadata.operation.as_mut().unwrap().outcome =
+                    Some(AcpOriginalRequestResult::Succeeded);
+                metadata.prompt_observation = Some(AcpPromptObservation::Written {
+                    window_id: AcpPromptWindowId::new(),
+                });
                 record_turn_event(&state, &row.id, &ends_work, &metadata);
                 assert_eq!(
                     state
