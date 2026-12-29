@@ -171,6 +171,30 @@ fn resolved_profile_config(profile: Option<&str>) -> crate::session::config::Con
     )
 }
 
+/// Whether the session behind `scope` takes AoE's minted MCP credentials. A custom agent that
+/// runs its base adapter through `agent_detect_as` takes them as the base does, the same way a
+/// launch resolves it.
+fn takes_mcp_credentials(scope: &ToggleScope) -> bool {
+    let profile =
+        crate::session::config::effective_profile(scope.profile.as_deref().unwrap_or_default());
+    let config = match scope.repo_config.as_deref() {
+        Some(path) => {
+            crate::session::config::repo_config::resolve_config_with_repo_or_warn(&profile, path)
+        }
+        None => crate::session::config::profile_config::resolve_config_or_warn(&profile),
+    };
+    let adapter = crate::acp::agent_registry::pick_own_acp_agent_name(
+        &crate::acp::AgentRegistry::with_defaults(),
+        &config.session,
+        &scope.agent,
+        None,
+    )
+    .unwrap_or_else(|| scope.agent.clone());
+    crate::acp::agent_profiles::resolve(&adapter)
+        .mcp_env_refs
+        .is_some()
+}
+
 thread_local! {
     static UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SKIPPED: std::cell::RefCell<BTreeSet<String>> = const { std::cell::RefCell::new(BTreeSet::new()) };
@@ -554,11 +578,7 @@ fn rows_for(scope: &ToggleScope, listings: &[PluginListing]) -> Vec<ToggleRow> {
         }
     }
 
-    if !rows.contains_key(aoe_key)
-        && crate::acp::agent_profiles::resolve(&scope.agent)
-            .mcp_env_refs
-            .is_some()
-    {
+    if !rows.contains_key(aoe_key) && takes_mcp_credentials(scope) {
         let mut r = row(aoe_key, ToggleRowKind::Builtin);
         if !r.enabled {
             r.shadowed_by = suppliers
@@ -1790,6 +1810,40 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A custom agent that runs its base adapter through `agent_detect_as` gets the built-in
+    /// `aoe` row the base gets, since a launch sends it the server.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn toggle_rows_show_the_builtin_server_for_a_wrapper_of_an_agent_that_takes_credentials()
+    {
+        let (_home, _env) = set_tmp_home();
+        crate::session::update_config(|c| {
+            c.session
+                .agent_detect_as
+                .insert("work-omp".into(), "omp".into());
+        })
+        .unwrap();
+        let mut omp_wrapper = scope(None, OwnedToggleLayers::default());
+        omp_wrapper.agent = "work-omp".into();
+        let keys: Vec<String> = toggle_rows(omp_wrapper)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.key)
+            .collect();
+        assert!(keys.iter().any(|k| k == "aoe"), "{keys:?}");
+
+        let mut unknown = scope(None, OwnedToggleLayers::default());
+        unknown.agent = "work-other".into();
+        let keys: Vec<String> = toggle_rows(unknown)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.key)
+            .collect();
+        assert!(!keys.iter().any(|k| k == "aoe"), "{keys:?}");
     }
 
     #[tokio::test]
