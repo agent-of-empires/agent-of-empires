@@ -450,7 +450,7 @@ async fn daemon_path_launches() -> Option<PathLaunches> {
     Some(launches.await.unwrap_or_default())
 }
 
-/// Whether a session's own lookup of `row` finds the binary doctor probes, with no variable
+/// Whether a session looks up `row` and its helpers as doctor's probe does, with no variable
 /// the probe lacks. A Daemon started later inherits this shell, so without one this process
 /// answers.
 fn probe_matches_launch(row: &ResolvedAcpAgent, daemon: Option<&PathLaunches>) -> bool {
@@ -461,7 +461,7 @@ fn probe_matches_launch(row: &ResolvedAcpAgent, daemon: Option<&PathLaunches>) -
         None => !here.env_beyond_probe,
         Some(launches) => launches
             .get(&row.id)
-            .is_some_and(|there| !there.env_beyond_probe && here.same_path(there)),
+            .is_some_and(|there| !there.env_beyond_probe && here.same_lookup(there)),
     }
 }
 
@@ -1981,18 +1981,18 @@ mod tests {
         let row = reg.resolved("opencode").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let bins = ["old", "new"].map(|name| dir.path().join(name));
-        let wrapper = dir.path().join("wrapper");
-        crate::session::test_support::write_script(&wrapper, "exec opencode-helper");
         for (bin, version) in bins.iter().zip(["1.15.0", "99.0.0"]) {
             std::fs::create_dir(bin).unwrap();
-            std::os::unix::fs::symlink(&wrapper, bin.join("opencode")).unwrap();
             let helper = bin.join("opencode-helper");
             crate::session::test_support::write_script(&helper, &format!("echo {version}"));
         }
+        let wrapper = dir.path().join("opencode");
+        crate::session::test_support::write_script(&wrapper, "exec opencode-helper");
+        let paths = bins.map(|bin| std::env::join_paths([dir.path(), &bin]).unwrap());
         let allowlist = crate::acp::install_hints::env_allowlist_for("opencode");
-        let as_daemon = |bin: &std::path::Path, key: Option<&'static str>| {
+        let as_daemon = |path: &std::ffi::OsStr, key: Option<&'static str>| {
             let env = crate::session::test_support::EnvGuard::unset(allowlist)
-                .and_set("PATH", bin.to_str().unwrap());
+                .and_set("PATH", path.to_str().unwrap());
             let _env = match key {
                 Some(key) => env.and_set(key, "key"),
                 None => env,
@@ -2000,12 +2000,12 @@ mod tests {
             let launch = PathLaunch::of(&row.spec).unwrap();
             PathLaunches::from([(row.id.clone(), launch)])
         };
-        let same = as_daemon(&bins[0], None);
-        let other = as_daemon(&bins[1], None);
-        let exported = as_daemon(&bins[0], Some("GEMINI_API_KEY"));
+        let same = as_daemon(&paths[0], None);
+        let other = as_daemon(&paths[1], None);
+        let exported = as_daemon(&paths[0], Some("GEMINI_API_KEY"));
         let silent = PathLaunches::new();
         let _env = crate::session::test_support::EnvGuard::unset(allowlist)
-            .and_set("PATH", bins[0].to_str().unwrap());
+            .and_set("PATH", paths[0].to_str().unwrap());
         let config = crate::session::Config::default();
         let policy = AgentPolicy::for_test(false, &[]);
         for (label, daemon, definitive) in [

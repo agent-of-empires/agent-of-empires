@@ -44,7 +44,8 @@ fn forwards_env_key(key: &std::ffi::OsStr) -> bool {
 /// How the process that builds this starts a tool found on `PATH`.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct PathLaunch {
-    pub path: Option<String>,
+    /// The `PATH` the tool gets, its own directory first; `None` when it isn't found.
+    pub search_path: Option<String>,
     /// The session gets a variable the version probe doesn't: a plugin's default, or an
     /// exported one on the allowlist.
     pub env_beyond_probe: bool,
@@ -65,8 +66,8 @@ impl PathLaunch {
             .as_ref()
             .is_some_and(|env| !env.defaults.is_empty());
         Some(Self {
-            path: find_agent_binary(&spec.command)
-                .and_then(|path| path.into_os_string().into_string().ok()),
+            search_path: find_agent_binary(&spec.command)
+                .and_then(|path| launch_search_path(&path).into_string().ok()),
             env_beyond_probe: plugin_defaults
                 || allowlisted_env_pairs_for(spec.env_allowlist.as_deref())
                     .iter()
@@ -74,25 +75,24 @@ impl PathLaunch {
         })
     }
 
-    /// Compares paths as found, not the files they link to: a launch puts the entry's own
-    /// directory first on `PATH`, so two links to one wrapper can find different helpers.
-    pub fn same_path(&self, other: &Self) -> bool {
-        self.path.is_some() && self.path == other.path
+    /// The file alone can't tell: a wrapper at one path finds its helper through `PATH`.
+    pub fn same_lookup(&self, other: &Self) -> bool {
+        self.search_path.is_some() && self.search_path == other.search_path
     }
+}
+
+fn launch_search_path(binary: &std::path::Path) -> std::ffi::OsString {
+    let own_dir: Vec<_> = binary.parent().map(Into::into).into_iter().collect();
+    super::acp_client::prepend_path_dirs(&std::env::var_os("PATH").unwrap_or_default(), &own_dir)
 }
 
 async fn probe_path_version(path: &std::path::Path) -> ProbeStatus {
     let session_env = std::env::vars_os().filter(|(key, _)| forwards_env_key(key));
-    let own_dir: Vec<_> = path.parent().map(Into::into).into_iter().collect();
-    let session_path = super::acp_client::prepend_path_dirs(
-        &std::env::var_os("PATH").unwrap_or_default(),
-        &own_dir,
-    );
     let child = tokio::process::Command::new(path)
         .arg("--version")
         .env_clear()
         .envs(session_env)
-        .env("PATH", session_path)
+        .env("PATH", launch_search_path(path))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
