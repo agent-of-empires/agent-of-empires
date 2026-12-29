@@ -70,6 +70,7 @@ export function SidebarViewMenu({
   onNewGroup,
   newGroupDisabled = false,
   newGroupLocked = false,
+  onAddProject,
   filterOpen,
   onToggleFilter,
 }: {
@@ -88,6 +89,7 @@ export function SidebarViewMenu({
   newGroupDisabled?: boolean;
   /** Refused by a read-only Daemon: reachable and described by the lock reason, like the choices. */
   newGroupLocked?: boolean;
+  onAddProject?: () => void;
   filterOpen: boolean;
   onToggleFilter: () => void;
 }) {
@@ -105,11 +107,9 @@ export function SidebarViewMenu({
     ? pluginSorts.find((s) => s.pluginId === pluginSortRef.pluginId && s.entryId === pluginSortRef.entryId)
     : undefined;
   const name = listOptionsLabel(groupBy, sort, activePlugin?.label);
-  // A keyboard choice hands focus back to the trigger, where a pointer's would only raise its tooltip; a
-  // choice that opens the filter then moves it there.
-  const choose = (keyboard: boolean, fn: () => void) => {
+  const choose = (restoreFocus: boolean, fn: () => void) => {
     setOpen(false);
-    if (keyboard) triggerRef.current?.focus();
+    if (restoreFocus) triggerRef.current?.focus();
     fn();
   };
   return (
@@ -187,6 +187,16 @@ export function SidebarViewMenu({
           >
             + New group…
           </MenuItem>
+          {onAddProject && (
+            <MenuItem
+              role="menuitem"
+              tabIndex={-1}
+              // The dialog returns focus to the trigger, not to this removed item.
+              onClick={() => choose(true, onAddProject)}
+            >
+              + Add project…
+            </MenuItem>
+          )}
           <MenuSeparator />
           <MenuHeading decorative>Sort by</MenuHeading>
           <div role="group" aria-label="Sort by">

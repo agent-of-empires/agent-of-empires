@@ -120,7 +120,7 @@ interface Props {
   projects?: ProjectInfo[];
   /** Sessions, Projects and plugin entries are all there, so a saved filter can be checked against them. */
   listsLoaded?: boolean;
-  onAddProject: () => void;
+  onAddProject?: () => void;
   onEditProject: (project: ProjectInfo) => void;
   onRemoveProject: (group: RepoGroup) => void;
   onSettings: () => void;
@@ -482,6 +482,7 @@ export function WorkspaceSidebar(props: Props) {
               onNewGroup={() => setNewGroupOpen(true)}
               newGroupDisabled={offline}
               newGroupLocked={!!readOnly}
+              onAddProject={props.onAddProject}
               pluginSorts={pluginSorts}
               pluginSortRef={props.pluginSortRef}
               onPluginSortChange={props.onPluginSortChange}

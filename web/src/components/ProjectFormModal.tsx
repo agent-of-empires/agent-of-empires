@@ -1,4 +1,5 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { AgentInfo, McpAccessChoice, ProjectInfo } from "../lib/types";
 import { createProject, fetchAgents, fetchSettings, projectTarget, updateProject } from "../lib/api";
@@ -47,6 +48,9 @@ const SCOPE_LABEL = { global: "Global (all profiles)", profile: "Profile-only" }
 const asBool = (v: unknown): boolean | undefined => (typeof v === "boolean" ? v : undefined);
 
 export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(() => dialogRef.current, { restoreFocus: true });
+  const pathId = useId();
   const isEdit = initial != null;
   const [path, setPath] = useState(initial?.path ?? "");
   const [name, setName] = useState(initial?.name ?? "");
@@ -191,6 +195,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
       id="project-form-modal"
       title={isEdit ? `Edit project '${initial.name}'` : "Add project"}
       describedBy={false}
+      rootRef={dialogRef}
       panelClassName="md:w-[32rem] md:max-h-[90vh]"
       onDismiss={close}
       footer={
@@ -212,9 +217,12 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
 
         <div className={GROUP}>
           <div className={FIELD}>
-            <label className={labelClass}>Path</label>
+            <label htmlFor={pathId} className={labelClass}>
+              Path
+            </label>
             {isEdit ? (
               <input
+                id={pathId}
                 type="text"
                 value={path}
                 disabled
@@ -225,6 +233,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
               <>
                 <div className="flex gap-2">
                   <input
+                    id={pathId}
                     type="text"
                     autoFocus={hasFinePointer()}
                     value={path}

@@ -5578,7 +5578,7 @@
       "id": "acp.compaction-reminder-banner",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/CompactionReminderBanner.test.tsx"],
+      "specs": ["src/components/acp/CompactionReminderBanner.test.tsx", "tests/needs-you-colours.spec.ts"],
       "components": ["web/src/components/acp/CompactionReminderBanner.tsx"]
     },
     {
@@ -6252,7 +6252,7 @@
       "id": "story.projects-add",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/acp-stories/projects.spec.ts"],
+      "specs": ["tests/live/acp-stories/projects.spec.ts", "tests/sidebar-view.spec.ts", "tests/focus-mode.spec.ts"],
       "components": ["web/src/components/ProjectsSection.tsx", "web/src/components/ProjectFormModal.tsx"]
     },
     {

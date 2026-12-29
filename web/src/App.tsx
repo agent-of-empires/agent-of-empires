@@ -168,7 +168,7 @@ import { reportFeatureUse, type FeatureUse } from "./lib/featureUse";
 import { autoResumeSettingsHref } from "./lib/autoResumeSettingsHref";
 import { agentDefaultsHref } from "./lib/agentModelDefault";
 import { getClientCapabilities } from "./lib/clientCapabilities";
-import { onDaemonChanged } from "./lib/connectionState";
+import { onDaemonChanged, useServerDown } from "./lib/connectionState";
 import { createAboutRequests } from "./lib/aboutRequests";
 import { ABOUT_RETRY_DELAYS_MS, fetchAboutOnce, fetchAboutRetrying } from "./lib/serverAbout";
 import { normalizeProjectPathKey } from "./lib/registeredProjects";
@@ -875,6 +875,8 @@ function AppContent({
   // client; the capability flags gate the terminal/diff panes, project
   // management, the wizard, and settings from one place. See #7.
   const caps = useMemo(() => getClientCapabilities(serverAbout), [serverAbout]);
+  const serverDown = useServerDown();
+  const canAddProject = caps.canManageProjects && !caps.readOnly && !serverDown;
 
   const sidebar = useSidebarModel({
     workspaces,
@@ -2191,6 +2193,7 @@ function AppContent({
     const profile = requireProjectProfile();
     if (profile) setProjectForm({ editProject: null, profile });
   }, [requireProjectProfile]);
+  const addProject = canAddProject ? handleAddProject : undefined;
   const handleEditProject = useCallback(
     (project: ProjectInfo) => {
       const profile = requireProjectProfile();
@@ -2916,6 +2919,7 @@ function AppContent({
     readOnly: caps.readOnly,
     onNewSession: handleNewSession,
     onNewScratch: handleNewScratch,
+    onAddProject: addProject,
     onSelectSession: handleSelectSession,
     onSessionStateAction: handleSessionStateAction,
     onToggleDiff: toggleDiff,
@@ -3859,7 +3863,7 @@ function AppContent({
                       // CityHall gets no plugin entries.
                       (caps.cityhall || pluginPages !== null)
                     }
-                    onAddProject={handleAddProject}
+                    onAddProject={addProject}
                     onEditProject={handleEditProject}
                     onRemoveProject={handleRemoveProject}
                     onSettings={handleOpenSettings}

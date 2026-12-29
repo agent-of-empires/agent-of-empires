@@ -20,7 +20,7 @@ interface ProjectsSectionProps {
   readOnly?: boolean;
   offline: boolean;
   onCreateSession: (repoPath: string) => void;
-  onAddProject: () => void;
+  onAddProject?: () => void;
   onEditProject: (project: ProjectInfo) => void;
   onRemoveProject: (group: RepoGroup) => void;
 }
@@ -47,7 +47,6 @@ export function ProjectsSection({
   if (visible.length === 0) return null;
   // A filter opens the section, as it opens Hidden, so its matches show.
   const open = expanded || !!query;
-  const canAdd = !readOnly && !offline;
   const label = drawsRepoHeaders ? "Projects, no sessions" : "Projects";
 
   return (
@@ -69,7 +68,7 @@ export function ProjectsSection({
           </span>
           {!compact && !open && <span className="shrink-0">({visible.length})</span>}
         </button>
-        {canAdd && !compact && (
+        {onAddProject && !compact && (
           <button
             onClick={onAddProject}
             data-testid="sidebar-projects-add"

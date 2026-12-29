@@ -1,4 +1,12 @@
-import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { flushSync } from "react-dom";
 import { Command, defaultFilter } from "cmdk";
 import { StatusGlyph } from "../StatusGlyph";
 import { CheatOverlay } from "./CheatOverlay";
@@ -105,7 +113,7 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
   };
 
   // Restore focus to the launcher on close; captured before focusing the input.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
     const t = setTimeout(() => inputRef.current?.focus(), 0);
@@ -171,7 +179,8 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
   if (!open) return null;
 
   const run = (action: CommandAction) => {
-    onClose();
+    // Actions that open a dialog need its opener focused before it mounts.
+    flushSync(onClose);
     queueMicrotask(() => action.perform());
   };
 

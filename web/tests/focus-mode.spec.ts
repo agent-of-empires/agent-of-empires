@@ -1,7 +1,7 @@
 // Focus mode (`/session/<id>?focus=1`): a window showing only one Session, entered in place from the Session menu.
 
 import type { Page } from "@playwright/test";
-import { installDefaultMocks, test, expect } from "./helpers/mockedTest";
+import { installDefaultMocks, test, expect, pressShortcut } from "./helpers/mockedTest";
 import { installSidebarMocks, type MockSessionInput } from "./helpers/sidebarMocks";
 
 const SIDEBAR = '[role="navigation"][aria-label="Sessions sidebar"]';
@@ -57,6 +57,12 @@ test("Show only this Session turns this tab into a focus window until All Sessio
   await expect(exit).toBeVisible();
   await expect(page.locator(SIDEBAR)).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Go to dashboard" })).toHaveCount(0);
+  await pressShortcut(page, "ControlOrMeta+k");
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  await expect(palette.getByRole("option", { name: "Show all Sessions" })).toBeVisible();
+  await expect(palette.getByRole("option", { name: "Add project", exact: true })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(palette).toHaveCount(0);
   await expect(page).toHaveTitle("Mongols");
   await expect.poll(() => reports.at(-1)).toBe("s-1");
   // The service worker scopes pushes and notification clicks by the window's URL, so it must see the change.

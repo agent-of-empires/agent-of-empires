@@ -113,7 +113,7 @@ Each project header shows the project icon next to its name and, while collapsed
 - **Repository** (default): a header per git repository, with your Groups nested inside it. Sessions in no Group sit directly under the repository header. A Group named after its repository has no header of its own; its sessions sit under the repository header with the ungrouped ones, in the TUI too. A session split across Groups appears once per Group.
 - **Groups**: a header per user-defined Group, assigned in the TUI rename dialog, with `aoe group move`, or via **Move to another group** below. Ungrouped sessions sit in an **Ungrouped** bucket at the top, as in the TUI; while no other Group shows, they are listed without that header.
 
-**+ New group…** ends the Group by list, below a divider, under either grouping. It asks for a name (`/` nests it) and at least one Session of one profile, with the open Session checked, and creates the Group with those Sessions in it, so no Group starts empty.
+**+ New group…** sits below the Group by choices under either grouping. It asks for a name (`/` nests it) and at least one Session of one profile, with the open Session checked, and creates the Group with those Sessions in it, so no Group starts empty.
 
 A child session (`aoe add -P <parent>`) sits indented under its parent, at any depth, under either grouping and every sort; children of one parent follow the current sort. Under Newest first and Last activity a parent takes the place of its best child, so a child waiting on you brings its parent up with it. A child is listed at the top level instead while it or its parent is pinned, while its parent is under another header, filtered out, hidden, snoozed, archived or trashed, or while it is hidden, snoozed or archived itself, so pinned rows stay first. A row holding several sessions of one worktree is nested only when all of them name the same parent. A row brought back to the top level by a filter takes its place under the current sort. Under Custom, a row dropped among another row's children moves before or after that whole family, depending on the drag's direction, and a child is dragged only among its siblings; dropped anywhere else it stays where it is.
 
@@ -183,7 +183,7 @@ With more than one row selected, open any selected row's actions (its **⋯**, a
 
 ## Projects
 
-A Projects section near the bottom of the sidebar (above "Snoozed & archived") lists your registered Projects. It is the same registry the new-session wizard's "Projects" list reads, and it shows under both groupings while it has a Project to list (register one with `aoe project add`). The section starts closed and opens while a filter matches a Project in it; each browser remembers whether you opened it.
+The Projects section near the bottom of the sidebar lists the same registered Projects as the new-session wizard. It appears under either grouping only when it has a Project to list. It starts folded and opens while a filter matches a Project in it; each browser remembers whether you opened it.
 
 What it lists depends on whether the grouping draws repository headers:
 
@@ -192,7 +192,7 @@ What it lists depends on whether the grouping draws repository headers:
 
 The compact sidebar labels it **Projects** in every mode.
 
-- **Add** with the **+** on the section header: browse for a path or type one, optionally set a name, choose global or profile scope, then save. The defaults new sessions in the project get sit under **More options**. The project appears in the section, ready to start work in.
+- **Register a project** without starting a Session: use **List options > + Add project…** below **+ New group…**, or choose **Add project** under **Actions** in the command palette. Both work even when the Projects section is hidden. You can also use **+** on the section header when it is visible in the expanded sidebar. Browse for a path or type one, optionally set a name, choose global or profile scope, then select **Add**. Registration is unavailable on read-only dashboards, while disconnected, and in CityHall mode. The palette action is also hidden in focus mode.
 - **Start a session** by clicking a project row (or its **+**), which opens the new-session flow in that repo. Once it has a session it moves up into the normal group list, except under **Groups**, where it stays in the section.
 - **Project settings** and **Remove** live in the row's right-click (long-press on touch) menu. Project settings set the defaults new sessions in that project get: base branch, worktree, start in container, smart rename, default agent and how far a Session's `aoe` tools reach. They fold under **More options**, which sums them up in one line and stays open in that browser once opened. Remove targets that row's registrations; see [project registry scope](../multi-repo-workspaces.md#web-dashboard). The add, edit, and remove controls are hidden in read-only mode.
 

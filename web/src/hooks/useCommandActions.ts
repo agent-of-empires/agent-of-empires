@@ -55,6 +55,7 @@ interface Args {
   readOnly: boolean;
   onNewSession: () => void;
   onNewScratch: () => void;
+  onAddProject?: () => void;
   onSelectSession: (sessionId: string) => void;
   onSessionStateAction: (sessionId: string, action: SessionStateAction) => void;
   onToggleDiff: () => void;
@@ -84,6 +85,7 @@ export function useCommandActions({
   readOnly,
   onNewSession,
   onNewScratch,
+  onAddProject,
   onSelectSession,
   onSessionStateAction,
   onToggleDiff,
@@ -163,6 +165,16 @@ export function useCommandActions({
         keywords: ["scratch", "temp", "temporary", "ephemeral", "throwaway", "create"],
         shortcut: IS_MAC ? "⌘⇧N" : "Ctrl+Shift+N",
         perform: onNewScratch,
+      });
+    }
+
+    if (!focusMode && onAddProject) {
+      actions.push({
+        id: "action:add-project",
+        title: "Add project",
+        group: "Actions",
+        keywords: ["register", "repository"],
+        perform: onAddProject,
       });
     }
 
@@ -304,6 +316,7 @@ export function useCommandActions({
     readOnly,
     onNewSession,
     onNewScratch,
+    onAddProject,
     onSelectSession,
     onSessionStateAction,
     onToggleDiff,
