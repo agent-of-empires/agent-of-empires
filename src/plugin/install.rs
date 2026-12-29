@@ -3673,6 +3673,63 @@ mod tests {
         }
     }
 
+    async fn assert_then_reap_staging_child<T>(
+        child: &mut tokio::process::Child,
+        assert_live: impl FnOnce(&mut tokio::process::Child) -> T,
+    ) -> T {
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+        let result = catch_unwind(AssertUnwindSafe(|| assert_live(child)));
+        let cleanup = child.kill().await;
+        match result {
+            Ok(value) => {
+                cleanup.expect("kill and reap staging daemon");
+                value
+            }
+            Err(panic) => {
+                if let Err(error) = cleanup {
+                    eprintln!("could not kill and reap staging daemon: {error}");
+                }
+                resume_unwind(panic);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_child_is_reaped_on_assertion_panic() {
+        use futures_util::FutureExt as _;
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::panic::AssertUnwindSafe;
+
+        let mut child = {
+            let _env = crate::session::test_support::EnvGuard::read_lock();
+            tokio::process::Command::new("sleep")
+                .arg("60")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
+        };
+        let panic = AssertUnwindSafe(assert_then_reap_staging_child::<()>(&mut child, |child| {
+            assert!(child.try_wait().unwrap().is_none());
+            panic!("live staging assertion");
+        }))
+        .catch_unwind()
+        .await
+        .unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"live staging assertion")
+        );
+        assert!(
+            child.id().is_none(),
+            "child was not reaped before resuming the panic"
+        );
+        assert_eq!(
+            child.try_wait().unwrap().unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
+    }
+
     async fn crash_staging_and_recover(phase: &str, legacy: bool, plugins_mode: u32) {
         use std::os::unix::fs::PermissionsExt as _;
         use std::time::{Duration, Instant};
@@ -3731,72 +3788,75 @@ mod tests {
             }
         };
         let (anchored, original) = assert_then_reap_staging_child(&mut daemon, |_daemon| {
-        assert!(
-            recover_stale_staging().is_err(),
-            "live operation exclusion must hold"
-        );
-        assert!(
-            recover_staging(&root).is_err(),
-            "live owner must retain staging"
-        );
-        assert!(root.join("plugins/.staging-crash/volume").is_dir());
-        assert!(begin_operation().is_err());
-        let anchored = crate::session::AnchoredDir::open(&root).unwrap();
-        let original = anchored
-            .read_regular(Path::new(STAGING_MARKER), 1024 * 1024)
-            .unwrap()
-            .unwrap();
-
-        #[cfg(target_os = "linux")]
-        if phase == "writers" {
-            let (evidence, writers, _) = staging_evidence(&anchored).unwrap();
-            let crate::process::StagingCustody::LinuxPidNamespace { init, .. } = evidence.custody
-            else {
-                panic!("missing PID namespace custody")
-            };
-            let members =
-                crate::process::runner_group_identities(writers.last().unwrap().pid).unwrap();
-            assert!(
-                members.len() >= 2,
-                "writer must have entered its PID namespace"
-            );
-            let handles: Vec<_> = members
-                .iter()
-                .map(|member| {
-                    crate::process::CapturedProcess::capture(
-                        member.pid,
-                        &crate::process::ProcessBirthIdentity {
-                            boot_id: init.birth.boot_id.clone(),
-                            start_id: member.start_id.clone(),
-                        },
-                    )
-                    .unwrap()
-                    .unwrap()
-                })
-                .collect();
-            let init_handle = crate::process::CapturedProcess::capture(init.pid, &init.birth)
-                .unwrap()
-                .unwrap();
-            init_handle.signal(libc::SIGKILL).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while handles.iter().any(|handle| !handle.exited().unwrap()) {
-                assert!(
-                    Instant::now() < deadline,
-                    "kernel did not tear down live staging writers"
-                );
-                assert!(
-                    daemon.try_wait().unwrap().is_none(),
-                    "daemon must stay alive during init teardown"
-                );
-                std::thread::yield_now();
-            }
             assert!(
                 recover_stale_staging().is_err(),
-                "init exit must not bypass live operation exclusion"
+                "live operation exclusion must hold"
             );
-        }
+            assert!(
+                recover_staging(&root).is_err(),
+                "live owner must retain staging"
+            );
+            assert!(root.join("plugins/.staging-crash/volume").is_dir());
+            assert!(begin_operation().is_err());
+            let anchored = crate::session::AnchoredDir::open(&root).unwrap();
+            let original = anchored
+                .read_regular(Path::new(STAGING_MARKER), 1024 * 1024)
+                .unwrap()
+                .unwrap();
 
-        daemon.kill().await.unwrap();
+            #[cfg(target_os = "linux")]
+            if phase == "writers" {
+                let (evidence, writers, _) = staging_evidence(&anchored).unwrap();
+                let crate::process::StagingCustody::LinuxPidNamespace { init, .. } =
+                    evidence.custody
+                else {
+                    panic!("missing PID namespace custody")
+                };
+                let members =
+                    crate::process::runner_group_identities(writers.last().unwrap().pid).unwrap();
+                assert!(
+                    members.len() >= 2,
+                    "writer must have entered its PID namespace"
+                );
+                let handles: Vec<_> = members
+                    .iter()
+                    .map(|member| {
+                        crate::process::CapturedProcess::capture(
+                            member.pid,
+                            &crate::process::ProcessBirthIdentity {
+                                boot_id: init.birth.boot_id.clone(),
+                                start_id: member.start_id.clone(),
+                            },
+                        )
+                        .unwrap()
+                        .unwrap()
+                    })
+                    .collect();
+                let init_handle = crate::process::CapturedProcess::capture(init.pid, &init.birth)
+                    .unwrap()
+                    .unwrap();
+                init_handle.signal(libc::SIGKILL).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while handles.iter().any(|handle| !handle.exited().unwrap()) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "kernel did not tear down live staging writers"
+                    );
+                    assert!(
+                        _daemon.try_wait().unwrap().is_none(),
+                        "daemon must stay alive during init teardown"
+                    );
+                    std::thread::yield_now();
+                }
+                assert!(
+                    recover_stale_staging().is_err(),
+                    "init exit must not bypass live operation exclusion"
+                );
+            }
+
+            (anchored, original)
+        })
+        .await;
         #[cfg(target_os = "linux")]
         if phase != "prepared" {
             let mut foreign = std::process::Command::new("unshare")
