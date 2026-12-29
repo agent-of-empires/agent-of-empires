@@ -35,7 +35,7 @@ function PageIconCount({ page }: { page: PluginPage }) {
 
 /** The page's count at the end of a row, as a Group header counts what waits for you. Decorative: the row's name
  *  carries it. */
-function PageRowCount({ page }: { page: PluginPage }) {
+export function PageRowCount({ page }: { page: PluginPage }) {
   const count = pageCount(usePluginUiEntries(), page);
   if (!count) return null;
   return (
