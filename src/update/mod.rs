@@ -507,7 +507,7 @@ fn start_notice_attempt() -> bool {
         return false;
     }
     if let Err(e) = fs::write(&path, "\n") {
-        warn!("Failed to record the update check attempt: {e}");
+        warn!(target: "update.cache", "Failed to record the update check attempt: {e}");
     }
     true
 }
@@ -651,7 +651,7 @@ mod tests {
             checked_at: crate::time::Timestamp::now(),
             latest_version: "9999.0.0".to_string(),
             releases: vec![],
-            nightly: false,
+            nightly: is_nightly(env!("CARGO_PKG_VERSION")),
         })
         .unwrap();
         assert!(update_notice().await.unwrap().contains("9999.0.0"));
