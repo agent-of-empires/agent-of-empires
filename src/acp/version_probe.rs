@@ -84,8 +84,7 @@ impl PathLaunch {
 
     /// The file alone can't tell: a wrapper at one path finds its helper through `PATH`.
     pub fn same_lookup(&self, other: &Self) -> bool {
-        self.path.is_some()
-            && self.search_path.is_some()
+        self.search_path.is_some()
             && (&self.path, &self.search_path) == (&other.path, &other.search_path)
     }
 }

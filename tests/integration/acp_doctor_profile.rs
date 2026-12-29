@@ -1,6 +1,5 @@
-#![cfg(unix)]
+#![cfg(all(unix, debug_assertions))]
 
-use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 #[test]
@@ -10,8 +9,7 @@ fn acp_doctor_judges_a_path_tool_with_the_named_profiles_config() {
     let bin = home.join("bin");
     std::fs::create_dir(&bin).expect("bin dir");
     let tool = bin.join("opencode");
-    std::fs::write(&tool, "#!/bin/sh\necho 1.0.0\n").expect("write tool");
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    agent_of_empires::session::test_support::write_script(&tool, "echo 1.0.0");
     let doctor = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_aoe"))
             .args(args)
