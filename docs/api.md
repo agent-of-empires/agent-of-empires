@@ -2166,6 +2166,45 @@ agent and provider at delivery time.
 Saved prompts live in the session store. Builds that predate the feature can
 drop them when rewriting that store. See [Downgrading](upgrading.md#downgrading).
 
+## CLI Terminal session attach
+
+`aoe session attach` requires a local Daemon that advertises
+`cli_terminal_attach: true`. `GET /api/sessions/terminal-attach` takes
+`identifier` and `profile` (empty for the Daemon's default) and requires the
+current `AoE-Runtime-Epoch` header. The Daemon resolves the selector and
+returns an epoch-bound target for an existing, running Terminal pane. It
+does not start a Session, run launch hooks or attach a tmux client.
+`409 attach_selection_busy` means no Session has been selected yet. The
+CLI briefly retries only that refusal, on the same Daemon and epoch.
+It does not retry `409 lifecycle_locked`, which can follow selection.
+
+The Daemon checks the profile and runtime epoch at admission. The CLI asks
+tmux to check the server PID and the session and pane IDs on the admitted
+socket in the same command queue as the attach. It never falls back to a
+pane or session name. Attach refuses a stopped Session, a dead pane, an
+unconfirmed launch, an ambiguous selector, a remote or unreachable Daemon,
+and read-only or CityHall mode. It does not read Sessions from disk.
+A Terminal Session left running by `archive --no-kill` stays archived.
+A live pane can be attached even if its agent has returned to a shell.
+
+Inside tmux, attach switches the selected source session's most recently
+active client, including in session groups. If that client has a private
+active pane, run attach from outside tmux. Attach refuses when a modal
+pane prevents selecting the admitted pane.
+
+Tmux refreshes the session environment, including `SSH_AUTH_SOCK` when
+configured, if it can show that `update-environment` contains only literal
+names outside `AOE_*`. Patterns, AoE metadata names, and older tmux
+versions that cannot display the full list skip the refresh. This protects
+the hidden environment used to identify the pane and capture conversations.
+
+This guarantees the exact pane, not a particular process incarnation inside
+it. Process birth is checked before the native command. At the handoff,
+tmux checks liveness and PID, but cannot distinguish a same-pane respawn
+that reuses the same PID. A foreground command change alone does not
+replace the pane. The Daemon owns conversation capture; detaching the
+client does not stop it.
+
 ## CLI Terminal session stop
 
 `aoe session stop` selects a Terminal session in the requested profile, or

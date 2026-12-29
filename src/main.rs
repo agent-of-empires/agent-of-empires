@@ -443,6 +443,17 @@ async fn run(
                 | cli::acp::AcpCommands::Stop { all: false, .. }),
         }) => return exit_zero(cli::acp::run(command).await),
         Some(Commands::Session {
+            command: command @ cli::session::SessionCommands::Attach(_),
+        }) => {
+            anyhow::ensure!(
+                read_source.explicit_url.is_none(),
+                "Terminal attach requires the local Daemon. Remove --daemon-url and try again."
+            );
+            return exit_zero(
+                cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
+            );
+        }
+        Some(Commands::Session {
             command:
                 command @ (cli::session::SessionCommands::Pin(_)
                 | cli::session::SessionCommands::Unpin(_)
