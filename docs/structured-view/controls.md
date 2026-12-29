@@ -20,7 +20,7 @@ Other adapters report their own ids (Gemini's `auto_edit` and `yolo` map onto `a
 
 YOLO sessions are unaffected by Auto. To keep Manual, set `mode = "default"` under `[acp.acp_defaults.claude]` (or the dashboard's Default mode control), or set `permissions.defaultMode: "default"` or `disableAutoMode: "disable"` in Claude settings. A model without Auto support starts in `default`.
 
-`[session] yolo_mode_default`, or the wizard's "Yolo mode" switch, asks the adapter to start in `bypassPermissions`. This is best-effort: if the adapter refuses, an amber notice appears and the session keeps whatever mode it landed in. `claude-agent-acp` offers `bypassPermissions` only when `aoe serve` was launched with `ALLOW_BYPASS=1` in its environment; without it, use `acceptEdits` or approve as you go. An Agent that always runs in yolo mode shows the switch locked on, and a Session switched from it to another Agent stays in YOLO.
+`[session] yolo_mode_default`, or the wizard's "Yolo mode" switch, asks the adapter to start in `bypassPermissions`. This is best-effort: if the adapter refuses, an amber notice appears and the session keeps whatever mode it landed in. `claude-agent-acp` offers `bypassPermissions` only when `aoe serve` was launched with `ALLOW_BYPASS=1` in its environment; without it, use `acceptEdits` or approve as you go. An Agent that always runs in yolo mode shows the switch locked on, and a Session switched from it to another Agent keeps Yolo mode on.
 
 `omp` has no such mode, so a YOLO session starts it as `omp acp --auto-approve`. The flag lasts as long as the worker, whichever mode you pick, and omp's own deny and prompt rules still apply. A plugin's omp adapter, and a custom agent with its own `agent_acp_cmd`, get no flag.
 
