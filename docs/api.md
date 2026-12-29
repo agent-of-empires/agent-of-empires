@@ -1240,8 +1240,8 @@ workspace and command the new session will launch with, before any checkout is
 created. A host fork is refused when its profile has a `before_session` hook, which
 can change the folder at launch, and so is a source with that hook and no recorded
 folder. These refusals are `400 fork_unsupported` for `fork_from` and
-`409 fork_unsupported` for `fork_session_id`, except that a new profile
-whose settings give a sandboxed fork's `tool` another agent returns `400` for both.
+`409 fork_unsupported` for `fork_session_id`, except that a new profile that maps
+a sandboxed fork's `tool` to another agent returns `400` for both.
 
 The `acp_can_fork` field of `GET /api/sessions` says whether a Structured view
 session's ACP adapter forks, independently of terminal

@@ -185,7 +185,7 @@ pub(super) fn create_body_has_conflicting_sources(body: &CreateSessionBody) -> b
         > 1
 }
 
-/// Rows of the fork's own profile come first, so it can always stay there.
+/// Rows of the fork's own profile come first, so it stays there when one is ready.
 fn sort_fork_sources(rows: &mut [Instance], profile: &str) {
     let own = crate::session::config::effective_profile(profile);
     rows.sort_by_key(|row| (row.effective_profile() != own, row.id.clone()));

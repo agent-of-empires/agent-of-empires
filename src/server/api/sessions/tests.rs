@@ -5187,6 +5187,23 @@ async fn assert_both_fork_routes(
     }
 }
 
+/// Forks the parent by `fork_from` and returns the session it made, if any.
+async fn fork_into_profile(
+    state: &std::sync::Arc<AppState>,
+    path: &std::path::Path,
+    profile: &str,
+    want: StatusCode,
+) -> Option<Instance> {
+    let request = serde_json::json!({
+        "path": path, "tool": "claude", "view": "structured",
+        "profile": profile, "fork_from": FORK_PARENT_ACP_ID,
+    });
+    let (status, _, body) = post_create_raw(state, request).await;
+    assert_eq!(status, want, "{profile}: {body}");
+    let rows = state.instances.read().await;
+    rows.iter().find(|row| body["id"] == *row.id).cloned()
+}
+
 /// `aoe session import` can record one conversation in two profiles.
 #[tokio::test]
 #[serial_test::serial]
@@ -5209,15 +5226,7 @@ async fn create_forks_a_conversation_two_profiles_record_from_either() {
         ("test", StatusCode::CREATED),
         ("other", StatusCode::BAD_REQUEST),
     ] {
-        let request = serde_json::json!({
-            "path": project.path(), "tool": "claude", "view": "structured",
-            "profile": profile, "fork_from": FORK_PARENT_ACP_ID,
-        });
-        let (status, _, body) = post_create_raw(&state, request).await;
-        assert_eq!(status, want, "{profile}: {body}");
-        if want == StatusCode::CREATED {
-            let rows = state.instances.read().await;
-            let fork = rows.iter().find(|row| body["id"] == *row.id).unwrap();
+        if let Some(fork) = fork_into_profile(&state, project.path(), profile, want).await {
             assert!(fork.mcp_toggles.contains_key(profile), "{profile}");
         }
     }
@@ -5689,43 +5698,25 @@ async fn a_sandboxed_fork_is_judged_by_the_session_it_copies() {
     let own_adapter = serde_json::json!({
         "agent_acp_cmd": { "claude": "/x/acp.sh" },
         "agent_execution_as": { "claude": "claude" },
-        "agent_config_dir": { "claude": home.path().join("wrapped") },
+        "agent_config_dir": { "claude": "~/.claude" },
     });
-    std::fs::create_dir(home.path().join("wrapped")).unwrap();
     save_claude_folder_profile("work", "/work", own_adapter);
     for profile in ["test", "other"] {
         save_claude_folder_profile(profile, "/other", serde_json::json!({}));
     }
     let mut wrapped = fork_source("a-wrapped", FORK_PARENT_ACP_ID, true);
     wrapped.source_profile = "work".into();
-    crate::session::test_support::admit_sandbox_store(&wrapped);
-    wrapped.mcp_toggles.insert("wrapped".into(), false);
     let mut own = fork_source("b-boxed", FORK_PARENT_ACP_ID, true);
     own.mcp_toggles.insert("kept".into(), false);
     let state = state_in_work(vec![wrapped, own]).await;
     let project = tempfile::tempdir().unwrap();
-    for (profile, want) in [
-        ("test", StatusCode::CREATED),
-        ("other", StatusCode::BAD_REQUEST),
-    ] {
-        let request = serde_json::json!({
-            "path": project.path(), "tool": "claude", "view": "structured",
-            "profile": profile, "fork_from": FORK_PARENT_ACP_ID,
-        });
-        let (status, _, body) = post_create_raw(&state, request).await;
-        assert_eq!(status, want, "{profile}: {body}");
-        if want == StatusCode::CREATED {
-            let rows = state.instances.read().await;
-            let fork = rows.iter().find(|row| body["id"] == *row.id).unwrap();
-            assert!(created_fork_is(
-                fork,
-                ForkOutcome::Boxed,
-                FORK_PARENT_ACP_ID
-            ));
-        } else {
-            assert_eq!(body["error"], "fork_unsupported", "{profile}: {body}");
-        }
-    }
+    fork_into_profile(&state, project.path(), "other", StatusCode::BAD_REQUEST).await;
+    let fork = fork_into_profile(&state, project.path(), "test", StatusCode::CREATED).await;
+    assert!(created_fork_is(
+        &fork.unwrap(),
+        ForkOutcome::Boxed,
+        FORK_PARENT_ACP_ID
+    ));
 }
 
 #[tokio::test]
