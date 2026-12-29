@@ -182,6 +182,7 @@ pub enum ApiErrorCode {
     /// The profile's default snooze duration is out of range.
     InvalidSnoozeDuration,
     SessionNotFound,
+    AmbiguousSession,
     /// The runtime serves no such surface (for example, a keys write to a worker's terminal).
     SurfaceUnavailable,
     ProjectNotFound,
@@ -350,6 +351,7 @@ impl ApiErrorCode {
             Self::WorktreeRestoreFailed => "worktree_restore_failed",
             Self::InvalidSnoozeDuration => "invalid_snooze_duration",
             Self::SessionNotFound => "session_not_found",
+            Self::AmbiguousSession => "ambiguous_session",
             Self::SurfaceUnavailable => "surface_unavailable",
             Self::ProjectNotFound => "project_not_found",
             Self::ProfileNotFound => "profile_not_found",
@@ -498,6 +500,7 @@ impl ApiErrorCode {
             | Self::McpProjectRequired
             | Self::McpLoginInvalid
             | Self::SpeechAddressRefused
+            | Self::AmbiguousSession
             | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
             Self::SessionNotFound
             | Self::ProjectNotFound
@@ -701,6 +704,7 @@ impl ApiErrorCode {
             b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
             b"invalid_snooze_duration" => Self::InvalidSnoozeDuration,
             b"session_not_found" => Self::SessionNotFound,
+            b"ambiguous_session" => Self::AmbiguousSession,
             b"surface_unavailable" => Self::SurfaceUnavailable,
             b"project_not_found" => Self::ProjectNotFound,
             b"profile_not_found" => Self::ProfileNotFound,
@@ -1262,6 +1266,7 @@ mod tests {
             PullDisabled,
             InvalidSnoozeDuration,
             SessionNotFound,
+            AmbiguousSession,
             SurfaceUnavailable,
             ProjectNotFound,
             ProfileNotFound,

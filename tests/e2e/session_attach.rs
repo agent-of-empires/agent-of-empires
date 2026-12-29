@@ -70,20 +70,24 @@ fn attach_from_pty(h: &TuiTestHarness, id: &str, status: &Path) {
     );
 }
 
-fn attach_caller_client(h: &TuiTestHarness, flags: &str) -> String {
-    h.tmux_new_detached("caller", "exec /bin/sh");
+fn attach_caller_client(h: &TuiTestHarness, outer: &str, flags: &str) -> String {
     let socket = tmux(h, &["display-message", "-pt", "=caller:", "#{socket_path}"]);
     let command = format!(
         "unset TMUX TMUX_PANE; export TERM=xterm-256color; exec tmux -S {} attach-session {flags} -t =caller",
         quote(Path::new(&socket)),
     );
-    h.tmux_new_detached("attach-client", &command);
+    h.tmux_new_detached(outer, &command);
+    let outer_pane = format!("={outer}:");
+    let pid = tmux(h, &["display-message", "-pt", &outer_pane, "#{pane_pid}"]);
     wait_until(TIMEOUT, POLL, || {
-        let client = tmux(h, &["list-clients", "-t", "=caller", "-F", "#{client_pid}"]);
-        (!client.is_empty())
-            .then_some(client)
-            .ok_or_else(|| "waiting for the caller's tmux client".into())
-    })
+        let clients = tmux(h, &["list-clients", "-t", "=caller", "-F", "#{client_pid}"]);
+        clients
+            .lines()
+            .any(|client| client == pid)
+            .then_some(())
+            .ok_or_else(|| format!("waiting for the caller's tmux client {pid}"))
+    });
+    pid
 }
 
 fn send_attach_from_caller(h: &TuiTestHarness, id: &str, status: &Path) {
@@ -239,7 +243,8 @@ fn cli_session_attach_refuses_a_tmux_client_with_a_private_active_pane() {
     let id = stopped_session(&h, title);
     h.run_cli_ok(&["session", "start", &id]);
     let name = agent_of_empires::tmux::Session::generate_name(&id, title);
-    attach_caller_client(&h, "-f active-pane");
+    h.tmux_new_detached("caller", "exec /bin/sh");
+    attach_caller_client(&h, "attach-client", "-f active-pane");
     let status = h.home_path().join("attach-exit");
     send_attach_from_caller(&h, &id, &status);
     assert_eq!(wait_for_exit(&status), 1);
@@ -319,13 +324,45 @@ fn cli_session_attach_switches_its_client_to_an_archived_shell_pane() {
         admitted
     );
 
-    let client = attach_caller_client(&h, "");
+    tmux(
+        &h,
+        &[
+            "set-option",
+            "-t",
+            &target,
+            "update-environment",
+            "AOE_INSTANCE_ID",
+        ],
+    );
+    h.tmux_new_detached("caller", "exec /bin/sh");
+    let client = attach_caller_client(&h, "attach-client", "");
+    let other = attach_caller_client(&h, "other-client", "");
+    tmux(&h, &["send-keys", "-t", "=attach-client:", "-l", " "]);
+    wait_until(TIMEOUT, POLL, || {
+        (tmux(&h, &["display-message", "-pt", "=caller:", "#{client_pid}"]) == client)
+            .then_some(())
+            .ok_or_else(|| "waiting for tmux to prefer the client that just sent input".into())
+    });
     let status = h.home_path().join("attach-exit");
     send_attach_from_caller(&h, &id, &status);
     assert_eq!(wait_for_exit(&status), 0);
     assert_eq!(
         tmux(&h, &["list-clients", "-t", &target, "-F", "#{client_pid}"]),
         client
+    );
+    assert_eq!(
+        tmux(
+            &h,
+            &["list-clients", "-t", "=caller", "-F", "#{client_pid}"]
+        ),
+        other
+    );
+    assert_eq!(
+        tmux(
+            &h,
+            &["show-environment", "-h", "-t", &target, "AOE_INSTANCE_ID"]
+        ),
+        format!("AOE_INSTANCE_ID={id}")
     );
     assert_eq!(
         tmux(

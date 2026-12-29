@@ -433,9 +433,8 @@ pub async fn terminal_attach_target(
 }
 
 fn ambiguous_attach_target() -> axum::response::Response {
-    api_error(
-        StatusCode::BAD_REQUEST,
-        "ambiguous_session",
+    crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::AmbiguousSession,
         "More than one session matches. Specify its full ID.",
     )
 }
@@ -1229,6 +1228,50 @@ mod tests {
         );
         assert!(state.profile_namespace.try_write().is_ok());
         drop(publication);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(hook_base)]
+    async fn terminal_attach_distinguishes_ambiguity_from_a_malformed_query() {
+        use crate::daemon::{ApiErrorCode, RUNTIME_EPOCH_HEADER};
+        use axum::{body::Body, http::Request, routing::get, Extension, Router};
+        use tower::ServiceExt as _;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let rows = ["/one", "/two"].map(|path| {
+            let mut row = Instance::new("same", path);
+            row.source_profile = "test".into();
+            row
+        });
+        let state = crate::server::test_support::build_test_app_state(Vec::from(rows));
+        let _storage = crate::session::Storage::new("test", state.file_watch.clone()).unwrap();
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let epoch = state.runtime.epoch().to_owned();
+        let app = Router::new()
+            .route("/attach", get(terminal_attach_target))
+            .layer(Extension(crate::server::principal::Principal::LocalPeer {
+                uid: 1000,
+            }))
+            .with_state(state);
+        for (uri, code) in [
+            (
+                "/attach?identifier=same&profile=test",
+                Some(ApiErrorCode::AmbiguousSession),
+            ),
+            ("/attach?identifier=same", None),
+        ] {
+            let request = Request::builder()
+                .uri(uri)
+                .header(RUNTIME_EPOCH_HEADER, &epoch)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                ApiErrorCode::from_headers(response.status(), response.headers(), false),
+                code
+            );
+        }
     }
 
     #[test]

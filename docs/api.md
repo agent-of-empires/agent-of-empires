@@ -2141,8 +2141,11 @@ same command queue as the attach. It never falls back to a pane or session
 name. Attach refuses a stopped Session, a remote Daemon or an unreachable
 local Daemon without reading Sessions from disk. A Terminal Session left
 running by `archive --no-kill` stays archived when attached. A live pane can
-be attached even if its agent has returned to a shell. If the current tmux
-client selects a private active pane, run attach from outside tmux.
+be attached even if its agent has returned to a shell. Inside tmux, attach
+switches the source session's most recently active client. If that client
+selects a private active pane, run attach from outside tmux. Attach does
+not refresh the tmux session's environment, including `SSH_AUTH_SOCK`:
+tmux's `update-environment` can overwrite AoE's hidden ownership marker.
 The Daemon owns conversation capture; detaching the client does not stop it.
 
 This guarantees the exact pane, not a particular process incarnation

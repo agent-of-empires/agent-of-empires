@@ -1587,10 +1587,9 @@ fn attach_refusal(error: DaemonClientError) -> anyhow::Error {
             ..
         } => "This is a Structured session. Use `aoe acp attach` instead.",
         DaemonClientError::Status {
-            code: None, status, ..
-        } if *status == reqwest::StatusCode::BAD_REQUEST => {
-            "Could not select one Terminal session. Specify its full ID."
-        }
+            code: Some(ApiErrorCode::AmbiguousSession),
+            ..
+        } => "More than one session matches. Specify its full ID.",
         _ => return refusal(error),
     };
     anyhow::anyhow!(message)

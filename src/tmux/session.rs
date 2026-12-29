@@ -992,42 +992,34 @@ impl Session {
             "-t",
             &pane,
             "-F",
-            &format!("#{{pane_id}}|#{{pid}}|{UNIQUE_ORIGIN}|#{{session_id}}"),
+            &format!(
+                "#{{pane_id}}|#{{pid}}|{UNIQUE_ORIGIN}|#{{session_attached}}|#{{session_id}}|\
+                 #{{client_name}}|#{{client_pid}}|#{{client_session}}|#{{L:1}}|#{{client_flags}}"
+            ),
         ]);
         let out = deadline.run(&mut command)?;
         let observed = std::str::from_utf8(&out.stdout)?.trim_end();
         let prefix = format!("{pane}|{pid}|");
-        let (unique, session_id) = observed
+        let mut origin = observed
             .strip_prefix(&prefix)
-            .and_then(|value| value.split_once('|'))
             .filter(|_| out.status.success())
-            .context("Could not verify the caller's tmux pane.")?;
+            .context("Could not verify the caller's tmux pane.")?
+            .splitn(4, '|');
+        let (Some(unique), Some(attached), Some(session_id), Some(client)) =
+            (origin.next(), origin.next(), origin.next(), origin.next())
+        else {
+            bail!("Could not verify the caller's tmux pane.");
+        };
         anyhow::ensure!(
             unique == "1",
             "The caller's pane is not unique to one tmux session. Attach from outside tmux."
         );
 
-        let mut command = crate::tmux::tmux_query_command_for_socket(socket);
-        command.args([
-            "list-clients",
-            "-t",
-            session_id,
-            "-F",
-            "#{client_name}|#{client_pid}|#{client_session}|#{L:1}|#{client_flags}",
-        ]);
-        let out = deadline.run(&mut command)?;
-        anyhow::ensure!(
-            out.status.success(),
-            "Could not verify the caller's tmux client."
-        );
-        let mut clients = std::str::from_utf8(&out.stdout)?.lines();
-        let Some(client) = clients.next() else {
+        // display-message uses tmux's best client for the pane's session.
+        // Tmux can report a client from another session if this one is detached.
+        if attached == "0" {
             return Ok(None);
-        };
-        anyhow::ensure!(
-            clients.next().is_none(),
-            "More than one tmux client is attached here. Attach from outside tmux."
-        );
+        }
         let mut fields = client.rsplitn(5, '|');
         let (Some(flags), Some(proof), Some(session), Some(pid), Some(name)) = (
             fields.next(),
@@ -1038,6 +1030,13 @@ impl Session {
         ) else {
             bail!("Could not verify the caller's tmux client.");
         };
+        let pid = pid
+            .parse::<u32>()
+            .context("Could not verify the caller's tmux client.")?;
+        anyhow::ensure!(
+            !name.is_empty(),
+            "Could not verify the caller's tmux client."
+        );
         anyhow::ensure!(
             !flags.split(',').any(|flag| flag == "active-pane"),
             "This tmux client chooses its own active pane. Attach from outside tmux."
@@ -1074,6 +1073,7 @@ impl Session {
         let (target, condition) = Self::native_attach_scope(receipt)?;
         let target_word = InputPane::word(&target);
         let refuse = "display-message -p aoe-attach-refused";
+        // Keep -E: update-environment can overwrite hidden ownership after verification.
         if let Some(caller) = caller {
             let client = caller.name;
             let client_condition = caller.condition;
