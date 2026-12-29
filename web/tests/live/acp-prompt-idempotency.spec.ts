@@ -455,6 +455,8 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
       } else if (fault === "conflicting" && stillBlocked.headers.get("content-type")?.includes("application/json")) {
         // The restarted Daemon checks retained runner authority before durable conversation selection.
         expect(await stillBlocked.json()).toEqual({
+          error: "acp_connection_unavailable",
+          message: "The connection to the agent is unavailable. Your message is still queued.",
           disposition: "unavailable",
           unavailability: { source: "runner_record", cause: "ownership_unconfirmed", phase: "establishing" },
         });

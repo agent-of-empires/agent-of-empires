@@ -569,7 +569,7 @@ async fn initial_host_admission_waits_without_retargeting() {
                         panic!("contention must not permit a changed creation attempt");
                     };
                     assert_eq!(
-                        resume_failed_response(&error).status(),
+                        resume_failed_response(&error, false).status(),
                         StatusCode::CONFLICT
                     );
                 } else {
@@ -3323,7 +3323,7 @@ async fn native_loss_after_publication_consumes_pending_but_preserves_named_queu
                 assert_eq!(body["error"], "acp_connection_unavailable");
                 assert_eq!(
                     body["message"],
-                    "The connection to the agent is unavailable. Your message was not sent. Send it again when the agent is ready.",
+                    "The connection to the agent is unavailable. Your message is still queued.",
                 );
                 assert_eq!(body["disposition"], "unavailable");
                 assert_eq!(body["unavailability"]["cause"], "stdout_eof");

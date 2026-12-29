@@ -41,18 +41,21 @@ pub struct PromptDispatchResponse {
 
 fn prompt_connection_unavailable(
     unavailability: crate::acp::state::AcpConnectionUnavailability,
+    from_queue: bool,
 ) -> Response {
-    connection_unavailable_response(
-        unavailability,
-        "The connection to the agent is unavailable. Your message was not sent. Send it again when the agent is ready.",
-    )
+    let message = if from_queue {
+        "The connection to the agent is unavailable. Your message is still queued."
+    } else {
+        "The connection to the agent is unavailable. Your message was not sent. Send it again when the agent is ready."
+    };
+    connection_unavailable_response(unavailability, message)
 }
 
 /// Transient resume failures are 503; typed admission refusals are not queue permission.
-fn resume_failed_response(err: &SupervisorError) -> Response {
+fn resume_failed_response(err: &SupervisorError, from_queue: bool) -> Response {
     match err {
         SupervisorError::Acp(AcpError::ConnectionUnavailable(unavailability)) => {
-            prompt_connection_unavailable(*unavailability)
+            prompt_connection_unavailable(*unavailability, from_queue)
         }
         SupervisorError::ControlStateUnavailable
         | SupervisorError::Acp(AcpError::Establishment(_))
@@ -188,6 +191,7 @@ pub async fn acp_prompt(
     else {
         return session_not_found();
     };
+    let from_queue = req.queued_prompt_id.is_some();
     // The router's mutation scope owns the handoff through disconnect and shutdown.
     let submission = PromptSubmission {
         text: &req.text,
@@ -265,7 +269,7 @@ pub async fn acp_prompt(
                 unreachable!("submit_prompt keeps these prompts queued")
             }
             SendTurnError::SessionNotFound => session_not_found(),
-            SendTurnError::ResumeFailed(e) => resume_failed_response(&e),
+            SendTurnError::ResumeFailed(e) => resume_failed_response(&e, from_queue),
             SendTurnError::Sandbox(refused) => refused.response(),
             SendTurnError::WorkerNotReady
             | SendTurnError::AgentChanged
@@ -275,7 +279,7 @@ pub async fn acp_prompt(
             SendTurnError::RevivalRefused => no_revive_refused(),
             SendTurnError::Unavailable(unavailability)
             | SendTurnError::UnavailableAfterPublish(unavailability) => {
-                prompt_connection_unavailable(unavailability)
+                prompt_connection_unavailable(unavailability, from_queue)
             }
             // Unreachable for a User caller.
             SendTurnError::NotOwner => {
@@ -289,7 +293,7 @@ pub async fn acp_prompt(
             }
             SendTurnError::Send(SupervisorError::Acp(AcpError::ConnectionUnavailable(
                 unavailability,
-            ))) => prompt_connection_unavailable(unavailability),
+            ))) => prompt_connection_unavailable(unavailability, from_queue),
             SendTurnError::Send(e) => supervisor_error_response("prompt failed", &e),
         },
     }
@@ -934,7 +938,7 @@ pub async fn acp_prompt_diff_comments(
         }
         PromptTouch::AdmissionRefused(response) => return response,
         PromptTouch::Unavailable(unavailability) => {
-            return prompt_connection_unavailable(unavailability);
+            return prompt_connection_unavailable(unavailability, false);
         }
         PromptTouch::RevivalRefused => return no_revive_refused(),
         PromptTouch::WorkerNotReady => return worker_not_ready(),
@@ -954,7 +958,7 @@ pub async fn acp_prompt_diff_comments(
         Err(_) => return control_state_unavailable(),
     };
     if let PromptDispatch::Unavailable { unavailability } = dispatch {
-        return prompt_connection_unavailable(unavailability);
+        return prompt_connection_unavailable(unavailability, false);
     }
     // There is no queue row for a typed review, so refuse rather than publish
     // a card the agent would then reject as busy.
@@ -987,7 +991,7 @@ pub async fn acp_prompt_diff_comments(
                         return refused.response();
                     }
                 }
-                return resume_failed_response(&e);
+                return resume_failed_response(&e, false);
             }
         }
     }
@@ -996,7 +1000,7 @@ pub async fn acp_prompt_diff_comments(
         if let Some(refused) = state.session_service.undeliverable_message(&id).await {
             return refused.response();
         }
-        return resume_failed_response(&e);
+        return resume_failed_response(&e, false);
     }
     let journaled = state
         .acp_supervisor
@@ -1051,7 +1055,7 @@ pub async fn acp_prompt_diff_comments(
         }
         Err(SupervisorError::UnknownSession(_)) if needs_resume => worker_not_ready(),
         Err(SupervisorError::Acp(AcpError::ConnectionUnavailable(unavailability))) => {
-            prompt_connection_unavailable(unavailability)
+            prompt_connection_unavailable(unavailability, false)
         }
         Err(e) => supervisor_error_response("prompt failed", &e),
     }
