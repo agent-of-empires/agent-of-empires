@@ -28,7 +28,7 @@ import {
 } from "../../lib/acpStateStorage";
 import { newRandomId } from "../../lib/randomId";
 import { SCROLL_KEY_PREFIX } from "../../lib/acpScrollState";
-import { safeSetItem } from "../../lib/safeStorage";
+import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 
 const STATE_CACHE_CAP = 32;
 const stateCache = new Map<string, AcpState>();
@@ -216,7 +216,7 @@ export function onQueueClearRelease(sessionId: string, release: (ids: readonly s
   return () => window.removeEventListener("storage", onStorage);
 }
 
-const storedAt = (key: string) => parseEntry<{ savedAt: number }>(window.localStorage.getItem(key))?.savedAt;
+const storedAt = (key: string) => parseEntry<{ savedAt: number }>(safeGetItem(key))?.savedAt;
 
 function hasStored(key: string): boolean {
   try {
@@ -226,8 +226,10 @@ function hasStored(key: string): boolean {
   }
 }
 
+/** Whether a load takes this row from its own entry or mark. Past its age a load ignores the entry. */
 const isDurable = (sessionId: string, id: string) =>
-  hasStored(pendingPrefix(sessionId) + id) || hasStored(donePrefix(sessionId) + id);
+  Date.now() - (storedAt(pendingPrefix(sessionId) + id) ?? -Infinity) <= STATE_TTL_MS ||
+  hasStored(donePrefix(sessionId) + id);
 
 function readPendingRows(sessionId: string): QueuedPrompt[] {
   const rows: QueuedPrompt[] = [];
@@ -333,6 +335,8 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
       if (stored === undefined) window.localStorage.removeItem(donePrefix(sessionId) + row.id);
       if (writePendingRow(sessionId, row) || stored === undefined) continue;
       // Rather no copy of an edited row than its old text, which a reload would send. The next sync tries again.
+      // Another tab's newer text stays.
+      if (parseEntry<PendingEntry>(window.localStorage.getItem(key))?.row?.text !== stored) continue;
       window.localStorage.removeItem(key);
       written?.set(row.id, null);
     }

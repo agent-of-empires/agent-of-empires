@@ -394,6 +394,28 @@ describe("pending queued rows", () => {
     expect(isQueuedReplayBlocked("pr-gone", "a")).toBe(true);
   });
 
+  it("keeps another tab's newer edit when storage refuses this tab's", async () => {
+    cacheSet("pr-tabs", withRows(row("a", { text: "deploy" })));
+    vi.resetModules();
+    const otherTab = await import("./stateCache");
+    const loaded = otherTab.loadPersistedState("pr-tabs")!;
+    otherTab.cacheSet("pr-tabs", { ...loaded, queuedPrompts: [row("a", { text: "wait" })] });
+    leaveRoom(0);
+    cacheSet("pr-tabs", withRows(row("a", { text: "deploy to staging" })));
+    expect(loadedPending("pr-tabs")).toEqual([{ id: "a", text: "wait" }]);
+  });
+
+  it("keeps a waiting row in its transcript once the row's own entry is too old to load", async () => {
+    cacheSet("pr-week", withRows(row("a")));
+    vi.setSystemTime(T + 8 * DAY_MS);
+    persistState("pr-week", withRows(row("a")));
+    expect(pendingKeys("pr-week")).toEqual(["a"]);
+    expect(evictOldestPersistedAcpState("")).toBe(false);
+    vi.resetModules();
+    const reloaded = await import("./stateCache");
+    expect(reloaded.loadPersistedState("pr-week")?.queuedPrompts).toMatchObject([{ id: "a" }]);
+  });
+
   it("migrates pending rows from an older transcript before a flush strips them", () => {
     writeEntry("pr-up", withRows(row("a")), T);
     expect(loadedIds("pr-up")).toEqual(["a"]);
