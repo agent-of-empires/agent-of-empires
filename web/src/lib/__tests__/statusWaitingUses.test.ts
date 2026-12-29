@@ -28,6 +28,7 @@ it("keeps the waiting colour to the uses that show what needs you", () => {
     "components/acp/NeedsYouBar.tsx": 1,
     "components/acp/subagents/SubagentDetail.tsx": 1,
     "components/plugin/PluginPageButtons.tsx": 5,
+    "components/plugin/TopBarPluginStrip.tsx": 3,
     "components/plugin/paneBlocks.tsx": 3,
     "components/sidebar/SessionRow.tsx": 1,
     "components/sidebar/SidebarGroupHeader.tsx": 2,

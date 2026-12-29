@@ -111,7 +111,8 @@ content. It is denser and quieter than the marketing site.
   warning and `error` an error. The accent is the main action, never a state.
   `statusWaitingUses.test.ts` keeps `status-waiting` to its uses. A plugin
   page's name, icon and count take it while its count is above zero, and so
-  does a phone's ☰, whose count adds the pages'.
+  do a phone's ☰, whose count adds the pages', and the header's "+N" while such
+  a page is folded into it.
 - Primary and secondary text meet WCAG AAA (7:1) against every surface they
   sit on, with primary always ahead of secondary; dim text meets AA (4.5:1).
   The theme projection in `src/theme/resolved.rs` lifts each role until

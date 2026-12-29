@@ -30,6 +30,7 @@ const page = (id: string, title: string, placement?: PluginPage["placement"]): P
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   h.entries = [];
 });
 
@@ -44,6 +45,25 @@ it("renders one button per page, marks the open one, and navigates on click", ()
   expect(screen.getByRole("button", { name: "Stats" }).getAttribute("aria-current")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Stats" }));
   expect(h.navigate).toHaveBeenCalledExactlyOnceWith("/plugins/acme.kit/stats");
+});
+
+it("shows the waiting colour on +N only while a page folded into it has a count", () => {
+  // Every box as wide as the strip, so all its items fold.
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 32, 32));
+  h.pages = [page("board", "Board"), page("stats", "Stats")];
+  const chip = (count: number) => {
+    h.entries = [{ plugin_id: "acme.kit", id: "stats", slot: "page", payload: { aoe: { count, label: "3 waiting" } } }];
+    render(
+      <MemoryRouter>
+        <TopBarPluginStrip floating={false} sidebarVisible={false} />
+      </MemoryRouter>,
+    );
+    const { className, ariaLabel, textContent } = screen.getByTestId("topbar-plugin-more");
+    cleanup();
+    return [textContent, ariaLabel, className.includes("text-status-waiting-badge-text")];
+  };
+  expect(chip(0)).toEqual(["+2", "2 more plugin items", false]);
+  expect(chip(3)).toEqual(["+2", "2 more plugin items; Stats, 3 waiting", true]);
 });
 
 it("lists one drawer row per page, with its title, and navigates on tap", () => {
