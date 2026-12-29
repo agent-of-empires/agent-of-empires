@@ -1,17 +1,20 @@
 import type { KeyboardState } from "./keyboard.ts";
 import { countWaiting } from "./sessions.ts";
 import type { SizeStep } from "./size.ts";
+import type { PageTheme } from "./sharedTheme.ts";
 import { PAGE_COLORS, readLook, type Look } from "./theme.ts";
+import { themeScript } from "./themePage.ts";
 
 /**
- * Runs in the dashboard before its own code and listens to what it reads and says anyway. It sends no request itself,
- * so it needs no credential and cannot count toward the Daemon's sign-in lockout. It also gives the page `window.aoeApp`
- * (web/src/lib/phoneApp.ts), through which the dashboard's own switcher opens the app's list.
+ * Runs in the dashboard before its own code and listens to what it reads and says anyway. The list of themes is all it
+ * asks for itself, and only on a page that is signed in, so it does not count toward the Daemon's sign-in lockout. It
+ * also gives the page `window.aoeApp` (web/src/lib/phoneApp.ts), through which the dashboard's own switcher opens the
+ * app's list.
  *
  * `key` stays inside this closure. Every frame of the page can reach the message handler, plugin pages too, so a
  * message without it is dropped.
  */
-export function bridgeScript(key: string, serverName: string): string {
+export function bridgeScript(key: string, serverName: string, theme: PageTheme | null): string {
   return `(function () {
   var original = window.fetch;
   var last = "";
@@ -75,6 +78,7 @@ export function bridgeScript(key: string, serverName: string): string {
   };
   // For unsavedScript.
   window.aoeAppUnsaved = function (unsaved) { post({ kind: "unsaved", unsaved: unsaved }); };
+  ${themeScript(theme)}
   // A page that loads again is neither signed in nor signed out, and has no switcher, until it says so.
   post({ kind: "connecting" });
   var switcher = false;
@@ -101,7 +105,7 @@ export function bridgeScript(key: string, serverName: string): string {
     for (var color in names) {
       colors[color] = names[color].map(function (name) { return style.getPropertyValue(name).trim(); }).filter(Boolean)[0];
     }
-    post({ kind: "look", light: root.dataset.themeAppearance === "light", colors: colors });
+    post({ kind: "look", own: !appTheme, light: root.dataset.themeAppearance === "light", colors: colors });
   }).observe(document, { subtree: true, attributes: true, attributeFilter: ["data-theme-appearance"] });
   // The dashboard opens a file in a new tab that is empty at first (web/src/lib/openInNewTab.ts). What it asks for next
   // is the file, and only that request has its name. It goes along with the blob to its address, for saveScript.
@@ -167,6 +171,7 @@ export function bridgeScript(key: string, serverName: string): string {
         if (list && !(init && init.signal && init.signal.aborted)) guess(read, { kind: "unreachable" });
       });
     }
+    if (appTheme && path === "/api/theme/current" && method === "GET") return coverAnswer(answer);
     return answer;
   };
 })();
@@ -344,6 +349,8 @@ export type BridgeMessage =
   /** The page is no dashboard. */
   | { kind: "other" }
   | { kind: "look"; look: Look }
+  /** The answer to `listThemesScript`. sharedTheme.ts reads it. */
+  | { kind: "themes"; themes: unknown }
   /** The answer to `unsavedScript`. */
   | { kind: "unsaved"; unsaved: boolean };
 
@@ -369,8 +376,11 @@ export function readMessage(data: string, key: string): BridgeMessage | null {
       return message.by === 1 || message.by === 0 || message.by === -1 ? { kind: "size", by: message.by } : null;
     case "look": {
       const look = readLook(message);
-      return look && { kind: "look", look };
+      // Not the server's own, but the one the app has put over it.
+      return look && message.own === true ? { kind: "look", look } : null;
     }
+    case "themes":
+      return { kind: "themes", themes: message.themes };
     case "sessions": {
       const waiting = countWaiting(message.body);
       return waiting === null ? null : { kind: "sessions", waiting };

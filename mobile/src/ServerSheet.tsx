@@ -4,11 +4,22 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import type { Server } from "./servers.ts";
 import { describe, type ServerState } from "./sessions.ts";
 import { Sized } from "./Sized";
-import { useStyles, type Colors } from "./theme.ts";
+import { themeName, type AppTheme, type Theming } from "./sharedTheme.ts";
+import { useStyles, type Colors, type Look } from "./theme.ts";
+import { ThemeSettings } from "./ThemeSettings";
 
-export type Panel = "list" | "add" | "manage";
+export type Panel = "list" | "add" | "manage" | "settings" | "theme";
 
-const TITLE: Record<Panel, string> = { list: "Switch server", add: "Add server", manage: "Manage servers" };
+const TITLE: Record<Panel, string> = {
+  list: "Switch server",
+  add: "Add server",
+  manage: "Manage servers",
+  settings: "Settings",
+  theme: "Theme",
+};
+
+/** The panels that fill the screen, and where their back button leads. */
+const BACK: Partial<Record<Panel, Panel>> = { settings: "list", theme: "settings" };
 
 /** The app's one list of servers, in the look of the dashboard's own (web/src/components/ServerSwitcher.tsx). */
 export function ServerSheet(props: {
@@ -22,10 +33,16 @@ export function ServerSheet(props: {
   onScan: () => void;
   onRename: (origin: string, name: string) => void;
   onRemove: (server: Server) => void;
+  theming: Theming;
+  look: Look;
+  onTheming: (theming: Theming) => void;
+  onListThemes: (found: (themes: AppTheme[]) => void) => Promise<unknown>;
 }) {
   const styles = useStyles(makeStyles);
-  const { panel, onPanel, servers } = props;
-  const close = () => onPanel(null);
+  const { panel, onPanel, servers, theming } = props;
+  const back = panel && BACK[panel];
+  const close = () => onPanel(back ?? null);
+  const several = servers.length > 1;
   return (
     <Modal
       visible={panel !== null}
@@ -37,15 +54,25 @@ export function ServerSheet(props: {
     >
       <Sized>
         <KeyboardAvoidingView behavior="padding" style={styles.screen}>
-          <Pressable accessible={false} style={styles.backdrop} onPress={close} />
-          <SafeAreaView style={styles.sheet} edges={["bottom", "left", "right"]}>
+          {!back && <Pressable accessible={false} style={styles.backdrop} onPress={close} />}
+          <SafeAreaView
+            style={back ? styles.full : styles.sheet}
+            edges={back ? ["top", "bottom", "left", "right"] : ["bottom", "left", "right"]}
+          >
             <View style={styles.head}>
+              {back && (
+                <Pressable accessibilityRole="button" accessibilityLabel="Back" style={styles.back} onPress={close}>
+                  <Text style={styles.name}>‹</Text>
+                </Pressable>
+              )}
               <Text accessibilityRole="header" style={styles.title}>
                 {panel && TITLE[panel]}
               </Text>
-              <Pressable accessibilityRole="button" accessibilityLabel="Close" style={styles.close} onPress={close}>
-                <Text style={styles.detail}>✕</Text>
-              </Pressable>
+              {!back && (
+                <Pressable accessibilityRole="button" accessibilityLabel="Close" style={styles.close} onPress={close}>
+                  <Text style={styles.detail}>✕</Text>
+                </Pressable>
+              )}
             </View>
             <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
               {panel === "list" && (
@@ -68,7 +95,46 @@ export function ServerSheet(props: {
                     <Text style={styles.icon}>⋯</Text>
                     <Text style={styles.name}>Manage servers</Text>
                   </Pressable>
+                  <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("settings")}>
+                    <Text style={styles.icon}>☰</Text>
+                    <Label name="Settings">
+                      {several && (
+                        <Text style={styles.detail} numberOfLines={2}>
+                          Theme: {themeName(theming, servers)}
+                        </Text>
+                      )}
+                    </Label>
+                    <Text style={styles.detail}>›</Text>
+                  </Pressable>
                 </>
+              )}
+              {panel === "settings" && (
+                <>
+                  <Text style={[styles.detail, styles.note]}>
+                    Kept on this phone. Browsers and other phones don't get them.
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    style={[styles.row, styles.card]}
+                    onPress={() => onPanel("theme")}
+                  >
+                    <Label name="Theme">
+                      <Text style={styles.detail} numberOfLines={2}>
+                        {themeName(theming, servers)}
+                      </Text>
+                    </Label>
+                    <Text style={styles.detail}>›</Text>
+                  </Pressable>
+                </>
+              )}
+              {panel === "theme" && (
+                <ThemeSettings
+                  servers={servers}
+                  theming={theming}
+                  look={props.look}
+                  onTheming={props.onTheming}
+                  list={props.onListThemes}
+                />
               )}
               {panel === "add" && <AddServer onAdd={props.onAdd} onScan={props.onScan} />}
               {panel === "manage" && (
@@ -246,6 +312,18 @@ const makeStyles = (colors: Colors) =>
       borderTopLeftRadius: 24,
       borderTopRightRadius: 24,
     },
+    full: { flex: 1, backgroundColor: colors.surface },
+    back: {
+      width: 40,
+      height: 40,
+      marginRight: 12,
+      borderRadius: 20,
+      alignItems: "center",
+      justifyContent: "center",
+      backgroundColor: colors.raised,
+    },
+    note: { marginTop: 8, marginLeft: 4 },
+    card: { marginTop: 12, paddingHorizontal: 14, borderRadius: 14, backgroundColor: colors.raised },
     head: { flexDirection: "row", alignItems: "center", paddingLeft: 16, paddingRight: 12, paddingTop: 12 },
     title: { flex: 1, color: colors.text, fontSize: 18, fontWeight: "600" },
     close: {

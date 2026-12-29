@@ -246,7 +246,7 @@ function page(answer: (path: string) => Promise<Response>, html = dashboard("../
     ...{ window, document, getComputedStyle, MutationObserver, Event, URL },
     location: new URL(HOME.origin),
   });
-  vm.runInContext(bridgeScript("k", HOME.name), context);
+  vm.runInContext(bridgeScript("k", HOME.name, null), context);
   parsed.forEach((listener) => listener());
   const first = sent.splice(0).map((text) => readMessage(text, "k"));
   return {

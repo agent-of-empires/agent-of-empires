@@ -1,6 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { StatusBar } from "expo-status-bar";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Appearance,
@@ -11,6 +11,7 @@ import {
   StyleSheet,
   Text,
   View,
+  useColorScheme,
   useWindowDimensions,
   type KeyboardMetrics,
 } from "react-native";
@@ -26,6 +27,16 @@ import { Opening } from "./src/OpeningCover";
 import { COVER_LIMIT_MS, openingView, readStoredOrigins, type Shell } from "./src/opening.ts";
 import { parseServer, serverList, type Server } from "./src/servers.ts";
 import type { ServerState } from "./src/sessions.ts";
+import {
+  EACH_ITS_THEME,
+  keepSwitches,
+  leavesTheme,
+  lookOf,
+  readStoredTheming,
+  themeFor,
+  type AppTheme,
+  type Theming,
+} from "./src/sharedTheme.ts";
 import { ColorsContext, DEFAULT_LOOK, readStoredLooks, type Colors, type Look } from "./src/theme.ts";
 import { loadAgain } from "./src/unsaved.ts";
 
@@ -33,6 +44,7 @@ const SERVERS_KEY = "servers";
 const LAST_KEY = "last-server";
 const LOOKS_KEY = "looks";
 const SWITCHERS_KEY = "switchers";
+const THEME_KEY = "theme";
 
 export default function App() {
   return (
@@ -75,6 +87,7 @@ function Home() {
   const [panel, setPanel] = useState<Panel | null>(null);
   useEffect(() => coverPages(panel !== null), [panel]);
   const [scanning, setScanning] = useState(false);
+  const [theming, setTheming] = useState<Theming>(EACH_ITS_THEME);
   // Part of a page's key: the dashboard reads a code only while it loads.
   const [scans, setScans] = useState<Record<string, number>>({});
   const pages = useRef<Record<string, ServerPageHandle | null>>({});
@@ -92,18 +105,37 @@ function Home() {
   // All or nothing: what could not be read would be taken for empty, and then written over.
   const read = () => {
     setUnread(null);
-    const keys = [SERVERS_KEY, LAST_KEY, LOOKS_KEY, SWITCHERS_KEY];
+    const keys = [SERVERS_KEY, LAST_KEY, LOOKS_KEY, THEME_KEY, SWITCHERS_KEY];
     void Promise.all(keys.map((key) => AsyncStorage.getItem(key))).then(
-      ([stored, used, looked, buttons]) => {
+      ([stored, used, looked, theme, buttons]) => {
         if (!list.read(stored ?? null)) return setUnread("damaged");
         setLooks(readStoredLooks(looked ?? null));
         setSwitchers(readStoredOrigins(buttons ?? null));
         setLast(used ?? null);
+        setTheming(readStoredTheming(theme ?? null));
       },
       () => setUnread("failed"),
     );
   };
   useEffect(read, []);
+
+  const saveSetting = (key: string, value: object) =>
+    AsyncStorage.setItem(key, JSON.stringify(value)).catch(() =>
+      Alert.alert("Not saved", "This setting could not be saved on this phone. It counts until the app closes."),
+    );
+  const saveTheming = (next: Theming) => {
+    setTheming(next);
+    void saveSetting(THEME_KEY, next);
+  };
+  const listThemes = (found: (themes: AppTheme[]) => void) =>
+    Promise.all(
+      (servers ?? [])
+        .filter(({ origin }) => states[origin]?.kind === "ready")
+        .map(({ origin }) => pages.current[origin]?.listThemes().then(found)),
+    );
+
+  // The newest, for what follows a question.
+  const now = useRef({ theming });
 
   const onState = useCallback(
     (origin: string, state: ServerState) => setStates((all) => ({ ...all, [origin]: state })),
@@ -144,15 +176,19 @@ function Home() {
 
   const remove = async (server: Server) => {
     const unsaved = (await pages.current[server.origin]?.unsaved()) ? "Something there may not be saved yet. " : "";
+    const theme = leavesTheme(theming, server.origin)
+      ? " The theme you picked from it stays until you pick another."
+      : "";
     const kept =
       "This phone keeps the sign-in and drafts of its page. To end the sign-in, sign out in its dashboard first.";
-    Alert.alert(`Remove ${server.name}?`, `${unsaved}${kept}`, [
+    Alert.alert(`Remove ${server.name}?`, `${unsaved}${kept}${theme}`, [
       { text: "Cancel", style: "cancel" },
       {
         text: "Remove",
         style: "destructive",
         onPress: () => {
           list.change((all) => all.filter((s) => s.origin !== server.origin));
+          saveTheming(keepSwitches(now.current.theming, list.now()));
           setStates(({ [server.origin]: _, ...rest }) => rest);
           setShells(({ [server.origin]: _, ...rest }) => rest);
           setAway(({ [server.origin]: _, ...rest }) => rest);
@@ -201,12 +237,21 @@ function Home() {
   };
 
   const current = servers?.find((s) => s.origin === last) ?? servers?.[0];
+  useLayoutEffect(() => {
+    now.current = { theming };
+  });
   // The name from the list, never one that the page gives itself.
   useEffect(() => setWindowTitle(current?.name ?? "aoe"), [current?.name]);
-  const look = (current && looks[current.origin]) ?? DEFAULT_LOOK;
+  const phoneIsLight = useColorScheme() === "light";
+  // The app has the colors of the page in front, also of a server that keeps its own theme.
+  const shared = themeFor(theming, current?.origin, phoneIsLight);
+  const own = (current && looks[current.origin]) ?? DEFAULT_LOOK;
+  const look = useMemo(() => (shared && lookOf(shared)) ?? own, [shared, own]);
   const styles = useMemo(() => makeStyles(look.colors), [look]);
   // iOS colors the keyboard and its own dialogs by this, also in the page.
-  useEffect(() => Appearance.setColorScheme(look.light ? "light" : "dark"), [look.light]);
+  // Not while it follows the phone: whatever is set here also hides what the phone says.
+  const scheme = theming.how === "phone" ? "unspecified" : look.light ? "light" : "dark";
+  useEffect(() => Appearance.setColorScheme(scheme), [scheme]);
 
   const shell = current && shells[current.origin];
   const state = current && states[current.origin]?.kind;
@@ -310,6 +355,7 @@ function Home() {
               onState={onState}
               onShell={onShell}
               onAway={onAway}
+              theme={themeFor(theming, server.origin, phoneIsLight)}
               onLook={onLook}
               onOpenServers={openServers}
               onSwitch={show}
@@ -355,6 +401,10 @@ function Home() {
         onScan={scan}
         onRename={(origin, name) => list.change((all) => all.map((s) => (s.origin === origin ? { ...s, name } : s)))}
         onRemove={remove}
+        theming={theming}
+        look={look}
+        onTheming={saveTheming}
+        onListThemes={listThemes}
       />
     </SafeAreaView>
   );

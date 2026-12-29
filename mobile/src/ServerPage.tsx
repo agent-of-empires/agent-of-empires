@@ -21,7 +21,9 @@ import type { Shell } from "./opening.ts";
 import type { Server } from "./servers.ts";
 import { SizeContext } from "./Sized";
 import type { ServerState } from "./sessions.ts";
+import { readThemes, type AppTheme, type PageTheme } from "./sharedTheme.ts";
 import { useStyles, type Colors, type Look } from "./theme.ts";
+import { listThemesScript, setThemeScript } from "./themePage.ts";
 import { loadAgain } from "./unsaved.ts";
 import { wayBack } from "./wayBack.ts";
 
@@ -32,9 +34,12 @@ export interface ServerPageHandle {
   closeKeyboard: () => void;
   /** Whether loading the page again could lose something. A page that loaded but does not answer counts as yes. */
   unsaved: () => Promise<boolean>;
+  /** The themes its server has. None when the page does not answer. */
+  listThemes: () => Promise<AppTheme[]>;
 }
 
 const ANSWER_LIMIT_MS = 1000;
+const THEMES_LIMIT_MS = 8000;
 
 /** For `loadAgain`. */
 export const askToLoad = (title: string, how: string, button: string) => (load: () => void) =>
@@ -71,13 +76,16 @@ export function ServerPage(props: {
   onShell: (origin: string, shell: Shell) => void;
   /** Whether the page shows something else than the dashboard it came from. */
   onAway: (origin: string, away: boolean) => void;
+  /** The app's theme over the page, or null for the server's own. */
+  theme: PageTheme | null;
+  /** What the server's own theme looks like. */
   onLook: (origin: string, look: Look) => void;
   onOpenServers: () => void;
   onSwitch: (origin: string) => void;
   /** Closed for a page that is not in front. */
   keyboard: KeyboardState;
 }) {
-  const { link, onState, keyboard, inFront } = props;
+  const { link, onState, keyboard, theme, inFront } = props;
   const { origin, name } = props.server;
   const styles = useStyles(makeStyles);
   const sizes = use(SizeContext);
@@ -128,6 +136,10 @@ export function ServerPage(props: {
     web.current?.injectJavaScript(renameScript(name));
   }, [name]);
 
+  useEffect(() => {
+    web.current?.injectJavaScript(setThemeScript(theme));
+  }, [theme]);
+
   const [watch] = useState(() =>
     wayBack((back, failed) => {
       props.onAway(origin, back);
@@ -137,6 +149,14 @@ export function ServerPage(props: {
     }),
   );
   useEffect(() => watch.begins(), [watch]);
+
+  const listed = useRef<((themes: AppTheme[]) => void) | null>(null);
+  const listThemes = () =>
+    new Promise<AppTheme[]>((resolve) => {
+      listed.current = resolve;
+      setTimeout(() => resolve([]), THEMES_LIMIT_MS);
+      web.current?.injectJavaScript(listThemesScript);
+    });
 
   const asked = useRef<((unsaved: boolean) => void) | null>(null);
   const unsaved = async () =>
@@ -151,6 +171,7 @@ export function ServerPage(props: {
     retry,
     goBack: () => web.current?.goBack(),
     unsaved,
+    listThemes,
     closeKeyboard: () => web.current?.injectJavaScript(closeKeyboardScript),
   }));
 
@@ -187,7 +208,10 @@ export function ServerPage(props: {
         style={styles.page}
         originWhitelist={["*"]}
         injectedJavaScriptBeforeContentLoaded={
-          (link ? signInScript(link) : "") + hideInstallCardScript + bridgeScript(key, name) + macScript(onMac, key)
+          (link ? signInScript(link) : "") +
+          hideInstallCardScript +
+          bridgeScript(key, name, theme) +
+          macScript(onMac, key)
         }
         // The answer of a proxy may try again by itself.
         onLoadStart={() => {
@@ -217,10 +241,13 @@ export function ServerPage(props: {
             if (inFront) sizes?.change(message.by, "page");
           } else if (message.kind === "unsaved") asked.current?.(message.unsaved);
           else if (message.kind === "look") props.onLook(origin, message.look);
+          else if (message.kind === "themes") listed.current?.(readThemes(message.themes, origin));
           else if (message.kind !== "connecting") onState(origin, message);
           else {
             arriving.current = false;
             setLedTo(null);
+            // One from the cache may have an earlier theme.
+            web.current?.injectJavaScript(setThemeScript(theme));
             // The answer of a proxy is a document too, and starts after `onHttpError`.
             if (!failed.current) {
               onState(origin, message);
