@@ -400,6 +400,8 @@ pub struct NewSessionDialog {
     /// The protections the user asked for or was shown: sandbox, worktree, Yolo off,
     /// Structured view. Only the user's own input lowers one.
     pub(super) wanted: [bool; 4],
+    /// Of `wanted`, what the picked agent forces off and so is not asked about.
+    accepted: [bool; 4],
     /// The picked agent a refresh no longer found: still listed, refused on submit.
     pub(super) unavailable_agent: Option<String>,
     /// The path at the last refresh, which may not reseed the agent.
@@ -917,6 +919,7 @@ impl NewSessionDialog {
             confirmed_launch: None,
             fork_agent_name: None,
             wanted: Default::default(),
+            accepted: Default::default(),
             unavailable_agent: None,
             tool_held_path: None,
             scratch: false,
@@ -1134,6 +1137,8 @@ impl NewSessionDialog {
         if self.wanted[3] && self.structured_capable {
             self.structured_enabled = true;
         }
+        let forced = self.forced();
+        self.accepted = std::array::from_fn(|i| self.accepted[i] && forced[i]);
         let changed = self.confirmed_launch.as_ref().is_some_and(|confirmed| {
             self.unavailable_agent.is_some() || *confirmed != self.effective_launch()
         });
@@ -1161,7 +1166,7 @@ impl NewSessionDialog {
     /// Where the launch protects less than the user asked for.
     pub(super) fn weaker(&self) -> [bool; 4] {
         let launch = self.protections();
-        std::array::from_fn(|i| self.wanted[i] && !launch[i])
+        std::array::from_fn(|i| self.wanted[i] && !launch[i] && !self.accepted[i])
     }
 
     /// Opens the question for a weaker launch. Every submit passes here.
@@ -1175,16 +1180,20 @@ impl NewSessionDialog {
         asks
     }
 
-    /// Records what the user's input changed. A change the agent forced is not theirs.
-    fn note_input(&mut self, before: [bool; 4]) {
-        let after = self.protections();
+    /// What the selected agent keeps off whatever the toggles say, in the order of `wanted`.
+    fn forced(&self) -> [bool; 4] {
         let host_only = self.selected_tool_host_only();
-        let forced = [
+        [
             host_only,
             host_only,
             self.selected_tool_always_yolo(),
             !self.structured_capable,
-        ];
+        ]
+    }
+
+    /// Records what the user's input changed. A change the agent forced is not theirs.
+    fn note_input(&mut self, before: [bool; 4]) {
+        let (after, forced) = (self.protections(), self.forced());
         self.wanted =
             std::array::from_fn(|i| after[i] || self.wanted[i] && (forced[i] || !before[i]));
     }
@@ -1315,8 +1324,11 @@ impl NewSessionDialog {
         }
         self.select_tool_index(index);
         if switches {
-            // Picking an agent accepts what it launches with.
-            self.wanted = self.protections();
+            // Picking an agent accepts what it launches with. What it forces off stays
+            // recorded, so passing through it does not lower the next one.
+            let launch = self.protections();
+            self.accepted = self.forced();
+            self.wanted = std::array::from_fn(|i| launch[i] || self.wanted[i] && self.accepted[i]);
         }
     }
 
@@ -1333,6 +1345,7 @@ impl NewSessionDialog {
             return;
         }
         self.tool_index = index;
+        self.accepted = Default::default();
         self.drop_host_only_toggles();
         self.reload_tool_config();
         self.reset_yolo();
@@ -2081,6 +2094,7 @@ impl NewSessionDialog {
             confirmed_launch: None,
             fork_agent_name: None,
             wanted: Default::default(),
+            accepted: Default::default(),
             unavailable_agent: None,
             tool_held_path: None,
             scratch: false,
@@ -2194,6 +2208,7 @@ impl NewSessionDialog {
             confirmed_launch: None,
             fork_agent_name: None,
             wanted: Default::default(),
+            accepted: Default::default(),
             unavailable_agent: None,
             tool_held_path: None,
             scratch: false,
@@ -2226,9 +2241,11 @@ impl NewSessionDialog {
     /// Picker, then config overlay, then main form. Rows act as Space or Enter
     /// would; text fields only take focus. `None` when nothing was hit.
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<DialogResult<NewSessionData>> {
-        let before = self.protections();
+        let (asked, before) = (self.asking(), self.protections());
         let result = self.click(col, row);
-        self.note_input(before);
+        if !asked && !self.asking() {
+            self.note_input(before);
+        }
         result
     }
 
@@ -2295,6 +2312,10 @@ impl NewSessionDialog {
         if let Some(yes) = super::hit(&self.confirm_create_rects, col, row) {
             let key = if yes { 'y' } else { 'n' };
             return Some(self.handle_key(KeyEvent::from(KeyCode::Char(key))));
+        }
+
+        if self.asking() {
+            return Some(DialogResult::Continue);
         }
 
         let mut hit_field = super::hit(&self.focusable_rects, col, row)?;
@@ -2432,10 +2453,17 @@ impl NewSessionDialog {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<NewSessionData> {
-        let before = self.protections();
+        let (asked, before) = (self.asking(), self.protections());
         let result = self.key_press(key);
-        self.note_input(before);
+        // What a submit reseeds is not the user's, so a question's keys record nothing.
+        if !asked && !self.asking() && key.code != KeyCode::Enter {
+            self.note_input(before);
+        }
         result
+    }
+
+    fn asking(&self) -> bool {
+        self.confirm_create_dir.is_some() || self.confirm_host_fork.is_some()
     }
 
     fn key_press(&mut self, key: KeyEvent) -> DialogResult<NewSessionData> {
@@ -2636,7 +2664,11 @@ impl NewSessionDialog {
                     return DialogResult::Continue;
                 }
                 if self.structured_fork() {
-                    if self.submission_blocked_by_unresolved_overrides() {
+                    if self.submission_blocked_by_unresolved_overrides()
+                        // Never a question whose yes is then refused.
+                        || (self.fork_leaves_sandbox || self.weaker() != [false; 4])
+                            && !self.validate_structured()
+                    {
                         return DialogResult::Continue;
                     }
                     if self.fork_leaves_sandbox && self.weaker() == [false; 4] {

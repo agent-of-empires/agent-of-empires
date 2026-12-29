@@ -1171,7 +1171,7 @@ fn test_scratch_round_trip_does_not_count_an_unreadable_registry_as_resolved() {
         "a project whose defaults were replaced by scratch must not submit them"
     );
 
-    fs::write(&registry, valid).expect("repair registry");
+    fs::write(&registry, &valid).expect("repair registry");
     // Structured is preselected by default, and its adapter check is not under test.
     dialog.structured_enabled = false;
     let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
@@ -1179,6 +1179,19 @@ fn test_scratch_round_trip_does_not_count_an_unreadable_registry_as_resolved() {
         data.sandbox,
         "the repaired registry's override applies on retry"
     );
+
+    // A retry that drops the sandbox asks, and No leaves it still asking.
+    dialog.overrides_unresolved = true;
+    dialog.overrides_resolved_for = None;
+    dialog.wanted = [true, false, false, false];
+    // Off the path row, whose own reseed counts as picking the project.
+    dialog.focus_title();
+    fs::write(&registry, "[]").expect("drop the override");
+    for press in 0..3 {
+        let result = dialog.handle_key(key(KeyCode::Enter));
+        assert!(matches!(result, DialogResult::Continue), "{press}");
+    }
+    assert!(dialog.confirm_host_fork.is_some());
 }
 
 #[test]
@@ -1887,6 +1900,14 @@ fn a_refresh_compares_the_adapter_a_structured_fork_inherits() {
         dialog.refresh_available_tools(AvailableTools::with_tools(&["claude"]));
         assert_eq!(dialog.confirm_create_dir.is_some(), open, "{command}");
     }
+
+    // A fork that lost the structured view is refused, not offered the terminal view.
+    dialog.confirm_host_fork = None;
+    dialog.set_structured_capable(false);
+    dialog.wanted = [false, false, false, true];
+    dialog.focus_title();
+    dialog.handle_key(key(KeyCode::Enter));
+    assert!(dialog.confirm_host_fork.is_none() && dialog.error_message.is_some());
 }
 
 #[test]
@@ -2095,6 +2116,23 @@ fn a_protection_the_user_was_shown_is_not_lost_without_asking() {
     dialog.handle_key(key(KeyCode::Left));
     assert_eq!(dialog.selected_tool(), "hostplug");
     assert!(!submitted(submit(&mut dialog)).sandbox);
+
+    // Passing through a host-only agent lowers nothing.
+    let mut dialog = form(vec!["claude", "hostplug"]);
+    focus(&mut dialog, |f| f.tool);
+    dialog.handle_key(key(KeyCode::Right));
+    dialog.handle_key(key(KeyCode::Left));
+    let data = submitted(submit(&mut dialog));
+    assert!(data.sandbox && data.worktree_enabled);
+
+    // A click behind the question changes nothing.
+    let mut dialog = form(both.to_vec());
+    focus(&mut dialog, |f| f.tool);
+    let row = ratatui::layout::Rect::new(0, 0, 1, 1);
+    dialog.focusable_rects = vec![(dialog.focused_field, row)];
+    dialog.confirm_host_fork = Some(false);
+    dialog.handle_click(0, 0);
+    assert_eq!(dialog.selected_tool(), "hostplug");
 
     // A toggle the user turns off does not ask.
     let mut dialog = form(vec!["claude"]);
