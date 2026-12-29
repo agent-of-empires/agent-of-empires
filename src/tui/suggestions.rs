@@ -90,8 +90,6 @@ fn item_group(item: &Item) -> Option<(&str, &str)> {
 /// The kind's preset rows the New Session dialog starts from.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Preset {
-    /// `None` leaves the dialog's own default view.
-    pub structured: Option<bool>,
     pub worktree: bool,
     pub sandbox: bool,
     pub yolo: bool,
@@ -638,7 +636,6 @@ fn start_for(snapshot: Option<&Snapshot>, key: &ItemKey, prepared: Prepared) -> 
         initial_prompt: plain(&prepared.initial_prompt),
         tool: prepared.customized.then_some(prepared.tool),
         preset: Preset {
-            structured: prepared.view.as_deref().map(|v| v == "structured"),
             worktree: prepared.worktree,
             sandbox: prepared.sandbox,
             yolo: prepared.yolo,

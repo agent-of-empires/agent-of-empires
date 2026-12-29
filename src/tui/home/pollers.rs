@@ -298,7 +298,6 @@ impl HomeView {
             dialog.set_tool(tool);
         }
         dialog.set_preset(
-            start.preset.structured,
             start.preset.worktree,
             start.preset.sandbox,
             start.preset.yolo,

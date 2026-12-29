@@ -73,10 +73,6 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
         description: "Space or Enter folds or unfolds the rows below; the choice is remembered",
     },
     FieldHelp {
-        name: "Structured",
-        description: "Render as a structured (ACP) transcript; runs under aoe serve",
-    },
-    FieldHelp {
         name: "YOLO Mode",
         description:
             "Skip permission prompts for autonomous operation (--dangerously-skip-permissions)",
@@ -162,9 +158,6 @@ pub struct NewSessionData {
     pub fork_seed: Option<crate::session::ForkSeed>,
     /// The user typed `title` rather than leaving it empty or as suggested.
     pub title_typed: bool,
-    /// Create in the structured (ACP) view instead of a tmux terminal. Only
-    /// true for ACP-capable tools; `validate_structured_choice` enforces it.
-    pub structured: bool,
     /// First turn typed into the agent once it is ready.
     pub initial_prompt: Option<String>,
     /// The prompt origin's source text, set only when the user ticked "Issue text".
@@ -174,9 +167,7 @@ pub struct NewSessionData {
 
 /// The one conversion from wizard output to builder input, so a new field
 /// cannot be forwarded on `create_session` and dropped in `CreationPoller`.
-/// `profile` is not carried: builders take it as a separate argument. Nor is
-/// `structured`: both paths read it off `NewSessionData` and apply it after
-/// the build via `builder::structured::apply_structured_choice`.
+/// `profile` is not carried: builders take it as a separate argument.
 impl From<NewSessionData> for crate::session::builder::InstanceParams {
     fn from(data: NewSessionData) -> Self {
         Self {
@@ -262,16 +253,8 @@ pub struct NewSessionDialog {
     pub(super) mcp_access: aoe_daemon_client::McpAccess,
     /// Append `prompt_origin.source_text` to the first turn at launch; off by default.
     pub(super) issue_text_enabled: bool,
-    pub(super) structured_enabled: bool,
-    /// Configured opening state (`acp.structured_view`), re-applied
-    /// when a tool change makes the structured view available again.
-    pub(super) structured_default: bool,
-    /// The user's own toggle choice, restored instead of the configured
-    /// default after passing through a tool that cannot back a structured session.
-    pub(super) structured_choice: Option<bool>,
     /// Whether the selected tool can back a structured session, recomputed on
-    /// every tool or profile change. Gates the Structured field's visibility
-    /// like `has_yolo` / `has_sandbox`.
+    /// every tool or profile change. A structured fork needs it.
     pub(super) structured_capable: bool,
     /// The profile's custom-agent maps, which decide whether a custom tool always
     /// runs in Yolo mode in the chosen view.
@@ -497,19 +480,24 @@ enum ProjectOverridesLookup {
 
 const OVERRIDES_UNRESOLVED_ERROR: &str = "Could not load this project's settings, so its sandbox and worktree defaults are unknown. Re-enter the path to retry.";
 
-/// The view the TUI dialog opens on, where `acp.structured_view = auto` means
-/// terminal view.
-fn starts_structured_in_tui(config: &crate::session::Config, tool: &str) -> bool {
-    use crate::session::config::AutoView;
-    config.acp.starts_structured_for(tool, AutoView::Terminal)
-}
-
 /// Whether `tool` can back a structured-view (ACP) session, judged against
 /// the resolved config.
 fn compute_structured_capable(tool: &str, config: &crate::session::Config) -> bool {
     // Shared with `session_switch_view_target`.
     config.acp.structured_view.is_offered()
         && crate::session::builder::structured::tool_acp_capable(tool, config)
+}
+
+/// Whether `tool` can only run as a worker: it has an ACP adapter, and no
+/// terminal command the TUI can launch in a pane.
+fn tool_is_worker_only(
+    tool: &str,
+    command_override: &str,
+    config: &crate::session::Config,
+) -> bool {
+    crate::session::builder::structured::tool_acp_capable(tool, config)
+        && command_override.trim().is_empty()
+        && config.session.launch_command_for(tool).trim().is_empty()
 }
 
 /// Build label/value pairs for non-default inherited sandbox settings.
@@ -585,7 +573,6 @@ pub(super) struct FieldIndices {
     pub issue_text: usize,
     pub more: usize,
     pub profile: usize,
-    pub structured: usize,
     pub yolo: usize,
     pub mcp_access: usize,
     pub worktree: usize,
@@ -609,7 +596,6 @@ impl FieldIndices {
             (before.issue_text, self.issue_text),
             (before.more, self.more),
             (before.profile, self.profile),
-            (before.structured, self.structured),
             (before.yolo, self.yolo),
             (before.mcp_access, self.mcp_access),
             (before.worktree, self.worktree),
@@ -705,7 +691,6 @@ impl NewSessionDialog {
             .unwrap_or_default();
         let command_override_value = config.session.resolve_tool_command(selected_tool);
         let structured_capable = compute_structured_capable(selected_tool, &config);
-        let structured_default = starts_structured_in_tui(&config, selected_tool);
 
         let (extra_env, inherited_settings) = if sandbox_enabled {
             let inherited = build_inherited_settings(&config.sandbox);
@@ -782,9 +767,6 @@ impl NewSessionDialog {
             yolo_choice: None,
             mcp_access: aoe_daemon_client::McpAccess::Inherit,
             issue_text_enabled: false,
-            structured_enabled: structured_capable && structured_default,
-            structured_default,
-            structured_choice: None,
             structured_capable,
             agent_acp_cmd: config.session.agent_acp_cmd.clone(),
             agent_detect_as: config.session.agent_detect_as.clone(),
@@ -835,7 +817,6 @@ impl NewSessionDialog {
             dialog.set_sandbox_enabled(false);
             dialog.worktree_enabled = false;
         }
-        dialog.apply_structured_default();
         dialog
     }
 
@@ -875,16 +856,7 @@ impl NewSessionDialog {
     }
 
     /// Applies a preset's rows, each only as far as this form allows. Call after `set_tool`.
-    pub fn set_preset(
-        &mut self,
-        structured: Option<bool>,
-        worktree: bool,
-        sandbox: bool,
-        yolo: bool,
-    ) {
-        if let Some(structured) = structured.filter(|_| self.structured_capable) {
-            self.set_structured(structured);
-        }
+    pub fn set_preset(&mut self, worktree: bool, sandbox: bool, yolo: bool) {
         if !self.selected_tool_host_only() {
             self.worktree_enabled = worktree;
             if sandbox && self.docker_available {
@@ -920,7 +892,6 @@ impl NewSessionDialog {
             self.set_sandbox_enabled(false);
             self.seed_defaults_for_path();
         }
-        self.apply_structured_default();
     }
 
     /// Call after [`Self::set_fork_from`] for a sandboxed source of a Structured view fork.
@@ -992,10 +963,10 @@ impl NewSessionDialog {
         self.yolo_mode = self.yolo_choice.unwrap_or(self.yolo_mode_default) || self.yolo_locked();
     }
 
-    /// The agent always runs in Yolo mode in the chosen view.
+    /// The agent always runs in Yolo mode in the view this create opens.
     fn yolo_locked(&self) -> bool {
         self.selected_tool_always_yolo()
-            && (self.structured_enabled || self.selected_declared_agent().is_none())
+            && (self.structured_fork() || self.selected_declared_agent().is_none())
     }
 
     fn effective_yolo(&self) -> bool {
@@ -1018,34 +989,17 @@ impl NewSessionDialog {
         self.yolo_choice = Some(self.yolo_mode);
     }
 
-    /// The Yolo choice resets only when the view moves the session onto or off an
-    /// always-Yolo agent.
-    fn set_structured(&mut self, enabled: bool) {
-        if !enabled && self.structured_fork() {
-            return;
-        }
-        let was_locked = self.selected_tool_always_yolo();
-        self.structured_enabled = enabled;
-        self.structured_choice = Some(enabled);
-        if self.selected_tool_always_yolo() != was_locked {
-            self.reset_yolo();
-        }
-    }
-
-    /// Carry a session's agent, view and sandbox, each only as far as this form allows.
+    /// Carry a session's agent and sandbox, each only as far as this form allows.
     /// Yolo stays a choice made for each new session.
     pub fn inherit_session(&mut self, source: &crate::session::Instance) {
         if !self.available_tools.contains(&source.tool) {
             return;
         }
         self.set_tool(&source.tool);
-        self.inherit_modes(source.is_structured(), source.is_sandboxed());
+        self.inherit_modes(source.is_sandboxed());
     }
 
-    fn inherit_modes(&mut self, structured: bool, sandboxed: bool) {
-        if self.structured_capable {
-            self.set_structured(structured);
-        }
+    fn inherit_modes(&mut self, sandboxed: bool) {
         if sandboxed && self.docker_available && !self.selected_tool_host_only() {
             self.set_sandbox_enabled(true);
             self.sandbox_dirty = true;
@@ -1096,12 +1050,6 @@ impl NewSessionDialog {
         self.yolo_mode
     }
 
-    /// The view the session would be created in.
-    #[cfg(test)]
-    pub fn structured_value(&self) -> bool {
-        self.structured_enabled && self.structured_capable
-    }
-
     #[cfg(test)]
     pub fn profile_value(&self) -> &str {
         self.selected_profile()
@@ -1112,33 +1060,12 @@ impl NewSessionDialog {
         self.fork_seed.as_ref()
     }
 
-    /// Re-seed the Structured toggle after the selected tool changes: an
-    /// incapable tool forces it off, and a capable one restores the user's
-    /// choice or else the configured default.
-    fn apply_structured_default(&mut self) {
-        self.structured_enabled = self.structured_capable
-            && (self.structured_fork()
-                || self.structured_choice.unwrap_or(self.structured_default));
-    }
-
-    /// The test constructors skip config resolution, so capability is opted
-    /// into per test.
-    #[cfg(test)]
-    pub(super) fn set_structured_capable(&mut self, capable: bool) {
-        self.structured_capable = capable;
-        if !capable {
-            self.structured_enabled = false;
-        }
-    }
-
     /// Whether a typed prompt would go unsent: the Daemon types a first prompt only
     /// into a terminal agent that launches its own program, never a custom command,
     /// a shell or an override.
     pub(super) fn prompt_undeliverable(&self) -> bool {
         let issue_blank = self.sent_issue_text().is_none_or(|t| t.trim().is_empty());
-        if (self.structured_enabled && self.structured_capable)
-            || (self.prompt.value().trim().is_empty() && issue_blank)
-        {
+        if self.structured_fork() || (self.prompt.value().trim().is_empty() && issue_blank) {
             return false;
         }
         // The dialog's config for its profile and path, not the probe's: no disk read per frame.
@@ -1328,7 +1255,6 @@ impl NewSessionDialog {
         self.agent_command_override = config.session.agent_command_override.clone();
         self.structured_capable =
             !self.terminal_fork() && compute_structured_capable(self.selected_tool(), config);
-        self.apply_structured_default();
         if self.selected_tool_always_yolo() != was_locked {
             self.reset_yolo();
         }
@@ -1353,7 +1279,7 @@ impl NewSessionDialog {
     }
 
     fn selected_tool_always_yolo(&self) -> bool {
-        let view = if self.structured_enabled {
+        let view = if self.structured_fork() {
             crate::session::View::Structured
         } else {
             crate::session::View::Terminal
@@ -1402,8 +1328,8 @@ impl NewSessionDialog {
     }
 
     /// Which main-form row each field occupies. The layout is dynamic: folded More options
-    /// hides every row after it, a lone profile or tool hides its cycler, a host-only agent
-    /// drops the sandbox and worktree rows, and a non-ACP tool drops the structured toggle.
+    /// hides every row after it, a lone profile or tool hides its cycler, and a host-only
+    /// agent drops the sandbox and worktree rows.
     /// Hidden fields get [`FieldIndices::ABSENT`], which no focus index can
     /// equal, so callers compare without special-casing.
     pub(super) fn field_indices(&self) -> FieldIndices {
@@ -1426,7 +1352,6 @@ impl NewSessionDialog {
             title: take(true),
             issue_text: take(self.has_issue_text()),
             more: take(true),
-            structured: take(open && self.structured_capable),
             yolo: take(open && !self.selected_tool_always_yolo()),
             mcp_access: take(open),
             worktree: take(open && !is_host_only),
@@ -1458,19 +1383,12 @@ impl NewSessionDialog {
         )
     }
 
-    /// What the folded rows would launch with that a glance at the form would miss: the view
-    /// when it differs from the configured one, and every option that is on or filled in.
+    /// What the folded rows would launch with that a glance at the form would miss: every
+    /// option that is on or filled in.
     pub(super) fn folded_summary(&self) -> String {
         let group = self.group.value().trim();
-        let view = (self.structured_capable && self.structured_enabled != self.structured_default)
-            .then_some(if self.structured_enabled {
-                "structured view"
-            } else {
-                "terminal view"
-            });
         let host_only = self.selected_tool_host_only();
         [
-            view.map(str::to_string),
             self.effective_yolo().then(|| "yolo on".to_string()),
             (self.worktree_enabled && !self.scratch && !host_only)
                 .then(|| "worktree on".to_string()),
@@ -1496,15 +1414,6 @@ impl NewSessionDialog {
         };
         if let Err(e) = update_app_state(|state| state.new_session_more_options = Some(open)) {
             tracing::warn!(target: "tui.dialog", "Failed to save New Session choices: {e}");
-        }
-    }
-
-    /// Unfolds More options to show the row an error blames, without changing the remembered fold.
-    fn reveal(&mut self, field: impl Fn(&FieldIndices) -> usize) {
-        self.more_options = true;
-        let index = field(&self.field_indices());
-        if index != FieldIndices::ABSENT {
-            self.focused_field = index;
         }
     }
 
@@ -1603,9 +1512,6 @@ impl NewSessionDialog {
         self.command_override = Input::new(config.session.resolve_tool_command(&selected_tool));
         self.structured_capable =
             !self.terminal_fork() && compute_structured_capable(&selected_tool, &config);
-        // Each Agent can carry its own default view, so switch tools switches it.
-        self.structured_default = starts_structured_in_tui(&config, &selected_tool);
-        self.apply_structured_default();
         self.tool_config_mode = false;
         self.tool_config_focused_field = 0;
 
@@ -1682,9 +1588,6 @@ impl NewSessionDialog {
             yolo_choice: None,
             mcp_access: aoe_daemon_client::McpAccess::Inherit,
             issue_text_enabled: false,
-            structured_enabled: false,
-            structured_default: false,
-            structured_choice: None,
             structured_capable: false,
             agent_acp_cmd: config.session.agent_acp_cmd.clone(),
             agent_detect_as: config.session.agent_detect_as.clone(),
@@ -1787,9 +1690,6 @@ impl NewSessionDialog {
             yolo_choice: None,
             mcp_access: aoe_daemon_client::McpAccess::Inherit,
             issue_text_enabled: false,
-            structured_enabled: false,
-            structured_default: false,
-            structured_choice: None,
             structured_capable: false,
             agent_acp_cmd: Default::default(),
             agent_detect_as: Default::default(),
@@ -2020,8 +1920,6 @@ impl NewSessionDialog {
             }
         } else if self.focused_field == fields.tool {
             self.pick_tool((self.tool_index + 1) % self.available_tools.len());
-        } else if self.focused_field == fields.structured {
-            self.set_structured(!self.structured_enabled);
         } else if self.focused_field == fields.yolo {
             self.toggle_yolo();
         } else if self.focused_field == fields.issue_text {
@@ -2363,12 +2261,6 @@ impl NewSessionDialog {
                 if self.focused_field == fields.mcp_access =>
             {
                 self.step_mcp_access(key.code != KeyCode::Left);
-                DialogResult::Continue
-            }
-            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
-                if self.focused_field == fields.structured =>
-            {
-                self.set_structured(!self.structured_enabled);
                 DialogResult::Continue
             }
             _ => {
@@ -2927,12 +2819,10 @@ impl NewSessionDialog {
         self.command_override = Input::new(config.session.resolve_tool_command(&tool));
         self.structured_capable =
             !self.terminal_fork() && compute_structured_capable(&tool, &config);
-        self.structured_default = starts_structured_in_tui(&config, &tool);
         self.agent_acp_cmd = config.session.agent_acp_cmd.clone();
         self.agent_detect_as = config.session.agent_detect_as.clone();
         self.custom_agents = config.session.custom_agents.clone();
         self.agent_command_override = config.session.agent_command_override.clone();
-        self.apply_structured_default();
     }
 
     /// The main-form text row under focus, if focus is on one.
@@ -3000,10 +2890,10 @@ impl NewSessionDialog {
         super::paste_into_input(target, text);
     }
 
-    /// Check the structured-view choice still holds (adapter installed, tool
-    /// capable), surfacing a refusal inline. Runs before any worktree, scratch
-    /// or container work, so a refusal cannot orphan resources.
-    fn validate_structured(&mut self) -> bool {
+    /// Check the create can run in the terminal app: a structured fork still needs its
+    /// adapter, and a tool that only runs in Structured view is refused. Runs before any
+    /// worktree, scratch or container work, so a refusal cannot orphan resources.
+    fn validate_create(&mut self) -> bool {
         if self.structured_fork() && !self.structured_capable {
             self.error_message = Some(format!(
                 "This fork continues a structured view conversation, but '{}' cannot run in the structured view here.",
@@ -3011,11 +2901,20 @@ impl NewSessionDialog {
             ));
             return false;
         }
-        if !(self.structured_enabled && self.structured_capable) {
-            return true;
-        }
         let profile = self.selected_profile().to_string();
         let config = self.resolve_config_for_path(&profile);
+        if !self.structured_fork()
+            && tool_is_worker_only(self.selected_tool(), self.command_override.value(), &config)
+        {
+            self.error_message = Some(format!(
+                "{} can only run in Structured view. Create this session in the Web dashboard.",
+                self.selected_tool()
+            ));
+            return false;
+        }
+        if !self.structured_fork() {
+            return true;
+        }
         let path = path_input::expand_tilde(self.path.value().trim());
         let choice = crate::session::builder::structured::StructuredChoice {
             tool: self.selected_tool(),
@@ -3040,7 +2939,6 @@ impl NewSessionDialog {
             crate::session::builder::structured::validate_structured_choice(&choice, &config)
         {
             self.error_message = Some(e.to_string());
-            self.reveal(|fields| fields.structured);
             return false;
         }
         true
@@ -3103,7 +3001,6 @@ impl NewSessionDialog {
             command_override: self.command_override.value().trim().to_string(),
             scratch: self.scratch,
             fork_seed: self.fork_seed.clone(),
-            structured: self.structured_enabled && self.structured_capable,
             initial_prompt: (!self.prompt.value().trim().is_empty())
                 .then(|| self.prompt.value().to_string()),
             issue_text: self.sent_issue_text().map(str::to_owned),
@@ -3124,7 +3021,7 @@ impl NewSessionDialog {
                 return DialogResult::Continue;
             }
         }
-        if !self.validate_structured() || self.submission_blocked_by_unresolved_overrides() {
+        if !self.validate_create() || self.submission_blocked_by_unresolved_overrides() {
             return DialogResult::Continue;
         }
         self.build_submit_result()
@@ -3142,7 +3039,7 @@ impl NewSessionDialog {
     }
 
     fn try_create_dir_and_submit(&mut self) -> DialogResult<NewSessionData> {
-        if !self.validate_structured() || self.submission_blocked_by_unresolved_overrides() {
+        if !self.validate_create() || self.submission_blocked_by_unresolved_overrides() {
             return DialogResult::Continue;
         }
         let path_str = self.path.value().trim().to_string();

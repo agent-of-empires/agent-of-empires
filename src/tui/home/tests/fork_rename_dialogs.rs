@@ -146,10 +146,6 @@ fn fork_from_selection_keeps_a_custom_structured_parent_structured_under_a_termi
             source_store: None,
         })
     );
-    assert!(
-        dialog.structured_value(),
-        "the fork opens structured whatever the default view"
-    );
     assert_eq!(
         dialog.profile_value(),
         parent_profile,

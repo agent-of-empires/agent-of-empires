@@ -259,7 +259,6 @@ impl NewSessionDialog {
         for (field, height) in [
             (fields.issue_text, 1),
             (fields.more, 1),
-            (fields.structured, 1),
             (fields.yolo, 1),
             (fields.mcp_access, 1),
             (fields.worktree, 1),
@@ -448,23 +447,6 @@ impl NewSessionDialog {
 
         let line = self.more_options_line(self.focused_field == fields.more, theme);
         ci = self.push_row(frame, &chunks, ci, fields.more, line);
-
-        if fields.structured != super::FieldIndices::ABSENT {
-            let mut line = checkbox_line(
-                "Structured:",
-                self.structured_enabled,
-                " Structured view instead of terminal",
-                self.focused_field == fields.structured,
-                theme,
-            );
-            if self.structured_enabled {
-                line.push_span(Span::styled(
-                    "  (runs under aoe serve)",
-                    Style::default().fg(theme.dimmed),
-                ));
-            }
-            ci = self.push_row(frame, &chunks, ci, fields.structured, line);
-        }
 
         if fields.yolo != super::FieldIndices::ABSENT {
             let line = checkbox_line(
