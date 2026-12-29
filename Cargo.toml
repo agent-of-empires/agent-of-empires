@@ -17,6 +17,8 @@ license = "MIT AND Apache-2.0"
 repository = "https://github.com/agent-of-empires/agent-of-empires"
 keywords = ["tmux", "tui", "ai", "claude", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
+# release-plz bumps the version for every packaged file; the phone app is not part of a release.
+exclude = ["/mobile/"]
 
 [dependencies]
 # Everything in `src/` except `server`, `tui`, `cli` and the binary (docs/adr/0007).

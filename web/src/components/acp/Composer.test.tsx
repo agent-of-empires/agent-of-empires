@@ -932,6 +932,24 @@ describe("draft persistence", () => {
     expect(stored("sess-refused")).toBe("hello");
   });
 
+  it("asks before unload only while the draft cannot be stored", async () => {
+    const { textarea } = await mountSession("sess-full");
+    fireEvent.change(textarea(), { target: { value: "unsaved words" } });
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    });
+    onTestFinished(() => full.mockRestore());
+    const leave = () => {
+      const event = new Event("beforeunload", { cancelable: true });
+      act(() => void window.dispatchEvent(event));
+      return event.defaultPrevented;
+    };
+    expect(leave()).toBe(true);
+    full.mockRestore();
+    expect(leave()).toBe(false);
+    expect(stored("sess-full")).toBe("unsaved words");
+  });
+
   it("flushes a pending write on unmount", async () => {
     const { textarea, unmount } = await mountSession("sess-a");
     fireEvent.change(textarea(), { target: { value: "typed then switched" } });

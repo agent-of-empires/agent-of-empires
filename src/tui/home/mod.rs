@@ -784,6 +784,7 @@ pub struct HomeView {
         crossterm::event::KeyModifiers,
     )>,
     pub(super) tool_picker_dialog: Option<super::dialogs::ToolPickerDialog>,
+    pub(super) plugin_link_picker_dialog: Option<super::dialogs::PluginLinkPickerDialog>,
 
     pub(super) file_watch: std::sync::Arc<crate::file_watch::FileWatchService>,
     pub(super) disk_watch: DiskWatchState,
