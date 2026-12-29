@@ -342,9 +342,9 @@ pub(super) struct BackgroundJobs(Mutex<HashSet<String>>);
 impl BackgroundJobs {
     pub(super) fn observe(&self, update: &SessionUpdate) {
         match update {
-            // The agent accounts for a turn only once its jobs are done, and an end that fell
-            // between turns was never sent.
-            SessionUpdate::UsageUpdate(u) if u.cost.is_some() => self.clear(),
+            // omp sends usage only once a run has ended, which a running job forbids, and a
+            // job's end that fell between turns was never sent. A free model reports no cost.
+            SessionUpdate::UsageUpdate(_) => self.clear(),
             SessionUpdate::ToolCallUpdate(u) => {
                 let Some(state) = u
                     .fields

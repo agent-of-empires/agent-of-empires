@@ -680,7 +680,8 @@ impl Shared {
         if lifecycle.is_some() || wakeup.is_some() {
             self.first_event_after_attach.store(true, Ordering::Relaxed);
         }
-        if self.profile.reports_background_jobs && !suppressing {
+        // An imported history replays `running` calls without the ends of their jobs.
+        if self.profile.reports_background_jobs && !suppressing && !self.aoe.is_loading_history() {
             self.background_jobs.observe(&notification.update);
         }
         let prompt_active = self.prompt_in_flight.load(Ordering::Acquire);

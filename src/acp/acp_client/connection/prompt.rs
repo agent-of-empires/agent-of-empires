@@ -427,10 +427,6 @@ impl Session {
         if let Ok(response) = &res {
             turn.flags.prompt_cancelled = matches!(response.stop_reason, StopReason::Cancelled);
             turn.flags.agent_stop_reason = Some(response.stop_reason);
-            // No job holds a run that ended. A free model reports no cost to say so.
-            if response.stop_reason == StopReason::EndTurn {
-                self.shared.background_jobs.clear();
-            }
         }
         if let Some(info) = self
             .shared

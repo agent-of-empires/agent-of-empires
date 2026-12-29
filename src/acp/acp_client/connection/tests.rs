@@ -2078,20 +2078,16 @@ async fn a_running_background_job_holds_later_turns_until_it_ends() {
         )
     };
     let chunk = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-job","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"waiting"}}}}"#;
-    async fn stopped(events: &mut mpsc::Receiver<Event>) -> String {
-        loop {
-            if let Some(Event::Stopped { reason, .. }) = events.recv().await {
-                return reason;
-            }
-        }
+    let usage = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-job","update":{"sessionUpdate":"usage_update","used":1,"size":2}}}"#;
+    async fn stopped(events: &mut mpsc::Receiver<Event>) {
+        while !matches!(events.recv().await, Some(Event::Stopped { .. })) {}
     }
     let prompt = || {
-        ClientCmd::Prompt(PromptInput::from(vec![ContentBlock::Text(
-            TextContent::new("hi"),
-        )]))
+        let text = ContentBlock::Text(TextContent::new("hi"));
+        ClientCmd::Prompt(PromptInput::from(vec![text]))
     };
-    // How the first turn ends, and whether its job then holds the second.
-    for (first_stop, holds) in [("cancelled", true), ("end_turn", false)] {
+    // A local command also ends its turn with `end_turn`; only a run's end reports usage.
+    for (first_turn_usage, holds) in [(None, true), (Some(usage), false)] {
         let running = job("running");
         let prompts = AtomicBool::new(false);
         let (ready, mut fake) = spawn_fake_connection_for(
@@ -2110,9 +2106,12 @@ async fn a_running_background_job_holds_later_turns_until_it_ends() {
                     return vec![chunk.to_string()];
                 }
                 let reply = format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"{first_stop}"}}}}"#
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#
                 );
-                vec![running.clone(), reply]
+                let mut lines = vec![running.clone()];
+                lines.extend(first_turn_usage.map(str::to_string));
+                lines.push(reply);
+                lines
             },
         )
         .await;
@@ -2123,10 +2122,13 @@ async fn a_running_background_job_holds_later_turns_until_it_ends() {
 
         let wait = Duration::from_secs(20 * 60);
         let early = tokio::time::timeout(wait, stopped(&mut fake.event_rx)).await;
-        assert_eq!(early.is_err(), holds, "{first_stop}: {early:?}");
+        assert_eq!(early.is_err(), holds, "usage: {first_turn_usage:?}");
         if holds {
             write_line(&fake.agent_write, &job("completed")).await;
-            assert_eq!(stopped(&mut fake.event_rx).await, "prompt_orphaned");
+            // Well under the floor, so only the job's end can stop the turn in time.
+            tokio::time::timeout(Duration::from_secs(10 * 60), stopped(&mut fake.event_rx))
+                .await
+                .expect("the finished job no longer holds the turn");
         }
         fake.connection.abort();
         fake.agent.abort();
