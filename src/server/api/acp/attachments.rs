@@ -56,16 +56,6 @@ pub(crate) fn save_attachments(
     instance: &Instance,
     files: &[AttachmentBlob],
 ) -> anyhow::Result<SavedFiles> {
-    save_and_read(instance, files, |container, path| {
-        read_in_sandbox(instance, container, path)
-    })
-}
-
-fn save_and_read(
-    instance: &Instance,
-    files: &[AttachmentBlob],
-    read: impl Fn(&str, &str) -> anyhow::Result<Vec<u8>>,
-) -> anyhow::Result<SavedFiles> {
     let project = Path::new(&instance.project_path);
     let worktree = AnchoredDir::open_traversal(&project.canonicalize()?)?;
     if !instance.is_sandboxed() {
@@ -80,7 +70,7 @@ fn save_and_read(
     // It can have another folder there, or an agent user who may not open the files.
     for (id, _, path) in saved.places() {
         let path = path.display().to_string();
-        let seen = read(container, &path)?;
+        let seen = read_in_sandbox(instance, container, &path)?;
         let same = files.iter().any(|file| file.id == id && file.data == seen);
         anyhow::ensure!(same, "the Sandbox has something else at {path}");
     }
@@ -236,6 +226,7 @@ mod tests {
     /// A container keeps the folder it was made with, and its user may not open the daemon's files.
     #[test]
     fn a_sandboxed_agent_gets_a_path_it_can_read() {
+        use crate::session::test_support::fake_sandbox_pin;
         let (repo, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let mut instance = Instance::new("s", repo.path().to_str().unwrap());
         let sandbox = serde_json::json!({
@@ -247,13 +238,17 @@ mod tests {
         files[1].id = "second".into();
         files[0].data = b"ab".to_vec();
         files[1].data = b"c".to_vec();
+        let bin = tempfile::tempdir().unwrap();
+        let (pin, _) = fake_sandbox_pin(bin.path(), "box", 0, "");
+        let runtime = pin.runtime.program.clone();
+        instance.sandbox_pin = Some(pin);
         let save = |mounted: &Path| {
-            let read = |container: &str, path: &str| {
-                assert_eq!(container, "box");
-                let inside = path.strip_prefix("/workspace/repo/").unwrap();
-                Ok(std::fs::read(mounted.join(inside))?)
-            };
-            let saved = save_and_read(&instance, &files, read).ok()?;
+            let mounted = mounted.display();
+            let script = format!(
+                "#!/bin/sh\n[ \"$1 $2 $3\" = 'exec box cat' ] && cat \"{mounted}/${{4#/*/*/}}\""
+            );
+            std::fs::write(&runtime, script).unwrap();
+            let saved = save_attachments(&instance, &files).ok()?;
             let path = saved.places().find(|(id, ..)| *id == "second");
             path.map(|(_, _, path)| path)
         };
