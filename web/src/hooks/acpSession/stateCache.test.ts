@@ -379,6 +379,7 @@ describe("pending queued rows", () => {
       cacheSet(id, withRows(row("a", { text: "deploy" })));
       leaveRoom(0);
       cacheSet(id, withRows(edited));
+      cacheSet(id, { ...withRows(edited), lastSeq: 2 });
       vi.restoreAllMocks();
       expect(pendingKeys(id)).toEqual([]);
     };

@@ -336,7 +336,7 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
       if (stored === null ? isDurable(sessionId, row) : stored !== undefined && !hasStored(key)) continue;
       // A row sent and then queued again under its id is unfinished again.
       if (stored === undefined) window.localStorage.removeItem(donePrefix(sessionId) + row.id);
-      if (writePendingRow(sessionId, row) || stored === undefined) continue;
+      if (writePendingRow(sessionId, row) || stored === undefined || stored === null) continue;
       // Rather no copy of an edited row than its old text, which a reload would send. The next sync tries again.
       // Another tab's newer text stays, and only a further edit here replaces it.
       const outdated = parseEntry<PendingEntry>(window.localStorage.getItem(key))?.row?.text === stored;
