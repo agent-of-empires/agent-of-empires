@@ -1334,6 +1334,55 @@ fn a_worker_only_tool_is_refused_and_points_to_the_web_dashboard() {
     assert!(message.contains("Web dashboard"), "{message}");
 }
 
+/// Project overrides that resolve on submit can reseed the tool to a worker-only one. The
+/// refusal must run after that, on the tool that would actually be sent.
+#[test]
+#[serial_test::serial]
+fn a_worker_only_tool_reseeded_from_project_overrides_is_refused() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    crate::session::config::update_config(|config| {
+        config
+            .session
+            .agent_acp_cmd
+            .insert("worker-only".into(), "worker-only-acp".into());
+    })
+    .unwrap();
+    let repo = temp_home.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    crate::session::projects::add(
+        "default",
+        crate::session::ProjectScope::Global,
+        crate::session::Project::new(
+            "demo",
+            repo.to_string_lossy(),
+            crate::session::ProjectScope::Global,
+        )
+        .with_overrides(crate::session::ProjectOverrides {
+            default_tool: Some("worker-only".into()),
+            ..Default::default()
+        }),
+        false,
+    )
+    .expect("register project");
+
+    let mut dialog =
+        NewSessionDialog::new_with_tools(vec!["claude", "worker-only"], TEST_PATH.to_string());
+    dialog.path = Input::new(repo.to_string_lossy().to_string());
+    dialog.overrides_unresolved = true;
+    dialog.overrides_resolved_for = None;
+    focus(&mut dialog, |f| f.title);
+    assert_eq!(dialog.selected_tool(), "claude");
+
+    assert!(matches!(
+        dialog.handle_key(key(KeyCode::Enter)),
+        DialogResult::Continue
+    ));
+    assert_eq!(dialog.selected_tool(), "worker-only");
+    let message = dialog.error_message.as_deref().unwrap_or_default();
+    assert!(message.contains("Web dashboard"), "{message}");
+}
+
 #[test]
 fn only_a_title_the_user_typed_is_marked_typed() {
     let mut dialog = single_tool_dialog();

@@ -3021,7 +3021,7 @@ impl NewSessionDialog {
                 return DialogResult::Continue;
             }
         }
-        if !self.validate_create() || self.submission_blocked_by_unresolved_overrides() {
+        if self.submission_blocked_by_unresolved_overrides() || !self.validate_create() {
             return DialogResult::Continue;
         }
         self.build_submit_result()
@@ -3039,7 +3039,7 @@ impl NewSessionDialog {
     }
 
     fn try_create_dir_and_submit(&mut self) -> DialogResult<NewSessionData> {
-        if !self.validate_create() || self.submission_blocked_by_unresolved_overrides() {
+        if self.submission_blocked_by_unresolved_overrides() || !self.validate_create() {
             return DialogResult::Continue;
         }
         let path_str = self.path.value().trim().to_string();
