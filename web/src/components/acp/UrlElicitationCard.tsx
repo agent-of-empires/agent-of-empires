@@ -6,6 +6,7 @@ import { flushSync } from "react-dom";
 import { ExternalLink } from "lucide-react";
 import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
 import { OFFLINE_TITLE, useServerDown } from "../../lib/connectionState";
+import { openWebTab } from "../../lib/openInNewTab";
 import { useRequestState, type RequestPhase } from "./requestState";
 import {
   PROMPT_CARD,
@@ -66,13 +67,10 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
       // Synchronous from the click so popup blockers allow it. Only the first click launches;
       // a retry after a failed POST must not open another tab.
       if (!opened) {
-        // No feature string: `noopener` makes window.open return null even on success.
-        const w = window.open(url.href, "_blank");
-        if (!w) {
+        if (!openWebTab(url.href)) {
           setBlocked(true);
           return;
         }
-        w.opener = null;
         setOpened(true);
       }
       void run({ action: "open" }, e.currentTarget);

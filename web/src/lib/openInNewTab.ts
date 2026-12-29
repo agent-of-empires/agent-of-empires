@@ -1,3 +1,14 @@
+import { isNativeApp } from "./platform";
+
+/** Opens the web address `url` in a new tab cut off from the dashboard. False when the browser blocked the tab. */
+export function openWebTab(url: string): boolean {
+  // Not `noopener`: with it window.open returns null even when the tab opens, hiding a blocked tab.
+  const tab = window.open(url, "_blank");
+  if (tab) tab.opener = null;
+  // The phone app has no tabs: it hands a web address to the phone's browser, ignores other schemes, and returns null for both.
+  return !!tab || (isNativeApp() && /^https?:/i.test(url));
+}
+
 /** `status` is the HTTP status of a refused fetch; it is absent for a network error. */
 export type OpenResult = { ok: true } | { ok: false; status?: number };
 
@@ -17,7 +28,8 @@ export async function openInNewTab(url: string, downloadName?: string, forceDown
     const blob = await r.blob();
     const objectUrl = URL.createObjectURL(blob);
     // A blob URL drops Content-Disposition, so save an attachment here under its own name instead of an anonymous blob.
-    if (forceDownload || r.headers.get("Content-Disposition")?.startsWith("attachment")) {
+    // The phone app, which has no tabs, saves every file.
+    if (forceDownload || isNativeApp() || r.headers.get("Content-Disposition")?.startsWith("attachment")) {
       tab?.close();
       const link = document.createElement("a");
       link.href = objectUrl;

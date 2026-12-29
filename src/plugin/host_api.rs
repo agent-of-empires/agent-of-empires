@@ -729,10 +729,9 @@ const CAPTURE_EXISTS_API_VERSION: u32 = 75;
 /// Presence promotes the row's reserved binding so the conversation can be forked and
 /// resumed as known. Absence, for an id no report has confirmed that the launch the row last
 /// ran minted, once that launch has ended, makes the next launch start that id fresh instead
-/// of resuming it. Both need the row's reserved
-/// binding (reserved, or published by the sidecar) and the `launch_id` it last ran, and neither
-/// applies while a start is in progress; a report that does not fit is refused with
-/// `applied = false` and a reason.
+/// of resuming it. Both need the row to hold that id under a binding of an execution and the
+/// `launch_id` it last ran, and neither applies while a start is in progress; a report that
+/// does not fit is refused with `applied = false` and a reason.
 fn session_capture_exists(
     state: &HostApiState,
     ctx: &PluginRpcContext,
@@ -803,18 +802,8 @@ fn session_capture_exists(
                 .as_ref()
                 .filter(|binding| binding.session_id == sid && binding.execution.is_some())
                 .map(|binding| &binding.provenance);
-            // A sidecar poll can publish the minted id as Observed before any conversation
-            // exists, so absence must also apply to that.
-            let accepted = match provenance {
-                Some(&ConversationProvenance::Preallocated | &ConversationProvenance::Observed) => {
-                    true
-                }
-                Some(&ConversationProvenance::Asserted | &ConversationProvenance::Imported) => {
-                    exists
-                }
-                Some(&ConversationProvenance::Unknown) | None => false,
-            };
-            if !accepted {
+            // Any provenance but Unknown: the minted-launch check below is what guards absence.
+            if matches!(provenance, Some(&ConversationProvenance::Unknown) | None) {
                 return Ok(Some("unbound"));
             }
             if super::agent_integration::active_launch(row) != Some(launch_id.as_str()) {
@@ -2946,8 +2935,10 @@ method = "{tool}.session_id"
         );
         assert_eq!(
             report(&state, &asserted, "launch-1", false).unwrap(),
-            json!({ "applied": false, "reason": "unbound" })
+            json!({ "applied": true }),
+            "asserted, minted again by this launch"
         );
+        assert!(row(&asserted).unwritten_pin.is_some());
         assert_eq!(
             report(&state, &unbound, "launch-1", false).unwrap(),
             json!({ "applied": false, "reason": "unbound" })

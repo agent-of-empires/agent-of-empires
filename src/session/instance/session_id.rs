@@ -253,10 +253,10 @@ impl Instance {
                     });
             // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
             // a container's store counts only when it is a host directory. The built-in reader also
-            // answers a plugin launch while no plugin is on record as the last one to launch the tool.
+            // answers a plugin launch unless the last launch ran under a plugin's capture.
             let recorded_by = if backend
                 == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
-                && self.launch_declaration.is_none()
+                && !self.plugin_captures_last_launch()
             {
                 crate::plugin::bundled_agents::definition(&self.tool)
                     .and_then(|agent| agent.session_support?.capture)
