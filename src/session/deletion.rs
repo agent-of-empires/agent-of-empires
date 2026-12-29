@@ -4369,8 +4369,6 @@ mod tests {
         let (request, files) = attach(&worktree);
         let files = files.map(|file| moved.join(file.strip_prefix(&worktree).unwrap()));
         test_git_in(&main_repo, &["worktree", "move", from, to]);
-        // What is at the old place now can't be read.
-        std::os::unix::fs::symlink(&worktree, &worktree).unwrap();
         // While AoE can't read where the worktree is, the files aren't gone.
         let admin = main_repo.join(".git/worktrees");
         let admin = admin.join(worktree.file_name().unwrap());
@@ -4385,6 +4383,8 @@ mod tests {
             set_mode(0o600);
             assert_eq!(errors.len(), 2);
         }
+        // What is at the old place now can't be read.
+        std::os::unix::fs::symlink(&worktree, &worktree).unwrap();
         assert!(files.iter().all(|file| file.exists()));
         purge(request);
         assert!(files.iter().all(|file| !file.exists()));
