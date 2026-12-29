@@ -673,6 +673,24 @@ impl DaemonClient {
         self.request_mutation(self.http.post(url), epoch).await
     }
 
+    pub async fn terminal_attach_target(
+        &self,
+        query: &TerminalAttachQuery,
+        epoch: &str,
+    ) -> Result<TerminalAttachTarget, DaemonClientError> {
+        let url = format!("{}/terminal-attach", self.sessions_url);
+        let response = self
+            .request_response(
+                self.http
+                    .get(url)
+                    .query(query)
+                    .header(RUNTIME_EPOCH_HEADER, epoch),
+            )
+            .await?;
+        validate_receipt_epoch(response.headers(), epoch)?;
+        decode_json(response).await
+    }
+
     /// Prepare the agent pane; apply the receipt snapshot before using its target.
     pub async fn ensure_agent(
         &self,

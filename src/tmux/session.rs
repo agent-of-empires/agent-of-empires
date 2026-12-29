@@ -901,6 +901,157 @@ impl Session {
         Ok(())
     }
 
+    fn native_attach_scope(
+        receipt: &crate::daemon::TerminalAttachTarget,
+    ) -> Result<(String, String)> {
+        let (target, scope) = Self::input_scope(&receipt.pane)?;
+        let pid = receipt
+            .pane
+            .identity
+            .pane_pid
+            .context("terminal pane process is unknown")?;
+        anyhow::ensure!(
+            crate::process::process_birth_is_live(pid, &receipt.pane_birth)?,
+            InputTargetChanged
+        );
+        let marker = crate::tmux::env::AOE_INSTANCE_ID_KEY;
+        let id = Self::tmux_format_literal(&receipt.id);
+        let foreground = Self::tmux_format_literal(&receipt.foreground_command);
+        Ok((
+            target,
+            format!(
+                "#{{&&:{scope},#{{&&:#{{==:#{{{marker}}},{id}}},#{{==:#{{pane_current_command}},{foreground}}}}}}}"
+            ),
+        ))
+    }
+
+    fn observe_attach_marker(receipt: &crate::daemon::TerminalAttachTarget) -> String {
+        format!(
+            "show-environment -h -t {} {}",
+            InputPane::word(&receipt.pane.identity.session_id),
+            crate::tmux::env::AOE_INSTANCE_ID_KEY,
+        )
+    }
+
+    pub fn verify_native_attach_target(
+        receipt: &crate::daemon::TerminalAttachTarget,
+    ) -> Result<()> {
+        let (target, condition) = Self::native_attach_scope(receipt)?;
+        let mut command = crate::tmux::tmux_query_command_for_socket(&receipt.pane.server.socket);
+        command.args([
+            "if-shell",
+            "-t",
+            &target,
+            "-F",
+            &condition,
+            &Self::observe_attach_marker(receipt),
+        ]);
+        let out = crate::tmux::TmuxCommandDeadline::new().run(&mut command)?;
+        anyhow::ensure!(
+            out.status.success()
+                && std::str::from_utf8(&out.stdout)?.trim_end()
+                    == format!("{}={}", crate::tmux::env::AOE_INSTANCE_ID_KEY, receipt.id),
+            InputTargetChanged
+        );
+        Ok(())
+    }
+
+    fn native_switch_client(socket: &str) -> Result<Option<(String, String)>> {
+        if !crate::tmux::utils::inside_tmux() {
+            return Ok(None);
+        }
+        let Some(current) = crate::tmux::current_session_for_current_pane()? else {
+            return Ok(None);
+        };
+        let mut command = crate::tmux::tmux_query_command_for_socket(socket);
+        command.args([
+            "list-clients",
+            "-t",
+            &format!("={}", current.name),
+            "-F",
+            "#{client_name}|#{client_pid}|#{client_session}|#{L:1}|#{client_flags}",
+        ]);
+        let out = crate::tmux::TmuxCommandDeadline::new().run(&mut command)?;
+        anyhow::ensure!(
+            out.status.success(),
+            "Could not verify the caller's tmux client."
+        );
+        let mut clients = std::str::from_utf8(&out.stdout)?.lines();
+        let Some(client) = clients.next() else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            clients.next().is_none(),
+            "More than one tmux client is attached here. Attach from outside tmux."
+        );
+        let mut fields = client.rsplitn(5, '|');
+        let (Some(flags), Some(proof), Some(session), Some(pid), Some(name)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            bail!("Could not verify the caller's tmux client.");
+        };
+        anyhow::ensure!(
+            !flags.split(',').any(|flag| flag == "active-pane"),
+            "This tmux client chooses its own active pane. Attach from outside tmux."
+        );
+        anyhow::ensure!(
+            !proof.is_empty() && proof.bytes().all(|byte| byte == b'1'),
+            "This tmux version cannot verify a client switch. Attach from outside tmux."
+        );
+        let name_literal = Self::tmux_format_literal(name);
+        let session = Self::tmux_format_literal(session);
+        let same = format!(
+            "#{{&&:#{{==:#{{client_name}},{name_literal}}},#{{&&:#{{==:#{{client_pid}},{pid}}},#{{==:#{{client_session}},{session}}}}}}}"
+        );
+        // switch-client selects the window's shared pane, not a client's private pane.
+        let shared_pane = "#{==:#{m:*active-pane*,#{client_flags}},0}";
+        Ok(Some((
+            InputPane::word(name),
+            format!("#{{==:#{{L:#{{?#{{&&:{same},{shared_pane}}},1,}}}},1}}"),
+        )))
+    }
+
+    pub fn attach_to_observed(receipt: &crate::daemon::TerminalAttachTarget) -> Result<()> {
+        use std::io::Write;
+
+        let socket = &receipt.pane.server.socket;
+        let mut command = super::tmux_client_command(Some(("-S", socket.as_ref())));
+        let caller = Self::native_switch_client(socket)?;
+        let (target, mut condition) = Self::native_attach_scope(receipt)?;
+        let verb = if let Some((client, guard)) = caller {
+            condition = format!("#{{&&:{condition},{guard}}}");
+            format!("switch-client -c {client}")
+        } else {
+            command.env_remove("TMUX").env_remove("TMUX_PANE");
+            "attach-session".into()
+        };
+        let target_word = InputPane::word(&target);
+        let effect = format!("{verb} -E -t {target_word}");
+        let refuse = "display-message -p aoe-attach-refused";
+        let output = command
+            .args(["if-shell", "-t", &target, "-F", &condition, &effect, refuse])
+            .stdin(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .context("Could not run tmux to attach.")?;
+        anyhow::ensure!(
+            !String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line == "aoe-attach-refused"),
+            InputTargetChanged
+        );
+        std::io::stdout().write_all(&output.stdout)?;
+        anyhow::ensure!(
+            output.status.success(),
+            "tmux could not attach to the selected pane."
+        );
+        Ok(())
+    }
+
     /// Collect diagnostic info after a failed attach attempt.
     fn diagnose_attach_failure(&self) -> String {
         let mut info = Vec::new();

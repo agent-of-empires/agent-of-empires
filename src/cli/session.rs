@@ -1524,34 +1524,72 @@ fn restart_terminal_refusal(error: DaemonClientError, id: &str) -> anyhow::Error
     }
 }
 
-fn supervise_attach_capture(
-    inst: &mut Instance,
-    attach: impl FnOnce(&Instance) -> Result<()>,
-) -> Result<()> {
-    inst.maybe_start_poller();
-    let result = attach(inst);
-    inst.stop_and_flush_poller();
-    result
-}
-
 async fn attach_session(profile: &str, args: SessionIdArgs) -> Result<()> {
-    let storage = Storage::open_unwatched(profile)?;
-    let (instances, _) = storage.load_with_groups()?;
-
-    let inst = super::resolve_session(&args.identifier, &instances)?;
-    bail_if_acp(inst, "attach")?;
-    let tmux_session = crate::tmux::Session::new(&inst.id, &inst.title)?;
-
-    if !tmux_session.exists() {
-        bail!(
-            "Session is not running. Start it first with: aoe session start {}",
-            args.identifier
+    if let Some(url) = std::env::var_os("AOE_DAEMON_URL") {
+        anyhow::ensure!(
+            url.to_str().is_some_and(|url| url.trim().is_empty()),
+            "Terminal attach requires the local Daemon. Unset AOE_DAEMON_URL and try again."
         );
     }
+    let endpoint = super::daemon_start::require_local_read_daemon().await?;
+    anyhow::ensure!(
+        endpoint.unix_path().is_some(),
+        "Terminal attach requires the local Unix socket."
+    );
+    let daemon = crate::acp::client::HttpClient::new(endpoint)?
+        .daemon_client()
+        .await?;
+    let info = daemon.runtime_info().await.map_err(refusal)?;
+    anyhow::ensure!(
+        info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.cli_terminal_attach,
+        "The Daemon does not support Terminal attach. Upgrade and restart the local Daemon."
+    );
+    let target = daemon
+        .terminal_attach_target(
+            &crate::daemon::TerminalAttachQuery {
+                identifier: args.identifier,
+                profile: profile.to_owned(),
+            },
+            &info.epoch,
+        )
+        .await
+        .map_err(attach_refusal)?;
+    anyhow::ensure!(
+        info.tmux_socket.as_deref() == Some(target.pane.server.socket.as_str()),
+        "The Daemon's tmux socket changed. Nothing was attached."
+    );
+    anyhow::ensure!(
+        profile.is_empty() || profile == target.profile,
+        "The selected session's profile changed. Nothing was attached."
+    );
+    verify_terminal_socket(info.tmux_socket.as_deref(), "attached")?;
+    crate::tmux::Session::attach_to_observed(&target).map_err(|error| {
+        if error.is::<crate::tmux::InputTargetChanged>() {
+            anyhow::anyhow!("The selected pane changed. Nothing was attached.")
+        } else {
+            error
+        }
+    })
+}
 
-    let mut working = inst.clone();
-    working.source_profile = profile.to_string();
-    supervise_attach_capture(&mut working, |_| tmux_session.attach())
+fn attach_refusal(error: DaemonClientError) -> anyhow::Error {
+    let message = match &error {
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::SessionNotRunning),
+            ..
+        } => "The session is not running. Start it with `aoe session start` before attaching.",
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::SurfaceUnavailable),
+            ..
+        } => "This is a Structured session. Use `aoe acp attach` instead.",
+        DaemonClientError::Status {
+            code: None, status, ..
+        } if *status == reqwest::StatusCode::BAD_REQUEST => {
+            "Could not select one Terminal session. Specify its full ID."
+        }
+        _ => return refusal(error),
+    };
+    anyhow::anyhow!(message)
 }
 
 const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -2413,65 +2451,6 @@ fn unknown_set_base_outcome(error: anyhow::Error) -> anyhow::Error {
     error.context(
         "Set-base outcome may be unknown; check the session before running the command again",
     )
-}
-
-#[cfg(test)]
-mod restart_args_tests {
-    use super::supervise_attach_capture;
-
-    #[test]
-    #[serial_test::serial]
-    fn attach_supervision_starts_before_attach_and_flushes_every_return() {
-        let (_guard, _base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
-        let home = tempfile::tempdir().unwrap();
-        let _home_guard = crate::session::test_support::isolate_app_dir_at(home.path());
-        let profile = "attach-capture-supervision";
-        let mut inst = crate::session::Instance::new("attach", "/tmp/attach");
-        inst.source_profile = profile.to_string();
-        inst.tool = "pi".to_string();
-        inst.agent_session_id = Some("d38740e4-bd1f-43d7-8727-485652e4678e".to_string());
-        inst.mark_pi_extension_launched_for_test();
-        let storage = crate::session::Storage::new_unwatched(profile).unwrap();
-        storage
-            .update(|instances, _| {
-                *instances = vec![inst.clone()];
-                Ok(())
-            })
-            .unwrap();
-
-        let first = "01a053b6-c470-78de-9d8f-bc00ef05332a";
-        supervise_attach_capture(&mut inst, |live| {
-            assert!(
-                live.capture_poller.is_running(),
-                "capture must be supervised before the blocking attach call"
-            );
-            crate::session::publish_host_pi_transcript(&live.id, first, home.path());
-            Ok(())
-        })
-        .unwrap();
-        assert!(inst.capture_poller.handle().is_none());
-        assert_eq!(
-            storage.load().unwrap()[0].agent_session_id.as_deref(),
-            Some(first)
-        );
-
-        let second = "01a053b6-c470-78de-9d8f-bc00ef05332b";
-        let result = supervise_attach_capture(&mut inst, |live| {
-            crate::session::publish_host_pi_transcript(&live.id, second, home.path());
-            Err(anyhow::anyhow!("fake attach failure"))
-        });
-
-        assert_eq!(result.unwrap_err().to_string(), "fake attach failure");
-        assert!(
-            inst.capture_poller.handle().is_none(),
-            "an immediate nested attach return must not orphan its poller"
-        );
-        assert_eq!(
-            storage.load().unwrap()[0].agent_session_id.as_deref(),
-            Some(second),
-            "the final /new identity must be durable even when attach returns an error"
-        );
-    }
 }
 
 #[cfg(test)]

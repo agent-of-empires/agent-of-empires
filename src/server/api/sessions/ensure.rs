@@ -280,6 +280,241 @@ pub async fn ensure_session(
     .await
 }
 
+/// Admit native input to a running agent without entering the launch path.
+pub async fn terminal_attach_target(
+    State(state): State<Arc<AppState>>,
+    principal: Option<axum::Extension<crate::server::principal::Principal>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<crate::daemon::TerminalAttachQuery>,
+) -> axum::response::Response {
+    use crate::daemon::{lookup_session, ApiErrorCode, SessionLookupError, RUNTIME_EPOCH_HEADER};
+    use crate::server::api::api_error_with_code_header as refuse;
+    use crate::server::principal::{authorize, Capability};
+
+    if let Some(response) = crate::server::api::cityhall_block(&state) {
+        return response;
+    }
+    if state.read_only {
+        return crate::server::api::read_only_response();
+    }
+    if !authorize(principal.as_deref(), Capability::NativeInteraction) {
+        return refuse(
+            ApiErrorCode::AccessPolicyDenied,
+            "Attach requires the local Daemon.",
+        );
+    }
+    let mut epochs = headers.get_all(RUNTIME_EPOCH_HEADER).iter();
+    if epochs.next().map(|value| value.as_bytes()) != Some(state.runtime.epoch().as_bytes())
+        || epochs.next().is_some()
+    {
+        return refuse(
+            ApiErrorCode::RuntimeEpochMismatch,
+            "Reconnect to the Daemon before attaching.",
+        );
+    }
+
+    if query.identifier.is_empty() {
+        return refuse(
+            ApiErrorCode::SessionNotFound,
+            "Specify a session ID or title.",
+        );
+    }
+
+    let namespace = state.profile_namespace.clone().read_owned().await;
+    let selected = {
+        let _publication = state.publication.read().await;
+        if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
+            return attach_target_unavailable();
+        }
+        let metadata = state.canonical_metadata.read().await;
+        let profile = if query.profile.is_empty() {
+            &metadata.default_profile
+        } else {
+            &query.profile
+        };
+        if !metadata.profiles.iter().any(|entry| &entry.name == profile) {
+            return refuse(
+                ApiErrorCode::ProfileNotFound,
+                "That profile does not exist on the Daemon.",
+            );
+        }
+        let rows = state.instances.read().await;
+        let scoped = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| &row.source_profile == profile);
+        match lookup_session(&query.identifier, scoped.clone()) {
+            Ok((_, row))
+                if !row.id.starts_with(&query.identifier)
+                    && scoped
+                        .filter(|(_, candidate)| {
+                            if row.title == query.identifier {
+                                candidate.title == query.identifier
+                            } else {
+                                candidate.project_path == query.identifier
+                            }
+                        })
+                        .nth(1)
+                        .is_some() =>
+            {
+                return ambiguous_attach_target();
+            }
+            Ok((_, row))
+                if rows
+                    .iter()
+                    .filter(|other| other.id == row.id)
+                    .nth(1)
+                    .is_some() =>
+            {
+                return refuse(
+                    ApiErrorCode::StaleTarget,
+                    "The same session ID appears in more than one profile. The Daemon could not verify which pane belongs to this session.",
+                );
+            }
+            Ok((_, row)) if row.is_structured() => {
+                return refuse(
+                    ApiErrorCode::SurfaceUnavailable,
+                    "A Structured session has no native pane to attach to.",
+                );
+            }
+            Ok((_, row)) => row.clone(),
+            Err(SessionLookupError::Ambiguous { .. }) => return ambiguous_attach_target(),
+            Err(_) => {
+                return refuse(
+                    ApiErrorCode::SessionNotFound,
+                    "No session matches in that profile.",
+                )
+            }
+        }
+    };
+    let lock = state.instance_lock(&selected.id).await.lock_owned().await;
+    let worker = state.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _guards = (namespace, lock);
+        observe_terminal_attach_target(worker, selected)
+    })
+    .await;
+    match result {
+        Ok(Ok(target)) => (
+            [
+                (RUNTIME_EPOCH_HEADER, state.runtime.epoch()),
+                ("cache-control", "no-store"),
+            ],
+            Json(target),
+        )
+            .into_response(),
+        Ok(Err(error)) if error.is::<crate::tmux::InputTargetChanged>() => refuse(
+            ApiErrorCode::StaleTarget,
+            "The selected pane changed. Attach again to select it anew.",
+        ),
+        Ok(Err(error)) => lifecycle_rejection(&state, &error).unwrap_or_else(|| {
+            tracing::warn!(target: "http.api.sessions", %error, "native attach admission failed");
+            attach_target_unavailable()
+        }),
+        Err(error) => {
+            tracing::warn!(target: "http.api.sessions", %error, "native attach admission task failed");
+            attach_target_unavailable()
+        }
+    }
+}
+
+fn ambiguous_attach_target() -> axum::response::Response {
+    api_error(
+        StatusCode::BAD_REQUEST,
+        "ambiguous_session",
+        "More than one session matches. Specify its full ID.",
+    )
+}
+
+fn attach_target_unavailable() -> axum::response::Response {
+    crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::MaintenanceUnavailable,
+        "The Daemon could not verify the pane. Check the session before attaching again.",
+    )
+}
+
+fn observe_terminal_attach_target(
+    state: Arc<AppState>,
+    selected: Instance,
+) -> anyhow::Result<crate::daemon::TerminalAttachTarget> {
+    use crate::session::SessionStore;
+
+    let store = crate::server::session_store::NativeSessionStore::open(
+        state.clone(),
+        &selected.source_profile,
+        None,
+    )?;
+    let title = selected.title.clone();
+    let tool = selected.tool.clone();
+    let execution = selected.active_execution.clone();
+    let created_at = selected.created_at;
+    let generation = selected.lifecycle_generation;
+    let mut row = selected;
+    // A read-only admission must not settle or stop the canonical capture poller.
+    row.capture_poller = Default::default();
+    let _ownership = row.acquire_auxiliary_locks_in(&store)?;
+    anyhow::ensure!(
+        row.created_at == created_at
+            && row.lifecycle_generation == generation
+            && row.title == title
+            && row.tool == tool
+            && row.active_execution == execution
+            && !row.is_structured(),
+        crate::tmux::InputTargetChanged
+    );
+    anyhow::ensure!(
+        row.status != Status::Stopped,
+        crate::session::PaneNotRunning
+    );
+
+    anyhow::ensure!(
+        !state
+            .instances
+            .blocking_read()
+            .iter()
+            .filter(|other| other.id == row.id)
+            .nth(1)
+            .is_some(),
+        crate::tmux::InputTargetChanged
+    );
+
+    let (pane, foreground_command) = agent_pane_in(&row, None, false, |name, pane, _| {
+        let receipt = crate::tmux::Session::from_name(name).observe_input_pane(&pane.pane_id)?;
+        anyhow::ensure!(
+            receipt.identity.session_id == pane.session_id
+                && receipt.identity.pane_pid == pane.pane_pid,
+            crate::tmux::InputTargetChanged
+        );
+        let foreground_command = pane
+            .pane_current_command
+            .clone()
+            .ok_or(crate::tmux::InputTargetChanged)?;
+        anyhow::Ok((receipt, foreground_command))
+    })?
+    .ok_or(crate::session::PaneNotRunning)??;
+    anyhow::ensure!(
+        state.runtime.tmux_socket() == Some(pane.server.socket.as_str()),
+        crate::tmux::InputTargetChanged
+    );
+    let pid = pane
+        .identity
+        .pane_pid
+        .ok_or(crate::tmux::InputTargetChanged)?;
+    let pane_birth =
+        crate::process::process_birth_identity(pid)?.ok_or(crate::tmux::InputTargetChanged)?;
+    let target = crate::daemon::TerminalAttachTarget {
+        id: row.id,
+        profile: row.source_profile,
+        lifecycle_generation: row.lifecycle_generation,
+        pane,
+        pane_birth,
+        foreground_command,
+    };
+    crate::tmux::Session::verify_native_attach_target(&target)?;
+    store.storage().verify_bound_profile()?;
+    Ok(target)
+}
+
 pub(crate) fn ready_agent_session(instance: &Instance) -> anyhow::Result<Option<String>> {
     agent_pane_in(instance, None, true, |name, _, _| name.to_owned())
 }

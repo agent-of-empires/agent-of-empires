@@ -2126,6 +2126,28 @@ agent and provider at delivery time.
 Saved prompts live in the session store. Builds that predate the feature can
 drop them when rewriting that store. See [Downgrading](upgrading.md#downgrading).
 
+## CLI Terminal session attach
+
+`aoe session attach` requires a local Daemon that advertises
+`cli_terminal_attach: true`. `GET /api/sessions/terminal-attach` takes
+`identifier` and `profile` (empty for the Daemon's default) and requires the
+current `AoE-Runtime-Epoch` header. The Daemon resolves the selector and
+returns an epoch-bound target for an existing, running Terminal pane. It
+does not start a Session, run launch hooks or attach a tmux client.
+
+The Daemon authorizes the handoff at admission. The CLI asks tmux to check
+the server PID and the session and pane IDs on the admitted socket in the
+same command queue as the attach. It never falls back to a pane or session
+name. Attach refuses a stopped Session, a remote Daemon or an unreachable
+local Daemon without reading Sessions from disk. If the current tmux client
+selects a private active pane, run attach from outside tmux. The Daemon owns
+conversation capture; detaching the tmux client does not stop it.
+
+This guarantees the exact pane, not a particular process incarnation
+inside it. Process birth is checked before the native command. At the
+handoff, tmux checks liveness, PID and foreground command, but cannot
+distinguish a same-pane respawn that reuses the same PID and command.
+
 ## CLI Terminal session stop
 
 `aoe session stop` selects a Terminal session in the requested profile, or
