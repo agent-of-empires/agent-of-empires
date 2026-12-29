@@ -78,14 +78,13 @@ export function installFetchErrorToasts(): void {
 
   window.fetch = async (input, init) => {
     const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    const path = toPath(rawUrl);
+    const path = toPath(rawUrl).split("?")[0]!;
     const isApi = path.startsWith("/api/");
     const sameOrigin = isSameOrigin(rawUrl);
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     const login = signIns;
-    const toastFailures =
-      isApi && !(method === "GET" ? SELF_REPORTED.has(path.split("?")[0]!) : SELF_REPORTED_ACTIONS.test(path));
+    const toastFailures = isApi && !(method === "GET" ? SELF_REPORTED.has(path) : SELF_REPORTED_ACTIONS.test(path));
 
     // `init.headers` replaces a Request's own headers, as in fetch.
     const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
