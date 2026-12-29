@@ -4250,34 +4250,66 @@ pub async fn probe_mcp(
 
 pub(super) async fn record_mcp_launch(
     session_id: &str,
-    resolved: ResolvedMcp,
+    mut resolved: ResolvedMcp,
     unanswered: bool,
     admission: Option<super::LaunchAdmission>,
     lease: Option<Lease>,
 ) -> Result<(ResolvedMcp, bool), SupervisorError> {
-    let id = session_id.to_owned();
-    let attempt = admission.as_ref().and_then(|a| a.establishment.clone());
-    with_durable_launch(admission, id.clone(), move || {
-        let registry = worker_registry::try_registry_lock(&id)
-            .map_err(mcp_launch_error)?
-            .ok_or(AcpError::RegistryBusy)?;
-        if lease
-            .as_ref()
-            .is_some_and(|lease| lease.cancellation().is_cancelled())
-            || registry.stop().map_err(mcp_launch_error)?.is_some()
-        {
-            return Err(AcpError::Spawn(
-                "The agent was stopped before it could restart.".into(),
-            ));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let cancellation = lease.as_ref().map(Lease::cancellation);
+    let stopped = || AcpError::Spawn("The agent was stopped before it could restart.".into());
+    loop {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(stopped().into());
         }
-        let held = commit_mcp_stamp(&id, resolved.stamp.as_ref(), unanswered, attempt.as_deref())?;
-        Ok((resolved, held))
-    })
-    .await
-    .map_err(|error| match error {
-        SupervisorError::Acp(AcpError::RegistryBusy) => SupervisorError::RegistryBusy,
-        error => error,
-    })
+        let id = session_id.to_owned();
+        let attempt = admission.as_ref().and_then(|a| a.establishment.clone());
+        let commit_cancellation = cancellation.cloned();
+        let (candidate, held) = with_durable_launch(admission.clone(), id.clone(), move || {
+            let Some(registry) =
+                worker_registry::try_registry_lock(&id).map_err(mcp_launch_error)?
+            else {
+                return Ok((resolved, None));
+            };
+            if commit_cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+                || registry.stop().map_err(mcp_launch_error)?.is_some()
+            {
+                return Err(stopped());
+            }
+            let held =
+                commit_mcp_stamp(&id, resolved.stamp.as_ref(), unanswered, attempt.as_deref())?;
+            Ok((resolved, Some(held)))
+        })
+        .await?;
+        if let Some(held) = held {
+            return Ok((candidate, held));
+        }
+        resolved = candidate;
+
+        // Wait without the native row lock. Drop the probe before revalidating the
+        // durable admission and taking both locks in row-before-registry order.
+        #[cfg(test)]
+        crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
+            "{session_id}#mcp-registry"
+        ))
+        .await;
+        let wait = worker_registry::registry_lock_until(session_id, deadline);
+        let waited = match cancellation {
+            Some(cancellation) => await_resume(cancellation, wait)
+                .await
+                .map_err(|()| stopped())?,
+            None => wait.await,
+        };
+        drop(waited.map_err(|error| {
+            if error.is::<worker_registry::RegistryBusy>() {
+                SupervisorError::RegistryBusy
+            } else {
+                mcp_launch_error(error).into()
+            }
+        })?);
+    }
 }
 
 fn mcp_launch_error(error: anyhow::Error) -> AcpError {
@@ -5727,6 +5759,56 @@ time.sleep(60)
             establishment: Some(Arc::new(attempt)),
         });
         (request, hold)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn mcp_staging_retries_registry_contention_without_holding_the_native_row() {
+        use crate::acp::startup_claim::retry_test_gate::RevertGate;
+
+        let (_home, _temp) = isolate_home();
+        let id = "mcp-registry-contention";
+        let (request, hold) = reload_request(id);
+        let admission = request.launch_admission.unwrap();
+        let storage = Arc::clone(&admission.store);
+        let approved = McpStamp {
+            skipped: ["previously-skipped".to_owned()].into(),
+            ..Default::default()
+        };
+        approved.save(id).unwrap();
+        McpStamp::hold_reload(id, &hold).unwrap();
+        let next = worker_registry::mcp_stamp_path(id)
+            .unwrap()
+            .with_extension("next");
+
+        let registry = worker_registry::try_registry_lock(id).unwrap().unwrap();
+        let (gate, reached) = RevertGate::arm(&format!("{id}#mcp-registry"));
+        let mut resolved = ResolvedMcp::without_credentials(Vec::new());
+        resolved.stamp = Some(McpStamp::default());
+        let (_, require_load) = tokio::time::timeout(Duration::from_secs(5), async {
+            let stage = record_mcp_launch(id, resolved, false, Some(admission), None);
+            tokio::pin!(stage);
+            tokio::select! {
+                _ = &mut stage => panic!("MCP staging returned before the contended lock was released"),
+                reached = reached => reached.unwrap(),
+            }
+            assert!(!next.exists());
+            let row = storage
+                .storage()
+                .try_acquire_instance_lifecycle_lock(id)
+                .unwrap()
+                .expect("registry contention must not hold the native row");
+            drop(row);
+            drop(registry);
+            gate.release();
+            stage.await
+        })
+        .await
+        .expect("MCP staging must retry within the registry deadline")
+        .unwrap();
+        assert!(require_load);
+        assert!(next.exists());
+        assert_eq!(McpStamp::load(id), Some(approved));
     }
 
     #[tokio::test]

@@ -494,93 +494,85 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn automatic_retirement_keeps_a_claude_conversation_until_it_is_saved() {
-        use crate::server::{managed::with_managed, test_support::managed_control_session};
+        use crate::acp::mcp_stamp::McpStamp;
+        use crate::server::managed::with_managed;
+        use crate::session::Storage;
+
         with_managed(|scope| {
             Box::pin(async move {
-                crate::session::config::update_config(|config| config.acp.auto_stop_idle_secs = 60)
-                    .unwrap();
-                crate::server::test_support::refresh_canonical_metadata_for_test(&scope.state)
-                    .await;
+                let storage = Storage::open_reference("test").unwrap();
                 for reason in ["idle", "mcp"] {
-                    let mut live = managed_control_session(scope, reason, "claude", None).await;
-                    let supervisor = live.state.acp_supervisor.clone();
-                    let id = live.id().to_owned();
-                    let lease = live.client.lease.clone();
-                    assert!(supervisor.waits_for_native_save(&lease).await);
-                    let prompt = live.start_prompt("first input").await;
+                    let (mut live, prompt) = start_managed_idle_turn(scope, reason, true).await;
                     assert_eq!(prompt["params"]["sessionId"], live.sid);
-                    live.finish_prompt(&prompt, None).await;
-                    live.make_quota_due();
-                    lease.test_backdate_idle_baseline(
-                        (crate::time::Timestamp::now() - crate::time::Duration::hours(1))
-                            .as_millis(),
-                    );
-                    assert!(matches!(
-                        query_flushed(
-                            &supervisor,
-                            &live.state.acp_event_store,
-                            &id,
-                            "test: idle frontier",
-                            |store, id| store.holds_live_work(id)
-                        )
-                        .await,
-                        Some(Ok(Known(false)))
-                    ));
-                    if reason == "idle" {
-                        reap_idle_workers(&live.state).await;
-                    } else {
-                        let observed = crate::acp::supervisor::Observed {
-                            lease: &lease,
-                            admissions: lease.admissions(),
-                            latest_seq: supervisor.settled_seq(&id),
-                        };
-                        assert!(matches!(
-                            supervisor
-                                .shutdown_for_reload(&id, observed, supervisor.mcp_revision())
-                                .await,
-                            Err(crate::acp::supervisor::SupervisorError::Superseded(_))
-                        ));
-                    }
-                    assert_eq!(supervisor.running_lease(&id), Some(lease.clone()));
-                    assert!(!crate::acp::mcp_stamp::McpStamp::reload_held(&id));
+                    finish_managed_idle_turn(&mut live, &prompt).await;
+                    let id = live.id();
+                    let supervisor = &live.state.acp_supervisor;
+                    let lease = &live.client.lease;
+                    assert!(!holds_worker(&live.state, id).await);
 
-                    live.save_claude_transcript();
-                    if reason == "idle" {
-                        reap_idle_workers(&live.state).await;
-                    } else {
-                        let supervisor = &live.state.acp_supervisor;
-                        let observed = crate::acp::supervisor::Observed {
-                            lease: &lease,
-                            admissions: lease.admissions(),
-                            latest_seq: supervisor.settled_seq(&id),
-                        };
-                        supervisor
-                            .shutdown_for_reload(&id, observed, supervisor.mcp_revision())
-                            .await
+                    for saved in [false, true] {
+                        if saved {
+                            live.save_claude_transcript();
+                        }
+                        assert_eq!(supervisor.waits_for_native_save(lease).await, !saved);
+                        if reason == "mcp" {
+                            assert_mcp_retirement(&live, saved).await;
+                        } else {
+                            reap_idle_workers(&live.state).await;
+                        }
+                        assert_eq!(
+                            supervisor.running_lease(id),
+                            (!saved).then(|| lease.clone())
+                        );
+                        assert_eq!(McpStamp::reload_held(id), saved && reason == "mcp");
+                        let row = storage
+                            .load()
+                            .unwrap()
+                            .into_iter()
+                            .find(|row| row.id == id)
                             .unwrap();
-                        assert!(crate::acp::mcp_stamp::McpStamp::reload_held(&id));
+                        row.require_resolved_acp_selection().unwrap();
+                        assert_eq!(row.acp_session_id.as_deref(), Some(live.sid.as_str()));
+                        assert_eq!(row.is_idle_dormant(), saved && reason == "idle");
                     }
-                    assert_ne!(live.state.acp_supervisor.running_lease(&id), Some(lease));
-                    let requests = live.native.requests();
-                    assert_eq!(
-                        requests
-                            .iter()
-                            .filter(|method| *method == "session/new")
-                            .count(),
-                        1
-                    );
-                    assert_eq!(
-                        requests
-                            .iter()
-                            .filter(|method| *method == "session/prompt")
-                            .count(),
-                        1
-                    );
-                    assert!(!requests.iter().any(|method| method == "session/load"));
+                    let mut requests = live.native.requests();
+                    requests.retain(|method| {
+                        matches!(
+                            method.as_str(),
+                            "session/new" | "session/load" | "session/prompt"
+                        )
+                    });
+                    assert_eq!(requests, ["session/new", "session/prompt"]);
                 }
             })
         })
         .await;
+    }
+
+    async fn assert_mcp_retirement(
+        live: &crate::server::test_support::ManagedControlSession,
+        saved: bool,
+    ) {
+        use crate::acp::supervisor::{Observed, SupervisorError};
+        let supervisor = &live.state.acp_supervisor;
+        let lease = &live.client.lease;
+        let id = live.id();
+        let observed = Observed {
+            lease,
+            admissions: lease.admissions(),
+            latest_seq: supervisor.settled_seq(id),
+        };
+        let result = supervisor
+            .shutdown_for_reload(id, observed, supervisor.mcp_revision())
+            .await;
+        if saved {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(SupervisorError::Superseded(_))),
+                "{result:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1010,6 +1002,20 @@ mod tests {
         label: &str,
         negotiated: bool,
     ) -> crate::server::test_support::ManagedControlSession {
+        let (mut live, request) = start_managed_idle_turn(scope, label, negotiated).await;
+        live.save_claude_transcript();
+        finish_managed_idle_turn(&mut live, &request).await;
+        live
+    }
+
+    async fn start_managed_idle_turn(
+        scope: &mut crate::server::managed::ManagedScope,
+        label: &str,
+        negotiated: bool,
+    ) -> (
+        crate::server::test_support::ManagedControlSession,
+        serde_json::Value,
+    ) {
         use crate::server::test_support::{
             managed_control_session, managed_control_session_without_autonomous,
         };
@@ -1022,13 +1028,18 @@ mod tests {
             managed_control_session_without_autonomous(scope, label).await
         };
         let request = live.start_prompt("establish a real completed turn").await;
-        live.save_claude_transcript();
-        live.finish_prompt(&request, None).await;
+        (live, request)
+    }
+
+    async fn finish_managed_idle_turn(
+        live: &mut crate::server::test_support::ManagedControlSession,
+        request: &serde_json::Value,
+    ) {
+        live.finish_prompt(request, None).await;
         live.make_quota_due();
         live.client.lease.test_backdate_idle_baseline(
             (crate::time::Timestamp::now() - crate::time::Duration::hours(1)).as_millis(),
         );
-        live
     }
     /// The production #5990 transcript survives a retained reattach and parks.
     /// Only a fresh, admitted load of its exact conversation may receive continue.
