@@ -142,6 +142,35 @@ test.describe("desktop", () => {
     expect(selected).toContain("Done: the flaky test");
   });
 
+  test("an image in a reply keeps the browser's menu, and Select text opens a folded summary", async ({ page }) => {
+    await page.route("https://pictures.example/**", (r) =>
+      r.fulfill({
+        contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60"/></svg>',
+      }),
+    );
+    await open(page, false, [
+      { ConversationCompactionSummary: { compaction_id: 1, text: "Earlier, the suite was made to wait." } },
+      agentMessageChunk("The chart:\n\n![chart](https://pictures.example/chart.png)"),
+      stopped(),
+    ]);
+    // The composer takes focus back from the page 250 and 700 ms after it mounts, which would clear the selection.
+    await expect(page.locator("textarea").first()).toBeFocused();
+    await page.clock.runFor(1000);
+    await page.evaluate(() => {
+      const record = (e: Event) => document.body.setAttribute("data-took", String(e.defaultPrevented));
+      document.addEventListener("contextmenu", record);
+    });
+    await page.getByRole("img", { name: "chart" }).click({ button: "right" });
+    await expect(page.locator("body")).toHaveAttribute("data-took", "false");
+    await expect(menu(page)).toHaveCount(0);
+
+    await page.getByText("Compaction summary").click({ button: "right" });
+    await page.getByTestId("message-menu-select").click();
+    await expect(page.locator("details", { hasText: "Compaction summary" })).toHaveAttribute("open", "");
+    expect(await page.evaluate(() => window.getSelection()!.toString())).toContain("the suite was made to wait");
+  });
+
   test("Select text off a text part takes the part nearest the press, not the tool card", async ({ page }) => {
     await open(page, false, [
       agentMessageChunk("First part of the reply."),

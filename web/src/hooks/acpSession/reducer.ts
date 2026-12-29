@@ -125,6 +125,7 @@ export type Action =
       text: string;
       attachments?: PromptAttachmentInput[];
       submissionId?: string;
+      holdUntil?: number;
     }
   | { kind: "dequeue_prompt"; id: string }
   | { kind: "edit_queued_prompt"; id: string; text: string }
@@ -627,6 +628,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
         queuedAt: new Date().toISOString(),
         pending: true,
         ...(action.attachments && action.attachments.length > 0 ? { attachments: action.attachments } : {}),
+        ...(action.holdUntil ? { holdUntil: action.holdUntil } : {}),
       };
       return { ...state, queuedPrompts: state.queuedPrompts.concat(entry) };
     }

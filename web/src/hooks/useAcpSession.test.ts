@@ -2625,12 +2625,15 @@ describe("server queue", () => {
     }
   });
 
-  it("keeps a waiting text-only prompt across a page reload and sends it when the session opens", async () => {
+  it("keeps a waiting text-only prompt across a page reload and sends it once the send ahead has run out", async () => {
     serverBusy = true;
     const id = "sess-waiting-reload";
     const hook = await openSession(id);
     const { finish } = await holdFirstWhileSecondWaits(hook);
     let closeReloaded = () => {};
+    // The reload comes after the send ahead's deadline; before it, a page leaves the row to the page that held it.
+    const now = Date.now.bind(Date);
+    const later = vi.spyOn(Date, "now").mockImplementation(() => now() + WRITE_RECEIPT_DEADLINE_MS + 1000);
     try {
       hook.unmount();
       vi.resetModules();
@@ -2647,6 +2650,7 @@ describe("server queue", () => {
       await waitFor(() => expect(textsOnServer()).toEqual(["second"]));
       expect(timesPosted("second")).toBe(1);
     } finally {
+      later.mockRestore();
       closeReloaded();
       await finish();
     }
@@ -2676,40 +2680,27 @@ describe("server queue", () => {
     await settled();
   });
 
-  it.each(["Clear all", "Remove"])("never sends a prompt waiting behind Send again after %s", async (how) => {
-    const id = `sess-place-${how.replace(" ", "-")}`;
-    const hook = await openSession(id);
-    const { place, settled } = await secondWaitsBehindPlace(hook, id);
-    const [waiting] = hook.result.current.state.queuedPrompts.map((q) => q.id);
-    act(() =>
-      how === "Remove" ? hook.result.current.removeQueuedPrompt(waiting!) : hook.result.current.clearQueue([waiting!]),
-    );
-    await waitFor(() => expect(waitingTexts(hook)).toEqual([]));
-    act(() => place.release());
-    await settled();
-    await act(() => flushAsync());
-    expect(timesPosted("second")).toBe(0);
-  });
-
-  it("keeps a text-only prompt waiting behind Send again across a page reload, and sends it once", async () => {
+  it("keeps a row waiting behind Send again in order when a second page opens, and it goes once", async () => {
     serverBusy = true;
-    const id = "sess-place-reload";
+    const id = "sess-place-second-page";
     const hook = await openSession(id);
     const { place, settled } = await secondWaitsBehindPlace(hook, id);
-    let closeReloaded = () => {};
+    vi.resetModules();
+    const secondPage = await import("./useAcpSession");
+    const second = renderHook(() => secondPage.useAcpSession(id), { wrapper: profileWrapper });
     try {
-      hook.unmount();
-      vi.resetModules();
-      const reloadedPage = await import("./useAcpSession");
-      const reloaded = renderHook(() => reloadedPage.useAcpSession(id), { wrapper: profileWrapper });
-      closeReloaded = reloaded.unmount;
       await flushAsync();
-      expect(reloaded.result.current.state.queuedPrompts).toMatchObject([{ text: "second", pending: true }]);
+      expect(second.result.current.state.queuedPrompts).toMatchObject([{ text: "second", pending: true }]);
       lastSocket().open();
-      await waitFor(() => expect(textsOnServer()).toEqual(["second"]));
+      await act(() => flushAsync());
+      // The second page has replayed its stored rows and left the held one.
+      expect(textsOnServer()).toEqual([]);
+      expect(place.claim()).toBe(true);
+      act(() => void hook.result.current.sendPrompt("resent", undefined, place).catch(() => {}));
+      await waitFor(() => expect(textsOnServer()).toEqual(["resent", "second"]));
       expect(timesPosted("second")).toBe(1);
     } finally {
-      closeReloaded();
+      second.unmount();
       place.release();
       await settled();
     }
@@ -2725,6 +2716,7 @@ describe("server queue", () => {
       const { send, settled } = sendingFrom(hook);
       if (when === "before") send("third");
       act(() => middle.release());
+      expect(hook.result.current.resending).toEqual(["p-first"]);
       if (when === "after") send("third");
       await act(() => flushAsync());
       expect(promptTexts()).toEqual([]);

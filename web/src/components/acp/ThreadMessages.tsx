@@ -188,6 +188,7 @@ export function UserMessage() {
     (s) => (s.message.metadata?.custom as { outcomeUnknown?: unknown } | undefined)?.outcomeUnknown,
   );
   const labelled = notSent === true || unconfirmed === true || outcomeUnknown === true;
+  const sending = useAuiState((s) => (s.message.metadata?.custom as { sending?: unknown } | undefined)?.sending);
   const attachmentsNotKept = useAuiState(
     (s) => (s.message.metadata?.custom as { attachmentsNotKept?: unknown } | undefined)?.attachmentsNotKept,
   );
@@ -255,6 +256,7 @@ export function UserMessage() {
     card,
     label: notSent === true ? "notSent" : labelled ? "unconfirmed" : null,
     canSend: !!promptActions && (notSent !== true || !!putBack),
+    sending: sending === true,
     resending,
   });
   const act = (action: MessageAction, root: HTMLElement, at: MessagePress | null) => {
@@ -498,7 +500,12 @@ export function AssistantMessage() {
     else if (action === "select") selectMessageText(root, at);
   };
   const hasText = parts.some((p) => p.type === "text" && p.text?.trim());
-  const { rootRef, rootProps, menu } = useMessageMenu(hasText ? messageActionRows({ role: "assistant" }) : [], act);
+  // A reply's image has no full-screen view, so the browser's menu is how it is saved.
+  const { rootRef, rootProps, menu } = useMessageMenu(
+    hasText ? messageActionRows({ role: "assistant" }) : [],
+    act,
+    true,
+  );
   return (
     <MessagePrimitive.Root
       ref={rootRef}

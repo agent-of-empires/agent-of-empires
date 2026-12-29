@@ -151,7 +151,8 @@ export interface AcpContext {
 
 const identityMessage: ExternalStoreAdapter<ThreadMessageLike>["convertMessage"] = (m) => m;
 
-const NOT_LOADED = "Not loaded: the message box was used meanwhile. Edit again once it's empty.";
+const NOT_LOADED =
+  "The message wasn't loaded for editing, because the message box was used or another message was sent first. Empty the box, then choose Edit and send again.";
 
 /** Owns the external store so a new `key` builds a fresh runtime. A `/clear`
  *  shortens a kept message's parts, and assistant-ui's store would otherwise read
@@ -364,6 +365,14 @@ export function AcpRuntime({
     },
     [cancelPendingEdit, sendNow],
   );
+  const { retryRejectedPrompt: retryRefused } = acp;
+  const retryRejectedPrompt = useCallback(
+    (prompt: RejectedPrompt) => {
+      cancelPendingEdit();
+      return retryRefused(prompt);
+    },
+    [cancelPendingEdit, retryRefused],
+  );
   // Loading the stored files can free the box without a draft change.
   useEffect(() => {
     for (const { check } of [...freeWatches.current.values()]) check();
@@ -421,6 +430,11 @@ export function AcpRuntime({
     [displayActivity, acp.state.optimisticRows, sessionId, removeLabelledPrompt, watchFree],
   );
   const { promptCapabilities } = acp.state;
+  // An Edit's files are checked against what the agent takes when they finish loading, not at the click.
+  const capabilitiesRef = useRef(promptCapabilities);
+  useEffect(() => {
+    capabilitiesRef.current = promptCapabilities;
+  }, [promptCapabilities]);
   const editPrompt = useCallback(
     (id: string, onFree: () => void) => {
       freeWatches.current.get(id)?.stop();
@@ -453,21 +467,23 @@ export function AcpRuntime({
         box.field.current!.load(row.text, true);
         setDraft(sessionId, row.text);
         // The composer would hide, and not send, a kind the agent no longer takes.
-        const accepted = (a: PromptAttachmentInput | null): a is PromptAttachmentInput =>
-          a !== null && (!promptCapabilities || kindSupported(a.kind, promptCapabilities));
-        const files = loaded.filter(accepted);
+        const caps = capabilitiesRef.current;
+        const read = loaded.filter((a): a is PromptAttachmentInput => a !== null);
+        const files = read.filter((a) => !caps || kindSupported(a.kind, caps));
         if (files.length > 0) void box.setAttachments(files);
-        const missing = stored.length - files.length + lost;
-        if (missing > 0)
-          reportInfo(
-            missing === 1
-              ? "Loaded without one attachment, which couldn't be reloaded; add it again."
-              : `Loaded without ${missing} attachments, which couldn't be reloaded; add them again.`,
-          );
+        const missing = stored.length - read.length + lost;
+        const refused = read.length - files.length;
+        const kind = refused === 1 ? "that kind of file" : "those kinds of file";
+        const without = (n: number) => `Loaded without ${n === 1 ? "one attachment" : `${n} attachments`}`;
+        const said = [
+          missing > 0 && `${without(missing)}, which couldn't be reloaded; add ${missing === 1 ? "it" : "them"} again.`,
+          refused > 0 && `${without(refused)}, because this agent doesn't accept ${kind}.`,
+        ].filter(Boolean);
+        if (said.length > 0) reportInfo(said.join(" "));
       });
       return "put" as const;
     },
-    [displayActivity, sessionId, watchFree, promptCapabilities],
+    [displayActivity, sessionId, watchFree],
   );
   const resendPrompt = useCallback(
     (id: string) => {
@@ -566,7 +582,7 @@ export function AcpRuntime({
         composerFieldRef,
         queueClearState: acp.queueClearState,
         resumeAfterClear: acp.resumeAfterClear,
-        retryRejectedPrompt: acp.retryRejectedPrompt,
+        retryRejectedPrompt,
         stopTurn: () => void onCancel(),
         canForceEndTurn,
         pendingAttachments,

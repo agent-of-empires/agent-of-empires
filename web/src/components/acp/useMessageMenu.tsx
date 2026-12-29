@@ -22,6 +22,9 @@ export function selectMessageText(root: HTMLElement, at: MessagePress | null) {
   const under = at?.target?.closest("[data-message-body]");
   // One range can't skip the tool cards between text parts, so off a part it takes the one nearest the press.
   const part = under && root.contains(under) ? under : nearest(root, bodies, at);
+  // A closed summary would hide the selection.
+  const details = part?.closest("details");
+  if (details) details.open = true;
   if (part) range.selectNodeContents(part);
   else range.selectNodeContents(root);
   selection.removeAllRanges();
@@ -60,11 +63,13 @@ export function messageBodyText(root: HTMLElement) {
 
 /**
  * The menu a long press (touch) or right-click (desktop) opens on a message. Spread `rootProps` and `rootRef` on the
- * message's root and render `menu` inside it.
+ * message's root and render `menu` inside it. `keepImages` leaves an image's gestures to the browser, for images with
+ * no other way to be saved.
  */
 export function useMessageMenu(
   rows: readonly MessageAction[],
   act: (action: MessageAction, root: HTMLElement, at: MessagePress | null) => void,
+  keepImages = false,
 ) {
   const rootRef = useRef<HTMLDivElement>(null);
   const openedAtRef = useRef(0);
@@ -87,14 +92,14 @@ export function useMessageMenu(
   });
   // The menu is a portal: its events reach the root through React, not through the page.
   const inMessage = (e: { target: EventTarget }) => !!rootRef.current?.contains(e.target as Node);
-  // A selection touching this message, wherever it started, or a link keeps the browser's own menu.
+  // A selection touching this message, wherever it started, a link, or a kept image keeps the browser's own menu.
   const browsers = (target: EventTarget) => {
     const selection = window.getSelection();
     const root = rootRef.current;
     if (root && selection && !selection.isCollapsed && selection.rangeCount > 0) {
       if (selection.getRangeAt(0).intersectsNode(root)) return true;
     }
-    return !!(target as Element).closest("a[href]");
+    return !!(target as Element).closest(keepImages ? "a[href], img" : "a[href]");
   };
   const onContextMenu = (e: MouseEvent) => {
     if (!inMessage(e) || rows.length === 0 || browsers(e.target)) return;

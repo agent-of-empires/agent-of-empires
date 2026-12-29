@@ -1139,6 +1139,8 @@ export interface QueuedPrompt {
   pendingEdit?: true;
   /** Display only: this browser sends the row after an earlier message is answered. Never stored. */
   waiting?: boolean;
+  /** When the send ahead of a waiting row runs out, in ms since the epoch: another page leaves the row until then. */
+  holdUntil?: number;
 }
 
 export interface ActivityRow {
@@ -1189,6 +1191,8 @@ export interface ActivityRow {
   browserLabel?: number | null;
   /** On a server row whose Not sent label was dismissed. Shown rows only, never stored. */
   neverSent?: true;
+  /** A browser's row still awaiting its send's answer. Shown rows only, never stored. */
+  sending?: true;
   /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
    *  it does. */
   unconfirmed?: true;

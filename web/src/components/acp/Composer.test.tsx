@@ -611,6 +611,21 @@ describe("queue recall", () => {
     expect(banner()).toBeNull();
   });
 
+  it("saves a recalled queued message while Send again holds back a staged file", async () => {
+    const editQueuedPrompt = vi.fn(async () => true);
+    const file = { kind: "image" as const, mimeType: "image/png", name: "draft.png", dataB64: "AQID" };
+    const { textarea, enter } = mountRecall({
+      editQueuedPrompt,
+      pendingAttachments: [file],
+      setPendingAttachments: vi.fn(),
+      resendHeld: true,
+    });
+    await enter();
+    fireEvent.change(textarea(), { target: { value: "edited queued message" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save queued message" }));
+    await waitFor(() => expect(editQueuedPrompt).toHaveBeenCalledExactlyOnceWith("q-b", "edited queued message"));
+  });
+
   it.each(["Escape", "Enter"] as const)("keeps a late prefill out of a queued edit before %s", async (leave) => {
     const enqueuePrompt = vi.fn();
     const editQueuedPrompt = vi.fn(async () => true);

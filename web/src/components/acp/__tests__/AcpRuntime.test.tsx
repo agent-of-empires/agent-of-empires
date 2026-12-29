@@ -29,6 +29,7 @@ const sendPrompt = vi.hoisted(() =>
       }),
   ),
 );
+const retried = vi.hoisted(() => vi.fn(async () => {}));
 // The places Send again takes in the send order; `expire` runs out a place's time, so a claim then fails.
 const places = vi.hoisted(() => {
   const made: { claim: () => boolean; release: () => void; expire: () => void }[] = [];
@@ -123,6 +124,7 @@ vi.mock("../../../hooks/useAcpSession", () => ({
     },
     sendPrompt,
     resending: [],
+    retryRejectedPrompt: retried,
     ...unsentRows,
     forceEndTurn: async () => {},
   }),
@@ -240,6 +242,12 @@ describe("AcpRuntime", () => {
         </button>
         <button type="button" onClick={() => void ctx.sendPrompt("go", [])}>
           send
+        </button>
+        <button
+          type="button"
+          onClick={() => void ctx.retryRejectedPrompt({ id: "r-1", text: "go", reason: "", rejectedAt: "" })}
+        >
+          retry
         </button>
       </>
     );
@@ -775,8 +783,8 @@ describe("AcpRuntime", () => {
         if (result === "put") expect(field.load).toHaveBeenCalledWith("go", true);
       });
       if (result === "busy") expect(field.load).not.toHaveBeenCalled();
-      const left = missing || (caps && result === "put");
-      expect(notes.info).toEqual(left ? [expect.stringContaining("without one attachment")] : []);
+      const said = missing ? "couldn't be reloaded" : caps && result === "put" ? "doesn't accept that kind" : null;
+      expect(notes.info).toEqual(said ? [expect.stringContaining(said)] : []);
       expect(sendPrompt).not.toHaveBeenCalled();
     });
 
@@ -801,6 +809,7 @@ describe("AcpRuntime", () => {
       ["a send from the idle composer", "append", "go", []],
       ["any other send (voice, /compact, a busy composer)", "send", "go", []],
       ["Send again", "resend", "go", [expect.objectContaining({ name: "f0.png" })]],
+      ["Retry of a refused prompt", "retry", null, null],
     ] as const)("%s cancels an Edit still reading its files, and says so once", async (_n, send, text, files) => {
       serve("/api/slow");
       const field = { occupied: () => false, load: vi.fn() };
@@ -810,21 +819,22 @@ describe("AcpRuntime", () => {
       await vi.waitFor(() => expect(reads).toHaveLength(1));
       await click(view, send);
       for (const done of reads) done();
-      await vi.waitFor(() => expect(sendPrompt.mock.calls.at(-1)?.slice(0, 2)).toEqual([text, files]));
+      if (send === "retry") await vi.waitFor(() => expect(retried).toHaveBeenCalled());
+      else await vi.waitFor(() => expect(sendPrompt.mock.calls.at(-1)?.slice(0, 2)).toEqual([text, files]));
       // Every file read has finished, and with it the Edit's own.
       await act(() => Promise.all(loads));
       await flush();
       expect(field.load).not.toHaveBeenCalled();
       expect(names(view)).toBe("");
-      expect(notes.info).toEqual([expect.stringContaining("used meanwhile")]);
+      expect(notes.info).toEqual([expect.stringContaining("wasn't loaded for editing")]);
     });
 
     it.each([
-      ["sends in the place it took at the click, once its files are read", "/api/slow", false],
+      ["sends in the place it took at the click, with every file, once they are read", "/api/slow", false],
       ["gives its place up and isn't sent when a file can't be reloaded", "/api/slow-gone", false],
       ["says it wasn't resent when its time runs out, and a late read sends nothing", "/api/slow", true],
     ] as const)("Send again %s", async (_label, url, expires) => {
-      serve(url);
+      serve(url, "/api/b");
       const id = `sess-resend-place-${url.slice(5)}-${expires}`;
       const view = mount(id);
       await restored();
@@ -839,29 +849,13 @@ describe("AcpRuntime", () => {
       await act(() => Promise.all(loads));
       await flush();
       if (url === "/api/slow" && !expires) {
-        expect(sendPrompt).toHaveBeenCalledWith("go", [expect.objectContaining({ name: "f0.png" })], place);
+        const files = ["f0.png", "f1.png"].map((name) => expect.objectContaining({ name }));
+        expect(sendPrompt).toHaveBeenCalledWith("go", files, place);
         expect(place!.release).not.toHaveBeenCalled();
       } else {
         expect(sendPrompt).not.toHaveBeenCalled();
         expect(place!.release).toHaveBeenCalledTimes(expires ? 0 : 1);
         expect(notes.error).toEqual([expect.stringContaining("was not resent")]);
-      }
-    });
-
-    it.each([
-      ["sends its text and every file", "/api/b", ["f0.png", "f1.png"]],
-      ["refuses when a file can't be reloaded, as Retry does", "/api/gone", null],
-    ] as const)("Send again %s", async (_label, second, sentFiles) => {
-      serve("/api/a", second);
-      const view = mount(`sess-resend-${second}`);
-      await restored();
-      await click(view, "resend");
-      if (sentFiles) {
-        const files = sentFiles.map((name) => expect.objectContaining({ name }));
-        await vi.waitFor(() => expect(sendPrompt).toHaveBeenCalledWith("go", files, places.made[0]));
-      } else {
-        await vi.waitFor(() => expect(notes.error).toEqual([expect.stringContaining("was not resent")]));
-        expect(sendPrompt).not.toHaveBeenCalled();
       }
     });
   });

@@ -11,16 +11,24 @@ export const MESSAGE_ACTION_LABELS: Record<MessageAction, string> = {
   select: "Select text",
 };
 
-/** A message as its menu sees it. `canSend` is false where nothing may send, such as a read-only Session; `resending`
- *  while Send again holds a place for it. */
+/** A message as its menu sees it. `canSend` is false where nothing may send, such as a read-only Session; `sending`
+ *  while its own send awaits an answer; `resending` while Send again holds a place for it. */
 export type MenuMessage =
   | { role: "assistant" }
-  | { role: "user"; card: boolean; label: "notSent" | "unconfirmed" | null; canSend: boolean; resending?: boolean };
+  | {
+      role: "user";
+      card: boolean;
+      label: "notSent" | "unconfirmed" | null;
+      canSend: boolean;
+      sending?: boolean;
+      resending?: boolean;
+    };
 
-/** The menu's rows. A card or a prompt whose outcome isn't known offers no send: it could send twice. */
+/** The menu's rows. A card, a prompt still being sent, or one whose outcome isn't known offers no send: it could send
+ *  twice. */
 export function messageActionRows(m: MenuMessage): MessageAction[] {
   if (m.role === "assistant") return ["copy", "copyMarkdown", "select"];
-  if (m.card || !m.canSend || m.label === "unconfirmed") return ["copy", "select"];
+  if (m.card || !m.canSend || m.sending || m.label === "unconfirmed") return ["copy", "select"];
   if (m.label === "notSent") return ["copy", "putBack", "select"];
   // A second Send again while the first holds its place would send the message twice.
   return m.resending ? ["copy", "edit", "select"] : ["copy", "edit", "resend", "select"];

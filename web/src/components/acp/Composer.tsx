@@ -230,8 +230,11 @@ export function Composer(props: Props) {
   const scheduleAttempt = useScheduleAttempt(sessionId);
   const awaitingSave = scheduleAttempt?.text.trim() === composerText.trim();
   const scheduleSendBlocked = !!scheduled?.pending || awaitingSave;
-  // A send with files waiting behind it would be a waiting row, which a reload loses with its files.
-  const filesWait = !!props.resendHeld && attachments.supported.length > 0;
+  // While a Clear settles, submitting keeps a recalled message as it is, so Send saves nothing.
+  const saves = canSubmit && !clearing && savesRecalled(queuedPrompts, recall.recallId, composerText);
+  // A send with files waiting behind it would be a waiting row, which a reload loses with its files. A save sends
+  // nothing.
+  const filesWait = !!props.resendHeld && attachments.supported.length > 0 && !saves;
   const canSubmitDraft =
     canSubmit &&
     !props.blockedReason &&
@@ -239,7 +242,6 @@ export function Composer(props: Props) {
     !dictation.busy &&
     !offForClear &&
     (composerText.trim().length > 0 || attachments.supported.length > 0);
-  const saves = canSubmit && !clearing && savesRecalled(queuedPrompts, recall.recallId, composerText);
   const recalledHeld = !clearing && queuedPrompts.some((p) => p.id === recall.recallId && p.held);
   const recalledQueued = queuedPrompts.some((p) => p.id === recall.recallId && !p.held);
   const canSend = !dictation.busy && !scheduleSendBlocked && (canSubmitDraft || (recalledHeld && !props.blockedReason));
