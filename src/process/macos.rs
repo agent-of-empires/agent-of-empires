@@ -1606,7 +1606,7 @@ pub(super) fn throttle_child(cmd: &mut Command) {
 }
 
 pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
-    if pid == 0 {
+    if super::positive_pid(pid).is_none() {
         return Vec::new();
     }
     let children_map = build_children_map();
@@ -1662,9 +1662,7 @@ pub(super) fn collect_descendant_pids(
     pid: u32,
     deadline: std::time::Instant,
 ) -> Option<(Vec<u32>, bool)> {
-    if pid == 0 {
-        return None;
-    }
+    super::positive_pid(pid)?;
     let (children_map, complete) = try_children_map(deadline)?;
     let mut pids = vec![pid];
     let walked = super::collect_descendants_until(pid, &children_map, Some(deadline), &mut pids);
