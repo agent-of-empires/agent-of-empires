@@ -136,10 +136,11 @@ pub struct AcpClient {
     inbound: Option<mpsc::Receiver<Event>>,
     cmd_tx: Option<mpsc::Sender<ClientCmd>>,
     pending_responders: PendingResponders,
-    /// Kills an in-proc agent when the client drops.
     _child: Option<Arc<Mutex<tokio::process::Child>>>,
-    /// The pinned adapter version's lease, released once the in-proc agent has exited.
-    _adapter_lease: Option<spawn::AdapterLease>,
+    /// Before `_agent`, so that Prime's cleanup still finds its tree.
+    _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
+    /// Kills an in-proc agent when the client drops.
+    _agent: Option<spawn::InProcAgent>,
     /// The detached runner this client launched, which its lease owns.
     runner_pid: Option<u32>,
     pub native_store: Option<crate::session::ExecutionBinding>,
@@ -150,7 +151,6 @@ pub struct AcpClient {
     pub(crate) keep_conversation: Arc<std::sync::atomic::AtomicBool>,
     connection_shutdown: tokio_util::sync::CancellationToken,
     connection_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
     turns: Arc<TurnTracker>,
@@ -449,7 +449,7 @@ impl Launch {
             cmd_tx: Some(cmd_tx),
             pending_responders,
             _child: child,
-            _adapter_lease: None,
+            _agent: None,
             runner_pid: None,
             native_store: None,
             conversation_store: None,
@@ -482,7 +482,7 @@ impl AcpClient {
             cmd_tx,
             pending_responders: Arc::new(Mutex::new(HashMap::new())),
             _child: None,
-            _adapter_lease: None,
+            _agent: None,
             runner_pid: None,
             native_store: None,
             conversation_store: None,
@@ -916,7 +916,7 @@ impl AcpClient {
         let transport = ByteStreams::new(write_half.compat_write(), read_half.compat());
         let events = mpsc::channel(64);
         let (mut client, ready_rx) = launch.start(events, transport, Some(child.clone()), None);
-        client._adapter_lease = spawn::AdapterLease::hold(adapter_lease, &child);
+        client._agent = Some(spawn::InProcAgent::hold(adapter_lease, &child));
         client._prime_runtime = prime_runtime.map(|mut guard| {
             guard.1 = Some(child.clone());
             guard

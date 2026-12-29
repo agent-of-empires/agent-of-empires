@@ -1,7 +1,7 @@
 /// Resolve a link against the browser-reachable dashboard, not the Daemon's
 /// API transport. Absolute HTTP(S) links pass through. Keep bootstrap query
 /// parameters such as `token` when resolving a relative link.
-pub(super) fn resolve_href(dashboard_url: Option<&str>, href: &str) -> std::io::Result<String> {
+pub(crate) fn resolve_href(dashboard_url: Option<&str>, href: &str) -> std::io::Result<String> {
     if crate::util::is_http_url(href) {
         return Ok(href.to_string());
     }

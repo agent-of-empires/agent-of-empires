@@ -711,6 +711,7 @@ pub fn spawn_request(session_id: &str) -> SpawnRequest {
         claude_store_pin: None,
         proxy: None,
         account: None,
+        minted_host_env: None,
     }
 }
 

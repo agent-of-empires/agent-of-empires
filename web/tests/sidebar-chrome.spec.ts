@@ -107,6 +107,38 @@ test.describe("resize handle and compact rail (#2288)", () => {
   });
 });
 
+test("the footer shows the server's whole name and CPU and memory inside the sidebar", async ({ page }) => {
+  await installSidebarMocks(page, { sessions: [] });
+  await page.route("**/api/settings", (r) =>
+    r.fulfill({ json: { session: { show_diagnostics_pane: true }, web: { server_name: "office-workstation" } } }),
+  );
+  await page.route("**/api/system/health", (r) =>
+    r.fulfill({
+      json: {
+        status: "critical",
+        cpu_fraction: 1,
+        memory_used_bytes: 8,
+        memory_total_bytes: 8,
+        load_average: null,
+        swap_used_bytes: 0,
+        swap_total_bytes: 0,
+        agent_count: 12,
+        proc_count: 140,
+        agents: [],
+      },
+    }),
+  );
+  await page.goto("/");
+  const sidebar = (await page.getByRole("navigation", { name: "Sessions sidebar" }).boundingBox())!;
+  const memory = (await page.getByText("Mem 100%").boundingBox())!;
+  expect(memory.x + memory.width).toBeLessThanOrEqual(sidebar.x + sidebar.width);
+  const name = page.getByText("office-workstation", { exact: true });
+  expect(await name.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+  // Nearly enough room for the counts, which show whole or not at all.
+  await dragSidebarHandle(page, 320);
+  await expect(page.getByText("12 agents · 140 procs")).not.toBeInViewport();
+});
+
 test("empty sidebar shows a hint that opens the wizard, and hides it once a session exists", async ({ page }) => {
   // #1835
   await openSidebar(page, []);

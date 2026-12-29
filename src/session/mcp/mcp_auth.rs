@@ -148,7 +148,7 @@ pub fn project_label_of(root: &Path) -> Result<String, McpAuthKeyError> {
     project_hash(root).map(|hash| hash[..12].to_string())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         use std::fmt::Write;

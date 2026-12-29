@@ -639,6 +639,8 @@ pub struct SpawnRequest {
     pub proxy: Option<crate::acp::acp_client::ProxySpec>,
     /// The account (config-root key) the launch runs on, recorded with any limit it hits.
     pub account: Option<String>,
+    /// What this launch's `before_session` hooks already printed; `None` has the spawn run them.
+    pub minted_host_env: Option<crate::acp::mcp_rewrite::McpCredentialEnv>,
 }
 
 impl SpawnRequest {
