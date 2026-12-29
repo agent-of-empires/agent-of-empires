@@ -46,7 +46,7 @@ import { CloseOnEscape } from "./components/diff/comments/CloseOnEscape";
 import { useSessions } from "./hooks/useSessions";
 import { useNeedsYouCount, usePhoneNeedsYou } from "./hooks/useNeedsYouCount";
 import { useStatusSounds } from "./hooks/useStatusSounds";
-import { shownModals } from "./hooks/useFocusTrap";
+import { closeModals, shownModals } from "./hooks/useFocusTrap";
 import { onSoundBlocked } from "./lib/soundPlayer";
 import { useSessionStatusStream } from "./hooks/useSessionStatusStream";
 import { useConnectionRetry } from "./hooks/useConnectionRetry";
@@ -55,7 +55,7 @@ import { useDashboardPresence } from "./hooks/useDashboardPresence";
 import { useLatestReader, useLatestRef } from "./hooks/useLatestRef";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
 import { useFocusMode, useFocusSession } from "./hooks/useFocusMode";
-import { createToasts, focusNavigation, noticedSessions, withFocusMode } from "./lib/focusMode";
+import { createToasts, focusNavigation, focusSessionOfUrl, noticedSessions, withFocusMode } from "./lib/focusMode";
 import { FocusModeNote } from "./components/FocusModeNote";
 import { FocusSessionGone } from "./components/FocusSessionGone";
 import { clearAcpCache } from "./hooks/useAcpSession";
@@ -196,7 +196,9 @@ import { isAbsolutePath, resolveToRepoRelative, type FileRef } from "./lib/fileR
 import {
   NAVIGATE_EVENT,
   OPEN_SESSION_EVENT,
+  currentPath,
   openFocusWindow,
+  reloadDocument,
   replaceDocument,
   requestNavigate,
 } from "./lib/sessionRoute";
@@ -1661,15 +1663,13 @@ function AppContent({
         window.open(detail.path, "_blank");
         return;
       }
-      const { pathname, search, hash } = window.location;
-      if (detail.path !== pathname + search + hash) navigate(detail.path);
+      navigate(detail.path);
       // See handleSelectSession: a mobile sidebar left open would cover the destination.
       if (window.innerWidth < 768) setSidebarOpen(false);
     };
     window.addEventListener(NAVIGATE_EVENT, onNavigate);
     return () => window.removeEventListener(NAVIGATE_EVENT, onNavigate);
   }, [navigate, focusSessionId]);
-  usePhoneAppLinks();
 
   const [wizardPrefill, setWizardPrefill] = useState<WizardPrefill | undefined>(undefined);
   const { wizardRestore, reopenFailure, clearRestore } = useWizardReopen(showSessionWizard, setShowSessionWizard);
@@ -2348,6 +2348,24 @@ function AppContent({
     },
     [activeSession, singlePane],
   );
+
+  // After a tapped notification the person sees what it is about, whatever was open.
+  usePhoneAppLinks((href) => {
+    const focused = focusMode && focusSessionOfUrl(withFocusMode(href)) === focusSessionId;
+    // A focus window never switches Session, and a second window may be blocked here.
+    if (focusMode && !focused) return replaceDocument(href);
+    const path = focused ? withFocusMode(href) : href;
+    const here = path === currentPath();
+    if (!here && !confirmFileEditNavigation()) return;
+    if (here && singlePane && rightPanelView !== "agent" && !confirmFileEditPanes([null])) return;
+    // The sheet with a Session's own questions is what its notification is about.
+    if (!closeModals(here ? "[data-needs-you]" : undefined)) return here ? reloadDocument() : replaceDocument(path);
+    if (!here) navigate(path);
+    setRightPanelView("agent");
+    setAgentTabFor(selectedFile);
+    setRightMaximized(false);
+    if (singlePane) setSidebarOpen(false);
+  });
 
   const readSelectedFile = useLatestReader(selectedFile);
   // On a phone, a file opened from the conversation closes back to it, one from the Diff list to that list.

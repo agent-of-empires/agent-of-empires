@@ -1,9 +1,9 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useEffectEvent, useSyncExternalStore } from "react";
 import { useServerDown } from "./connectionState";
 import { hasOtherUnsavedChanges } from "./fileEditGuard";
 import { isNativeApp } from "./platform";
 import { isAllowedHref, isInternalHref, toInternalPath } from "./pluginHref";
-import { requestNavigate } from "./sessionRoute";
+import { currentPath } from "./sessionRoute";
 
 /** What this page shows, for the app's list of servers. `connected` also while its first read is under way. */
 export type PageState = "signed-out" | "unreachable" | "connected";
@@ -50,15 +50,18 @@ export function usePhoneAppPageState(signedOut: boolean): void {
   useEffect(() => phoneApp()?.pageIs?.(state), [state]);
 }
 
-/** Goes to the address of a tapped notification. The app loads one that the page does not take. */
-export function usePhoneAppLinks(): void {
+/** Has `open` show the address of a tapped notification. The app loads one that the page does not take. */
+export function usePhoneAppLinks(open: (path: string) => void): void {
+  const show = useEffectEvent(open);
   useEffect(() => {
     const onOpen = (event: Event) => {
       const href: unknown = (event as CustomEvent).detail;
-      if (!isAllowedHref(href) || !isInternalHref(href) || hasOtherUnsavedChanges()) return;
+      if (!isAllowedHref(href) || !isInternalHref(href)) return;
+      const path = toInternalPath(href);
+      if (path !== currentPath() && hasOtherUnsavedChanges()) return;
       event.preventDefault();
       // The app gets its answer first: a question about a file edit would hold it up.
-      setTimeout(() => requestNavigate(toInternalPath(href)));
+      setTimeout(() => show(path));
     };
     window.addEventListener("aoe-app-open", onOpen);
     return () => window.removeEventListener("aoe-app-open", onOpen);

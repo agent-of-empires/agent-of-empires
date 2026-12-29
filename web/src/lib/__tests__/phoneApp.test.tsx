@@ -5,7 +5,6 @@ import type { SessionFileResponse } from "../api";
 import { setServerDown } from "../connectionState";
 import { installFileEditGuards, setFileDraft } from "../fileEditGuard";
 import { usePhoneAppLinks, usePhoneAppPageState } from "../phoneApp";
-import { NAVIGATE_EVENT } from "../sessionRoute";
 
 afterEach(() => {
   cleanup();
@@ -36,8 +35,6 @@ it("tells the phone app what the page shows, once for each change", () => {
 it("goes to a tapped notification itself, but leaves to the app what it may not open or would lose something", () => {
   vi.useFakeTimers();
   const went: string[] = [];
-  const onNavigate = (event: Event) => went.push((event as CustomEvent<{ path: string }>).detail.path);
-  window.addEventListener(NAVIGATE_EVENT, onNavigate);
   const tap = (detail: unknown) => {
     const taken = !window.dispatchEvent(new CustomEvent("aoe-app-open", { cancelable: true, detail }));
     expect(went, "the app gets its answer first").toEqual([]);
@@ -48,7 +45,7 @@ it("goes to a tapped notification itself, but leaves to the app what it may not 
   const left = { taken: false, went: [] };
   expect(tap(session), "nobody listens at the sign-in").toEqual(left);
 
-  const { unmount } = renderHook(() => usePhoneAppLinks());
+  const { unmount } = renderHook(() => usePhoneAppLinks((path) => went.push(path)));
   expect(tap(session)).toEqual({ taken: true, went: ["/session/s-1"] });
   for (const other of ["https://evil.example/session/s-1", `${window.location.origin}//evil.example/x`, "a:b", null]) {
     expect(tap(other), String(other)).toEqual(left);
@@ -62,9 +59,9 @@ it("goes to a tapped notification itself, but leaves to the app what it may not 
   const object = (event: Event) => event.preventDefault();
   window.addEventListener("beforeunload", object);
   expect(tap(session), "an unsaved skill").toEqual(left);
+  expect(tap(window.location.href).taken, "it stays on this page").toBe(true);
 
   window.removeEventListener("beforeunload", object);
-  window.removeEventListener(NAVIGATE_EVENT, onNavigate);
   unmount();
   vi.useRealTimers();
 });

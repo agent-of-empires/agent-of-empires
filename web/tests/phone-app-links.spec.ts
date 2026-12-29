@@ -1,8 +1,10 @@
 // The phone app asks the open page to go to a tapped notification. A new load would lose what is not saved.
 import { test, expect } from "./helpers/mockedTest";
 import { openReviewPane } from "./helpers/panes";
+import { expectPhoneView, pickPhoneView } from "./helpers/phoneViews";
 import { mockSessionsList } from "./helpers/sessions";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
+import { showMoreOptions, wizard } from "./helpers/wizard";
 
 test("a tapped notification opens its session in the same page, and an unsaved file edit is asked about first", async ({
   page,
@@ -43,5 +45,31 @@ test("a tapped notification opens its session in the same page, and an unsaved f
     if (answer === "dismiss") await expect(editor).toHaveValue("not saved");
   }
   await expect(editor).toHaveCount(0);
+
+  // The person sees the session, whatever covered it, also when it was open already. The form keeps what was typed.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const title = wizard(page).locator("#wizard-title");
+  for (const [path, typed] of [
+    ["/session/two", ""],
+    ["/session/one", "a new one"],
+  ]) {
+    await pickPhoneView(page, "Files");
+    await page.getByTestId("topbar-menu").click();
+    await page.getByRole("button", { name: "New session", exact: true }).click();
+    await showMoreOptions(page);
+    await expect(title).toHaveValue(typed!);
+    await title.fill("a new one");
+    await tap(path!);
+    await expect(wizard(page)).toHaveCount(0);
+    await expectPhoneView(page, "Agent");
+    await expect(page).toHaveURL(new RegExp(path!));
+  }
   expect(loads).toBe(1);
+
+  await page.goto("/session/one?focus=1");
+  await pickPhoneView(page, "Files");
+  await tap("/session/one");
+  await expectPhoneView(page, "Agent");
+  await expect(page).toHaveURL(/focus=1/);
+  expect(page.context().pages()).toHaveLength(1);
 });
