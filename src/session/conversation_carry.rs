@@ -1233,7 +1233,7 @@ fn fork_store(instance: &Instance) -> Option<(&'static AgentDef<'static>, PathBu
 /// The store a structured fork of the sandboxed `source` copies from, or why it can't be forked,
 /// in the user's words.
 pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
-    const NOT_MOVED: &str = "This fork wasn't created, because the source session's sandbox hasn't moved to its own folder yet. Stop the other sandboxed sessions of this agent, run `aoe migrate`, then fork again.";
+    const NOT_MOVED: &str = "This fork wasn't created, because the source session's sandbox hasn't moved to its own folder yet. Stop the other sandboxed sessions of this agent, stop the Daemon (`aoe serve --stop`, or systemd or launchd if they run it), run `aoe migrate`, start the Daemon again, then fork again.";
     const UNCHECKED: &str = "This fork wasn't created, because AoE couldn't check the source session's sandbox. The Daemon's log says why.";
     let profile = source.effective_profile();
     let agent_name = source.agent_name.as_deref();
