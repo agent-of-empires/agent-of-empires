@@ -1606,6 +1606,7 @@ pub(crate) async fn start_server(
                 update_check_shutdown
                     .run_until_cancelled(refresh_plugin_updates_loop())
                     .await;
+                crate::plugin::update_check::stop();
             }
         });
 

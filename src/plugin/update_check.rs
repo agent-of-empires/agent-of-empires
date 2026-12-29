@@ -1,6 +1,7 @@
 //! Update-availability checks for installed external plugins.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -73,6 +74,18 @@ pub async fn outdated_unsaved() -> Vec<UpdateStatus> {
 /// the AoE update interval.
 pub async fn refresh_stale() {
     check_all(false, true).await;
+}
+
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Ends a running check's Git step, for a Daemon that is exiting. Dropping the check
+/// does not: the step is on a blocking thread, which runtime teardown waits for.
+pub fn stop() {
+    STOPPED.store(true, Ordering::SeqCst);
+}
+
+pub(super) fn step_budget() -> super::execution::Budget {
+    super::execution::Budget::lasting(super::CHECK_BUDGET).stopped_by(&STOPPED)
 }
 
 /// Read from disk rather than the registry, which does not see an install made
@@ -314,7 +327,10 @@ pub fn notice(pending: &[PendingUpdate], how: &str) -> Option<String> {
         return None;
     }
     let ids: Vec<&str> = pending.iter().map(|u| u.id.as_str()).collect();
-    Some(format!("\n💡 Plugin updates: {} ({how})\n", ids.join(", ")))
+    let mut ids = ids.join(", ");
+    // They can come from a remote Daemon.
+    ids.retain(|c| !c.is_control());
+    Some(format!("\n💡 Plugin updates: {ids} ({how})\n"))
 }
 
 impl Entry {
@@ -489,7 +505,7 @@ async fn github_available(
     let operation = super::install::begin_operation().map_err(|e| format!("{e:#}"))?;
     // The periodic check leaves the release binary to the update itself, so it
     // holds the operation lock briefly and can be abandoned at any point.
-    let budget = super::execution::Budget::lasting(super::CHECK_BUDGET);
+    let budget = step_budget();
     let fetched = if with_binary {
         super::fetch::fetch_within(&candidate, Some(operation), budget).await
     } else {
@@ -685,6 +701,19 @@ mod tests {
         assert_eq!(
             notice(&pending, "run: aoe plugin outdated").unwrap(),
             "\n💡 Plugin updates: newer (run: aoe plugin outdated)\n"
+        );
+    }
+
+    #[test]
+    fn the_notice_strips_control_characters_a_daemon_sent() {
+        let pending = [PendingUpdate {
+            id: "a\u{1b}]52;c\u{7}\nb".into(),
+            source: "gh:o/a".into(),
+            version: "1.0.0".into(),
+        }];
+        assert_eq!(
+            notice(&pending, "how").unwrap(),
+            "\n💡 Plugin updates: a]52;cb (how)\n"
         );
     }
 

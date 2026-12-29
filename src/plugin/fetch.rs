@@ -729,7 +729,7 @@ pub(super) fn ls_remote_with_operation(
             &staging.mount,
             &staging,
         );
-        let output = super::execution::Budget::lasting(super::CHECK_BUDGET).run(&mut command)?;
+        let output = super::update_check::step_budget().run(&mut command)?;
         if !output.status.success() {
             return Err(git_failure(&["ls-remote"], &output));
         }

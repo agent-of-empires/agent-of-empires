@@ -432,6 +432,9 @@ async fn an_outdated_check_that_cannot_write_the_cache_says_so() {
     use agent_of_empires::plugin::update_check;
     use std::os::unix::fs::PermissionsExt;
 
+    if nix::unistd::geteuid().is_root() {
+        return; // root writes into a read-only directory
+    }
     let _home = isolate();
     let src = tempfile::tempdir().unwrap();
     let manifest = "id = \"acme.local\"\nname = \"Local\"\nversion = \"0.1.0\"\napi_version = 2\n";

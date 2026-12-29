@@ -5880,7 +5880,7 @@ else:
         let mut prepared = prepare_update("acme.budget", true, Some(operation.clone()))
             .await
             .unwrap();
-        prepared.fetched.budget = super::super::execution::Budget::controlled_for_test(&EXPIRED);
+        prepared.fetched.budget = super::super::execution::Budget::new().stopped_by(&EXPIRED);
         let mut rollback = fetch::test_gate::install(&final_dir, "rollback");
         let log_path = effects.path().join("operation.log");
         let log = OperationLog::file(&log_path).unwrap();

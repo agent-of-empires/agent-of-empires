@@ -1,6 +1,7 @@
 //! Fixed plugin Git/build budget and incarnation-bound writer settlement.
 use std::io::Read;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -12,8 +13,8 @@ pub(super) const DIAGNOSTIC_LIMIT: usize = 64 * 1024;
 #[derive(Clone, Copy)]
 pub(super) struct Budget {
     deadline: Instant,
-    #[cfg(test)]
-    expired: Option<&'static std::sync::atomic::AtomicBool>,
+    /// Set to end a command before its deadline.
+    stop: Option<&'static AtomicBool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -46,25 +47,19 @@ impl Budget {
     pub(super) fn lasting(limit: Duration) -> Self {
         Self {
             deadline: Instant::now() + limit,
-            #[cfg(test)]
-            expired: None,
+            stop: None,
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn controlled_for_test(expired: &'static std::sync::atomic::AtomicBool) -> Self {
+    pub(super) fn stopped_by(self, stop: &'static AtomicBool) -> Self {
         Self {
-            expired: Some(expired),
-            ..Self::new()
+            stop: Some(stop),
+            ..self
         }
     }
 
     fn is_expired(self) -> bool {
-        #[cfg(test)]
-        if let Some(expired) = self.expired {
-            return expired.load(std::sync::atomic::Ordering::SeqCst);
-        }
-        Instant::now() >= self.deadline
+        self.stop.is_some_and(|stop| stop.load(Ordering::SeqCst)) || Instant::now() >= self.deadline
     }
 
     pub(super) fn run(self, command: &mut Command) -> Result<Output> {
@@ -259,7 +254,7 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let task = tokio::task::spawn_blocking(move || {
-            Budget::controlled_for_test(&EXPIRED).run(&mut command)
+            Budget::new().stopped_by(&EXPIRED).run(&mut command)
         });
         tokio::time::timeout(Duration::from_secs(5), &mut observe.entered)
             .await
@@ -386,7 +381,7 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let task = tokio::task::spawn_blocking(move || {
-            Budget::controlled_for_test(&EXPIRED).run(&mut command)
+            Budget::new().stopped_by(&EXPIRED).run(&mut command)
         });
         tokio::time::timeout(Duration::from_secs(5), &mut observe.entered)
             .await
