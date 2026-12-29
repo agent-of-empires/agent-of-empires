@@ -1096,7 +1096,8 @@ fn native_attach_switches_an_existing_client_without_updating_environment() {
     use agent_of_empires::tmux::Session;
 
     require_tmux!();
-    let mut h = TuiTestHarness::new("switch_attach_environment");
+    let mut h = TuiTestHarness::new_in_tmp("switch_attach_environment");
+    h.set_env("SHELL", "/bin/sh");
     h.stop_daemon_on_drop();
     let bin = h.install_path_command("fake-agent");
     fs::write(
