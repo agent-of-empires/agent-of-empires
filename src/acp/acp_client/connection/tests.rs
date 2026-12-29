@@ -2067,6 +2067,72 @@ async fn a_cancel_naming_another_turn_changes_nothing() {
     fake.agent.abort();
 }
 
+/// omp holds `session/prompt` open, sending nothing, while a background job
+/// runs, also for a turn after the one that started it (#8459).
+#[tokio::test(start_paused = true)]
+async fn a_running_background_job_holds_later_turns_until_it_ends() {
+    let _app = crate::session::test_support::isolate_app_dir();
+    let job = |state: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-job","update":{{"sessionUpdate":"tool_call_update","toolCallId":"c1","rawOutput":{{"details":{{"async":{{"state":"{state}","jobId":"j"}}}}}}}}}}}}"#
+        )
+    };
+    let chunk = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-job","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"waiting"}}}}"#;
+    async fn stopped(events: &mut mpsc::Receiver<Event>) -> String {
+        loop {
+            if let Some(Event::Stopped { reason, .. }) = events.recv().await {
+                return reason;
+            }
+        }
+    }
+    let prompt = || {
+        ClientCmd::Prompt(PromptInput::from(vec![ContentBlock::Text(
+            TextContent::new("hi"),
+        )]))
+    };
+    // How the first turn ends, and whether its job then holds the second.
+    for (first_stop, holds) in [("cancelled", true), ("end_turn", false)] {
+        let running = job("running");
+        let prompts = AtomicBool::new(false);
+        let (ready, mut fake) = spawn_fake_connection_for(
+            &crate::acp::agent_profiles::OMP,
+            ExpectedAgent::Gemini,
+            "s-job",
+            None,
+            false,
+            "",
+            None,
+            None,
+            None,
+            None,
+            move |id| {
+                if prompts.swap(true, Ordering::SeqCst) {
+                    return vec![chunk.to_string()];
+                }
+                let reply = format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"{first_stop}"}}}}"#
+                );
+                vec![running.clone(), reply]
+            },
+        )
+        .await;
+        ready.expect("handshake ok");
+        fake.cmd_tx.send(prompt()).await.unwrap();
+        stopped(&mut fake.event_rx).await;
+        fake.cmd_tx.send(prompt()).await.unwrap();
+
+        let wait = Duration::from_secs(20 * 60);
+        let early = tokio::time::timeout(wait, stopped(&mut fake.event_rx)).await;
+        assert_eq!(early.is_err(), holds, "{first_stop}: {early:?}");
+        if holds {
+            write_line(&fake.agent_write, &job("completed")).await;
+            assert_eq!(stopped(&mut fake.event_rx).await, "prompt_orphaned");
+        }
+        fake.connection.abort();
+        fake.agent.abort();
+    }
+}
+
 /// A child cancel reaches the agent addressed to the child and only when the
 /// child announced `cancel`; the root turn's cancel stays a separate command.
 #[tokio::test]

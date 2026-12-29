@@ -6,6 +6,8 @@ use crate::acp::state::Event;
 use agent_client_protocol::v1::schema::{
     CompactionStatus, ContentBlock, SessionUpdate, ToolCallContent, ToolCallStatus,
 };
+use std::collections::HashSet;
+use std::sync::Mutex;
 use tokio::sync::mpsc;
 use tracing::trace;
 
@@ -327,6 +329,56 @@ pub(super) fn detect_off_protocol_work_completed(
                 None
             }
         })
+}
+
+/// Tool calls whose background job has no reported end, for an agent that [reports background
+/// jobs](agent_profiles::AgentProfile::reports_background_jobs). Kept for the connection, not
+/// the turn: a job outlives a cancelled turn, and the agent holds the next one open for it
+/// without announcing it again. Keyed by tool call, since a call that spawns several jobs
+/// reports one state under a changing `jobId`.
+#[derive(Debug, Default)]
+pub(super) struct BackgroundJobs(Mutex<HashSet<String>>);
+
+impl BackgroundJobs {
+    pub(super) fn observe(&self, update: &SessionUpdate) {
+        match update {
+            // The agent accounts for a turn only once its jobs are done, and an end that fell
+            // between turns was never sent.
+            SessionUpdate::UsageUpdate(u) if u.cost.is_some() => self.clear(),
+            SessionUpdate::ToolCallUpdate(u) => {
+                let Some(state) = u
+                    .fields
+                    .raw_output
+                    .as_ref()
+                    .and_then(|raw| raw.pointer("/details/async/state"))
+                else {
+                    return;
+                };
+                let mut jobs = self.0.lock().expect("background jobs mutex poisoned");
+                if state == "running" {
+                    jobs.insert(u.tool_call_id.0.to_string());
+                } else {
+                    jobs.remove(&*u.tool_call_id.0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn running(&self) -> bool {
+        !self
+            .0
+            .lock()
+            .expect("background jobs mutex poisoned")
+            .is_empty()
+    }
+
+    pub(super) fn clear(&self) {
+        self.0
+            .lock()
+            .expect("background jobs mutex poisoned")
+            .clear();
+    }
 }
 
 /// Wake signal from a non-failed `ScheduleWakeup` tool update. The initial

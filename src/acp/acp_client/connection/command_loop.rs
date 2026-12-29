@@ -641,6 +641,7 @@ impl Session {
                 // Before the replay below, which may arm the new conversation.
                 self.shared.forget_windows();
                 self.shared.between_prompt.reset_for_prompt();
+                self.shared.background_jobs.clear();
                 for event in self.shared.aoe.session_reset() {
                     self.shared.emit(event).await;
                 }

@@ -20,7 +20,7 @@ use tracing::{debug, info};
 use crate::acp::acp_client::aoe_ingress::{AoeIngress, Ingested};
 use crate::acp::acp_client::between_prompt::BetweenPromptTracker;
 use crate::acp::acp_client::lifecycle::{
-    forward_lifecycle_signals, LifecycleEnvelope, LifecycleSignal, TerminalClaim,
+    forward_lifecycle_signals, BackgroundJobs, LifecycleEnvelope, LifecycleSignal, TerminalClaim,
 };
 use crate::acp::acp_client::pre_assignment::PreAssignment;
 use crate::acp::acp_client::rate_limit::{
@@ -121,6 +121,7 @@ pub(super) struct Shared {
     pub(super) prompt_epoch: AtomicU64,
     lifecycle_tx: mpsc::Sender<LifecycleEnvelope>,
     pub(super) between_prompt: BetweenPromptTracker,
+    pub(super) background_jobs: BackgroundJobs,
     pub(super) turns: Arc<TurnTracker>,
     /// Rejected quota windows, each with its reset when one was reported (#3028, #3152).
     pub(super) rate_limit_rejections: Arc<CapturedWindows>,
@@ -214,6 +215,7 @@ impl Shared {
             prompt_epoch: AtomicU64::new(0),
             lifecycle_tx,
             between_prompt: BetweenPromptTracker::default(),
+            background_jobs: Default::default(),
             turns: state.turns.clone(),
             rate_limit_rejections: state.rate_limit_rejections.clone(),
             unowned_windows: state.unowned_windows.clone(),
@@ -677,6 +679,9 @@ impl Shared {
         );
         if lifecycle.is_some() || wakeup.is_some() {
             self.first_event_after_attach.store(true, Ordering::Relaxed);
+        }
+        if self.profile.reports_background_jobs && !suppressing {
+            self.background_jobs.observe(&notification.update);
         }
         let prompt_active = self.prompt_in_flight.load(Ordering::Acquire);
         let failed_main_turn = !prompt_active && self.terminal_claim.failed();
