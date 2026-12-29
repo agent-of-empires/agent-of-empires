@@ -3666,7 +3666,7 @@ function AppContent({
   // On /, also hold it until setup status answers, so first run's form opens over a settled dashboard. Deep links
   // render without it, so a stalled /api/setup can't blank them.
   if (!serverAboutLoaded || (setup.status === undefined && location.pathname === "/")) {
-    return <div className="h-(--app-height) bg-surface-900 safe-area-inset" />;
+    return <AppShellSkeleton />;
   }
 
   // A phone shows one page at a time, the landing page or a Session, with the session list in a drawer that pushes

@@ -547,10 +547,11 @@
     },
     {
       "id": "app-shell.loading-skeleton",
-      "kind": "out-of-scope",
+      "kind": "mocked-playwright",
       "risk": "low",
-      "reason": "Static placeholder shown until the first load; no user flow",
-      "components": ["web/src/components/AppShellSkeleton.tsx"]
+      "specs": ["tests/start-placeholder.spec.ts"],
+      "components": ["web/src/components/AppShellSkeleton.tsx"],
+      "notes": "Holds the start's three requests one after the other: the loading shape stays, without a fade, until the dashboard opens."
     },
     {
       "id": "terminal.mobile-live-view",
