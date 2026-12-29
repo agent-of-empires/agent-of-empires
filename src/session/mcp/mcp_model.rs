@@ -1826,7 +1826,7 @@ mod tests {
                 .insert("work-omp".into(), "omp".into());
         })
         .unwrap();
-        let keys = |mut scope: ToggleScope| async move {
+        let keys = |scope: ToggleScope| async move {
             let rows = toggle_rows(scope).await.rows;
             rows.into_iter().map(|r| r.key).collect::<Vec<_>>()
         };
