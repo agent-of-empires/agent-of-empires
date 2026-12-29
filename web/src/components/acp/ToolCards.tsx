@@ -42,8 +42,11 @@ interface Props {
   nested?: boolean;
 }
 
-export function ToolCard({ tool, result, nested }: Props) {
+export function ToolCard({ tool, result: sent, nested }: Props) {
   const profile = useAgentProfile();
+  // The daemon's sentence is not output: a card would count its lines or list it as a match.
+  const withheld = sent?.outputRedacted === true;
+  const result = withheld ? { ...sent, text: "" } : sent;
   // A child's launch card, however the transcript folded it, shows its roster state.
   const hasRecord = useSubagentFor(tool.id) !== undefined;
   const delegated = hasRecord && !nested && !classifyWorkflow(tool, profile);
@@ -62,7 +65,12 @@ export function ToolCard({ tool, result, nested }: Props) {
     ) : (
       card
     );
-  return <ToolIdProvider id={tool.id}>{content}</ToolIdProvider>;
+  return (
+    <ToolIdProvider id={tool.id}>
+      {content}
+      {withheld && <p className="px-3 pb-1 text-xs md:text-meta italic text-text-muted">{sent.text}</p>}
+    </ToolIdProvider>
+  );
 }
 
 const KIND_CARDS: Record<string, (props: { tool: ToolCall; result?: ActivityRow }) => ReactNode> = {

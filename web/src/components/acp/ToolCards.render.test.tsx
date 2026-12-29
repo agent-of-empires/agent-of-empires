@@ -328,13 +328,16 @@ describe("presentation icon", () => {
 });
 
 describe("withheld reply", () => {
-  it.each([
-    [true, true],
-    [undefined, false],
-  ])("outputRedacted %s shows the chip on the collapsed card: %s", (outputRedacted, shown) => {
-    const tool = makeToolCall({ kind: "other", tool_presentation: { label: "Consult" } });
-    const { text } = renderCard(tool, makeCompletion({ text: "the reply", outputRedacted }));
-    expect(text().includes("reply withheld")).toBe(shown);
+  const note = "The agent did not share this reply.";
+  it.each<[string, Partial<ToolCall>, string]>([
+    ["presented", { kind: "other", tool_presentation: { label: "Consult" } }, "Consult"],
+    ["search", { kind: "search", args_preview: args({ pattern: "TODO" }) }, "TODO"],
+    ["think", { kind: "think", name: "Reasoning" }, "Reasoning"],
+  ])("a collapsed %s card says so once and never counts it as output", (_name, fields, header) => {
+    const { text } = renderCard(makeToolCall(fields), makeCompletion({ text: note, outputRedacted: true }));
+    expect(text()).toContain(header);
+    expect(text().split(note)).toHaveLength(2);
+    expect(text()).not.toContain("1 match");
   });
 });
 

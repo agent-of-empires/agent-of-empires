@@ -466,18 +466,11 @@ export function PresentedToolCard({ tool, result }: ToolCardProps) {
       icon={<Icon className={ICON} />}
       label={label ?? tool.name}
       primary={primary}
-      meta={
-        <>
-          {chips?.map((chip, i) => (
-            <span key={`${i}-${chip}`} className={TABULAR_META}>
-              {chip}
-            </span>
-          ))}
-          {result?.outputRedacted && (
-            <span className="shrink-0 text-[11px] md:text-meta text-text-dim">reply withheld</span>
-          )}
-        </>
-      }
+      meta={chips?.map((chip, i) => (
+        <span key={`${i}-${chip}`} className={TABULAR_META}>
+          {chip}
+        </span>
+      ))}
       expanded={open}
       onToggle={hasBody ? () => setOpen((v) => !v) : undefined}
       startedAt={tool.started_at}
