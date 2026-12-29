@@ -51,7 +51,7 @@ import { FilterChips } from "./sidebar/FilterChips";
 import { useMenuFilters } from "./sidebar/useMenuFilters";
 import { loadFilterBar, saveFilterBar } from "./sidebar/savedFilterBar";
 import { SidebarNav } from "./sidebar/SidebarNav";
-import { PluginPageDrawerRows } from "./plugin/PluginPageButtons";
+import { PluginPageDrawerRows, PluginPageSidebarRows } from "./plugin/PluginPageButtons";
 import { NewGroupDialog } from "./sidebar/NewGroupDialog";
 import { TrashMenu } from "./sidebar/TrashMenu";
 import { UnusedLine } from "./sidebar/UnusedLine";
@@ -465,13 +465,7 @@ export function WorkspaceSidebar(props: Props) {
         {/* New session and Search scroll away with the list, as Claude's do; the list's title row, with its list options
             and filters, stays at the top. */}
         <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
-          <SidebarNav
-            compact={compact}
-            offline={offline}
-            open={open}
-            onNew={() => props.onNew()}
-            onSearch={props.onOpenPalette}
-          />
+          <SidebarNav compact={compact} offline={offline} onNew={() => props.onNew()} onSearch={props.onOpenPalette} />
           {/* The canvas gradient, fixed to the viewport, so the pinned row matches what it scrolls over. */}
           <div
             ref={padScrollerForPinnedRow}
@@ -696,6 +690,7 @@ export function WorkspaceSidebar(props: Props) {
           </div>
         </div>
 
+        <PluginPageSidebarRows compact={compact} visible={open} />
         {/* The rail is a fixed 88px, so its controls stack to fit a scaled root font. */}
         <div
           className={`relative p-2 max-md:px-4 max-md:pb-[max(0.75rem,env(safe-area-inset-bottom))] max-md:sticky max-md:bottom-0 max-md:bg-surface-950 max-md:gap-2 flex items-center ${

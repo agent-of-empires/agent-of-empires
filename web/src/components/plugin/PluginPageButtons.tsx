@@ -7,34 +7,48 @@ import { sessionRowChromeClass } from "../../lib/sessionRowChrome";
 import { requestNavigate } from "../../lib/sessionRoute";
 import { CornerCount } from "../CornerCount";
 import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
-import { COUNT_PILL } from "../sidebar/styles";
+import { COUNT_PILL, NAV_ROW, NAV_ROW_IDLE } from "../sidebar/styles";
 
-/** Idle color for a sidebar action row. The open page replaces it with the session row's active fill. */
-export const sidebarRowIdleClass = "text-text-secondary hover:bg-surface-800 hover:text-text-primary";
+/** A page's icon and name in a row, in the waiting colour while its count waits for you, as a waiting Session's title. */
+export function PageRowTitle({ page, iconClass = "size-4" }: { page: PluginPage; iconClass?: string }) {
+  const waiting = pageCount(usePluginUiEntries(), page) !== null;
+  return (
+    <>
+      <PluginIdentityIcon icon={page.icon} className={`${iconClass} ${waiting ? "text-status-waiting-text" : ""}`} />
+      <span className={`truncate ${waiting ? "text-status-waiting-text font-semibold" : ""}`}>{page.title}</span>
+      <PageRowCount page={page} />
+    </>
+  );
+}
 
-/** The page's icon with its count on the corner, where a control shows no title. */
-function PageIconCount({ page }: { page: PluginPage }) {
+/** The page's icon with its count on the corner, where a control shows no title. `waitingClass` is the waiting colour
+ *  checked against that control's fill. */
+function PageIconCount({ page, waitingClass }: { page: PluginPage; waitingClass: string }) {
   const count = pageCount(usePluginUiEntries(), page);
   return (
     <span className="relative">
-      <PluginIdentityIcon icon={page.icon} />
+      <PluginIdentityIcon icon={page.icon} className={`size-4 ${count ? waitingClass : ""}`} />
       {/* Within a 32px button's edge, where TopBarPluginStrip clips. */}
-      <CornerCount count={count?.count ?? 0} testId="plugin-page-count" right="-right-2" />
+      <CornerCount count={count?.count ?? 0} testId="plugin-page-count" right="-right-2" waiting />
     </span>
   );
 }
 
-/** The page's count as an accent pill at the end of a row. Decorative: the row's name carries it. */
+/** The page's count at the end of a row, as a Group header counts what waits for you. Decorative: the row's name
+ *  carries it. */
 export function PageRowCount({ page }: { page: PluginPage }) {
   const count = pageCount(usePluginUiEntries(), page);
   if (!count) return null;
   return (
+    // The tint's text is stepped for the sidebar's colour, so that lies under it on a hovered or open row too.
     <span
       aria-hidden="true"
       data-testid="plugin-page-count"
-      className={`ml-auto ${COUNT_PILL} font-mono bg-brand-600 text-text-on-brand`}
+      className="ml-auto shrink-0 flex rounded-full bg-surface-950"
     >
-      {countText(count.count)}
+      <span className={`${COUNT_PILL} font-mono bg-status-waiting-count text-status-waiting-count-text`}>
+        {countText(count.count)}
+      </span>
     </span>
   );
 }
@@ -107,7 +121,7 @@ export function PluginPageButton({
       aria-current={current ? "page" : undefined}
       title={name}
     >
-      <PageIconCount page={page} />
+      <PageIconCount page={page} waitingClass="text-status-waiting-badge-text" />
     </button>
   );
 }
@@ -115,13 +129,11 @@ export function PluginPageButton({
 function SidebarPageRow({
   page,
   compact,
-  rowClass,
   current,
   visible,
 }: {
   page: PluginPage;
   compact: boolean;
-  rowClass: string;
   current: boolean;
   visible: boolean;
 }) {
@@ -149,26 +161,23 @@ function SidebarPageRow({
       ref={ref}
       type="button"
       onClick={() => requestNavigate(path)}
-      className={`${rowClass} ${current ? sessionRowChromeClass(true, false) : sidebarRowIdleClass} ${compact ? "justify-center" : ""}`}
+      className={`${NAV_ROW} ${current ? sessionRowChromeClass(true, false) : NAV_ROW_IDLE} ${compact ? "justify-center" : ""}`}
       aria-label={compact || name !== page.title ? name : undefined}
       aria-current={current ? "page" : undefined}
       title={compact || name !== page.title ? name : undefined}
     >
-      {compact ? <PageIconCount page={page} /> : <PluginIdentityIcon icon={page.icon} />}
-      {!compact && <span className="truncate">{page.title}</span>}
-      {!compact && <PageRowCount page={page} />}
+      {compact ? <PageIconCount page={page} waitingClass="text-status-waiting-text" /> : <PageRowTitle page={page} />}
     </button>
   );
 }
 
-/** A wide screen's sidebar rows for pages placed there, in the sidebar's actions; icon only on the compact rail. */
+/** A wide screen's sidebar rows for pages placed there, pinned above its footer as in a phone's drawer; icon only on
+ *  the compact rail. */
 export function PluginPageSidebarRows({
   compact,
-  rowClass,
   visible = true,
 }: {
   compact: boolean;
-  rowClass: string;
   /** False while the sidebar column is collapsed. The key changes, so a focused row remounts and hands focus to its header button. */
   visible?: boolean;
 }) {
@@ -176,20 +185,28 @@ export function PluginPageSidebarRows({
   const pathname = window.location.pathname;
 
   if (!pages.length) return null;
-  return pages.map((page) => {
-    const path = pluginPagePath(page);
-    return (
-      <SidebarPageRow
-        // Visibility is in the key so hiding remounts the row and its cleanup can hand focus to the header button.
-        key={`${path}:${visible ? "open" : "closed"}`}
-        page={page}
-        compact={compact}
-        rowClass={rowClass}
-        current={pathname === path}
-        visible={visible}
-      />
-    );
-  });
+  return (
+    <nav
+      aria-label="Plugin pages"
+      className={`max-md:hidden flex max-h-[30dvh] shrink-0 flex-col gap-0.5 overflow-y-auto border-t border-surface-700/40 pt-2 ${
+        compact ? "px-1" : "px-2"
+      }`}
+    >
+      {pages.map((page) => {
+        const path = pluginPagePath(page);
+        return (
+          <SidebarPageRow
+            // Visibility is in the key so hiding remounts the row and its cleanup can hand focus to the header button.
+            key={`${path}:${visible ? "open" : "closed"}`}
+            page={page}
+            compact={compact}
+            current={pathname === path}
+            visible={visible}
+          />
+        );
+      })}
+    </nav>
+  );
 }
 
 function DrawerPageRow({ page }: { page: PluginPage }) {
@@ -207,9 +224,7 @@ function DrawerPageRow({ page }: { page: PluginPage }) {
       aria-label={name !== page.title ? name : undefined}
       aria-current={current ? "page" : undefined}
     >
-      <PluginIdentityIcon icon={page.icon} className="size-[18px]" />
-      <span className="truncate">{page.title}</span>
-      <PageRowCount page={page} />
+      <PageRowTitle page={page} iconClass="size-[18px]" />
     </button>
   );
 }
