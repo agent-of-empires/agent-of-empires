@@ -438,6 +438,7 @@ impl HomeView {
             live_send_chords,
             tool_hotkey_cache: Vec::new(),
             tool_picker_dialog: None,
+            plugin_link_picker_dialog: None,
             file_watch,
             disk_watch,
             config_watch,

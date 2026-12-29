@@ -96,16 +96,22 @@ export function useDraftPersistence(
       save();
       onLeave();
     };
+    // Like unsaved file edits: ask before leaving when the draft could not be stored. The page may stay, so this
+    // only saves; pagehide does the rest.
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (save()) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
     // iOS Safari fires pagehide only on real unload, not on app switch.
     const onHidden = () => {
       if (document.visibilityState === "hidden") flush();
     };
-    // The page may stay after this one, so a waiting Send does too.
-    window.addEventListener("beforeunload", save);
+    window.addEventListener("beforeunload", onBeforeUnload);
     window.addEventListener("pagehide", flush);
     document.addEventListener("visibilitychange", onHidden);
     return () => {
-      window.removeEventListener("beforeunload", save);
+      window.removeEventListener("beforeunload", onBeforeUnload);
       window.removeEventListener("pagehide", flush);
       document.removeEventListener("visibilitychange", onHidden);
       flush();
