@@ -70,7 +70,7 @@ impl ServeStopRequest {
     pub(crate) fn run(
         self,
         jobs: &mut ServeJobs,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static {
+    ) -> impl Future<Output = anyhow::Result<Option<String>>> + Send + 'static {
         let (attempt, ticket) = self.retry.unwrap_or_else(|| {
             (
                 0,
@@ -79,7 +79,8 @@ impl ServeStopRequest {
         });
         async move {
             match ticket.finish(attempt).await? {
-                JobResult::Stopped | JobResult::Retried { .. } => Ok(()),
+                JobResult::Stopped(note) => Ok(note),
+                JobResult::Retried { .. } => Ok(None),
                 JobResult::Failed(message) => Err(anyhow::anyhow!(message)),
                 _ => anyhow::bail!("The dashboard stop returned an unrelated result"),
             }

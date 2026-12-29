@@ -3333,9 +3333,10 @@ impl TuiControlLease {
         Ok(port)
     }
 
-    pub(crate) async fn stop(&self) -> Result<()> {
+    /// Returns a note for the user if a service manager may start aoe again.
+    pub(crate) async fn stop(&self) -> Result<Option<String>> {
         if self.target.process.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         stop_daemon_locked(&self.transaction, AfterStop::Nothing, false).await
     }
@@ -3505,7 +3506,9 @@ pub(crate) async fn stop_daemon() -> Result<()> {
             println!("Stopped aoe serve daemon (PID {pid})");
             Ok(())
         }
-        _ => stop_daemon_locked(&transaction, AfterStop::Nothing, true).await,
+        _ => stop_daemon_locked(&transaction, AfterStop::Nothing, true)
+            .await
+            .map(drop),
     }
 }
 
@@ -3522,33 +3525,34 @@ async fn stop_starting_daemon() -> Result<Option<u32>> {
         return Ok(None);
     }
     // Twice, because the last startup steps finish before the normal shutdown runs.
-    terminate(&process, pid, 2 * UNREADY_DAEMON_GRACE, true).await?;
+    if let Some(note) = terminate(&process, pid, 2 * UNREADY_DAEMON_GRACE).await? {
+        eprintln!("{note}");
+    }
     Ok(Some(pid))
 }
 
 /// SIGTERM, then SIGKILL after `grace`; returns once the process has exited. A service manager that
 /// does not see the Daemon as ready is asked first. The lifecycle lock does not tell: a Daemon
-/// releases it even if READY could not be sent.
+/// releases it even if READY could not be sent. Returns a note for the user if the manager may start
+/// aoe again.
 async fn terminate(
     process: &crate::process::CapturedProcess,
     pid: u32,
     grace: std::time::Duration,
-    announce: bool,
-) -> Result<()> {
+) -> Result<Option<String>> {
+    let mut note = None;
     if let Some(service) = crate::daemon::serve_files::recorded_service() {
         let manager = service.manager.name();
         if !tokio::task::spawn_blocking(move || service.stop_unready(pid)).await? {
             tracing::warn!(target: "serve.shutdown", pid, manager, "service stop not confirmed");
-            if announce {
-                eprintln!(
-                    "Note: {manager} did not confirm the stop and may start aoe again. If it does, \
-                     stop its service there."
-                );
-            }
+            note = Some(format!(
+                "Note: {manager} did not confirm that aoe stays stopped. If aoe starts again, stop \
+                 its service there."
+            ));
         }
     }
     if process.exited()? {
-        return Ok(());
+        return Ok(note);
     }
     tracing::info!(target: "serve.shutdown", pid, "sending SIGTERM to daemon");
     process.signal(nix::libc::SIGTERM)?;
@@ -3571,7 +3575,7 @@ async fn terminate(
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    Ok(())
+    Ok(note)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3631,11 +3635,12 @@ fn check_lifetime_lock(
     Ok(())
 }
 
+/// Returns the note of [`terminate`], which `announce` prints.
 async fn stop_daemon_locked(
     transaction: &crate::daemon::lifecycle::Transaction,
     next: AfterStop,
     announce: bool,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let path = pid_file_path()?;
 
     if !path.exists() {
@@ -3659,14 +3664,14 @@ async fn stop_daemon_locked(
         if let Some(notice) = stale_cleanup_notice(pid, announce) {
             println!("{notice}");
         }
-        return Ok(());
+        return Ok(None);
     }
     // A pid we cannot signal has no capturable handle below, so settle a foreign
     // owner here without signalling.
     if probe == DaemonProbeDisposition::Indeterminate
         && inspect_daemon_process(pid) == DaemonProcessIdentity::Foreign
     {
-        return bail_foreign_pid(pid);
+        bail_foreign_pid(pid)?;
     }
 
     // Capture before inspecting custody, so process exit or PID reuse during
@@ -3692,7 +3697,7 @@ async fn stop_daemon_locked(
                 );
             }
         }
-        DaemonProcessIdentity::Foreign => return bail_foreign_pid(pid),
+        DaemonProcessIdentity::Foreign => bail_foreign_pid(pid)?,
         DaemonProcessIdentity::Indeterminate => {
             bail!(
                 "Could not verify whether PID {} is an aoe serve daemon; \
@@ -3707,13 +3712,7 @@ async fn stop_daemon_locked(
             && !process.exited()?,
         "Daemon incarnation changed during authorization; preserving serve state"
     );
-    terminate(
-        &process,
-        pid as u32,
-        std::time::Duration::from_secs(7),
-        announce,
-    )
-    .await?;
+    let note = terminate(&process, pid as u32, std::time::Duration::from_secs(7)).await?;
     // Held so the state is deleted only while nothing else owns the namespace.
     let _lifetime = lifetime_after_exit(transaction, next).await?.context(
         "Daemon exited, but another process holds the serve lifetime lease; preserving serve state",
@@ -3721,8 +3720,11 @@ async fn stop_daemon_locked(
     clear_serve_state(pid);
     if announce {
         println!("Stopped aoe serve daemon (PID {})", pid);
+        if let Some(note) = &note {
+            eprintln!("{note}");
+        }
     }
-    Ok(())
+    Ok(note)
 }
 
 /// Print the running daemon's PID, mode, URLs, and log path. Exits

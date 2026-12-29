@@ -182,7 +182,7 @@ pub struct App {
     pending_smart_rename: Option<String>,
     daemon_restart: Option<DaemonRestart>,
     dashboard_stop_request: Option<DashboardStopRequest>,
-    dashboard_stop: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
+    dashboard_stop: Option<tokio::sync::oneshot::Receiver<Result<Option<String>, String>>>,
     dashboard_launch: Option<
         tokio::sync::oneshot::Receiver<
             Result<crate::cli::serve::TuiDashboardLaunch, crate::tui::dialogs::ServeLaunchFailure>,
@@ -3534,16 +3534,21 @@ impl App {
         true
     }
 
-    fn finish_dashboard_stop(&mut self, result: Result<(), String>) {
+    fn finish_dashboard_stop(&mut self, result: Result<Option<String>, String>) {
         self.dashboard_stop = None;
         self.dashboard_stop_request = None;
         self.home.dashboard_stop = None;
         if let Some(serve) = &mut self.home.serve_view {
-            serve.finish_stop(result.clone());
+            serve.finish_stop(result.clone().map(drop));
         }
-        let message = result.err().unwrap_or_else(|| {
-            "Daemon stopped by this TUI. Reconnect explicitly to start a local runtime.".to_owned()
-        });
+        let message = result.map_or_else(
+            |error| error,
+            |note| {
+                let stopped = "Daemon stopped by this TUI. Reconnect explicitly to start a local \
+                               runtime.";
+                note.map_or_else(|| stopped.to_owned(), |note| format!("{stopped} {note}"))
+            },
+        );
         self.home.set_sidebar_source(
             crate::tui::session_feed::SidebarSource::Disconnected,
             Some(&message),

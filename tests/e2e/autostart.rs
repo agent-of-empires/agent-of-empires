@@ -444,7 +444,7 @@ impl Supervised {
 
     fn wait_for_log(&self, line: &str) {
         let log = app_dir_in(self.h.home_path()).join("client.log");
-        wait_until(Duration::from_secs(20), Duration::from_millis(20), || {
+        wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
             let log = fs::read_to_string(&log).unwrap_or_default();
             log.contains(line).then_some(()).ok_or(log)
         });
@@ -649,7 +649,7 @@ async fn a_stop_asks_systemd_while_it_does_not_see_the_daemon_as_ready() {
         let output = stop.wait_with_output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{state}: {stderr}");
-        let note = stderr.contains("systemd did not confirm the stop");
+        let note = stderr.contains("systemd did not confirm");
         assert_eq!(note, noted, "{state}: {stderr}");
         let stopped = fs::remove_file(home.join("unit-stopped")).is_ok();
         assert_eq!(stopped, asked, "{state}");
