@@ -148,10 +148,7 @@ impl HomeView {
         }
         let running = match self.view_mode {
             ViewMode::Structured if inst.is_structured() => {
-                return Note(
-                    "Structured view",
-                    "This session is a transcript. Click its row to read it.",
-                );
+                return Note("Structured view", "This session runs in the Web dashboard.");
             }
             ViewMode::Structured => inst.status != Status::Stopped,
             ViewMode::Terminal | ViewMode::Tool(_) => matches!(
