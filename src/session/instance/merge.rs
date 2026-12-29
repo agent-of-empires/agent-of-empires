@@ -391,8 +391,12 @@ impl Instance {
         self.import_pending = None;
         self.fork_pending = None;
 
-        // As after an agent switch, a restored owner needs the Terminal rebind.
-        self.terminal_rebind_pending = owner.is_some();
+        // As after an agent switch, another CLI's owner needs the Terminal rebind. An alias
+        // or an account name must not block Terminal view.
+        self.terminal_rebind_pending = owner
+            .as_deref()
+            .and_then(crate::agents::terminal_tool_for_acp_agent)
+            .is_some_and(|tool| tool != self.tool);
         self.agent_name = owner;
     }
 
