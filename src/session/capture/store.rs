@@ -1,7 +1,7 @@
 //! An agent's native conversation store and the transcripts in it, from its declared `store`.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -134,6 +134,11 @@ impl DirId {
             ino: metadata.ino(),
         })
     }
+
+    /// Whether this is the directory a scan stamped.
+    fn is(&self, stamp: Option<&Stamp>) -> bool {
+        stamp.is_some_and(|&(dev, ino, _)| (dev, ino) == (self.dev, self.ino))
+    }
 }
 
 /// The directories a store's declared `transcript` layout led to for one conversation.
@@ -180,26 +185,35 @@ pub fn transcript_dirs(
     let leaf = transcript_name(layout, session_id).ok()?;
     let root = store.join(layout.directory);
     let root_id = DirId::of(&root)?;
-    let folders = match (0..STABLE_SCAN_ATTEMPTS).find_map(|_| search(&root, &leaf)) {
+    match (0..STABLE_SCAN_ATTEMPTS).find_map(|_| search(&root, &leaf)) {
         // Never stable: the conversation may be in a folder this view missed.
-        None => Vec::new(),
-        Some(found) if found.holders.is_empty() => return None,
-        Some(found) => {
-            let folders: Option<Vec<_>> = found
-                .holders
-                .into_iter()
-                .map(|name| {
-                    let folder = DirId::of(&root.join(&name))?;
-                    Some((name.into_string().ok()?, folder))
-                })
-                .collect();
-            folders.filter(|_| found.complete).unwrap_or_default()
-        }
-    };
-    Some(TranscriptDirs {
+        None => Some(TranscriptDirs {
+            root: root_id,
+            folders: Vec::new(),
+        }),
+        Some(found) if found.holders.is_empty() => None,
+        Some(found) => Some(record(&root, root_id, found)),
+    }
+}
+
+/// The folders `found` saw the file in. It proves nothing if one of their names, or the
+/// root, now leads elsewhere.
+fn record(root: &Path, root_id: DirId, found: Search) -> TranscriptDirs {
+    let folders: Option<Vec<_>> = found
+        .holders
+        .iter()
+        .map(|name| {
+            let folder = DirId::of(&root.join(name)).filter(|id| id.is(found.stamps.get(name)))?;
+            Some((name.to_str()?.to_owned(), folder))
+        })
+        .collect();
+    let same_root = DirId::of(root).as_ref() == Some(&root_id);
+    TranscriptDirs {
+        folders: folders
+            .filter(|_| found.complete && same_root)
+            .unwrap_or_default(),
         root: root_id,
-        folders,
-    })
+    }
 }
 
 /// Whether `entry` holds the file `leaf`; `None` when that can't be told.
@@ -246,6 +260,7 @@ fn stamps(root: &Path) -> Option<BTreeMap<OsString, Stamp>> {
 }
 
 struct Search {
+    stamps: BTreeMap<OsString, Stamp>,
     holders: Vec<OsString>,
     /// Every entry could say whether it holds the file.
     complete: bool,
@@ -256,13 +271,13 @@ struct Search {
 /// Every entry of `root` searched for `leaf`; `None` when the entries changed meanwhile, as
 /// a file can move from a folder not yet searched into one already searched.
 fn search(root: &Path, leaf: &str) -> Option<Search> {
-    let before = stamps(root)?;
     let mut search = Search {
+        stamps: stamps(root)?,
         holders: Vec::new(),
         complete: true,
         changed: i64::MIN,
     };
-    for (name, (.., changed)) in &before {
+    for (name, (.., changed)) in &search.stamps {
         search.changed = changed.map_or(search.changed, |(mtime, ..)| search.changed.max(mtime));
         match holds(&root.join(name), leaf) {
             Some(true) => search.holders.push(name.clone()),
@@ -270,7 +285,7 @@ fn search(root: &Path, leaf: &str) -> Option<Search> {
             None => search.complete = false,
         }
     }
-    (stamps(root)? == before).then_some(search)
+    (stamps(root)? == search.stamps).then_some(search)
 }
 
 /// Whether the conversation is certainly gone, for a caller about to replace its id: the
@@ -303,6 +318,11 @@ pub fn transcript_certainly_absent(
     search(&root, &leaf).is_some_and(|found| {
         found.complete
             && found.holders.is_empty()
+            // The search itself saw them, not folders swapped in around it.
+            && last
+                .folders
+                .iter()
+                .all(|(name, folder)| folder.is(found.stamps.get(OsStr::new(name))))
             && found.changed.saturating_add(SETTLED_SECS) < now
     }) && witnessed()
 }
@@ -702,5 +722,14 @@ mod tests {
         ] {
             assert!(!gone(&merged));
         }
+
+        // A folder swapped between the scan and its identification is not recorded.
+        std::fs::write(&copies[0], "").unwrap();
+        let root = at("store/projects");
+        let root_id = DirId::of(&root).unwrap();
+        let found = search(&root, &format!("{id}.jsonl")).unwrap();
+        std::fs::rename(at("two/launch"), at("moved-on")).unwrap();
+        make("two/launch");
+        assert!(record(&root, root_id, found).folders.is_empty());
     }
 }
