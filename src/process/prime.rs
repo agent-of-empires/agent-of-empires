@@ -32,7 +32,7 @@ if [[ -r /proc/$$/stat ]]; then
     start="proc:${fields[19]}"
 else
     start=$(LC_ALL=C LC_TIME=C LANG=C TZ=UTC ps -p "$$" -o lstart=) || exit 1
-    start="${start#"${start%%[![:space:]]*}"}"
+    read -r start <<< "$start"
     [[ -n $start ]] || exit 1
     start="ps:$start"
 fi
@@ -744,6 +744,11 @@ done"#;
             .trim_end_matches('\n')
             .split_once('\t')
             .context("invalid Prime launch identity")?;
+        let start = if start.starts_with("ps:") {
+            start.trim_end_matches(' ')
+        } else {
+            start
+        };
         let pid: u32 = pid.parse()?;
         anyhow::ensure!(
             pid > 0
@@ -1274,6 +1279,29 @@ pub async fn run(args: PrimeRunnerArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_identity_drops_ps_padding_but_keeps_the_space_padded_day() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = PrimeRuntime {
+            directory: root.path().into(),
+            program: "/bin/false".into(),
+            agent_dir: root.path().into(),
+            container: None,
+            proof_path: None,
+            observation: Default::default(),
+        };
+        let path = runtime.launch_identity_path(true);
+        let start = "ps:Thu Jan  1 00:00:00 1970";
+        std::fs::write(&path, format!("42\t{start}    \n")).unwrap();
+        let identity = runtime.launch_identity(true).unwrap().unwrap();
+        assert_eq!(identity.start_id, start);
+
+        for invalid in ["ps:    ", "proc:123 "] {
+            std::fs::write(&path, format!("42\t{invalid}\n")).unwrap();
+            assert!(runtime.launch_identity(true).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     #[serial_test::serial]

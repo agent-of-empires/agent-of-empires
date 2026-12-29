@@ -2,6 +2,7 @@
 
 mod endpoint;
 mod error;
+mod plugin_commands;
 mod runtime;
 pub mod runtime_read;
 mod scope;
@@ -17,6 +18,7 @@ pub use error::{
     ApiErrorCode, ManagedResumeCause, TerminalSwitchReason, ERROR_CODE_HEADER,
     MANAGED_RESUME_ARGUMENT_HEADER, MANAGED_RESUME_CAUSE_HEADER,
 };
+pub use plugin_commands::*;
 pub use runtime::*;
 pub use scope::SessionScope;
 pub use selector::{lookup_session, SessionRef};
@@ -360,16 +362,27 @@ impl DaemonClient {
         cookie: &str,
         binding_secret: &str,
     ) -> Result<Self, DaemonClientError> {
-        Self::with_credentials(
-            base_url,
-            vec![
-                (COOKIE, sensitive_header(cookie)?),
-                (
-                    HeaderName::from_static("x-aoe-device-binding"),
-                    sensitive_header(binding_secret)?,
-                ),
-            ],
-        )
+        Self::with_session_and_bearer(base_url, cookie, binding_secret, None)
+    }
+
+    /// Offer a session and a bearer together when the Daemon's auth mode may have changed.
+    pub fn with_session_and_bearer(
+        base_url: &str,
+        cookie: &str,
+        binding_secret: &str,
+        bearer_token: Option<&str>,
+    ) -> Result<Self, DaemonClientError> {
+        let mut credentials = vec![
+            (COOKIE, sensitive_header(cookie)?),
+            (
+                HeaderName::from_static("x-aoe-device-binding"),
+                sensitive_header(binding_secret)?,
+            ),
+        ];
+        if let Some(authorization) = authorization_header(bearer_token)? {
+            credentials.push((AUTHORIZATION, authorization));
+        }
+        Self::with_credentials(base_url, credentials)
     }
 
     fn with_credentials(
@@ -1941,7 +1954,8 @@ async fn read_bounded_body(
     limit: usize,
 ) -> Result<Vec<u8>, DaemonClientError> {
     let limit = limit.min(isize::MAX as usize);
-    tokio::time::timeout_at(transport::response_deadline(response), async {
+    let deadline = transport::response_deadline(response);
+    tokio::time::timeout_at(deadline, async {
         if response
             .content_length()
             .is_some_and(|length| length > limit as u64)
@@ -1966,7 +1980,14 @@ async fn read_bounded_body(
         Ok(bytes)
     })
     .await
-    .map_err(|_| DaemonClientError::Timeout)?
+    .map_err(|_| {
+        tracing::debug!(
+            target: "daemon.client",
+            ?deadline,
+            "daemon response body deadline passed"
+        );
+        DaemonClientError::Timeout
+    })?
 }
 
 pub fn native_http_client(
@@ -1988,7 +2009,8 @@ pub fn native_http_client_builder(
     let mut builder = reqwest::Client::builder()
         .timeout(DEFAULT_TIMEOUT)
         .user_agent(concat!("aoe-daemon-client/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::none());
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
     if is_loopback_url(url) {
         builder = builder.no_proxy();
         if url

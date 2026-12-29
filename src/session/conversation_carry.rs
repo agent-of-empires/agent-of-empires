@@ -34,12 +34,17 @@ use crate::session::capture::store::{
 };
 use crate::session::config::container_config;
 use crate::session::config::profile_config::resolve_config_or_warn;
-use crate::session::{AnchoredDir, ConversationBinding, ExecutionBinding, Instance};
+use crate::session::{
+    AnchoredDir, ConversationBinding, ConversationProvenance, ExecutionBinding, Instance,
+};
 
 /// Claude refuses to open a transcript it cannot fit in memory long before
 /// this, so the cap only exists to keep [`AnchoredDir::open_regular`] bounded.
 const TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
+const NOT_SWITCHED: &str = "Could not copy your conversation to the new account, so the account \
+     was not switched. Restart the session to keep using the current account, or try switching \
+     again.";
 const HELPER_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
 const HELPER_MOUNT: &str = "/aoe-source";
 /// Arguments: the mounted store, the layout's folder, the file name and the size limit.
@@ -87,6 +92,9 @@ pub struct ConversationCarry {
     session_ids: Vec<String>,
     /// A failed copy refuses the launch instead of starting a fresh conversation.
     required: bool,
+    /// Planned with one shared root and no known binding: at most a reserved id to move, so
+    /// unless `required` it never refuses, even once the outgoing pane's report makes it known.
+    reserved_only: bool,
 }
 
 /// The agent whose conversation `tool` holds. A plugin takeover hides the built-in from
@@ -165,7 +173,7 @@ pub enum ToolSwap {
     Park(&'static str),
     /// Keep the conversation: only the account changed. Carries the copy that
     /// puts the transcript where the incoming account looks for it, unless
-    /// both accounts already share one config root.
+    /// both accounts share one config root and no id is only reserved.
     KeepConversation(Option<ConversationCarry>),
 }
 
@@ -264,7 +272,14 @@ pub fn classify_restart(
     ) else {
         return ToolSwap::Park("a config directory doesn't resolve");
     };
-    if source_root == target_root && known.is_empty() {
+    let reserved_only = source_root == target_root && known.is_empty();
+    // Only `run_for` knows the incoming store, and the outgoing pane may still write a
+    // reserved id, so neither is asked here.
+    let bindings = [&instance.agent_session_binding, &instance.resume_binding];
+    let reserved = bindings.into_iter().flatten().any(|binding| {
+        binding.provenance == ConversationProvenance::Preallocated && binding.execution.is_some()
+    });
+    if reserved_only && !reserved {
         return ToolSwap::KeepConversation(None);
     }
     ToolSwap::KeepConversation(Some(ConversationCarry {
@@ -274,6 +289,7 @@ pub fn classify_restart(
         target_root,
         session_ids: conversation_ids(instance),
         required: false,
+        reserved_only,
     }))
 }
 
@@ -888,6 +904,7 @@ fn a_required_carry_refuses_a_project_directory_it_cannot_search() {
         target_root: home.path().join("target"),
         session_ids: vec!["11111111-2222-3333-4444-555555555555".into()],
         required: true,
+        reserved_only: false,
     };
     set_permissions(&project, Permissions::from_mode(0o000)).unwrap();
     let refused = carry.execute();
@@ -930,6 +947,11 @@ impl ConversationCarry {
     /// binding needs the opposite contract: the caller must know whether the
     /// transcript the binding names is actually present at the destination.
     pub fn execute(&self) -> Result<HashSet<String>> {
+        self.execute_scan(false)
+    }
+
+    /// [`Self::execute`]; `whole` also refuses a capped scan before copying anything.
+    fn execute_scan(&self, whole: bool) -> Result<HashSet<String>> {
         let source = AnchoredDir::open(&self.source_root)
             .with_context(|| format!("opening {}", self.source_root.display()))?;
         std::fs::create_dir_all(&self.target_root)
@@ -939,6 +961,11 @@ impl ConversationCarry {
         let mut confirmed = HashSet::new();
         for session_id in &self.session_ids {
             let (found, capped) = transcripts_by_id(self.layout, &source, session_id)?;
+            // A later segment may lie beyond the cap, even with one found.
+            anyhow::ensure!(
+                !(whole && capped),
+                "the transcripts of {session_id} may exceed the scan"
+            );
             let (relatives, mut unknown) = regular_transcripts(found);
             if self.required {
                 if let Some(error) = unknown.take() {
@@ -990,9 +1017,37 @@ impl ConversationCarry {
     }
 
     fn carry_into(&self, instance: &mut Instance) -> Result<bool> {
-        let destination = self.attested_destination(instance)?;
-        let fork_parent = instance.unwritten_fork_parent();
+        // With one shared root the destination only places a reserved id, so it is best effort
+        // unless `required`.
+        let destination = match self.attested_destination(instance) {
+            Ok(destination) if !destination.stores.is_empty() => Some(destination),
+            Err(error) if !self.reserved_only => return Err(error),
+            attested if self.required => {
+                let cause = attested.map_or_else(
+                    |error| format!("{error:#}"),
+                    |_| "the destination has no store".to_owned(),
+                );
+                tracing::warn!(target: "session.store", error = %cause, "account switch refused");
+                anyhow::bail!(NOT_SWITCHED);
+            }
+            attested => attested.ok(),
+        };
+        let fork_parent = instance.unwritten_fork_parent(); // drops a spent parent
         let unwritten_fork = fork_parent.is_some();
+        let incoming = destination.as_ref().and_then(|d| d.stores.first());
+        // Nothing moves toward a destination that was not attested.
+        let (owned, moved) = match incoming {
+            Some(target) => self.move_reserved(instance, target)?,
+            None => (None, false),
+        };
+        let Some(destination) = destination.filter(|_| !self.reserved_only) else {
+            return Ok(moved);
+        };
+        // `move_reserved` alone copies the id its recorded store owns.
+        let mut planned = self.clone();
+        planned
+            .session_ids
+            .retain(|sid| Some(sid) != owned.as_ref());
         let mut bindings = [
             instance
                 .agent_session_binding
@@ -1003,7 +1058,7 @@ impl ConversationCarry {
         let relocated = relocate_known_bindings(&destination, &mut bindings, self.layout)?;
         if bindings.iter().flatten().any(|binding| binding.is_known()) {
             // A binding covers only its own id; copy the others too.
-            let mut rest = self.clone();
+            let mut rest = planned.clone();
             rest.session_ids.retain(|id| {
                 let mut known = bindings.iter().flatten().filter(|b| b.is_known());
                 !known.any(|binding| binding.session_id == *id)
@@ -1034,7 +1089,7 @@ impl ConversationCarry {
                     parent.session_id
                 );
             } else {
-                self.copy_planned()?;
+                planned.copy_planned()?;
             }
         }
         if relocated {
@@ -1044,7 +1099,63 @@ impl ConversationCarry {
             }
             instance.resume_binding = resume;
         }
-        Ok(relocated)
+        Ok(moved || relocated)
+    }
+
+    /// Points a reserved id that its recorded store would keep at the incoming account's, after
+    /// a copy from there; a `required` carry refuses a failed one and moves nothing. A pending
+    /// fork's child stays, so its launch still checks that store. Returns the id its recorded
+    /// store owns, and whether it moved.
+    fn move_reserved(
+        &self,
+        instance: &mut Instance,
+        target: &Path,
+    ) -> Result<(Option<String>, bool)> {
+        let decides = instance
+            .agent_session_binding
+            .as_ref()
+            .is_some_and(|binding| {
+                instance.resume_binding.is_none()
+                    && (self.reserved_only
+                        || binding.provenance == ConversationProvenance::Preallocated)
+                    && instance.recorded_store_decides(binding)
+            });
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let binding = instance.agent_session_binding.as_mut();
+        match binding.and_then(|b| Some((&b.session_id, b.execution.as_mut()?))) {
+            Some((sid, execution)) if decides && execution.stores.len() == 1 => {
+                if real(&execution.stores[0]) == real(target) {
+                    return Ok((Some(sid.clone()), false));
+                }
+                let mut recorded = self.clone();
+                recorded.target_root = target.to_path_buf();
+                recorded.source_root.clone_from(&execution.stores[0]);
+                recorded.session_ids = vec![sid.clone()];
+                if self.required {
+                    let copied = (|| {
+                        let confirmed = recorded.execute_scan(true)?;
+                        anyhow::ensure!(confirmed.contains(sid), "{sid} was not copied");
+                        Ok(())
+                    })();
+                    if let Err(error) = copied {
+                        tracing::warn!(
+                            target: "session.store",
+                            source = %recorded.source_root.display(),
+                            error = %format_args!("{error:#}"),
+                            "account switch refused"
+                        );
+                        // The session shows the whole chain, so the cause stays in the log.
+                        anyhow::bail!(NOT_SWITCHED);
+                    }
+                } else {
+                    recorded.run();
+                }
+                execution.stores = vec![target.to_path_buf()];
+                execution.exported_default_store = None;
+                Ok((Some(sid.clone()), true))
+            }
+            _ => Ok((None, false)),
+        }
     }
 
     fn copy_planned(&self) -> Result<()> {
@@ -1196,6 +1307,8 @@ pub(crate) fn carry_fork_parent(instance: &mut Instance) -> Result<()> {
 /// Why a sandboxed fork did not get its parent's conversation, in the user's words.
 #[derive(Debug, thiserror::Error)]
 enum ForkCopyRefusal {
+    #[error("This fork didn't start, because the source session's conversation id can't be used as a file name, so it wasn't copied into the sandbox. Delete this fork and start a new session.")]
+    UnsafeId,
     #[error("This fork didn't start, because the source session's conversation folder no longer exists. Delete this fork and fork a session that still has the conversation.")]
     StoreGone,
     #[error("This fork didn't start, because the source session's sandbox has no file for this conversation. Delete this fork and fork a session that still has the conversation.")]
@@ -1221,6 +1334,7 @@ enum ForkCopyRefusal {
 fn fork_store(instance: &Instance) -> Option<(&'static AgentDef<'static>, PathBuf)> {
     let profile = instance.effective_profile();
     let agent = crate::session::fork::structured_fork_native_agent(
+        &crate::acp::AgentRegistry::with_defaults(),
         &instance.tool,
         instance.agent_name.as_deref(),
         &resolve_config_or_warn(&profile).session,
@@ -1283,6 +1397,8 @@ fn try_copy_fork_conversation(
     child: &Instance,
     session_id: &str,
 ) -> Result<()> {
+    // The id names a file, and an ACP id can be any string.
+    anyhow::ensure!(is_valid_session_id(session_id), ForkCopyRefusal::UnsafeId);
     let (agent, child_store) = fork_store(child).context("the fork has no sandbox store")?;
     let layout = agent
         .native_store
@@ -1706,6 +1822,7 @@ mod tests {
             target_root: target.to_path_buf(),
             session_ids: session_ids.iter().map(|id| id.to_string()).collect(),
             required: false,
+            reserved_only: false,
         }
     }
 
@@ -2074,6 +2191,21 @@ esac
         assert_eq!(lines.read(&mut [0]).unwrap(), 1);
         let error = lines.read_to_end(&mut Vec::new()).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_fork_id_that_leaves_its_folder_is_never_copied() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().canonicalize().unwrap();
+        seed_transcript(&source, "real", FORK_SID, "a\n");
+        std::fs::write(source.join("projects/escape.jsonl"), "secret\n").unwrap();
+        let (child, store) = fork_child();
+
+        let error = copy_fork_conversation(&source, &child, "../escape").unwrap_err();
+        assert!(format!("{error:#}").contains("file name"), "{error:#}");
+        assert!(contents(&store).is_empty());
     }
 
     #[cfg(unix)]

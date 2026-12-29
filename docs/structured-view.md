@@ -94,6 +94,8 @@ A switch to another agent treats the container the same way. When its new contai
 
 If the container is fine but the agent itself cannot start, for example because it is not installed or not signed in, or because it opens no conversation within 10 minutes, the session stays on its current agent and provider in its old container, and AoE starts that agent again if it was running. Fix what the error or the Daemon log names, then switch again. A session that was stopped stays stopped. When the sandbox has no sign-in for the new agent or provider at all, AoE refuses the switch before it stops the agent. An agent that reports a missing sign-in only at its first prompt, as Claude can, is switched to all the same, and that prompt fails.
 
+While a switch of a sandboxed session is not finished, AoE opens no new sandbox terminal for it: the switch may still replace or remove the container. A sandbox terminal that is still running stays reachable.
+
 The switch is refused while a turn or a background agent is running, since it restarts the worker. Once idle, the worker restarts and resumes the same conversation.
 
 ### Feature matrix

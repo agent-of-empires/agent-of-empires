@@ -26,6 +26,8 @@ describe("useConversationSearch", () => {
     const { result, rerender } = renderHook(({ q }) => useConversationSearch(q), {
       initialProps: { q: "first" },
     });
+    // The palette must not say "nothing" during the pause before the request.
+    expect(result.current.loading).toBe(true);
     await act(async () => {
       vi.advanceTimersByTime(250);
       await Promise.resolve();
@@ -44,8 +46,14 @@ describe("useConversationSearch", () => {
     });
 
     expect(spy).toHaveBeenCalledTimes(2);
+    expect(result.current.loading).toBe(false);
     expect(result.current.results).toEqual([
       { session_id: "s2", seq: 1, kind: "user", snippet: "second", match_count: 1 },
     ]);
+
+    // The same text again is a new search, not the old answer.
+    rerender({ q: "" });
+    rerender({ q: "second" });
+    expect(result.current).toEqual({ results: [], loading: true });
   });
 });

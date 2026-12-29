@@ -201,14 +201,14 @@ pub struct SessionSupport<'a> {
     pub capture: Option<SessionCaptureSpec>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForkStrategy {
-    ClaudeFork,
+pub enum ForkStrategy<'a> {
+    /// Root flags with a `{parent}` placeholder and, when AoE chooses the child
+    /// id, a `{child}` one. Without `{child}` the agent mints the child, so AoE
+    /// can fork only where it can capture that id.
+    Template(&'a str),
     CodexFork,
     PiFork,
-    Flag(&'static str),
-    /// A root flag whose value is the parent id, with no resume flag; the agent
-    /// mints the child, so AoE can fork only where it can capture that id.
-    ValueFlag(&'static str),
+    Flag(&'a str),
     /// The agent's store mints the child over its own API before the launch, so
     /// the session that follows is still the interactive one.
     ServeFork,
@@ -216,25 +216,29 @@ pub enum ForkStrategy {
     /// agent spanning the rename declares both and `resolve` picks the one the
     /// installed build accepts.
     EitherGeneration {
-        legacy: &'static ForkStrategy,
-        current: &'static ForkStrategy,
+        legacy: &'a ForkStrategy<'a>,
+        current: &'a ForkStrategy<'a>,
     },
     Unsupported,
 }
 
-impl ForkStrategy {
+impl<'a> ForkStrategy<'a> {
     /// Whether the launch itself produces the child id, which makes the id AoE
     /// pre-pinned for the fork a placeholder to drop. A root fork flag never
     /// carries that id, so the agent mints one of its own.
-    pub(crate) const fn mints_child(self) -> bool {
-        matches!(self, Self::CodexFork | Self::Flag(_) | Self::ValueFlag(_))
+    pub(crate) fn mints_child(self) -> bool {
+        match self {
+            Self::CodexFork | Self::Flag(_) => true,
+            Self::Template(args) => !args.contains("{child}"),
+            _ => false,
+        }
     }
 
     /// The mechanism the installed build understands. A strategy that spans two
     /// generations resolves to the matching arm; any other is itself. `None`
     /// means the generation is unknown, so the caller has to refuse rather than
     /// pick one for the user.
-    pub fn resolve(&self, generation: AgentGeneration) -> Option<&ForkStrategy> {
+    pub fn resolve(&self, generation: AgentGeneration) -> Option<&ForkStrategy<'a>> {
         match self {
             ForkStrategy::EitherGeneration { legacy, current } => match generation {
                 AgentGeneration::Legacy => Some(legacy),
@@ -552,9 +556,11 @@ pub struct AgentDef<'a> {
     pub native_store: Option<&'a aoe_plugin_api::agent_integration::AgentStoreDeclaration>,
     pub sidecar_hooks: Option<SidecarHooks>,
     pub session_support: Option<SessionSupport<'a>>,
-    pub fork_strategy: ForkStrategy,
+    pub fork_strategy: ForkStrategy<'a>,
     /// The fork reads the parent's transcript on the host, so a sandboxed parent cannot fork.
     pub fork_host_only: bool,
+    /// The agent's ACP adapter supports `session/fork`.
+    pub structured_fork: bool,
     pub host_only: bool,
     /// A declaration whose session hook directory is bind-mounted into the container.
     pub mounts_hook_dir: bool,
@@ -761,6 +767,7 @@ pub(crate) const fn agent(
         session_support: None,
         fork_strategy: ForkStrategy::Unsupported,
         fork_host_only: false,
+        structured_fork: false,
         host_only: false,
         mounts_hook_dir: false,
         send_keys_enter_delay_ms: 0,
@@ -1148,7 +1155,7 @@ static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::Unsupported,
             SessionCaptureContext::ManagedExclusiveStore,
         ),
-        fork_strategy: ForkStrategy::ValueFlag("--fork"),
+        fork_strategy: ForkStrategy::Template("--fork {parent}"),
         managed_argv: Some(ManagedArgv {
             value_options: PRIME_VALUE_OPTIONS,
             switches: &[
@@ -1178,7 +1185,10 @@ static AGENTS: &[AgentDef<'static>] = &[
     #[cfg(debug_assertions)]
     AgentDef {
         host_only: true,
-        fork_strategy: ForkStrategy::ClaudeFork,
+        fork_strategy: ForkStrategy::Template(
+            "--resume {parent} --fork-session --session-id {child}",
+        ),
+        structured_fork: true,
         display_name: "Fake Agent",
         ..agent("fake-agent", "fake-agent", "test-only agent, nothing to install")
     },
@@ -1196,16 +1206,15 @@ impl AgentDef<'_> {
     }
 
     /// Whether a fork can run in this context. A host-only fork needs a host
-    /// parent, and a `ValueFlag` fork leaves the child id to the agent, so it
-    /// needs a capture context that can read it.
+    /// parent, and a template without `{child}` leaves the child id to the agent,
+    /// so it needs a capture context that can read it.
     pub fn can_fork_in(&self, sandboxed: bool) -> bool {
         if sandboxed && self.fork_host_only {
             return false;
         }
-        if !matches!(self.fork_strategy, ForkStrategy::ValueFlag(_)) {
-            return true;
-        }
-        self.captures_minted_child_in(sandboxed)
+        let agent_mints_child = matches!(self.fork_strategy, ForkStrategy::Template(_))
+            && self.fork_strategy.mints_child();
+        !agent_mints_child || self.captures_minted_child_in(sandboxed)
     }
 
     /// Whether a child id this agent mints after launch can be captured in

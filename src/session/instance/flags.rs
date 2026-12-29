@@ -689,6 +689,24 @@ impl Instance {
     /// while `Starting` is bounded by the ~3s `last_start_time` guard in
     /// `update_status_with_metadata_inner` and then re-resolves.
     pub fn has_recent_activity(&self, window: std::time::Duration) -> bool {
+        // Only a bundled fallback without a pane detector (such as OMP) borrows
+        // shown_status for activity; other agents keep their stored status.
+        let is_fallback = crate::tmux::is_bundled_fallback_without_pane_detector(
+            &crate::tmux::status_rules::detection_tool(
+                &self.source_profile,
+                &self.tool,
+                &self.detect_as,
+            ),
+        );
+        let shown = if is_fallback {
+            self.shown_status()
+        } else {
+            self.status
+        };
+        if shown != self.status {
+            // A live session AoE cannot read is never idle.
+            return true;
+        }
         matches!(
             self.status,
             Status::Running | Status::Waiting | Status::Starting | Status::Creating
