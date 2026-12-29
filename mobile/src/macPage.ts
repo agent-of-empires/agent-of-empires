@@ -67,3 +67,9 @@ export const macScript = (onMac: boolean, key: string) =>
 /** The edges at which the app itself keeps clear. `underClock`: the page does it at the top. */
 export const appEdges = (onMac: boolean, underClock: boolean): ("top" | "left" | "right")[] =>
   onMac || underClock ? ["left", "right"] : ["top", "left", "right"];
+
+/** The name under which modules/page-top/ios/PageTop.m keeps a server's yes: WebKit's port is 0 for the usual one. */
+export function microphoneName(origin: string): string {
+  const { protocol, hostname, port } = new URL(origin);
+  return `${protocol}//${hostname}:${port || 0}`;
+}

@@ -17,6 +17,16 @@ public class AoeMacModule: Module {
       NotificationCenter.default.post(name: Notification.Name("AoePagesCovered"), object: covered)
     }.runOnQueue(.main)
 
+    // On every device. Says whether nothing is left.
+    AsyncFunction("clearServer") { (origin: URL) async -> Bool in await ServerData.clear(origin) }
+
+    // The yes that modules/page-top/ios/PageTop.m keeps, on every device.
+    AsyncFunction("forgetMicrophone") { (server: String) in
+      let key = "microphone-servers"
+      let allowed = UserDefaults.standard.stringArray(forKey: key) ?? []
+      UserDefaults.standard.set(allowed.filter { $0 != server }, forKey: key)
+    }.runOnQueue(.main)
+
     Events("onSize")
 
     AsyncFunction("showSizeMenu") { (larger: Bool, smaller: Bool) in

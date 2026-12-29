@@ -9,6 +9,7 @@ import { themeName, type AppTheme, type Theming } from "./sharedTheme.ts";
 import type { OwnSpeech, Problem, Sharing } from "./speech.ts";
 import { useStyles, type Colors, type Look } from "./theme.ts";
 import { ThemeSettings } from "./ThemeSettings";
+import { useAdding } from "./useAdding.ts";
 
 export type Panel = "list" | "add" | "manage" | "settings" | "speech" | "theme";
 
@@ -21,6 +22,9 @@ const TITLE: Record<Panel, string> = {
   theme: "Theme",
 };
 
+/** What was typed. */
+type AddTyped = (address: string, name: string, left: AbortSignal) => Promise<string | null>;
+
 /** The panels that fill the screen, and where their back button leads. */
 const BACK: Partial<Record<Panel, Panel>> = { settings: "list", speech: "settings", theme: "settings" };
 
@@ -32,7 +36,7 @@ export function ServerSheet(props: {
   states: Record<string, ServerState>;
   open: string | null;
   onPick: (origin: string) => void;
-  onAdd: (address: string, name: string) => string | null;
+  onAdd: AddTyped;
   onScan: () => void;
   onRename: (origin: string, name: string) => void;
   onRemove: (server: Server) => void;
@@ -289,12 +293,12 @@ function ManagedServer(props: { server: Server; onRename: (name: string) => void
   );
 }
 
-export function AddServer(props: { onAdd: (address: string, name: string) => string | null; onScan: () => void }) {
+export function AddServer(props: { onAdd: AddTyped; onScan: () => void }) {
   const styles = useStyles(makeStyles);
   const [address, setAddress] = useState("");
   const [name, setName] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const submit = () => setError(props.onAdd(address, name));
+  const { adding, problem, run } = useAdding();
+  const submit = () => void run((left) => props.onAdd(address, name, left));
   return (
     <View style={styles.form}>
       <Pressable accessibilityRole="button" style={styles.button} onPress={props.onScan}>
@@ -323,13 +327,13 @@ export function AddServer(props: { onAdd: (address: string, name: string) => str
         autoCorrect={false}
         inputMode="url"
       />
-      {error && (
+      {problem && (
         <Text accessibilityRole="alert" style={styles.attention}>
-          {error}
+          {problem}
         </Text>
       )}
       <Pressable accessibilityRole="button" style={[styles.button, styles.second]} onPress={submit}>
-        <Text style={styles.name}>Add server</Text>
+        <Text style={styles.name}>{adding ? "Looking for aoe…" : "Add server"}</Text>
       </Pressable>
     </View>
   );

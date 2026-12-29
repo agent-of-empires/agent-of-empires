@@ -63,13 +63,15 @@ swift test --package-path modules/aoe-push   # opens a message made by aoe's Rus
 ```
 
 - A server is added by its address, which must be https, or by scanning the code of Add a device or
-  `aoe serve --remote`.
+  `aoe serve --remote`. The app first looks whether aoe answers there, or a sign-in in front of it at the same address
+  (`src/lookAt.ts`). A sign-in at another address can't be used in the app, so such a server is refused.
 - A server signs in on its own page, in the app's web view. The app never sees a passphrase, and drops a scanned code or
   token once its page has loaded. It stores the servers' names, addresses and colors, which one was used last, and its
   own settings.
-- The page itself keeps its sign-in and drafts, as in a browser, and the token when it was added with one. They stay
-  when the server is removed from the list; clearing them is still to do. Sign out in the dashboard first, or delete the
-  app.
+- The page itself keeps its sign-in and drafts, as in a browser, and the token when it was added with one. They go when
+  the server is removed from the list (`modules/aoe-mac/ios/ServerData.swift`). The server still lists the device as
+  signed in until that runs out, unless you sign out in its dashboard first. The cookie of a sign-in for a whole domain
+  stays, as other servers may share it.
 - Every server's page stays loaded. Only the one in front may record, save a file, show a dialog, open a link outside or
   open the list. A dialog names its server (`modules/page-top`).
 - A server asks once before it uses the microphone. No page gets the camera.

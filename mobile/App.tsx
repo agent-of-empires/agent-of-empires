@@ -22,7 +22,8 @@ import { askToLoad, Failed, ServerPage, type ServerPageHandle } from "./src/Serv
 import { AddServer, Initial, ServerSheet, type Panel } from "./src/ServerSheet";
 import { Sized, SizeProvider } from "./src/Sized";
 import { keyboardState, type KeyboardState } from "./src/keyboard.ts";
-import { coverPages, onMac, setWindowTitle } from "./src/mac.ts";
+import { clearServer, coverPages, forgetMicrophone, onMac, setWindowTitle } from "./src/mac.ts";
+import { lookAt } from "./src/lookAt.ts";
 import { appEdges } from "./src/macPage.ts";
 import { Opening } from "./src/OpeningCover";
 import { COVER_LIMIT_MS, openingView, readStoredOrigins, wasOpened, type Shell } from "./src/opening.ts";
@@ -259,8 +260,7 @@ function Home() {
     const theme = leavesTheme(theming, server.origin)
       ? " The theme you picked from it stays until you pick another."
       : "";
-    const kept =
-      "This phone keeps the sign-in and drafts of its page. To end the sign-in, sign out in its dashboard first.";
+    const kept = "Its sign-in to aoe on this device ends, and messages you have not sent there are lost.";
     Alert.alert(`Remove ${server.name}?`, `${unsaved}${kept}${ends}${speech}${theme}`, [
       { text: "Cancel", style: "cancel" },
       {
@@ -282,18 +282,22 @@ function Home() {
           if (list.now().length === 0) setPanel(null);
           // After its page has gone, which could sign the phone up again.
           if (push) void forgetPush(push.phone, server.origin).catch(() => {});
-          if (!gone) {
-            const still = "It did not end its notifications. They may still arrive, but without their text.";
-            Alert.alert(`${server.name} is removed`, still);
-          }
+          forgetMicrophone(server.origin);
+          const left = [
+            ...(gone ? [] : ["It did not end its notifications. They may still arrive, but without their text."]),
+            ...((await clearServer(server.origin)) ? [] : ["Its sign-in could not be cleared from this device."]),
+          ];
+          if (left.length > 0) Alert.alert(`${server.name} is removed`, left.join(" "));
         },
       },
     ]);
   };
 
-  const add = (address: string, name: string): string | null => {
+  const add = async (address: string, name: string, left: AbortSignal): Promise<string | null> => {
     const parsed = parseServer(address, name, list.now());
     if (!parsed.ok) return parsed.error;
+    const problem = await lookAt(parsed.server.origin, left);
+    if (left.aborted || problem) return problem;
     setLinks((all) => ({ ...all, [parsed.server.origin]: parsed.firstUrl }));
     list.change((all) => [...all, parsed.server]);
     show(parsed.server.origin);
@@ -302,17 +306,22 @@ function Home() {
 
   const mountAgain = (origin: string) => setScans((all) => ({ ...all, [origin]: (all[origin] ?? 0) + 1 }));
 
-  const acceptScan = async ({ server, known, firstUrl }: Found) => {
+  const acceptScan = async ({ server, known, firstUrl }: Found, left: AbortSignal): Promise<string | null> => {
+    if (!known) {
+      const problem = await lookAt(server.origin, left);
+      if (left.aborted || problem) return problem;
+    }
     setScanning(false);
     show(server.origin);
-    if (states[server.origin]?.kind === "ready") return;
+    if (states[server.origin]?.kind === "ready") return null;
     const signIn = () => {
       setLinks((all) => ({ ...all, [server.origin]: firstUrl }));
       if (!known) list.change((all) => [...all, server]);
       mountAgain(server.origin);
     };
     const ask = askToLoad(`Sign in to ${server.name} again?`, "Signing in with the code", "Sign in");
-    await loadAgain(pages.current[server.origin], ask, signIn);
+    void loadAgain(pages.current[server.origin], ask, signIn);
+    return null;
   };
 
   useEffect(() => {

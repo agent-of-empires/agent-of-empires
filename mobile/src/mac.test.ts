@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
 import { readMessage } from "./bridge.ts";
-import { appEdges, macScript } from "./macPage.ts";
+import { appEdges, macScript, microphoneName } from "./macPage.ts";
 import { canStep, countOnce, nextSize, readStoredSize, scaleOf, SIZES } from "./size.ts";
 
 const SHEETS = () => {
@@ -139,6 +139,15 @@ test("a page learns in plain words why the app does not record, and an older app
   const older = { aoeApp: {} as Record<string, unknown> };
   vm.runInNewContext(macScript(true, "secret"), { ...SHEETS(), window: older, addEventListener: () => {} });
   assert.equal("openMicrophone" in older.aoeApp, false);
+});
+
+test("a removed server's yes to the microphone is found under the name it was kept by", () => {
+  const read = (file: string) => readFileSync(new URL(`../modules/${file}`, import.meta.url), "utf8");
+  const kept = read("page-top/ios/PageTop.m");
+  assert.ok(kept.includes('@"%@://%@:%ld", origin.protocol, origin.host, (long)origin.port'));
+  for (const file of [kept, read("aoe-mac/ios/AoeMacModule.swift")]) assert.ok(file.includes('"microphone-servers"'));
+  assert.equal(microphoneName("https://mini.example.ts.net"), "https://mini.example.ts.net:0");
+  assert.equal(microphoneName("https://mini.example.ts.net:8443"), "https://mini.example.ts.net:8443");
 });
 
 test("without a Mac everything stays as it was", () => {
