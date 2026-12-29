@@ -22,16 +22,26 @@ const isStructured = async (baseUrl: string, sessionId: string) =>
   (await listSessions(baseUrl)).find((s) => s.id === sessionId)?.view === "structured";
 
 async function seedNativeTranscript(serve: ServeHandle, sessionId: string) {
-  const session = (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId);
-  expect(typeof session?.acp_session_id).toBe("string");
-  expect(session?.acp_session_id).not.toBe("");
-  expect(typeof session?.project_path).toBe("string");
-  const cwd = realpathSync(session!.project_path as string);
+  let session: Awaited<ReturnType<typeof listSessions>>[number] | undefined;
+  // The ACP socket proves the worker is ready; the list publishes its own snapshot.
+  await expect
+    .poll(
+      async () => {
+        session = (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId);
+        return session?.acp_session_id;
+      },
+      { timeout: 15_000, message: "the session list publishes the Native conversation ID" },
+    )
+    .toMatch(/.+/);
+  const nativeSessionId = session?.acp_session_id;
+  if (typeof nativeSessionId !== "string" || !nativeSessionId || typeof session?.project_path !== "string")
+    throw new Error("Cannot seed a Native transcript without the published conversation ID and project path");
+  const cwd = realpathSync(session.project_path);
   const dir = join(serve.home, ".claude", "projects", cwd.replace(/[^a-zA-Z0-9-]/g, "-"));
   mkdirSync(dir, { recursive: true });
   const message = { role: "user", content: [{ type: "text", text: "view handoff" }] };
-  writeFileSync(join(dir, `${session!.acp_session_id}.jsonl`), `${JSON.stringify({ type: "user", cwd, message })}\n`);
-  return session!.acp_session_id as string;
+  writeFileSync(join(dir, `${nativeSessionId}.jsonl`), `${JSON.stringify({ type: "user", cwd, message })}\n`);
+  return nativeSessionId;
 }
 
 test("DELETE /acp refuses terminal view and durably stops a structured worker", async ({ spawnServe }) => {
@@ -44,7 +54,12 @@ test("DELETE /acp refuses terminal view and durably stops a structured worker", 
 
   expect((await postAcp(serve.baseUrl, sessionId, "/enable")).ok).toBeTruthy();
   await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
-  expect((await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)?.acp_session_id).toBe(nativeSessionId);
+  await expect
+    .poll(async () => (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId), {
+      timeout: 15_000,
+      message: "structured view publishes the same Native conversation ID",
+    })
+    .toMatchObject({ view: "structured", acp_session_id: nativeSessionId });
   expect((await shutdown()).status).toBe(204);
 
   const stoppedState = async () => {
