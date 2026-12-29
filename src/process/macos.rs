@@ -3163,9 +3163,15 @@ mod tests {
                 .unwrap(),
         );
         let root = shell.0.id();
-        let child = std::io::BufReader::new(shell.0.stdout.take().unwrap())
-            .lines()
-            .next()
+        let stdout = shell.0.stdout.take().unwrap();
+        let (pid_tx, pid_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let line = std::io::BufReader::new(stdout).lines().next();
+            let _ = pid_tx.send(line);
+        });
+        let child = pid_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("shell did not publish its child PID in time")
             .unwrap()
             .unwrap()
             .parse::<u32>()
