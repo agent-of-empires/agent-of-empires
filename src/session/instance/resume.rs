@@ -965,7 +965,7 @@ impl Instance {
     }
 
     /// The last launch, when its plugin reported that `sid` was never written.
-    pub(super) fn launch_reported_unwritten(&self, sid: &str) -> Option<&ActiveExecution> {
+    pub(crate) fn launch_reported_unwritten(&self, sid: &str) -> Option<&ActiveExecution> {
         let pin = self.unwritten_pin.as_ref()?;
         self.active_execution
             .as_ref()
