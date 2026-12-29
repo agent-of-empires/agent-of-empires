@@ -9,6 +9,7 @@ mod pack_tests;
 mod render;
 pub(crate) mod validation;
 
+use crate::acp::client::passphrase_session::PassphraseSessionCache;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -235,14 +236,16 @@ pub fn read_request_source(cli: &Cli) -> ReadRequestSource {
 /// Read an already published endpoint without acquiring or starting a Daemon.
 pub async fn attempt(command: ScopedCommand<'_>, source: &ReadRequestSource) -> ReadOutcome {
     let mut peer = None;
-    let result = execute_inner(command, source, &mut peer).await;
-    finish(result, source, peer).await
+    let session = PassphraseSessionCache::default();
+    let result = execute_inner(command, source, &mut peer, &session).await;
+    finish(result, source, peer, session).await
 }
 
 /// Acquire a local Daemon only after definitive absence, then read it once.
 pub async fn run(command: ScopedCommand<'_>, source: &ReadRequestSource) -> ReadOutcome {
     let mut peer = None;
-    let result = execute_inner(command, source, &mut peer).await;
+    let session = PassphraseSessionCache::default();
+    let result = execute_inner(command, source, &mut peer, &session).await;
     let result = match result {
         Err(error)
             if error.boundary == DiscoveryBoundary::LocalAbsent
@@ -253,7 +256,7 @@ pub async fn run(command: ScopedCommand<'_>, source: &ReadRequestSource) -> Read
         }
         result => result,
     };
-    finish(result, source, peer).await
+    finish(result, source, peer, session).await
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -269,7 +272,14 @@ async fn acquire_local_read(
                 format!("daemon read: unavailable\n{error}\n"),
             )
         })?;
-    execute_inner(command, source, &mut None).await
+    // A local read is over a Unix socket: no peer address, no passphrase login.
+    execute_inner(
+        command,
+        source,
+        &mut None,
+        &PassphraseSessionCache::default(),
+    )
+    .await
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -300,6 +310,7 @@ async fn bounded_notice(
 async fn plugin_notice(
     source: &ReadRequestSource,
     peer: Option<std::net::SocketAddr>,
+    session: PassphraseSessionCache,
 ) -> Option<String> {
     use crate::acp::client::HttpClient;
 
@@ -316,7 +327,7 @@ async fn plugin_notice(
             );
             // `aoe plugin outdated` checks this machine, so it is not named here.
             (
-                HttpClient::direct(endpoint),
+                HttpClient::direct(endpoint, session),
                 "review in that Daemon's dashboard",
             )
         }
@@ -329,13 +340,14 @@ async fn finish(
     result: Result<render::Projection, ReadFailure>,
     source: &ReadRequestSource,
     peer: Option<std::net::SocketAddr>,
+    session: PassphraseSessionCache,
 ) -> ReadOutcome {
     match result {
         Ok(projection) => {
             let notice = if projection.session_table {
                 let (core, plugins) = tokio::join!(
                     bounded_notice(UPDATE_NOTICE_BUDGET, crate::update::update_notice()),
-                    bounded_notice(UPDATE_NOTICE_BUDGET, plugin_notice(source, peer)),
+                    bounded_notice(UPDATE_NOTICE_BUDGET, plugin_notice(source, peer, session)),
                 );
                 (core.is_some() || plugins.is_some())
                     .then(|| core.into_iter().chain(plugins).collect::<String>())
@@ -383,6 +395,7 @@ async fn execute_inner(
     command: ScopedCommand<'_>,
     source: &ReadRequestSource,
     peer: &mut Option<std::net::SocketAddr>,
+    session: &PassphraseSessionCache,
 ) -> Result<render::Projection, ReadFailure> {
     let endpoint = endpoint::select_endpoint(source)?;
     let establishment_deadline = Instant::now() + CONNECTION_BUDGET;
@@ -414,7 +427,8 @@ async fn execute_inner(
                 .map_err(|_| ReadFailure::pre("establishment_timeout"))?
                 .map_err(|_| ReadFailure::post("publisher_absent"))?;
             *peer = stream.peer_addr().ok();
-            let stream = upgrade_http(*request, stream, source, establishment_deadline).await?;
+            let stream =
+                upgrade_http(*request, stream, source, establishment_deadline, session).await?;
             exchange_stream(
                 stream,
                 establishment_deadline,
@@ -485,12 +499,13 @@ async fn upgrade_http(
     mut stream: tokio::net::TcpStream,
     source: &ReadRequestSource,
     deadline: Instant,
+    session: &PassphraseSessionCache,
 ) -> Result<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     ReadFailure,
 > {
     use crate::acp::client::discovery::resolved_passphrase;
-    use crate::acp::client::passphrase_session::{self, PassphraseSessionCache};
+    use crate::acp::client::passphrase_session;
     use crate::daemon::{DaemonEndpoint, Source};
 
     let peer = stream
@@ -504,7 +519,7 @@ async fn upgrade_http(
         let endpoint = DaemonEndpoint::new(base, bearer, Source::Env);
         resolved_passphrase(&endpoint)
             .is_some()
-            .then(|| (endpoint, PassphraseSessionCache::default()))
+            .then(|| (endpoint, session.clone()))
     } else {
         None
     };
@@ -1175,40 +1190,67 @@ mod plugin_notice_tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_localhost_notice_reuses_the_reads_passphrase_session() {
-        use crate::acp::client::passphrase_session::{login, PassphraseSessionCache};
-
+    async fn the_plugin_notice_reuses_a_read_session_that_could_not_be_saved() {
         let _home = crate::session::test_support::isolate_app_dir();
         let _env =
             crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_PASSPHRASE", "phrase")]);
-        let logins = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = logins.clone();
-        let login_route = axum::routing::post(move || async move {
-            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            ([("set-cookie", "aoe_session=one")], "")
-        });
-        let cached = axum::routing::get(|| async { r#"{"pending":[]}"# });
-        let (_, peer) = serve(
-            axum::Router::new()
-                .route("/api/login", login_route)
-                .route("/api/plugins/updates/cached", cached),
+        // A file where the session cache directory goes refuses every write, root included.
+        let cache = crate::session::get_app_dir()
+            .unwrap()
+            .join("remote-passphrase-sessions");
+        std::fs::write(&cache, "").unwrap();
+        // Keeps the core update notice off the network.
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("config.toml"),
+            "[updates]\nupdate_check_mode = \"off\"\n",
+        )
+        .unwrap();
+        crate::session::create_profile("main").unwrap();
+        // `list` prints notices only under a session table.
+        let mut row = crate::session::Instance::new("one", "/tmp/one");
+        row.source_profile = "main".into();
+        crate::server::test_support::seed_instances_on_disk_for_test("main", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            vec![row],
+            vec!["localhost".into(), "127.0.0.1".into()],
+            Vec::new(),
+            None,
+            |state| {
+                state.login_manager =
+                    std::sync::Arc::new(crate::server::login::LoginManager::new(Some("phrase")));
+                state.behind_tunnel = true;
+                state.auth_mode = "passphrase";
+            },
+        );
+        crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+        // Canned pending update, behind the router's own authentication.
+        let app = crate::server::test_support::build_router_for_test(state.clone()).layer(
+            axum::middleware::from_fn(
+                |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                    let cached = request.uri().path() == "/api/plugins/updates/cached";
+                    let response = next.run(request).await;
+                    if !cached || !response.status().is_success() {
+                        return response;
+                    }
+                    axum::response::IntoResponse::into_response(axum::Json(serde_json::json!({
+                        "pending": [{"id": "acme.kit", "source": "gh:acme/kit", "version": "2.0.0"}]
+                    })))
+                },
+            ),
+        );
+        let (source, _) = serve(app).await;
+
+        let cli = <crate::cli::Cli as clap::Parser>::parse_from(["aoe", "list"]);
+        let outcome = attempt(
+            crate::cli::runtime_read::classify(cli.command.as_ref()).unwrap(),
+            &source,
         )
         .await;
-        let peer = peer.unwrap();
-        // What the read does: log in at the address it connected to.
-        let read = crate::daemon::DaemonEndpoint::new(
-            format!("http://{peer}"),
-            None,
-            crate::daemon::Source::Env,
-        );
-        login(&read, &PassphraseSessionCache::default())
-            .await
-            .unwrap();
 
-        let source = url_source(format!("http://localhost:{}", peer.port()));
-        plugin_notice(&source, Some(peer)).await;
-
-        assert_eq!(logins.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(cache.is_file());
+        let stderr = outcome.stderr.unwrap_or_default();
+        assert!(stderr.contains("Plugin updates: acme.kit"), "{stderr:?}");
+        assert_eq!(state.login_manager.device_snapshot(None).await.len(), 1);
     }
 
     #[test]
@@ -1261,7 +1303,7 @@ mod plugin_notice_tests {
         let budget = std::time::Duration::from_secs(1);
         let peer = Some("192.0.2.1:80".parse().unwrap());
         assert_eq!(
-            bounded_notice(budget, plugin_notice(&source, peer)).await,
+            bounded_notice(budget, plugin_notice(&source, peer, Default::default())).await,
             None
         );
         assert_eq!(
@@ -1283,13 +1325,18 @@ mod plugin_notice_tests {
         let (remote, peer) =
             serve(axum::Router::new().route("/api/plugins/updates/cached", cached)).await;
         assert_eq!(
-            plugin_notice(&remote, peer).await.as_deref(),
+            plugin_notice(&remote, peer, Default::default())
+                .await
+                .as_deref(),
             Some("\n💡 Plugin updates: acme.kit (review in that Daemon's dashboard)\n")
         );
 
         let state = crate::server::test_support::build_test_app_state_cityhall(Vec::new());
         let (cityhall, peer) =
             serve(crate::server::test_support::build_router_for_test(state)).await;
-        assert_eq!(plugin_notice(&cityhall, peer).await, None);
+        assert_eq!(
+            plugin_notice(&cityhall, peer, Default::default()).await,
+            None
+        );
     }
 }

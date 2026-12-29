@@ -288,9 +288,16 @@ impl HttpClient {
         Self::build(endpoint, false)
     }
 
-    /// [`Self::new`] that never goes through an environment proxy.
-    pub fn direct(endpoint: DaemonEndpoint) -> Result<Self, HttpError> {
-        Self::build(endpoint, true)
+    /// [`Self::new`] that never goes through an environment proxy and starts from
+    /// the login session its caller already holds, saved to disk or not.
+    pub fn direct(
+        endpoint: DaemonEndpoint,
+        passphrase_session: PassphraseSessionCache,
+    ) -> Result<Self, HttpError> {
+        Ok(Self {
+            passphrase_session,
+            ..Self::build(endpoint, true)?
+        })
     }
 
     fn build(endpoint: DaemonEndpoint, direct: bool) -> Result<Self, HttpError> {
