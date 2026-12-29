@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { TerminalComposeSheet } from "../TerminalComposeSheet";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
+import { closeModals } from "../../hooks/useFocusTrap";
 import { startRecorder, type Recorder } from "../../lib/speechRecorder";
 import type { SpeechText } from "../../lib/api";
 import { composeDraftKey, getComposeDraft, setComposeDraft } from "../../lib/terminalComposeDrafts";
@@ -379,6 +380,38 @@ describe("TerminalComposeSheet", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Cancel dictation" }));
     expect(text.value).toBe("Please fix the work tree");
     expect(getComposeDraft("retried")).toBe("Please fix the work tree");
+  });
+
+  it("a tapped notification closes the sheet at once, and the final text still lands in the draft or in the sheet opened again", async () => {
+    const cancel = vi.fn();
+    for (const [key, phase, again] of [
+      ["left", "listening", false],
+      ["left-finishing", "finishing", false],
+      ["left-failed", "failed", false],
+      ["left-reopened", "listening", true],
+    ] as const) {
+      const final = Promise.withResolvers<SpeechText>();
+      const answers = [final.promise];
+      if (phase === "failed") answers.unshift(Promise.resolve({ ok: false, code: null, message: "No answer." }));
+      vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => () => answers.shift()!, cancel });
+      const first = renderSheet(key);
+      first.type("Please");
+      fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+      const stop = await screen.findByRole("button", { name: "Stop dictating" });
+      if (phase !== "listening") fireEvent.click(stop);
+      if (phase === "failed") await screen.findByRole("button", { name: "Try again" });
+
+      first.onClose.mockImplementation(() => first.unmount());
+      expect(closeModals(), key).toBe(true);
+      expect(first.onClose).toHaveBeenCalledOnce();
+      const second = again ? renderSheet(key) : null;
+      second?.type("Please now");
+      await act(async () => final.resolve({ ok: true, text: "run clippy" }));
+      expect(getComposeDraft(key), key).toBe(again ? "Please now run clippy" : "Please run clippy");
+      if (second) expect(second.text.value).toBe("Please now run clippy");
+      cleanup();
+    }
+    expect(cancel).not.toHaveBeenCalled();
   });
 
   it("hides the microphone where the Daemon refuses speech", async () => {

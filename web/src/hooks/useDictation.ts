@@ -63,6 +63,8 @@ export function useDictation(
   /** It failed without a sound, and Try again would record: its words are still to come, for `unfinished`. */
   const unheard = useRef(false);
   const final = useRef(false);
+  /** Its box is going, and the final text still comes. */
+  const left = useRef(false);
   /** The hints of the last start, for another one. */
   const wanted = useRef(hints);
   /** Unset while fixes are not noticed: with a cloud provider, or switched off in Settings. */
@@ -110,6 +112,7 @@ export function useDictation(
   };
   /** Drops the recording, its final text and Try again: a cancelled recording cannot be finished. */
   const drop = () => {
+    if (left.current) return;
     attempt.current = null;
     opening.current?.abort();
     recorder.current?.cancel();
@@ -280,6 +283,12 @@ export function useDictation(
     final,
     start: (words = hints) => begin(words),
     stop: () => stop(),
+    /** Call it before the box goes: ends as Stop does, or tries again after a failure, and still writes the text. */
+    leave: () => {
+      stop();
+      if (now.current === "idle") void finish();
+      left.current = now.current === "finishing";
+    },
     /** Ends it and puts the text back as it was before. */
     cancel,
     retry: () => {
