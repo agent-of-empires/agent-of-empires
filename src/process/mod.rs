@@ -1102,6 +1102,7 @@ fn wait_with_timeout_inner_with_clock(
 /// Spawn `cmd` with stdout/stderr captured through pipes and wait for it to
 /// exit, killing it if it outlives `timeout`. Returns `Ok(None)` when the
 /// timeout fired and the child was killed; `Err` covers spawn/wait failures.
+/// A zero `timeout` starts nothing and returns `Ok(None)`.
 ///
 /// The pipes are read while the child runs, so a full one can't wedge it. A
 /// descendant that keeps them open doesn't delay the return, and gets a broken
@@ -1406,8 +1407,9 @@ fn run_with_timeout_inner(
     mut on_output: Option<&mut dyn FnMut(OutputStream, &[u8])>,
 ) -> std::io::Result<Option<Output>> {
     let cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
-    // Before any setup, so a cancelled run can't fail on it instead.
-    if cancelled() {
+    // Before any setup, so a cancelled run can't fail on it instead. A spent budget starts
+    // nothing: the caller may already have given up.
+    if cancelled() || timeout.is_zero() {
         return Ok(None);
     }
     let streams = [
@@ -4449,6 +4451,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_zero_timeout_starts_nothing() {
+        // Spawning this would fail.
+        let mut cmd = Command::new("/nonexistent/aoe");
+        let result = run_with_timeout(&mut cmd, Duration::ZERO);
+        assert!(matches!(result, Ok(None)), "{result:?}");
     }
 
     /// Freeze logical time for real TERM acknowledgements, so OS scheduling cannot
