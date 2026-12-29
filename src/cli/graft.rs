@@ -212,9 +212,9 @@ pub fn handle_parse_error(args: &[OsString], error: clap::Error) -> i32 {
                 if !explicit_help {
                     let _ = error.print();
                 }
-                eprintln!(
+                super::output::diagnostic(format_args!(
                     "Could not check the selected Daemon's plugin command catalog: {failure}"
-                );
+                ));
                 return FAILED;
             }
         };
@@ -290,7 +290,9 @@ pub async fn run_explicit(command: CliCommands, url: Option<&str>, no_autostart:
         let (client, catalog) = match catalog(url, allow_start).await {
             Ok(selection) => selection,
             Err(error) => {
-                eprintln!("Could not read the selected Daemon's plugin command catalog: {error}");
+                super::output::diagnostic(format_args!(
+                    "Could not read the selected Daemon's plugin command catalog: {error}"
+                ));
                 return FAILED;
             }
         };
@@ -616,12 +618,11 @@ fn client_error(error: &DaemonClientError) -> (&'static str, bool) {
 }
 
 fn failure(message: &str, unknown: bool) -> i32 {
-    let mut err = io::stderr().lock();
-    let _ = if unknown {
-        writeln!(err, "{message} {UNKNOWN}")
+    super::output::diagnostic(if unknown {
+        format_args!("{message} {UNKNOWN}")
     } else {
-        writeln!(err, "{message}")
-    };
+        format_args!("{message}")
+    });
     FAILED
 }
 
@@ -641,7 +642,9 @@ async fn interruptible(submitted: &Cell<bool>, operation: impl Future<Output = i
             if signal.is_err() {
                 return failure("Could not watch for interruption.", submitted.get());
             }
-            if submitted.get() { eprintln!("Stopped waiting. {UNKNOWN}"); }
+            if submitted.get() {
+                super::output::diagnostic(format_args!("Stopped waiting. {UNKNOWN}"));
+            }
             INTERRUPTED
         }
         result = operation => result,

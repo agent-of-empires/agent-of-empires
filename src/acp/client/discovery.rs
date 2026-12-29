@@ -89,7 +89,7 @@ pub fn discover_env() -> Option<DaemonEndpoint> {
     Some(remote_endpoint(url))
 }
 
-/// Select a remote endpoint from a validated, explicit <URL> or environment override.
+/// Select a remote endpoint from a validated URL or environment override.
 pub fn remote_endpoint(url: &str) -> DaemonEndpoint {
     let url = url.trim();
     let token = env::var("AOE_DAEMON_TOKEN")

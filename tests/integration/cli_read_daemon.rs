@@ -378,7 +378,7 @@ async fn plugin_cli_interruption_and_connection_loss_do_not_replay() {
         Arc,
     };
     let fixture = Fixture::new();
-    for interrupt in [false, true] {
+    for (interrupt, closed_stderr) in [(false, false), (true, false), (true, true)] {
         let entered = Arc::new(tokio::sync::Notify::new());
         let posts = Arc::new(AtomicUsize::new(0));
         let app = Router::new()
@@ -398,8 +398,15 @@ async fn plugin_cli_interruption_and_connection_loss_do_not_replay() {
             }));
         let (url, server) = plugin_http_fixture(app).await;
         let command = fixture.command(&["plugin-status", "--daemon-url", &url]);
+        let stderr = if closed_stderr {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            Stdio::from(writer)
+        } else {
+            Stdio::piped()
+        };
         let child = tokio::process::Command::from(command)
-            .stderr(Stdio::piped())
+            .stderr(stderr)
             .kill_on_drop(true)
             .spawn()
             .unwrap();
@@ -420,7 +427,9 @@ async fn plugin_cli_interruption_and_connection_loss_do_not_replay() {
             Some(if interrupt { 130 } else { 125 }),
             "{output:?}"
         );
-        assert!(String::from_utf8_lossy(&output.stderr).contains("outcome is unknown"));
+        if !closed_stderr {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("outcome is unknown"));
+        }
         assert_eq!(posts.load(Ordering::SeqCst), 1);
         server.abort();
     }
@@ -449,6 +458,16 @@ fn only_a_valid_explicit_local_plugin_run_can_start_the_daemon() {
         assert_eq!(answer.status.code(), Some(125), "{answer:?}");
         fixture.assert_not_started();
     }
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = fixture
+        .command(&["plugin", "run", "acme.missing", "status", "--no-autostart"])
+        .stderr(writer)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(125));
+    fixture.assert_not_started();
+
     let output = fixture.run(&["plugin", "run", "acme.missing", "status"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(125), "{output:?}");
