@@ -4,6 +4,7 @@ import { test } from "node:test";
 import vm from "node:vm";
 import {
   bridgeScript,
+  goScript,
   hideInstallCardScript,
   readMessage,
   renameScript,
@@ -243,7 +244,7 @@ function page(answer: (path: string) => Promise<Response>, html = dashboard("../
       /brand-hover|waiting-text/.test(name) ? "" : /surface|on-brand/.test(name) ? " #faf9f5" : " #1f1e1b",
   });
   const context = vm.createContext({
-    ...{ window, document, getComputedStyle, MutationObserver, Event, URL },
+    ...{ window, document, getComputedStyle, MutationObserver, Event, CustomEvent, URL },
     location: new URL(HOME.origin),
   });
   vm.runInContext(bridgeScript("k", HOME.name, null), context);
@@ -621,6 +622,28 @@ test("a page is asked whether something is not saved, and stores its drafts then
   for (dirty of [false, true]) {
     vm.runInContext(unsavedScript, context);
     assert.deepEqual(readMessage(sent.pop()!, "k"), { kind: "unsaved", unsaved: dirty });
+  }
+});
+
+test("a page goes to a notification itself, or says what loading it would lose", () => {
+  const { sent, context } = page(async () => new Response());
+  const link = `${HOME.origin}/session/s-1`;
+  for (const [takes, dirty, answer] of [
+    [true, true, { kind: "went" }],
+    [false, true, { kind: "unsaved", unsaved: true }],
+    [false, false, { kind: "unsaved", unsaved: false }],
+  ] as const) {
+    context.window.dispatchEvent = (event: Event) => {
+      const mine = event.type === "aoe-app-open";
+      if (mine) assert.equal((event as CustomEvent).detail, link);
+      if (mine ? takes : dirty) event.preventDefault();
+      return !event.defaultPrevented;
+    };
+    vm.runInContext(goScript(link), context);
+    assert.deepEqual(
+      sent.splice(0).map((said) => readMessage(said, "k")),
+      [answer],
+    );
   }
 });
 

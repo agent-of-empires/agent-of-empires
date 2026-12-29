@@ -8,6 +8,7 @@ import {
   closeKeyboardScript,
   lookAgainScript,
   frontScript,
+  goScript,
   hideInstallCardScript,
   openScript,
   readMessage,
@@ -44,6 +45,8 @@ export interface ServerPageHandle {
   lookAgain: () => void;
   /** Whether loading the page again could lose something. A page that loaded but does not answer counts as yes. */
   unsaved: () => Promise<boolean>;
+  /** Asks the page to go to an address itself. "ended": there is no page that could. */
+  go: (link: string) => Promise<Went>;
   /** Has the page ask its server for another one (speech.ts). */
   lend: (id: string, request: LendRequest) => void;
   /** The themes its server has. None when the page does not answer. */
@@ -52,6 +55,8 @@ export interface ServerPageHandle {
   /** Tells the server to send this phone nothing more, and says whether that worked. */
   signOff: (endpoint: string) => Promise<boolean>;
 }
+
+type Went = "went" | "unsaved" | "free" | "ended";
 
 const ANSWER_LIMIT_MS = 5000;
 const SIGN_OFF_LIMIT_MS = 3000;
@@ -119,6 +124,9 @@ export function ServerPage(props: {
 
   const loaded = useRef(false);
   const failed = useRef(false);
+  /** What the page was asked, and has not answered yet. It answers in the same order. */
+  const waiting = useRef<((answer: Went) => void)[]>([]);
+  const nobodyAnswers = () => waiting.current.splice(0).forEach((done) => done("ended"));
   // A proxy or tunnel answers for a server that is off, which the web view does not count as an error.
   const [refused, setRefused] = useState(false);
   /** Nothing of the page is there yet. */
@@ -127,6 +135,7 @@ export function ServerPage(props: {
   const fail = () => {
     failed.current = true;
     loaded.current = false;
+    nobodyAnswers();
     onState(origin, { kind: "unreachable" });
     props.onShell(origin, "other");
     watch.fails();
@@ -134,6 +143,7 @@ export function ServerPage(props: {
   const reload = () => {
     // iOS may have ended the page in the background: nothing of it is left to lose.
     loaded.current = false;
+    nobodyAnswers();
     onState(origin, { kind: "connecting" });
     props.onShell(origin, "loading");
     arriving.current = true;
@@ -188,20 +198,25 @@ export function ServerPage(props: {
       web.current?.injectJavaScript(listThemesScript(id));
     });
 
-  const asked = useRef<((unsaved: boolean) => void) | null>(null);
-  const unsaved = async () =>
-    loaded.current &&
-    new Promise<boolean>((resolve) => {
-      asked.current = resolve;
-      setTimeout(() => resolve(true), ANSWER_LIMIT_MS);
-      web.current?.injectJavaScript(unsavedScript);
+  const ask = async (script: string): Promise<Went> => {
+    if (!loaded.current) return "ended";
+    return new Promise((resolve) => {
+      waiting.current.push(resolve);
+      setTimeout(() => {
+        waiting.current = waiting.current.filter((done) => done !== resolve);
+        resolve("unsaved");
+      }, ANSWER_LIMIT_MS);
+      web.current?.injectJavaScript(script);
     });
+  };
+  const unsaved = async () => (await ask(unsavedScript)) === "unsaved";
 
   const signedOff = useRef<((gone: boolean) => void) | null>(null);
   useImperativeHandle(props.ref, () => ({
     retry,
     goBack: () => web.current?.goBack(),
     unsaved,
+    go: (link) => ask(goScript(link)),
     listThemes,
     lend: (id, request) => web.current?.injectJavaScript(lendScript(origin, id, request)),
     closeKeyboard: () => web.current?.injectJavaScript(closeKeyboardScript),
@@ -288,7 +303,8 @@ export function ServerPage(props: {
           } else if (message.kind === "switcher" || message.kind === "other") props.onShell(origin, message.kind);
           else if (message.kind === "size") {
             if (inFront) sizes?.change(message.by, "page");
-          } else if (message.kind === "unsaved") asked.current?.(message.unsaved);
+          } else if (message.kind === "unsaved") waiting.current.shift()?.(message.unsaved ? "unsaved" : "free");
+          else if (message.kind === "went") waiting.current.shift()?.("went");
           else if (message.kind === "look") props.onLook(origin, message.look);
           else if (message.kind === "push") answer(message.call, message.id);
           else if (message.kind === "count") {
@@ -305,6 +321,7 @@ export function ServerPage(props: {
               .then((reply) => web.current?.injectJavaScript(speechAnswerScript(origin, request.id, reply)));
           } else if (message.kind !== "connecting") onState(origin, message);
           else {
+            nobodyAnswers();
             arriving.current = false;
             setLedTo(null);
             // One from the cache may have an earlier theme.

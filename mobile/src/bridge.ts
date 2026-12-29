@@ -82,6 +82,8 @@ export function bridgeScript(key: string, serverName: string, theme: PageTheme |
   };
   // For unsavedScript.
   window.aoeAppUnsaved = function (unsaved) { post({ kind: "unsaved", unsaved: unsaved }); };
+  // For goScript.
+  window.aoeAppWent = function () { post({ kind: "went" }); };
   ${speechScript}
   ${themeScript(theme)}
   ${push ? pushScript : ""}
@@ -277,7 +279,16 @@ export const signOffScript = (endpoint: string) => `(function () {
 })();
 true;`;
 
-/** Opens an address of the dashboard in a page that has loaded, as a notification of the web version does. */
+/** Has the dashboard go to one of its addresses by itself (web/src/lib/phoneApp.ts). When it does not, as an older one or
+ *  a sign-in page, it is asked what `unsavedScript` asks. */
+export const goScript = (link: string) => `(function () {
+  var open = new CustomEvent("aoe-app-open", { cancelable: true, detail: ${JSON.stringify(new URL(link).href)} });
+  if (window.dispatchEvent(open)) { ${unsavedScript} }
+  else window.aoeAppWent();
+})();
+true;`;
+
+/** Loads an address of the dashboard in a page that has loaded, as a notification of the web version does. */
 export const openScript = (link: string) => {
   // The full address: a path that starts with two slashes names another site.
   const to = JSON.stringify(new URL(link).href);
@@ -462,6 +473,8 @@ export type BridgeMessage =
   | { kind: "speech-answer"; id: unknown; answer: unknown }
   /** The answer to `unsavedScript`. */
   | { kind: "unsaved"; unsaved: boolean }
+  /** The dashboard goes to the address of `goScript` itself. */
+  | { kind: "went" }
   | { kind: "push"; call: PushCall; id: string }
   /** How much waits on this server, and since when by its own clock. */
   | { kind: "count"; badge: number; badgeAt: number }
@@ -483,6 +496,7 @@ export function readMessage(data: string, key: string): BridgeMessage | null {
     case "open-servers":
     case "switcher":
     case "other":
+    case "went":
       return { kind: message.kind };
     case "unsaved":
       return { kind: "unsaved", unsaved: message.unsaved === true };

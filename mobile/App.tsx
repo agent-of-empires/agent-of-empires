@@ -332,23 +332,33 @@ function Home() {
     return null;
   };
 
-  useEffect(() => {
-    if (!tapped || !servers) return;
-    setTapped(null);
-    const target = tapTarget(tapped, servers);
-    if (!target) return;
-    setScanning(false);
-    show(target.origin);
-    const { origin, link } = target;
-    if (!link) return;
-    const name = servers.find((s) => s.origin === origin)!.name;
+  const go = async (origin: string, link: string) => {
+    const page = pages.current[origin];
+    const answer = (await page?.go(link)) ?? "ended";
+    if (answer === "went") return;
     const open = () => {
-      if (states[origin]?.kind === "ready") return pages.current[origin]?.open(link);
+      if (answer !== "ended" && states[origin]?.kind === "ready") return pages.current[origin]?.open(link);
       setLinks((all) => ({ ...all, [origin]: link }));
       mountAgain(origin);
     };
-    void loadAgain(pages.current[origin], askToLoad(`Open the notification in ${name}?`, "Opening it", "Open"), open);
-  }, [tapped, servers]);
+    const name = servers?.find((s) => s.origin === origin)?.name;
+    if (answer === "unsaved") askToLoad(`Open the notification in ${name}?`, "Opening it", "Open")(open);
+    else open();
+  };
+
+  useEffect(() => {
+    if (!tapped || !servers) return;
+    const target = tapTarget(tapped, servers);
+    if (target && (last !== target.origin || scanning)) {
+      // The page asks about a file edit itself, which only the one in front may.
+      setScanning(false);
+      return show(target.origin);
+    }
+    setTapped(null);
+    if (!target) return;
+    show(target.origin);
+    if (target.link) void go(target.origin, target.link);
+  }, [tapped, servers, last, scanning]);
 
   const scan = () => {
     setPanel(null);
