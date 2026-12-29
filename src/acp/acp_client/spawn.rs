@@ -237,7 +237,7 @@ pub(super) fn allowlisted_env_pairs(config: &SpawnConfig) -> Vec<(String, String
 }
 
 /// The live env pairs an adapter spec's allowlist lets through, denied keys dropped.
-pub fn allowlisted_env_pairs_for(allowlist: Option<&[String]>) -> Vec<(String, String)> {
+pub(crate) fn allowlisted_env_pairs_for(allowlist: Option<&[String]>) -> Vec<(String, String)> {
     let Some(allowlist) = allowlist else {
         return Vec::new();
     };

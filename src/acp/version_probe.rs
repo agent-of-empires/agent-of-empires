@@ -44,7 +44,9 @@ fn forwards_env_key(key: &std::ffi::OsStr) -> bool {
 /// How the process that builds this starts a tool found on `PATH`.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct PathLaunch {
-    /// The `PATH` the tool gets, its own directory first; `None` when it isn't found.
+    pub path: Option<String>,
+    /// The `PATH` the tool gets, its own directory first. `None` when an entry is relative,
+    /// because it then depends on the session's folder.
     pub search_path: Option<String>,
     /// The session gets a variable the version probe doesn't: a plugin's default, or an
     /// exported one on the allowlist.
@@ -65,9 +67,14 @@ impl PathLaunch {
             .plugin_env
             .as_ref()
             .is_some_and(|env| !env.defaults.is_empty());
+        let path = find_agent_binary(&spec.command);
         Some(Self {
-            search_path: find_agent_binary(&spec.command)
-                .and_then(|path| launch_search_path(&path).into_string().ok()),
+            search_path: path
+                .as_deref()
+                .map(launch_search_path)
+                .filter(|value| std::env::split_paths(value).all(|entry| entry.is_absolute()))
+                .and_then(|value| value.into_string().ok()),
+            path: path.and_then(|path| path.into_os_string().into_string().ok()),
             env_beyond_probe: plugin_defaults
                 || allowlisted_env_pairs_for(spec.env_allowlist.as_deref())
                     .iter()
@@ -77,7 +84,9 @@ impl PathLaunch {
 
     /// The file alone can't tell: a wrapper at one path finds its helper through `PATH`.
     pub fn same_lookup(&self, other: &Self) -> bool {
-        self.search_path.is_some() && self.search_path == other.search_path
+        self.path.is_some()
+            && self.search_path.is_some()
+            && (&self.path, &self.search_path) == (&other.path, &other.search_path)
     }
 }
 

@@ -808,3 +808,28 @@ async fn sandbox_image_status_pull_and_cancel_round_trip() {
     read_only.shutdown.cancel();
     server.await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn doctor_reads_the_daemons_path_launches_over_http() {
+    let _app = crate::session::test_support::isolate_app_dir();
+    let bin = tempfile::tempdir().unwrap();
+    let tool = bin.path().join("opencode");
+    crate::session::test_support::write_script(&tool, "");
+    let _env = crate::session::test_support::EnvGuard::set(&[("PATH", bin.path())]);
+    let state = test_support::build_test_app_state(Vec::new());
+    let app = test_support::build_router_for_test(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = HttpClient::new(endpoint(&base, None)).unwrap();
+    let launches = client.path_launches().await.unwrap();
+    server.abort();
+    assert_eq!(launches["opencode"].path.as_deref(), tool.to_str());
+    assert_eq!(
+        launches["opencode"].search_path.as_deref(),
+        bin.path().to_str()
+    );
+}

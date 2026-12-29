@@ -457,12 +457,9 @@ fn probe_matches_launch(row: &ResolvedAcpAgent, daemon: Option<&PathLaunches>) -
     let Some(here) = PathLaunch::of(&row.spec) else {
         return false;
     };
-    match daemon {
-        None => !here.env_beyond_probe,
-        Some(launches) => launches
-            .get(&row.id)
-            .is_some_and(|there| !there.env_beyond_probe && here.same_lookup(there)),
-    }
+    daemon
+        .map_or(Some(&here), |launches| launches.get(&row.id))
+        .is_some_and(|there| !there.env_beyond_probe && here.same_lookup(there))
 }
 
 /// What `row` runs for each agent name `policy` allows and `config` still sends to it, and
@@ -533,10 +530,7 @@ async fn check_version(
         let note = required.map(|(min, _)| {
             format!("your config's `agent_acp_cmd`, `agent_detect_as` or `allowed_agents` keeps sessions from running this agent, so doctor doesn't check >={min}")
         });
-        return VersionCheck {
-            notes: note.into_iter().collect(),
-            ..Default::default()
-        };
+        return VersionCheck::noted(note.into_iter().collect());
     }
     let pinned = row.spec.adapter_ref().is_some();
     let probed = command_present && !pinned && required.is_some() && !args_may_pick_adapter(row);
@@ -562,6 +556,15 @@ struct VersionCheck {
     maybe_too_old: bool,
 }
 
+impl VersionCheck {
+    fn noted(notes: Vec<String>) -> Self {
+        Self {
+            notes,
+            ..Default::default()
+        }
+    }
+}
+
 /// The version issue and handshake-only notes for `row`. `probe` is for a tool the user
 /// installs; a pinned copy is judged by its pin. `provisional` means a session may run
 /// another copy.
@@ -584,10 +587,7 @@ fn version_verdict(
         .into_iter()
         .collect();
     let Some((min, plugin)) = required_version(row) else {
-        return VersionCheck {
-            notes,
-            ..Default::default()
-        };
+        return VersionCheck::noted(notes);
     };
     let fallback = row
         .proxy
@@ -611,10 +611,7 @@ fn version_verdict(
                 row.paired_tool.as_deref().unwrap_or(&row.id),
                 row.spec.command
             ));
-            return VersionCheck {
-                notes,
-                ..Default::default()
-            };
+            return VersionCheck::noted(notes);
         }
         let (owner, remedy) = match adapter {
             AdapterRef::Plugin(_) => ("the plugin's", "the plugin needs an update"),
@@ -647,10 +644,7 @@ fn version_verdict(
                 row.spec.command
             ));
         }
-        return VersionCheck {
-            notes,
-            ..Default::default()
-        };
+        return VersionCheck::noted(notes);
     }
 
     let maybe_too_old =
@@ -671,7 +665,7 @@ fn version_verdict(
             };
             if provisional {
                 notes.push(format!(
-                    "{why}, but your config, a plugin, an exported variable or a running Daemon with another `PATH` or an older aoe may make a session run another copy; only its handshake checks >={min}"
+                    "{why}, but your config, a plugin, an exported variable, a relative folder on `PATH`, or a running Daemon with another `PATH` or an older aoe may make a session run another copy; only its handshake checks >={min}"
                 ));
                 None
             } else if plugin.is_some() {
@@ -2004,6 +1998,9 @@ mod tests {
         let other = as_daemon(&paths[1], None);
         let exported = as_daemon(&paths[0], Some("GEMINI_API_KEY"));
         let silent = PathLaunches::new();
+        let relative = std::env::join_paths([dir.path(), "node_modules/.bin".as_ref()]).unwrap();
+        let relative = &as_daemon(&relative, None)[&row.id];
+        assert!(!relative.same_lookup(relative), "{relative:?}");
         let _env = crate::session::test_support::EnvGuard::unset(allowlist)
             .and_set("PATH", paths[0].to_str().unwrap());
         let config = crate::session::Config::default();
