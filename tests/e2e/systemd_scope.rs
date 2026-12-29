@@ -9,7 +9,7 @@ use serde_json::Value;
 use serial_test::parallel;
 
 use crate::harness::{
-    app_dir_in, pid_alive, require_tmux, wait_until, write_executable, TuiTestHarness, PROFILE,
+    app_dir_in, pid_alive, tmux_available, wait_until, write_executable, TuiTestHarness, PROFILE,
     SYSTEMD_OFF,
 };
 
@@ -42,8 +42,8 @@ fn configure_scopes(h: &mut TuiTestHarness, enabled: bool) -> String {
 }
 
 /// `degraded` still runs scopes.
-fn require_user_manager() -> bool {
-    let reachable = Command::new("systemctl")
+fn user_manager_reachable() -> bool {
+    Command::new("systemctl")
         .args(["--user", "is-system-running"])
         .output()
         .is_ok_and(|o| {
@@ -51,17 +51,23 @@ fn require_user_manager() -> bool {
                 String::from_utf8_lossy(&o.stdout).trim(),
                 "running" | "degraded"
             )
-        });
-    if !reachable {
-        let reason = "systemd user manager not reachable";
-        assert_ne!(
-            std::env::var("AOE_REQUIRE_SCOPED_TESTS").as_deref(),
-            Ok("1"),
-            "{reason} (AOE_REQUIRE_SCOPED_TESTS=1 forbids skipping)"
-        );
-        agent_of_empires::test_require::skip_or_fail(reason);
-    }
-    reachable
+        })
+}
+
+fn require_scope_prerequisites() -> bool {
+    let reason = if !tmux_available() {
+        "tmux not available"
+    } else if !user_manager_reachable() {
+        "systemd user manager not reachable"
+    } else {
+        return true;
+    };
+    assert!(
+        std::env::var("AOE_REQUIRE_SCOPED_TESTS").as_deref() != Ok("1"),
+        "{reason} (AOE_REQUIRE_SCOPED_TESTS=1 forbids skipping)"
+    );
+    agent_of_empires::test_require::skip_or_fail(reason);
+    false
 }
 
 /// Loaded units matching `glob`, in any state.
@@ -205,8 +211,7 @@ fn systemd_unit_in_list(h: &TuiTestHarness, id: &str) -> Value {
 #[test]
 #[parallel]
 fn tmux_session_runs_in_its_own_scope_until_removed() {
-    require_tmux!();
-    if !require_user_manager() {
+    if !require_scope_prerequisites() {
         return;
     }
     let mut h = TuiTestHarness::new("systemd_scope");
@@ -343,8 +348,7 @@ fn wait_for_release(glob: &str, escapee: u32) {
 #[test]
 #[parallel]
 fn rm_releases_an_existing_scope_after_scopes_are_disabled() {
-    require_tmux!();
-    if !require_user_manager() {
+    if !require_scope_prerequisites() {
         return;
     }
     let mut h = TuiTestHarness::new("systemd_scope_disabled_later");
