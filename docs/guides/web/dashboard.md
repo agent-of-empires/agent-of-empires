@@ -78,7 +78,7 @@ A suggestion's **Start with changes** fills the **First message** with its edita
 
 ## Command palette
 
-The palette (top-bar button or keyboard shortcut) is a fuzzy launcher for global actions: jump to a session, open settings, start a session, toggle the right panel. With a session open, **Show only this Session** and **Open in its own window** do the same as the session menu entries in [Showing one session](#showing-one-session); "focus" and "pop out" find them too. In such a window, **Show all Sessions** returns to the regular view, and the commands that switch or create sessions are left out.
+The palette (top-bar button or keyboard shortcut) is a fuzzy launcher for global actions: jump to a session, open settings, start a session, toggle the right panel. With two letters or more it also searches conversations, except in CityHall mode, and shows the matching text under the title. The typed words are marked, and a session or conversation shows its state at the end of its row. With a session open, **Show only this Session** and **Open in its own window** do the same as the session menu entries in [Showing one session](#showing-one-session); "focus" and "pop out" find them too. In such a window, **Show all Sessions** returns to the regular view, and the commands that switch or create sessions are left out.
 
 When an embedded agent or paired terminal, or the structured-session composer, has keyboard focus, press `Ctrl+Q` to return focus to the active session in the sidebar. In the session list, **j** and **k** move down and up like **↓** and **↑**.
 
@@ -135,7 +135,7 @@ Pinned rows stay at the top of their header under every sort. The Multi-repo and
 
 An open filter bar comes back with its filters when you reload the page or open the dashboard again in the same browser. Filters for something that is gone by then, such as a removed Project, are left out. Closing the bar clears it.
 
-**Counts in the sidebar.** The sidebar button (while the sidebar is closed, and always on a phone) and the headers show how many sessions need you: those the Needs you filter lists. To hide these numbers, turn off **Settings > Layout > Show counts in the sidebar**. Each row keeps its status glyph, a folded header keeps its plain session count, and the Needs you filter, with the number on its chip, and notifications work as before.
+**Counts in the sidebar.** The sidebar button (while the sidebar is closed, and always on a phone) and the headers show how many sessions need you: those the Needs you filter lists. A header counts those in error in a red pill of its own and the rest in one count, drawn in the waiting colour, with the Waiting glyph, while one of them waits and in the unread colour otherwise; the sidebar button draws its count in the unread colour. To hide these numbers, turn off **Settings > Layout > Show counts in the sidebar**. Each row keeps its status glyph, a folded header keeps its plain session count, and the Needs you filter, with the number on its chip, and notifications work as before.
 
 **Move to another group.** Open a session row's actions (see [Triage](#triage-pin-archive-snooze-ignore)) and choose **More > Move to another group**. The dialog lists the profile's existing groups with the current one highlighted: pick one, or type a new path to create that group. **Remove from group** (or clearing the field) drops the session back to **Ungrouped**. With the list open, Enter picks the highlighted group and a second Enter saves; Escape closes the list, then the dialog. Group paths use `/` for hierarchy (e.g. `work/projects`). Hidden in read-only mode.
 
@@ -162,6 +162,14 @@ Under **More** in the same menu, **Show only this Session** reloads the window t
 Trashed sessions live behind the **Trash** control in the sidebar footer. Right-click a trashed row for **Open**, **Restore**, or **Delete permanently**. Like an archived session, a trashed one cannot start until it is restored.
 
 A session is never pinned and sunk at once, but the transitions are one-step in either direction: pinning a sunk row surfaces it, and a pinned row's menu still offers Archive, Snooze, and Ignore, any of which removes the pin (matching the TUI, no unpin-first needed). Bulk Archive and Snooze include pinned rows in the selection for the same reason. The "Snoozed & archived" section sits at the bottom and aggregates every sunk workspace whatever the sidebar sort: archived rows first, newest archived first, then snoozed rows, soonest to wake first; collapsed by default, its state persists in localStorage. The triage menu entries are hidden in read-only mode.
+
+### Unused sessions
+
+Once a session has gone unused for 3 days its row says **unused**, here and in the TUI. A line at the top of the list offers **Archive all**, and **Don't mark these** if you'd rather not be told. After archiving, **Archive automatically** has the Daemon archive each session itself once it has gone unused for 7 days. The TUI asks the same above its status bar, answered with `+` or `-`, and has you confirm before it archives them or stops marking. The line counts sessions; a row that holds several says **unused** only when all of them are.
+
+All of it is one setting for every profile, [Unused Sessions](../configuration.md#session). **Don't mark these** turns it off, archiving automatically included.
+
+Opening a session, sending it a message and any turn of its agent count as use. A session is left alone while it is pinned, hidden, unread (while the unread indicator is on), waiting on you, in error or open in a browser or terminal, while its agent works, also in the background, or is stopped at a usage limit, and while a message is queued or scheduled. So is one with a side terminal open, even if nothing runs in it. The shell of a session's first terminal stays open when you close its tab, until you type `exit` in it. A pin keeps every session that shares the worktree, as it lifts them all. A session that manages another stays as long as that one is in the list. Unarchiving or restoring a session starts its days over, and so does the end of a snooze.
 
 ### Multi-select and bulk triage
 

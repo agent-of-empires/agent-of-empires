@@ -34,6 +34,7 @@ async function openMcpSettings(page: Page) {
           disabled: [],
           conflicts: [],
           driftPaused: false,
+          nativeStore: "/h/.claude.json",
         },
       }),
   );

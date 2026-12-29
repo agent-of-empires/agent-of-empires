@@ -31,11 +31,13 @@ impl std::fmt::Display for HookStatus {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub enum DetectionMethod<'a> {
     Which(&'a str),
     RunWithArg(&'a str, &'a str),
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub enum YoloMode<'a> {
     CliFlag(&'a str),
     EnvVar(&'a str, &'a str),
@@ -199,14 +201,14 @@ pub struct SessionSupport<'a> {
     pub capture: Option<SessionCaptureSpec>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForkStrategy {
-    ClaudeFork,
+pub enum ForkStrategy<'a> {
+    /// Root flags with a `{parent}` placeholder and, when AoE chooses the child
+    /// id, a `{child}` one. Without `{child}` the agent mints the child, so AoE
+    /// can fork only where it can capture that id.
+    Template(&'a str),
     CodexFork,
     PiFork,
-    Flag(&'static str),
-    /// A root flag whose value is the parent id, with no resume flag; the agent
-    /// mints the child, so AoE can fork only where it can capture that id.
-    ValueFlag(&'static str),
+    Flag(&'a str),
     /// The agent's store mints the child over its own API before the launch, so
     /// the session that follows is still the interactive one.
     ServeFork,
@@ -214,25 +216,29 @@ pub enum ForkStrategy {
     /// agent spanning the rename declares both and `resolve` picks the one the
     /// installed build accepts.
     EitherGeneration {
-        legacy: &'static ForkStrategy,
-        current: &'static ForkStrategy,
+        legacy: &'a ForkStrategy<'a>,
+        current: &'a ForkStrategy<'a>,
     },
     Unsupported,
 }
 
-impl ForkStrategy {
+impl<'a> ForkStrategy<'a> {
     /// Whether the launch itself produces the child id, which makes the id AoE
     /// pre-pinned for the fork a placeholder to drop. A root fork flag never
     /// carries that id, so the agent mints one of its own.
-    pub(crate) const fn mints_child(self) -> bool {
-        matches!(self, Self::CodexFork | Self::Flag(_) | Self::ValueFlag(_))
+    pub(crate) fn mints_child(self) -> bool {
+        match self {
+            Self::CodexFork | Self::Flag(_) => true,
+            Self::Template(args) => !args.contains("{child}"),
+            _ => false,
+        }
     }
 
     /// The mechanism the installed build understands. A strategy that spans two
     /// generations resolves to the matching arm; any other is itself. `None`
     /// means the generation is unknown, so the caller has to refuse rather than
     /// pick one for the user.
-    pub fn resolve(&self, generation: AgentGeneration) -> Option<&ForkStrategy> {
+    pub fn resolve(&self, generation: AgentGeneration) -> Option<&ForkStrategy<'a>> {
         match self {
             ForkStrategy::EitherGeneration { legacy, current } => match generation {
                 AgentGeneration::Legacy => Some(legacy),
@@ -361,6 +367,7 @@ pub enum HookFormat {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct AgentHookConfig<'a> {
     pub settings_rel_path: &'a str,
     pub config_dir_env_var: Option<&'a str>,
@@ -373,6 +380,7 @@ pub struct AgentHookConfig<'a> {
 
 /// An agent has at most one of `hook_config` or `sidecar_hooks`.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct SidecarHooks {
     pub host_config_subpath: &'static str,
     pub sandbox_config_subpath: &'static str,
@@ -395,6 +403,7 @@ pub struct SidecarHooks {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct SelectedAgentHooks {
     pub flag: &'static str,
     pub resolve_config_file: fn(&std::path::Path, &str) -> std::path::PathBuf,
@@ -501,6 +510,7 @@ pub const GENERIC_MANAGED_ARGV: ManagedArgv<'static> = ManagedArgv {
     ..ManagedArgv::EMPTY
 };
 
+#[cfg_attr(test, derive(Clone))]
 pub struct AgentDef<'a> {
     pub name: &'a str,
     /// How copy names the agent; `name` is the tool id.
@@ -546,9 +556,11 @@ pub struct AgentDef<'a> {
     pub native_store: Option<&'a aoe_plugin_api::agent_integration::AgentStoreDeclaration>,
     pub sidecar_hooks: Option<SidecarHooks>,
     pub session_support: Option<SessionSupport<'a>>,
-    pub fork_strategy: ForkStrategy,
+    pub fork_strategy: ForkStrategy<'a>,
     /// The fork reads the parent's transcript on the host, so a sandboxed parent cannot fork.
     pub fork_host_only: bool,
+    /// The agent's ACP adapter supports `session/fork`.
+    pub structured_fork: bool,
     pub host_only: bool,
     /// A declaration whose session hook directory is bind-mounted into the container.
     pub mounts_hook_dir: bool,
@@ -755,6 +767,7 @@ pub(crate) const fn agent(
         session_support: None,
         fork_strategy: ForkStrategy::Unsupported,
         fork_host_only: false,
+        structured_fork: false,
         host_only: false,
         mounts_hook_dir: false,
         send_keys_enter_delay_ms: 0,
@@ -1142,7 +1155,7 @@ static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::Unsupported,
             SessionCaptureContext::ManagedExclusiveStore,
         ),
-        fork_strategy: ForkStrategy::ValueFlag("--fork"),
+        fork_strategy: ForkStrategy::Template("--fork {parent}"),
         managed_argv: Some(ManagedArgv {
             value_options: PRIME_VALUE_OPTIONS,
             switches: &[
@@ -1172,7 +1185,10 @@ static AGENTS: &[AgentDef<'static>] = &[
     #[cfg(debug_assertions)]
     AgentDef {
         host_only: true,
-        fork_strategy: ForkStrategy::ClaudeFork,
+        fork_strategy: ForkStrategy::Template(
+            "--resume {parent} --fork-session --session-id {child}",
+        ),
+        structured_fork: true,
         display_name: "Fake Agent",
         ..agent("fake-agent", "fake-agent", "test-only agent, nothing to install")
     },
@@ -1190,16 +1206,15 @@ impl AgentDef<'_> {
     }
 
     /// Whether a fork can run in this context. A host-only fork needs a host
-    /// parent, and a `ValueFlag` fork leaves the child id to the agent, so it
-    /// needs a capture context that can read it.
+    /// parent, and a template without `{child}` leaves the child id to the agent,
+    /// so it needs a capture context that can read it.
     pub fn can_fork_in(&self, sandboxed: bool) -> bool {
         if sandboxed && self.fork_host_only {
             return false;
         }
-        if !matches!(self.fork_strategy, ForkStrategy::ValueFlag(_)) {
-            return true;
-        }
-        self.captures_minted_child_in(sandboxed)
+        let agent_mints_child = matches!(self.fork_strategy, ForkStrategy::Template(_))
+            && self.fork_strategy.mints_child();
+        !agent_mints_child || self.captures_minted_child_in(sandboxed)
     }
 
     /// Whether a child id this agent mints after launch can be captured in
@@ -1737,6 +1752,10 @@ const HELP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(
 /// Whether the e2e harness asked for the Fake Agent.
 #[cfg(debug_assertions)]
 pub(crate) fn fake_agent_enabled() -> bool {
+    // Unit tests that share a process toggle the variable, so they read it each time.
+    if cfg!(test) {
+        return std::env::var_os("AOE_E2E_FAKE_AGENT").is_some();
+    }
     static ENABLED: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("AOE_E2E_FAKE_AGENT").is_some());
     *ENABLED
@@ -1748,8 +1767,29 @@ fn builtin_agents() -> &'static [AgentDef<'static>] {
     if !fake_agent_enabled() {
         return &AGENTS[..AGENTS.len() - 1];
     }
+    #[cfg(all(test, debug_assertions))]
+    return &AGENTS_WITH_FAKE_STORE;
+    #[cfg(not(all(test, debug_assertions)))]
     AGENTS
 }
+
+/// Core's unit tests give the Fake Agent a store. The binaries e2e runs do not.
+#[cfg(all(test, debug_assertions))]
+static AGENTS_WITH_FAKE_STORE: std::sync::LazyLock<Vec<AgentDef<'static>>> =
+    std::sync::LazyLock::new(|| {
+        let mut agents = AGENTS.to_vec();
+        let fake = agents.last_mut().expect("the Fake Agent is last");
+        fake.native_store = Some(Box::leak(Box::new(
+            aoe_plugin_api::agent_integration::AgentStoreDeclaration {
+                config_dir_env: "FAKE_AGENT_HOME".into(),
+                default_dir: ".fake-agent".into(),
+                export_default: false,
+                pin_per_conversation: true,
+                transcript: Some("state/threads/{cwd}/{id}.log".into()),
+            },
+        )));
+        agents
+    });
 
 /// Every native definition in implicit selection order, including taken-over fallbacks.
 pub fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
@@ -1856,10 +1896,18 @@ pub fn terminal_tool_for_acp_agent(agent: &str) -> Option<&'static str> {
     native_definition(tool).map(|def| def.name)
 }
 
-/// Only claude qualifies: claude-agent-acp's session id is the id `claude --resume` reads.
+/// Whether `acp_agent`'s session id is the one `execution_agent`'s CLI resumes.
 /// `execution_agent` is the native identity the session runs as, not its tool name.
-pub fn acp_transcript_cli_resumable(execution_agent: &str, acp_agent: &str) -> bool {
-    execution_agent == "claude" && matches!(acp_agent, "claude" | "claude-code")
+pub fn acp_transcript_cli_resumable(
+    registry: &crate::acp::AgentRegistry,
+    execution_agent: &str,
+    acp_agent: &str,
+) -> bool {
+    registry.resolved(acp_agent).is_some_and(|agent| {
+        agent.transcript_shared_with_cli && agent.paired_tool.as_deref() == Some(execution_agent)
+    }) && crate::session::capture::store::transcript_layout(execution_agent).is_some()
+        // The worker records a store under this key; an alias with none has nothing to resume.
+        && crate::session::capture::store::transcript_layout(acp_agent).is_some()
 }
 
 fn configured_status_map<'a>(
@@ -2557,6 +2605,7 @@ mod tests {
 
     /// Debug builds contain the Fake Agent, but only the e2e harness may see it.
     #[test]
+    #[serial_test::serial]
     fn fake_agent_stays_hidden_without_the_e2e_harness() {
         // A developer's shell may export the harness variable.
         let harness = cfg!(debug_assertions) && std::env::var_os("AOE_E2E_FAKE_AGENT").is_some();
@@ -2629,11 +2678,14 @@ mod tests {
 
     #[test]
     fn acp_transcript_cli_resumable_only_for_claude_pairings() {
-        assert!(acp_transcript_cli_resumable("claude", "claude"));
-        assert!(acp_transcript_cli_resumable("claude", "claude-code"));
-        assert!(!acp_transcript_cli_resumable("claude", "codex"));
-        assert!(!acp_transcript_cli_resumable("claude", "aoe-agent"));
-        assert!(!acp_transcript_cli_resumable("codex", "codex"));
+        let plugins = crate::plugin::PluginRegistry::from_test_plugins(Vec::new());
+        let registry = crate::acp::agent_registry::AgentRegistry::with_snapshot(&plugins);
+        let resumable = |execution, acp| acp_transcript_cli_resumable(&registry, execution, acp);
+        assert!(resumable("claude", "claude"));
+        assert!(resumable("claude", "claude-code"));
+        assert!(!resumable("claude", "codex"));
+        assert!(!resumable("claude", "aoe-agent"));
+        assert!(!resumable("codex", "codex"));
     }
 
     #[test]

@@ -651,6 +651,7 @@ impl EmbeddedView {
     pub fn activate(&mut self) {
         self.state.interaction_changed();
         self.active = true;
+        self.state.set_opened(true);
         if matches!(self.state.focus, super::input::Focus::Transcript) {
             self.state.focus = super::input::Focus::Composer;
         }
@@ -664,6 +665,7 @@ impl EmbeddedView {
     pub fn deactivate(&mut self) {
         self.state.interaction_changed();
         self.active = false;
+        self.state.set_opened(false);
         self.state.close_plugin_pane();
     }
 

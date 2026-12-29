@@ -77,7 +77,7 @@ import { buildPluginPageActions, pluginPagePath } from "./lib/pluginPages";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
-import { useResolvedTheme } from "./hooks/useResolvedTheme";
+import { dispatchThemePickerChanged, useResolvedTheme } from "./hooks/useResolvedTheme";
 import type { ResolvedTheme } from "./lib/theme";
 import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
@@ -191,6 +191,7 @@ import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/syst
 import { toastBus, reportError, reportInfo } from "./lib/toastBus";
 import { writeClipboard } from "./lib/clipboard";
 import { startPendingCreates } from "./lib/pendingCreates";
+import { usePhoneAppPageState } from "./lib/phoneApp";
 import { isAbsolutePath, resolveToRepoRelative, type FileRef } from "./lib/fileRef";
 import {
   NAVIGATE_EVENT,
@@ -501,9 +502,16 @@ export default function App() {
   }, [refreshAppSettings]);
 
   const signedOut = tokenExpired || (loginRequired && !loginAuthenticated);
+  usePhoneAppPageState(!!signedOut);
   // A browser that is signed in has no use for a scanned code, also not after it signs out. `loginRequired` is true
   // only when the Daemon said so, not after a failed request.
   if (deviceSignIn && loginRequired && !signedOut) setDeviceSignIn(null);
+
+  // The Daemon refuses both before a sign-in.
+  const readSettingsAndTheme = () => {
+    void refreshAppSettings();
+    dispatchThemePickerChanged();
+  };
 
   const handleTokenSuccess = () => {
     clearErrors();
@@ -512,9 +520,7 @@ export default function App() {
     loginStatus().then(({ required, authenticated }) => {
       setLoginRequired(required);
       setLoginAuthenticated(authenticated);
-      if (!required || authenticated) {
-        void refreshAppSettings();
-      }
+      if (!required || authenticated) readSettingsAndTheme();
     });
   };
 
@@ -524,8 +530,7 @@ export default function App() {
     setLoginAuthenticated(true);
     // Before the first read of the new login, so that its own rejection counts.
     noteSignIn();
-    // First point at which settings are readable on a login-walled server.
-    void refreshAppSettings();
+    readSettingsAndTheme();
   };
 
   const handleDeviceSignIn = () => {
@@ -2679,6 +2684,11 @@ function AppContent({
             setShowSessionWizard(false);
             return;
           }
+          if (showAbout || tips.isOpen || showHelp) {
+            // A dialog drawn over these three, such as the snooze picker, takes Escape itself.
+            const top = shownModals().at(-1);
+            if (top && !/^(about|tips|help)-/.test(top.getAttribute("data-testid") ?? "")) return;
+          }
           if (showAbout) {
             setShowAbout(false);
             return;
@@ -3658,7 +3668,7 @@ function AppContent({
   // On /, also hold it until setup status answers, so first run's form opens over a settled dashboard. Deep links
   // render without it, so a stalled /api/setup can't blank them.
   if (!serverAboutLoaded || (setup.status === undefined && location.pathname === "/")) {
-    return <div className="h-(--app-height) bg-surface-900 safe-area-inset" />;
+    return <AppShellSkeleton />;
   }
 
   // A phone shows one page at a time, the landing page or a Session, with the session list in a drawer that pushes
@@ -3831,7 +3841,7 @@ function AppContent({
                       );
                       setShowSessionWizard(true);
                     }}
-                    onGroupCreated={refreshSessions}
+                    onRefresh={refreshSessions}
                     onCreateSession={handleCreateSession}
                     onOpenPalette={() => setShowPalette(true)}
                     onPinProject={projectsReady ? handlePinProject : undefined}

@@ -868,6 +868,22 @@ pub struct EmptyTrashOutcome {
     pub failures: Vec<GroupSessionFailure>,
 }
 
+/// The unused sessions a client shows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveUnusedBody {
+    pub ids: Vec<String>,
+}
+
+/// A session used in the meantime is left alone and is in neither list.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchiveUnusedOutcome {
+    pub archived: Vec<String>,
+    /// Not archived, or not known to be.
+    pub failed: Vec<String>,
+    /// The daemon already archives unused sessions by itself, so a client need not offer it.
+    pub automatic: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeleteGroupOutcome {
     pub sessions: Vec<GroupSessionOutcome>,
@@ -1596,6 +1612,23 @@ pub struct TerminalTarget {
     /// Physical pane confirmed by Ensure, independent of foreground recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_pane: Option<crate::LegacyToolObservation>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalAttachQuery {
+    pub identifier: String,
+    /// Empty selects the Daemon's default profile.
+    pub profile: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TerminalAttachTarget {
+    pub id: String,
+    pub profile: String,
+    pub lifecycle_generation: u64,
+    pub pane: crate::LegacyToolObservation,
+    pub pane_birth: crate::ProcessBirthIdentity,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2534,6 +2567,9 @@ pub struct SessionResponse {
     /// and the response simply omits the field. See #1581.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<String>,
+    /// Set on an unused session, which clients mark: RFC3339 start of its count of unused days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused_since: Option<String>,
     /// RFC3339 timestamp at which a managed session was ignored, or omitted
     /// when it is not ignored. Ignore is distinct from archive, snooze, and
     /// trash: the row stays present, live, and restorable, and its

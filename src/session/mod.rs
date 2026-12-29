@@ -56,6 +56,7 @@ pub mod test_support;
 #[cfg(test)]
 pub(crate) use instance::persisted_sample::instance as persisted_instance_sample;
 pub mod trash;
+pub mod unused;
 pub mod worktree_edit;
 pub mod worktree_reconcile;
 
@@ -116,9 +117,9 @@ pub use instance::{
     TMUX_SESSION_GONE_ERROR,
 };
 pub use instance::{
-    duplicate_session_error, is_duplicate_session, persist_session_with_storage,
-    HostHookApprovalRequired, PaneNotRunning, PassiveStatusPatch, ResumeIntent, SidWrite,
-    ToolLaunchUnavailable,
+    duplicate_session_error, is_duplicate_session, persist_session_guarded,
+    persist_session_with_storage, HostHookApprovalRequired, PaneNotRunning, PassiveStatusPatch,
+    ResumeIntent, SidWrite, ToolLaunchUnavailable,
 };
 pub use instance::{
     forget_before_start_resolution, BeforeStartHook, BeforeStartHookError, Releasing,
@@ -153,7 +154,10 @@ pub(crate) use storage::observe_lock_contention_for_test;
 #[cfg(unix)]
 pub(crate) use storage::replace_file_no_follow_as;
 pub use storage::SessionsFileCache;
-pub use storage::{acquire_session_identity_lock, try_acquire_session_identity_lock};
+pub use storage::{
+    acquire_session_identity_lock, try_acquire_session_identity_lock,
+    try_acquire_session_title_lock,
+};
 pub use storage::{
     duplicate_reports, reconcile_profile_duplicates, DuplicateIdReport, ProfileMovePlan,
 };
@@ -1056,7 +1060,7 @@ fn probe<T, E: std::fmt::Display>(
             ignored_keys: ignored(&cfg),
         },
         Err(e) => ConfigProbe {
-            load_err: Some(e.to_string()),
+            load_err: Some(format!("{e:#}").trim_end().to_string()),
             ignored_keys: Vec::new(),
         },
     }

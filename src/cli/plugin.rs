@@ -106,6 +106,8 @@ pub enum PluginCommands {
         #[arg(long, default_value = "{}", value_parser = parse_params)]
         params: serde_json::Value,
     },
+    #[command(flatten)]
+    Cli(super::graft::CliCommands),
 }
 
 fn parse_params(raw: &str) -> Result<serde_json::Value, String> {
@@ -150,6 +152,19 @@ pub async fn run(command: PluginCommands) -> Result<()> {
                 .await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
+        }
+        PluginCommands::Cli(command) => {
+            let code = super::graft::run_explicit(
+                command,
+                None,
+                super::daemon_start::autostart_disabled(),
+            )
+            .await;
+            if code == 0 {
+                Ok(())
+            } else {
+                Err(super::Exit(code).into())
+            }
         }
     }
 }

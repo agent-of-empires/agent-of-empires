@@ -2114,21 +2114,18 @@ fn diff_admission_fixture() -> (TestEnv, String, tempfile::TempDir) {
         .map(|row| canonical_row(row, serde_json::json!({})))
         .collect();
     publish_canonical_snapshot(&mut env, rows, vec![], 1);
-    env.view.diff_view = Some(
-        crate::tui::diff::DiffView::new_for_session(
-            temporary.path().to_owned(),
-            Some(id.clone()),
-            "test".into(),
-            Some("main".into()),
-            None,
-        )
-        .unwrap(),
+    let mut diff = crate::tui::diff::DiffView::new_for_session(
+        temporary.path().to_owned(),
+        Some(id.clone()),
+        "test".into(),
+        Some("main".into()),
+        None,
     );
+    diff.land_scan(std::time::Duration::from_secs(10));
     assert!(env
         .view
         .diff_view
-        .as_mut()
-        .unwrap()
+        .insert(diff)
         .get_current_diff()
         .unwrap()
         .hunks

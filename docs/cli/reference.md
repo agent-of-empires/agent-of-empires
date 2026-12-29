@@ -66,6 +66,8 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe plugin discover`↴](#aoe-plugin-discover)
 * [`aoe plugin outdated`↴](#aoe-plugin-outdated)
 * [`aoe plugin call`↴](#aoe-plugin-call)
+* [`aoe plugin commands`↴](#aoe-plugin-commands)
+* [`aoe plugin run`↴](#aoe-plugin-run)
 * [`aoe profile`↴](#aoe-profile)
 * [`aoe profile list`↴](#aoe-profile-list)
 * [`aoe profile create`↴](#aoe-profile-create)
@@ -163,6 +165,8 @@ This document contains the help content for the `aoe` command-line program.
 Agent of Empires (aoe) is a terminal session manager that uses tmux to help you manage and monitor AI coding agents like Claude Code and OpenCode.
 
 Run without arguments to launch the TUI dashboard.
+
+Use `aoe plugin commands` to list CLI commands from the selected Daemon.
 
 **Usage:** `aoe [OPTIONS] [COMMAND]`
 
@@ -725,11 +729,11 @@ Set the resume target for a session; an agent whose exact native resume AoE cann
 ###### **Arguments:**
 
 * `<IDENTIFIER>` — Session ID or title
-* `<SESSION_ID>` — Conversation to resume. An empty string requests a one-shot fresh start, which only a terminal session can take: a structured session keeps its ACP conversation and needs the native ID plus an explicit `--store` and a bound Claude conversation
+* `<SESSION_ID>` — Conversation to resume. An empty string requests a one-shot fresh start, which only a terminal session can take: a structured session keeps its ACP conversation and needs the native ID plus an explicit `--store`, for an agent that supports it (Claude Code does)
 
 ###### **Options:**
 
-* `--store <STORE>` — Assert the native store: the Claude config root (the directory containing `projects/`), or a Pi/OMP transcript file
+* `--store <STORE>` — Where the agent saved the conversation: its settings folder (for Claude, the one that contains `projects/`), or a Pi/OMP transcript file
 
 
 
@@ -1024,6 +1028,8 @@ Manage plugins (list, info, enable, disable, install, update, uninstall)
 * `discover` — Search GitHub's `aoe-plugin` topic for installable plugins
 * `outdated` — List installed external plugins that have an update available
 * `call` — Call a provider method the plugin's manifest declares and print its JSON result
+* `commands` — List CLI commands from the selected Daemon, or show help for a plugin alias
+* `run` — Run a plugin command by its declared identity on the selected Daemon
 
 
 
@@ -1188,6 +1194,37 @@ Call a provider method the plugin's manifest declares and print its JSON result
 * `--params <PARAMS>` — Request params as a JSON value
 
   Default value: `{}`
+
+
+
+## `aoe plugin commands`
+
+List CLI commands from the selected Daemon, or show help for a plugin alias
+
+**Usage:** `aoe plugin commands [VERB] [LEAF]`
+
+###### **Arguments:**
+
+* `<VERB>` — Flat verb or command group to show help for
+* `<LEAF>` — Group member to show help for
+
+
+
+## `aoe plugin run`
+
+Run a plugin command by its declared identity on the selected Daemon
+
+**Usage:** `aoe plugin run [OPTIONS] <PLUGIN_ID> <COMMAND_ID> [-- <ARGV>...]`
+
+###### **Arguments:**
+
+* `<PLUGIN_ID>` — Plugin ID
+* `<COMMAND_ID>` — Command ID
+* `<ARGV>` — Arguments forwarded to the plugin after --
+
+###### **Options:**
+
+* `--session <SESSION>` — Session ID, required only for a session-context command
 
 
 
@@ -1582,13 +1619,13 @@ Inspect resolved settings and their provenance
 
 ###### **Subcommands:**
 
-* `explain` — Explain where a setting's effective value comes from. KEY is a core `section.field` (e.g. `acp.default_agent`) or a plugin `plugin:<id>.<field>` (e.g. `plugin:acme.kit.retries`)
+* `explain` — Explain where a setting's effective value comes from. KEY is a core `section.field` (e.g. `acp.default_agent`) or a plugin `plugin:<id>.<field>` (e.g. `plugin:acme.kit.retries`). Answers for the profile that `-p` or `AGENT_OF_EMPIRES_PROFILE` names, and from the global config alone without one
 
 
 
 ## `aoe settings explain`
 
-Explain where a setting's effective value comes from. KEY is a core `section.field` (e.g. `acp.default_agent`) or a plugin `plugin:<id>.<field>` (e.g. `plugin:acme.kit.retries`)
+Explain where a setting's effective value comes from. KEY is a core `section.field` (e.g. `acp.default_agent`) or a plugin `plugin:<id>.<field>` (e.g. `plugin:acme.kit.retries`). Answers for the profile that `-p` or `AGENT_OF_EMPIRES_PROFILE` names, and from the global config alone without one
 
 **Usage:** `aoe settings explain <KEY>`
 

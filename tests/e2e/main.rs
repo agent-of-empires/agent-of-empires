@@ -66,6 +66,7 @@ mod sandbox;
 mod send_structured_e2e;
 mod serve;
 mod serve_lock;
+mod session_attach;
 mod session_wait;
 mod settings;
 mod stop_confirm;

@@ -7,7 +7,8 @@ import { WorkspaceSidebar } from "../WorkspaceSidebar";
 import { SessionActionProvider } from "../sidebar/SessionActionProvider";
 import type { SessionResponse, Workspace } from "../../lib/types";
 import { buildNestedSidebarGroups } from "../../lib/sidebarGroups";
-import { makeSession, makeWorkspace, sidebarProps, stubFetch } from "./fixtures";
+import { toastBus } from "../../lib/toastBus";
+import { jsonResponse, makeSession, makeWorkspace, sidebarProps, stubFetch } from "./fixtures";
 
 type Props = React.ComponentProps<typeof WorkspaceSidebar>;
 
@@ -96,6 +97,27 @@ it("nests a child Session under its parent, until a filter hides the parent", ()
   expect(depths()).toEqual([[expect.stringContaining("fix-tests"), "0"]]);
 });
 
+it("archives the unused Sessions in one click, then offers to do it automatically", async () => {
+  const infoAction = vi.fn();
+  toastBus.handler = { push: vi.fn(), error: vi.fn(), info: vi.fn(), openLink: vi.fn(), action: vi.fn(), infoAction };
+  onTestFinished(() => void (toastBus.handler = null));
+  const ids = ["s-old", "s-older"];
+  fetchSpy.mockImplementation(async () => jsonResponse({ archived: ids, failed: [], automatic: false }));
+  const unused = { unused_since: "2026-01-01T00:00:00Z" };
+  const { onRefresh } = renderSidebar([ws("old", unused), ws("current"), ws("older", unused)], { onRefresh: vi.fn() });
+  expect(titles().map((t) => t.includes("unused"))).toEqual([true, false, true]);
+
+  fireEvent.click(within(screen.getByRole("group", { name: "Unused Sessions" })).getByText("Archive all"));
+  await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+  const [, , accept] = infoAction.mock.calls[0]!;
+  accept();
+  const changes = fetchSpy.mock.calls.filter(([, init]) => init?.body);
+  expect(changes.map(([url, init]) => [url, JSON.parse(init!.body as string)])).toEqual([
+    ["/api/sessions/archive-unused", { ids }],
+    ["/api/settings", { session: { unused_sessions: "mark_and_archive" } }],
+  ]);
+});
+
 describe("the Needs you filter", () => {
   it("shows only workspaces needing attention, under their headers, and hides the footer", () => {
     const team = { group_path: "team" };
@@ -178,7 +200,7 @@ describe("the Hidden section", () => {
     toggleFilter();
 
     fireEvent.click(toggle());
-    expect(within(section()).queryByTestId("sidebar-group-waiting-badge")).toBeNull();
+    expect(within(section()).queryByTestId("sidebar-group-needs-you-badge")).toBeNull();
     expect(
       within(section())
         .getAllByTestId("sidebar-session-row")
