@@ -985,11 +985,13 @@ mod tests {
         const OLD: &str = "fake://old";
         const HERE: &str = "fake://here";
         const ASIDE: &str = "set aside";
+        // Set aside, with a container "new" under the usual name.
+        const BOTH: &str = "set aside next to another";
         // (case, pinned container, left container, container here, recreates, reused, left after)
         type Pin = Option<(&'static str, &'static str)>;
         type Case = (&'static str, Pin, Pin, Pin, usize, bool, Pin);
         #[rustfmt::skip]
-        let cases: [Case; 10] = [
+        let cases: [Case; 12] = [
             ("moved", Some((OLD, "old")), None, None, 0, false, Some((OLD, "old"))),
             ("gone here", Some((HERE, "old")), None, None, 0, false, None),
             ("other address of one engine", Some((OLD, "old")), None, Some((HERE, "old")), 0, true, None),
@@ -1000,6 +1002,8 @@ mod tests {
             ("recreate, second try", None, Some((HERE, "left")), Some((HERE, "left")), 1, true, None),
             ("recreate again, no start between", Some((OLD, "old")), Some((HERE, "left")), Some((HERE, "left")), 2, false, Some((OLD, "old"))),
             ("recreated through another address", Some((OLD, "new")), Some((HERE, "gone")), Some((HERE, "new")), 0, true, None),
+            ("start next to a set-aside one", Some((HERE, "new")), Some((HERE, "left")), Some((BOTH, "left")), 0, true, Some((HERE, "left"))),
+            ("recreate next to a set-aside one", Some((OLD, "new")), Some((OLD, "left")), Some((BOTH, "left")), 1, true, Some((OLD, "left"))),
         ];
         for (case, pinned, left, here, recreates, reused, left_after) in cases {
             let _app = crate::session::test_support::isolate_app_dir();
@@ -1024,22 +1028,30 @@ mod tests {
             let sandbox = instance.sandbox_info.as_mut().unwrap();
             sandbox.container_id = pinned.map(|(_, id)| id.to_owned());
             if let Some((at, id)) = here {
-                let aside = if at == ASIDE { "old-" } else { "" };
+                let aside = if at == ASIDE || at == BOTH {
+                    "old-"
+                } else {
+                    ""
+                };
                 let name = format!("{aside}{}", sandbox.container_name);
                 seed_running_resource(runtime.path(), id, &name);
+                if at == BOTH {
+                    seed_running_resource(runtime.path(), "new", &sandbox.container_name);
+                }
             }
             let (state, store) = native(&instance).await;
             let exclusion = LaunchExclusion::acquire(state, &instance.id, false)
                 .await
                 .unwrap();
             let native = store.clone();
+            let both = here.is_some_and(|(at, _)| at == BOTH);
             let instance = tokio::task::spawn_blocking(move || {
                 let generation = instance.lifecycle_generation;
                 for _ in 0..recreates {
                     let discard = crate::session::OldContainer::Discard;
-                    instance
-                        .clear_reserved_restart_container(&*native, generation, discard)
-                        .unwrap();
+                    let cleared =
+                        instance.clear_reserved_restart_container(&*native, generation, discard);
+                    assert_eq!(cleared.is_err(), both, "{case}");
                 }
                 instance
             })
@@ -1055,6 +1067,9 @@ mod tests {
                 reused,
                 "{case}"
             );
+            for id in ["left", "new"].iter().filter(|_| both) {
+                assert!(runtime.path().join("resources").join(id).exists(), "{case}");
+            }
             let row =
                 crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
             assert_eq!(
@@ -1064,7 +1079,11 @@ mod tests {
             );
             let warning = row.left_container_warning();
             assert_eq!(warning.is_some(), left_after.is_some(), "{case}");
-            assert!(warning.is_none_or(|text| text.contains(OLD)), "{case}");
+            let named = warning.zip(left_after);
+            assert!(
+                named.is_none_or(|(text, (at, _))| text.contains(at)),
+                "{case}"
+            );
         }
     }
 

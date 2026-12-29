@@ -151,17 +151,20 @@ impl DockerContainer {
         list(&self.runtime, &mut self.runtime.base.command(), &self.name)
     }
 
-    /// The ID of every container that [`Self::discard`] removes.
-    pub(crate) fn every_id(&self) -> Result<Vec<String>> {
-        let mut ids = Vec::new();
-        for name in std::iter::once(self.name.clone()).chain(self.asides()?) {
-            match self.runtime.inspect_container_id(&name) {
-                Ok(id) => ids.push(id),
-                Err(DockerError::ContainerNotFound(_)) => {}
-                Err(error) => return Err(error),
+    /// The ID of the container under the usual name, and the name and ID of each one set aside.
+    pub(crate) fn every_container(&self) -> Result<(Option<String>, Vec<(String, String)>)> {
+        let id = |name: &str| match self.runtime.inspect_container_id(name) {
+            Ok(id) => Ok(Some(id)),
+            Err(DockerError::ContainerNotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let mut asides = Vec::new();
+        for name in self.asides()? {
+            if let Some(id) = id(&name)? {
+                asides.push((name, id));
             }
         }
-        Ok(ids)
+        Ok((id(&self.name)?, asides))
     }
 
     /// Whether the session has a container under any of its names.
@@ -525,12 +528,13 @@ impl DockerContainer {
                 "keeping the replaced container: the new one is not seen running");
             return;
         }
-        if let Err(error) = self.remove_asides(true) {
-            tracing::warn!(target: "containers.runtime", name = %self.name, %error,
-                "could not remove the replaced container; the next launch tries again");
-            return;
+        match self.remove_asides(true, &self.keep) {
+            // A kept one may still hold the volumes.
+            Ok((_, true)) => {}
+            Ok((_, false)) => self.reclaim_stranded_volumes(),
+            Err(error) => tracing::warn!(target: "containers.runtime", name = %self.name, %error,
+                "could not remove the replaced container; the next launch tries again"),
         }
-        self.reclaim_stranded_volumes();
     }
 
     /// Does nothing while a replaced container still holds the volumes.
@@ -547,22 +551,26 @@ impl DockerContainer {
             return Ok(());
         }
         if session_gone {
-            return self.remove_asides(true).map(|_| ());
+            return self.remove_asides(true, &[]).map(|_| ());
         }
         self.restore_aside()
     }
 
-    /// Whether there was one to remove.
-    fn remove_asides(&self, force: bool) -> Result<bool> {
-        let mut removed = false;
+    /// Whether one was removed, and whether one in `keep` stayed.
+    fn remove_asides(&self, force: bool, keep: &[String]) -> Result<(bool, bool)> {
+        let (mut removed, mut kept) = (false, false);
         for aside in self.asides()? {
+            if !keep.is_empty() && keep.contains(&self.runtime.inspect_container_id(&aside)?) {
+                kept = true;
+                continue;
+            }
             match self.runtime.remove(&aside, force) {
                 Ok(()) => removed = true,
                 Err(DockerError::ContainerNotFound(_)) => {}
                 Err(error) => return Err(error),
             }
         }
-        Ok(removed)
+        Ok((removed, kept))
     }
 
     /// Removes the container and any it replaced.
@@ -571,9 +579,9 @@ impl DockerContainer {
         if matches!(removed, Teardown::Failed(_)) {
             return removed;
         }
-        match self.remove_asides(force) {
-            Ok(true) => Teardown::Removed,
-            Ok(false) => removed,
+        match self.remove_asides(force, &[]) {
+            Ok((true, _)) => Teardown::Removed,
+            Ok((false, _)) => removed,
             Err(error) => Teardown::Failed(error),
         }
     }

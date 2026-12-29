@@ -115,7 +115,7 @@ AoE creates containers with `--init`, so PID 1 is a small init that cleans up or
 A Session start uses the configured runtime and address. When that changed since the Session's container was built, for example because of `CONTAINER_HOST`, `DOCKER_HOST`, the default connection or `container_runtime`, the Session starts in another container there. The dashboard, the TUI and the CLI then warn and name the old container and its address, or every address when more than one was left.
 
 - **The old container** may still be running on the Session's folder, and holds any files saved outside the mounted folders. Deleting the Session with its container removes the old one too, or says where it may remain.
-- **To go back to it,** set AoE to use its address again, then restart the Session. **Recreate container** also takes it back the first time instead of removing it.
+- **To go back to it,** set AoE to use its address again, then restart the Session. **Recreate container** also takes it back the first time instead of removing it. If it was set aside next to a newer container, which two addresses of one engine can cause, AoE keeps both and refuses Recreate container until you remove one.
 
 The container is named `aoe-sandbox-` followed by the first eight characters of the Session ID; `docker -H <address> ps -a` or `podman --url <address> ps -a` lists it.
 

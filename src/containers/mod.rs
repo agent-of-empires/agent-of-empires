@@ -176,6 +176,8 @@ pub struct DockerContainer {
     runtime: ContainerRuntime,
     /// Whether a replaced container is still kept, see [`aside`].
     aside: bool,
+    /// IDs that [`Self::settle_aside`] never removes: containers the session left elsewhere.
+    pub(crate) keep: Vec<String>,
     /// The session id and the volumes to reclaim once no replaced container holds them.
     pub(crate) stranded_volumes: Option<(String, Vec<String>)>,
 }
@@ -187,6 +189,7 @@ impl DockerContainer {
             image: image.to_string(),
             runtime,
             aside: false,
+            keep: Vec::new(),
             stranded_volumes: None,
         }
     }

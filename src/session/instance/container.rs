@@ -39,6 +39,7 @@
 
 use super::*;
 use crate::containers::aside::{plainly, Aside, NOT_STOPPED};
+use crate::containers::error::DockerError;
 use crate::session::sandbox_login::LaunchAuth;
 use crate::session::{SessionStore, Storage};
 
@@ -486,11 +487,7 @@ impl Instance {
             self.refresh_container_id(container)?;
             if let Some(id) = recorded_id(self) {
                 self.record_sandbox_pin(container.pin(&id, self.sandbox_pin.as_ref(), None));
-                // The pin can name this engine by another address than a left one.
-                if let Err(error) = self.forget_left_container_here(store, container) {
-                    tracing::warn!(target: "containers.runtime", session = %self.id, error = %format_args!("{error:#}"),
-                        "could not check for a left sandbox container");
-                }
+                self.forget_left_container_after_start(store, container);
             }
         }
         self.reconcile_container_workdir(container);
@@ -613,14 +610,15 @@ impl Instance {
     }
 
     /// Names the container a start runs in. The one it ran in before is left behind when that is
-    /// another container on another endpoint.
+    /// another container on another endpoint. A left one on this endpoint may be set aside next
+    /// to it, so only [`Self::forget_left_container_here`] drops that one.
     pub fn record_sandbox_pin(&mut self, pin: Option<crate::session::SandboxPin>) {
         let before = std::mem::replace(&mut self.sandbox_pin, pin);
         if let Some(now) = &self.sandbox_pin {
             let elsewhere = |left: &crate::session::SandboxPin| {
                 left.container_id != now.container_id && !left.runtime.same_endpoint(&now.runtime)
             };
-            self.left_sandbox_pins.retain(elsewhere);
+            (self.left_sandbox_pins).retain(|left| left.container_id != now.container_id);
             if let Some(before) = before.filter(elsewhere) {
                 self.left_sandbox_pins.push(before);
                 self.left_container_count += 1;
@@ -628,13 +626,32 @@ impl Instance {
         }
     }
 
+    pub(super) fn left_container_ids(&self) -> Vec<String> {
+        (self.left_sandbox_pins.iter())
+            .map(|left| left.container_id.clone())
+            .collect()
+    }
+
+    fn forget_left_container_after_start(
+        &mut self,
+        store: &dyn SessionStore,
+        container: &containers::DockerContainer,
+    ) {
+        if let Err(error) = self.forget_left_container_here(store, container, false) {
+            tracing::warn!(target: "containers.runtime", session = %self.id, error = %format_args!("{error:#}"),
+                "could not check for a left sandbox container");
+        }
+    }
+
     /// Forgets the container that an earlier start left on the configured endpoint, or that
     /// `container` is, under any of its names, when another address of that engine reached it.
-    /// Whether there was one.
+    /// One set aside next to another stays listed, and `refuse_parked` makes that an error.
+    /// Whether Recreate has to leave the containers alone.
     pub(super) fn forget_left_container_here(
         &mut self,
         store: &dyn SessionStore,
         container: &containers::DockerContainer,
+        refuse_parked: bool,
     ) -> Result<bool> {
         if self.left_sandbox_pins.is_empty() {
             return Ok(false);
@@ -645,20 +662,35 @@ impl Instance {
                     "AoE could not tell which container engine it is set to use, so it removed no \
                      container. Check that the engine is running, then try again.",
                 )?;
-        let ids = container.every_id().context(
+        let (usual, asides) = container.every_container().context(
             "AoE could not check which container this session has, so it removed none. Check that \
              the container engine is running, then try again.",
         )?;
-        let elsewhere = |left: &crate::session::SandboxPin| {
-            !ids.contains(&left.container_id) && !left.runtime.same_endpoint(&here)
+        let aside = |left: &crate::session::SandboxPin| {
+            (asides.iter()).find(|(_, id)| *id == left.container_id)
         };
-        if self.left_sandbox_pins.iter().all(elsewhere) {
-            return Ok(false);
+        let parked = self.left_sandbox_pins.iter().find_map(aside);
+        if let (true, Some(_), Some((name, _))) = (refuse_parked, &usual, parked) {
+            return Err(DockerError::ContainerKept(format!(
+                "This session has two sandbox containers, {} and {name}, and AoE kept both. \
+                 Remove the one you do not need, then try again",
+                container.name
+            ))
+            .into());
         }
-        self.left_sandbox_pins.retain(elsewhere);
+        // A set-aside one stays listed until it has the usual name again.
+        let stays = |left: &crate::session::SandboxPin| {
+            aside(left).is_some()
+                || usual.as_ref() != Some(&left.container_id) && !left.runtime.same_endpoint(&here)
+        };
+        if self.left_sandbox_pins.iter().all(stays) {
+            // Recreate must not remove the set-aside one: the start may take it back.
+            return Ok(refuse_parked && parked.is_some());
+        }
+        self.left_sandbox_pins.retain(stays);
         store.update(|rows, _| {
             if let Some(row) = rows.iter_mut().find(|row| row.id == self.id) {
-                row.left_sandbox_pins.retain(elsewhere);
+                row.left_sandbox_pins.retain(stays);
             }
             Ok(())
         })?;
@@ -733,6 +765,7 @@ impl Instance {
             .sandbox_info
             .as_ref()
             .and_then(|sandbox| sandbox.container_id.clone());
+        container.keep = self.left_container_ids();
         container.recover_aside(recorded.as_deref())?;
         // Nothing runs in the container of a switch that was cut off.
         if (container.has_aside() || self.unsaved_container.is_some())
@@ -1138,6 +1171,7 @@ impl Instance {
         );
 
         self.record_sandbox_pin(container.pin(&container_id, None, Some(&config)));
+        self.forget_left_container_after_start(store, &container);
         if let Some(ref mut sandbox) = self.sandbox_info {
             sandbox.container_id = Some(container_id);
             // Pin the workdir to exactly what the container was built with, so
