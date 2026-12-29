@@ -329,7 +329,7 @@ fn cli_session_attach_switches_its_client_to_an_archived_shell_pane() {
         &[
             "set-option",
             "-t",
-            &target,
+            &pane,
             "update-environment",
             "AOE_INSTANCE_ID",
         ],
