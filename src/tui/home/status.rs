@@ -1453,7 +1453,9 @@ impl HomeView {
             let intent = self.pending_namespace_intent.take();
             match result {
                 Err(
-                    CommandFailure::Rejected(message) | CommandFailure::CreateHookFailed(message),
+                    CommandFailure::Rejected(message)
+                    | CommandFailure::CreateHookFailed(message)
+                    | CommandFailure::PluginsChanged(message),
                 ) => {
                     if matches!(&intent, Some(NamespaceIntent::Reveal { .. })) {
                         self.retained_reveal = intent;

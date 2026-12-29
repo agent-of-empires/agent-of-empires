@@ -301,6 +301,18 @@ impl PluginUiState {
         std::mem::take(&mut self.registry_moved)
     }
 
+    /// The last seen revision; `None` before the first poll and from an older Daemon.
+    pub(crate) fn plugin_revision(&self) -> Option<String> {
+        self.registry_revision
+            .clone()
+            .filter(|seen| !seen.is_empty())
+    }
+
+    /// Makes the next poll count as a change, so the plugins are reloaded.
+    pub(crate) fn recheck_registry(&mut self) {
+        self.registry_revision = None;
+    }
+
     #[cfg(test)]
     pub(crate) fn seed_registry_revision(&mut self, plugin_revision: &str) {
         let snapshot = UiSnapshot {
