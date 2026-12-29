@@ -319,6 +319,11 @@ pub(crate) fn instance() -> Value {
             "acp_model_config": {"k": "v"},
             "agent_model": "opus",
             "terminal_rebind_pending": true,
+            "agent_session_id": "sid",
+            "agent_session_binding": conversation,
+            "pi_session_path": "/pi",
+            "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},
+            "resume_binding": conversation,
         },
     });
     for part in [rest, rest2, rest3] {

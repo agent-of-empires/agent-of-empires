@@ -1325,6 +1325,8 @@ struct SwitchCommit {
     older: Option<Box<AgentSwitchUndo>>,
     /// The saved row, when the switch went back to the link's agent and resumes it.
     resumed: Option<crate::session::Instance>,
+    /// The saved link now holds `previous`, so a switch back resumes it.
+    linked: bool,
 }
 
 async fn persist_agent_switch(
@@ -1362,6 +1364,10 @@ async fn persist_agent_switch(
                 instance.acp_session_id = None;
                 instance.import_pending = None;
                 instance.fork_pending = None;
+                // A boot launch would take its Claude store and history from these.
+                instance.set_agent_conversation(None, None, None);
+                instance.resume_intent = crate::session::ResumeIntent::Default;
+                instance.resume_binding = None;
                 instance.acp_effort = None;
                 instance.acp_model_config.clear();
                 instance.agent_model = model.clone();
@@ -1371,9 +1377,11 @@ async fn persist_agent_switch(
                 // A resumed link keeps its own value: its conversation can go to Terminal.
                 instance.terminal_rebind_pending = true;
             }
-            // A blank row has nothing to resume, so it must not replace a saved link.
-            let resumable = previous.acp_session_id.is_some() || previous.fork_pending.is_some();
-            instance.agent_switch_undo = if resumable {
+            // Neither a blank row nor one with only a native id may replace a saved link.
+            let linked = previous.acp_session_id.is_some()
+                || previous.fork_pending.is_some()
+                || older.is_none() && previous.agent_session_id.is_some();
+            instance.agent_switch_undo = if linked {
                 Some(Box::new(previous.clone()))
             } else {
                 older.clone()
@@ -1382,6 +1390,7 @@ async fn persist_agent_switch(
                 resumed: link.is_some().then(|| instance.clone()),
                 previous,
                 older,
+                linked,
             });
             Ok(())
         })?;
@@ -1477,11 +1486,6 @@ async fn restore_previous_agent(
             }) {
                 saved.previous.apply(row);
                 row.agent_switch_undo = saved.older.clone();
-                // A resumed launch can write these itself.
-                if let Some(left) = &saved.resumed {
-                    row.resume_intent.clone_from(&left.resume_intent);
-                    row.resume_binding.clone_from(&left.resume_binding);
-                }
                 restored = true;
             }
             Ok(())
@@ -1736,7 +1740,7 @@ async fn switch_acp_agent_inner(
             ..spawn_request_for(row, target.clone(), resume_sandbox)
         };
     }
-    let had_conversation = saved.previous.acp_session_id.is_some();
+    let linked = saved.linked;
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
         return match restore_previous_agent(&state, &instance, &target, saved).await {
             Ok(true) => {
@@ -1766,9 +1770,9 @@ async fn switch_acp_agent_inner(
                 tracing::error!(target: "acp.switch", session = %id, cause = %e,
                     error = %format_args!("{error:#}"),
                     "failed to restore the previous agent");
-                let recovery = if had_conversation {
+                let recovery = if linked {
                     format!(
-                        " Switch back to {from_agent} before you send a message, or that \
+                        " Switch back to {from_agent} before {target} starts, or that \
                          conversation is lost."
                     )
                 } else {
@@ -4164,6 +4168,52 @@ mod tests {
         assert_eq!(stored().fork_pending.as_deref(), Some("parent"));
     }
 
+    /// A boot between the commit and the first launch builds the target from the stored row,
+    /// which must not carry the outgoing conversation or its Claude store.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_switch_target_boots_without_the_outgoing_native_conversation() {
+        use crate::session::{ConversationBinding, ConversationProvenance, ExecutionBinding};
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, entered, release) = held_launcher();
+        let (project, state, id) = switch_fixture(launcher).await;
+        let mut rows = state.instances.read().await.clone();
+        rows[0].agent_name = Some("codex".into());
+        rows[0].agent_session_id = Some("native".into());
+        rows[0].agent_session_binding = Some(ConversationBinding {
+            session_id: "native".into(),
+            execution: Some(ExecutionBinding {
+                agent: "claude".into(),
+                stores: vec![project.path().join("other-store")],
+                configuration: Vec::new(),
+                cwd: project.path().to_path_buf(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            }),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+        assert!(rows[0].selected_claude_store_pin().is_some());
+        state.instances.write().await.clone_from(&rows);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let stored =
+            || crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+
+        let switch = tokio::spawn(switch_agent(state.clone(), id, "claude"));
+        within("target launch starts", entered.notified()).await;
+        let row = stored();
+        let boot = super::super::spawn_request_for(&row, "claude".into(), None);
+        assert!(boot.claude_store_pin.is_none());
+        // What the reconciler derives `prior_conversation` from.
+        assert_eq!((row.agent_session_id, row.pi_session_path), (None, None));
+        release.notify_one();
+        within("switch returns", switch).await.unwrap();
+
+        assert!(stored().selected_claude_store_pin().is_some());
+    }
+
     /// A stop advances the lifecycle generation, which must not block the restore.
     #[tokio::test]
     #[serial_test::serial]
@@ -4307,26 +4357,34 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_restore_refused_by_the_store_says_the_session_stays_on_the_target() {
-        let _tmp = crate::session::test_support::isolate_app_dir();
-        let (launcher, entered, release) = held_launcher();
-        let (_project, state, id) = switch_fixture(launcher).await;
-        let switch = tokio::spawn(switch_to_codex(state.clone(), id));
-        within("target launch starts", entered.notified()).await;
-        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
-            code: crate::daemon::ReloadFailureCode::ProfileData,
-            profiles: Vec::new(),
-        };
-        release.notify_one();
-        let resp = within("switch returns", switch).await.unwrap();
+        for fork in [None, Some("parent")] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let (launcher, entered, release) = held_launcher();
+            let (_project, state, id) = switch_fixture(launcher).await;
+            if fork.is_some() {
+                let mut rows = state.instances.read().await.clone();
+                rows[0].acp_session_id = None;
+                rows[0].fork_pending = fork.map(str::to_string);
+                state.instances.write().await.clone_from(&rows);
+                crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
+                crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            }
+            let switch = tokio::spawn(switch_to_codex(state.clone(), id));
+            within("target launch starts", entered.notified()).await;
+            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+                code: crate::daemon::ReloadFailureCode::ProfileData,
+                profiles: Vec::new(),
+            };
+            release.notify_one();
+            let resp = within("switch returns", switch).await.unwrap();
 
-        let message = message_of(resp).await;
-        assert!(
-            message.starts_with(
+            assert_eq!(
+                message_of(resp).await,
                 "codex did not start, and the old agent could not be restored. \
-                 The session now uses codex without its earlier conversation."
-            ),
-            "{message}"
-        );
+                 The session now uses codex without its earlier conversation. \
+                 Switch back to claude before codex starts, or that conversation is lost."
+            );
+        }
     }
 
     #[tokio::test]

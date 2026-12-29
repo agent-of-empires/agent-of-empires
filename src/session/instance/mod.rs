@@ -702,6 +702,16 @@ pub struct AgentSwitchUndo {
     pub agent_model: Option<String>,
     #[serde(default)]
     pub terminal_rebind_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_binding: Option<ConversationBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_session_path: Option<String>,
+    #[serde(default, skip_serializing_if = "ResumeIntent::is_default")]
+    pub resume_intent: ResumeIntent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_binding: Option<ConversationBinding>,
 }
 
 impl AgentSwitchUndo {
@@ -717,6 +727,11 @@ impl AgentSwitchUndo {
             acp_model_config: row.acp_model_config.clone(),
             agent_model: row.agent_model.clone(),
             terminal_rebind_pending: row.terminal_rebind_pending,
+            agent_session_id: row.agent_session_id.clone(),
+            agent_session_binding: row.agent_session_binding.clone(),
+            pi_session_path: row.pi_session_path.clone(),
+            resume_intent: row.resume_intent.clone(),
+            resume_binding: row.resume_binding.clone(),
         }
     }
 
@@ -730,6 +745,11 @@ impl AgentSwitchUndo {
         row.acp_model_config = self.acp_model_config.clone();
         row.agent_model = self.agent_model.clone();
         row.terminal_rebind_pending = self.terminal_rebind_pending;
+        row.agent_session_id = self.agent_session_id.clone();
+        row.agent_session_binding = self.agent_session_binding.clone();
+        row.pi_session_path = self.pi_session_path.clone();
+        row.resume_intent = self.resume_intent.clone();
+        row.resume_binding = self.resume_binding.clone();
     }
 }
 
