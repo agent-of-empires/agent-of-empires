@@ -52,7 +52,7 @@ A plugin holding the `mcp.rewrite` capability can drop and replace servers per s
 
 ## Plugin-served servers
 
-With `[mcp] enabled`, Claude Code and OMP Sessions also get AoE's own `aoe` server, limited by its `[mcp] access` level, by default to the Session, the Sessions it started and its siblings; see [Controlling AoE over MCP](mcp-control.md#sessions-launched-by-aoe). It is not shown by `aoe mcp list` or the dashboard either.
+With `[mcp] enabled`, Claude Code and OMP Sessions also get AoE's own `aoe` server, limited by its `[mcp] access` level, by default to the Session, the Sessions it started and its siblings; see [Controlling AoE over MCP](mcp-control.md#sessions-launched-by-aoe). It is listed under Built-in servers in `aoe mcp list` and in the dashboard's MCP controls, and switched like any other server.
 
 A plugin holding the `mcp.serve` capability can offer MCP servers to your sessions. They appear in the agent as `<plugin id with . as _>__<server>`, for example `acme_tools__docs`, or under the bare server name if the plugin chooses, and their provenance is `plugin:<plugin id>`. A plugin entry replaces any entry of the same key from your own files; AoE notifies you when an offered entry does, but not when a rewrite hook replaces one. AoE forwards the agent's calls to the plugin and gives the agent a credential that opens only that server for that session.
 

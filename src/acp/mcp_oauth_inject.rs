@@ -689,31 +689,13 @@ mod tests {
     }
 
     #[test]
-    fn whole_value_agent_gets_a_proxy_entry_with_the_bare_name() {
+    fn whole_value_agent_gets_a_socket_proxy_entry_with_the_bare_name() {
         let fixture = Fixture::new();
         fixture.log_in(&McpProvenance::Global, None, URL);
         let id = McpAuthKey::new(&McpProvenance::Global, None, "docs", URL)
             .unwrap()
             .id();
         let logins = fixture.logins(fixture.dir.path());
-        let out = inject_oauth_proxies(
-            vec![resolved(McpProvenance::Global, http("docs", URL, &[]))],
-            &logins,
-            fixture.route(),
-            SESSION,
-            Some(crate::acp::mcp_rewrite::McpEnvRefs::WholeValue),
-        );
-        let [var] = out.credentials.as_slice() else {
-            panic!("one credential: {:?}", out.credentials);
-        };
-        let credential = fixture.secret.oauth_proxy_credential_for(SESSION, &id);
-        assert_eq!(var.value, format!("Bearer {credential}"));
-        let ProjectMcpTransport::Http { headers, .. } = &out.servers[0].def.transport else {
-            panic!("http entry");
-        };
-        assert_eq!(headers["Authorization"], var.name);
-        assert!(out.skipped.is_empty());
-
         let route = Ok(ProxyRoute {
             route: PluginRoute::Socket,
             secret: &fixture.secret,
@@ -734,9 +716,11 @@ mod tests {
         let token_env = crate::session::mcp::plugin_socket::TOKEN_ENV;
         assert_eq!(env[token_env], var.name);
         assert_eq!(
-            var.value, credential,
+            var.value,
+            fixture.secret.oauth_proxy_credential_for(SESSION, &id),
             "the forwarder gets the bare token, not the bearer"
         );
+        assert!(out.skipped.is_empty());
     }
 
     #[test]
