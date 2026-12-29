@@ -256,7 +256,7 @@ export function Composer(props: Props) {
     offForClear || saves || recalledHeld
       ? null
       : filesWait
-        ? "You can send this once Send again has gone."
+        ? "You can send this once Sending again has finished."
         : awaitingSave && !scheduled?.pending
           ? "Retry the scheduled save before sending this draft."
           : props.sendReason;

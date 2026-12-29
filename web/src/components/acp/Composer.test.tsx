@@ -241,7 +241,9 @@ describe("toolbar and send", () => {
     fireEvent.submit(textarea().form!);
     expect(enqueuePrompt).not.toHaveBeenCalled();
     expect(textarea().value).toBe("with a file");
-    expect(screen.getByTestId("composer-reason").textContent).toBe("You can send this once Send again has gone.");
+    expect(screen.getByTestId("composer-reason").textContent).toBe(
+      "You can send this once Sending again has finished.",
+    );
 
     rerender(<Harness {...props} resendHeld={false} />);
     fireEvent.click(send());
