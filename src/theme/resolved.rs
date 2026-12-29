@@ -329,6 +329,10 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         if role == "error" {
             surfaces.extend(top_bar_surfaces(bg, deeper, theme.border, elevated_2));
         }
+        // A plugin page's row, hovered (`NAV_ROW_IDLE`) or in the top bar's "+N" menu.
+        if role == "waiting" {
+            surfaces.push(elevated_2);
+        }
         let text = lift_until(hue, bg, &surfaces, TEXT_CONTRAST_RATIO);
         css.insert(format!("--color-status-{role}-text"), hex(text));
         if let Some(percent) = count_tint {
@@ -1116,6 +1120,16 @@ mod tests {
             let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
             assert_counts_readable(palette, &vars, |role| tinted.filter(|_| role == "error"));
         }
+        // A hovered plugin page row's waiting title read 4.22:1 here.
+        let theme = Theme {
+            background: Color::Rgb(0x40, 0x40, 0x40),
+            waiting: Color::Rgb(0x80, 0x80, 0x80),
+            ..Theme::default()
+        };
+        let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
+        let [title, hover] = ["--color-status-waiting-text", "--color-surface-800"]
+            .map(|k| color_from_hex(&vars[k]));
+        assert!(contrast_ratio(title, hover) >= TEXT_CONTRAST_RATIO);
         // The top bar's error count on dark user themes: the first read 4.39:1 hovered, the second 4.27:1 on a phone.
         for (background, error, border) in [
             (

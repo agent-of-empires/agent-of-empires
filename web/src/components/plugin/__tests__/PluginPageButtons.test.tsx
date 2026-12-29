@@ -133,6 +133,20 @@ it("lists only sidebar pages as sidebar rows, icon only on the compact rail, and
   window.history.pushState({}, "", "/");
 });
 
+it("gives a waiting page's icon the colour checked for the sidebar on the compact rail, and for the page in the header", () => {
+  h.pages = [{ ...page("desk", "Desk", "sidebar"), icon: null }]; // a named one loads later
+  h.entries = [{ plugin_id: "acme.kit", id: "desk", slot: "page", payload: { aoe: { count: 3 } } }];
+  render(
+    <MemoryRouter>
+      <PluginPageSidebarRows compact />
+      <TopBarPluginStrip floating={false} sidebarVisible={false} />
+    </MemoryRouter>,
+  );
+  const [rail, header] = screen.getAllByRole("button", { name: "Desk, 3" }).map((b) => b.querySelector("svg")!);
+  expect(rail.classList).toContain("text-status-waiting-text");
+  expect(header.classList).toContain("text-status-waiting-badge-text");
+});
+
 it("ends a sidebar or drawer row with its capped count, the count in the row's name", () => {
   const desk = page("desk", "Desk", "sidebar");
   h.pages = [desk];

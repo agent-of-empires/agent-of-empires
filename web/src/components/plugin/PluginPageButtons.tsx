@@ -21,12 +21,13 @@ export function PageRowTitle({ page, iconClass = "size-4" }: { page: PluginPage;
   );
 }
 
-/** The page's icon with its count on the corner, where a control shows no title. */
-function PageIconCount({ page }: { page: PluginPage }) {
+/** The page's icon with its count on the corner, where a control shows no title. `waitingClass` is the waiting colour
+ *  checked against that control's fill. */
+function PageIconCount({ page, waitingClass }: { page: PluginPage; waitingClass: string }) {
   const count = pageCount(usePluginUiEntries(), page);
   return (
     <span className="relative">
-      <PluginIdentityIcon icon={page.icon} className={`size-4 ${count ? "text-status-waiting-badge-text" : ""}`} />
+      <PluginIdentityIcon icon={page.icon} className={`size-4 ${count ? waitingClass : ""}`} />
       {/* Within a 32px button's edge, where TopBarPluginStrip clips. */}
       <CornerCount count={count?.count ?? 0} testId="plugin-page-count" right="-right-2" waiting />
     </span>
@@ -120,7 +121,7 @@ export function PluginPageButton({
       aria-current={current ? "page" : undefined}
       title={name}
     >
-      <PageIconCount page={page} />
+      <PageIconCount page={page} waitingClass="text-status-waiting-badge-text" />
     </button>
   );
 }
@@ -165,7 +166,7 @@ function SidebarPageRow({
       aria-current={current ? "page" : undefined}
       title={compact || name !== page.title ? name : undefined}
     >
-      {compact ? <PageIconCount page={page} /> : <PageRowTitle page={page} />}
+      {compact ? <PageIconCount page={page} waitingClass="text-status-waiting-text" /> : <PageRowTitle page={page} />}
     </button>
   );
 }

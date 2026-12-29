@@ -124,7 +124,8 @@ content. It is denser and quieter than the marketing site.
 - Error, warning, unread and waiting text uses that hue's `-text` token, which
   the projection lifts to 4.5:1 on the page, cards and sidebar and on its
   hue's 10% and 15% tints over the page and sidebar, and unread and waiting
-  titles also on the session row fills they sit on. It steps toward black or
+  titles also on the session row fills they sit on, and waiting ones on a
+  hovered page row's surface-800. It steps toward black or
   white, whichever reads better on the page; in a custom theme where no step
   reaches 4.5:1 on all of them, it takes the step with the best worst case. A
   group header's counts have their own text token, stepped toward black or
