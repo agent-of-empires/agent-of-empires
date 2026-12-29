@@ -94,7 +94,12 @@ After `git worktree add`, a checkout with a `.gitmodules` file gets `git submodu
 Deleting a session prompts to remove an AoE-managed worktree, or pass
 `--delete-worktree`. Manual worktrees and non-worktree sessions are left alone.
 
-`aoe worktree cleanup --force` removes checkouts no session uses. It keeps one with uncommitted changes, or whose changes cannot be read, and prints the git command that removes it. Ignored files do not count as changes.
+`aoe worktree cleanup` asks the Daemon to preview orphaned Sessions in the selected profile
+and unused checkouts in the repository at the current directory. Full cleanup
+requires the local Unix socket. Use `--sessions-only` to clean up eligible Session
+records on a remote Daemon without touching checkouts. Use `--force` to confirm removal.
+Cleanup keeps checkouts with uncommitted changes or unreadable status and prints the Git
+command to remove them manually. Ignored files do not count as changes.
 
 ### Trashing relocates the worktree
 

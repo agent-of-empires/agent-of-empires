@@ -5,7 +5,7 @@ use agent_of_empires::logging::{self, LogConfig, ProcessContext, SubscriberTarge
 use agent_of_empires::migrations;
 use agent_of_empires::tui;
 use anyhow::Result;
-use clap::{CommandFactory, FromArgMatches, Parser};
+use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use std::io::{IsTerminal, Write};
 
@@ -30,8 +30,7 @@ fn seed_cityhall_env(cli: &Cli) {
 fn skips_cli_sink(cli: &Cli) -> bool {
     matches!(
         cli.command,
-        Some(Commands::Completion { .. })
-            | Some(Commands::Init(_))
+        Some(Commands::Init(_))
             | Some(Commands::ExtractSessionId(_))
             | Some(Commands::Tmux { .. })
             | Some(Commands::Logs(_))
@@ -54,11 +53,7 @@ fn is_serve_daemon_child(cli: &Cli) -> bool {
 
 /// Reject disabled Web starts while keeping lifecycle controls available.
 fn serve_unavailable_error(cli: &Cli) -> Option<clap::Error> {
-    if !cli::graft::serve_start_blocked(cli, true) {
-        return None;
-    }
-    let config = agent_of_empires::session::Config::load_or_warn();
-    cli::graft::serve_start_blocked(cli, cli::graft::web_disabled(&config)).then(|| {
+    cli::serve::serve_start_blocked(cli).then(|| {
         Cli::command().error(
             clap::error::ErrorKind::InvalidSubcommand,
             "unrecognized subcommand 'serve'",
@@ -69,53 +64,63 @@ fn serve_unavailable_error(cli: &Cli) -> Option<clap::Error> {
 fn main() -> Result<()> {
     agent_of_empires::build_info::build_version();
     agent_of_empires::register_builtins();
-    let mut args = std::env::args();
-    let _ = args.next();
-    let helper = args.next();
-    if helper.as_deref() == Some("__frozen-env") {
+    let argv: Vec<_> = std::env::args_os().collect();
+    let helper = argv.get(1).and_then(|value| value.to_str());
+    if helper == Some("__frozen-env") {
         return agent_of_empires::process::exec_frozen_environment();
     }
-    if helper.as_deref() == Some("__opencode-yolo") {
+    if helper == Some("__opencode-yolo") {
         return agent_of_empires::process::exec_post_login_opencode_yolo();
     }
-    let mut a = args;
-    if helper.as_deref() == Some("__vt-pipe") {
-        let sock = a.next().unwrap_or_default();
-        return agent_of_empires::tui::run_vt_pipe(&sock).map_err(Into::into);
+    if helper == Some(cli::serve::APPLY_SERVE_SETTINGS_HELPER) {
+        return tokio::runtime::Runtime::new()?.block_on(cli::serve::finish_serve_settings());
     }
-
-    // Hidden smart-rename helper bypasses clap.
-    {
-        if helper.as_deref() == Some("__smart-rename") {
-            let mut next = a.next();
-            let force = next.as_deref() == Some("--force");
-            if force {
-                next = a.next();
-            }
-            let profile = next.unwrap_or_default();
-            let session_id = a.next().unwrap_or_default();
-            let _ = tokio::runtime::Runtime::new()?.block_on(
-                agent_of_empires::session::smart_rename::run_smart_rename_now(
-                    &profile,
-                    &session_id,
-                    force,
-                ),
-            );
-            return Ok(());
+    if helper == Some("__vt-pipe") {
+        let sock = argv
+            .get(2)
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        return agent_of_empires::tui::run_vt_pipe(sock).map_err(Into::into);
+    }
+    if helper == Some("__smart-rename") {
+        let mut args = argv[2..].iter();
+        let mut next = args.next().and_then(|value| value.to_str());
+        let force = next == Some("--force");
+        if force {
+            next = args.next().and_then(|value| value.to_str());
         }
+        let profile = next.unwrap_or_default();
+        let session_id = args
+            .next()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        let _ = tokio::runtime::Runtime::new()?.block_on(
+            agent_of_empires::session::smart_rename::run_smart_rename_now(
+                profile, session_id, force,
+            ),
+        );
+        return Ok(());
     }
 
-    // Only a parse failure loads the plugin registry to graft plugin commands.
-    let mut cli = match Cli::try_parse() {
+    let mut cli = match Cli::try_parse_from(&argv) {
         Ok(cli) => cli,
-        Err(_) => {
-            let matches = cli::graft::augmented_command().get_matches();
-            match Cli::from_arg_matches(&matches) {
-                Ok(cli) => cli,
-                Err(_) => return cli::graft::dispatch_plugin_command(&matches),
-            }
-        }
+        Err(error) => std::process::exit(cli::graft::handle_parse_error(&argv, error)),
     };
+    if let Some(Commands::Completion { shell }) = cli.command {
+        generate(shell, &mut Cli::command(), "aoe", &mut std::io::stdout());
+        return Ok(());
+    }
+    if let Some(Commands::Plugin {
+        command: cli::plugin::PluginCommands::Cli(command),
+    }) = cli.command
+    {
+        let code = cli::graft::run_cli(cli::graft::run_explicit(
+            command,
+            cli.daemon_url.as_deref(),
+            cli.no_autostart,
+        ));
+        std::process::exit(code);
+    }
 
     cli.command = cli.command.map(Commands::resolve_daemon_alias);
     if let Some(Commands::PrimeRunner(args)) = cli.command {
@@ -363,10 +368,6 @@ async fn run(
 
     // No app data or migrations needed; these work in read-only environments such as Nix builds.
     match cli.command {
-        Some(Commands::Completion { shell }) => {
-            generate(shell, &mut Cli::command(), "aoe", &mut std::io::stdout());
-            return Ok(0);
-        }
         Some(Commands::Init(args)) => return exit_zero(cli::init::run(args).await),
         Some(Commands::ExtractSessionId(args)) => {
             return exit_zero(cli::extract_session_id::run(args).await)
@@ -399,7 +400,10 @@ async fn run(
                 ThemeCommands::Dir => cli::theme::run_dir(),
             });
         }
-        Some(Commands::Settings { command }) => return exit_zero(cli::settings::run(command)),
+        Some(Commands::Settings { command }) => {
+            let profile = cli.profile.as_deref().unwrap_or_default();
+            return exit_zero(cli::settings::run(profile, command));
+        }
         Some(Commands::Mcp { command }) => {
             let profile = cli.profile.clone().unwrap_or_default();
             let explicit = read_source.explicit_profile.is_some();
@@ -425,11 +429,7 @@ async fn run(
             );
         }
         Some(Commands::Worktree {
-            command:
-                command @ cli::worktree::WorktreeCommands::Cleanup {
-                    sessions_only: true,
-                    ..
-                },
+            command: command @ cli::worktree::WorktreeCommands::Cleanup { .. },
         }) => {
             return exit_zero(
                 cli::worktree::run(cli.profile.as_deref().unwrap_or_default(), command).await,
@@ -443,6 +443,17 @@ async fn run(
                 | cli::acp::AcpCommands::Stop { all: false, .. }),
         }) => return exit_zero(cli::acp::run(command).await),
         Some(Commands::Session {
+            command: command @ cli::session::SessionCommands::Attach(_),
+        }) => {
+            anyhow::ensure!(
+                read_source.explicit_url.is_none(),
+                "Terminal attach requires the local Daemon. Remove --daemon-url and try again."
+            );
+            return exit_zero(
+                cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
+            );
+        }
+        Some(Commands::Session {
             command:
                 command @ (cli::session::SessionCommands::Pin(_)
                 | cli::session::SessionCommands::Unpin(_)
@@ -451,7 +462,9 @@ async fn run(
                 | cli::session::SessionCommands::Rename(_)
                 | cli::session::SessionCommands::SetWorktreeName(_)
                 | cli::session::SessionCommands::Start(_)
-                | cli::session::SessionCommands::Stop(_)),
+                | cli::session::SessionCommands::Stop(_)
+                | cli::session::SessionCommands::Import(_)
+                | cli::session::SessionCommands::SetSessionId(_)),
         }) => {
             return exit_zero(
                 cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
@@ -485,7 +498,11 @@ async fn run(
     let serve_lock = match &mut cli.command {
         Some(Commands::Serve(args)) => {
             args.take_cli_secrets()?;
-            cli::serve::lock_for_startup(&profile, args, true).await?
+            let startup = cli::serve::lock_for_startup(&profile, args, true).await?;
+            if startup.is_none() {
+                return Ok(0);
+            }
+            startup
         }
         _ => None,
     };

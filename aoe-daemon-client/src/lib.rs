@@ -2,6 +2,7 @@
 
 mod endpoint;
 mod error;
+mod plugin_commands;
 mod runtime;
 pub mod runtime_read;
 mod scope;
@@ -17,6 +18,7 @@ pub use error::{
     ApiErrorCode, ManagedResumeCause, TerminalSwitchReason, ERROR_CODE_HEADER,
     MANAGED_RESUME_ARGUMENT_HEADER, MANAGED_RESUME_CAUSE_HEADER,
 };
+pub use plugin_commands::*;
 pub use runtime::*;
 pub use scope::SessionScope;
 pub use selector::{lookup_session, SessionRef};
@@ -49,6 +51,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A destroy hook may run for minutes per row, so the bulk purge outlives `DEFAULT_TIMEOUT`.
 const EMPTY_TRASH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const MAINTENANCE_PREVIEW_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 const MAX_SUCCESS_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -82,6 +85,7 @@ enum ErrorDetails {
     Default,
     SetBase,
     GuardedTerminalRestart,
+    TerminalAttach,
 }
 
 /// Failure from constructing or calling a [`DaemonClient`].
@@ -180,6 +184,15 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
     }
     match code {
         Some(ApiErrorCode::ReadOnly) => "Daemon is read-only; request refused".into(),
+        Some(ApiErrorCode::LocalOwnerRequired) => "Run this command on the Daemon host through its local Unix socket.".into(),
+        Some(ApiErrorCode::ResumeTargetRefused) => rejection_message(body)
+            .unwrap_or_else(|| "Resume target refused; check the conversation ID and native store.".into()),
+        Some(ApiErrorCode::ImportRefused) => rejection_message(body)
+            .unwrap_or_else(|| "Session import refused; check the paths and import mode on the Daemon host.".into()),
+        Some(ApiErrorCode::StaleTarget) => rejection_message(body)
+            .unwrap_or_else(|| "The selection is stale; run a fresh preview or reselect the Session.".into()),
+        Some(ApiErrorCode::MaintenanceUnavailable) => rejection_message(body)
+            .unwrap_or_else(|| "Nothing was changed. Check Daemon health and logs before retrying.".into()),
         Some(ApiErrorCode::CleanupInventoryUnavailable) =>
             "The Daemon could not check the Session inventory; inspect Daemon health and try a fresh preview.".into(),
         Some(ApiErrorCode::CleanupPlanCapacity) =>
@@ -208,7 +221,7 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::RenameNotApplied) =>
             "The Daemon could not verify the rename prerequisites. No rename was applied.".into(),
         Some(ApiErrorCode::OutcomeUnconfirmed) =>
-            "The change committed, but runtime publication is unconfirmed. Check canonical state before retrying.".into(),
+            "The outcome is unconfirmed. Check canonical state before retrying.".into(),
         Some(ApiErrorCode::ManagedResumeRefused(cause)) => cause.message().into(),
         Some(ApiErrorCode::AgentHooksNotApproved) =>
             "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching".into(),
@@ -348,16 +361,27 @@ impl DaemonClient {
         cookie: &str,
         binding_secret: &str,
     ) -> Result<Self, DaemonClientError> {
-        Self::with_credentials(
-            base_url,
-            vec![
-                (COOKIE, sensitive_header(cookie)?),
-                (
-                    HeaderName::from_static("x-aoe-device-binding"),
-                    sensitive_header(binding_secret)?,
-                ),
-            ],
-        )
+        Self::with_session_and_bearer(base_url, cookie, binding_secret, None)
+    }
+
+    /// Offer a session and a bearer together when the Daemon's auth mode may have changed.
+    pub fn with_session_and_bearer(
+        base_url: &str,
+        cookie: &str,
+        binding_secret: &str,
+        bearer_token: Option<&str>,
+    ) -> Result<Self, DaemonClientError> {
+        let mut credentials = vec![
+            (COOKIE, sensitive_header(cookie)?),
+            (
+                HeaderName::from_static("x-aoe-device-binding"),
+                sensitive_header(binding_secret)?,
+            ),
+        ];
+        if let Some(authorization) = authorization_header(bearer_token)? {
+            credentials.push((AUTHORIZATION, authorization));
+        }
+        Self::with_credentials(base_url, credentials)
     }
 
     fn with_credentials(
@@ -475,6 +499,21 @@ impl DaemonClient {
             .request_response(self.http.patch(url).json(patch))
             .await?;
         discard_bounded_body(&mut response).await
+    }
+
+    /// Stage a machine-wide Web serving change on the verified Unix peer.
+    #[cfg(unix)]
+    pub async fn patch_serve_settings(
+        &self,
+        pid: u32,
+        patch: &impl serde::Serialize,
+    ) -> Result<String, DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join("settings/serve")
+            .map_err(|_| DaemonClientError::Transport)?;
+        self.request_json_with_peer(self.http.patch(url).json(patch), Some(pid))
+            .await
     }
 
     /// `POST /api/daemon/replaced-binary`
@@ -646,6 +685,26 @@ impl DaemonClient {
             transport::path_segment(session_id)?
         );
         self.request_mutation(self.http.post(url), epoch).await
+    }
+
+    pub async fn terminal_attach_target(
+        &self,
+        query: &TerminalAttachQuery,
+        epoch: &str,
+    ) -> Result<TerminalAttachTarget, DaemonClientError> {
+        let url = format!("{}/terminal-attach", self.sessions_url);
+        let response = self
+            .request_response_with_peer(
+                self.http
+                    .get(url)
+                    .query(query)
+                    .header(RUNTIME_EPOCH_HEADER, epoch),
+                None,
+                ErrorDetails::TerminalAttach,
+            )
+            .await?;
+        validate_receipt_epoch(response.headers(), epoch)?;
+        decode_json(response).await
     }
 
     /// Prepare the agent pane; apply the receipt snapshot before using its target.
@@ -1341,13 +1400,78 @@ impl DaemonClient {
             .await
     }
 
+    pub async fn set_session_id(
+        &self,
+        id: &str,
+        body: &SetSessionIdBody,
+        epoch: &str,
+    ) -> Result<RuntimeCursor, DaemonClientError> {
+        let url = format!(
+            "{}/{}/resume-target",
+            self.sessions_url,
+            transport::path_segment(id)?
+        );
+        self.request_mutation(self.http.patch(url).json(body), epoch)
+            .await
+    }
+
+    pub async fn plan_session_import(
+        &self,
+        body: &SessionImportPlanBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<SessionImportPlan>, DaemonClientError> {
+        let url = format!("{}/import/plan", self.sessions_url);
+        self.request_maintenance_preview(self.http.post(url).json(body), epoch)
+            .await
+    }
+
+    pub async fn apply_session_import(
+        &self,
+        body: &ApplyMaintenancePlanBody,
+        epoch: &str,
+    ) -> Result<SessionImportOutcome, DaemonClientError> {
+        let url = format!("{}/import/apply", self.sessions_url);
+        let request = self.http.post(url).json(body).timeout(EMPTY_TRASH_TIMEOUT);
+        self.request_committed_outcome(request, epoch).await
+    }
+
+    pub async fn launch_session_import(
+        &self,
+        body: &ImportLaunchSelection,
+        epoch: &str,
+    ) -> Result<MutationReceipt<ImportedSessionLaunch>, DaemonClientError> {
+        let url = format!("{}/import/launch", self.sessions_url);
+        let request = self.http.post(url).json(body).timeout(EMPTY_TRASH_TIMEOUT);
+        self.request_mutation_with_outcome(request, epoch).await
+    }
+
+    pub async fn plan_worktree_cleanup(
+        &self,
+        body: &WorktreeCleanupPlanBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<WorktreeCleanupPlan>, DaemonClientError> {
+        let url = format!("{}/worktree-cleanup/plan", self.sessions_url);
+        self.request_maintenance_preview(self.http.post(url).json(body), epoch)
+            .await
+    }
+
+    pub async fn apply_worktree_cleanup(
+        &self,
+        body: &ApplyMaintenancePlanBody,
+        epoch: &str,
+    ) -> Result<WorktreeCleanupOutcome, DaemonClientError> {
+        let url = format!("{}/worktree-cleanup/apply", self.sessions_url);
+        let request = self.http.post(url).json(body).timeout(EMPTY_TRASH_TIMEOUT);
+        self.request_committed_outcome(request, epoch).await
+    }
+
     pub async fn plan_orphan_sessions(
         &self,
         body: &OrphanSessionPlanBody,
         epoch: &str,
     ) -> Result<MutationReceipt<OrphanSessionPlan>, DaemonClientError> {
         let url = format!("{}/orphan-cleanup/plan", self.sessions_url);
-        self.request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+        self.request_maintenance_preview(self.http.post(url).json(body), epoch)
             .await
     }
 
@@ -1379,6 +1503,16 @@ impl DaemonClient {
         let url = format!("{}/empty-trash", self.sessions_url);
         self.request_mutation_with_outcome(self.http.post(url).json(body).timeout(timeout), epoch)
             .await
+    }
+
+    pub async fn archive_unused(
+        &self,
+        body: &ArchiveUnusedBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<ArchiveUnusedOutcome>, DaemonClientError> {
+        let url = format!("{}/archive-unused", self.sessions_url);
+        let request = self.http.post(url).json(body).timeout(PURGE_DEADLINE);
+        self.request_mutation_with_outcome(request, epoch).await
     }
 
     pub async fn mutate_profile(
@@ -1437,6 +1571,27 @@ impl DaemonClient {
         Ok(cursor)
     }
 
+    async fn request_maintenance_preview<T: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        epoch: &str,
+    ) -> Result<MutationReceipt<T>, DaemonClientError> {
+        self.request_mutation_with_outcome(request.timeout(MAINTENANCE_PREVIEW_TIMEOUT), epoch)
+            .await
+    }
+
+    async fn request_committed_outcome<T: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        epoch: &str,
+    ) -> Result<T, DaemonClientError> {
+        let response = self
+            .request_response(request.header(RUNTIME_EPOCH_HEADER, epoch))
+            .await?;
+        validate_receipt_epoch(response.headers(), epoch)?;
+        decode_json(response).await
+    }
+
     async fn request_mutation_with_outcome<T: serde::de::DeserializeOwned>(
         &self,
         request: reqwest::RequestBuilder,
@@ -1470,6 +1625,10 @@ impl DaemonClient {
                             | ApiErrorCode::WorktreeRestoreFailed
                             | ApiErrorCode::AgentExtensionRefused
                             | ApiErrorCode::PluginTerminalFailed
+                            | ApiErrorCode::ResumeTargetRefused
+                            | ApiErrorCode::ImportRefused
+                            | ApiErrorCode::StaleTarget
+                            | ApiErrorCode::MaintenanceUnavailable
                     )
                 ))
     }
@@ -1521,6 +1680,28 @@ impl DaemonClient {
         let status = response.status();
         if !status.is_success() {
             let code = ApiErrorCode::from_headers(status, response.headers(), false);
+            if details == ErrorDetails::TerminalAttach {
+                let (body, truncated) = if self.is_unix()
+                    && !self.authenticated()
+                    && matches!(
+                        code,
+                        Some(
+                            ApiErrorCode::SessionNotRunning
+                                | ApiErrorCode::SurfaceUnavailable
+                                | ApiErrorCode::LaunchIndeterminate
+                        )
+                    ) {
+                    self.read_error_body(&mut response).await?
+                } else {
+                    (String::new(), false)
+                };
+                return Err(DaemonClientError::Status {
+                    status,
+                    code,
+                    body,
+                    truncated,
+                });
+            }
             if matches!(
                 code,
                 Some(
@@ -1734,13 +1915,21 @@ impl DaemonClient {
     }
 }
 
+fn validate_receipt_epoch(
+    headers: &reqwest::header::HeaderMap,
+    expected_epoch: &str,
+) -> Result<(), DaemonClientError> {
+    error::single_header(headers, RUNTIME_EPOCH_HEADER)
+        .filter(|value| !expected_epoch.is_empty() && value.as_bytes() == expected_epoch.as_bytes())
+        .map(|_| ())
+        .ok_or(DaemonClientError::InvalidMutationReceipt)
+}
+
 fn mutation_cursor(
     headers: &reqwest::header::HeaderMap,
     expected_epoch: &str,
 ) -> Result<RuntimeCursor, DaemonClientError> {
-    error::single_header(headers, RUNTIME_EPOCH_HEADER)
-        .filter(|value| !expected_epoch.is_empty() && value.as_bytes() == expected_epoch.as_bytes())
-        .ok_or(DaemonClientError::InvalidMutationReceipt)?;
+    validate_receipt_epoch(headers, expected_epoch)?;
     let revision = error::single_header(headers, RUNTIME_REVISION_HEADER)
         .and_then(|value| value.to_str().ok())
         .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
@@ -1805,7 +1994,8 @@ async fn read_bounded_body(
     limit: usize,
 ) -> Result<Vec<u8>, DaemonClientError> {
     let limit = limit.min(isize::MAX as usize);
-    tokio::time::timeout_at(transport::response_deadline(response), async {
+    let deadline = transport::response_deadline(response);
+    tokio::time::timeout_at(deadline, async {
         if response
             .content_length()
             .is_some_and(|length| length > limit as u64)
@@ -1830,7 +2020,14 @@ async fn read_bounded_body(
         Ok(bytes)
     })
     .await
-    .map_err(|_| DaemonClientError::Timeout)?
+    .map_err(|_| {
+        tracing::debug!(
+            target: "daemon.client",
+            ?deadline,
+            "daemon response body deadline passed"
+        );
+        DaemonClientError::Timeout
+    })?
 }
 
 pub fn native_http_client(
@@ -1852,7 +2049,8 @@ pub fn native_http_client_builder(
     let mut builder = reqwest::Client::builder()
         .timeout(DEFAULT_TIMEOUT)
         .user_agent(concat!("aoe-daemon-client/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::none());
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
     if is_loopback_url(url) {
         builder = builder.no_proxy();
         if url

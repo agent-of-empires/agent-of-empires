@@ -47,7 +47,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[command(
     long_about = "Agent of Empires (aoe) is a terminal session manager that uses tmux to help \
     you manage and monitor AI coding agents like Claude Code and OpenCode.\n\n\
-    Run without arguments to launch the TUI dashboard."
+    Run without arguments to launch the TUI dashboard.\n\n\
+    Use `aoe plugin commands` to list CLI commands from the selected Daemon."
 )]
 pub struct Cli {
     /// Profile to use (separate workspace with its own sessions). Commands that

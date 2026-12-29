@@ -69,7 +69,7 @@ interface Props {
    *  (port 8081 / `aoe_dev_` tmux / `~/.agent-of-empires-dev/`) are visually distinct from release builds at a
    *  glance, including in PWA installs where the port is not visible in the window chrome. */
   isDevBuild: boolean;
-  /** The app's own items, ending the ⋯ menu: Help, the symbol legend, Tips, About, Sign out. */
+  /** The app's own items, ending the ⋯ menu: Help, Docs, Tips, About, Sign out. */
   appMenu: OverflowItem[];
   onGoDashboard: () => void;
   /** Set in a focus-mode window: an "All Sessions" button replaces the sidebar toggle and the dashboard logo. */
@@ -157,8 +157,8 @@ export function TopBar({
       // it rather than blurring.
       className={`group/header h-12 md:bg-transparent flex items-stretch shrink-0 ${
         phoneFloat
-          ? `max-md:h-14 max-md:bg-transparent ${activeSession ? "max-md:border-b max-md:border-surface-700" : ""}`
-          : "max-md:h-14 bg-surface-900 max-md:sticky max-md:top-0 max-md:z-30"
+          ? `max-md:h-(--phone-bar) max-md:bg-transparent ${activeSession ? "max-md:border-b max-md:border-surface-700" : ""}`
+          : "max-md:h-(--phone-bar) bg-surface-900 max-md:sticky max-md:top-0 max-md:z-30"
       }`}
     >
       {/* Left zone: widens to the sidebar column when it's visible, so the header lines up with the sidebar on the
@@ -170,13 +170,14 @@ export function TopBar({
             onClick={onToggleSidebar}
             aria-label={menuBadge > 0 ? `Show sessions, ${needsYouText}` : "Show sessions"}
             data-testid="topbar-menu"
+            data-sidebar-toggle=""
             className="md:hidden relative w-11 h-11 flex items-center justify-center shrink-0 rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
           >
             <Menu className="size-5" strokeWidth={1.75} aria-hidden />
             {menuBadge > 0 && (
               <span
                 aria-hidden="true"
-                className="absolute -top-0.5 -right-0.5 min-w-[1.1rem] rounded-full bg-surface-900 px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-status-unread-text ring-1 ring-status-unread/60"
+                className="absolute -top-0.5 -right-0.5 min-w-[1.1rem] rounded-full bg-surface-900 px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-status-unread-badge-text ring-1 ring-status-unread/60"
               >
                 {menuBadge}
               </span>
@@ -191,6 +192,7 @@ export function TopBar({
           }`}
           title={toggleLabel}
           data-testid={onExitFocusMode ? "topbar-exit-focus" : undefined}
+          data-sidebar-toggle={onExitFocusMode ? undefined : ""}
           aria-label={badge > 0 ? `${toggleLabel}, ${needsYouText}` : toggleLabel}
         >
           {/* The badge is pinned to this icon box, not the button, so a labelled button keeps it on the icon. */}
@@ -205,7 +207,7 @@ export function TopBar({
               <span className="absolute -top-1 -right-1" aria-hidden="true">
                 <Tooltip text={needsYouText}>
                   <span
-                    className="block min-w-[1.1rem] rounded-full bg-status-error px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-text-on-status-error"
+                    className="block min-w-[1.1rem] rounded-full bg-surface-900 px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-status-unread-badge-text ring-1 ring-status-unread/60"
                     data-testid="topbar-needs-you-badge"
                   >
                     {badge}
@@ -407,12 +409,7 @@ export function TopBar({
         {activeWorkspace && activeSession && panels && <PanelControl {...panels} />}
 
         <ErrorCount />
-        <OverflowMenu
-          items={menuItems}
-          appMenu
-          phoneFloating
-          openOn={phoneFloat ? OPEN_HEADER_MENU_EVENT : undefined}
-        />
+        <OverflowMenu items={menuItems} phoneFloating openOn={phoneFloat ? OPEN_HEADER_MENU_EVENT : undefined} />
       </div>
     </header>
   );

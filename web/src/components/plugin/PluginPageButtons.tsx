@@ -221,7 +221,11 @@ export function PluginPageDrawerRows() {
 
   if (!pages.length) return null;
   return (
-    <nav aria-label="Plugin pages" className="flex max-h-[30dvh] w-full flex-col overflow-y-auto overscroll-contain">
+    // 3rem less than its share, for the server switcher under it.
+    <nav
+      aria-label="Plugin pages"
+      className="flex max-h-[max(2.75rem,30dvh_-_3rem)] w-full flex-col overflow-y-auto overscroll-contain"
+    >
       {pages.map((page) => (
         <DrawerPageRow key={pluginPagePath(page)} page={page} />
       ))}

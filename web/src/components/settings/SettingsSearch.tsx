@@ -3,6 +3,7 @@ import { Command, defaultFilter, useCommandState } from "cmdk";
 import { Search, X } from "lucide-react";
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import { buildSettingsSearchIndex, type SettingsSearchHit } from "./settingsSearchIndex";
+import type { SettingsSearchRow } from "./settingsSearchRows";
 import type { SidebarItem } from "./settingsSidebar";
 
 interface Props {
@@ -11,6 +12,8 @@ interface Props {
   sidebar: readonly SidebarItem[];
   /** The installed plugins, each with a page of its own. */
   plugins?: readonly { id: string; name: string }[];
+  /** The hand-written rows to offer; all of them by default. */
+  rows?: readonly SettingsSearchRow[];
   loading: boolean;
   onJump: (hit: SettingsSearchHit) => void;
 }
@@ -97,11 +100,11 @@ function SearchEmpty({ query, onClear }: { query: string; onClear: () => void })
 }
 
 // Fuzzy settings search over pages, hand-written rows and schema fields; selecting a hit jumps to it.
-export function SettingsSearch({ schema, sidebar, plugins, loading, onJump }: Props) {
+export function SettingsSearch({ schema, sidebar, plugins, rows, loading, onJump }: Props) {
   const [query, setQuery] = useState("");
   const index = useMemo(
-    () => buildSettingsSearchIndex(schema, sidebar, undefined, plugins),
-    [schema, sidebar, plugins],
+    () => buildSettingsSearchIndex(schema, sidebar, rows, plugins),
+    [schema, sidebar, rows, plugins],
   );
   const open = query.trim().length > 0;
   const countId = useId();

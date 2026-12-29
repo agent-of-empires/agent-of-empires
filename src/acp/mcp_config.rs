@@ -10,7 +10,7 @@ use tracing::warn;
 
 use crate::acp::mcp_rewrite::McpCredentialVar;
 use crate::session::mcp::mcp_model::{McpProvenance, ResolvedMcpServer};
-use crate::session::mcp::project_mcp::ProjectMcpTransport;
+use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 
 /// What identifies the daemon to a sandboxed session's MCP set.
 pub struct DaemonIdentity {
@@ -147,51 +147,58 @@ pub fn project_servers_to_acp(
     };
     servers
         .into_iter()
-        .filter_map(|resolved| {
-            let session_env = if matches!(
-                &resolved.provenance,
-                McpProvenance::Plugin { .. } | McpProvenance::ProjectLocal
-            ) {
-                &[]
-            } else {
-                session_env
-            };
-            let server = resolved.def;
-            let owned: Vec<&McpCredentialVar> = vars
-                .iter()
-                .filter(|var| var.owns(&server.name, &server.transport))
-                .collect();
-            if owned.is_empty()
-                && (in_credential_namespace(&server.name)
-                    || mentions_credential_namespace(&server.transport))
-            {
-                warn_dropped(&server.name);
-                return None;
-            }
-            let kept: Vec<&str> = owned.iter().map(|var| var.name.as_str()).collect();
-            let projected = match server.transport {
-                ProjectMcpTransport::Stdio { command, args, env } => McpServer::Stdio(
-                    McpServerStdio::new(server.name, command)
-                        .args(args)
-                        .env(to_env(env)),
-                ),
-                ProjectMcpTransport::Http { url, headers } => {
-                    let headers = to_headers(&server.name, headers, session_env, &kept);
-                    McpServer::Http(McpServerHttp::new(server.name, url).headers(headers))
-                }
-                ProjectMcpTransport::Sse { url, headers } => {
-                    let headers = to_headers(&server.name, headers, session_env, &kept);
-                    McpServer::Sse(McpServerSse::new(server.name, url).headers(headers))
-                }
-            };
-            // Session env expansion can assemble the namespace after the raw check.
-            if owned.is_empty() && projected_mentions_namespace(&projected) {
-                warn_dropped(server_name(&projected));
-                return None;
-            }
-            Some(projected)
-        })
+        .filter_map(|resolved| project_server(resolved, session_env, vars))
         .collect()
+}
+
+/// The ACP form of one resolved server, or `None` when it is not forwarded.
+pub(crate) fn project_server(
+    resolved: ResolvedMcpServer,
+    session_env: &[(String, String)],
+    vars: &[McpCredentialVar],
+) -> Option<McpServer> {
+    let session_env = if matches!(
+        &resolved.provenance,
+        McpProvenance::Plugin { .. } | McpProvenance::ProjectLocal
+    ) {
+        &[]
+    } else {
+        session_env
+    };
+    let server = resolved.def;
+    let owned: Vec<&McpCredentialVar> = vars
+        .iter()
+        .filter(|var| var.owns(&server.name, &server.transport))
+        .collect();
+    if owned.is_empty()
+        && (in_credential_namespace(&server.name)
+            || mentions_credential_namespace(&server.transport))
+    {
+        warn_dropped(&server.name);
+        return None;
+    }
+    let kept: Vec<&str> = owned.iter().map(|var| var.name.as_str()).collect();
+    let projected = match server.transport {
+        ProjectMcpTransport::Stdio { command, args, env } => McpServer::Stdio(
+            McpServerStdio::new(server.name, command)
+                .args(args)
+                .env(to_env(env)),
+        ),
+        ProjectMcpTransport::Http { url, headers } => {
+            let headers = to_headers(&server.name, headers, session_env, &kept);
+            McpServer::Http(McpServerHttp::new(server.name, url).headers(headers))
+        }
+        ProjectMcpTransport::Sse { url, headers } => {
+            let headers = to_headers(&server.name, headers, session_env, &kept);
+            McpServer::Sse(McpServerSse::new(server.name, url).headers(headers))
+        }
+    };
+    // Session env expansion can assemble the namespace after the raw check.
+    if owned.is_empty() && projected_mentions_namespace(&projected) {
+        warn_dropped(server_name(&projected));
+        return None;
+    }
+    Some(projected)
 }
 
 fn warn_dropped(server: &str) {
@@ -333,6 +340,53 @@ fn expand_env_references<'a>(
         None => Cow::Borrowed(value),
     };
     (expanded, has_unresolved_reference)
+}
+
+/// Rewrites the headers as [`project_servers_to_acp`] would send them under `env`. References to
+/// `vars` and `opaque` names stay as written.
+pub(crate) fn expand_headers_as_sent(
+    server: &mut ProjectMcpServer,
+    env: &[(String, String)],
+    vars: &[McpCredentialVar],
+    opaque: &std::collections::BTreeSet<String>,
+) {
+    let kept: Vec<&str> = vars
+        .iter()
+        .filter(|var| var.owns(&server.name, &server.transport))
+        .map(|var| var.name.as_str())
+        .chain(opaque.iter().map(String::as_str))
+        .collect();
+    let name = server.name.clone();
+    if let ProjectMcpTransport::Http { headers, .. } | ProjectMcpTransport::Sse { headers, .. } =
+        &mut server.transport
+    {
+        headers.retain(|header, value| {
+            let (expanded, unresolved) = expand_env_references(&name, header, value, env, &kept);
+            if unresolved && header.eq_ignore_ascii_case("authorization") {
+                return false;
+            }
+            if let Cow::Owned(expanded) = expanded {
+                *value = expanded;
+            }
+            true
+        });
+    }
+}
+
+/// Whether a header still holds a reference to one of `names`.
+pub(crate) fn mentions_reference(
+    server: &ProjectMcpServer,
+    names: &std::collections::BTreeSet<String>,
+) -> bool {
+    match &server.transport {
+        ProjectMcpTransport::Http { headers, .. } | ProjectMcpTransport::Sse { headers, .. } => {
+            names.iter().any(|name| {
+                let reference = format!("${{{name}}}");
+                headers.values().any(|value| value.contains(&reference))
+            })
+        }
+        ProjectMcpTransport::Stdio { .. } => false,
+    }
 }
 
 /// Drop servers the agent cannot accept: `stdio` is always supported, but

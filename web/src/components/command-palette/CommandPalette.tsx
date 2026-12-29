@@ -4,7 +4,10 @@ import { StatusGlyph } from "../StatusGlyph";
 import { CheatOverlay } from "./CheatOverlay";
 import { GROUP_ORDER, TAB_ORDER, type PaletteTab } from "./groups";
 import type { CommandAction, CommandActionGroup } from "./types";
+import { Marked } from "./Marked";
 import { matchCheat, type CheatEffect } from "../../lib/cheats";
+import { shortAge } from "../../lib/shortAge";
+import { wordPattern } from "../../lib/wordMarks";
 import { reportInfo } from "../../lib/toastBus";
 import { reportFeatureUse } from "../../lib/featureUse";
 import { BACKDROP, DIALOG } from "../../lib/surfaces";
@@ -12,7 +15,7 @@ import { BACKDROP, DIALOG } from "../../lib/surfaces";
 const KBD =
   "font-mono text-[10px] md:text-meta px-1.5 py-0.5 rounded-md bg-surface-900 border border-surface-700 text-text-muted";
 // MENU_ITEM's rows, as cmdk items: cmdk marks the highlighted one with data-selected.
-const ITEM = "flex items-center gap-2 px-3 h-9 max-md:h-11 rounded-lg md:text-body max-md:text-[15px]";
+const ITEM = "flex gap-2 px-3 py-1.5 min-h-9 max-md:py-2 max-md:min-h-11 rounded-lg md:text-body max-md:text-[15px]";
 
 // The cmdk item value; the pre-filter and <Command.Item> must use the same string.
 function actionValue(a: CommandAction): string {
@@ -33,6 +36,41 @@ function scoreValue(value: string, search: string): number {
 
 function matches(a: CommandAction, search: string): boolean {
   return scoreValue(actionValue(a), search) > 0;
+}
+
+/** The title with the row's state at its end, and the lines under it. A phone puts the subtitle and the facts on lines
+ *  of their own. */
+function RowText({ action, words }: { action: CommandAction; words: RegExp | null }) {
+  const { title, subtitle, detail, meta, state, shortcut } = action;
+  const age = state?.at ? shortAge(state.at) : "";
+  return (
+    <span className="min-w-0 flex-1">
+      <span className="flex min-w-0 items-baseline gap-x-2 max-md:flex-wrap">
+        <span className="truncate max-md:flex-1">
+          <Marked text={title} words={words} />
+        </span>
+        {subtitle && (
+          <span className="truncate text-meta text-text-secondary md:max-w-1/2 md:shrink-0 max-md:order-last max-md:basis-full">
+            <Marked text={subtitle} words={words} />
+          </span>
+        )}
+        {state && (
+          <span className={`ml-auto shrink-0 text-meta ${state.className ?? "text-text-muted"}`}>
+            {age ? `${state.text} · ${age}` : state.text}
+          </span>
+        )}
+        {shortcut && <kbd className={`${KBD} ml-auto shrink-0 max-md:hidden`}>{shortcut}</kbd>}
+      </span>
+      {(detail || meta) && (
+        <span className="mt-0.5 flex min-w-0 items-baseline gap-x-3 text-meta text-text-secondary max-md:block">
+          <span className="min-w-0 flex-1 truncate max-md:line-clamp-2 max-md:whitespace-normal">
+            {detail && <Marked text={detail} words={words} />}
+          </span>
+          {meta && <span className="shrink-0 text-text-muted max-md:block max-md:truncate">{meta}</span>}
+        </span>
+      )}
+    </span>
+  );
 }
 
 interface Props {
@@ -127,6 +165,9 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
   const visibleGroups = activeTab === "All" ? GROUP_ORDER : [activeTab];
   const visibleCount = visibleGroups.reduce((n, g) => n + (grouped.get(g)?.length ?? 0), 0);
 
+  const words = useMemo(() => wordPattern(search), [search]);
+  const nothing = visibleCount === 0 && !searching;
+
   if (!open) return null;
 
   const run = (action: CommandAction) => {
@@ -164,7 +205,7 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
         className={`${DIALOG} w-full max-w-[600px] overflow-hidden animate-slide-up`}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-2 px-4 h-12 max-md:h-14 border-b border-surface-700/50">
+        <div className="flex items-center gap-2 px-4 h-12 max-md:h-14 border-b border-surface-700/50 has-[input:focus-visible]:shadow-[inset_0_-2px_0_var(--color-brand-600)]">
           <svg
             width="16"
             height="16"
@@ -184,7 +225,7 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
             value={search}
             onValueChange={handleSearchChange}
             placeholder="Search actions, sessions, settings…"
-            className="flex-1 min-w-0 bg-transparent outline-none text-[16px] md:text-[15px] text-text-primary placeholder:text-text-dim"
+            className="flex-1 min-w-0 bg-transparent outline-hidden! text-[16px] md:text-[15px] text-text-primary placeholder:text-text-dim"
           />
           <kbd className={`${KBD} max-md:hidden`}>esc</kbd>
         </div>
@@ -217,7 +258,9 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
         )}
 
         <Command.List className="max-h-[50vh] max-md:max-h-[50dvh] overflow-y-auto p-1">
-          <Command.Empty className="px-4 py-8 text-center text-sm text-text-muted">No matches</Command.Empty>
+          <Command.Empty className="px-4 py-8 text-center text-sm text-text-muted">
+            Nothing matches “{search.trim()}”
+          </Command.Empty>
 
           {visibleGroups.map((groupName) => {
             const items = grouped.get(groupName) ?? [];
@@ -231,7 +274,11 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
                 className="mb-1 [&_[cmdk-group-heading]]:px-3 [&_[cmdk-group-heading]]:pt-2 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:text-[11px] md:[&_[cmdk-group-heading]]:text-meta [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[0.06em] [&_[cmdk-group-heading]]:text-text-dim"
               >
                 {showSpinner && (
-                  <Command.Item value="conversation:__loading__" disabled className={`${ITEM} text-text-muted`}>
+                  <Command.Item
+                    value="conversation:__loading__"
+                    disabled
+                    className={`${ITEM} items-center text-text-muted`}
+                  >
                     <span className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-text-muted border-t-transparent" />
                     <span>Searching conversations…</span>
                   </Command.Item>
@@ -244,17 +291,19 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
                     className={`${ITEM} cursor-pointer text-text-secondary data-[selected=true]:bg-surface-700/60 data-[selected=true]:text-text-primary`}
                   >
                     {action.status && (
-                      <span className="font-mono text-text-muted w-4 shrink-0 text-center">
-                        <StatusGlyph status={action.status} createdAt={action.statusCreatedAt ?? null} />
+                      <span className="font-mono text-text-muted w-4 shrink-0 text-center leading-5 max-md:leading-6">
+                        <StatusGlyph
+                          status={action.status}
+                          createdAt={action.statusCreatedAt ?? null}
+                          idleEnteredAt={action.idleEnteredAt}
+                          dormant={action.dormant}
+                        />
                       </span>
                     )}
-                    {action.icon && <span className="shrink-0 text-text-muted">{action.icon}</span>}
-                    <span className="truncate">{action.title}</span>
-                    {action.subtitle && (
-                      <span className="truncate text-meta text-text-secondary">{action.subtitle}</span>
+                    {action.icon && (
+                      <span className="flex h-5 max-md:h-6 shrink-0 items-center text-text-muted">{action.icon}</span>
                     )}
-                    <span className="flex-1" />
-                    {action.shortcut && <kbd className={`${KBD} max-md:hidden`}>{action.shortcut}</kbd>}
+                    <RowText action={action} words={words} />
                   </Command.Item>
                 ))}
               </Command.Group>
@@ -265,10 +314,13 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
         <div className="flex items-center justify-between px-4 h-8 border-t border-surface-700/50 text-[11px] md:text-meta font-mono text-text-dim max-md:hidden">
           <span>↑↓ navigate · ↵ select · esc close</span>
           <span>
-            {visibleCount} action{visibleCount === 1 ? "" : "s"}
+            {visibleCount} result{visibleCount === 1 ? "" : "s"}
           </span>
         </div>
       </Command>
+      <div role="status" className="sr-only">
+        {nothing && search ? "Nothing found" : ""}
+      </div>
       {cheat && <CheatOverlay key={cheat.id} effect={cheat.effect} onDone={clearCheat} />}
     </div>
   );

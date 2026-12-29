@@ -38,7 +38,8 @@ pub enum NumberUnit {
     Columns,
     Rows,
     Events,
-    Processes,
+    /// systemd tasks: processes and their threads.
+    Tasks,
     Sessions,
     Files,
     Lines,
@@ -55,7 +56,7 @@ impl NumberUnit {
             Self::Columns => "columns",
             Self::Rows => "rows",
             Self::Events => "events",
-            Self::Processes => "processes",
+            Self::Tasks => "tasks",
             Self::Sessions => "Sessions",
             Self::Files => "files",
             Self::Lines => "lines",
@@ -305,6 +306,8 @@ pub enum ValidationKind {
     EnvList,
     /// `host:container` numeric port entries.
     PortMappingList,
+    /// `Name=https://host` entries, without a path, query or credentials, each on its own host name.
+    ServerList,
     /// Relative workspace paths or globs: no `:`, `..`, absolute paths, or NUL.
     VolumeIgnoreList,
     CapabilityList,

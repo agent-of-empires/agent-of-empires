@@ -54,6 +54,7 @@ describe("agentIntegrationDetails", () => {
             session_name_flag: "--name",
             oneshot_cheap_model: "haiku",
             resume_command: "/resume {id}",
+            fork: { args: "--fork {parent}" },
             managed_argv: {
               switches: ["--verbose"],
               selector_flags: ["--continue"],
@@ -84,6 +85,7 @@ describe("agentIntegrationDetails", () => {
       "sandbox environment: HOME_DIR=/tmp\\u{1b}[2J",
       'launch environment: ID_FILE="{instance_dir}/session_id"',
       "aliases: alias",
+      "fork: --fork {parent}",
       "managed switches: --verbose",
       "Session selectors, which pick the conversation instead of AoE: --continue",
       "Disables AoE session hooks: --bare, --setting-sources without user",
@@ -230,6 +232,24 @@ describe("agentIntegrationDetails", () => {
       "ACP initial mode: auto",
       "ACP failure policy: refuse the session",
     ]);
+  });
+
+  it.each([
+    [true, ["ACP Structured view fork: yes"]],
+    [false, ["ACP Structured view fork: no"]],
+    [undefined, []],
+  ])("discloses the ACP structured fork declaration %s", (structured_fork, expected) => {
+    const lines = agentIntegrationDetails({
+      tool: "agent",
+      acp: {
+        id: "min",
+        display_name: "Min",
+        proxy: { command: "bin/p" },
+        failure_policy: "refuse",
+        structured_fork,
+      },
+    });
+    expect(lines.filter((line) => line.startsWith("ACP Structured view fork"))).toEqual(expected);
   });
 
   it("omits absent ACP sections and an empty launch table", () => {

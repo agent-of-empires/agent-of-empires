@@ -396,7 +396,7 @@ pub(crate) async fn spawn_structured_session(
         let identity = crate::session::acquire_session_identity_lock()?;
         let (existing_titles, existing_branches): (Vec<String>, Vec<String>) = {
             let rows = worker_state.instances.blocking_read();
-            if let Some(import_id) = import_acp_session_id.as_deref().filter(|id| !id.trim().is_empty()) {
+            if let Some(import_id) = import_acp_session_id.as_deref().filter(|id| !id.is_empty()) {
                 anyhow::ensure!(
                     !rows.iter().any(|row| {
                         row.acp_session_id.as_deref() == Some(import_id)
@@ -483,7 +483,7 @@ pub(crate) async fn spawn_structured_session(
         }
         instance.view = view;
         // Imports resume the existing structured conversation.
-        if let Some(import_id) = import_acp_session_id.filter(|id| !id.trim().is_empty()) {
+        if let Some(import_id) = import_acp_session_id.filter(|id| !id.is_empty()) {
             if matches!(instance.tool.as_str(), "claude" | "claude-code") {
                 let binding = import_binding.context("Claude import needs its confirmed source store")?;
                 let execution = binding.execution.as_ref().context("Claude import source is unqualified")?;
@@ -1094,6 +1094,7 @@ pub(crate) async fn spawn_structured_session(
                 let spawn_state = state.clone();
                 let claude_store_pin = response_instance.selected_claude_store_pin();
                 let account = crate::server::acp_reconciler::launch_account(&response_instance);
+                let minted_host_env = Some(response_instance.minted_host_env());
                 service.work.spawn("acp.create_spawn", async move {
                     let Some((namespace, submission, guard)) = acquire_spawn_guards(
                         &service_for_check,
@@ -1200,6 +1201,7 @@ pub(crate) async fn spawn_structured_session(
                                     proxy: None,
                                     prior_conversation: false,
                                     account,
+                                    minted_host_env,
                                 },
                                 reservation,
                             )
@@ -1786,7 +1788,7 @@ mod tests {
                 Some("echo 'write /var/lib/docker/tmp: no space left on device' >&2; exit 1"),
             ),
             ("cancelled pull", Some("echo created"), false, Some("block")),
-            // Exits 0 inside the cancel's grace, so the pull itself reports success.
+            // Cancelled while the pulled image is inspected, so the pull itself reports success.
             (
                 "pull finishes as it is cancelled",
                 Some("echo created"),
@@ -1817,18 +1819,10 @@ mod tests {
             let started = root.path().join("hook-started");
             let release = root.path().join("hook-release");
             let pulling = root.path().join("pull-pid");
-            let pull_gate = root.path().join("pull-gate");
+            let pull_release = root.path().join("pull-release");
             let pull_exited = root.path().join("pull-exited");
             let pull_answer = match pull {
-                Some("finish") => {
-                    nix::unistd::mkfifo(&pull_gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
-                    format!(
-                        "echo $$ > '{}'; read _ < '{}'; : > '{}'; exit 0",
-                        pulling.display(),
-                        pull_gate.display(),
-                        pull_exited.display()
-                    )
-                }
+                Some("finish") => format!(": > '{}'; exit 0", pull_exited.display()),
                 Some("block") => format!(
                     "echo $$ > '{}'; i=0; until [ $i -ge 1200 ]; do sleep 0.05; i=$((i+1)); done; \
                      : > '{}'",
@@ -1838,9 +1832,19 @@ mod tests {
                 Some(answer) => answer.to_string(),
                 None => "exit 0".to_string(),
             };
+            let inspect_answer = match pull {
+                Some("finish") => format!(
+                    "[ -e '{}' ] || exit 0; : > '{}'; i=0; \
+                     until [ -e '{}' ] || [ $i -ge 1200 ]; do sleep 0.05; i=$((i+1)); done; exit 0",
+                    pull_exited.display(),
+                    pulling.display(),
+                    pull_release.display()
+                ),
+                _ => "exit 0".to_string(),
+            };
             let script = format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\ncase \"$*\" in\n\
-                 'image inspect'*) exit 0;;\n\
+                 'image inspect'*) {inspect_answer};;\n\
                  pull\\ *) {pull_answer};;\n\
                  *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;;\n\
                  run\\ *|create\\ *) echo fake-id;;\n\
@@ -2012,28 +2016,12 @@ mod tests {
                     .id;
                 assert!(state.session_service.cancel_creation(&id));
                 if pull == Some("finish") {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                    // A blocking open would hang forever if the grace kill already took the reader.
-                    use std::io::Write as _;
-                    use std::os::unix::fs::OpenOptionsExt as _;
-                    let mut gate = loop {
-                        match std::fs::OpenOptions::new()
-                            .write(true)
-                            .custom_flags(libc::O_NONBLOCK)
-                            .open(&pull_gate)
-                        {
-                            Ok(gate) => break gate,
-                            Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {
-                                assert!(
-                                    std::time::Instant::now() < deadline,
-                                    "the fake pull stopped reading before its gate opened"
-                                );
-                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                            }
-                            Err(err) => panic!("opening the pull gate: {err}"),
-                        }
-                    };
-                    gate.write_all(b"\n").unwrap();
+                    // The create gives up its place in the pull before the pull may succeed.
+                    while runtime.running_pull_id("test-image").is_some() {
+                        assert!(!create.is_finished(), "the create ended before its pull");
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    std::fs::write(&pull_release, "").unwrap();
                 }
                 pull_pid = Some(
                     std::fs::read_to_string(&pulling)
@@ -2108,10 +2096,6 @@ mod tests {
                             error.is::<crate::server::session_service::CreationCancelled>(),
                             "{error:#}"
                         );
-                        assert!(
-                            pull_exited.exists(),
-                            "the pull was killed, so the post-pull window went untested"
-                        );
                     }
                     _ => {
                         assert!(
@@ -2166,13 +2150,37 @@ mod tests {
         }
     }
 
+    async fn create_structured(
+        state: Arc<crate::server::AppState>,
+        title: &str,
+    ) -> axum::response::Response {
+        use crate::server::api::sessions::{create_session, CreateSessionQuery};
+        use axum::response::IntoResponse;
+        let body = serde_json::from_value(serde_json::json!({
+            "title": title, "path": "", "tool": "claude",
+            "scratch": true, "view": "structured", "profile": "test",
+        }))
+        .unwrap();
+        let query = axum::extract::Query(CreateSessionQuery { wait: None });
+        let headers = axum::http::HeaderMap::new();
+        let state = axum::extract::State(state);
+        create_session(
+            state,
+            query,
+            None,
+            None,
+            None,
+            headers,
+            Ok(axum::Json(body)),
+        )
+        .await
+        .into_response()
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn create_spawn_refuses_a_row_archived_while_the_hook_runs() {
         use crate::server::test_support as support;
-        use axum::extract::{Query, State};
-        use axum::response::IntoResponse;
-        use axum::Json;
 
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::config::update_app_state(|state| {
@@ -2185,27 +2193,7 @@ mod tests {
         let (launcher, launches) = support::counting_failing_launcher();
         let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
         support::refresh_canonical_metadata_for_test(&state).await;
-        let body: crate::daemon::CreateSessionBody = serde_json::from_value(serde_json::json!({
-            "title": "created-4116", "path": "", "tool": "claude",
-            "scratch": true, "view": "structured", "profile": "test",
-        }))
-        .unwrap();
-        let create = tokio::spawn({
-            let state = state.clone();
-            async move {
-                crate::server::api::sessions::create_session(
-                    State(state),
-                    Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
-                    None,
-                    None,
-                    None,
-                    axum::http::HeaderMap::new(),
-                    Ok(Json(body)),
-                )
-                .await
-                .into_response()
-            }
-        });
+        let create = tokio::spawn(create_structured(state.clone(), "created-4116"));
         let archived =
             support::archive_while_hook_waits(&hook, "test", |row| row.title == "created-4116")
                 .await;
@@ -2232,6 +2220,65 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn create_and_restart_each_run_before_session_once() {
+        use crate::server::{api::sessions::restart_session, test_support as support};
+        use axum::extract::{Path, State};
+        use axum::response::IntoResponse;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            dir.path(),
+            "claude",
+            "#!/bin/sh\nexit 0\n",
+        );
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .expect("acknowledge the agent hook paths");
+        let runs = dir.path().join("runs");
+        crate::session::config::update_config(|global| {
+            global.host_hooks.before_session = vec![format!(
+                "echo run >> '{0}'; echo HOOK_RUN=$(grep -c run '{0}')",
+                runs.display()
+            )];
+        })
+        .unwrap();
+        support::seed_instances_on_disk_for_test("test", Vec::new());
+        let (launched, mut launches) = tokio::sync::mpsc::unbounded_channel();
+        let succeed = support::succeeding_launcher();
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
+            let run = config
+                .host_environment
+                .iter()
+                .find(|(k, _)| k == "HOOK_RUN");
+            launched.send(run.map(|(_, value)| value.clone())).unwrap();
+            succeed(config, id)
+        });
+        let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        let mut agent_got = Vec::new();
+
+        let created = create_structured(state.clone(), "hook-once").await;
+        assert_eq!(created.status(), axum::http::StatusCode::CREATED);
+        let wait = std::time::Duration::from_secs(10);
+        agent_got.push(tokio::time::timeout(wait, launches.recv()).await.unwrap());
+        let id = state.instances.read().await[0].id.clone();
+        state.acp_supervisor.wait_until_ready(&id).await.unwrap();
+
+        let restarted = restart_session(State(state), Path(id), Default::default(), Ok(None))
+            .await
+            .into_response();
+        assert_eq!(restarted.status(), axum::http::StatusCode::OK);
+        agent_got.push(tokio::time::timeout(wait, launches.recv()).await.unwrap());
+
+        let run = |n: &str| Some(Some(n.to_string()));
+        assert_eq!(agent_got, [run("1"), run("2")]);
+        assert_eq!(std::fs::read_to_string(runs).unwrap(), "run\nrun\n");
+    }
+
     /// A finalization failure after the launch hooks rolls back with the
     /// spawn guards already released; holding them deadlocked the rollback on
     /// the non-reentrant instance lock.
@@ -2239,9 +2286,6 @@ mod tests {
     #[serial_test::serial]
     async fn post_launch_finalization_failure_rolls_back_without_deadlock() {
         use crate::server::test_support as support;
-        use axum::extract::{Query, State};
-        use axum::response::IntoResponse;
-        use axum::Json;
 
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::config::update_app_state(|state| {
@@ -2254,27 +2298,7 @@ mod tests {
         support::seed_instances_on_disk_for_test("test", Vec::new());
         let state = support::build_test_app_state(Vec::new());
         support::refresh_canonical_metadata_for_test(&state).await;
-        let body: crate::daemon::CreateSessionBody = serde_json::from_value(serde_json::json!({
-            "title": "created-5212", "path": "", "tool": "claude",
-            "scratch": true, "view": "structured", "profile": "test",
-        }))
-        .unwrap();
-        let create = tokio::spawn({
-            let state = state.clone();
-            async move {
-                crate::server::api::sessions::create_session(
-                    State(state),
-                    Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
-                    None,
-                    None,
-                    None,
-                    axum::http::HeaderMap::new(),
-                    Ok(Json(body)),
-                )
-                .await
-                .into_response()
-            }
-        });
+        let create = tokio::spawn(create_structured(state.clone(), "created-5212"));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !ready.exists() {
             assert!(

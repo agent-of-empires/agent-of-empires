@@ -165,22 +165,24 @@ export function loadDraft(sessionId: string): string {
 }
 
 /** Saves this tab's text, unless storage now holds another tab's draft and this text is what this tab last loaded or
- *  stored, or `late`: written here by dictation rather than by an edit. An edit here, emptying included, still saves. */
-export function saveOwnDraft(sessionId: string, text: string, late = false): void {
+ *  stored, or `late`: written here by dictation rather than by an edit. An edit here, emptying included, still saves.
+ *  False when storage refused to keep this tab's text. */
+export function saveOwnDraft(sessionId: string, text: string, late = false): boolean {
   const own = synced.get(sessionId);
   const stored = getDraft(sessionId);
   if (stored !== (own ?? "") && (late || own === text)) {
-    if (!late) return;
+    if (!late) return true;
     if (text) yielded.set(sessionId, text);
     else yielded.delete(sessionId);
-    return notify(sessionId);
+    notify(sessionId);
+    return true;
   }
-  if (!late || !text) return void setDraft(sessionId, text);
+  if (!late || !text) return setDraft(sessionId, text) || text.length === 0;
   // Another tab can save while this one makes room, so late text checks again before each try.
   const key = draftKey(sessionId);
   const ok = safeSetItem(key, text);
   if (!ok && evictOldestPersistedAcpState(key)) return saveOwnDraft(sessionId, text, late);
-  draftWritten(sessionId, text, ok);
+  return draftWritten(sessionId, text, ok);
 }
 
 /** Clears the draft just sent: in storage only while storage still holds what this tab last loaded or stored, so a

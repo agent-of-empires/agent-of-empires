@@ -628,11 +628,8 @@ pub async fn mint_plugin_page_ticket(
 /// raw manifests.
 #[derive(Serialize)]
 struct PluginCommandView {
-    fqid: String,
-    plugin_id: String,
-    id: String,
-    title: String,
-    description: String,
+    #[serde(flatten)]
+    entry: crate::daemon::PluginCommandEntry,
     keybinds: Vec<String>,
     action: Option<aoe_plugin_api::ClientAction>,
 }
@@ -657,12 +654,40 @@ pub async fn plugin_commands(State(state): State<std::sync::Arc<AppState>>) -> R
                 .filter(|kb| kb.command == c.id || kb.command == fqid)
                 .map(|kb| kb.key.clone())
                 .collect();
+            use crate::daemon::{
+                PluginCliContext, PluginCliGroup, PluginCliSupport, PluginCommandEntry,
+                PLUGIN_CLI_VERSION,
+            };
+            let cli = c.cli.map(|context| PluginCliSupport {
+                version: PLUGIN_CLI_VERSION,
+                context: match context {
+                    aoe_plugin_api::CommandCliContext::Daemon => PluginCliContext::Daemon,
+                    aoe_plugin_api::CommandCliContext::Session => PluginCliContext::Session,
+                },
+                verb: c.id.clone(),
+                group: c
+                    .group
+                    .as_deref()
+                    .and_then(|id| {
+                        p.manifest
+                            .command_groups
+                            .iter()
+                            .find(|group| group.id == id)
+                    })
+                    .map(|group| PluginCliGroup {
+                        verb: group.id.clone(),
+                        about: group.about.clone(),
+                    }),
+            });
             commands.push(PluginCommandView {
-                fqid: fqid.clone(),
-                plugin_id: plugin_id.clone(),
-                id: c.id.clone(),
-                title: c.title.clone(),
-                description: c.description.clone(),
+                entry: PluginCommandEntry {
+                    fqid,
+                    plugin_id: plugin_id.clone(),
+                    id: c.id.clone(),
+                    title: c.title.clone(),
+                    description: c.description.clone(),
+                    cli,
+                },
                 keybinds,
                 action: c.action.clone(),
             });
@@ -1123,15 +1148,27 @@ pub async fn invoke_plugin_provider_call(
 }
 
 #[derive(Deserialize)]
-pub struct InvokeCommandBody {
-    /// The session the command is invoked from. Forwarded to the worker so a
-    /// per-session command scopes its work, and validated to exist first.
-    pub session_id: String,
+#[serde(untagged)]
+pub enum InvokeCommandBody {
+    Cli(crate::daemon::PluginCliRequest),
+    Ui(UiCommandInvocation),
 }
 
-/// `POST /api/plugins/commands/{fqid}/invoke`: dispatch an action-less plugin
-/// command to its worker as a fixed `plugin.command.invoke` fire-and-forget
-/// notification.
+#[derive(Deserialize)]
+pub struct UiCommandInvocation {
+    session_id: String,
+    #[serde(default, rename = "cli", deserialize_with = "reject_cli_field")]
+    _cli: (),
+}
+
+fn reject_cli_field<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "CLI fields cannot appear in a UI invocation",
+    ))
+}
+
+/// `POST /api/plugins/commands/{fqid}/invoke`: run a CLI request for a result,
+/// or queue the existing `plugin.command.invoke` notification for a UI request.
 ///
 /// This is the invocation path for a command with no client `action` (the
 /// GitHub plugin's `status` / `refresh`), which the palette and keybinds cannot
@@ -1156,8 +1193,13 @@ pub async fn invoke_plugin_command(
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    // Plugin ids contain dots, so resolve fqid against the registry rather
-    // than string-splitting it.
+    let body = match body {
+        InvokeCommandBody::Cli(request) => {
+            return invoke_cli_command(&state, &fqid, request.cli).await
+        }
+        InvokeCommandBody::Ui(body) => body,
+    };
+    // Preserve the FQID lookup for UI notifications. CLI calls use structured identity.
     let mut resolved: Option<(String, bool)> = None;
     for p in plugin::registry().active() {
         let plugin_id = p.id().to_string();
@@ -1211,6 +1253,162 @@ pub async fn invoke_plugin_command(
             crate::daemon::ApiErrorCode::NoWorker,
             format!("No running worker for plugin {plugin_id}"),
         )
+    }
+}
+
+async fn invoke_cli_command(
+    state: &AppState,
+    fqid: &str,
+    request: crate::daemon::PluginCliInvocation,
+) -> Response {
+    use crate::daemon::{
+        plugin_cli_argv_fits, ApiErrorCode as Code, PluginCliResult, PLUGIN_CLI_DEADLINE,
+        PLUGIN_CLI_VERSION,
+    };
+    use crate::plugin::worker_requests::{WorkerRef, WorkerRequestError};
+    use aoe_plugin_api::CommandCliContext;
+    use tokio::time::Instant;
+
+    let deadline = Instant::now() + PLUGIN_CLI_DEADLINE;
+    let refuse = api_error_with_code_header;
+    if request.version != PLUGIN_CLI_VERSION {
+        return refuse(
+            Code::PluginCliUnsupported,
+            "This plugin command invocation version is not supported.",
+        );
+    }
+    if !plugin_cli_argv_fits(&request.argv) {
+        return refuse(
+            Code::PluginCliArguments,
+            "Use at most 128 arguments totaling 16 KiB.",
+        );
+    }
+
+    let registry = plugin::registry();
+    let target = registry
+        .get(&request.plugin_id)
+        .filter(|p| p.active())
+        .and_then(|plugin| {
+            let command = plugin
+                .manifest
+                .commands
+                .iter()
+                .find(|command| command.id == request.command_id)?;
+            Some((plugin, command))
+        });
+    let Some((plugin, command)) = target.filter(|_| request.fqid() == fqid) else {
+        return refuse(
+            Code::UnknownCommand,
+            "The selected plugin no longer offers this command.",
+        );
+    };
+
+    match (
+        command.cli,
+        command.action.is_some(),
+        request.session_id.as_deref(),
+    ) {
+        (None, _, _) | (_, true, _) => {
+            return refuse(
+                Code::PluginCliUnsupported,
+                "This plugin command is not available from the CLI.",
+            );
+        }
+        (Some(CommandCliContext::Daemon), false, None)
+        | (Some(CommandCliContext::Session), false, Some(_)) => {}
+        (_, false, _) => {
+            return refuse(
+                Code::PluginCliContext,
+                "The command's Session context does not match the request.",
+            );
+        }
+    }
+
+    let Some(host) = &state.plugin_host else {
+        return refuse(
+            Code::NoHost,
+            "Plugin workers are unavailable on this Daemon.",
+        );
+    };
+    let worker = WorkerRef {
+        plugin_id: plugin.id(),
+        manifest_hash: &plugin.manifest_hash,
+    };
+    let session_id = request.session_id.as_deref();
+    let mut params = json!({ "command_id": request.command_id, "argv": request.argv });
+    if let Some(id) = session_id {
+        params["session_id"] = id.into();
+    }
+    let context = async {
+        let Some(id) = session_id else {
+            return Ok(None);
+        };
+        let instances = state.instances.read().await;
+        if !instances.iter().any(|session| session.id == id) {
+            return Err(WorkerRequestError::ContextGone);
+        }
+        Ok(Some(instances))
+    };
+    let reply = host
+        .request_active_worker(worker, "plugin.command.run", params, deadline, context)
+        .await;
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(WorkerRequestError::NoWorker | WorkerRequestError::QueueFull) => {
+            return refuse(
+                Code::NoWorker,
+                "The plugin worker is not available to run this command.",
+            );
+        }
+        Err(WorkerRequestError::Superseded) => {
+            return refuse(
+                Code::UnknownCommand,
+                "The plugin command changed before it could run.",
+            );
+        }
+        Err(WorkerRequestError::MethodNotFound) => {
+            return refuse(
+                Code::PluginCliUnsupported,
+                "The plugin worker does not support CLI commands.",
+            );
+        }
+        Err(WorkerRequestError::ContextGone) => {
+            return refuse(
+                Code::UnknownSession,
+                "That Session does not exist on this Daemon.",
+            );
+        }
+        Err(WorkerRequestError::AdmissionTimeout) => {
+            return refuse(
+                Code::PluginCliAdmissionTimeout,
+                "The Daemon timed out before sending the command.",
+            );
+        }
+        Err(WorkerRequestError::Timeout) => {
+            return refuse(
+                Code::PluginCliTimeout,
+                "The plugin command timed out. Its outcome is unknown.",
+            );
+        }
+        Err(WorkerRequestError::WorkerGone) => {
+            return refuse(
+                Code::PluginCliWorkerGone,
+                "The plugin worker stopped before answering. The command's outcome is unknown.",
+            );
+        }
+        Err(WorkerRequestError::Rejected) => {
+            return refuse(
+                Code::PluginCliReply,
+                "The plugin worker did not return a command result.",
+            );
+        }
+    };
+    match serde_json::from_value::<PluginCliResult>(reply) {
+        Ok(result) if result.valid() => Json(result).into_response(),
+        _ => refuse(
+            Code::PluginCliReply,
+            "The plugin worker returned an invalid command result.",
+        ),
     }
 }
 
@@ -1678,6 +1876,7 @@ fn spawn_bundle_job(
     auto_update_complete: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> bool {
     let task_state = state.clone();
+    let mcp_state = state.clone();
     spawn_tracked_job(
         state,
         PluginJobKind::Install,
@@ -1687,8 +1886,12 @@ fn spawn_bundle_job(
                 let _ = rx.await;
             }
             let mut report = match base {
-                Some(bundle) => match tokio::task::spawn_blocking(move || {
-                    crate::session::cityhall_bundle::apply_base(&bundle)
+                Some(bundle) => match tokio::task::spawn_blocking({
+                    let writing = mcp_state.acp_supervisor.mcp_write();
+                    move || {
+                        let _writing = writing;
+                        crate::session::cityhall_bundle::apply_base(&bundle)
+                    }
                 })
                 .await
                 {
@@ -3504,6 +3707,249 @@ id = "voice"
             .expect("save state");
         let state_saved = snapshot().await;
         assert_eq!(config_revision(&state_saved), config_revision(&configured));
+    }
+
+    fn cli_plugin(id: &str, command: &str, cli: &str) -> plugin::registry::LoadedPlugin {
+        let manifest = format!(
+            "id = \"{id}\"\nname = \"CLI test\"\nversion = \"1.0.0\"\napi_version = 75\n\
+             [[commands]]\nid = \"{command}\"\n{cli}"
+        );
+        plugin::registry::LoadedPlugin {
+            manifest: PluginManifest::from_toml_str(&manifest).unwrap(),
+            manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
+            enabled: true,
+            granted: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+        }
+    }
+
+    fn cli_state(read_only: bool, cityhall: bool) -> std::sync::Arc<AppState> {
+        let mut session = crate::session::Instance::new("CLI", "/tmp");
+        session.id = "test-session".into();
+        crate::server::test_support::build_test_app_state_with_policy_configured(
+            vec![session],
+            Vec::new(),
+            Vec::new(),
+            Some("test-token".into()),
+            |state| {
+                state.read_only = read_only;
+                state.cityhall_mode = cityhall;
+                state.plugin_host = Some(
+                    plugin::host::PluginHost::new(
+                        &crate::session::get_app_dir().unwrap(),
+                        "default",
+                        None,
+                        state.runtime.work.clone(),
+                    )
+                    .unwrap(),
+                );
+            },
+        )
+    }
+
+    async fn command_route(
+        app: axum::Router,
+        token: &str,
+        fqid: Option<&str>,
+        body: serde_json::Value,
+    ) -> Response {
+        use tower::ServiceExt;
+        let req = if let Some(fqid) = fqid {
+            axum::http::Request::post(format!("/api/plugins/commands/{fqid}/invoke"))
+        } else {
+            axum::http::Request::get("/api/plugins/commands")
+        };
+        let mut req = req
+            .header("host", "127.0.0.1")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                54321,
+            ))));
+        app.oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cli_command_selects_structured_identity_even_when_the_fqid_collides() {
+        let _dir = AppDirEnvGuard::new();
+        let state = cli_state(false, false);
+        let host = state.plugin_host.as_ref().unwrap();
+        let mut plain = cli_plugin("acme.cli", "repo.status", "cli = \"daemon\"");
+        plain.manifest.commands.push(
+            cli_plugin("acme.cli", "legacy", "")
+                .manifest
+                .commands
+                .remove(0),
+        );
+        let scoped = cli_plugin("acme.cli.repo", "status", "cli = \"session\"");
+        let mut plain_stdin = host
+            .register_test_inbound(plain.id(), &plain.manifest_hash)
+            .await;
+        let mut scoped_stdin = host
+            .register_test_inbound(scoped.id(), &scoped.manifest_hash)
+            .await;
+        let _registry = plugin::install_test_registry(vec![plain, scoped]);
+        let app = crate::server::test_support::build_router_for_test(state.clone());
+
+        for (plugin_id, command_id, session, target) in [
+            ("acme.cli", "repo.status", None, &mut plain_stdin),
+            (
+                "acme.cli.repo",
+                "status",
+                Some("test-session"),
+                &mut scoped_stdin,
+            ),
+        ] {
+            let argv = json!(["hello world", "", "é", "--flag"]);
+            let mut payload =
+                json!({"version":1,"plugin_id":plugin_id,"command_id":command_id,"argv":argv});
+            let mut params = json!({"command_id":command_id,"argv":argv});
+            if let Some(id) = session {
+                payload["session_id"] = json!(id);
+                params["session_id"] = json!(id);
+            }
+            let response = command_route(
+                app.clone(),
+                "test-token",
+                Some("plugin.acme.cli.repo.status"),
+                json!({"cli":payload}),
+            );
+            let worker = async {
+                let frame = target.recv().await.unwrap().line();
+                let call: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                assert_eq!(call["method"], "plugin.command.run");
+                assert_eq!(call["params"], params);
+                assert!(
+                    host.answer_test_request(
+                        plugin_id,
+                        &frame,
+                        Ok(json!({"stdout":"yes","stderr":"note","exit_code":124}))
+                    )
+                    .await
+                );
+            };
+            let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(response, worker)
+            })
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let response = command_route(
+            app.clone(),
+            "test-token",
+            Some("plugin.acme.cli.legacy"),
+            json!({"session_id":"test-session"}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let call: serde_json::Value =
+            serde_json::from_str(&plain_stdin.try_recv().unwrap().line()).unwrap();
+        assert_eq!(
+            call,
+            json!({"jsonrpc":"2.0","method":"plugin.command.invoke","params":{"command":"plugin.acme.cli.legacy","session_id":"test-session"}})
+        );
+        assert!(scoped_stdin.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cli_command_refusals_do_not_queue_worker_frames() {
+        use crate::daemon::ApiErrorCode as Code;
+        let _dir = AppDirEnvGuard::new();
+        let plain = cli_plugin("acme.cli", "status", "cli = \"daemon\"");
+        let scoped = cli_plugin("acme.scoped", "status", "cli = \"session\"");
+        let mut disabled = cli_plugin("acme.disabled", "status", "cli = \"daemon\"");
+        disabled.enabled = false;
+        let state = cli_state(false, false);
+        let host = state.plugin_host.as_ref().unwrap();
+        let mut plain_rx = host
+            .register_test_inbound(plain.id(), &plain.manifest_hash)
+            .await;
+        let mut scoped_rx = host
+            .register_test_inbound(scoped.id(), &scoped.manifest_hash)
+            .await;
+        let mut disabled_rx = host
+            .register_test_inbound(disabled.id(), &disabled.manifest_hash)
+            .await;
+        let _registry = plugin::install_test_registry(vec![plain, scoped, disabled]);
+        let route = crate::server::test_support::build_router_for_test;
+        let app = route(state.clone());
+        let payload = |plugin: &str| json!({"cli":{"version":1,"plugin_id":plugin,"command_id":"status","argv":[]}});
+        let mut with_session = payload("acme.cli");
+        with_session["cli"]["session_id"] = json!("test-session");
+        let mut missing_session = payload("acme.scoped");
+        missing_session["cli"]["session_id"] = json!("missing-session");
+        let mut too_many = payload("acme.cli");
+        too_many["cli"]["argv"] = json!(vec![""; 129]);
+        let mut oversized = payload("acme.cli");
+        oversized["cli"]["argv"] = json!(["é".repeat(8193)]);
+        for (plugin, body, expected) in [
+            ("acme.cli", with_session, Code::PluginCliContext),
+            (
+                "acme.scoped",
+                payload("acme.scoped"),
+                Code::PluginCliContext,
+            ),
+            ("acme.scoped", missing_session, Code::UnknownSession),
+            ("acme.cli", payload("acme.scoped"), Code::UnknownCommand),
+            (
+                "acme.disabled",
+                payload("acme.disabled"),
+                Code::UnknownCommand,
+            ),
+            ("acme.cli", too_many, Code::PluginCliArguments),
+            ("acme.cli", oversized, Code::PluginCliArguments),
+        ] {
+            let response = command_route(
+                app.clone(),
+                "test-token",
+                Some(&format!("plugin.{plugin}.status")),
+                body,
+            )
+            .await;
+            assert_eq!(
+                Code::from_headers(response.status(), response.headers(), false),
+                Some(expected)
+            );
+        }
+        let fqid = Some("plugin.acme.cli.status");
+        let denied = command_route(app.clone(), "wrong", fqid, payload("acme.cli")).await;
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let read_only = route(cli_state(true, false));
+        let catalog = command_route(read_only.clone(), "test-token", None, json!(null)).await;
+        assert_eq!(catalog.status(), StatusCode::OK);
+        let cityhall = route(cli_state(false, true));
+        let blocked_catalog =
+            command_route(cityhall.clone(), "test-token", None, json!(null)).await;
+        assert_eq!(
+            Code::from_headers(blocked_catalog.status(), blocked_catalog.headers(), false),
+            Some(Code::CityhallMode)
+        );
+        for (app, expected) in [(read_only, Code::ReadOnly), (cityhall, Code::CityhallMode)] {
+            let response = command_route(app, "test-token", fqid, payload("acme.cli")).await;
+            assert_eq!(
+                Code::from_headers(response.status(), response.headers(), false),
+                Some(expected)
+            );
+        }
+
+        let mut mixed = payload("acme.cli");
+        mixed["session_id"] = json!("test-session");
+        let response = command_route(app, "test-token", fqid, mixed).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(plain_rx.try_recv().is_err());
+        assert!(scoped_rx.try_recv().is_err());
+        assert!(disabled_rx.try_recv().is_err());
     }
 
     fn install_lazy_plugin(id: &str) {

@@ -63,7 +63,7 @@ async function logInThroughTheBrowser(page: Page, passphrase?: string): Promise<
     await expect(consent).toHaveURL(/\/settings\/mcp-servers$/);
   }
   await expect(loggedInRow).toBeVisible();
-  await expect(dialog.getByText("Logged in. Running sessions need a respawn.")).toBeVisible();
+  await expect(dialog.getByText("Logged in. Structured sessions restart once idle.")).toBeVisible();
   expect(fake.authorizedInitializes()).toBe(1);
   await consent.close();
   return dialog;

@@ -178,6 +178,12 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
           <span>{formatSnoozeRemainingShort(effectiveSnoozedUntil)}</span>
         </Chip>
       )}
+      {model.unusedDays != null && (
+        // A phone's row says so on its second line.
+        <span title={`Unused for ${model.unusedDays} days`} className={`${CHIP} ${MUTED} max-md:hidden`}>
+          unused
+        </span>
+      )}
       {worker === "resuming" && (
         <Chip
           title={starting ? "Structured view worker is starting" : "Structured view worker is resuming"}

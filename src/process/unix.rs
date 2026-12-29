@@ -115,12 +115,15 @@ pub(super) fn kill_process_group(child: &Child) {
 
 pub(super) fn try_wait_status_hook(
     child: &mut Child,
+    kill_group: impl FnOnce() -> bool,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
     if !child_exited_unreaped(child.id())? {
         return Ok(None);
     }
     // Keep the original process group reserved until the cleanup signal.
-    kill_process_group(child);
+    if kill_group() {
+        kill_process_group(child);
+    }
     child.wait().map(Some)
 }
 

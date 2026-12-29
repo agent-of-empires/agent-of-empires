@@ -255,17 +255,18 @@ enum PendingPromptOutcome {
     },
 }
 
-struct PromptHandoffGuard<'a> {
-    service: &'a SessionService,
-    session_id: &'a str,
+struct PromptHandoffGuard {
+    service: Arc<SessionService>,
+    session_id: String,
 }
 
-impl Drop for PromptHandoffGuard<'_> {
+impl Drop for PromptHandoffGuard {
     fn drop(&mut self) {
         self.service
             .active_prompt_handoffs
             .lock()
-            .remove(self.session_id);
+            .remove(&self.session_id);
+        self.service.prompt_handoff_ended.notify_waiters();
     }
 }
 
@@ -570,6 +571,7 @@ pub struct SessionService {
     withdrawn_removals: std::sync::Mutex<WithdrawnRemovals>,
     /// A live handoff and an interrupted one share the same durable receipt.
     active_prompt_handoffs: parking_lot::Mutex<HashMap<String, Arc<[String]>>>,
+    prompt_handoff_ended: tokio::sync::Notify,
     /// Known handoff outcomes awaiting a write, at most one per Session.
     pending_prompt_outcomes: std::sync::Mutex<HashMap<String, PendingPromptOutcome>>,
     /// Failed handoffs, as (Session id, row id, failure), whose event the store refused.
@@ -892,6 +894,7 @@ impl SessionService {
             create_in_flight: std::sync::Mutex::new(HashMap::new()),
             pending_drains: std::sync::Mutex::new(std::collections::HashSet::new()),
             active_prompt_handoffs: parking_lot::Mutex::default(),
+            prompt_handoff_ended: tokio::sync::Notify::new(),
             pending_prompt_outcomes: std::sync::Mutex::new(HashMap::new()),
             unstored_handoffs: Default::default(),
             unpersisted_instruction_claims: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1633,7 +1636,7 @@ impl SessionService {
     /// [`Self::send_turn`] admitting its resume against `observed_stop` (`Some`: the stop
     /// intent the caller decided on), so a newer stop is refused instead of cleared.
     /// `submission` is the caller's submission guard, held through the default
-    /// instructions claim even if the caller is dropped.
+    /// instructions claim and the receipt save even if the caller is dropped.
     pub(crate) async fn send_turn_observing(
         self: &Arc<Self>,
         caller: &SessionCaller,
@@ -1676,9 +1679,12 @@ impl SessionService {
         .await
     }
 
-    /// Why the session has no worker after a wait for one, if its launch is refused.
+    /// Why the session has no worker after a wait for one, if its launch is refused. A runner
+    /// still to be reattached needs no launch, so that wait can be retried.
     pub(crate) async fn refused_launch(&self, id: &str) -> Option<SandboxRefusal> {
-        if self.acp_supervisor.worker_state(id).await != crate::daemon::AcpWorkerState::Absent {
+        if self.acp_supervisor.worker_state(id).await != crate::daemon::AcpWorkerState::Absent
+            || self.acp_supervisor.has_reachable_worker(id)
+        {
             return None;
         }
         self.host_launch_refusal(id).await
@@ -1987,15 +1993,15 @@ impl SessionService {
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
         }
-        let _handoff;
+        let mut handoff = None;
         if !prompt_ids.is_empty() {
             self.active_prompt_handoffs
                 .lock()
                 .insert(id.to_owned(), Arc::clone(&receipt_ids));
-            _handoff = PromptHandoffGuard {
-                service: self,
-                session_id: id,
-            };
+            handoff = Some(PromptHandoffGuard {
+                service: Arc::clone(self),
+                session_id: id.to_owned(),
+            });
             self.persist_prompt_receipts(id, &prompt_ids, Some(PromptReceipt::DeliveryUnknown))
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
@@ -2111,7 +2117,7 @@ impl SessionService {
             }
         };
         if !journaled && outcome.is_ok() {
-            self.consume_default_instructions_after_acceptance(id, submission)
+            self.consume_default_instructions_after_acceptance(id, submission.clone())
                 .await;
         }
         if receiver.is_some() && outcome.is_err() {
@@ -2162,8 +2168,20 @@ impl SessionService {
                 .expect("pending prompt outcomes mutex poisoned")
                 .insert(id.to_string(), pending);
             // A confirmed handoff stands while the reconciler retries the receipt write.
-            if self.flush_prompt_outcome(id).await.is_err() && outcome.is_err() {
-                return Err(SendTurnError::PromptReceipt { published: true });
+            match submission {
+                Some(submission) if outcome.is_ok() => {
+                    let (service, id) = (Arc::clone(self), id.to_string());
+                    self.work.spawn("acp.receipt_save", async move {
+                        let _ = service.flush_prompt_outcome(&id).await;
+                        drop(handoff);
+                        drop(submission);
+                    });
+                }
+                _ => {
+                    if self.flush_prompt_outcome(id).await.is_err() && outcome.is_err() {
+                        return Err(SendTurnError::PromptReceipt { published: true });
+                    }
+                }
             }
         }
         match outcome {
@@ -3425,6 +3443,20 @@ impl SessionService {
             .cloned()
     }
 
+    /// Waits while a finished handoff's receipt is being saved, not while one is still sending.
+    pub(crate) async fn wait_for_receipt_save(&self, id: &str) {
+        loop {
+            let ended = self.prompt_handoff_ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            let handing_off = self.active_prompt_handoffs.lock().contains_key(id);
+            if !handing_off || self.pending_prompt_outcome(id).is_none() {
+                return;
+            }
+            ended.await;
+        }
+    }
+
     /// Retry a known outcome under the caller's submission guard.
     async fn flush_prompt_outcome(self: &Arc<Self>, id: &str) -> Result<(), QueuePersistFailed> {
         if let Some(outcome) = self.pending_prompt_outcome(id) {
@@ -4473,6 +4505,9 @@ pub(crate) enum TerminalPromptBlocker {
     BypassNotAccepted,
     /// A status rule shows the agent on a dialog or question for a person.
     AgentWaiting,
+    /// A bundled fallback without a pane detector could not read its screen, so AoE
+    /// could not rule out a dialog: the Oh My Pi install text applies.
+    OmpUnreadable,
     /// A person's unsent text is in the input box.
     InputLineBusy,
     /// The agent drew a dialog of its own over the input box; the declaration's
@@ -4526,6 +4561,7 @@ impl TerminalPromptBlocker {
             Self::FolderTrustRefused => ApiErrorCode::AgentFolderTrustRefused,
             Self::BypassNotAccepted => ApiErrorCode::AgentBypassNotAccepted,
             Self::AgentWaiting => ApiErrorCode::AgentWaiting,
+            Self::OmpUnreadable => ApiErrorCode::AgentWaiting,
             Self::InputLineBusy => ApiErrorCode::InputLineBusy,
             Self::DeclaredBlock => ApiErrorCode::AgentBlocked,
             Self::PaneUnreadable => ApiErrorCode::AgentBlocked,
@@ -4555,6 +4591,9 @@ impl std::fmt::Display for TerminalPromptBlocker {
             Self::AgentWaiting => f.write_str(
                 "The agent is waiting on a dialog or question in its terminal, so the prompt was not \
                  typed. Answer it in the session, then send the prompt.",
+            ),
+            Self::OmpUnreadable => f.write_str(
+                "AoE could not read Oh My Pi's screen, so the prompt was not typed. Install the Oh My Pi plugin with `aoe plugin install gh:agent-of-empires/plugin-omp`, or update it to 0.9.1 or later. You can also type the prompt in the session's terminal.",
             ),
             Self::InputLineBusy => f.write_str(
                 "The agent's input box holds text someone typed and has not sent, so the prompt \
@@ -4603,13 +4642,29 @@ fn pane_accepts_automatic_input(
         // agent parked on a question for a person: never type into that. A bundled
         // fallback without a pane detector cannot rule out a dialog either, so hold
         // its prompt when no matching rule decides; a launch-only plugin agent keeps
-        // the documented allowance.
+        // the documented allowance. A detected busy or error screen is affirmative
+        // evidence that the composer is not accepting input, whatever the agent.
         match instance.detect_pane_for_input(&instance.source_profile, tmux, (&capture, 0), pane) {
             Some((Some(crate::session::Status::Waiting), _)) => {
                 return Err(TerminalPromptBlocker::AgentWaiting.into());
             }
             Some((Some(crate::session::Status::Running | crate::session::Status::Error), _)) => {
                 return Ok(false);
+            }
+            None if {
+                let rules_tool = crate::tmux::status_rules::detection_tool(
+                    &instance.source_profile,
+                    &instance.tool,
+                    &instance.detect_as,
+                );
+                crate::tmux::status_rules::matched_rule(
+                    &instance.source_profile,
+                    &rules_tool,
+                    &screen,
+                ) == Some(crate::session::Status::Waiting)
+            } =>
+            {
+                return Err(TerminalPromptBlocker::AgentWaiting.into());
             }
             None if crate::tmux::no_detector_verdict(
                 &instance.source_profile,
@@ -4618,7 +4673,7 @@ fn pane_accepts_automatic_input(
                 Some(&screen),
             ) == crate::tmux::NoDetectorVerdict::Waiting =>
             {
-                return Err(TerminalPromptBlocker::AgentWaiting.into());
+                return Err(TerminalPromptBlocker::OmpUnreadable.into());
             }
             None if crate::tmux::no_detector_verdict(
                 &instance.source_profile,
@@ -4667,6 +4722,7 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         // A live process is not a drawn input box: hold the rest of the
         // allowance so keys are not dropped while the agent is still starting.
         std::thread::sleep(grace.saturating_sub(started.elapsed()));
+        wait_out_markerless_busy(instance, deadline, budget)?;
     } else {
         // A probe error is "not ready yet" while the pane is still starting; the
         // last one is reported only when the budget runs out.
@@ -4727,6 +4783,46 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         }
     }
     Ok(())
+}
+
+/// Holds a markerless prompt while the pane shows a busy or error status, up to
+/// the delivery's deadline.
+fn wait_out_markerless_busy(
+    instance: &Instance,
+    deadline: std::time::Instant,
+    budget: std::time::Duration,
+) -> anyhow::Result<()> {
+    while markerless_pane_is_busy(instance) == Some(true) {
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!("the agent was not ready within {}s", budget.as_secs());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+/// Whether the markerless agent's pane reads Running or Error, by its detector
+/// or configured rules. `None` when the pane could not be examined.
+fn markerless_pane_is_busy(instance: &Instance) -> Option<bool> {
+    let tmux = instance.tmux_session().ok()?;
+    let pane =
+        crate::server::api::sessions::ready_agent_pane_for_automatic_input(instance).ok()??;
+    let capture = tmux.try_capture_pane_in(&pane, 0).ok()?;
+    let screen = crate::tmux::utils::strip_ansi(&capture);
+    match instance.detect_pane_for_input(&instance.source_profile, &tmux, (&capture, 0), &pane) {
+        Some((Some(crate::session::Status::Running | crate::session::Status::Error), _)) => {
+            Some(true)
+        }
+        None => Some(
+            crate::tmux::no_detector_verdict(
+                &instance.source_profile,
+                &instance.tool,
+                &instance.detect_as,
+                Some(&screen),
+            ) == crate::tmux::NoDetectorVerdict::NotYet,
+        ),
+        _ => Some(false),
+    }
 }
 
 /// Waits `budget` for a markerless agent to be running. Nothing here proves the
@@ -7914,7 +8010,62 @@ mod tests {
             .expect_err("the aliased wrapper cannot rule out a dialog");
         assert_eq!(
             error.downcast_ref::<TerminalPromptBlocker>(),
-            Some(&TerminalPromptBlocker::AgentWaiting)
+            Some(&TerminalPromptBlocker::OmpUnreadable)
+        );
+    }
+
+    /// A markerless agent with a pane detector is not typed into while its
+    /// detected status is busy: the wait ends at its budget and fails the turn.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_markerless_turn_waits_out_a_detected_running_status() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        const PROFILE: &str = "gemini-running-no-marker-test";
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let rule = crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Running,
+            contains: Some("working".to_string()),
+            regex: None,
+        };
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("gemini".to_string())
+            .or_default()
+            .status_rules = vec![rule];
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+
+        let mut inst =
+            terminal_turn_instance("sess-gemini-busy", "term-gemini-busy", "must-not-type");
+        inst.tool = "gemini".into();
+        inst.source_profile = PROFILE.to_string();
+        assert!(inst.ready_markers().is_empty());
+        let pane = start_terminal_pane(&inst, "printf 'working\\n'; exec cat", false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-gemini-busy",
+                std::time::Duration::from_millis(700),
+            )
+            .await;
+
+        assert!(!pane_text(&pane).contains("must-not-type"));
+        let turn = pending_turn(&service, "sess-gemini-busy")
+            .await
+            .expect("the turn is kept");
+        assert!(
+            turn.error
+                .as_deref()
+                .is_some_and(|error| error.contains("not ready")),
+            "{:?}",
+            turn.error
         );
     }
 

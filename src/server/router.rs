@@ -136,9 +136,34 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/orphan-cleanup/plan",
             post(super::orphan_session_cleanup::plan_orphan_sessions),
         )
+        .route("/api/sessions/import/plan", post(api::plan_session_import))
+        .route(
+            "/api/sessions/import/apply",
+            post(api::apply_session_import).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/import/launch",
+            post(api::launch_session_import).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/worktree-cleanup/plan",
+            post(api::plan_worktree_cleanup),
+        )
+        .route(
+            "/api/sessions/worktree-cleanup/apply",
+            post(api::apply_worktree_cleanup).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/resume-target",
+            patch(api::set_resume_target).layer(read_only.clone()),
+        )
         .route(
             "/api/sessions/orphan-cleanup/apply",
             post(super::orphan_session_cleanup::apply_orphan_session_plan).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/archive-unused",
+            post(api::archive_unused_sessions).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/empty-trash",
@@ -210,6 +235,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             get(api::serve_session_artifact),
         )
         .route("/api/sessions/{id}/ensure", post(api::ensure_session))
+        .route(
+            "/api/sessions/terminal-attach",
+            get(api::terminal_attach_target),
+        )
         .route(
             "/api/sessions/{id}/send",
             post(api::send_message).layer(read_only.clone()),
@@ -418,6 +447,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             get(api::get_settings)
                 .patch(api::update_settings)
                 .layer(read_only.clone()),
+        )
+        .route(
+            "/api/settings/serve",
+            patch(api::update_serve_settings).layer(read_only.clone()),
         )
         .route("/api/settings/schema", get(api::get_settings_schema))
         .route("/api/settings/resolved", get(api::get_settings_resolved))
@@ -744,6 +777,13 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             get(api::get_speech_words)
                 .put(api::put_speech_word)
                 .delete(api::delete_speech_word)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/speech/suggestions",
+            get(api::get_speech_suggestions)
+                .post(api::post_speech_suggestions)
+                .patch(api::patch_speech_suggestions)
                 .layer(read_only.clone()),
         )
         .route(

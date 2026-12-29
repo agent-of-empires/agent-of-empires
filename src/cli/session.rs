@@ -9,7 +9,7 @@ use crate::daemon::{
     RuntimeContents, RuntimeHealth, RuntimeInfo, SessionMutation, SessionResponse,
     UpdateArchiveBody, UpdateHiddenBody, UpdateSnoozeBody, RUNTIME_PROTOCOL_VERSION,
 };
-use crate::session::{is_terminated, GroupTree, Instance, ResumeIntent, Status, Storage};
+use crate::session::{is_terminated, Instance, Status, Storage};
 
 #[derive(Subcommand)]
 pub enum SessionCommands {
@@ -348,10 +348,10 @@ pub struct SetSessionIdArgs {
     /// Conversation to resume. An empty string requests a one-shot fresh
     /// start, which only a terminal session can take: a structured session
     /// keeps its ACP conversation and needs the native ID plus an explicit
-    /// `--store` and a bound Claude conversation.
+    /// `--store`, for an agent that supports it (Claude Code does).
     session_id: String,
-    /// Assert the native store: the Claude config root (the directory
-    /// containing `projects/`), or a Pi/OMP transcript file.
+    /// Where the agent saved the conversation: its settings folder (for Claude,
+    /// the one that contains `projects/`), or a Pi/OMP transcript file.
     #[arg(long)]
     store: Option<std::path::PathBuf>,
 }
@@ -864,214 +864,149 @@ fn bail_if_structured(structured: bool, verb: &str) -> Result<()> {
     Ok(())
 }
 
-fn resolve_import_roots(paths: &[String]) -> Result<Vec<std::path::PathBuf>> {
-    let raw: Vec<std::path::PathBuf> = if paths.is_empty() {
-        vec![std::env::current_dir()?]
-    } else {
-        paths.iter().map(std::path::PathBuf::from).collect()
-    };
-    Ok(raw
-        .into_iter()
-        .map(|p| p.canonicalize().unwrap_or(p))
-        .collect())
-}
-
-fn already_imported(instances: &[Instance], id: &str) -> bool {
-    instances.iter().any(|inst| {
-        if inst.agent_session_id.as_deref() == Some(id) {
-            return true;
-        }
-        if matches!(&inst.resume_intent, ResumeIntent::Use(s) if s == id) {
-            return true;
-        }
-        if inst.acp_session_id.as_deref() == Some(id) {
-            return true;
-        }
-        false
-    })
-}
-
-fn build_import_instance(
-    s: &crate::session::claude_import::ClaudeSessionSummary,
-    structured: bool,
-    group: &str,
-    session_config: &crate::session::config::SessionConfig,
-) -> Instance {
-    let title = s.title.clone().unwrap_or_else(|| {
-        let short = s.session_id.get(..8).unwrap_or(s.session_id.as_str());
-        format!("Claude import {short}")
-    });
-    let mut inst = Instance::new(&title, &s.cwd);
-    inst.tool = "claude".to_string();
-    crate::session::builder::apply_agent_launch_config(&mut inst, session_config, "", "", None);
-    if !group.is_empty() {
-        inst.group_path = group.to_string();
-    }
-    apply_import_mode(&mut inst, s, structured);
-    inst
-}
-
-fn apply_import_mode(
-    inst: &mut Instance,
-    s: &crate::session::claude_import::ClaudeSessionSummary,
-    structured: bool,
-) {
-    let binding = crate::session::ConversationBinding {
-        session_id: s.session_id.clone(),
-        execution: Some(crate::session::ExecutionBinding {
-            agent: "claude".into(),
-            stores: vec![s.config_dir.clone()],
-            configuration: Vec::new(),
-            cwd: crate::session::capture::canonicalize_or_raw(&s.cwd),
-            filesystem: "host".into(),
-            cwd_filesystem: "host".into(),
-            exported_default_store: Some(true),
-        }),
-        provenance: crate::session::ConversationProvenance::Imported,
-        transcript_path: None,
-    };
-    if structured {
-        inst.view = crate::session::View::Structured;
-        inst.acp_session_id = Some(s.session_id.clone());
-        inst.agent_session_id = Some(s.session_id.clone());
-        inst.agent_session_binding = Some(binding);
-        inst.import_pending = Some(true);
-    } else {
-        inst.resume_intent = ResumeIntent::Use(s.session_id.clone());
-        inst.resume_binding = Some(binding);
-    }
-}
-
-fn structured_import_refusal(registry: &crate::acp::AgentRegistry) -> Option<&'static str> {
-    (!crate::session::claude_import::disk_import_allowed(registry, "claude")).then_some(
-        "the Claude adapter is provided by a plugin, so Claude's bundled conversation store \
-         does not apply to structured sessions; import without --structured to resume in a terminal",
-    )
-}
-
 async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
-    use crate::session::claude_import::{scan_sessions, sessions_under_paths};
-    use crate::session::import::{worktree_dir_markers, Owned, MAX_SESSIONS};
+    use super::terminal_text;
+    use crate::daemon::{ApplyMaintenancePlanBody, SessionImportPlanBody, TerminalSize};
 
-    let structured = args.structured;
-    if structured {
-        if let Some(msg) = structured_import_refusal(&crate::acp::AgentRegistry::with_defaults()) {
-            bail!(msg);
+    let (daemon, info) = super::maintenance_daemon("CLI session import", |info| {
+        info.cli_session_import_per_target
+    })
+    .await?;
+    anyhow::ensure!(
+        info.local_owner,
+        "Run session import on the Daemon host through its local Unix socket"
+    );
+    let absolute = |path: std::path::PathBuf| {
+        if path.is_absolute() {
+            Ok(path)
+        } else {
+            std::env::current_dir().map(|cwd| cwd.join(path))
         }
-    }
+    };
+    let roots = if args.all {
+        None
+    } else if args.paths.is_empty() {
+        Some(vec![std::env::current_dir()?])
+    } else {
+        Some(
+            args.paths
+                .into_iter()
+                .map(|path| absolute(path.into()))
+                .collect::<std::io::Result<_>>()?,
+        )
+    };
+    let store = absolute(
+        crate::session::claude_import::claude_config_dir()
+            .context("Cannot locate the Claude store; set CLAUDE_CONFIG_DIR")?,
+    )?;
+    let size = (args.launch && !args.structured)
+        .then(crate::terminal::get_size)
+        .flatten()
+        .and_then(|(cols, rows)| {
+            Some(TerminalSize {
+                cols: std::num::NonZeroU16::new(cols)?,
+                rows: std::num::NonZeroU16::new(rows)?,
+            })
+        });
+    let request = SessionImportPlanBody {
+        profile: (!profile.is_empty()).then(|| profile.into()),
+        roots,
+        claude_config_dir: store,
+        structured: args.structured,
+        group: args.group,
+        prepare_apply: !args.dry_run,
+        launch: args.launch,
+        size,
+    };
+    let plan = daemon
+        .plan_session_import(&request, &info.epoch)
+        .await
+        .map_err(super::maintenance_preview_error)?
+        .outcome;
 
-    let provisioned = Owned::new(&[], worktree_dir_markers());
-    let mut discovered = scan_sessions();
-    discovered.retain(|s| !provisioned.excludes(&s.session_id, &s.cwd));
-    if !args.all {
-        let roots = resolve_import_roots(&args.paths)?;
-        discovered = sessions_under_paths(discovered, &roots);
-    }
-
-    let (candidates, missing_cwd): (Vec<_>, Vec<_>) =
-        discovered.into_iter().partition(|s| s.cwd_exists);
-
-    let (existing, _groups) = Storage::open_unwatched(profile)?.load_with_groups()?;
-    let candidate_count = candidates.len();
-    let mut to_import: Vec<_> = candidates
-        .into_iter()
-        .filter(|s| !already_imported(&existing, &s.session_id))
-        .collect();
-    let already = candidate_count - to_import.len();
-
-    let capped = to_import.len() > MAX_SESSIONS;
-    if capped {
-        to_import.truncate(MAX_SESSIONS);
-    }
-
-    let report_skipped = || {
-        if already > 0 {
-            println!("  ({already} already imported, skipped)");
-        }
-        if !missing_cwd.is_empty() {
+    println!(
+        "Claude store: {}",
+        terminal_text(&request.claude_config_dir.to_string_lossy())
+    );
+    let count = plan.candidates.len();
+    if count == 0 {
+        println!("No new Claude Code sessions to import.");
+    } else {
+        let kind = if args.structured {
+            "structured"
+        } else {
+            "terminal"
+        };
+        println!("Found {count} Claude Code session(s) to import as {kind} sessions:");
+        for row in &plan.candidates {
+            let short = row.session_id.get(..8).unwrap_or(&row.session_id);
+            let title = row.title.as_deref().unwrap_or("(no title)");
             println!(
-                "  ({} skipped: working directory no longer exists)",
-                missing_cwd.len()
+                "  {}  {}  [{}]",
+                terminal_text(short),
+                terminal_text(title),
+                terminal_text(&row.cwd)
             );
         }
-        if capped {
-            println!("  (capped at {MAX_SESSIONS}; narrow the path(s) to import the rest)");
-        }
-    };
-
-    if to_import.is_empty() {
-        println!("No new Claude Code sessions to import.");
-        report_skipped();
+    }
+    if plan.already_imported > 0 {
+        println!("  ({} already imported, skipped)", plan.already_imported);
+    }
+    if plan.missing_cwd > 0 {
+        println!(
+            "  ({} skipped: working directory no longer exists)",
+            plan.missing_cwd
+        );
+    }
+    if let Some(limit) = plan.limit {
+        println!("  (capped at {limit}; narrow the path(s) to import the rest)");
+    }
+    if count == 0 {
         return Ok(());
     }
-
-    let kind = if structured { "structured" } else { "terminal" };
-    println!(
-        "Found {} Claude Code session(s) to import as {kind} sessions:",
-        to_import.len()
-    );
-    for s in &to_import {
-        let short = s.session_id.get(..8).unwrap_or(s.session_id.as_str());
-        let title = s.title.as_deref().unwrap_or("(no title)");
-        println!("  {short}  {title}  [{}]", s.cwd);
-    }
-    report_skipped();
-
     if args.dry_run {
         println!("Dry run: nothing created.");
         return Ok(());
     }
-
-    if to_import.len() > 1 && !args.yes {
+    if count > 1 && !args.yes {
         use std::io::Write;
-        print!("Import {} session(s)? [y/N] ", to_import.len());
-        std::io::stdout().flush().ok();
+        print!("Import {count} session(s)? [y/N] ");
+        std::io::stdout().flush()?;
         let mut input = String::new();
         std::io::stdin().read_line(&mut input)?;
-        if !matches!(input.trim().to_lowercase().as_str(), "y" | "yes") {
+        if !matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
             println!("Aborted.");
             return Ok(());
         }
     }
 
-    let group = args.group.clone().unwrap_or_default();
-    let session_configs: Vec<_> = to_import
-        .iter()
-        .map(|s| {
-            crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-                profile,
-                std::path::Path::new(&s.cwd),
-            )
-            .session
-        })
-        .collect();
-    let storage = Storage::open_unwatched(profile)?;
-    let created_ids = storage.update(|all_instances, groups| {
-        let mut ids = Vec::new();
-        for (s, session_config) in to_import.iter().zip(&session_configs) {
-            if already_imported(all_instances, &s.session_id) {
-                continue;
+    let plan_id = plan
+        .plan_id
+        .context("Daemon did not return an applicable import plan")?;
+    let outcome = daemon
+        .apply_session_import(&ApplyMaintenancePlanBody { plan_id }, &info.epoch)
+        .await
+        .map_err(|error| {
+            if matches!(&error, DaemonClientError::Status { code: Some(ApiErrorCode::StaleTarget), .. }) {
+                anyhow::anyhow!("Nothing was imported. This preview is no longer valid. Rerun the original import command with the same profile and arguments.")
+            } else {
+                super::maintenance_apply_error(error)
             }
-            if crate::git::GitWorktree::is_within_purging(std::path::Path::new(&s.cwd)) {
-                eprintln!("Skipping {}: its project path is being purged", s.cwd);
-                continue;
-            }
-            let inst = build_import_instance(s, structured, &group, session_config);
-            ids.push(inst.id.clone());
-            all_instances.push(inst.clone());
-            if !inst.group_path.is_empty() {
-                let mut tree = GroupTree::new_with_groups(all_instances, groups);
-                tree.create_group(&inst.group_path);
-                *groups = tree.get_all_groups();
-            }
-        }
-        Ok(ids)
-    })?;
-
-    crate::tips::record_session_creations(created_ids.len());
-    println!("✓ Imported {} session(s).", created_ids.len());
-
-    if structured {
+        })?;
+    for path in outcome.skipped_paths {
+        eprintln!(
+            "Skipping {}: its project path is missing or being purged",
+            terminal_text(&path)
+        );
+    }
+    println!("✓ Imported {} session(s).", outcome.created_ids.len());
+    if outcome.reconciliation_required {
+        use std::io::Write;
+        println!("Imported Session IDs: {}", outcome.created_ids.join(", "));
+        std::io::stdout().flush()?;
+        bail!("The Sessions were saved, but the Daemon could not publish the updated state. Restore Daemon health and inspect these IDs before retrying or starting them.");
+    }
+    if args.structured {
         if args.launch {
             println!("Note: --launch is ignored for structured imports.");
         }
@@ -1079,45 +1014,50 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
             "Structured sessions replay their transcript on the next `aoe serve` \
              (auto-spawned within ~2s while serve is running)."
         );
-        return Ok(());
-    }
-
-    if args.launch {
-        launch_imported(profile, &created_ids)?;
-    } else if !created_ids.is_empty() {
-        println!("Start them with `aoe session start <id>` (or launch on import with --launch).");
-    }
-    Ok(())
-}
-
-fn launch_imported(profile: &str, ids: &[String]) -> Result<()> {
-    let storage = Storage::open_unwatched(profile)?;
-    let file_watch = crate::file_watch::FileWatchService::noop();
-    for id in ids {
-        let (instances, _groups) = storage.load_with_groups()?;
-        let Some(inst) = instances.iter().find(|i| &i.id == id) else {
-            continue;
-        };
-        let mut working = inst.clone();
-        working.source_profile = profile.to_string();
-        if let Err(e) = working.start_with_size(crate::terminal::get_size()) {
-            eprintln!("Warning: failed to start {}: {e}", working.title);
-            continue;
-        }
-        crate::session::sync::capture_launched_session_id_blocking(
-            &mut working,
-            &file_watch,
-            crate::session::sync::CLI_SESSION_ID_CAPTURE_TIMEOUT,
-            true,
-        );
-        let wid = working.id.clone();
-        storage.update(|instances, _groups| {
-            if let Some(stored) = instances.iter_mut().find(|i| i.id == wid) {
-                stored.merge_post_start(&working);
+    } else if args.launch && !outcome.created_ids.is_empty() {
+        use std::io::Write;
+        println!("Imported Session IDs: {}", outcome.created_ids.join(", "));
+        std::io::stdout().flush()?;
+        let mut selection = outcome.launch_selection.context(
+            "Sessions were imported, but no launch selection was returned. Start them on the same Daemon.",
+        )?;
+        let targets = std::mem::take(&mut selection.targets);
+        for target in targets {
+            selection.targets.push(target);
+            let launch = daemon
+                .launch_session_import(&selection, &info.epoch)
+                .await
+                .map_err(super::maintenance_apply_error)
+                .with_context(|| format!(
+                    "Sessions were imported. Inspect Session {} on the same Daemon before retrying; later starts were not requested.",
+                    terminal_text(&selection.targets[0].0)
+                ))?
+                .outcome;
+            anyhow::ensure!(
+                launch.id == selection.targets[0].0,
+                "Start unconfirmed for {}; inspect this Session on the same Daemon before retrying. Later starts were not requested.",
+                terminal_text(&selection.targets[0].0)
+            );
+            selection.targets.clear();
+            if launch.unconfirmed {
+                eprintln!(
+                    "Warning: start unconfirmed for {} ({}); inspect this Session on the same Daemon before retrying",
+                    terminal_text(&launch.title),
+                    terminal_text(&launch.id),
+                );
+            } else if let Some(failure) = launch.failure {
+                eprintln!(
+                    "Warning: failed to start {}: {}",
+                    terminal_text(&launch.title),
+                    terminal_text(&failure)
+                );
+            } else {
+                println!("✓ Started {}", terminal_text(&launch.title));
             }
-            Ok(())
-        })?;
-        println!("✓ Started {}", working.title);
+            std::io::stdout().flush()?;
+        }
+    } else if !outcome.created_ids.is_empty() {
+        println!("Start them with `aoe session start <id>` (or launch on import with --launch).");
     }
     Ok(())
 }
@@ -1260,7 +1200,14 @@ async fn snapshot_row<R>(
         info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.health == RuntimeHealth::Healthy,
         "Daemon runtime is not ready"
     );
-    let snapshot = daemon.runtime_snapshot(&info.epoch).await?;
+    select_snapshot_row(daemon.runtime_snapshot(&info.epoch).await?, profile, pick)
+}
+
+fn select_snapshot_row<R>(
+    snapshot: crate::daemon::RuntimeSnapshot,
+    profile: Option<&str>,
+    pick: impl FnOnce(&[SessionResponse]) -> Result<R>,
+) -> Result<(crate::daemon::RuntimeCursor, R)> {
     let contents = snapshot.contents;
     let mut sessions = contents.sessions;
     if let Some(profile) = profile {
@@ -1577,34 +1524,138 @@ fn restart_terminal_refusal(error: DaemonClientError, id: &str) -> anyhow::Error
     }
 }
 
-fn supervise_attach_capture(
-    inst: &mut Instance,
-    attach: impl FnOnce(&Instance) -> Result<()>,
-) -> Result<()> {
-    inst.maybe_start_poller();
-    let result = attach(inst);
-    inst.stop_and_flush_poller();
-    result
-}
-
 async fn attach_session(profile: &str, args: SessionIdArgs) -> Result<()> {
-    let storage = Storage::open_unwatched(profile)?;
-    let (instances, _) = storage.load_with_groups()?;
-
-    let inst = super::resolve_session(&args.identifier, &instances)?;
-    bail_if_acp(inst, "attach")?;
-    let tmux_session = crate::tmux::Session::new(&inst.id, &inst.title)?;
-
-    if !tmux_session.exists() {
-        bail!(
-            "Session is not running. Start it first with: aoe session start {}",
-            args.identifier
+    if let Some(url) = std::env::var_os("AOE_DAEMON_URL") {
+        anyhow::ensure!(
+            url.to_str().is_some_and(|url| url.trim().is_empty()),
+            "Terminal attach requires the local Daemon. Unset AOE_DAEMON_URL and try again."
         );
     }
+    let endpoint = super::daemon_start::require_local_read_daemon().await?;
+    anyhow::ensure!(
+        endpoint.unix_path().is_some(),
+        "Terminal attach requires the local Unix socket."
+    );
+    let daemon = crate::acp::client::HttpClient::new(endpoint)?
+        .daemon_client()
+        .await?;
+    let info = daemon.runtime_info().await.map_err(refusal)?;
+    anyhow::ensure!(
+        info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.cli_terminal_attach,
+        "The running Daemon does not support Terminal attach. Run `aoe serve --restart`, \
+         or restart its foreground process or service, then try again."
+    );
+    let query = crate::daemon::TerminalAttachQuery {
+        identifier: args.identifier,
+        profile: profile.to_owned(),
+    };
+    let target = admit_terminal_attach(&daemon, &query, &info.epoch)
+        .await
+        .map_err(|error| attach_refusal(error, &query.identifier))?;
+    anyhow::ensure!(
+        info.tmux_socket.as_deref() == Some(target.pane.server.socket.as_str()),
+        "The Daemon's tmux socket changed. Nothing was attached."
+    );
+    anyhow::ensure!(
+        profile.is_empty() || profile == target.profile,
+        "The selected session's profile changed. Nothing was attached."
+    );
+    verify_terminal_socket(info.tmux_socket.as_deref(), "attached")?;
+    crate::tmux::Session::attach_to_observed(&target).map_err(|error| {
+        if error.is::<crate::tmux::InputTargetChanged>() {
+            anyhow::anyhow!("The selected pane changed. Nothing was attached.")
+        } else {
+            error
+        }
+    })
+}
 
-    let mut working = inst.clone();
-    working.source_profile = profile.to_string();
-    supervise_attach_capture(&mut working, |_| tmux_session.attach())
+async fn admit_terminal_attach(
+    daemon: &crate::daemon::DaemonClient,
+    query: &crate::daemon::TerminalAttachQuery,
+    epoch: &str,
+) -> Result<crate::daemon::TerminalAttachTarget, DaemonClientError> {
+    use std::time::Duration;
+
+    let request = || daemon.terminal_attach_target(query, epoch);
+    let busy = match request().await {
+        Err(busy) if attach_selection_busy(&busy) => busy,
+        response => return response,
+    };
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            match request().await {
+                Err(error) if attach_selection_busy(&error) => continue,
+                response => break response,
+            }
+        }
+    })
+    .await
+    .unwrap_or(Err(busy))
+}
+
+fn attach_selection_busy(error: &DaemonClientError) -> bool {
+    matches!(
+        error,
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::AttachSelectionBusy),
+            ..
+        }
+    )
+}
+
+fn attach_refusal(error: DaemonClientError, identifier: &str) -> anyhow::Error {
+    use reqwest::StatusCode;
+
+    let DaemonClientError::Status {
+        status,
+        code,
+        body,
+        truncated,
+    } = error
+    else {
+        return refusal(error);
+    };
+    let message = match (code, status) {
+        (Some(ApiErrorCode::SessionNotFound) | None, StatusCode::NOT_FOUND) => {
+            return anyhow::anyhow!(
+                "Session not found: {}. Run `aoe list` to see your sessions.",
+                super::terminal_text(identifier)
+            );
+        }
+        (Some(ApiErrorCode::ProfileNotFound), _) =>
+            "That profile does not exist. Run `aoe profile list` to see your profiles.",
+        (Some(ApiErrorCode::RuntimeEpochMismatch), _) =>
+            "The Daemon changed before attach. Nothing was attached. Try again.",
+        (Some(ApiErrorCode::CityhallMode), _) =>
+            "This Daemon runs in CityHall mode. Nothing was attached.",
+        (Some(ApiErrorCode::ReadOnly), _) =>
+            "This Daemon is read-only. Nothing was attached.",
+        (Some(ApiErrorCode::AccessPolicyDenied), _) =>
+            "Terminal attach requires the local Daemon.",
+        (Some(ApiErrorCode::AttachSelectionBusy | ApiErrorCode::LifecycleLocked), _) =>
+            "The session is busy. Nothing was attached. Try again when the other operation finishes.",
+        (Some(ApiErrorCode::AmbiguousSession), _) =>
+            "More than one session matches. Specify its full ID.",
+        (Some(ApiErrorCode::StaleTarget), _) =>
+            "The selected session or pane changed. Nothing was attached. Try again.",
+        (Some(ApiErrorCode::SessionTrashed), _) =>
+            return anyhow::anyhow!(crate::session::StartBlocked::Trashed),
+        (Some(ApiErrorCode::SessionNotRunning | ApiErrorCode::SurfaceUnavailable | ApiErrorCode::LaunchIndeterminate), _) if !truncated => {
+            #[derive(serde::Deserialize)]
+            struct AttachRefusal {
+                message: String,
+            }
+            if let Ok(refusal) = serde_json::from_str::<AttachRefusal>(&body) {
+                return anyhow::anyhow!("{}", super::terminal_text(&refusal.message));
+            }
+            "The Daemon refused Terminal attach. Run `aoe list` to check the session."
+        }
+        _ =>
+            "The Daemon could not verify the session's pane. Nothing was attached. Check the Daemon logs before trying again.",
+    };
+    anyhow::anyhow!(message)
 }
 
 const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -2130,187 +2181,52 @@ async fn current_session(args: CurrentArgs) -> Result<()> {
 }
 
 async fn set_session_id(profile: &str, args: SetSessionIdArgs) -> Result<()> {
-    let new_intent = if args.session_id.trim().is_empty() {
-        crate::session::ResumeIntent::Cleared
-    } else {
-        let trimmed = args.session_id.trim().to_string();
-        if !crate::session::is_valid_session_id(&trimmed) {
-            bail!(
-                "Invalid session ID {:?}: must be 1-256 ASCII alphanumeric, dash, underscore, or dot characters",
-                trimmed
-            );
+    let (daemon, info) =
+        super::maintenance_client("CLI set-session-id", |info| info.cli_set_session_id).await?;
+    let snapshot = daemon.runtime_snapshot(&info.epoch).await?;
+    let contents = &snapshot.contents;
+    if contents.health != RuntimeHealth::Healthy {
+        use crate::daemon::ReloadFailureCode;
+        if info.local_owner && profile.is_empty() {
+            bail!("No resume target was written. Specify --profile to repair a known profile while the Daemon is degraded.");
         }
-        crate::session::ResumeIntent::Use(trimmed)
-    };
-
-    let storage = Storage::open_unwatched(profile)?;
-    let target_id = {
-        let instances = storage.load()?;
-        super::resolve_session(&args.identifier, &instances)?
-            .id
-            .clone()
-    };
-    let _handoff_driver = crate::session::try_acquire_terminal_handoff_driver(&target_id)?
-        .context("terminal handoff driver is active; retry after it finishes")?;
-    let lifecycle_lock = storage
-        .acquire_instance_lifecycle_lock(&target_id)
-        .context("failed to acquire instance resume-target lock")?;
-    let inst = storage
-        .load()?
-        .into_iter()
-        .find(|instance| instance.id == target_id)
-        .context("session no longer exists")?;
-    let pending_recovery = inst
-        .terminal_handoff
-        .as_ref()
-        .map(|intent| (intent.id, intent.stage));
-    if let Some((_, stage)) = pending_recovery {
         anyhow::ensure!(
-            matches!(
-                stage,
-                crate::session::TerminalHandoffStage::TerminalCommitOwed
-                    | crate::session::TerminalHandoffStage::TerminalLaunchOwed
-                    | crate::session::TerminalHandoffStage::ProjectionCleanupOwed
-            ),
-            "terminal handoff must finish original retirement before its native target can change"
+            info.local_owner
+                && contents.profiles.iter().any(|entry| entry.name == profile)
+                && matches!(&contents.health, RuntimeHealth::Degraded {
+                    code: ReloadFailureCode::ProfileData,
+                    profiles,
+                } if !profiles.is_empty() && !profiles.iter().any(|name| name == profile)),
+            "No resume target was written. Restore the Daemon's profile data and retry."
         );
-        let pending = inst.terminal_handoff.as_ref().expect("pending recovery");
-        anyhow::ensure!(
-            pending.final_event_seq.is_some(),
-            "original retirement completion has not been durably captured"
-        );
-        anyhow::ensure!(
-            pending.profile == storage.profile()
-                && pending.profile_identity == storage.bound_profile_identity()?
-                && pending.generation == inst.lifecycle_generation,
-            crate::session::LifecycleReservationError::Superseded
-        );
-        pending.ensure_original_stopped(&inst.id)?;
-        // The target launch may own newer units than the retired Native Original.
-        // Observe those exact obligations without stopping or adopting a new peer.
-        let target_scopes = crate::process::systemd::resolve_unknown_scopes(
-            &inst.id,
-            inst.terminal_scopes.as_deref(),
-        )
-        .context("terminal target scope ownership remains unresolved")?;
-        for scope in &target_scopes {
-            anyhow::ensure!(crate::process::systemd::scope_stopped(&inst.id, scope)?,
-                        "terminal target scope remains live; complete its explicit shutdown before selecting a target");
-        }
-        if let Some(launch) = pending.launch.as_ref() {
-            let socket = launch.receipt.as_ref().map(|receipt| receipt.server.socket.as_str())
-                    .or_else(|| launch.birth_inventory.as_ref().map(|inventory| inventory.socket()))
-                    .context("terminal handoff has neither a pane receipt nor a pre-launch inventory; no target was changed. Verify the original execution independently and recover the conversation in a separate session")?;
-            let complete = crate::tmux::utils::capture_pane_birth_inventory(
-                Some(socket),
-                &crate::tmux::TmuxCommandDeadline::new(),
-            )
-            .context("cannot prove terminal pane absence from its complete physical inventory")?;
-            if let Some(receipt) = launch.receipt.as_deref() {
-                if complete.receipt_present(receipt)? {
-                    let actual = inst.tmux_session()?;
-                    let probe = crate::session::Instance::ensure_terminal_handoff_pane_matches(
-                        actual.name(),
-                        crate::session::TerminalHandoffKey {
-                            id: pending.id,
-                            generation: pending.generation,
-                        },
-                        launch,
-                    )?;
-                    anyhow::ensure!(probe == crate::tmux::utils::PaneProbe::Dead,
-                            "terminal handoff pane is live; close it explicitly in tmux before selecting a target");
-                }
-            } else {
-                complete.ensure_only_preexisting_panes(
-                    launch
-                        .birth_inventory
-                        .as_ref()
-                        .context("missing pre-birth physical inventory")?,
-                )?;
-            }
-        } else {
-            anyhow::ensure!(
-                        stage == crate::session::TerminalHandoffStage::TerminalCommitOwed
-                            && !pending.launch_started,
-                        "terminal handoff has no pre-birth checkpoint; cannot prove an unknown birth absent"
-                    );
-        }
     }
-    let expected_handoff = serde_json::to_value(&inst.terminal_handoff)?;
-    let snapshot = inst;
-    let title = storage.update(|instances, _groups| {
-        super::patch_instance(instances, &target_id, |inst| {
-            anyhow::ensure!(
-                inst.created_at == snapshot.created_at
-                    && inst.lifecycle_generation == snapshot.lifecycle_generation
-                    && inst.title == snapshot.title
-                    && inst.terminal_scopes == snapshot.terminal_scopes
-                    && serde_json::to_value(&inst.terminal_handoff)? == expected_handoff,
-                crate::session::LifecycleReservationError::Superseded
-            );
-            inst.source_profile = storage.profile().to_string();
-            if inst.is_structured() && pending_recovery.is_none() {
-                anyhow::ensure!(args.store.is_some() && matches!((&new_intent, inst.acp_session_id.as_deref()), (crate::session::ResumeIntent::Use(sid), Some(acp_sid)) if sid == acp_sid),
-                    "ACP manages its own conversation; a native handoff assertion requires its current ID and an explicit --store");
-            }
-            let binding = match &new_intent {
-                crate::session::ResumeIntent::Use(sid) => Some(inst.asserted_resume_binding(sid, args.store.as_deref())?),
-                _ => None,
-            };
-            anyhow::ensure!(pending_recovery.is_some() || !inst.is_structured() || binding.as_ref().and_then(|binding| binding.execution.as_ref()).is_some_and(|execution| execution.agent == "claude"),
-                "ACP terminal handoff is supported only for an explicitly bound Claude conversation");
-            inst.resume_binding = binding;
-            inst.resume_intent = new_intent.clone();
-            inst.resume_probe_failed_sid = None;
-            if let Some((intent_id, stage)) = pending_recovery {
-                let context = match &new_intent {
-                    crate::session::ResumeIntent::Use(_) => {
-                        let native_store = inst.resume_binding.as_ref().and_then(|binding| binding.execution.clone())
-                            .context("pending handoff recovery requires a proven native store")?;
-                        crate::session::TerminalHandoffContext::Keep { native_store }
-                    }
-                    crate::session::ResumeIntent::Cleared => crate::session::TerminalHandoffContext::Discard,
-                    _ => unreachable!(),
-                };
-                let generation = inst.lifecycle_generation.checked_add(1)
-                    .ok_or(crate::session::LifecycleReservationError::GenerationOverflow)?;
-                let target = inst.conversation_state();
-                let source_acp_session_id = inst.acp_session_id.clone();
-                inst.lifecycle_generation = generation;
-                inst.lifecycle_reservation = None;
-                let pending = inst.terminal_handoff.as_mut().expect("validated handoff");
-                anyhow::ensure!(pending.id == intent_id,
-                    crate::session::LifecycleReservationError::Superseded);
-                pending.generation = generation;
-                pending.target_generation = generation;
-                pending.context = context;
-                pending.source_conversation = target.clone();
-                pending.source_acp_session_id = source_acp_session_id;
-                pending.set_terminal(Some(target));
-                pending.launch_started = false;
-                if stage == crate::session::TerminalHandoffStage::ProjectionCleanupOwed {
-                    pending.stage = crate::session::TerminalHandoffStage::TerminalLaunchOwed;
-                }
-                // Keep pending.launch as prior-attempt evidence, not proof of an unrecorded birth.
-            }
-            Ok(inst.title.clone())
-        })
-    })?;
-    drop(lifecycle_lock);
-
-    match &new_intent {
-        crate::session::ResumeIntent::Use(id) => {
-            println!("✓ Set resume target for '{}': {}", title, id);
-        }
-        crate::session::ResumeIntent::Cleared => {
-            println!(
-                "✓ Cleared resume intent for '{}' (next launches will be fresh)",
-                title
-            );
-        }
-        crate::session::ResumeIntent::Default | crate::session::ResumeIntent::Fork { .. } => {
-            unreachable!()
-        }
+    let (_, row) = select_snapshot_row(
+        snapshot,
+        Some(profile),
+        pick_by_identifier(&args.identifier),
+    )?;
+    let body = crate::daemon::SetSessionIdBody {
+        expected_profile: row.profile,
+        expected_title: row.title,
+        expected_created_at: row.created_at,
+        expected_generation: row.lifecycle_generation,
+        expected_view: row.view,
+        session_id: args.session_id.trim().into(),
+        store: args.store,
+    };
+    daemon
+        .set_session_id(&row.id, &body, &info.epoch)
+        .await
+        .map_err(super::maintenance_apply_error)?;
+    let title = super::terminal_text(&body.expected_title);
+    if body.session_id.is_empty() {
+        println!("✓ Cleared resume intent for '{title}' (next launches will be fresh)");
+    } else {
+        println!(
+            "✓ Set resume target for '{}': {}",
+            title,
+            super::terminal_text(&body.session_id)
+        );
     }
     Ok(())
 }
@@ -2604,475 +2520,6 @@ fn unknown_set_base_outcome(error: anyhow::Error) -> anyhow::Error {
 }
 
 #[cfg(test)]
-mod restart_args_tests {
-    use super::supervise_attach_capture;
-
-    #[test]
-    #[serial_test::serial]
-    fn attach_supervision_starts_before_attach_and_flushes_every_return() {
-        let (_guard, _base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
-        let home = tempfile::tempdir().unwrap();
-        let _home_guard = crate::session::test_support::isolate_app_dir_at(home.path());
-        let profile = "attach-capture-supervision";
-        let mut inst = crate::session::Instance::new("attach", "/tmp/attach");
-        inst.source_profile = profile.to_string();
-        inst.tool = "pi".to_string();
-        inst.agent_session_id = Some("d38740e4-bd1f-43d7-8727-485652e4678e".to_string());
-        inst.mark_pi_extension_launched_for_test();
-        let storage = crate::session::Storage::new_unwatched(profile).unwrap();
-        storage
-            .update(|instances, _| {
-                *instances = vec![inst.clone()];
-                Ok(())
-            })
-            .unwrap();
-
-        let first = "01a053b6-c470-78de-9d8f-bc00ef05332a";
-        supervise_attach_capture(&mut inst, |live| {
-            assert!(
-                live.capture_poller.is_running(),
-                "capture must be supervised before the blocking attach call"
-            );
-            crate::session::publish_host_pi_transcript(&live.id, first, home.path());
-            Ok(())
-        })
-        .unwrap();
-        assert!(inst.capture_poller.handle().is_none());
-        assert_eq!(
-            storage.load().unwrap()[0].agent_session_id.as_deref(),
-            Some(first)
-        );
-
-        let second = "01a053b6-c470-78de-9d8f-bc00ef05332b";
-        let result = supervise_attach_capture(&mut inst, |live| {
-            crate::session::publish_host_pi_transcript(&live.id, second, home.path());
-            Err(anyhow::anyhow!("fake attach failure"))
-        });
-
-        assert_eq!(result.unwrap_err().to_string(), "fake attach failure");
-        assert!(
-            inst.capture_poller.handle().is_none(),
-            "an immediate nested attach return must not orphan its poller"
-        );
-        assert_eq!(
-            storage.load().unwrap()[0].agent_session_id.as_deref(),
-            Some(second),
-            "the final /new identity must be durable even when attach returns an error"
-        );
-    }
-}
-
-#[cfg(test)]
-mod session_mutation_tests {
-    use super::{set_session_id, SetSessionIdArgs};
-    use crate::session::{Instance, ResumeIntent, Storage};
-    use serial_test::serial;
-    use tempfile::tempdir;
-
-    const SID_A: &str = "11111111-1111-1111-1111-111111111111";
-    const SID_B: &str = "22222222-2222-2222-2222-222222222222";
-
-    fn seed(profile: &str, inst: Instance) -> (Storage, String) {
-        let storage = Storage::new_unwatched(profile).unwrap();
-        let id = inst.id.clone();
-        storage
-            .update(|rows, groups| {
-                *rows = vec![inst.clone()];
-                *groups =
-                    crate::session::GroupTree::new_with_groups(std::slice::from_ref(&inst), &[])
-                        .get_all_groups();
-                Ok(())
-            })
-            .unwrap();
-        (storage, id)
-    }
-
-    fn stored(storage: &Storage, id: &str) -> Instance {
-        storage
-            .load()
-            .unwrap()
-            .into_iter()
-            .find(|row| row.id == id)
-            .unwrap()
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn set_session_id_replaces_intent_and_clears_the_resume_probe_marker() {
-        let temp = tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let _claude = crate::session::test_support::install_login_shell_path_command(
-            temp.path(),
-            "claude",
-            "#!/bin/sh\nexit 0\n",
-        );
-
-        let mut inst = Instance::new(
-            "marked_session",
-            &crate::session::test_support::project_dir(temp.path()),
-        );
-        inst.agent_session_id = Some(SID_A.to_string());
-        inst.resume_probe_failed_sid = Some(SID_A.to_string());
-        let (storage, id) = seed("set-sid-clear-marker", inst);
-
-        set_session_id(
-            "set-sid-clear-marker",
-            SetSessionIdArgs {
-                identifier: id.clone(),
-                session_id: SID_B.to_string(),
-                store: None,
-            },
-        )
-        .await
-        .unwrap();
-
-        let row = stored(&storage, &id);
-        assert_eq!(row.resume_intent, ResumeIntent::Use(SID_B.to_string()));
-        assert_eq!(row.resume_probe_failed_sid, None);
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn set_session_id_repairs_a_retired_handoff_before_birth() {
-        use crate::session::{
-            TerminalHandoffContext, TerminalHandoffIntent, TerminalHandoffOutcome,
-            TerminalHandoffStage,
-        };
-
-        let temp = tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let profile = "repair-unborn-handoff";
-        let mut row = Instance::new("handoff", temp.path().to_str().unwrap());
-        row.view = crate::session::View::Structured;
-        row.source_profile = profile.into();
-        row.lifecycle_generation = 1;
-        row.terminal_scopes = Some(Vec::new());
-        let (_, id) = seed(profile, row.clone());
-        let storage = Storage::open_unwatched(profile).unwrap();
-        let intent_id = uuid::Uuid::new_v4();
-        row.terminal_handoff = Some(Box::new(TerminalHandoffIntent {
-            id: intent_id,
-            profile: profile.into(),
-            profile_identity: storage.bound_profile_identity().unwrap(),
-            generation: 1,
-            target_generation: 1,
-            stage: TerminalHandoffStage::TerminalCommitOwed,
-            context: TerminalHandoffContext::Discard,
-            source_acp_session_id: None,
-            source_event_seq: 0,
-            final_event_seq: Some(0),
-            source_conversation: row.conversation_state(),
-            runner: crate::session::purge_owners::RunnerCapture::Uncaptured {
-                scopes: Vec::new(),
-                producer_epoch: None,
-                producer_id: None,
-                prime: crate::acp::runner_lifecycle::PrimeOwnership::NotPrime,
-            },
-            unborn_fence: None,
-            terminal: None,
-            outcome: TerminalHandoffOutcome::Fresh,
-            launch_required: true,
-            launch_started: false,
-            launch: None,
-            selector_ended: false,
-        }));
-        storage
-            .update(|rows, _| {
-                rows[0].terminal_handoff = row.terminal_handoff.take();
-                Ok(())
-            })
-            .unwrap();
-        let args = || SetSessionIdArgs {
-            identifier: id.clone(),
-            session_id: String::new(),
-            store: None,
-        };
-        set_session_id(profile, args()).await.unwrap();
-        let repaired = stored(&storage, &id);
-        let handoff = repaired.terminal_handoff.unwrap();
-        assert_eq!(handoff.id, intent_id);
-        assert_eq!(handoff.generation, 2);
-        assert_eq!(handoff.terminal.unwrap().intent, ResumeIntent::Cleared);
-        storage
-            .update(|rows, _| {
-                rows[0].terminal_handoff.as_mut().unwrap().launch_started = true;
-                Ok(())
-            })
-            .unwrap();
-        assert!(set_session_id(profile, args()).await.is_err());
-        assert_eq!(stored(&storage, &id).lifecycle_generation, 2);
-        for stage in [
-            TerminalHandoffStage::TerminalLaunchOwed,
-            TerminalHandoffStage::ProjectionCleanupOwed,
-        ] {
-            storage
-                .update(|rows, _| {
-                    let row = &mut rows[0];
-                    let conversation = serde_json::to_value(row.conversation_state())?;
-                    row.view = crate::session::View::Terminal;
-                    let handoff = row.terminal_handoff.as_mut().unwrap();
-                    handoff.stage = stage;
-                    handoff.launch = Some(serde_json::from_value(serde_json::json!({
-                        "generation": handoff.generation,
-                        "prior": conversation,
-                        "launched": conversation,
-                        "capture_started_at": null,
-                        "omp_capture_metadata": null,
-                        "confirm_desired_conversation": false,
-                    }))?);
-                    Ok(())
-                })
-                .unwrap();
-            let before = std::fs::read(storage.sessions_path()).unwrap();
-            let error = set_session_id(profile, args()).await.unwrap_err();
-            assert!(error
-                .to_string()
-                .contains("neither a pane receipt nor a pre-launch inventory"));
-            assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
-        }
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn set_session_id_clears_sandboxed_transcript_targets_without_rebinding() {
-        let temp = tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let transcript = temp.path().join("original.jsonl");
-        std::fs::write(&transcript, "saved conversation\n").unwrap();
-
-        for tool in ["pi", "omp"] {
-            let mut inst = Instance::new("sandboxed target", temp.path().to_str().unwrap());
-            inst.tool = tool.into();
-            inst.sandbox_info = Some(
-                serde_json::from_value(serde_json::json!({
-                    "enabled": true,
-                    "image": "fixture",
-                    "container_name": format!("clear-{tool}")
-                }))
-                .unwrap(),
-            );
-            let mut observed = crate::session::ConversationBinding::unknown(SID_A);
-            observed.transcript_path = Some(transcript.clone());
-            inst.agent_session_id = Some(SID_A.into());
-            inst.agent_session_binding = Some(observed.clone());
-            inst.resume_intent = ResumeIntent::Use(SID_B.into());
-            inst.resume_binding = Some(crate::session::ConversationBinding::unknown(SID_B));
-            inst.resume_probe_failed_sid = Some(SID_A.into());
-            let profile = format!("clear-sandbox-{tool}");
-            let (storage, id) = seed(&profile, inst);
-
-            set_session_id(
-                &profile,
-                SetSessionIdArgs {
-                    identifier: id.clone(),
-                    session_id: String::new(),
-                    store: None,
-                },
-            )
-            .await
-            .unwrap();
-
-            let row = stored(&storage, &id);
-            assert_eq!(row.resume_intent, ResumeIntent::Cleared);
-            assert!(row.resume_binding.is_none());
-            assert!(row.resume_probe_failed_sid.is_none());
-            assert_eq!(row.agent_session_id.as_deref(), Some(SID_A));
-            assert_eq!(row.agent_session_binding, Some(observed));
-            assert_eq!(
-                std::fs::read_to_string(&transcript).unwrap(),
-                "saved conversation\n"
-            );
-        }
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn set_session_id_rejects_structured_view_session() {
-        let temp = tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-
-        let mut inst = Instance::new("acp_session", "/tmp/x");
-        inst.view = crate::session::View::Structured;
-        let (storage, id) = seed("acp-reject", inst);
-
-        let _err = set_session_id(
-            "acp-reject",
-            SetSessionIdArgs {
-                identifier: id.clone(),
-                session_id: SID_A.to_string(),
-                store: None,
-            },
-        )
-        .await
-        .expect_err("set-session-id must reject structured view-mode sessions");
-
-        let row = stored(&storage, &id);
-        assert_eq!(
-            row.resume_intent,
-            ResumeIntent::Default,
-            "rejected call must not mutate intent"
-        );
-        assert_eq!(
-            row.agent_session_id, None,
-            "rejected call must not mutate sid"
-        );
-    }
-}
-
-#[cfg(test)]
-mod import_tests {
-    use super::*;
-    use crate::session::claude_import::ClaudeSessionSummary;
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn import_counts_only_new_committed_sessions_across_profiles() {
-        let home = crate::session::test_support::isolate_app_dir();
-        let store = home.path().join(".claude/projects/import-count");
-        std::fs::create_dir_all(&store).unwrap();
-        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        for id in ["import-one", "import-two"] {
-            let row = serde_json::json!({
-                "cwd": home.path(), "type": "user", "message": {"content": id}
-            });
-            std::fs::write(store.join(format!("{id}.jsonl")), row.to_string()).unwrap();
-        }
-        let count = || {
-            crate::session::config::AppStateConfig::load()
-                .unwrap()
-                .sessions_created
-        };
-        for (profile, dry_run, expected) in [
-            ("test", true, 0),
-            ("test", false, 2),
-            ("test", false, 2),
-            ("other", false, 4),
-        ] {
-            Storage::new_unwatched(profile).unwrap();
-            import_sessions(
-                profile,
-                ImportArgs {
-                    paths: vec![],
-                    all: true,
-                    structured: false,
-                    group: None,
-                    launch: false,
-                    dry_run,
-                    yes: true,
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(count(), expected);
-        }
-        Storage::open_unwatched("test")
-            .unwrap()
-            .update(|rows, _| {
-                rows.clear();
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            count(),
-            4,
-            "deleting sessions does not lower the lifetime count"
-        );
-    }
-
-    fn summary(id: &str, cwd: &str, title: Option<&str>) -> ClaudeSessionSummary {
-        ClaudeSessionSummary {
-            session_id: id.to_string(),
-            config_dir: std::path::PathBuf::from("/claude-import-store"),
-            cwd: cwd.to_string(),
-            title: title.map(str::to_string),
-            last_modified_ms: 0,
-            cwd_exists: true,
-        }
-    }
-
-    #[test]
-    fn build_import_instance_pins_the_replay_target_for_each_view() {
-        let defaults = crate::session::config::SessionConfig::default();
-        let terminal = build_import_instance(
-            &summary("abc123-def456", "/home/me/proj", Some("Fix bug")),
-            false,
-            "",
-            &defaults,
-        );
-        assert_eq!(terminal.tool, "claude");
-        assert_eq!(terminal.project_path, "/home/me/proj");
-        assert_eq!(terminal.title, "Fix bug");
-        assert!(terminal.extra_args.is_empty() && terminal.command.is_empty());
-        assert!(!terminal.yolo_mode);
-        assert_eq!(
-            terminal.resume_intent,
-            ResumeIntent::Use("abc123-def456".to_string())
-        );
-
-        let untitled = build_import_instance(
-            &summary("abcdef12-3456-7890", "/home/me/proj", None),
-            false,
-            "team/imports",
-            &defaults,
-        );
-        assert_eq!(untitled.title, "Claude import abcdef12");
-        assert_eq!(untitled.group_path, "team/imports");
-
-        let structured = build_import_instance(
-            &summary("sid-1", "/home/me/proj", Some("x")),
-            true,
-            "",
-            &defaults,
-        );
-        assert!(structured.is_structured());
-        assert_eq!(structured.acp_session_id.as_deref(), Some("sid-1"));
-        assert_eq!(structured.import_pending, Some(true));
-        assert_eq!(structured.resume_intent, ResumeIntent::Default);
-
-        let mut configured = crate::session::config::SessionConfig::default();
-        configured
-            .agent_extra_args
-            .insert("claude".into(), "--remote-control".into());
-        configured
-            .agent_command_override
-            .insert("claude".into(), "claude-wrapper".into());
-        configured.yolo_mode_default = true;
-        for view_structured in [false, true] {
-            let inst = build_import_instance(
-                &summary("sid-2", "/home/me/proj", None),
-                view_structured,
-                "",
-                &configured,
-            );
-            assert_eq!(inst.extra_args, "--remote-control", "{view_structured}");
-            assert_eq!(inst.command, "claude-wrapper", "{view_structured}");
-            assert!(inst.yolo_mode, "{view_structured}");
-        }
-    }
-
-    #[test]
-    fn already_imported_matches_every_spelling_of_a_claim() {
-        let mut by_resume = Instance::new("a", "/p");
-        by_resume.resume_intent = ResumeIntent::Use("id-1".to_string());
-        let mut by_observed = Instance::new("b", "/p");
-        by_observed.agent_session_id = Some("id-2".to_string());
-        let mut by_structured = Instance::new("c", "/p");
-        by_structured.acp_session_id = Some("id-3".to_string());
-        let fresh = Instance::new("d", "/p");
-        let instances = vec![by_resume, by_observed, by_structured, fresh];
-
-        for (id, claimed) in [
-            ("id-1", true),
-            ("id-2", true),
-            ("id-3", true),
-            ("id-4", false),
-        ] {
-            assert_eq!(already_imported(&instances, id), claimed, "{id}");
-        }
-    }
-}
-
-#[cfg(test)]
 mod dead_pane_tests {
     use super::captured_status;
     use crate::session::{Instance, Status};
@@ -3235,7 +2682,7 @@ mod wait_decision_tests {
 
 #[cfg(test)]
 mod daemon_route_tests {
-    use super::{pick_trashed, row_from_snapshot};
+    use super::{admit_terminal_attach, pick_trashed, row_from_snapshot};
     use crate::daemon::{SessionResponse, RUNTIME_PROTOCOL_VERSION};
     use axum::{routing::get, Json, Router};
 
@@ -3252,6 +2699,66 @@ mod daemon_route_tests {
         assert_eq!(pick_trashed(&rows, "same").unwrap().id, "gone1");
         let error = pick_trashed(&rows, "live1").unwrap_err();
         assert_eq!(error.to_string(), "No trashed session matching 'live1'");
+    }
+
+    #[tokio::test]
+    async fn attach_only_retries_contention_before_selection() {
+        use crate::daemon::{
+            ApiErrorCode, DaemonClient, DaemonClientError, TerminalAttachQuery,
+            RUNTIME_EPOCH_HEADER,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let requests = attempts.clone();
+        let app = Router::new().route(
+            "/api/sessions/terminal-attach",
+            get(move |headers: axum::http::HeaderMap| {
+                let count = requests.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    assert_eq!(headers[RUNTIME_EPOCH_HEADER], "original");
+                    let code = match count {
+                        0 => ApiErrorCode::AttachSelectionBusy,
+                        1 => ApiErrorCode::RuntimeEpochMismatch,
+                        2 => ApiErrorCode::LifecycleLocked,
+                        _ => panic!("a selected Session must never be looked up again"),
+                    };
+                    (code.status(), code.header(), ())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            DaemonClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let query = TerminalAttachQuery {
+            identifier: "title".into(),
+            profile: "test".into(),
+        };
+        let result = admit_terminal_attach(&client, &query, "original").await;
+        assert!(matches!(
+            result,
+            Err(DaemonClientError::Status {
+                code: Some(ApiErrorCode::RuntimeEpochMismatch),
+                ..
+            })
+        ));
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+
+        let result = admit_terminal_attach(&client, &query, "original").await;
+        assert!(matches!(
+            result,
+            Err(DaemonClientError::Status {
+                code: Some(ApiErrorCode::LifecycleLocked),
+                ..
+            })
+        ));
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+        server.abort();
     }
 
     #[tokio::test]

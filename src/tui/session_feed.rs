@@ -768,6 +768,15 @@ async fn run_namespace(
                     outcome: O::Committed,
                 })
         }
+        N::ArchiveUnused(body) => {
+            client
+                .archive_unused(&body, epoch)
+                .await
+                .map(|r| MutationReceipt {
+                    cursor: r.cursor,
+                    outcome: O::ArchivedUnused(r.outcome),
+                })
+        }
     }
 }
 
@@ -2188,8 +2197,8 @@ impl SessionFeed {
         Ok(NativePreparation { lease, result })
     }
 
-    /// Start the program of a row above the sessions, or find the running one. It belongs to no
-    /// session, so it doesn't wait in a session's queue.
+    /// Start the program of a plugin page or the home terminal, or find the running one. It
+    /// belongs to no session, so it doesn't wait in a session's queue.
     pub(crate) fn open_plugin_page(
         &self,
         page: TerminalPage,
