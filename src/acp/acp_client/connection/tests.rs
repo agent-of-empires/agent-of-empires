@@ -2080,14 +2080,19 @@ async fn a_running_background_job_holds_later_turns_until_it_ends() {
     let chunk = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-job","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"waiting"}}}}"#;
     let usage = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-job","update":{"sessionUpdate":"usage_update","used":1,"size":2}}}"#;
     async fn stopped(events: &mut mpsc::Receiver<Event>) {
-        while !matches!(events.recv().await, Some(Event::Stopped { .. })) {}
+        while !matches!(
+            events.recv().await.expect("connection must stay open"),
+            Event::Stopped { .. }
+        ) {}
     }
     let prompt = || {
         let text = ContentBlock::Text(TextContent::new("hi"));
         ClientCmd::Prompt(PromptInput::from(vec![text]))
     };
     // A local command also ends its turn with `end_turn`; only a run's end reports usage.
-    for (first_turn_usage, holds) in [(None, true), (Some(usage), false)] {
+    for (first_turn_usage, idle_minutes, holds) in
+        [(None, 0, true), (Some(usage), 0, false), (None, 31, false)]
+    {
         let running = job("running");
         let prompts = AtomicBool::new(false);
         let (ready, mut fake) = spawn_fake_connection_for(
@@ -2118,15 +2123,38 @@ async fn a_running_background_job_holds_later_turns_until_it_ends() {
         ready.expect("handshake ok");
         fake.cmd_tx.send(prompt()).await.unwrap();
         stopped(&mut fake.event_rx).await;
+        if idle_minutes > 0 {
+            tokio::time::sleep(Duration::from_secs(idle_minutes * 60)).await;
+        }
         fake.cmd_tx.send(prompt()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match fake
+                    .event_rx
+                    .recv()
+                    .await
+                    .expect("connection must stay open")
+                {
+                    Event::AgentMessageChunk { text, .. } if text == "waiting" => break,
+                    Event::Stopped { reason, .. } => panic!("second turn stopped early: {reason}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("second turn shows progress");
 
         let wait = Duration::from_secs(20 * 60);
         let early = tokio::time::timeout(wait, stopped(&mut fake.event_rx)).await;
-        assert_eq!(early.is_err(), holds, "usage: {first_turn_usage:?}");
+        assert_eq!(
+            early.is_err(),
+            holds,
+            "usage: {first_turn_usage:?}; idle: {idle_minutes}m"
+        );
         if holds {
             write_line(&fake.agent_write, &job("completed")).await;
             // Well under the floor, so only the job's end can stop the turn in time.
-            tokio::time::timeout(Duration::from_secs(10 * 60), stopped(&mut fake.event_rx))
+            tokio::time::timeout(Duration::from_secs(8 * 60), stopped(&mut fake.event_rx))
                 .await
                 .expect("the finished job no longer holds the turn");
         }

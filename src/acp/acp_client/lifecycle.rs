@@ -6,13 +6,15 @@ use crate::acp::state::Event;
 use agent_client_protocol::v1::schema::{
     CompactionStatus, ContentBlock, SessionUpdate, ToolCallContent, ToolCallStatus,
 };
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tracing::trace;
 
 use super::raw_input::wakeup_event_from_raw;
 use super::update_events::{is_compact_completion, is_compact_failure, is_compact_start};
+use super::watchdog::OFF_PROTOCOL_WORK_GRACE_FLOOR;
 
 #[derive(Debug, Clone)]
 pub(crate) enum LifecycleSignal {
@@ -337,7 +339,7 @@ pub(super) fn detect_off_protocol_work_completed(
 /// without announcing it again. Keyed by tool call, since a call that spawns several jobs
 /// reports one state under a changing `jobId`.
 #[derive(Debug, Default)]
-pub(super) struct BackgroundJobs(Mutex<HashSet<String>>);
+pub(super) struct BackgroundJobs(Mutex<HashMap<String, Instant>>);
 
 impl BackgroundJobs {
     pub(super) fn observe(&self, update: &SessionUpdate) {
@@ -356,7 +358,12 @@ impl BackgroundJobs {
                 };
                 let mut jobs = self.0.lock().expect("background jobs mutex poisoned");
                 if state == "running" {
-                    jobs.insert(u.tool_call_id.0.to_string());
+                    let deadline = Instant::now() + OFF_PROTOCOL_WORK_GRACE_FLOOR;
+                    if let Some(expires_at) = jobs.get_mut(&*u.tool_call_id.0) {
+                        *expires_at = deadline;
+                    } else {
+                        jobs.insert(u.tool_call_id.0.to_string(), deadline);
+                    }
                 } else {
                     jobs.remove(&*u.tool_call_id.0);
                 }
@@ -366,11 +373,11 @@ impl BackgroundJobs {
     }
 
     pub(super) fn running(&self) -> bool {
-        !self
-            .0
-            .lock()
-            .expect("background jobs mutex poisoned")
-            .is_empty()
+        let mut jobs = self.0.lock().expect("background jobs mutex poisoned");
+        let now = Instant::now();
+        // A job can finish with no update between prompts; a new turn must not renew it.
+        jobs.retain(|_, expires_at| now < *expires_at);
+        !jobs.is_empty()
     }
 
     pub(super) fn clear(&self) {
