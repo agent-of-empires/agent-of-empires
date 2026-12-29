@@ -351,6 +351,10 @@ fn autostart_with_remote_in_config_requires_a_passphrase() {
     );
 }
 
+/// systemd escapes a `-` in an instance name.
+#[cfg(target_os = "linux")]
+const UNIT: &str = r"aoe@my\x2dapp.service";
+
 /// A home whose Daemon runs under a stand-in for systemd: this process, and a `systemctl`
 /// that knows the service while `unit-loaded` exists.
 #[cfg(target_os = "linux")]
@@ -372,7 +376,7 @@ impl Supervised {
         fs::write(&loaded, "").unwrap();
         let script = format!(
             "#!/bin/sh\ncase \"$*\" in\n*MainPID*) cat \"$HOME/unit-state\"; exit ;;\n\
-             *' stop '*) echo \"$*\" > \"$HOME/unit-stopped\"\n\
+             *' stop '*) printf '%s\\n' \"$*\" > \"$HOME/unit-stopped\"\n\
              [ ! -e \"$HOME/stop-hangs\" ] || exec sleep 60; exit ;;\nesac\n\
              [ -e '{}' ] && echo loaded || echo not-found\n",
             loaded.display()
@@ -433,7 +437,7 @@ impl Supervised {
         let mut record: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         record["manager"] = "SystemdUser".into();
-        record["name"] = "aoe.service".into();
+        record["name"] = UNIT.into();
         fs::write(path, record.to_string()).unwrap();
     }
 
@@ -489,7 +493,7 @@ async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
     for args in commands {
         let advice = service.h.run_cli_err(args);
         assert!(
-            advice.contains("`systemctl --user start aoe.service`"),
+            advice.contains(&format!("`systemctl --user start '{UNIT}'`")),
             "{args:?}: {advice}"
         );
         assert!(!advice.contains("aoe serve`"), "{args:?}: {advice}");
@@ -501,7 +505,8 @@ async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
     for args in commands {
         let advice = service.h.run_cli_err(args);
         assert!(
-            advice.contains("aoe.service is not loaded") && advice.contains("run `aoe serve` once"),
+            advice.contains(&format!("{UNIT} is not loaded"))
+                && advice.contains("run `aoe serve` once"),
             "{args:?}: {advice}"
         );
     }
@@ -568,7 +573,7 @@ async fn a_signal_or_stop_ends_a_daemon_that_is_still_starting() {
             let stopped = fs::read_to_string(home.join("unit-stopped")).unwrap();
             assert_eq!(
                 stopped.trim(),
-                "--user --no-ask-password --no-block stop aoe.service"
+                format!("--user --no-ask-password --no-block stop -- {UNIT}")
             );
         } else {
             terminate(&daemon);

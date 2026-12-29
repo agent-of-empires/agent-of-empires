@@ -222,12 +222,14 @@ impl Service {
     }
 }
 
-/// Whether the name can go into a command that a user or an agent runs.
-pub fn is_plain_service_name(name: &str) -> bool {
-    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+/// Whether the name has only the characters that systemd allows in a unit name, which include the
+/// backslash of an escape such as `\x2d`. Quote it in a command that a user or an agent runs.
+pub fn is_service_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('@')
         && name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._-@:".contains(c))
+            .all(|c| c.is_ascii_alphanumeric() || "._-@:\\".contains(c))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3846,12 +3848,12 @@ mod tests {
     }
 
     #[test]
-    fn a_service_name_that_a_shell_would_read_is_not_used() {
-        for name in ["com.example.aoe", "aoe@1.service"] {
-            assert!(is_plain_service_name(name), "{name}");
+    fn only_the_characters_of_a_unit_name_are_a_service_name() {
+        for name in ["com.example.aoe", r"aoe@my\x2dapp.service", "-aoe.service"] {
+            assert!(is_service_name(name), "{name}");
         }
-        for name in ["", "--user", "a b", "a;reboot", "$(id)", "a`b`"] {
-            assert!(!is_plain_service_name(name), "{name}");
+        for name in ["", "@a.service", "a b", "a;reboot", "$(id)", "a`b`"] {
+            assert!(!is_service_name(name), "{name}");
         }
     }
 

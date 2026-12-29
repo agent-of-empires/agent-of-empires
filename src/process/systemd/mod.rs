@@ -205,7 +205,9 @@ pub(crate) fn unit_from_cgroup(contents: &str) -> Option<String> {
             .iter()
             .any(|s| c.ends_with(s))
     })?;
-    unit.ends_with(".service").then(|| unit.to_string())
+    // systemd puts one `_` before a name that the kernel could take for its own file.
+    let name = unit.strip_prefix('_').unwrap_or(unit);
+    unit.ends_with(".service").then(|| name.to_string())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1257,6 +1259,11 @@ esac
         assert_eq!(part_of(false, true, read_never), None);
         assert_eq!(part_of(true, true, read_never), None);
         assert_eq!(part_of(true, false, svc).as_deref(), Some("aoe.service"));
+        let escaped = || Some("0::/system.slice/_memory.my\\x2dapp.service\n".to_string());
+        assert_eq!(
+            part_of(true, false, escaped).as_deref(),
+            Some(r"memory.my\x2dapp.service")
+        );
         let scope = || Some("0::/user.slice/user-1000.slice/session-2.scope\n".to_string());
         assert_eq!(part_of(true, false, scope), None);
     }

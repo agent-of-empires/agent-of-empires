@@ -51,7 +51,7 @@ pub(super) fn stop_unready_service(service: &super::Service, pid: u32) -> bool {
         return false;
     };
     let mut query = systemctl(service.manager);
-    query.args(["show", "-p", "MainPID", "-p", "ActiveState", unit]);
+    query.args(["show", "-p", "MainPID", "-p", "ActiveState", "--", unit]);
     let Ok(Some(output)) = super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) else {
         return false;
     };
@@ -70,7 +70,7 @@ pub(super) fn stop_unready_service(service: &super::Service, pid: u32) -> bool {
     }
     let mut stop = systemctl(service.manager);
     // It succeeds once systemd has queued the stop, which also cancels a restart.
-    stop.args(["--no-ask-password", "--no-block", "stop", unit]);
+    stop.args(["--no-ask-password", "--no-block", "stop", "--", unit]);
     super::run_with_timeout(&mut stop, super::SERVICE_QUERY_TIMEOUT)
         .is_ok_and(|output| output.is_some_and(|output| output.status.success()))
 }
@@ -78,16 +78,18 @@ pub(super) fn stop_unready_service(service: &super::Service, pid: u32) -> bool {
 pub(super) fn service_state(manager: super::ServiceManager, unit: &str) -> super::ServiceState {
     let user = manager == super::ServiceManager::SystemdUser;
     let mut query = systemctl(manager);
-    query.args(["show", "-p", "LoadState", "--value", unit]);
+    query.args(["show", "-p", "LoadState", "--value", "--", unit]);
     let output = match super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) {
         Ok(Some(output)) if output.status.success() => output.stdout,
         _ => return super::ServiceState::Unknown,
     };
+    let dashes = if unit.starts_with('-') { "-- " } else { "" };
+    let unit = shell_words::quote(unit);
     match String::from_utf8_lossy(&output).trim() {
         "" => super::ServiceState::Unknown,
         "not-found" => super::ServiceState::NotLoaded,
-        _ if user => super::ServiceState::Loaded(format!("systemctl --user start {unit}")),
-        _ => super::ServiceState::Loaded(format!("sudo systemctl start {unit}")),
+        _ if user => super::ServiceState::Loaded(format!("systemctl --user start {dashes}{unit}")),
+        _ => super::ServiceState::Loaded(format!("sudo systemctl start {dashes}{unit}")),
     }
 }
 

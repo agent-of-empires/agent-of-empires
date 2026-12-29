@@ -59,7 +59,10 @@ pub(super) fn service_state(_: super::ServiceManager, label: &str) -> super::Ser
             .stdin(std::process::Stdio::null());
         match super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) {
             Ok(Some(output)) if output.status.success() => {
-                return super::ServiceState::Loaded(format!("{sudo}launchctl kickstart {target}"));
+                return super::ServiceState::Loaded(format!(
+                    "{sudo}launchctl kickstart {}",
+                    shell_words::quote(&target)
+                ));
             }
             Ok(Some(output)) if output.status.code() == Some(NO_SUCH_SERVICE) => {}
             // Over SSH, the domain of the graphical login can be missing.
