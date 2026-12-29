@@ -352,7 +352,11 @@ impl Instance {
         if !matches!(self.resume_intent, ResumeIntent::Fork { .. }) {
             // Before the outgoing park, so the row's own ids win over the link's.
             self.park_agent_switch_link();
-            let agent_name = self.agent_name.take().filter(|name| *name != self.tool);
+            // Ids a Terminal row captured belong to its tool.
+            let agent_name = self
+                .agent_name
+                .take()
+                .filter(|name| self.is_structured() && *name != self.tool);
             let outgoing = PriorToolSession {
                 agent_session_id: self.agent_session_id.take(),
                 agent_session_binding: self.agent_session_binding.take(),
@@ -1297,7 +1301,6 @@ mod tests {
         inst.acp_effort = Some("high".to_string());
         inst.agent_model = Some("claude-opus-4-7".to_string());
         inst.agent_name = Some("claude-code".to_string());
-        inst.view = View::Structured;
         inst.acp_mode_id = Some("plan".to_string());
         inst.agent_switch_undo = Some(Default::default());
         inst.unwritten_pin = Some(super::UnwrittenPin {
