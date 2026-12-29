@@ -227,10 +227,21 @@ pub fn reconcile_agent(agent: &str, read: &NativeRead) -> Result<McpReconcile> {
 /// keeps forwarding as `global`, then forget the snapshot entry so it stops
 /// being reported as kept-on-removal. By NAME so every surface can call it
 /// (the web client never holds the unredacted definition). Returns `false` if
-/// no such kept entry exists (already kept or dropped by another surface).
+/// no such kept entry exists (already kept or dropped by another surface), or
+/// `native`, the store's current read, has the server again: a Keep from an old
+/// list would otherwise promote the old definition over the one added back.
+/// `None` when the native file could not be read, which does not block a Keep.
 /// One locked step (drift store, then global `mcp.json`), so a concurrent drop
 /// cannot land in between; a failed global write leaves the entry keepable.
-pub fn keep_removed(agent: &str, store: &str, name: &str) -> Result<bool> {
+pub fn keep_removed(
+    agent: &str,
+    store: &str,
+    name: &str,
+    native: Option<&NativeRead>,
+) -> Result<bool> {
+    if native.is_some_and(|read| read.servers.iter().any(|server| server.name == name)) {
+        return Ok(false);
+    }
     let kept = with_promotion(name, |state, promoted| {
         let Some(def) = state.snapshot_mut(agent, store).and_then(|m| m.get(name)) else {
             return Ok(false);
@@ -468,7 +479,7 @@ mod tests {
         let global = r#"{ "mcpServers": { "fs": { "command": "b" } } }"#;
         std::fs::write(&path, global).unwrap();
 
-        let err = keep_removed("claude", "store", "fs").unwrap_err();
+        let err = keep_removed("claude", "store", "fs", None).unwrap_err();
         assert!(matches!(
             err.downcast_ref::<crate::session::mcp::mcp_overrides::McpWriteError>(),
             Some(crate::session::mcp::mcp_overrides::McpWriteError::Exists(_))
@@ -476,6 +487,26 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), global);
         let r = reconcile_agent("claude", &read(r#"{ "mcpServers": {} }"#)).unwrap();
         assert_eq!(r.removed.len(), 1);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn keep_refuses_a_server_added_back_to_the_native_config() {
+        let _home = set_tmp_home();
+        reconcile_agent(
+            "claude",
+            &read(r#"{ "mcpServers": { "fs": { "command": "old" } } }"#),
+        )
+        .unwrap();
+        reconcile_agent("claude", &read(r#"{ "mcpServers": {} }"#)).unwrap();
+        let back = read(r#"{ "mcpServers": { "fs": { "command": "new" } } }"#);
+
+        assert!(!keep_removed("claude", "store", "fs", Some(&back)).unwrap());
+        assert!(!crate::session::get_app_dir()
+            .unwrap()
+            .join("mcp.json")
+            .exists());
+        assert_eq!(reconcile_agent("claude", &back).unwrap().conflicts.len(), 1);
     }
 
     #[test]
@@ -505,7 +536,7 @@ mod tests {
         assert_eq!(r.conflicts[0].fingerprint(), fp);
 
         reconcile_agent("claude", &read(r#"{ "mcpServers": {} }"#)).unwrap();
-        let err = keep_removed("claude", "store", "fs").unwrap_err();
+        let err = keep_removed("claude", "store", "fs", None).unwrap_err();
         assert!(matches!(
             err.downcast_ref::<crate::session::mcp::mcp_overrides::McpWriteError>(),
             Some(crate::session::mcp::mcp_overrides::McpWriteError::ReadOnly(

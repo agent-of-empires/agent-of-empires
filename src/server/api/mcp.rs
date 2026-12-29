@@ -277,10 +277,17 @@ pub async fn keep_mcp_server(
     let (agent, server) = (body.agent.clone(), name.clone());
     let result = state
         .blocking_on_served_profile(move |profile| {
-            if served_store_path(profile, &body.agent, &body.store)?.is_none() {
+            let Some(path) = served_store_path(profile, &body.agent, &body.store)? else {
+                return Ok(None);
+            };
+            // A server added back since the list was shown is not kept. A broken native file
+            // can't say, so it does not block the Keep.
+            let read = mcp_model::read_native_at(&body.agent, path, None).ok();
+            // The path can change between the check above and this read.
+            if read.as_ref().is_some_and(|read| read.store != body.store) {
                 return Ok(None);
             }
-            mcp_state::keep_removed(&body.agent, &body.store, &name).map(Some)
+            mcp_state::keep_removed(&body.agent, &body.store, &name, read.as_ref()).map(Some)
         })
         .await;
     match result {
@@ -1082,7 +1089,7 @@ mod tests {
             ["mcp_state.json", "mcp.json"]
                 .map(|file| std::fs::read_to_string(app_dir.join(file)).unwrap_or_default())
         };
-        // Neither action reads the native file, so a broken one changes nothing.
+        // A broken native file blocks neither action and changes nothing.
         std::fs::create_dir_all(&b).unwrap();
         for dir in [&a, &b] {
             std::fs::write(dir.join(".claude.json"), "{").unwrap();

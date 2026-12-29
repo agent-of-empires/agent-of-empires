@@ -1381,7 +1381,7 @@ mod tests {
         );
 
         let store = &view.native_store;
-        assert!(super::super::mcp_state::keep_removed("claude", store, "kept").unwrap());
+        assert!(super::super::mcp_state::keep_removed("claude", store, "kept", None).unwrap());
         super::super::mcp_state::forget_native("claude", store, "dropped").unwrap();
         let view = resolve_surface("claude", None, &cwd, None);
         assert!(view.kept_on_removal.is_empty());
