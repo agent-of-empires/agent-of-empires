@@ -754,9 +754,9 @@ mod tests {
         );
     }
 
-    /// A tool swap moves the agent without the lifecycle counter, the execution or the capture
-    /// generation, so a walk that armed a window for the previous agent can still pass every
-    /// other check. The baseline's agent is what tells the two apart.
+    /// A tool swap moves the agent without the lifecycle counter or the execution, so a walk that
+    /// armed a window for the previous agent can still pass every other check. The baseline's
+    /// agent is what tells the two apart.
     #[test]
     fn a_walk_verdict_is_dropped_when_the_agent_moved_under_it() {
         let mut live = Instance::new("swapped-agent", "/tmp/swapped-agent");
