@@ -435,7 +435,7 @@ pub(crate) fn confirmed_gone(container: &DockerContainer, id: &str) -> bool {
     matches!(container.runtime().does_container_exist(id), Ok(false))
 }
 
-/// [`forget_deleted_pin`] once [`confirmed_gone`] says that the container a removal targeted is
+/// [`forget_deleted_pin`] once `confirmed_gone` says that the container a removal targeted is
 /// gone, whatever that removal returned.
 pub fn forget_pin_if_gone(
     store: &dyn super::SessionStore,
