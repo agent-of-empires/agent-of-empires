@@ -528,7 +528,7 @@ export function Composer(props: Props) {
 
   const wrapperLayout = composerWrapperLayout({ keyboardOpen, accessoryBarPx: iosPwa ? IOS_ACCESSORY_BAR_PX : 0 });
   return (
-    <div className={wrapperLayout.className} style={wrapperLayout.style}>
+    <div data-composer-bar className={wrapperLayout.className} style={wrapperLayout.style}>
       <div
         data-session-composer
         className={TRANSCRIPT_COLUMN}

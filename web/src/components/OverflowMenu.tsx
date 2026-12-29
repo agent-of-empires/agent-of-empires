@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { type LucideIcon } from "lucide-react";
 import { DropdownMenu, MenuItem, MenuSeparator } from "./ContextMenu";
 import { StrokeIcon } from "./icons";
@@ -43,6 +43,41 @@ interface Props {
 /** How long the live region stays blank before a repeated note is restored, so it is announced again. */
 export const REPEAT_ANNOUNCE_GAP_MS = 100;
 
+const GAP_PX = 8;
+/** Three rows: with less room than this above the composer, the menu covers part of it instead. */
+const MIN_ROOM_PX = 132;
+
+/** Measures how tall a phone's menu can be and still end above the composer, or the screen's edge without one. */
+function useRoomAboveComposer(ref: RefObject<HTMLElement | null>, open: boolean) {
+  useLayoutEffect(() => {
+    const menu = ref.current;
+    if (!open || !menu) return;
+    const viewport = window.visualViewport;
+    // Kept views and an open file leave composers mounted but not shown.
+    const composer = [...document.querySelectorAll("[data-composer-bar]")].find(
+      (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden",
+    );
+    const fit = () => {
+      const inset = parseFloat(getComputedStyle(menu).getPropertyValue("--safe-area-bottom")) || 0;
+      const visible = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+      const top = menu.getBoundingClientRect().top + GAP_PX;
+      const screen = visible - inset - top;
+      const above = composer ? Math.max(MIN_ROOM_PX, composer.getBoundingClientRect().top - top) : screen;
+      menu.style.setProperty("--menu-room", `${Math.max(0, Math.min(screen, above))}px`);
+    };
+    fit();
+    const sizes = new ResizeObserver(fit);
+    if (composer) sizes.observe(composer, { box: "border-box" });
+    viewport?.addEventListener("resize", fit);
+    viewport?.addEventListener("scroll", fit);
+    return () => {
+      sizes.disconnect();
+      viewport?.removeEventListener("resize", fit);
+      viewport?.removeEventListener("scroll", fit);
+    };
+  }, [ref, open]);
+}
+
 export function OverflowMenu({ items, phoneFloating = false, openOn, label = "More options" }: Props) {
   const [open, setOpen] = useState(false);
   // The kept-open item last tapped: the detail last announced (at first, the one tapped), what was said, and the note
@@ -73,7 +108,8 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
   const ref = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  // Only the sidebar's opens inside a scrolling list.
+  useRoomAboveComposer(menuRef, open && phoneFloating);
+  // Only the sidebar's opens inside a scrolling list, whose end then takes over from the composer.
   useFitInList(menuRef, open && phoneFloating);
 
   useEffect(() => {
@@ -136,7 +172,7 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
           phoneGlass={phoneFloating}
           className={`absolute right-0 top-full mt-1 min-w-[180px] z-50 ${
             phoneFloating
-              ? "max-md:mt-2 max-md:min-w-[min(240px,calc(100vw-1.5rem))] max-md:max-w-[calc(100vw-1.5rem)] max-md:max-h-[calc(100dvh-7rem)]"
+              ? "max-md:mt-2 max-md:min-w-[min(240px,calc(100vw-1.5rem))] max-md:max-w-[calc(100vw-1.5rem)] max-md:max-h-(--menu-room)"
               : ""
           }`}
         >
