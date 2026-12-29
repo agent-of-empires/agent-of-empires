@@ -2139,9 +2139,10 @@ The Daemon authorizes the handoff at admission. The CLI asks tmux to check
 the server PID and the session and pane IDs on the admitted socket in the
 same command queue as the attach. It never falls back to a pane or session
 name. Attach refuses a stopped Session, a remote Daemon or an unreachable
-local Daemon without reading Sessions from disk. If the current tmux client
-selects a private active pane, run attach from outside tmux. The Daemon owns
-conversation capture; detaching the tmux client does not stop it.
+local Daemon without reading Sessions from disk. A Terminal Session left
+running by `archive --no-kill` stays archived when attached. If the current
+tmux client selects a private active pane, run attach from outside tmux.
+The Daemon owns conversation capture; detaching the client does not stop it.
 
 This guarantees the exact pane, not a particular process incarnation
 inside it. Process birth is checked before the native command. At the

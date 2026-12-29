@@ -485,6 +485,7 @@ fn observe_terminal_attach_target(
         crate::tmux::InputTargetChanged
     );
     row.source_profile = selected.source_profile;
+    anyhow::ensure!(!row.is_trashed(), crate::session::StartBlocked::Trashed);
     row.check_auxiliary_lifecycle()?;
     anyhow::ensure!(
         row.status != Status::Stopped,

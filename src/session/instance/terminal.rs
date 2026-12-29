@@ -171,13 +171,13 @@ impl Instance {
             }
             Err(error) => return Err(error),
         }
+        self.ensure_startable()?;
         self.check_auxiliary_lifecycle()?;
         Ok((title, lifecycle))
     }
 
-    /// Check the current row while holding its title and lifecycle locks.
+    /// Refuse a transition while holding the current row's title and lifecycle locks.
     pub fn check_auxiliary_lifecycle(&self) -> Result<()> {
-        self.ensure_startable()?;
         anyhow::ensure!(
             !matches!(self.status, Status::Creating | Status::Deleting),
             LifecycleReservationError::Superseded
