@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 
+use anyhow::Context;
+
 use super::error::{GitError, Result};
 use super::open_repo_at;
 use super::template::{resolve_template, TemplateVars};
@@ -217,7 +219,10 @@ impl GitWorktree {
         };
         let raw = dir.read_regular(Path::new("gitdir"), 8192)?;
         let raw = raw.and_then(|raw| String::from_utf8(raw).ok());
-        Ok(raw.map(|raw| admin.join(raw.trim())))
+        let file = raw.map(|raw| admin.join(raw.trim()));
+        let file = file.filter(|file| file.ends_with(".git"));
+        let file = file.with_context(|| format!("no worktree named in {}", admin.display()))?;
+        Ok(Some(file))
     }
 
     /// The linked worktree that an admin dir belongs to, where that is now.
@@ -693,9 +698,11 @@ mod tests {
         assert!(GitWorktree::linked_admin(&victim_wt).is_some());
         std::fs::write(victim_wt.join(".git"), pointer + &"\n".repeat(8192)).unwrap();
         assert_eq!(GitWorktree::linked_admin(&victim_wt), None);
+        std::fs::write(admin.join("gitdir"), "").unwrap();
+        assert!(GitWorktree::worktree_of(&admin).is_err());
         std::fs::remove_file(admin.join("gitdir")).unwrap();
         nix::unistd::mkfifo(&admin.join("gitdir"), nix::sys::stat::Mode::S_IRWXU).unwrap();
-        assert!(matches!(GitWorktree::worktree_of(&admin), Ok(None)));
+        assert!(GitWorktree::worktree_of(&admin).is_err());
     }
 
     #[cfg(unix)]

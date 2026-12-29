@@ -316,12 +316,12 @@ pub(crate) fn changed(folder: &Path) -> Result<Vec<PathBuf>> {
     for dir in numbered(&worktree)? {
         let marker = worktree.read_regular(&dir.join(MARKER), 1024)?;
         let marker = marker.unwrap_or_default();
-        let Some(session_id) = marked_session(&marker) else {
-            continue;
-        };
+        let session_id = marked_session(&marker).unwrap_or_default();
         let Some(name) = marked_file(&marker, session_id) else {
-            // With another marker, the file can't be checked.
-            changed.push(dir.join(MARKER));
+            // An altered marker can still hide the file from git.
+            if worktree.regular_lookup(&dir.join(MARKER))?.is_some() {
+                changed.push(dir.join(MARKER));
+            }
             continue;
         };
         let file = dir.join(name);

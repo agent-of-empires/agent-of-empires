@@ -409,7 +409,7 @@ impl RuntimeExecutionSnapshot {
     }
 
     /// Runs `args` in container `name` with stdin closed, killing it after `timeout`.
-    pub(crate) fn exec_output(
+    pub fn exec_output(
         &self,
         name: &str,
         args: &[String],

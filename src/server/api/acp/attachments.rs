@@ -1,7 +1,6 @@
 //! Prompt attachment validation, and the files an agent cannot take inline.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -9,9 +8,8 @@ use axum::http::StatusCode;
 
 use crate::acp::event_store::AttachmentBlob;
 use crate::acp::protocol::PromptAttachmentUpload;
-use crate::containers::get_container_runtime;
+use crate::containers::{get_container_runtime, RuntimeExecutionSnapshot};
 use crate::daemon::PromptAttachmentKind;
-use crate::process::run_with_timeout;
 use crate::server::AppState;
 use crate::session::attached_files::{self, SavedFiles};
 use crate::session::{AnchoredDir, Instance};
@@ -58,7 +56,9 @@ pub(crate) fn save_attachments(
     instance: &Instance,
     files: &[AttachmentBlob],
 ) -> anyhow::Result<SavedFiles> {
-    save_and_read(instance, files, read_in_sandbox)
+    save_and_read(instance, files, |container, path| {
+        read_in_sandbox(instance, container, path)
+    })
 }
 
 fn save_and_read(
@@ -88,13 +88,15 @@ fn save_and_read(
 }
 
 /// What the agent's user reads at `path`: like the agent, `exec` runs as the container's user.
-fn read_in_sandbox(container: &str, path: &str) -> anyhow::Result<Vec<u8>> {
+fn read_in_sandbox(instance: &Instance, container: &str, path: &str) -> anyhow::Result<Vec<u8>> {
+    // Where the container was made, though another one may be selected since.
+    let pin = instance.sandbox_pin.as_ref();
+    let runtime = match pin.filter(|pin| pin.container_id == container) {
+        Some(pin) => pin.runtime.clone(),
+        None => RuntimeExecutionSnapshot::capture(&get_container_runtime())?,
+    };
     let cat = ["cat", path].map(String::from);
-    let argv = get_container_runtime().build_exec_argv(container, "", &cat);
-    let mut command = Command::new(&argv[0]);
-    command.args(&argv[1..]).stdin(Stdio::null());
-    let output = run_with_timeout(&mut command, Duration::from_secs(30))?;
-    let output = output.context("the Sandbox did not answer")?;
+    let output = runtime.exec_output(container, &cat, Duration::from_secs(30))?;
     let error = String::from_utf8_lossy(&output.stderr);
     let read = output.status.success();
     anyhow::ensure!(read, "not readable in the Sandbox: {error}");

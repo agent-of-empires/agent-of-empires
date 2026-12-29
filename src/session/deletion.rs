@@ -6040,11 +6040,13 @@ mod tests {
                 assert_eq!(std::fs::read(&edited).unwrap(), b"filled in");
             };
             refused("q3.xlsx");
-            // Git hides the file with a longer marker too.
+            // Git hides the file with an altered marker too.
             let marker = edited.with_file_name(".gitignore");
             let text = std::fs::read_to_string(&marker).unwrap();
-            std::fs::write(&marker, format!("{text}\n")).unwrap();
-            refused("3/.gitignore");
+            for altered in [format!("{text}\n"), format!("\n{text}")] {
+                std::fs::write(&marker, altered).unwrap();
+                refused("3/.gitignore");
+            }
             std::fs::write(&marker, text).unwrap();
             // Without its pointer, git can't say what is in the worktree.
             let pointer = std::fs::read(worktree.join(".git")).unwrap();
