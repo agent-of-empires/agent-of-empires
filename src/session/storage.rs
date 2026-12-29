@@ -5037,6 +5037,37 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_update_saves_unchanged_sessions_only_when_the_file_is_missing() -> Result<()> {
+        let root = tempdir()?;
+        let storage = Storage::new_for_test_path("unchanged", root.path().join("sessions.json"));
+        storage.update(|rows, _| {
+            let mut row = Instance::new("kept", "/tmp/kept");
+            for tool in ["codex", "gemini", "opencode"] {
+                row.prior_tool_session_ids
+                    .insert(tool.into(), Default::default());
+            }
+            rows.push(row);
+            Ok(())
+        })?;
+
+        let failure = storage.fail_writes_for_test();
+        let ((), rows, _) = storage.update_with_snapshot(|_, _| Ok(()))?;
+        assert_eq!(rows[0].title, "kept");
+        assert!(storage
+            .update_with_snapshot(|rows, _| {
+                rows[0].title = "renamed".into();
+                Ok(())
+            })
+            .is_err());
+        drop(failure);
+
+        fs::remove_file(storage.sessions_path())?;
+        storage.update_with_snapshot(|_, _| Ok(()))?;
+        assert_eq!(fs::read(storage.sessions_path())?, b"[]");
+        Ok(())
+    }
+
+    #[test]
     fn locked_update_concurrent_writers_lose_no_updates() {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("counter.txt");
