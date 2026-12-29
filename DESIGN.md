@@ -130,9 +130,9 @@ content. It is denser and quieter than the marketing site.
   white, whichever first reads at 4.5:1 on the count over the header at rest
   and hovered; where neither does, the count is its hue, opaque. The counts on
   the sidebar toggle and on a phone's ☰, on the page colour, step the same way
-  against that fill alone. The ☰ itself takes its count's waiting colour on a
-  `float-control`, a fill that step does not check. Running has no `-text`
-  token; the raw hues are for fills, glyphs and borders.
+  against that fill alone, and so does a waiting ☰ itself against its
+  `float-control`. Running has no `-text` token; the raw hues are for fills,
+  glyphs and borders.
 - Prefer instant state changes or `transition-colors`. Named motion is limited
   to existing fade, slide, and terminal-cursor behavior, and to the dictation
   waveform, which shows the microphone's level.

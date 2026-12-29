@@ -31,11 +31,11 @@ it("keeps the waiting colour to the uses that show what needs you", () => {
     "components/plugin/paneBlocks.tsx": 3,
     "components/sidebar/SessionRow.tsx": 1,
     "components/sidebar/SidebarGroupHeader.tsx": 2,
-    "index.css": 9,
+    "index.css": 11,
     "lib/pluginUi.ts": 2,
     "lib/session.ts": 2,
     "lib/sessionRowChrome.ts": 3,
     "lib/statusLegend.ts": 1,
-    "lib/theme.ts": 4,
+    "lib/theme.ts": 5,
   });
 });

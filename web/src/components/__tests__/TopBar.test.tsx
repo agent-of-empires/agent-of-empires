@@ -85,6 +85,7 @@ describe("TopBar", () => {
     expect(menu.textContent).toBe("5");
     // The waiting hue as text fails 4.5:1 in some themes; the token stepped for the count's own fill doesn't.
     expect(menu.querySelector("span[aria-hidden]")!.className).toContain("text-status-waiting-badge-text");
+    expect(menu.className).toContain("text-status-waiting-control-text");
     expect(live.textContent).toBe("3 need you; Desks, 2 need you");
 
     rerender(bar(false));

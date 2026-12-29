@@ -178,7 +178,7 @@ export function TopBar({
             data-testid="topbar-menu"
             data-sidebar-toggle=""
             className={`md:hidden relative w-11 h-11 flex items-center justify-center shrink-0 rounded-full float-control cursor-pointer active:scale-95 transition-transform ${
-              pageWaits ? "text-status-waiting-badge-text" : "text-text-secondary"
+              pageWaits ? "text-status-waiting-control-text" : "text-text-secondary"
             }`}
           >
             <Menu className="size-5" strokeWidth={1.75} aria-hidden />

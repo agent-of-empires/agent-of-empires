@@ -338,8 +338,19 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         }
         // The top bar's toggles count on the page colour alone (`TopBar.tsx`).
         if matches!(role, "unread" | "waiting") {
-            let badge = first_readable(text, &[bg]).unwrap_or_else(|| readable_on(bg));
-            css.insert(format!("--color-status-{role}-badge-text"), hex(badge));
+            let readable =
+                |fill: Color| first_readable(text, &[fill]).unwrap_or_else(|| readable_on(fill));
+            css.insert(
+                format!("--color-status-{role}-badge-text"),
+                hex(readable(bg)),
+            );
+            // A phone's ☰ itself, on its own surface-800 (`float-control`).
+            if role == "waiting" {
+                css.insert(
+                    "--color-status-waiting-control-text".into(),
+                    hex(readable(elevated_2)),
+                );
+            }
         }
     }
     css.insert(
@@ -1032,8 +1043,9 @@ mod tests {
     /// OKLab distance kept between the four role colours: the accent, waiting, unread and running.
     const ROLE_GAP: f32 = 0.05;
 
-    /// The sidebar toggle's count on the page, and each group header count's text on its fill over every header
-    /// backdrop, the fill's alpha as the browser reads it, and, where `tinted` names it, whether a count kept its tint.
+    /// The toggles' counts on the page, a waiting ☰ on its own fill, and each group header count's text on its fill
+    /// over every header backdrop, the fill's alpha as the browser reads it, and, where `tinted` names it, whether a
+    /// count kept its tint.
     fn assert_counts_readable(
         name: &str,
         vars: &BTreeMap<String, String>,
@@ -1049,6 +1061,11 @@ mod tests {
                 "{name}: the {role} toggle count on surface-900 is {badge:.2}"
             );
         }
+        let menu = contrast_ratio(var("--color-status-waiting-control-text"), hover);
+        assert!(
+            menu >= TEXT_CONTRAST_RATIO,
+            "{name}: a waiting ☰ on surface-800 is {menu:.2}"
+        );
         for role in ["error", "unread", "waiting"] {
             let fill = &vars[&format!("--color-status-{role}-count")];
             let alpha = fill.get(7..9).map_or(1.0, |a| {
@@ -1077,13 +1094,14 @@ mod tests {
     fn user_themes_group_counts_stay_readable() {
         // Dark user themes whose counts fell short: the error count by 0.1 hovered near the top of the sidebar; at 2:1
         // at rest on mid grey, where the sidebar wants the pole the page does not; on a lighter grey with a white
-        // error, where no text reads on the tint and the count turns opaque; and the toggle's white unread count at
-        // 4.17:1 on a grey page with a darker sidebar.
+        // error, where no text reads on the tint and the count turns opaque; the toggle's white unread count at
+        // 4.17:1 on a grey page with a darker sidebar; and a waiting ☰ at 4.23:1 on its own fill.
         for (palette, tinted) in [
             ("#101010/#c34141/", Some(true)),
             ("#808080/#000000/", Some(true)),
             ("#8a8a8a/#ffffff/", Some(false)),
             ("#7c7c7c/#000000/#ffffff", None),
+            ("#707070/#000000/", None),
         ] {
             let mut parts = palette.split('/');
             let [background, error, unread] = [(); 3].map(|_| parts.next().unwrap());

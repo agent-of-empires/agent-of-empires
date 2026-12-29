@@ -70,7 +70,11 @@ export function setPageSurface(surface: PageSurface): void {
 }
 
 // Written out in full: a Rust test looks up every colour variable this source names.
-const BADGE_TEXTS = ["--color-status-unread-badge-text", "--color-status-waiting-badge-text"];
+const FILL_TEXTS = [
+  ["--color-surface-900", "--color-status-unread-badge-text"],
+  ["--color-surface-900", "--color-status-waiting-badge-text"],
+  ["--color-surface-800", "--color-status-waiting-control-text"],
+] as const;
 const COUNT_VARS = [
   ["--color-status-error", "--color-status-error-count", "--color-status-error-count-text"],
   ["--color-status-unread", "--color-status-unread-count", "--color-status-unread-count-text"],
@@ -97,12 +101,14 @@ const readableOn = (color: unknown) => {
 /**
  * A projection cached by an older release has no count colours, and their CSS defaults reuse its status text, which
  * need not read on a count's fill. Fill in each one missing as resolved.rs does where no tint reads: the toggles'
- * counts black or white on the page, a group count's fill its hue opaque under black or white.
+ * counts and a waiting ☰ black or white on their fill, a group count's fill its hue opaque under black or white.
  */
 export function withCountFallbacks(vars: Record<string, string>): Record<string, string> {
   const out = { ...vars };
-  const badge = readableOn(vars["--color-surface-900"]);
-  for (const text of BADGE_TEXTS) if (!(text in vars) && badge) out[text] = badge;
+  for (const [fill, text] of FILL_TEXTS) {
+    const readable = readableOn(vars[fill]);
+    if (!(text in vars) && readable) out[text] = readable;
+  }
   for (const [hueVar, fill, fillText] of COUNT_VARS) {
     const hue = vars[hueVar];
     const text = readableOn(hue);
