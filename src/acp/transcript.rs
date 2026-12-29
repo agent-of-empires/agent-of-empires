@@ -31,7 +31,8 @@ pub struct TranscriptRow {
     /// Full tool payload on `tool_start` rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<ToolCall>,
-    /// Structured completion payload on `tool_complete` / `tool_error` rows.
+    /// Structured completion payload on `tool_complete` / `tool_error` rows, or the
+    /// image of a `message` row, whose `text` is then empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output: Vec<ToolOutputBlock>,
     /// Attachment metadata on a `user_prompt` row; bytes are fetched lazily.
@@ -565,6 +566,9 @@ impl TranscriptModel {
             Event::AgentMessageChunk { text, message_id } => {
                 self.message_chunk(text, message_id);
             }
+            Event::AgentMessageImage { message_id, .. } => {
+                self.message_chunk("", message_id);
+            }
             Event::AgentThoughtChunk { text, message_id } => {
                 self.thought_chunk(text, message_id);
             }
@@ -637,6 +641,7 @@ impl TranscriptModel {
             }
             // A reset assumes a prompt row precedes it, as one almost always does.
             Event::AgentMessageChunk { .. }
+            | Event::AgentMessageImage { .. }
             | Event::AgentThoughtChunk { .. }
             | Event::ConversationCompacted
             | Event::SessionContextReset { .. }
@@ -680,6 +685,28 @@ impl TranscriptModel {
                     text.clone(),
                 );
                 row.message_start = message_start;
+                vec![self.append(row)]
+            }
+            Event::AgentMessageImage {
+                mime_type,
+                data,
+                uri,
+                message_id,
+            } => {
+                let (group_id, message_start) = self.message_chunk("", message_id);
+                self.turn_has_output = true;
+                let mut row = TranscriptRow::new(
+                    format!("msg-{seq}"),
+                    group_id,
+                    TranscriptRowKind::Message,
+                    String::new(),
+                );
+                row.message_start = message_start;
+                row.output = vec![ToolOutputBlock::Image {
+                    mime_type: mime_type.clone(),
+                    data: data.clone(),
+                    uri: uri.clone(),
+                }];
                 vec![self.append(row)]
             }
             Event::AgentThoughtChunk { text, message_id } => {
@@ -1298,7 +1325,10 @@ impl TranscriptModel {
         if matches!(event, Event::PromptHandoffFailed { .. }) {
             return;
         }
-        if !matches!(event, Event::AgentMessageChunk { .. }) {
+        if !matches!(
+            event,
+            Event::AgentMessageChunk { .. } | Event::AgentMessageImage { .. }
+        ) {
             self.open_message_group = None;
         }
         if !matches!(event, Event::AgentThoughtChunk { .. }) {
@@ -1387,6 +1417,19 @@ impl TranscriptModel {
 }
 
 impl TranscriptRow {
+    /// Append a `message` row to its message's text, an image as a placeholder line.
+    pub fn push_message_text(&self, out: &mut String) {
+        out.push_str(&self.text);
+        for block in &self.output {
+            if let ToolOutputBlock::Image { mime_type, .. } = block {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&format!("[image {mime_type}]\n"));
+            }
+        }
+    }
+
     fn new(id: String, group_id: String, kind: TranscriptRowKind, text: String) -> Self {
         Self {
             id,
@@ -2910,7 +2953,17 @@ mod tests {
         let a = Some("m-a");
         let b = Some("m-b");
         // (events, message_start per message row, whether the rows share one group)
-        let cases: [(Vec<Event>, Vec<bool>, bool); 7] = [
+        let cases: [(Vec<Event>, Vec<bool>, bool); 8] = [
+            // An image joins the message it is part of.
+            (
+                vec![
+                    chunk("x", a),
+                    crate::acp::state::test_support::image(a),
+                    chunk("y", a),
+                ],
+                vec![false, false, false],
+                true,
+            ),
             (
                 vec![chunk("one mes", a), chunk("sage", a)],
                 vec![false, false],

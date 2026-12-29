@@ -382,7 +382,8 @@ impl EventStore {
                        SELECT IFNULL(MAX(seq), 0) FROM acp_events
                        WHERE session_id = ?1
                          AND (discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt',
-                                               'AgentMessageChunk', 'ToolCallStarted')
+                                               'AgentMessageChunk', 'AgentMessageImage',
+                                               'ToolCallStarted')
                            OR (discriminant = 'Stopped'
                                AND json_extract(event_json, '$.Stopped.reason')
                                    != 'rate_limited')))",
@@ -394,7 +395,8 @@ impl EventStore {
         };
         let (prompts, worked) = conn.query_row(
             "SELECT IFNULL(SUM(discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')), 0),
-                        IFNULL(SUM(discriminant IN ('AgentMessageChunk', 'ToolCallStarted')), 0)
+                        IFNULL(SUM(discriminant IN ('AgentMessageChunk', 'AgentMessageImage',
+                                                    'ToolCallStarted')), 0)
                  FROM acp_events
                  WHERE session_id = ?1
                    AND seq < ?2
@@ -1041,6 +1043,15 @@ mod tests {
                 false,
             ),
             ("never limited", vec![chunk(), stopped("agent_idle")], false),
+            (
+                "an image is work",
+                vec![
+                    crate::acp::state::test_support::image(None),
+                    limit(),
+                    stopped("rate_limited"),
+                ],
+                true,
+            ),
             (
                 "park interrupted before its stop",
                 vec![user_prompt("old"), stopped("end_turn"), chunk(), limit()],

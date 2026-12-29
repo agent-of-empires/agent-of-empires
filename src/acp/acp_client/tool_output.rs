@@ -99,6 +99,10 @@ pub(super) fn extract_tool_content_text(
 /// typical screenshot.
 pub(super) const MAX_INLINE_MEDIA_B64: usize = 4 * 1024 * 1024;
 
+pub(super) fn cap_inline_media(data: String) -> Option<String> {
+    (data.len() <= MAX_INLINE_MEDIA_B64).then_some(data)
+}
+
 /// The renderable block list, keeping the media payloads
 /// `extract_tool_content_text` drops. An embedded terminal surfaces as a text
 /// placeholder; the structured view does not own ACP terminals. Empty when
@@ -110,8 +114,6 @@ pub(super) fn extract_tool_output_blocks(
     use agent_client_protocol::v1::schema::{EmbeddedResourceResource, ToolCallContent};
     let mut out: Vec<ToolOutputBlock> = Vec::new();
     let mut has_media = false;
-    let cap =
-        |data: String| -> Option<String> { (data.len() <= MAX_INLINE_MEDIA_B64).then_some(data) };
     for block in blocks {
         match block {
             ToolCallContent::Content(c) => match &c.content {
@@ -122,7 +124,7 @@ pub(super) fn extract_tool_output_blocks(
                     has_media = true;
                     out.push(ToolOutputBlock::Image {
                         mime_type: img.mime_type.clone(),
-                        data: cap(img.data.clone()),
+                        data: cap_inline_media(img.data.clone()),
                         uri: img.uri.clone(),
                     });
                 }
@@ -130,7 +132,7 @@ pub(super) fn extract_tool_output_blocks(
                     has_media = true;
                     out.push(ToolOutputBlock::Audio {
                         mime_type: audio.mime_type.clone(),
-                        data: cap(audio.data.clone()),
+                        data: cap_inline_media(audio.data.clone()),
                     });
                 }
                 ContentBlock::ResourceLink(link) => {
@@ -159,7 +161,7 @@ pub(super) fn extract_tool_output_blocks(
                                 uri: b.uri.clone(),
                                 mime_type: b.mime_type.clone(),
                                 text: None,
-                                data: cap(b.blob.clone()),
+                                data: cap_inline_media(b.blob.clone()),
                             }
                         }
                         _ => continue,

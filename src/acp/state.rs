@@ -1396,6 +1396,17 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
     },
+    /// An image in an agent message, joining the message like a text chunk.
+    AgentMessageImage {
+        mime_type: String,
+        /// Base64; absent when the image was too large to keep.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
     /// Summarized model thinking. Never fed back as context.
     AgentThoughtChunk {
         text: String,
@@ -2119,7 +2130,7 @@ impl AcpState {
                     worked: false,
                 });
             }
-            Event::AgentMessageChunk { .. } => {
+            Event::AgentMessageChunk { .. } | Event::AgentMessageImage { .. } => {
                 if !self.prompt_failed() {
                     self.sidebar_phase = SidebarPhase::Active;
                 }
@@ -2351,6 +2362,7 @@ impl AcpState {
 pub fn projects_control_state(event: &Event) -> bool {
     match event {
         Event::AgentMessageChunk { .. }
+        | Event::AgentMessageImage { .. }
         | Event::SessionTitleSuggested { .. }
         | Event::ToolCallContent { .. }
         | Event::ModeSwitchFailed { .. }
@@ -2474,6 +2486,15 @@ pub mod test_support {
         Event::AgentMessageChunk {
             text: text.into(),
             message_id: None,
+        }
+    }
+
+    pub fn image(message_id: Option<&str>) -> Event {
+        Event::AgentMessageImage {
+            mime_type: "image/png".into(),
+            data: Some("aGk=".into()),
+            uri: None,
+            message_id: message_id.map(Into::into),
         }
     }
 

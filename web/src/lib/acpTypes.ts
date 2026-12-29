@@ -493,6 +493,7 @@ export type AcpEvent =
     }
   | { SubagentUpdated: { subagent: SubagentRecord; at: string } }
   | { AgentMessageChunk: { text: string; message_id?: string } }
+  | { AgentMessageImage: { mime_type: string; data?: string; uri?: string; message_id?: string } }
   | { AgentThoughtChunk: { text: string; message_id?: string } }
   | { CancelRequested: { escalates_at: string } }
   | { Stopped: { reason: string } }

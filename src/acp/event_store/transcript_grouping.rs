@@ -362,13 +362,15 @@ fn carry_over(
         return Ok(());
     };
     let below = neighbour(conn, session_id, deleted, false)?;
-    let same_kind_chunks = below.is_some_and(|below| {
-        below.discriminant == above.discriminant
-            && matches!(
-                above.discriminant.as_str(),
-                "AgentMessageChunk" | "AgentThoughtChunk"
-            )
-    });
+    // Whether a chunk belongs to a message (`true`) or a thought.
+    let chunk_kind = |discriminant: &str| match discriminant {
+        "AgentMessageChunk" | "AgentMessageImage" => Some(true),
+        "AgentThoughtChunk" => Some(false),
+        _ => None,
+    };
+    let above_kind = chunk_kind(&above.discriminant);
+    let same_kind_chunks = above_kind.is_some()
+        && below.is_some_and(|below| chunk_kind(&below.discriminant) == above_kind);
     if same_kind_chunks {
         let next_prompt: Option<i64> = conn.query_row(
             "SELECT MIN(seq) FROM acp_events WHERE session_id = ?1 AND seq > ?2

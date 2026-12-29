@@ -59,6 +59,32 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("AssistantMessage images", () => {
+  it("draws an image between the texts around it, and a placeholder for one with no bytes or safe link", () => {
+    const at = "2026-10-06T00:00:00Z";
+    const image = (id: string, fields: { data?: string; uri?: string }): ActivityRow => ({
+      id,
+      kind: "message",
+      text: "",
+      at,
+      output: [{ kind: "image", mime_type: "image/png", ...fields }],
+    });
+    const rows: ActivityRow[] = [
+      { id: "m1", kind: "message", text: "Before", at },
+      image("m2", { data: "aGk=" }),
+      { id: "m3", kind: "message", text: "After", at },
+      image("m4", { uri: "file:///tmp/a.png" }),
+    ];
+    const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
+
+    const images = container.querySelectorAll("img");
+    expect(Array.from(images, (img) => img.getAttribute("src"))).toEqual(["data:image/png;base64,aGk="]);
+    expect(container.textContent).toMatch(/Before.*After.*image \(image\/png\)/s);
+    const after = screen.getByText("After");
+    expect(images[0]!.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+});
+
 describe("UserMessage attachment bubble", () => {
   it("renders the image with its name and sizes, and the text, in one bubble, image first", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) }));

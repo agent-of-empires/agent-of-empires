@@ -909,7 +909,8 @@ impl EventStore {
                 "SELECT EXISTS (
                      SELECT 1 FROM acp_events
                      WHERE session_id = ?1
-                       AND discriminant IN ('AgentMessageChunk', 'AgentThoughtChunk', 'ToolCallStarted', 'ThinkingStarted')
+                       AND discriminant IN ('AgentMessageChunk', 'AgentMessageImage', 'AgentThoughtChunk',
+                                            'ToolCallStarted', 'ThinkingStarted')
                        AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
                                            WHERE session_id = ?1
                                              AND discriminant = 'Stopped'), 0))",
@@ -1040,7 +1041,7 @@ impl EventStore {
                           WHERE session_id = ?1
                             AND discriminant IN ('Stopped', 'AgentStartupError'))
                AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt',
-                                    'ToolCallStarted', 'AgentMessageChunk')
+                                    'ToolCallStarted', 'AgentMessageChunk', 'AgentMessageImage')
              ORDER BY seq ASC",
             "agent_turn_sole_text",
             session_id,
@@ -1531,6 +1532,14 @@ mod tests {
                     stopped("prompt_complete"),
                     agent_chunk("woken"),
                     tool_call(),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    user_prompt("go"),
+                    stopped("prompt_complete"),
+                    crate::acp::state::test_support::image(None),
                 ],
                 true,
             ),

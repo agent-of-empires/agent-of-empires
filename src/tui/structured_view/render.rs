@@ -2537,7 +2537,7 @@ fn transcript_lines(
                     && rows[i].kind == TranscriptRowKind::Message
                     && &rows[i].group_id == group
                 {
-                    text.push_str(&rows[i].text);
+                    rows[i].push_message_text(&mut text);
                     i += 1;
                 }
                 out.extend(agent_message_lines(&text, theme));

@@ -54,7 +54,7 @@ function LinkRow({ icon, label, ...anchor }: { icon: ReactNode; label: string } 
   );
 }
 
-function ToolOutputBlockView({ block }: { block: ToolOutputBlock }) {
+export function ToolOutputBlockView({ block }: { block: ToolOutputBlock }) {
   switch (block.kind) {
     case "text":
       return <TextPre text={block.text} />;
@@ -70,7 +70,7 @@ function ToolOutputBlockView({ block }: { block: ToolOutputBlock }) {
       return (
         <ExpandableImage
           src={src}
-          alt={`tool output image (${block.mime_type})`}
+          alt={`image (${block.mime_type})`}
           className="max-h-80 max-w-full rounded border border-surface-700 object-contain"
         />
       );

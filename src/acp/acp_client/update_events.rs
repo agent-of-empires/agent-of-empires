@@ -25,7 +25,7 @@ use super::raw_input::{
     monitor_task_started_from_value, wakeup_event_from_raw,
 };
 use super::tool_output::{
-    extract_diffs_from_content, extract_memory_recall, extract_tool_content_text,
+    cap_inline_media, extract_diffs_from_content, extract_memory_recall, extract_tool_content_text,
     extract_tool_output_blocks, full_prompt, preview_args, preview_optional_args, raw_event,
     tool_kind_str, write_diff_from_meta,
 };
@@ -499,6 +499,12 @@ pub(super) fn map_update_to_events(
                 }
                 events
             }
+            ContentBlock::Image(image) => vec![Event::AgentMessageImage {
+                mime_type: image.mime_type,
+                data: cap_inline_media(image.data),
+                uri: image.uri,
+                message_id: chunk.message_id.map(|id| id.0.to_string()),
+            }],
             other => vec![raw_event(&other)],
         },
         // Import replay (#2276) and Remote Control messages typed outside AoE; `Shared` drops echoes of AoE prompts.
@@ -1924,6 +1930,42 @@ mod tests {
         {
             Some(Event::ToolCallStarted { tool_call }) => tool_call.tool_presentation.clone(),
             other => panic!("expected a tool start, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_message_image_keeps_its_bytes_up_to_the_cap() {
+        use super::super::tool_output::MAX_INLINE_MEDIA_B64;
+        for (len, kept) in [
+            (MAX_INLINE_MEDIA_B64, true),
+            (MAX_INLINE_MEDIA_B64 + 1, false),
+        ] {
+            let update = serde_json::from_value(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m-1",
+                "content": {"type": "image", "mimeType": "image/png",
+                    "data": "A".repeat(len), "uri": "https://example.com/a.png"},
+            }))
+            .unwrap();
+            let events = map_update_to_events(
+                update,
+                &agent_profiles::DEFAULT,
+                Handled::default(),
+                &no_headers(),
+            );
+            let [Event::AgentMessageImage {
+                mime_type,
+                data,
+                uri,
+                message_id,
+            }] = events.as_slice()
+            else {
+                panic!("expected one image, got {} events", events.len());
+            };
+            assert_eq!(mime_type, "image/png");
+            assert_eq!(data.is_some(), kept);
+            assert_eq!(uri.as_deref(), Some("https://example.com/a.png"));
+            assert_eq!(message_id.as_deref(), Some("m-1"));
         }
     }
 

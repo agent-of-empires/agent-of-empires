@@ -34,6 +34,7 @@
 {"kind":"canonical","variant":"BackgroundTaskFinished","event":{"BackgroundTaskFinished":{"task_id":"b","ended_at":"2026-01-02T03:04:05Z"}}}
 {"kind":"canonical","variant":"PromptRuntimeError","event":{"PromptRuntimeError":{"message":"m"}}}
 {"kind":"canonical","variant":"AgentMessageChunk","event":{"AgentMessageChunk":{"text":"t","message_id":"m"}}}
+{"kind":"canonical","variant":"AgentMessageImage","event":{"AgentMessageImage":{"mime_type":"image/png","data":"aGk=","uri":"https://example.com/a.png","message_id":"m"}}}
 {"kind":"canonical","variant":"AgentThoughtChunk","event":{"AgentThoughtChunk":{"text":"t","message_id":"m"}}}
 {"kind":"canonical","variant":"CancelRequested","event":{"CancelRequested":{"escalates_at":"2026-01-02T03:04:05Z"}}}
 {"kind":"canonical","variant":"Stopped","event":{"Stopped":{"reason":"user_stopped"}}}

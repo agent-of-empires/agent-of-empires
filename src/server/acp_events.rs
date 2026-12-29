@@ -2541,6 +2541,7 @@ pub(crate) fn status_policy(event: &crate::acp::Event) -> Option<StatusPolicy> {
         | Event::ThinkingStarted
         | Event::AgentThoughtChunk { .. }
         | Event::AgentMessageChunk { .. }
+        | Event::AgentMessageImage { .. }
         | Event::ToolCallStarted { .. }
         | Event::Stopped { .. }
         | Event::PromptRuntimeError { .. }

@@ -378,6 +378,10 @@ fn prior_message_marker_for_page<'a>(
             Event::AgentMessageChunk {
                 message_id: Some(_),
                 ..
+            }
+            | Event::AgentMessageImage {
+                message_id: Some(_),
+                ..
             } => return lookup(first),
             Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => return None,
             _ => {}
@@ -402,6 +406,9 @@ fn prior_message_marker(
             matches!(
                 event,
                 crate::acp::state::Event::AgentMessageChunk {
+                    message_id: Some(_),
+                    ..
+                } | crate::acp::state::Event::AgentMessageImage {
                     message_id: Some(_),
                     ..
                 } | crate::acp::state::Event::UserPromptSent { .. }
@@ -429,7 +436,7 @@ fn chunk_run_before(
 ) -> Vec<(u64, crate::acp::state::Event)> {
     use crate::acp::state::Event;
     let kind = |event: &Event| match event {
-        Event::AgentMessageChunk { .. } => Some(true),
+        Event::AgentMessageChunk { .. } | Event::AgentMessageImage { .. } => Some(true),
         Event::AgentThoughtChunk { .. } => Some(false),
         _ => None,
     };

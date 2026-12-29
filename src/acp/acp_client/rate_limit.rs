@@ -498,6 +498,7 @@ impl AgentTurnText {
             }
             Event::UserPromptSent { .. }
             | Event::UserDiffCommentsPrompt { .. }
+            | Event::AgentMessageImage { .. }
             | Event::ToolCallStarted { .. } => self.disqualify(),
             Event::Stopped { .. } => *self = Self::default(),
             _ => {}
