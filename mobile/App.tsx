@@ -73,16 +73,16 @@ function Home() {
       ),
     ),
   );
-  const [unread, setUnread] = useState(false);
+  const [unread, setUnread] = useState<"failed" | "damaged" | null>(null);
   const read = () => {
-    setUnread(false);
+    setUnread(null);
     void Promise.all([SERVERS_KEY, LAST_KEY, LOOKS_KEY].map((key) => AsyncStorage.getItem(key))).then(
       ([stored, used, looked]) => {
+        if (!list.read(stored ?? null)) return setUnread("damaged");
         setLooks(readStoredLooks(looked ?? null));
         setLast(used ?? null);
-        list.read(stored ?? null);
       },
-      () => setUnread(true),
+      () => setUnread("failed"),
     );
   };
   useEffect(read, []);
@@ -177,9 +177,17 @@ function Home() {
   // iOS colors the keyboard and its own dialogs by this, also in the page.
   useEffect(() => Appearance.setColorScheme(look.light ? "light" : "dark"), [look.light]);
 
-  if (unread) {
+  if (unread === "failed") {
     const text = "The app could not read what it stored on this phone. Nothing was changed.";
-    return <Failed title="Can't read your servers" text={text} onRetry={read} />;
+    return <Failed title="Can't read your servers" text={text} onPress={read} />;
+  }
+  if (unread === "damaged") {
+    const text = "The list on this phone is damaged. Add your servers again. Their sign-ins are still on this phone.";
+    const empty = () => {
+      list.read(null);
+      setUnread(null);
+    };
+    return <Failed title="Can't read your servers" text={text} button="Start with an empty list" onPress={empty} />;
   }
   if (!servers) return <View style={styles.screen} />;
   // The sign-in page has no sidebar, and so no switcher. A page that has one keeps clear of the clock itself, as it does

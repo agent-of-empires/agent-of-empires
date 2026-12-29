@@ -40,18 +40,20 @@ function isOrigin(text: string): boolean {
   }
 }
 
-export function readStoredServers(json: string | null): Server[] {
-  if (!json) return [];
+/** Null for a list that is damaged as a whole. A single broken server is left out. */
+export function readStoredServers(json: string | null): Server[] | null {
+  if (json === null) return [];
   try {
     const data: unknown = JSON.parse(json);
-    if (!Array.isArray(data)) return [];
-    return data.flatMap((s: Partial<Server> | null) =>
+    if (!Array.isArray(data)) return null;
+    const servers = data.flatMap((s: Partial<Server> | null) =>
       typeof s?.origin === "string" && typeof s.name === "string" && isOrigin(s.origin)
         ? [{ origin: s.origin, name: s.name }]
         : [],
     );
+    return servers.length === 0 && data.length > 0 ? null : servers;
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -63,9 +65,11 @@ export function serverList(show: (servers: Server[]) => void, store: (json: stri
   let servers: Server[] | null = null;
   return {
     now: (): readonly Server[] => servers ?? [],
-    read(json: string | null) {
+    /** False for a damaged list, which stays as it is. */
+    read(json: string | null): boolean {
       servers = readStoredServers(json);
-      show(servers);
+      if (servers) show(servers);
+      return !!servers;
     },
     change(edit: (servers: readonly Server[]) => Server[]) {
       if (!servers) return;

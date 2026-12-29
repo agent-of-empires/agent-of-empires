@@ -64,7 +64,15 @@ test("the list changes only after it was read, and always the newest one", () =>
   const add = { origin: "https://work.example.ts.net", name: "work" };
   list.change((all) => [...all, add]);
   assert.deepEqual([stored, shown], [[], null], "nothing is written over a list that could not be read");
-  list.read(JSON.stringify([HOME, add]));
+  const incompatible = JSON.stringify([{ address: HOME.origin }]);
+  for (const damaged of ['[{"origin":"https://mi', "", "null", "{}", incompatible]) {
+    assert.equal(list.read(damaged), false, damaged);
+    list.change((all) => [...all, add]);
+    assert.deepEqual([stored, shown], [[], null], `nothing is written over ${damaged}`);
+  }
+  assert.equal(list.read(null), true, "no list yet");
+  assert.deepEqual([stored, shown], [[], []]);
+  assert.equal(list.read(JSON.stringify([HOME, add])), true);
   const remove = () => list.change((all) => all.filter((s) => s.origin !== HOME.origin));
   list.change((all) => all.map((s) => (s === all[1] ? { ...s, name: "office" } : s)));
   remove();
@@ -176,8 +184,11 @@ function page(answer: (path: string) => Promise<Response>) {
   const renamed: string[] = [];
   const heard: Record<string, () => void> = {};
   const bodies = new WeakMap<Response, Promise<unknown>>();
-  const watched = async (path: string) => {
-    const res = await answer(path);
+  const watched = async (path: string, init?: RequestInit) => {
+    const res = await new Promise<Response>((resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+      answer(path).then(resolve, reject);
+    });
     const clone = res.clone.bind(res);
     res.clone = () => {
       const copy = clone();
@@ -194,7 +205,7 @@ function page(answer: (path: string) => Promise<Response>) {
   /** Waits until the bridge is done with an answer: it has waited for the same answer and body for longer. */
   const read = async (path: string, init?: RequestInit) => {
     const res: Response = await window.fetch(path, init);
-    await bodies.get(res);
+    await bodies.get(res)?.catch(() => {});
     return res;
   };
   const kinds = () => sent.map((text) => readMessage(text, "k")?.kind).join(" ");
@@ -211,6 +222,7 @@ function page(answer: (path: string) => Promise<Response>) {
     }
     observe() {}
   }
+  const clock = { now: 0 };
   const document = { documentElement: { dataset: { themeAppearance: "light" } } };
   // A dashboard from before the newest names of colors.
   const getComputedStyle = () => ({
@@ -219,10 +231,22 @@ function page(answer: (path: string) => Promise<Response>) {
   const context = vm.createContext({
     ...{ window, document, getComputedStyle, MutationObserver, Event, URL },
     location: new URL(HOME.origin),
+    Date: { now: () => clock.now },
   });
   vm.runInContext(bridgeScript("k", HOME.name), context);
   const first = sent.splice(0).map((text) => readMessage(text, "k"));
-  return { sent, first, renamed, heard, read, kinds, app: window.aoeApp, fetch: window.fetch as typeof fetch, context };
+  return {
+    sent,
+    first,
+    renamed,
+    heard,
+    clock,
+    read,
+    kinds,
+    app: window.aoeApp,
+    fetch: window.fetch as typeof fetch,
+    context,
+  };
 }
 
 test("the bridge reports the dashboard's own reads and leaves the answer readable", async () => {
@@ -263,10 +287,10 @@ test("signing out brings the app's own row back once, also when the server canno
 /** A page whose answers come when the test gives them. */
 function slowPage() {
   const waiting: ((res: Response) => void)[] = [];
-  const { first, heard, kinds, read } = page(() => new Promise((resolve) => waiting.push(resolve)));
+  const { first, heard, clock, kinds, read } = page(() => new Promise((resolve) => waiting.push(resolve)));
   /** Asks now, and returns how to answer. That waits until the bridge is done with the answer. */
-  const ask = (path: string) => {
-    const done = read(path);
+  const ask = (path: string, signal?: AbortSignal) => {
+    const done = read(path, { signal });
     const give = waiting.at(-1)!;
     return (res: Response) => {
       give(res);
@@ -275,7 +299,7 @@ function slowPage() {
   };
   const list = (body: BodyInit = '{"sessions":[]}') => new Response(body);
   const login = (authenticated: boolean, required = true) => Response.json({ required, authenticated });
-  return { first, heard, ask, list, login, kinds };
+  return { first, heard, clock, ask, list, login, kinds };
 }
 
 test("a ready page that loads again is ready no more, and signed out when it says so", async () => {
@@ -339,6 +363,67 @@ test("a list from before signing out changes nothing any more", async () => {
   void writer.close();
   await stillRead;
   assert.equal(kinds(), "sign-in", "neither an old list nor one that was still being read");
+});
+
+test("a list the dashboard gives up at its deadline means unreachable, one given up earlier says nothing", async () => {
+  const file = dashboard("hooks/useSessions.ts");
+  assert.ok(file.includes("const POLL_DEADLINE_MS = 15000;") && file.includes("}, POLL_DEADLINE_MS);"));
+  for (const [after, reads, want] of [
+    [15000, false, "sessions unreachable"],
+    // The next one can start at once, also behind the deadline.
+    [15000, true, "sessions unreachable sessions"],
+    [3000, true, "sessions sessions"],
+    [3000, false, "sessions"],
+  ] as const) {
+    const { ask, clock, kinds, list } = slowPage();
+    await ask("/api/sessions")(list());
+    const poll = new AbortController();
+    const given = ask("/api/sessions", poll.signal);
+    clock.now += after;
+    poll.abort();
+    const next = reads && ask("/api/sessions");
+    await assert.rejects(given(new Response()));
+    if (next) await next(list('{"sessions":[{"status":"Waiting"}]}'));
+    assert.equal(kinds(), want, `after ${after} ms`);
+  }
+});
+
+test("a list that ends with the sign-in page does not hide it", async () => {
+  const { ask, heard, clock, login, kinds } = slowPage();
+  const check = ask("/api/login/status");
+  const early = new AbortController();
+  const list = ask("/api/sessions", early.signal);
+  await check(login(false));
+  early.abort();
+  await assert.rejects(list(new Response()));
+  const late = new AbortController();
+  const old = ask("/api/sessions", late.signal);
+  heard["aoe:login-required"]!();
+  clock.now += 15000;
+  late.abort();
+  await assert.rejects(old(new Response()));
+  assert.equal(kinds(), "sign-in");
+});
+
+test("an answer that is no list means unreachable, as in the dashboard, unless aoe itself refuses", async () => {
+  const list = "/api/sessions?state=untrashed";
+  for (const [status, body, want] of [
+    [502, "", "unreachable "],
+    [403, "<html>", "unreachable "],
+    [401, "{}", "unreachable "],
+    [200, "<html>", "unreachable "],
+    [200, "{}", "unreachable "],
+    [401, '{"error":"login_required"}', ""],
+    [401, '{"error":"unauthorized"}', ""],
+    [429, '{"error":"rate_limited"}', ""],
+  ] as const) {
+    const { ask, login, kinds } = slowPage();
+    await ask(list)(new Response(body, { status }));
+    await ask("/api/sessions?state=all")(new Response("", { status: 502 }));
+    // The next news comes last, so nothing more follows from the answers above.
+    await ask("/api/login/status")(login(false));
+    assert.equal(kinds(), `${want}sign-in`, `${status} ${body}`);
+  }
 });
 
 test("the dashboard's own switcher opens the app's list, every time it is tapped", () => {

@@ -37,14 +37,14 @@ export const askToLoad = (title: string, how: string, button: string) => (load: 
     { text: button, style: "destructive", onPress: load },
   ]);
 
-export function Failed({ title, text, onRetry }: { title: string; text: string; onRetry: () => void }) {
+export function Failed(props: { title: string; text: string; button?: string; onPress: () => void }) {
   const styles = useStyles(makeStyles);
   return (
     <View style={styles.failed}>
-      <Text style={styles.failedTitle}>{title}</Text>
-      <Text style={styles.failedText}>{text}</Text>
-      <Pressable accessibilityRole="button" style={styles.again} onPress={onRetry}>
-        <Text style={styles.againText}>Try again</Text>
+      <Text style={styles.failedTitle}>{props.title}</Text>
+      <Text style={styles.failedText}>{props.text}</Text>
+      <Pressable accessibilityRole="button" style={styles.again} onPress={props.onPress}>
+        <Text style={styles.againText}>{props.button ?? "Try again"}</Text>
       </Pressable>
     </View>
   );
@@ -142,7 +142,7 @@ export function ServerPage(props: {
     <Failed
       title={`Can't reach ${name}`}
       text="Check that the computer is on, that aoe serve runs there, and that this phone can connect to it."
-      onRetry={retry}
+      onPress={retry}
     />
   );
 

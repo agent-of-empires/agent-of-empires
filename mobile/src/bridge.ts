@@ -2,6 +2,9 @@ import type { KeyboardState } from "./keyboard.ts";
 import { countWaiting } from "./sessions.ts";
 import { PAGE_COLORS, readLook, type Look } from "./theme.ts";
 
+/** As in web/src/hooks/useSessions.ts. */
+const POLL_DEADLINE_MS = 15000;
+
 /**
  * Runs in the dashboard before its own code and listens to what it reads and says anyway. It sends no request itself,
  * so it needs no credential and cannot count toward the Daemon's sign-in lockout. It also gives the page `window.aoeApp`
@@ -105,26 +108,34 @@ export function bridgeScript(key: string, serverName: string): string {
       keepName(answer, url);
     }
     opens = false;
-    // Once Trash was open, the dashboard reads it from the same address after every list.
-    var list = path === "/api/sessions" && method === "GET" && url.searchParams.get("state") !== "trashed";
+    // The dashboard reads Trash and its own check of all sessions from the same address.
+    var list = path === "/api/sessions" && method === "GET" && !/^(trashed|all)$/.test(url.searchParams.get("state"));
     // The page shows its sign-in after this, whatever the answer, and without a word.
     if (path === "/api/logout") answer.then(signedOut, signedOut);
     // The page also shows its sign-in after this answer, without an event.
     var check = path === "/api/login/status";
     if (list || check) {
       var read = ++started;
-      answer.then(
-        function (res) {
-          if (!res.ok) return list && res.status >= 500 ? news(read, { kind: "unreachable" }) : undefined;
-          return res.clone().json().then(function (body) {
-            if (list) news(read, { kind: "sessions", body: body });
-            else if (body.required && !body.authenticated) news(read, { kind: "sign-in" });
-          });
-        },
-        function (err) {
-          if (list && !(err && err.name === "AbortError")) news(read, { kind: "unreachable" });
-        }
-      ).catch(function () {});
+      var signal = list && init && init.signal;
+      if (signal) {
+        var asked = Date.now();
+        // After POLL_DEADLINE_MS (web/src/hooks/useSessions.ts) the dashboard gives a list up and shows "Disconnected".
+        // One given up earlier made way for a newer one or the sign-in page, or had another reader's own limit.
+        signal.addEventListener("abort", function () {
+          if (Date.now() - asked > ${POLL_DEADLINE_MS - 1000}) news(read, { kind: "unreachable" });
+        });
+      }
+      answer.then(function (res) {
+        return res.clone().json().then(function (body) {
+          if (check) return res.ok && body.required && !body.authenticated && news(read, { kind: "sign-in" });
+          if (res.ok && body.sessions) return news(read, { kind: "sessions", body: body });
+          // aoe's own refusals. The dashboard is still connected then, and says itself when one ends the sign-in.
+          if (!/^(login_required|unauthorized|rate_limited)$/.test(body.error)) throw body;
+        });
+      }).catch(function () {
+        // As the dashboard: any other answer than a list means that the server is not there.
+        if (list && !(signal && signal.aborted)) news(read, { kind: "unreachable" });
+      });
     }
     return answer;
   };
