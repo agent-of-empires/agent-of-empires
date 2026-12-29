@@ -92,7 +92,7 @@ export function ServerPage(props: {
     loaded.current = false;
     onState(origin, { kind: "unreachable" });
     props.onSwitcher(origin, false);
-    props.onAway(origin, false);
+    watch.fails();
   };
   const reload = () => {
     onState(origin, { kind: "connecting" });
@@ -119,9 +119,9 @@ export function ServerPage(props: {
   }, [name]);
 
   const [watch] = useState(() =>
-    wayBack((back) => {
+    wayBack((back, failed) => {
       props.onAway(origin, back);
-      if (back) onState(origin, { kind: "connecting" });
+      if (back && !failed) onState(origin, { kind: "connecting" });
     }),
   );
   const answer = useRef<((unsaved: boolean) => void) | null>(null);

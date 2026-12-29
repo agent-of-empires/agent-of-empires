@@ -76,14 +76,17 @@ export function bridgeScript(key: string, serverName: string): string {
   window.aoeAppUnsaved = function (unsaved) { post({ kind: "unsaved", unsaved: unsaved }); };
   // A page that loads again is neither signed in nor signed out, and has no switcher, until it says so.
   var switcher = false;
+  var other = false;
   function begin() {
     post({ kind: "connecting" });
     post({ kind: "switcher", shown: switcher });
+    if (other) post({ kind: "other" });
   }
   begin();
   // Only the dashboard has this script.
   document.addEventListener("DOMContentLoaded", function () {
-    if (!document.querySelector('script[src="/theme-bootstrap.js"]')) post({ kind: "other" });
+    other = !document.querySelector('script[src="/theme-bootstrap.js"]');
+    if (other) post({ kind: "other" });
   });
   // Back from another document the page can go on where it was, without running this again.
   window.addEventListener("pageshow", function (event) {

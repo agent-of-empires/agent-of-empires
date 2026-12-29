@@ -462,30 +462,68 @@ test("the dashboard's own switcher opens the app's list, every time it is tapped
   assert.deepEqual(renamed, [`aoe-app-renamed ${name}`]);
 });
 
-test("a link that leaves the dashboard for another document of the server shows the way back", async () => {
-  const said: boolean[] = [];
-  const web = wayBack((back) => said.push(back));
-  /** What one document says, as the web view hands it on. `null` runs no script. */
-  const opens = (html: string | null, canGoBack = true) => {
-    said.length = 0;
-    web.starts();
-    const words = html === null ? [] : page(async () => new Response(), html).first;
+/** Follows a web view through documents of a server. `null` is one that runs no script. */
+function webView() {
+  const said: string[] = [];
+  const web = wayBack((back, failed) => said.push(`${back ? "Back" : "no Back"}${failed ? ", failed" : ""}`));
+  const hear = (words: ReturnType<typeof readMessage>[], canGoBack: boolean) =>
     words.forEach((word) => word && web.says(word.kind, canGoBack));
-    web.loaded(canGoBack);
-    return said.at(-1);
+  /** Opens one, and returns what it does once it is back from WebKit's cache. */
+  const opens = (html: string | null, { canGoBack = true, status = 200 } = {}) => {
+    web.starts();
+    if (status >= 500) web.fails();
+    const { first, sent, heard } = page(async () => new Response(), html ?? "");
+    if (html !== null) hear(first, canGoBack);
+    if (status < 500) web.loaded(canGoBack);
+    return () => {
+      web.starts();
+      sent.length = 0;
+      heard.pageshow!({ persisted: true });
+      hear(
+        sent.map((text) => readMessage(text, "k")),
+        canGoBack,
+      );
+      web.loaded(canGoBack);
+    };
   };
-  const home = dashboard("../index.html");
-  assert.equal(opens(home, false), false);
-  assert.equal(opens('{"version":"1.31.0"}'), true, "the server's own answer, such as /api/about");
-  assert.equal(opens(home), false, "back");
-  assert.equal(opens(null), true, "a PDF");
-  assert.equal(opens("<title>Sign in</title>", false), false, "a proxy's sign-in has nothing behind it");
-  // After Cancel the page stays, and so does its card.
-  let asked = 0;
-  opens(home);
+  return { web, opens, now: () => said.at(-1), said };
+}
+const ANSWER = '{"version":"1.31.0"}';
+
+test("a link that leaves the dashboard for another document of the server shows the way back", async () => {
+  const { opens, now, said } = webView();
+  opens(dashboard("../index.html"), { canGoBack: false });
+  assert.equal(now(), "no Back");
+  // Cancel leaves the page where it is, and the same link after a yes does not.
+  const follow = () => void opens(ANSWER);
   said.length = 0;
-  await loadAgain({ unsaved: async () => true }, () => asked++, web.starts);
-  assert.deepEqual([asked, said], [1, []]);
+  await loadAgain({ unsaved: async () => true }, () => {}, follow);
+  assert.deepEqual(said, []);
+  await loadAgain({ unsaved: async () => true }, (load) => load(), follow);
+  assert.equal(now(), "Back", "the server's own answer, such as /api/about");
+  opens(dashboard("../index.html"));
+  assert.equal(now(), "no Back");
+  opens(null);
+  assert.equal(now(), "Back", "a PDF");
+  opens("<title>Sign in</title>", { canGoBack: false });
+  assert.equal(now(), "no Back", "a proxy's sign-in has nothing behind it");
+});
+
+test("Back stays while the dashboard is still behind a document, also one from the cache or one that fails", () => {
+  const { web, opens, now } = webView();
+  const dashboardAgain = opens(dashboard("../index.html"), { canGoBack: false });
+  const answerAgain = opens(ANSWER);
+  opens("<h1>another document</h1>");
+  answerAgain();
+  assert.equal(now(), "Back", "from the cache");
+  // No network: no document comes, and nothing is said.
+  web.starts();
+  web.fails();
+  assert.equal(now(), "Back");
+  opens("<h1>Bad gateway</h1>", { status: 502 });
+  assert.equal(now(), "Back, failed", "and the server stays unreachable");
+  dashboardAgain();
+  assert.equal(now(), "no Back");
 });
 
 test("a page that goes on after Back says again what it is", async () => {

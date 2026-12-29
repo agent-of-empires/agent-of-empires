@@ -211,12 +211,22 @@ function Home() {
         />
       )}
       {current && !switcher && !scanning && keyboard !== "cramped" && (
-        <View>
+        <View style={styles.top}>
+          {left && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Back to ${current.name}`}
+              style={styles.back}
+              onPress={() => pages.current[current.origin]?.goBack()}
+            >
+              <Text style={styles.backText}>‹ Back</Text>
+            </Pressable>
+          )}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`${current.name}, switch server`}
             hitSlop={{ top: 4 }}
-            style={[styles.bar, left && styles.besideBack]}
+            style={styles.bar}
             onPress={() => {
               pages.current[current.origin]?.closeKeyboard();
               openServers();
@@ -234,16 +244,6 @@ function Home() {
             </View>
             <Text style={styles.chevron}>⌄</Text>
           </Pressable>
-          {left && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Back to ${current.name}`}
-              style={styles.back}
-              onPress={() => pages.current[current.origin]?.goBack()}
-            >
-              <Text style={styles.backText}>‹ Back</Text>
-            </Pressable>
-          )}
         </View>
       )}
       <View style={styles.body}>
@@ -322,13 +322,13 @@ const makeStyles = (colors: Colors) =>
   StyleSheet.create({
     screen: { flex: 1, backgroundColor: colors.surface },
     body: { flex: 1 },
-    bar: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, minHeight: 40 },
+    bar: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, minHeight: 40 },
     barText: { flexShrink: 1 },
     barName: { color: colors.text, fontSize: 16, fontWeight: "500" },
     barAddress: { color: colors.dim, fontSize: 12 },
     chevron: { color: colors.dim, fontSize: 16 },
-    besideBack: { paddingHorizontal: 80 },
-    back: { position: "absolute", left: 0, top: 0, bottom: 0, justifyContent: "center", paddingHorizontal: 16 },
+    top: { flexDirection: "row" },
+    back: { justifyContent: "center", paddingHorizontal: 16 },
     backText: { color: colors.link, fontSize: 16 },
     cover: { zIndex: 3, backgroundColor: colors.surface },
     welcome: { flexGrow: 1, justifyContent: "center", padding: 24 },
