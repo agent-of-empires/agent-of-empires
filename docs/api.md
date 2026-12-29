@@ -2168,8 +2168,9 @@ returns an epoch-bound target for an existing, running Terminal pane. It
 does not start a Session, run launch hooks or attach a tmux client.
 `409 attach_selection_busy` means no Session has been selected yet. The
 CLI briefly retries only that refusal, on the same Daemon and epoch.
-Once a Session is selected, the Daemon waits up to one second for another
-operation on it, then answers `409 lifecycle_locked`. The CLI does not
+Once a Session is selected, the Daemon tries again for up to one second
+while a lock it needs is taken, and checks the Session anew each time. If
+the lock stays taken, it answers `409 lifecycle_locked`. The CLI does not
 retry that.
 
 The Daemon checks the profile and runtime epoch at admission. The CLI asks
