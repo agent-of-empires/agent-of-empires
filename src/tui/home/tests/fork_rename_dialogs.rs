@@ -200,6 +200,54 @@ fn a_sandboxed_structured_session_forks_without_asking_about_the_host() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+#[serial]
+fn a_sandboxed_terminal_session_forks_sandboxed_unless_turned_off() {
+    let mut env = create_test_env_empty();
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, _) = crate::session::test_support::probing_container_runtime(dir.path());
+    crate::session::config::update_config(|c| {
+        c.sandbox.enabled_by_default = false;
+        c.sandbox.environment = vec!["OWN=1".into()];
+    })
+    .unwrap();
+    let mut inst = observed_fork_parent("claude");
+    inst.project_path = dir.path().to_str().unwrap().into();
+    inst.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+    let id = inst.id.clone();
+    env.view.add_instance(inst);
+    env.view.selected_session = Some(id);
+
+    env.view.open_fork_from_selection();
+
+    let dialog = env.view.new_dialog.as_mut().expect("fork dialog");
+    let mut press = |code| dialog.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    let body = |result| {
+        let DialogResult::Submit(data) = result else {
+            panic!("the fork dialog did not submit on Enter");
+        };
+        let body = crate::tui::home::creation::wizard_create_body(&data, None, None);
+        serde_json::to_value(body).unwrap()
+    };
+    let kept = body(press(KeyCode::Enter));
+    assert!(
+        kept["sandbox"] == true && kept["sandbox_image"].is_null(),
+        "{kept}"
+    );
+    for field in ["extra_env", "hook_env"] {
+        assert!(kept[field].as_array().is_none_or(Vec::is_empty), "{kept}");
+    }
+
+    // From Title: unfold More options, then go down to Sandbox and toggle it.
+    let (tab, space) = (KeyCode::Tab, KeyCode::Char(' '));
+    for code in [tab, space, tab, tab, tab, tab, space] {
+        press(code);
+    }
+    let off = body(press(KeyCode::Enter));
+    assert_eq!(off["sandbox"], false, "{off}");
+}
+
 /// Renaming a group to its own path is a no-op, renaming onto an existing group fails, and a
 /// real rename re-sorts the list.
 #[tokio::test]
