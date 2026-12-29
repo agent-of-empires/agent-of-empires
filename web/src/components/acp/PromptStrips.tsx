@@ -506,7 +506,7 @@ export function QueuedPromptsStrip({
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
-          className="mt-1.5 w-full rounded-md border border-dashed border-status-unread/40 px-2 py-1 text-[11px] md:text-meta font-medium uppercase tracking-wider text-text-subtle hover:bg-surface-800/60 hover:text-text-primary"
+          className="mt-1.5 w-full rounded-md border border-dashed border-surface-600 px-2 py-1 text-[11px] md:text-meta font-medium uppercase tracking-wider text-text-subtle hover:bg-surface-800/60 hover:text-text-primary"
         >
           {layout.toggleLabel}
         </button>
@@ -560,8 +560,8 @@ function QueuedPromptRow({
   const isLong = isQueuedPromptLong(prompt.text);
 
   return (
-    <li className="group flex items-start gap-2 rounded-lg border border-dashed border-status-unread/60 bg-transparent px-2.5 py-1.5">
-      <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-status-unread/15 text-[10px] md:text-meta font-semibold text-status-unread">
+    <li className="group flex items-start gap-2 rounded-lg border border-dashed border-surface-600 bg-transparent px-2.5 py-1.5">
+      <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-surface-700 text-[10px] md:text-meta font-semibold text-text-secondary">
         ⏱
       </span>
       {editing ? (
@@ -601,7 +601,7 @@ function QueuedPromptRow({
                 e.stopPropagation();
                 setRowExpanded((v) => !v);
               }}
-              className={`${ROW_CONTROL} text-[11px] md:text-meta font-medium text-status-unread hover:text-text-primary`}
+              className={`${ROW_CONTROL} text-[11px] md:text-meta font-medium text-text-secondary hover:text-text-primary`}
               aria-label={rowExpanded ? "Collapse queued message" : "Show full queued message"}
             >
               {rowExpanded ? "Show less" : "…"}
@@ -615,7 +615,7 @@ function QueuedPromptRow({
               {prompt.attachments.map((att, i) => (
                 <span
                   key={`${att.name ?? att.kind}-${i}`}
-                  className="flex items-center gap-1 rounded border border-status-unread/40 py-0.5 pl-0.5 pr-1.5 text-[10px] md:text-meta text-text-secondary"
+                  className="flex items-center gap-1 rounded border border-surface-600 py-0.5 pl-0.5 pr-1.5 text-[10px] md:text-meta text-text-secondary"
                   title={att.name ?? att.kind}
                 >
                   {att.kind === "image" && att.dataB64 ? (
@@ -716,7 +716,7 @@ function QueuedRowAction({
       title="Send this message now"
       aria-label="Send this queued message now"
       data-testid="queued-send-now"
-      className={`${ROW_CONTROL} text-status-unread hover:bg-surface-800 hover:text-text-primary`}
+      className={`${ROW_CONTROL} text-text-secondary hover:bg-surface-800 hover:text-text-primary`}
     >
       <SendHorizontal className="h-3.5 w-3.5" />
     </button>
