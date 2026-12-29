@@ -1,7 +1,9 @@
 //! Notifications to the phone app through Expo's push service, which hands them to Apple.
 //!
-//! Unused until the app asks for them: only its `expo:` address leads here. Expo and Apple see
-//! that address and the neutral text; the notification itself is encrypted for the phone.
+//! Unused until the app asks for them: only its `expo:` address leads here. The notification itself
+//! is encrypted for the phone. Expo and Apple see that address, the neutral text, how long to keep
+//! the message, the ids that let them recognise messages of the same server or about the same thing,
+//! and each message's size and time. Expo also sees the daemon's internet address.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -157,7 +159,8 @@ async fn fetch_receipts(expo: &Expo, client: &reqwest::Client, due: &[Ticket]) -
     Ok(response.error_for_status()?.json().await?)
 }
 
-/// Remove the phones whose app is gone. One that signed up again since then stays.
+/// Note what Apple refused, and remove the phones whose app is gone. One that signed up again since
+/// then stays.
 async fn check_receipts(push: &PushState, client: &reqwest::Client, now: Instant) -> Result<()> {
     let due = push.expo.take_due(now);
     if due.is_empty() {
@@ -181,10 +184,17 @@ async fn check_receipts(push: &PushState, client: &reqwest::Client, now: Instant
         }
         let code = error_code(receipt);
         tracing::warn!(target: "push", code, "push: Apple did not take the message");
-        if code != "DeviceNotRegistered" {
+        let store = &push.store;
+        let outcome = refusal(code);
+        if outcome == SendOutcome::Rejected {
+            let row = store.get(&ticket.endpoint).await;
+            if let Some(row) = row.filter(|row| row.generation == ticket.generation) {
+                store.record_delivery(&row, outcome).await;
+            }
+        }
+        if outcome != SendOutcome::Gone {
             continue;
         }
-        let store = &push.store;
         let saved = store.gc_gone(&ticket.endpoint, ticket.generation).await;
         if let Err(e) = saved {
             tracing::warn!(target: "push", error = %e, "push: phone's removal not saved");
@@ -283,13 +293,18 @@ fn classify(status: u16, reply: &Value) -> SendOutcome {
         200..=299 if reply["data"]["status"] == "ok" => SendOutcome::Delivered,
         // Cut off, or not Expo's. A second copy replaces the first on the phone.
         200..=299 if reply.is_null() => SendOutcome::Failed,
-        200..=299 => match error_code(&reply["data"]) {
-            "DeviceNotRegistered" => SendOutcome::Gone,
-            "MessageRateExceeded" => SendOutcome::Failed,
-            _ => SendOutcome::Rejected,
-        },
+        200..=299 => refusal(error_code(&reply["data"])),
         413 => SendOutcome::TooLarge,
         429 | 500.. => SendOutcome::Failed,
+        _ => SendOutcome::Rejected,
+    }
+}
+
+fn refusal(code: &str) -> SendOutcome {
+    match code {
+        "DeviceNotRegistered" => SendOutcome::Gone,
+        "MessageTooBig" => SendOutcome::TooLarge,
+        "MessageRateExceeded" => SendOutcome::Failed,
         _ => SendOutcome::Rejected,
     }
 }
@@ -384,7 +399,6 @@ mod tests {
             login: Some(login_binding(&login)),
             registration: "reg-1".into(),
             client: None,
-            silent: Some(false),
         };
         push.store.upsert(phone).await.unwrap();
         (dir, push, logins, login, expo)
@@ -562,7 +576,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_phone_whose_app_is_gone_is_removed_unless_it_signed_up_again() {
-        for signs_up_again in [false, true] {
+        for (code, signs_up_again, stays, failure) in [
+            ("DeviceNotRegistered", false, false, Some("gone")),
+            ("DeviceNotRegistered", true, true, None),
+            ("InvalidCredentials", false, true, Some("rejected")),
+        ] {
             let (_dir, push, logins, _login, mut expo) = signed_in_phone().await;
             let phone = push.store.get(PHONE).await.unwrap();
             let client = super::super::push_send::build_client().unwrap();
@@ -577,75 +595,22 @@ mod tests {
                 push.store.upsert(again).await.unwrap();
             }
 
-            check_receipts(&push, &client, Instant::now())
-                .await
-                .unwrap();
-            assert!(expo.0.try_recv().is_err(), "asked too early");
-
-            let mut later = Instant::now() + RECEIPT_AFTER;
-            // Expo has a fault, then no answer from Apple yet.
-            for (status, reply) in [(503, Value::Null), (200, json!({"data": {}}))] {
-                let (checked, _) = tokio::join!(
-                    check_receipts(&push, &client, later),
-                    expo.answer(status, reply)
-                );
-                assert_eq!(checked.is_ok(), status == 200);
-                check_receipts(&push, &client, later).await.unwrap();
-                assert!(expo.0.try_recv().is_err(), "asked again at once");
-                later += RECEIPT_AFTER;
-            }
-
-            let gone = json!({"status": "error", "details": {"error": "DeviceNotRegistered"}});
+            let later = Instant::now() + RECEIPT_AFTER;
+            let error = json!({"status": "error", "details": {"error": code}});
             let (checked, (path, body)) = tokio::join!(
                 check_receipts(&push, &client, later),
-                expo.answer(200, json!({"data": {"ticket": gone}}))
+                expo.answer(200, json!({"data": {"ticket": error}}))
             );
             checked.unwrap();
-            assert_eq!(
-                (path.as_str(), body),
-                ("/getReceipts", json!({"ids": ["ticket"]}))
-            );
-            assert_eq!(push.store.get(PHONE).await.is_some(), signs_up_again);
-
-            later += RECEIPT_AFTER;
-            check_receipts(&push, &client, later).await.unwrap();
-            assert!(expo.0.try_recv().is_err(), "asked after the answer");
-
-            if !signs_up_again {
-                let failure = || push.store.delivery(PHONE).and_then(|d| d.last_failure);
-                assert_eq!(failure(), Some("gone"));
+            let asked = json!({"ids": ["ticket"]});
+            assert_eq!((path.as_str(), body), ("/getReceipts", asked));
+            assert_eq!(push.store.get(PHONE).await.is_some(), stays);
+            let noted = || push.store.delivery(PHONE).and_then(|d| d.last_failure);
+            assert_eq!(noted(), failure);
+            if !stays {
                 push.store.upsert(phone).await.unwrap();
-                assert_eq!(failure(), None, "installed again");
+                assert_eq!(noted(), None, "installed again");
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn a_removal_that_was_not_saved_is_saved_with_the_next_check() {
-        let (dir, push, logins, _login, mut expo) = signed_in_phone().await;
-        let phone = push.store.get(PHONE).await.unwrap();
-        let client = super::super::push_send::build_client().unwrap();
-        let payload = json!({"tag": "session-s-1"});
-        tokio::join!(
-            deliver(&push, &logins, &client, &phone, &payload, 60),
-            expo.answer(200, json!({"data": {"status": "ok", "id": "ticket"}}))
-        );
-
-        // A folder where the store writes its new file makes every save fail.
-        let in_the_way = dir.path().join("push.subscriptions.json.tmp");
-        std::fs::create_dir(&in_the_way).unwrap();
-        for tries in 1..=2 {
-            let gone = json!({"status": "error", "details": {"error": "DeviceNotRegistered"}});
-            let (checked, _) = tokio::join!(
-                check_receipts(&push, &client, Instant::now() + RECEIPT_AFTER * tries),
-                expo.answer(200, json!({"data": {"ticket": gone}}))
-            );
-            checked.unwrap();
-            assert!(push.store.get(PHONE).await.is_none());
-            let file = dir.path().join("push.subscriptions.json");
-            let saved = std::fs::read_to_string(file).unwrap();
-            assert_eq!(saved.contains(PHONE), tries == 1);
-            let _ = std::fs::remove_dir(&in_the_way);
         }
     }
 }

@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { onDaemonChanged } from "../lib/connectionState";
 import { isIOS, isNativeApp, isSecureOrigin, isStandalone, supportsPush } from "../lib/platform";
-import { inPhoneApp, pushDevice, type DeviceSubscription } from "../lib/pushDevice";
+import { AppTooSlow, inPhoneApp, pushDevice, type DeviceSubscription } from "../lib/pushDevice";
 import {
   classifyPushHealth,
   hasFreshGoneFailure,
@@ -40,7 +40,13 @@ function unsupportedState(): PushState | null {
 }
 
 const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
-const errorState = (e: unknown): PushState => ({ kind: "error", message: messageOf(e) });
+const errorState = (e: unknown): PushState => ({
+  kind: "error",
+  message:
+    e instanceof AppTooSlow
+      ? "The aoe app took too long to respond, so notifications may not be on. Press Enable notifications to try again."
+      : messageOf(e),
+});
 
 function postPush(path: string, body: unknown): Promise<Response> {
   return fetch(`/api/push/${path}`, {
@@ -59,8 +65,8 @@ interface PushStatus {
 }
 
 async function fetchStatus(endpoint: string | undefined): Promise<PushStatus> {
-  const query = endpoint ? `?endpoint=${encodeURIComponent(endpoint)}` : "";
-  const resp = await fetch(`/api/push/status${query}`);
+  const headers = endpoint ? { "X-Aoe-Push-Endpoint": endpoint } : undefined;
+  const resp = await fetch("/api/push/status", { headers });
   if (!resp.ok) throw new Error(`Could not fetch push status (${resp.status})`);
   return (await resp.json()) as PushStatus;
 }

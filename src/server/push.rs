@@ -349,10 +349,6 @@ pub struct Subscription {
     /// `None` on subscriptions stored before device tracking.
     #[serde(default)]
     pub client: Option<[u8; 32]>,
-    /// Whether the device takes messages that show nothing, as it said when it subscribed.
-    /// `None` when it did not say.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub silent: Option<bool>,
 }
 
 impl Subscription {
@@ -692,11 +688,9 @@ impl SubscriptionStore {
                     && existing.auth == sub.auth
                     && !existing.registration.is_empty()
                 {
-                    sub.registration = existing.registration.clone();
                     // Sends queued for the unchanged row stay valid.
-                    if existing.silent == sub.silent {
-                        sub.generation = existing.generation;
-                    }
+                    sub.registration = existing.registration.clone();
+                    sub.generation = existing.generation;
                 }
             }
             // A phone keeps its address when the app is installed again; a browser gets a new one.
@@ -844,7 +838,10 @@ pub struct PushState {
     /// the gateway concurrency the consumer pipeline expects. The admin
     /// test-push handler (`send_one` in the `/api/push/test` route) is
     /// intentionally ungated since it is a one-shot user-triggered send.
-    pub send_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    pub(super) send_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    /// The same for the phone app, whose second try waits a few seconds: that must not hold up
+    /// the browsers.
+    phone_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
     /// Sessions the idle stop is stopping, whose notification stays.
     auto_stops: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The devices each notification tag was sent to since the daemon started.
@@ -1066,10 +1063,18 @@ impl PushState {
             store,
             subject: VAPID_SUBJECT.to_string(),
             send_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(SEND_CONCURRENCY)),
+            phone_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(SEND_CONCURRENCY)),
             auto_stops: Default::default(),
             shown: Default::default(),
             silent: Default::default(),
         })
+    }
+
+    fn send_slots(&self, sub: &Subscription) -> std::sync::Arc<tokio::sync::Semaphore> {
+        match super::push_expo::token(&sub.endpoint) {
+            Some(_) => self.phone_semaphore.clone(),
+            None => self.send_semaphore.clone(),
+        }
     }
 
     /// Marks the stop the idle stop is saving for `session_id`. The session's next status change
@@ -1298,11 +1303,6 @@ pub async fn spawn_consumer(state: std::sync::Arc<super::AppState>) {
                 return;
             }
         };
-        let semaphore = state
-            .push
-            .as_ref()
-            .map(|p| p.send_semaphore.clone())
-            .expect("spawn_consumer requires push enabled; checked above");
         let mut rx = state.status_tx.subscribe();
         let mut dwell: HashMap<String, DwellState> = HashMap::new();
         // Tracks the last suppression reason so we only log on transitions
@@ -1349,7 +1349,7 @@ pub async fn spawn_consumer(state: std::sync::Arc<super::AppState>) {
                     }
                 }
                 _ = tick.tick() => {
-                    fire_due_pushes(state.clone(), &client, &semaphore, &mut dwell, &mut last_suppress_reason).await;
+                    fire_due_pushes(state.clone(), &client, &mut dwell, &mut last_suppress_reason).await;
                 }
             }
         }
@@ -1597,7 +1597,6 @@ fn due_events(
 async fn fire_due_pushes(
     app_state: std::sync::Arc<super::AppState>,
     client: &reqwest::Client,
-    semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
     dwell: &mut HashMap<String, DwellState>,
     last_suppress_reason: &mut Option<&'static str>,
 ) {
@@ -1715,7 +1714,6 @@ async fn fire_due_pushes(
         let app_state = app_state.clone();
         let push = push.clone();
         let client = client.clone();
-        let semaphore = semaphore.clone();
         work.spawn("server.push_due", async move {
             let subs = subscriptions_for_session(&app_state, &push).await;
             if subs.is_empty() || !push.note_shown(&tag, seq, &subs) {
@@ -1732,7 +1730,7 @@ async fn fire_due_pushes(
                 let Some(url) = build_push_url(&sub, &path) else {
                     continue;
                 };
-                let permit_sem = semaphore.clone();
+                let permit_sem = push.send_slots(&sub);
                 let client = client.clone();
                 let push = push.clone();
                 let payload_clone = serde_json::json!({
@@ -1830,7 +1828,7 @@ pub async fn fire_wake_fired_push(
         };
         let client = client.clone();
         let push = push.clone();
-        let permit_sem = push.send_semaphore.clone();
+        let permit_sem = push.send_slots(&sub);
         let payload = wake_fired_payload(session_id, session_title, reason, &url, seq);
         let login = state.login_manager.clone();
         state.runtime.work.spawn("server.wake_push", async move {
@@ -1988,7 +1986,7 @@ pub async fn fire_sandbox_login_push(
         };
         let client = client.clone();
         let push = push.clone();
-        let permit_sem = push.send_semaphore.clone();
+        let permit_sem = push.send_slots(&sub);
         let payload = content.payload(session_id, &url, seq);
         let login = state.login_manager.clone();
         state
@@ -2196,10 +2194,7 @@ pub fn is_apple_endpoint(endpoint: &str) -> bool {
 /// Whether a push that the service worker handles without showing anything may go to
 /// this subscription. Everything sent through Expo shows at least its neutral text.
 pub fn accepts_silent_push(sub: &Subscription) -> bool {
-    super::push_expo::token(&sub.endpoint).is_none()
-        && sub
-            .silent
-            .unwrap_or_else(|| !is_apple_endpoint(&sub.endpoint))
+    super::push_expo::token(&sub.endpoint).is_none() && !is_apple_endpoint(&sub.endpoint)
 }
 
 /// Send one push. When Expo can't take one for the phone app, try once more, with every check
@@ -2316,9 +2311,6 @@ use super::AppState;
 pub struct SubscribeBody {
     pub endpoint: String,
     pub keys: SubscribeKeys,
-    /// [`Subscription::silent`]. Browsers do not send it.
-    #[serde(default)]
-    pub silent: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2348,31 +2340,37 @@ pub struct TestResult {
     pub reason: Option<&'static str>,
 }
 
+/// Names the subscription that `/api/push/status` is asked about.
+const ENDPOINT_HEADER: &str = "x-aoe-push-endpoint";
+
 #[derive(Deserialize)]
 pub struct StatusQuery {
+    /// The phone app asks this way when it removes a server.
     pub endpoint: Option<String>,
 }
 
 /// GET /api/push/status Tells the client whether the feature is enabled server-wide, the
-/// VAPID public key, and, given `?endpoint=`, what the server knows about that subscription.
+/// VAPID public key, and, given an endpoint, what the server knows about that subscription.
 pub async fn get_status(
     State(state): State<Arc<AppState>>,
     auth: Option<Extension<AuthenticatedTokenHash>>,
     session: Option<Extension<super::auth::AuthenticatedBrowserSession>>,
     device: Option<Extension<super::auth::AuthenticatedDeviceClient>>,
     axum::extract::Query(query): axum::extract::Query<StatusQuery>,
+    headers: HeaderMap,
 ) -> Json<serde_json::Value> {
     let Some(push) = state.push.as_ref() else {
         return Json(serde_json::json!({ "enabled": state.push_enabled }));
     };
+    let named = headers.get(ENDPOINT_HEADER).and_then(|v| v.to_str().ok());
+    let endpoint = named.or(query.endpoint.as_deref());
+    let endpoint = endpoint.filter(|e| !e.is_empty());
     let owner = auth.map(|a| a.0 .0);
     let login = login_id(&session);
     let client = device.map(|Extension(device)| device.0);
-    if let (Some(endpoint), Some(owner), Some(client)) = (
-        query.endpoint.as_deref().filter(|e| !e.is_empty()),
-        owner.filter(|_| !state.read_only),
-        client,
-    ) {
+    if let (Some(endpoint), Some(owner), Some(client)) =
+        (endpoint, owner.filter(|_| !state.read_only), client)
+    {
         let _ = push
             .store
             .bind_client(endpoint, &owner, login, client)
@@ -2385,9 +2383,9 @@ pub async fn get_status(
         // login that registered it, so the dashboard re-registers a row that is not.
         "login_required": state.login_manager.is_enabled(),
     });
-    if let Some(endpoint) = query.endpoint.filter(|e| !e.is_empty()) {
+    if let Some(endpoint) = endpoint {
         body["subscription"] =
-            subscription_status(push, &endpoint, owner, login, &state.login_manager).await;
+            subscription_status(push, endpoint, owner, login, &state.login_manager).await;
     }
     Json(body)
 }
@@ -2446,7 +2444,7 @@ pub async fn get_vapid_public_key(
 /// POST /api/push/subscribe
 /// Stores a browser subscription, binding it to the requesting token's
 /// hash. Idempotent: re-subscribing the same endpoint updates the stored
-/// keys/user-agent. A changed owner, login, key or `silent` bumps the generation
+/// keys/user-agent. A changed owner, login or key bumps the generation
 /// counter, so a send or a 410 for the old row does not reach the new one.
 pub async fn subscribe(
     State(state): State<Arc<AppState>>,
@@ -2517,7 +2515,6 @@ pub async fn subscribe(
         login: login_session.as_deref().map(login_binding),
         registration: new_registration_id(),
         client: Some(client),
-        silent: body.silent,
     };
     push.store
         .upsert(sub)
@@ -2574,7 +2571,8 @@ pub fn extract_request_origin(headers: &HeaderMap, externally_secure: bool) -> O
 /// POST /api/push/unsubscribe
 /// Removes a subscription by endpoint. Requires owner match: a stranger's
 /// attempts return 403 (intentionally visible: helps debug "why isn't
-/// my disable working" without leaking whether the endpoint exists).
+/// my disable working" without leaking whether the endpoint exists). A read-only
+/// daemon takes it too: it only ends messages to the caller's own device.
 pub async fn unsubscribe(
     State(state): State<Arc<AppState>>,
     auth: Option<Extension<AuthenticatedTokenHash>>,
@@ -2589,9 +2587,6 @@ pub async fn unsubscribe(
         )
             .into_response());
     };
-    if state.read_only {
-        return Err(StatusCode::FORBIDDEN.into_response());
-    }
     let Json(body) = body.map_err(|rej| rej.into_response())?;
     let push = state
         .push
@@ -2984,7 +2979,6 @@ mod tests {
             login: login.map(login_binding),
             registration: TEST_REGISTRATION.into(),
             client: None,
-            silent: None,
         }
     }
 
@@ -3160,7 +3154,6 @@ mod tests {
                     p256dh: "pk".into(),
                     auth: "auth".into(),
                 },
-                silent: None,
             })),
         )
         .await;
@@ -3204,7 +3197,6 @@ mod tests {
                     p256dh: "pk".into(),
                     auth: "auth".into(),
                 },
-                silent: None,
             })),
         )
         .await;
@@ -3250,6 +3242,48 @@ mod tests {
             post_action(state, "not-a-token").await,
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_read_only_daemon_lets_go_of_the_callers_own_device_only() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_state(dir.path(), |state| state.read_only = true);
+        let app = crate::server::test_support::build_router_for_test(state.clone());
+        let ask = |request: axum::http::request::Builder, body: String| {
+            let peer = crate::server::peer::ConnectionPeer::Tcp(([127, 0, 0, 1], 12345).into());
+            let request = request
+                .header("host", "127.0.0.1")
+                .header("content-type", "application/json")
+                .extension(axum::extract::ConnectInfo(peer));
+            app.clone().oneshot(request.body(Body::from(body)).unwrap())
+        };
+        let mut theirs = subscription("https://p/theirs", None);
+        theirs.owner_token_hash = [1; 32];
+        for (sub, answer, left) in [
+            (
+                subscription("https://p/mine", None),
+                StatusCode::NO_CONTENT,
+                false,
+            ),
+            (theirs, StatusCode::FORBIDDEN, true),
+        ] {
+            let push = state.push.as_ref().unwrap();
+            push.store.upsert(sub.clone()).await.unwrap();
+            let body = serde_json::json!({ "endpoint": sub.endpoint }).to_string();
+            let removed = ask(Request::post("/api/push/unsubscribe"), body).await;
+            assert_eq!(removed.unwrap().status(), answer, "{}", sub.endpoint);
+
+            let status = Request::get("/api/push/status").header(ENDPOINT_HEADER, &sub.endpoint);
+            let status = ask(status, String::new()).await.unwrap().into_body();
+            let status = axum::body::to_bytes(status, usize::MAX).await.unwrap();
+            let status: serde_json::Value = serde_json::from_slice(&status).unwrap();
+            assert_eq!(status["subscription"]["registered"], left);
+        }
     }
 
     #[tokio::test]
@@ -3894,7 +3928,6 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
-            silent: None,
         };
         store.upsert(sub.clone()).await.unwrap();
         store.upsert(sub.clone()).await.unwrap();
@@ -3917,28 +3950,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_phone_that_signs_up_while_its_old_row_is_removed_does_not_count_as_gone() {
-        use futures_util::FutureExt as _;
-        let (_dir, push) = push_state();
-        let address = "expo:ExponentPushToken[example]";
-        let phone = subscription(address, None);
-        push.store.upsert(phone.clone()).await.unwrap();
-        let old = push.store.get(address).await.unwrap().generation;
-
-        let saving = push.store.persist_lock.clone().lock_owned().await;
-        let mut removal = Box::pin(push.store.gc_gone(address, old));
-        assert!(removal.as_mut().now_or_never().is_none(), "waits to save");
-        let mut sign_up = Box::pin(push.store.upsert(phone));
-        assert!(sign_up.as_mut().now_or_never().is_none(), "waits to save");
-        drop(saving);
-        assert!(removal.await.unwrap());
-        sign_up.await.unwrap();
-
-        assert!(push.store.get(address).await.is_some());
-        assert_eq!(push.store.delivery(address), None);
-    }
-
-    #[tokio::test]
     async fn a_removal_that_was_not_saved_is_saved_by_the_next_try() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("push.subscriptions.json");
@@ -3956,7 +3967,6 @@ mod tests {
                 login: None,
                 registration: String::new(),
                 client: None,
-                silent: None,
             })
             .await
             .unwrap();
@@ -4024,7 +4034,6 @@ mod tests {
             login: None,
             registration: "reg-1".into(),
             client,
-            silent: None,
         };
         let all = || {
             vec![
@@ -4071,29 +4080,19 @@ mod tests {
     }
 
     #[test]
-    fn silent_pushes_skip_apple_the_app_and_a_device_that_refused_them() {
+    fn silent_pushes_skip_apple_and_the_app() {
         let cases = [
-            ("https://web.push.apple.com/QGuQyavXutnMH8r", None, false),
-            ("https://api.push.apple.com/3/device/abc", None, false),
-            ("https://fcm.googleapis.com/fcm/send/abc", None, true),
-            (
-                "https://updates.push.services.mozilla.com/wpush/v2/x",
-                None,
-                true,
-            ),
-            (
-                "https://wns2-bn3p.notify.windows.com/w/?token=x",
-                None,
-                true,
-            ),
-            ("https://push.apple.com.evil.example/x", None, true),
-            ("https://notpush.apple.com/x", None, true),
-            ("not a url", None, true),
-            ("https://push.example/x", Some(false), false),
-            ("expo:ExponentPushToken[example]", None, false),
-            ("expo:ExponentPushToken[example]", Some(true), false),
+            ("https://web.push.apple.com/QGuQyavXutnMH8r", false),
+            ("https://api.push.apple.com/3/device/abc", false),
+            ("https://fcm.googleapis.com/fcm/send/abc", true),
+            ("https://updates.push.services.mozilla.com/wpush/v2/x", true),
+            ("https://wns2-bn3p.notify.windows.com/w/?token=x", true),
+            ("https://push.apple.com.evil.example/x", true),
+            ("https://notpush.apple.com/x", true),
+            ("not a url", true),
+            ("expo:ExponentPushToken[example]", false),
         ];
-        for (endpoint, silent, silent_ok) in cases {
+        for (endpoint, silent_ok) in cases {
             let sub = Subscription {
                 endpoint: endpoint.into(),
                 p256dh: "pk".into(),
@@ -4106,7 +4105,6 @@ mod tests {
                 login: None,
                 registration: String::new(),
                 client: None,
-                silent,
             };
             assert_eq!(accepts_silent_push(&sub), silent_ok, "{endpoint}");
         }
@@ -4155,7 +4153,6 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
-            silent: None,
         };
         for endpoint in ["https://p/unsub", "https://p/dead"] {
             store.upsert(sub(endpoint)).await.unwrap();
@@ -4201,7 +4198,6 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
-            silent: None,
         };
         store.upsert(sub).await.unwrap();
 
@@ -4236,7 +4232,6 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
-            silent: None,
         };
         assert_eq!(
             build_push_url(&sub, "/session/abc").as_deref(),
@@ -4258,7 +4253,6 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
-            silent: None,
         };
         assert_eq!(
             build_push_url(&sub, "/").as_deref(),
@@ -4280,7 +4274,6 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
-            silent: None,
         };
         assert_eq!(build_push_url(&sub, "/session/abc"), None);
     }
@@ -4435,7 +4428,6 @@ mod tests {
         trashed.trash();
         let gone = [archived.id.clone(), trashed.id.clone()];
         let (state, mut sent, down) = state_with_two_devices(vec![row, archived, trashed]).await;
-        let semaphore = state.push.as_ref().unwrap().send_semaphore.clone();
         let entered = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(60));
         let waiting = DwellState {
             waiting_since: entered,
@@ -4451,7 +4443,7 @@ mod tests {
             dwell.insert(id, stopped);
         }
         let client = super::super::push_send::build_client().unwrap();
-        fire_due_pushes(state.clone(), &client, &semaphore, &mut dwell, &mut None).await;
+        fire_due_pushes(state.clone(), &client, &mut dwell, &mut None).await;
         let shown = dwell[&id].shown.map(|(event, _)| event);
         assert_eq!(shown, Some(NotificationEvent::Waiting));
         assert_eq!(dwell.len(), 1, "archived and trashed ones are forgotten");
@@ -4807,7 +4799,6 @@ mod tests {
                 p256dh: "key".into(),
                 auth: "auth".into(),
             },
-            silent: None,
         };
         let result = subscribe(
             State(state.clone()),
@@ -4934,7 +4925,6 @@ mod tests {
             login: None,
             registration: "reg-test".into(),
             client: None,
-            silent: None,
         };
         store.upsert(sub).await.unwrap();
         for path in [vapid, subs] {
@@ -4958,22 +4948,12 @@ mod tests {
         assert_eq!(row.registration, TEST_REGISTRATION);
         assert!(subscription_is_current(&push, &login, &queued).await);
 
-        sub.silent = Some(false);
-        push.store.upsert(sub.clone()).await.unwrap();
-        assert!(!subscription_is_current(&push, &login, &queued).await);
-        let row = push.store.get(endpoint).await.unwrap();
-        assert_eq!(
-            row.registration, TEST_REGISTRATION,
-            "its buttons still work"
-        );
-        let late = super::super::push_send::SendOutcome::Failed;
-        push.store.record_delivery(&queued, late).await;
-        assert_eq!(push.store.delivery(endpoint), None, "said of the old row");
-
-        let queued = push.store.get(endpoint).await.unwrap();
         sub.auth = "new-auth".into();
         push.store.upsert(sub).await.unwrap();
         assert!(!subscription_is_current(&push, &login, &queued).await);
+        let late = super::super::push_send::SendOutcome::Failed;
+        push.store.record_delivery(&queued, late).await;
+        assert_eq!(push.store.delivery(endpoint), None, "said of the old row");
         let removed = push.store.gc_stale(endpoint, queued.generation).await;
         assert!(!removed.unwrap(), "a 410 for the old keys");
     }

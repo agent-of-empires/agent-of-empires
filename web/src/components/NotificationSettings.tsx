@@ -13,7 +13,9 @@ export function NotificationSettings() {
   const { state, health, enable, disable, sendTest } = usePushSubscription();
   const hint = installHint();
   const browser = isNativeApp() ? undefined : "Push notifications in this browser.";
-  const description = inPhoneApp() ? "Push notifications on this device." : browser;
+  const description = inPhoneApp()
+    ? "Push notifications on this device. Expo and Apple deliver them. They can see that your device gets a notification, but not what it says."
+    : browser;
 
   const isBusy =
     state.kind === "asking" ||
@@ -89,26 +91,26 @@ function StatusRow({ state }: { state: ReturnType<typeof usePushSubscription>["s
     case "subscribing":
       return <p className="text-sm text-text-secondary">Registering device...</p>;
     case "enabled":
+      if (state.problem) {
+        return (
+          <div className="text-sm text-status-error">
+            <p>
+              Notifications could not be turned off, so this device may still get them. Press Turn off to try again.
+            </p>
+            <p className="mt-1 text-text-dim">{state.problem}</p>
+          </div>
+        );
+      }
       return (
-        <>
-          <p className="text-sm text-status-running">
-            Enabled. This device will get a lock-screen notification when an agent is waiting.
-          </p>
-          {state.problem && (
-            <div className="mt-2 text-sm text-status-error">
-              <p>
-                Notifications could not be turned off, so this device may still get them. Press Turn off to try again.
-              </p>
-              <p className="mt-1 text-text-dim">{state.problem}</p>
-            </div>
-          )}
-        </>
+        <p className="text-sm text-status-running">
+          Enabled. This device will get a lock-screen notification when an agent is waiting.
+        </p>
       );
     case "sending-test":
       return (
         <p className="text-sm text-text-secondary">
           Sending test notification in a few seconds. On a phone, lock the screen now to see it land on the Lock Screen.
-          {inPhoneApp() && " aoe can't tell whether your device shows it."}
+          {inPhoneApp() && " The app can't tell whether your device shows it."}
         </p>
       );
     case "disabling":
@@ -130,7 +132,11 @@ function StatusRow({ state }: { state: ReturnType<typeof usePushSubscription>["s
       );
     case "unsupported":
       if (state.reason === "native-app") {
-        return <p className="text-sm text-text-secondary">The app can't send notifications yet.</p>;
+        return (
+          <p className="text-sm text-text-secondary">
+            This version of the app has no notifications. Update the app to get them.
+          </p>
+        );
       }
       if (state.reason === "insecure-origin") {
         return (
@@ -158,7 +164,7 @@ function StatusRow({ state }: { state: ReturnType<typeof usePushSubscription>["s
       }
       return <p className="text-sm text-text-secondary">Your browser does not support Web Push.</p>;
     case "error":
-      return <p className="text-sm text-status-error">Error: {state.message}</p>;
+      return <p className="text-sm text-status-error">{state.message}</p>;
   }
 }
 

@@ -829,12 +829,7 @@ mod tests {
         (
             "push.rs",
             include_str!("../push.rs"),
-            &[
-                "push::action",
-                "push::subscribe",
-                "push::test",
-                "push::unsubscribe",
-            ],
+            &["push::action", "push::subscribe", "push::test"],
         ),
         (
             "telemetry.rs",
@@ -987,6 +982,12 @@ mod tests {
             "/api/sessions/worktree-cleanup/plan",
             "api::plan_worktree_cleanup",
             "Preview reads Session rows and checkouts; read-only Daemons cannot issue an applicable plan.",
+        ),
+        (
+            "POST",
+            "/api/push/unsubscribe",
+            "push::unsubscribe",
+            "Only ends notifications to the caller's own device.",
         ),
         (
             "POST",
@@ -2044,7 +2045,6 @@ mod tests {
             ("PATCH", "/api/app-state/web-ui-state"),
             ("PATCH", "/api/theme"),
             ("POST", "/api/push/subscribe"),
-            ("POST", "/api/push/unsubscribe"),
             ("POST", "/api/push/test"),
             ("PATCH", "/api/log-level"),
             ("POST", "/api/telemetry/consent"),

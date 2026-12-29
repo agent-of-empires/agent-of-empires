@@ -20,7 +20,6 @@ export interface PushDevice {
 interface AppSubscription {
   endpoint: string;
   keys: { p256dh: string; auth: string };
-  silent: boolean;
 }
 
 /**
@@ -46,13 +45,19 @@ declare global {
 
 export const inPhoneApp = (): boolean => typeof window !== "undefined" && !!window.aoeAppPush;
 
+export class AppTooSlow extends Error {
+  constructor() {
+    super("The app did not answer.");
+  }
+}
+
 /** Long enough for the app to ask Apple and Expo for its address. */
 export const APP_ANSWER_MS = 20_000;
 
 function answered<T>(call: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("The app did not answer.")), APP_ANSWER_MS);
+    timer = setTimeout(() => reject(new AppTooSlow()), APP_ANSWER_MS);
   });
   return Promise.race([call, late]).finally(() => clearTimeout(timer));
 }

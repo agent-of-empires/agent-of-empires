@@ -130,7 +130,9 @@ pub(crate) fn spawn_consumer(state: Arc<AppState>) {
                 return;
             }
         };
-        let limit = Arc::new(Semaphore::new(SEND_CONCURRENCY));
+        let browsers = Arc::new(Semaphore::new(SEND_CONCURRENCY));
+        // The phone app's second try waits a few seconds, which must not hold up the browsers.
+        let phones = Arc::new(Semaphore::new(SEND_CONCURRENCY));
         let mut seq = 0;
         loop {
             let request = tokio::select! {
@@ -148,7 +150,9 @@ pub(crate) fn spawn_consumer(state: Arc<AppState>) {
             };
             seq = next_seq(seq);
             for message in messages(&state, &push, &request, seq).await {
-                let (push, client, limit) = (push.clone(), client.clone(), limit.clone());
+                let to_app = super::push_expo::token(&message.0.endpoint).is_some();
+                let limit = if to_app { &phones } else { &browsers }.clone();
+                let (push, client) = (push.clone(), client.clone());
                 let (app, request) = (state.clone(), request.clone());
                 state.runtime.work.spawn("server.plugin_push", async move {
                     send(&app, &push, &client, &limit, &request, &message).await;
@@ -398,7 +402,6 @@ mod tests {
             login: None,
             registration: "reg-1".into(),
             client: None,
-            silent: None,
         }
     }
 
@@ -420,7 +423,6 @@ mod tests {
                 login: None,
                 registration: "reg-1".into(),
                 client: None,
-                silent: None,
             })
             .await
             .unwrap();

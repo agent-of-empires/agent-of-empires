@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setServerDown } from "../lib/connectionState";
 import { APP_ANSWER_MS } from "../lib/pushDevice";
-import { deniedGuidance } from "../lib/pushHealth";
 import { usePushSubscription, type PushState } from "./usePushSubscription";
 
 type Hook = ReturnType<typeof usePushSubscription>;
@@ -67,9 +66,10 @@ function installFetch(overrides: FetchOverrides = {}) {
   let unsubscribeIndex = 0;
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL) => {
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      calls.push(url);
+      const named = new Headers(init?.headers).get("X-Aoe-Push-Endpoint");
+      calls.push(named ? `${url} ${named}` : url);
       if (url.includes("/status")) {
         const responses = overrides.statusResponses;
         const response = typeof responses === "function" ? responses() : responses?.[statusIndex++];
@@ -228,7 +228,7 @@ async function act_(result: { current: Hook }, action: keyof Omit<Hook, "state">
 }
 
 describe("usePushSubscription in the phone app", () => {
-  const subscription = { endpoint: "expo:example", keys: { p256dh: "key", auth: "auth" }, silent: false };
+  const subscription = { endpoint: "expo:example", keys: { p256dh: "key", auth: "auth" } };
 
   function installApp(permission: NotificationPermission) {
     let held: typeof subscription | null = null;
@@ -246,15 +246,6 @@ describe("usePushSubscription in the phone app", () => {
     setInsecureHost("192.168.1.5");
     return app;
   }
-
-  it("names the app, and not a web page, in the way to the settings, also on a Mac", () => {
-    setUserAgent(IOS_UA);
-    expect(deniedGuidance()).toMatch(/> Agent of Empires\.$/);
-    installApp("denied");
-    expect(deniedGuidance()).toMatch(/for aoe in your device's settings/);
-    setUserAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15");
-    expect(deniedGuidance()).toMatch(/for aoe in your device's settings/);
-  });
 
   it("makes no keys when the phone refuses", async () => {
     const app = installApp("denied");
@@ -534,7 +525,7 @@ describe("usePushSubscription health", () => {
     const { result } = await mountAndSettle();
     expect(result.current.health).toBe(health);
     expect(called("/api/push/subscribe")).toBe(reposted);
-    expect(called(`/api/push/status?endpoint=${encodeURIComponent("https://push.example/abc")}`)).toBe(
+    expect(called("/api/push/status https://push.example/abc")).toBe(
       currentSub?.endpoint === "https://push.example/abc",
     );
   });

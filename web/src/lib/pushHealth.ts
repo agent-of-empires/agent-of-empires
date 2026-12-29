@@ -18,7 +18,7 @@ export type PushHealth =
   // The push service refused the most recent send for this subscription.
   | "delivery-failed";
 
-/** What `/api/push/status?endpoint=` reports about one subscription. */
+/** What `/api/push/status` reports about one subscription. */
 export interface ServerSubscriptionStatus {
   registered: boolean;
   /** Whether the server bound this row to the login that registered it; older rows are not. */
