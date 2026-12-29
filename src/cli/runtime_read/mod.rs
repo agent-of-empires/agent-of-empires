@@ -320,8 +320,15 @@ async fn plugin_notice(
             "run: aoe plugin outdated",
         ),
         SelectedEndpoint::Http { request } => {
+            // A passphrase session lives at the login base. Without one, keep the
+            // name, which the Daemon's host check may require.
+            let base = if std::env::var_os("AOE_DAEMON_PASSPHRASE").is_some() {
+                endpoint::login_base(request.uri(), peer?)?
+            } else {
+                endpoint::http_base(request.uri())?
+            };
             let endpoint = crate::daemon::DaemonEndpoint::new(
-                endpoint::login_base(request.uri(), peer?)?,
+                base,
                 endpoint::bearer(&request),
                 crate::daemon::Source::Env,
             );
@@ -1275,6 +1282,18 @@ mod plugin_notice_tests {
         assert_eq!(
             endpoint::http_base(request.uri()).as_deref(),
             Some("https://example.com")
+        );
+    }
+
+    #[test]
+    fn a_passphrase_login_goes_to_the_loopback_address_behind_any_name() {
+        let request = "ws://myhost:8080/api/runtime/read/ws"
+            .into_client_request()
+            .unwrap();
+        let peer = "127.0.1.1:8080".parse().unwrap();
+        assert_eq!(
+            endpoint::login_base(request.uri(), peer).as_deref(),
+            Some("http://127.0.1.1:8080")
         );
     }
 

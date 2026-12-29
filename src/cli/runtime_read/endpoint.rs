@@ -142,14 +142,13 @@ pub(super) fn http_base(uri: &tokio_tungstenite::tungstenite::http::Uri) -> Opti
 }
 
 /// Where a passphrase login for this read goes, which also keys its cached session.
-/// A loopback read logs in at the address it connected to, never a second lookup.
+/// A loopback read logs in at the address it connected to, whatever name reached it:
+/// never a second lookup, and a passphrase goes over HTTP to loopback only.
 pub(super) fn login_base(
     uri: &tokio_tungstenite::tungstenite::http::Uri,
     peer: std::net::SocketAddr,
 ) -> Option<String> {
-    // Another name keeps its `Host`, even when it resolves to loopback.
-    let loopback = uri.host().is_some_and(crate::daemon::is_loopback_host);
-    if uri.scheme_str() == Some("wss") || !loopback {
+    if uri.scheme_str() == Some("wss") || !peer.ip().is_loopback() {
         return http_base(uri);
     }
     let path = uri.path().strip_suffix("/api/runtime/read/ws")?;

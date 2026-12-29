@@ -1377,10 +1377,10 @@ pub async fn apply_plugin_update(
 pub struct DismissUpdateBody {
     /// The fingerprint of the update the user declined, from the preview.
     pub fingerprint: String,
-    /// The consent's `notice_version`, so its notice is dismissed too.
-    pub version: String,
-    /// The consent's `notice_source`.
-    pub source: String,
+    /// The consent's `notice_version` and `notice_source`, so its notice is
+    /// dismissed too. A tab loaded before a Daemon update sends neither.
+    pub version: Option<String>,
+    pub source: Option<String>,
 }
 
 /// `POST /api/plugins/{id}/update/dismiss`: record that the user declined an
@@ -1405,13 +1405,15 @@ pub async fn dismiss_plugin_update(
     match result {
         Ok(Ok(())) => {
             tracing::debug!(target: "plugin.host", %plugin, "plugin update dismissed");
-            let notice = plugin::update_check::PendingUpdate {
-                id: plugin.clone(),
-                version: body.version,
-                source: body.source,
-            };
-            if let Err(e) = plugin::update_check::dismiss(&[notice]) {
-                tracing::warn!(target: "plugin.host", %plugin, "its update notice stays: {e:#}");
+            if let (Some(version), Some(source)) = (body.version, body.source) {
+                let notice = plugin::update_check::PendingUpdate {
+                    id: plugin.clone(),
+                    version,
+                    source,
+                };
+                if let Err(e) = plugin::update_check::dismiss(&[notice]) {
+                    tracing::warn!(target: "plugin.host", %plugin, "its update notice stays: {e:#}");
+                }
             }
             (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
         }
@@ -1999,6 +2001,39 @@ mod tests {
     use crate::plugin::install::UpdatePreview;
     use crate::session::{update_config, CapabilityGrant, Config, PluginConfig};
     use aoe_plugin_api::{PluginManifest, UiSlot};
+
+    /// A tab loaded before a Daemon update still sends the fingerprint alone.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_update_is_declined_with_and_without_the_notice_fields() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        update_config(|config| {
+            config.plugins.insert(
+                "acme.kit".into(),
+                PluginConfig {
+                    source: Some("gh:acme/kit".into()),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for (fingerprint, body) in [
+            ("old", r#"{"fingerprint":"old"}"#),
+            (
+                "new",
+                r#"{"fingerprint":"new","version":"2.0.0","source":"gh:acme/kit"}"#,
+            ),
+        ] {
+            let body = Json(serde_json::from_str(body).unwrap());
+            let id = Path("acme.kit".to_string());
+            let response = dismiss_plugin_update(State(state.clone()), None, None, id, body).await;
+            assert_eq!(response.status(), StatusCode::OK, "{fingerprint}");
+            let config = Config::load().unwrap();
+            let dismissed = config.plugins["acme.kit"].dismissed_update.as_deref();
+            assert_eq!(dismissed, Some(fingerprint));
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]

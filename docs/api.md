@@ -537,7 +537,8 @@ None of these install anything. All four return 403 in `cityhall_mode`.
   `version` only. Refused on a read-only Daemon.
 - `POST /api/plugins/{id}/update/dismiss` declines a previewed update with
   `{"fingerprint", "version", "source"}`, the last two from the consent's
-  `notice_version` and `notice_source`. It needs the same access as apply.
+  `notice_version` and `notice_source`. Without them only the preview is
+  declined and the update notice stays. It needs the same access as apply.
 Apply returns `202` with `job_id`; observe it through
 `GET /api/plugins/jobs/{job_id}`. A second active lifecycle job returns `409`.
 The response's existing `log` object contains `path` (the actual Daemon-host
