@@ -62,6 +62,12 @@ async fn list_with_timeout(
             .await
             .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
     }
+    super::check_admitted_plugin_adapter(&mut config).map_err(|e| {
+        tracing::warn!(target: "acp.protocol.spawn", agent = %config.agent_key, error = %e, "native sessions not listed");
+        ListSessionsError::Failed(
+            "This agent's plugin changed while its sessions were listed. Try again.".into(),
+        )
+    })?;
     let (mut child, _, _prime_runtime, lease) =
         spawn_subprocess(&config).map_err(|e| ListSessionsError::Failed(e.to_string()))?;
     let stdio = (child.stdin.take(), child.stdout.take());
