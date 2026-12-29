@@ -836,19 +836,8 @@ pub async fn cached_plugin_updates(State(state): State<std::sync::Arc<AppState>>
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    let read = tokio::task::spawn_blocking(|| {
-        (
-            plugin::update_check::cached(),
-            plugin::update_check::pending(),
-            plugin::update_check::last_checked(),
-        )
-    })
-    .await;
-    match read {
-        Ok((updates, pending, checked_at)) => {
-            Json(json!({ "updates": updates, "pending": pending, "checked_at": checked_at }))
-                .into_response()
-        }
+    match tokio::task::spawn_blocking(plugin::update_check::snapshot).await {
+        Ok(snapshot) => Json(snapshot).into_response(),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
     }
 }

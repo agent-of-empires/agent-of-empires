@@ -201,28 +201,46 @@ fn current_entries() -> Vec<Entry> {
 }
 
 pub fn cached() -> Vec<UpdateStatus> {
-    let mut out: Vec<UpdateStatus> = current_entries().into_iter().map(|e| e.status).collect();
+    statuses(current_entries())
+}
+
+fn statuses(entries: Vec<Entry>) -> Vec<UpdateStatus> {
+    let mut out: Vec<UpdateStatus> = entries.into_iter().map(|e| e.status).collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
-/// The oldest of the cached checks, so "checked" never claims more than is true.
-pub fn last_checked() -> Option<crate::time::Timestamp> {
-    current_entries().iter().map(|e| e.checked_at).min()
+/// What the Daemon tells a Client about the cached checks.
+#[derive(Debug, Serialize)]
+pub struct Snapshot {
+    pub updates: Vec<UpdateStatus>,
+    /// The updates to announce: none with checks off, none the user dismissed.
+    pub pending: Vec<PendingUpdate>,
+    /// The oldest of the checks, so "checked" never claims more than is true.
+    pub checked_at: Option<crate::time::Timestamp>,
 }
 
-/// The cached updates to announce: none with checks off, none the user dismissed.
-pub fn pending() -> Vec<PendingUpdate> {
-    if !crate::session::get_update_settings()
+/// One read of the cache, so a concurrent save cannot mix two results.
+pub fn snapshot() -> Snapshot {
+    let entries = current_entries();
+    let checked_at = entries.iter().map(|e| e.checked_at).min();
+    let updates = statuses(entries);
+    let enabled = crate::session::get_update_settings()
         .update_check_mode
-        .is_enabled()
-    {
-        return Vec::new();
+        .is_enabled();
+    let pending = if enabled {
+        let dismissed = crate::session::Config::load_or_warn()
+            .app_state
+            .dismissed_plugin_updates;
+        announce(updates.clone(), &dismissed)
+    } else {
+        Vec::new()
+    };
+    Snapshot {
+        updates,
+        pending,
+        checked_at,
     }
-    let dismissed = crate::session::Config::load_or_warn()
-        .app_state
-        .dismissed_plugin_updates;
-    announce(cached(), &dismissed)
 }
 
 fn announce(
@@ -737,13 +755,13 @@ mod tests {
             merge_and_save(BTreeMap::from([("acme.kit".to_string(), entry)]));
         };
         save("1.1.0");
-        assert_eq!(pending()[0].version, "1.1.0");
-        dismiss(&pending()).unwrap();
-        assert!(pending().is_empty());
+        assert_eq!(snapshot().pending[0].version, "1.1.0");
+        dismiss(&snapshot().pending).unwrap();
+        assert!(snapshot().pending.is_empty());
         save("1.2.0");
-        let mut stale = pending();
+        let mut stale = snapshot().pending;
         stale[0].source = "gh:other/kit".into();
         dismiss(&stale).unwrap();
-        assert_eq!(pending()[0].version, "1.2.0");
+        assert_eq!(snapshot().pending[0].version, "1.2.0");
     }
 }
