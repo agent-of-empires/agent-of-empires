@@ -1274,10 +1274,16 @@ impl<S: BroadcastSink> Supervisor<S> {
                 Ok(guard) => guard,
                 Err(()) => return Err(self.cancelled_spawn(&lease).await),
             };
+        // Keep configuration and its durable MCP commit out of the cancellation future.
         let (mut config, context_reset, mcp_notices, mut resolved) =
             match await_resume_to_completion(
                 reservation.cancellation(),
-                self.spawn_config_for_row(req, lease.epoch(), admitted_row.as_ref(), Some(&lease)),
+                Box::pin(self.spawn_config_for_row(
+                    req,
+                    lease.epoch(),
+                    admitted_row.as_ref(),
+                    Some(&lease),
+                )),
             )
             .await
             {

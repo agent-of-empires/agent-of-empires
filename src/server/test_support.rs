@@ -878,6 +878,25 @@ impl ManagedControlSession {
         &self.client.id
     }
 
+    pub(crate) fn save_claude_transcript(&self) {
+        use crate::session::capture::store;
+        let receipt = self
+            .client
+            .original_request_context()
+            .unwrap()
+            .receipt
+            .unwrap();
+        let execution = receipt.store.as_ref().unwrap();
+        let path = store::transcript_path(
+            store::transcript_layout(&execution.agent).unwrap(),
+            &execution.stores[0],
+            execution.cwd.to_str().unwrap(),
+            &self.sid,
+        );
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"{\"type\":\"user\"}\n").unwrap();
+    }
+
     pub(crate) async fn next_prompt(&mut self) -> serde_json::Value {
         tokio::time::timeout(Duration::from_secs(10), self.prompts.recv())
             .await

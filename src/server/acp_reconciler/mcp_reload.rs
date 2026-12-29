@@ -1028,29 +1028,41 @@ mod tests {
         use crate::server::managed::with_managed;
         with_managed(|scope| {
             Box::pin(async move {
+                let state = scope.state.clone();
+                let supervisor = &state.acp_supervisor;
+                // SDK readiness alone does not publish load capability to the session row.
+                let _listener = scope
+                    .spawn_helper(crate::server::acp_events::acp_event_listener(state.clone()));
                 let project = scope.tempdir();
                 let (started, mut request_ids) = tokio::sync::mpsc::unbounded_channel();
-                let (config, peer) = scope.native_peer(project.path().into(), "codex", "codex", move |request| {
-                    let id = request.get("id")?;
-                    match request["method"].as_str()? {
-                        "initialize" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,
-                            "result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})),
-                        "session/new" => {
-                            started.send(id.clone()).unwrap();
-                            None
+                let (config, peer) =
+                    scope.native_peer(project.path().into(), "codex", "codex", move |request| {
+                        let id = request.get("id")?;
+                        match request["method"].as_str()? {
+                            "initialize" => Some(serde_json::json!({
+                                "jsonrpc": "2.0", "id": id, "result": {
+                                    "protocolVersion": 1,
+                                    "agentCapabilities": {"loadSession": true},
+                                }
+                            })),
+                            "session/new" => {
+                                started.send(id.clone()).unwrap();
+                                None
+                            }
+                            method => panic!("unexpected Native request: {method}"),
                         }
-                        method => panic!("unexpected Native request: {method}"),
-                    }
-                });
+                    });
                 let managed = scope.spawn(config, "mcp-during-connect").await.unwrap();
                 let request = tokio::time::timeout(Duration::from_secs(10), request_ids.recv())
-                    .await.unwrap().unwrap();
-                let state = &scope.state;
+                    .await
+                    .unwrap()
+                    .unwrap();
                 let id = managed.id.as_str();
                 let before = {
                     let rows = state.instances.read().await;
                     let row = rows.iter().find(|row| row.id == id).unwrap();
-                    let Some(AcpEstablishment::Pending { attempt, .. }) = &row.acp_establishment else {
+                    let Some(AcpEstablishment::Pending { attempt, .. }) = &row.acp_establishment
+                    else {
                         panic!("the Native New must still be pending");
                     };
                     attempt.id
@@ -1058,24 +1070,72 @@ mod tests {
                 std::fs::write(
                     crate::session::get_app_dir().unwrap().join("mcp.json"),
                     r#"{"mcpServers":{"docs":{"command":"docs"}}}"#,
-                ).unwrap();
-                state.acp_supervisor.note_mcp_changed();
-                restart_changed_sessions(state).await;
-                assert_eq!(state.acp_supervisor.running_lease(id), Some(managed.lease.clone()));
-                assert!(notices(state, id).is_empty());
-                assert!(state.acp_supervisor.take_respawn_requests().is_empty());
+                )
+                .unwrap();
+                supervisor.note_mcp_changed();
+                restart_changed_sessions(&state).await;
+                assert_eq!(supervisor.running_lease(id), Some(managed.lease.clone()));
+                assert!(notices(&state, id).is_empty());
+                assert!(supervisor.take_respawn_requests().is_empty());
+                assert!(supervisor
+                    .mcp_checks()
+                    .iter()
+                    .any(|(queued, _)| queued == id));
 
                 let sid = uuid::Uuid::new_v4().to_string();
-                peer.send(serde_json::json!({"jsonrpc":"2.0","id":request,"result":{"sessionId":sid}})).await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0", "id": request, "result": {"sessionId": sid}
+                }))
+                .await;
                 managed.ready().await;
-                {
-                    let rows = state.instances.read().await;
-                    let row = rows.iter().find(|row| row.id == id).unwrap();
-                    assert_eq!(row.acp_establishment, Some(AcpEstablishment::Applied { attempt_id: before }));
-                    assert_eq!(row.acp_session_id.as_deref(), Some(sid.as_str()));
-                }
-                restart_changed_sessions(state).await;
-                assert_eq!(state.acp_supervisor.take_respawn_requests(), [id]);
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        {
+                            let rows = state.instances.read().await;
+                            let row = rows.iter().find(|row| row.id == id).unwrap();
+                            assert_eq!(
+                                row.acp_establishment,
+                                Some(AcpEstablishment::Applied { attempt_id: before })
+                            );
+                            assert_eq!(row.acp_session_id.as_deref(), Some(sid.as_str()));
+                            if row.launch_is_finalized()
+                                && row.status == Status::Idle
+                                && row.acp_load_session_capable == Some(true)
+                            {
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    supervisor.flush_session_events(id).await.unwrap();
+                })
+                .await
+                .expect("the original creation and load capability reach the idle row");
+                assert_eq!(supervisor.running_lease(id), Some(managed.lease.clone()));
+
+                // A busy stop fence may defer the same check, but no new MCP signal may queue it.
+                let requests = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        restart_changed_sessions(&state).await;
+                        let requests = supervisor.take_respawn_requests();
+                        if !requests.is_empty() {
+                            break requests;
+                        }
+                        assert!(
+                            supervisor
+                                .mcp_checks()
+                                .iter()
+                                .any(|(queued, _)| queued == id),
+                            "queued change disappeared without a reload: {:?}",
+                            notices(&state, id)
+                        );
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                })
+                .await
+                .expect("the queued change reloads the same original after it becomes idle");
+                assert_eq!(requests, [id]);
+                assert_eq!(notices(&state, id), ["MCP servers reloading"]);
                 assert_eq!(peer.requests(), ["initialize", "session/new"]);
             })
         })

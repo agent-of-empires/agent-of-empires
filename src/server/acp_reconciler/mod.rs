@@ -3378,6 +3378,7 @@ mod tests {
                     .start_prompt("completed work must not replay")
                     .await;
                 original.finish_prompt(&old_turn, None).await;
+                original.save_claude_transcript();
                 original.make_quota_due();
                 original.client.lease.test_backdate_idle_baseline(
                     (crate::time::Timestamp::now() - crate::time::Duration::hours(1)).as_millis(),

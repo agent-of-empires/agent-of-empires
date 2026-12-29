@@ -2454,9 +2454,14 @@ impl<S: BroadcastSink> Drain<S> {
             previous = None;
         }
         respawn_lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
+        // Keep the environment and its durable MCP commit out of the cancellation future.
         let refreshed = await_resume_to_completion(
             reservation.cancellation(),
-            Self::refresh_launch_env(&self.session_id, &mut config, container.runtime_use()),
+            Box::pin(Self::refresh_launch_env(
+                &self.session_id,
+                &mut config,
+                container.runtime_use(),
+            )),
         )
         .await
         .ok();

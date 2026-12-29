@@ -544,7 +544,7 @@ mod tests {
                     assert_eq!(supervisor.running_lease(&id), Some(lease.clone()));
                     assert!(!crate::acp::mcp_stamp::McpStamp::reload_held(&id));
 
-                    write_managed_claude_save(&live).await;
+                    live.save_claude_transcript();
                     if reason == "idle" {
                         reap_idle_workers(&live.state).await;
                     } else {
@@ -1022,7 +1022,7 @@ mod tests {
             managed_control_session_without_autonomous(scope, label).await
         };
         let request = live.start_prompt("establish a real completed turn").await;
-        write_managed_claude_save(&live).await;
+        live.save_claude_transcript();
         live.finish_prompt(&request, None).await;
         live.make_quota_due();
         live.client.lease.test_backdate_idle_baseline(
@@ -1030,27 +1030,6 @@ mod tests {
         );
         live
     }
-    async fn write_managed_claude_save(live: &crate::server::test_support::ManagedControlSession) {
-        use crate::session::capture::store;
-        let current = live
-            .state
-            .acp_supervisor
-            .current_native_availability(live.id())
-            .await
-            .unwrap();
-        let context = current.client.original_request_context().unwrap();
-        let receipt = context.receipt.unwrap();
-        let execution = receipt.store.as_ref().unwrap();
-        let path = store::transcript_path(
-            store::transcript_layout(&execution.agent).unwrap(),
-            &execution.stores[0],
-            execution.cwd.to_str().unwrap(),
-            &live.sid,
-        );
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, b"{\"type\":\"user\"}\n").unwrap();
-    }
-
     /// The production #5990 transcript survives a retained reattach and parks.
     /// Only a fresh, admitted load of its exact conversation may receive continue.
     #[tokio::test]
