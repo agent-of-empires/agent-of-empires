@@ -31,6 +31,11 @@ test('changed paths pick the jobs', async () => {
     ['adapter', ['acp-worker/adapters/pi-acp/package.json'], 'true', 'true', ALL, 'true'],
     ['Rust only', ['src/a.rs'], 'false', 'true', ALL, 'true'],
     ['workflow edit', ['.github/workflows/tests.yml'], 'true', 'true', ALL, 'true'],
+    ['phone app only', ['mobile/src/a.ts', 'mobile/package.json', 'mobile/README.md'], 'false', 'false', '[]', 'false'],
+    ['phone app and web', ['mobile/src/a.ts', 'web/package.json'], 'true', 'true', '["web-e2e"]', 'false'],
+    ['phone app and Rust', ['mobile/src/a.ts', 'src/a.rs'], 'false', 'true', ALL, 'true'],
+    ['phone app and its workflow', ['mobile/src/a.ts', '.github/workflows/mobile.yml'], 'true', 'true', ALL, 'true'],
+    ['rename into the phone app', [{ filename: 'mobile/a.ts', previous_filename: 'web/src/a.ts' }], 'true', 'true', ALL, 'true'],
     ['rename out of web', [{ filename: 'src/a.rs', previous_filename: 'web/tests/a.ts' }], 'true', 'true', ALL, 'true'],
     ['rename into docs', [{ filename: 'docs/a.md', previous_filename: 'src/a.rs' }], 'false', 'true', ALL, 'true'],
   ];
