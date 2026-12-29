@@ -597,7 +597,15 @@ pub(super) async fn stop_native_auxiliary(
         } else {
             None
         };
-        if tool_only {
+        // The locks held here already exclude every launch. A new generation would supersede an
+        // agent or provider switch, which has given them up while its new agent starts.
+        let switching = worker_state.acp_supervisor.is_switching(&instance.id);
+        if switching {
+            instance.next_available_lifecycle_generation(
+                crate::session::Instance::LIFECYCLE_RESERVATION_TTL,
+                crate::time::Timestamp::now(),
+            )?;
+        } else if tool_only {
             instance.advance_auxiliary_generation_in(&native)?;
         } else {
             instance.acquire_lifecycle_reservation(&native, LifecycleOperation::Stop, None)?;
@@ -675,7 +683,7 @@ pub(super) async fn stop_native_auxiliary(
             Ok(())
         })();
         let panes = crate::tmux::batch_pane_metadata();
-        if !tool_only {
+        if !tool_only && !switching {
             instance.release_lifecycle_reservation(&native, LifecycleOperation::Stop)?;
         }
         let mut all_absent = true;

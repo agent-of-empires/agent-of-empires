@@ -2217,8 +2217,12 @@ mod tests {
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|config| {
                 config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                let probe = toml::from_str("command = 'true'").unwrap();
+                config.tools.insert("probe".into(), probe);
             })
             .unwrap();
+            let app = crate::session::get_app_dir().unwrap();
+            crate::tmux::tool_retirement::initialize(&app).unwrap();
             let (runtime, _path) = construction_runtime();
             let project = runtime.path().join("project");
             std::fs::create_dir(&project).unwrap();
@@ -2402,6 +2406,20 @@ mod tests {
                 let refusal = shell.await.expect_err("a shell waits for the switch");
                 let refused = refusal.is::<crate::server::pane::ShellDuringSwitch>();
                 assert!(refused, "{what}: {refusal:#}");
+                // Closing a terminal or a tool does not fail the switch.
+                use crate::server::pane::{stop_native_auxiliary, AuxiliaryStopRequest};
+                let target = crate::session::AuxiliaryTarget::Tool {
+                    tool_name: "probe".into(),
+                };
+                let adoption = None;
+                let body = crate::daemon::StopAuxiliaryBody { target, adoption };
+                for close in [
+                    AuxiliaryStopRequest::PairedTerminals { index: 1 },
+                    AuxiliaryStopRequest::Target(body),
+                ] {
+                    let closed = stop_native_auxiliary(&state, &id, close).await;
+                    closed.unwrap_or_else(|error| panic!("{what}: {error:#}"));
+                }
                 row.terminal_destination_preflight = true;
                 let exclusion = LaunchExclusion::acquire(state.clone(), &id, true).await;
                 let store =
