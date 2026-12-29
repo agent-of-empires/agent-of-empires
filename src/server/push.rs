@@ -727,11 +727,30 @@ impl SubscriptionStore {
     /// generation counter so we don't wipe an entry whose owner, login or keys
     /// changed while the send was in flight.
     pub async fn gc_stale(&self, endpoint: &str, observed_generation: u64) -> anyhow::Result<bool> {
+        self.retire(endpoint, observed_generation, None).await
+    }
+
+    /// `gc_stale` for a device whose push service said later that it is gone. Noted before the
+    /// device can sign up again, or the note would stand against the new row.
+    pub(super) async fn gc_gone(&self, endpoint: &str, generation: u64) -> anyhow::Result<bool> {
+        let outcome = super::push_send::SendOutcome::Gone;
+        self.retire(endpoint, generation, Some(outcome)).await
+    }
+
+    async fn retire(
+        &self,
+        endpoint: &str,
+        observed_generation: u64,
+        outcome: Option<super::push_send::SendOutcome>,
+    ) -> anyhow::Result<bool> {
         let removed = {
             let mut guard = self.subs.write().await;
             match guard.get(endpoint) {
                 Some(s) if s.generation == observed_generation => {
                     guard.remove(endpoint);
+                    if let Some(outcome) = outcome {
+                        self.record_delivery(endpoint, outcome);
+                    }
                     true
                 }
                 _ => false,
@@ -739,6 +758,9 @@ impl SubscriptionStore {
         };
         if removed {
             self.mark_dirty(std::slice::from_ref(&endpoint.to_string()));
+        }
+        // Also when an earlier removal was not saved: a restart would bring the device back.
+        if removed || self.has_unsaved_changes_for(endpoint) {
             self.persist().await?;
         }
         Ok(removed)
@@ -3864,6 +3886,28 @@ mod tests {
         assert_eq!(all[0].generation, 2);
         assert!(!store.gc_stale(&sub.endpoint, 1).await.unwrap());
         assert_eq!(store.snapshot().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_signs_up_while_its_old_row_is_removed_does_not_count_as_gone() {
+        use futures_util::FutureExt as _;
+        let (_dir, push) = push_state();
+        let address = "expo:ExponentPushToken[example]";
+        let phone = subscription(address, None);
+        push.store.upsert(phone.clone()).await.unwrap();
+        let old = push.store.get(address).await.unwrap().generation;
+
+        let saving = push.store.persist_lock.clone().lock_owned().await;
+        let mut removal = Box::pin(push.store.gc_gone(address, old));
+        assert!(removal.as_mut().now_or_never().is_none(), "waits to save");
+        let mut sign_up = Box::pin(push.store.upsert(phone));
+        assert!(sign_up.as_mut().now_or_never().is_none(), "waits to save");
+        drop(saving);
+        assert!(removal.await.unwrap());
+        sign_up.await.unwrap();
+
+        assert!(push.store.get(address).await.is_some());
+        assert_eq!(push.store.delivery(address), None);
     }
 
     #[tokio::test]
