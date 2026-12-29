@@ -4531,7 +4531,11 @@ fn reserve_structured_restart(
     );
     let parks_conversation = explicit && !account_swap && changes_structured_tool(&probe, body);
     if !(explicit && keeps_prepared_restart_route(body) && probe.prepared_acp_retry().is_some()) {
-        check_structured_restart_selection(&probe, parks_conversation)?;
+        check_structured_restart_selection(&probe, parks_conversation).map_err(|refusal| {
+            state
+                .session_service
+                .explain_acp_restart_refusal(&probe, refusal)
+        })?;
     }
     admit_restart(&mut probe, body, account_swap, launched, false)?;
     if parks_conversation {
@@ -5933,8 +5937,11 @@ async fn prepare_agent_session_inner(
     {
         // The native reservation classifies the tool change before retiring the source.
         let may_park_conversation = explicit && changes_structured_tool(&instance, body);
-        if let Err(error) = check_structured_restart_selection(&instance, may_park_conversation) {
-            return structured_lifecycle_error(&state, &error.into());
+        if let Err(refusal) = check_structured_restart_selection(&instance, may_park_conversation) {
+            let refusal = state
+                .session_service
+                .explain_acp_restart_refusal(&instance, refusal);
+            return structured_lifecycle_error(&state, &refusal.into());
         }
     }
     let quota = if restart.as_ref().is_some_and(|body| {

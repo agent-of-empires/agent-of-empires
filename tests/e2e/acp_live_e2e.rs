@@ -164,6 +164,162 @@ fn daemon_breadcrumbs_reach_per_session_log() {
     assert!(body.contains("acp.protocol"), "daemon target:\n{body}");
 }
 
+fn session_held_at(
+    name: &str,
+    script: &str,
+    marker: &str,
+) -> (TuiTestHarness, String, String, PathBuf) {
+    let h = TuiTestHarness::new_acp(name, script);
+    let (port, id) = h.start_structured_session(name);
+    let url = format!("http://127.0.0.1:{port}/api/sessions/{id}");
+    let log = app_dir_in(h.home_path()).join("fake-acp.log");
+    wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
+        let contents = std::fs::read_to_string(&log).unwrap_or_default();
+        contents.contains(marker).then_some(()).ok_or(contents)
+    });
+    (h, id, url, log)
+}
+
+fn acp_session_row(h: &TuiTestHarness, id: &str) -> serde_json::Value {
+    h.read_sessions()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap()
+        .clone()
+}
+
+#[test]
+#[parallel]
+fn acp_prompt_after_stop_before_native_new_reuses_the_original_creation() {
+    require_tmux!();
+    require_node!();
+    let (h, id, url, log) = session_held_at(
+        "stop-before-native-new",
+        r#"{"holdInitialize":true,"turns":[{"updates":[],"stopReason":"end_turn"}]}"#,
+        "initialize held",
+    );
+    let original = acp_session_row(&h, &id)["acp_establishment"].clone();
+    assert_eq!(original["dispatch"], "unissued");
+    let attempt = &original["attempt"]["id"];
+    assert!(!attempt.is_null());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let client = reqwest::Client::new();
+
+    runtime.block_on(async {
+        let response = client
+            .post(format!("{url}/stop"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+    });
+    let stopped = acp_session_row(&h, &id);
+    assert_eq!(stopped["status"], "Stopped");
+    assert_eq!(stopped["acp_establishment"]["attempt"]["id"], *attempt);
+    assert_eq!(stopped["acp_establishment"]["dispatch"], "unissued");
+    assert!(stopped["acp_establishment"]["attempt"]["producer"].is_null());
+    assert!(!std::fs::read_to_string(&log)
+        .unwrap()
+        .contains("handleRequest method=session/new"));
+
+    std::fs::write(
+        h.home_path()
+            .join("fake-acp-script.json.initialize-release"),
+        "",
+    )
+    .unwrap();
+    runtime.block_on(async {
+        let response = client
+            .post(format!("{url}/acp/prompt"))
+            .header("x-aoe-prompt-origin", "dashboard")
+            .json(&serde_json::json!({ "text": "send after Stop" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+    });
+    let requests = wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
+        let row = acp_session_row(&h, &id);
+        let requests = std::fs::read_to_string(&log).unwrap();
+        (row["acp_establishment"]["state"] == "applied"
+            && requests.contains("session/prompt prompt="))
+        .then_some(requests)
+        .ok_or_else(|| format!("waiting for the original establishment and prompt: {row}"))
+    });
+    assert_eq!(
+        acp_session_row(&h, &id)["acp_establishment"]["attempt_id"],
+        *attempt
+    );
+    assert_eq!(
+        requests.matches("handleRequest method=session/new").count(),
+        1
+    );
+    assert_eq!(requests.matches("session/prompt prompt=").count(), 1);
+    assert!(requests.lines().any(|line| {
+        line.contains("session/prompt prompt=") && line.contains("send after Stop")
+    }));
+}
+
+#[test]
+#[parallel]
+fn acp_restart_during_live_first_start_says_to_wait() {
+    require_tmux!();
+    require_node!();
+    let (h, id, url, log) = session_held_at(
+        "restart-during-first-start",
+        r#"{"holdNew":true,"turns":[]}"#,
+        "session/new held",
+    );
+    let original = acp_session_row(&h, &id)["acp_establishment"].clone();
+    assert_eq!(original["dispatch"], "may_have_issued");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let client = reqwest::Client::new();
+    runtime.block_on(async {
+        for route in ["acp/restart", "restart"] {
+            let response = client
+                .post(format!("{url}/{route}"))
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.text().await.unwrap();
+            assert_eq!(status, reqwest::StatusCode::CONFLICT, "{route}: {body}");
+            assert!(
+                body.contains(
+                    "The agent is still starting. Your messages are saved. Try again in a moment."
+                ),
+                "{route}: {body}"
+            );
+        }
+    });
+    assert_eq!(acp_session_row(&h, &id)["acp_establishment"], original);
+    std::fs::write(h.home_path().join("fake-acp-script.json.new-release"), "").unwrap();
+    wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
+        let row = acp_session_row(&h, &id);
+        (row["acp_establishment"]["attempt_id"] == original["attempt"]["id"])
+            .then_some(())
+            .ok_or_else(|| format!("waiting for the original startup to finish: {row}"))
+    });
+    let requests = std::fs::read_to_string(log).unwrap();
+    assert_eq!(requests.matches("fake-acp starting pid=").count(), 1);
+    assert_eq!(
+        requests.matches("handleRequest method=session/new").count(),
+        1
+    );
+}
+
 /// A failed first handshake must not authorize prompt delivery or a fresh retry
 /// while the original establishment remains unresolved.
 #[test]

@@ -559,6 +559,12 @@ async function handleRequest(msg) {
         appendFileSync(stallMarker, `${process.pid}\n`);
         return;
       }
+      if (method === "session/new" && script.holdNew === true) {
+        fakeDebug("session/new held");
+        while (!existsSync(`${process.env.FAKE_ACP_SCRIPT}.new-release`)) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      }
       const sessionId = params?.sessionId ?? makeSessionId();
       if (method === "session/load" && script.refuseFirstLoad === true) {
         // Keep the marker across Native replacements in this isolated test home.

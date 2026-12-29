@@ -668,6 +668,9 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     } else {
         if preflight_instance.prepared_acp_retry().is_none() {
             if let Err(refusal) = preflight_instance.require_resolved_acp_selection() {
+                let refusal = state
+                    .session_service
+                    .explain_acp_restart_refusal(&preflight_instance, refusal);
                 return supervisor_error_response("restart refused", &refusal.into());
             }
         }

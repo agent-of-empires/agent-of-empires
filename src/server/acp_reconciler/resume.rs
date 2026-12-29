@@ -896,6 +896,30 @@ async fn build_spawn_request(
     })
 }
 
+fn retained_attach_turn_probe(
+    id: &str,
+    result: Option<anyhow::Result<crate::acp::event_store::ControlKnowledge<bool>>>,
+) -> Result<bool, SupervisorError> {
+    match result {
+        Some(Ok(knowledge)) => Ok(knowledge == Known(true)),
+        Some(Err(error)) => {
+            tracing::warn!(target: "acp.supervisor", session = %id, %error, "retained main-turn adoption query refused");
+            match error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code)
+            {
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                    // Nothing reached the runner. Use the existing bounded
+                    // same-owner retry, not a sticky ownership refusal.
+                    Err(crate::acp::acp_client::AcpError::AttachInterrupted.into())
+                }
+                _ => Err(SupervisorError::NativeStoreUnavailable),
+            }
+        }
+        None => Err(SupervisorError::NativeStoreUnavailable),
+    }
+}
+
 async fn attach_retained_target(
     service: &Arc<SessionService>,
     target: &ResumeTarget,
@@ -918,17 +942,14 @@ async fn attach_retained_target(
     };
     // Attached workers resume their background tailers independently in
     // install_worker. Only an actual main turn owns a cached prompt completion.
-    let in_flight_turn = super::query_control(
+    let probe = super::query_store(
         &service.acp_event_store,
         &target.id,
         "retained main-turn adoption",
         |store, id| store.has_in_flight_main_turn(id),
     )
-    .await?;
-    let in_flight_turn = matches!(
-        in_flight_turn,
-        crate::acp::event_store::ControlKnowledge::Known(true)
-    );
+    .await;
+    let in_flight_turn = retained_attach_turn_probe(&target.id, probe)?;
     service
         .acp_supervisor
         .attach_inner(
@@ -2062,6 +2083,40 @@ while True:
                 .map(|t| t.synthesized);
             assert_eq!(synthesized, armed.then_some(true), "armed={armed}");
         }
+    }
+
+    #[test]
+    fn retained_attach_turn_probe_distinguishes_contention_from_unreadable_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("turns.db");
+        let locker = rusqlite::Connection::open(&db).unwrap();
+        locker
+            .execute_batch("CREATE TABLE turns (open INTEGER); INSERT INTO turns VALUES (1);")
+            .unwrap();
+        let reader = rusqlite::Connection::open(&db).unwrap();
+        reader.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let probe = || {
+            reader
+                .query_row("SELECT open FROM turns", [], |row| row.get::<_, bool>(0))
+                .map(Known)
+                .map_err(anyhow::Error::from)
+        };
+
+        locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(matches!(
+            retained_attach_turn_probe("session", Some(probe())),
+            Err(SupervisorError::Acp(
+                crate::acp::acp_client::AcpError::AttachInterrupted
+            ))
+        ));
+        locker.execute_batch("ROLLBACK").unwrap();
+        assert!(retained_attach_turn_probe("session", Some(probe())).unwrap());
+
+        locker.execute_batch("DROP TABLE turns").unwrap();
+        assert!(matches!(
+            retained_attach_turn_probe("session", Some(probe())),
+            Err(SupervisorError::NativeStoreUnavailable)
+        ));
     }
 
     #[tokio::test]

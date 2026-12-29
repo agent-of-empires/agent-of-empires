@@ -4383,6 +4383,137 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn sandboxed_create_retries_its_first_launch_after_login() {
+        crate::server::test_support::run_with_large_stack(|| async {
+            use crate::acp::establishment::{AcpEstablishment, EstablishmentTarget};
+            use crate::server::test_support as support;
+            use crate::session::{test_support as session_support, Storage};
+            use axum::extract::{Query, State};
+            use axum::response::IntoResponse;
+            use axum::Json;
+
+            let home = session_support::isolate_app_dir();
+            let (_runtime_root, _runtime) =
+                crate::server::acp_sandbox::test_support::construction_runtime();
+            let _adapter = session_support::stub_claude_adapter_on_agent_path();
+            let _unset = session_support::EnvGuard::unset(&[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX",
+            ]);
+            let app = crate::session::get_app_dir().unwrap();
+            crate::session::purge_owners::initialize(&app).unwrap();
+            crate::tmux::tool_retirement::initialize(&app).unwrap();
+            crate::session::config::update_app_state(|state| {
+                state.has_acknowledged_agent_hooks = true;
+            })
+            .unwrap();
+            crate::session::config::update_config(|config| {
+                config.systemd.enabled = false;
+                config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                config.sandbox.shared_credential =
+                    crate::session::config::SharedCredentialMode::SeparateLogin;
+            })
+            .unwrap();
+            let shared = home.path().join(".claude/sandbox-v2/.credentials.json");
+            std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+            std::fs::write(&shared, "{}").unwrap();
+            std::fs::write(home.path().join(".claude/settings.json"), "{}").unwrap();
+
+            let profile = "test";
+            support::seed_instances_on_disk_for_test(profile, Vec::new());
+            let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
+                let storage =
+                    Storage::open_unwatched(config.source_profile.as_deref().unwrap()).unwrap();
+                let row = storage
+                    .load()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.id == id.0)
+                    .unwrap();
+                let attempt = row
+                    .acp_establishment
+                    .as_ref()
+                    .and_then(AcpEstablishment::attempt)
+                    .unwrap();
+                started.send(attempt.id).unwrap();
+                Box::pin(async {
+                    Err(crate::acp::acp_client::AcpError::Spawn(
+                        "fixture ended after constructor admission".into(),
+                    ))
+                })
+            });
+            let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let project = tempfile::tempdir().unwrap();
+            let body = serde_json::from_value(serde_json::json!({
+                "title": "Login hold on create",
+                "path": project.path(), "tool": "claude",
+                "view": "structured", "profile": profile,
+                "sandbox": true, "sandbox_image": "test:latest",
+            }))
+            .unwrap();
+            let response = crate::server::api::sessions::create_session(
+                State(state.clone()),
+                Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
+                None,
+                None,
+                None,
+                axum::http::HeaderMap::new(),
+                Ok(Json(body)),
+            )
+            .await
+            .into_response();
+            let status = response.status();
+            if !status.is_success() {
+                let body = axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap();
+                panic!(
+                    "create failed: {status}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
+            support::drain_runtime_work_for_test(&state).await;
+
+            let storage = Storage::open_unwatched(profile).unwrap();
+            let row = storage.load().unwrap().pop().unwrap();
+            let id = &row.id;
+            let login = &state.session_service.sandbox_login;
+            assert_eq!(
+                login.held_origin(id),
+                Some(crate::server::sandbox_login::LaunchOrigin::Interactive)
+            );
+            assert!(starts.try_recv().is_err(), "constructor ran before login");
+            assert!(
+                row.ready_acp_creation(),
+                "login refusal kept the attempt admitted"
+            );
+            let attempt = row
+                .acp_establishment
+                .as_ref()
+                .and_then(AcpEstablishment::attempt)
+                .unwrap();
+            assert_eq!(attempt.target, EstablishmentTarget::New);
+
+            session_support::write_fake_shared_credential(&shared);
+            Tick::default().run(&state).await;
+            assert!(!login.is_held(id));
+            assert_eq!(starts.try_recv().ok(), Some(attempt.id));
+            assert!(
+                starts.try_recv().is_err(),
+                "first launch started more than once"
+            );
+            state.shutdown.cancel();
+        });
+    }
+
     /// What `aoe acp stop` leaves once the worker is gone: the durable stop token, no record.
     #[cfg(unix)]
     fn settle_a_stop(id: &str) {

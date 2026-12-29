@@ -1576,7 +1576,12 @@ impl SessionService {
                     resume_reservation: None,
                 };
             }
-            let initial_prompt = if let Err(refusal) = Self::require_prompt_selection(&expected) {
+            // A stopped, unissued creation may enter the fenced resume path below.
+            // That path must admit its original attempt before any prompt can dispatch.
+            let initial_prompt = if let Some(refusal) = Self::require_prompt_selection(&expected)
+                .err()
+                .filter(|_| !(needs_resume && expected.ready_acp_creation()))
+            {
                 if !needs_resume && self.admitted_queue_start(&expected, Some(native.storage())) {
                     return PromptTouch::Touched {
                         idle_dormant: false,
@@ -5593,6 +5598,22 @@ impl SessionService {
         }
         self.matches_admitted_queue_start(row, attempt)
             && storage.is_none_or(|storage| attempt.matches_pending(row, storage).unwrap_or(false))
+    }
+
+    pub(crate) fn explain_acp_restart_refusal(
+        &self,
+        row: &Instance,
+        refusal: crate::acp::establishment::EstablishmentRefusal,
+    ) -> crate::acp::establishment::EstablishmentRefusal {
+        use crate::acp::establishment::EstablishmentRefusal;
+        if refusal == EstablishmentRefusal::Unresolved
+            && row
+                .pending_acp_first_start()
+                .is_some_and(|attempt| self.matches_admitted_queue_start(row, attempt))
+        {
+            return EstablishmentRefusal::FirstStartInProgress;
+        }
+        refusal
     }
 
     fn matches_admitted_queue_start(

@@ -1191,10 +1191,27 @@ pub(crate) async fn spawn_structured_session(
                             return;
                         }
                     };
-                    // The sandbox login admission of this launch, with the guards released: a
-                    // `before_start` hook it has to resolve may call `aoe` on this session.
+                    let launch_admission = crate::acp::supervisor::LaunchAdmission {
+                        establishment,
+                        native_scope: None,
+                        store: launch_native,
+                        generation,
+                        namespace: Some(spawn_state.profile_namespace.clone()),
+                    };
+                    // A before_start hook may call back into aoe, so admit without the guards.
                     let validation = match validation {
-                        Ok(()) => admit_created_sandbox(native.clone(), admission_row).await,
+                        Ok(()) => {
+                            let admitted =
+                                admit_created_sandbox(native.clone(), admission_row).await;
+                            if admitted.is_err() {
+                                // We still own the reservation and have not called spawn_inner.
+                                // Release this exact attempt before publishing a login hold.
+                                launch_admission
+                                    .release_unissued_selection(reservation.lease().producer_id())
+                                    .await;
+                            }
+                            admitted
+                        }
                         refused => refused,
                     };
                     let source_profile_for_spawn = Some(source_profile);
@@ -1204,15 +1221,7 @@ pub(crate) async fn spawn_structured_session(
                         Ok(()) => supervisor
                             .spawn_inner(
                                 crate::acp::supervisor::SpawnRequest {
-                                    launch_admission: Some(
-                                        crate::acp::supervisor::LaunchAdmission {
-                                            establishment,
-                                            native_scope: None,
-                                            store: launch_native,
-                                            generation,
-                                            namespace: Some(spawn_state.profile_namespace.clone()),
-                                        },
-                                    ),
+                                    launch_admission: Some(launch_admission),
                                     expected_lifecycle_generation: generation,
                                     session_id: id.clone(),
                                     agent: agent.clone(),

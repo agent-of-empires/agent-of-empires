@@ -2341,6 +2341,8 @@ impl NativeEstablishmentReceipt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EstablishmentRefusal {
+    #[error("The agent is still starting. Your messages are saved. Try again in a moment.")]
+    FirstStartInProgress,
     #[error(
         "We could not confirm which conversation can receive messages. Open this session in the web dashboard and choose Retry if it is offered, or Start fresh to continue in a new conversation."
     )]
@@ -2586,11 +2588,7 @@ impl Instance {
         if !self.is_structured() {
             return Ok(());
         }
-        if self.launch_is_finalized()
-            && matches!(&self.acp_establishment,
-                Some(AcpEstablishment::Pending { attempt, .. })
-                    if attempt.awaits_creation_admission())
-        {
+        if self.ready_acp_creation() {
             return Ok(());
         }
         if self
@@ -2601,6 +2599,39 @@ impl Instance {
             return Err(EstablishmentRefusal::Unresolved);
         }
         self.selected_acp_target().map(|_| ())
+    }
+
+    /// A finalized, unissued creation can be admitted to launch but cannot receive prompts yet.
+    pub(crate) fn ready_acp_creation(&self) -> bool {
+        self.is_structured()
+            && self.launch_is_finalized()
+            && matches!(&self.acp_establishment,
+                Some(AcpEstablishment::Pending {
+                    attempt,
+                    dispatch: Some(EstablishmentDispatch::Unissued),
+                }) if attempt.awaits_creation_admission())
+    }
+
+    /// The caller must still check that the exact admitted producer is live.
+    pub(crate) fn pending_acp_first_start(&self) -> Option<&EstablishmentAttempt> {
+        match &self.acp_establishment {
+            Some(AcpEstablishment::Pending {
+                attempt,
+                dispatch: Some(_),
+            }) if matches!(
+                self.status,
+                crate::session::Status::Starting | crate::session::Status::Idle
+            ) && matches!(
+                attempt.origin,
+                EstablishmentOrigin::Creation {
+                    stage: CreationStage::Admitted
+                }
+            ) =>
+            {
+                Some(attempt)
+            }
+            _ => None,
+        }
     }
 
     /// An explicit launch may resume this unbound choice; prompt delivery may not.
@@ -2671,10 +2702,10 @@ impl Instance {
         }
         match self.acp_establishment.as_ref() {
             Some(AcpEstablishment::Pending { attempt, .. })
-                if recovery.is_none() && attempt.awaits_creation_admission() =>
+                if recovery.is_none() && self.ready_acp_creation() =>
             {
                 anyhow::ensure!(
-                    self.launch_is_finalized() && attempt.matches_pending(self, storage)?,
+                    attempt.matches_pending(self, storage)?,
                     EstablishmentRefusal::Superseded
                 );
                 let Some(AcpEstablishment::Pending { attempt, .. }) =
@@ -3867,7 +3898,7 @@ mod tests {
     fn deferred_creation_admits_its_first_original_once_without_replacing_consent() {
         use super::{
             insert_created_instance, AcpEstablishment, CreationStage, EstablishmentBlockReason,
-            EstablishmentOrigin,
+            EstablishmentDispatch, EstablishmentOrigin,
         };
         use crate::session::{Instance, ResumeIntent, Status, Storage, View};
 
@@ -3900,6 +3931,7 @@ mod tests {
             "not-finalized",
             "new-generation",
             "different-selection",
+            "possibly-issued",
             "preparing",
             "already-admitted",
             "blocked",
@@ -3912,6 +3944,15 @@ mod tests {
                 "new-generation" => candidate.lifecycle_generation += 1,
                 "different-selection" => {
                     candidate.resume_intent = ResumeIntent::Use("another-conversation".into());
+                }
+                "possibly-issued" => {
+                    let Some(AcpEstablishment::Pending { dispatch, .. }) =
+                        candidate.acp_establishment.as_mut()
+                    else {
+                        unreachable!();
+                    };
+                    *dispatch = Some(EstablishmentDispatch::MayHaveIssued);
+                    assert!(candidate.require_resolved_acp_selection().is_err());
                 }
                 "preparing" | "already-admitted" => {
                     let Some(AcpEstablishment::Pending { attempt, .. }) =
