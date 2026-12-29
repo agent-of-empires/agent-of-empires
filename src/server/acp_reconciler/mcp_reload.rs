@@ -378,12 +378,16 @@ fn launch_context_refusal(id: &str) -> Option<&'static str> {
 mod tests {
     use super::super::test_fixtures::{structured_instance, test_state};
     use super::*;
+    use crate::acp::establishment::NativeOperationCorrelation;
+    use crate::acp::event_sender::{EventMetadata, EventScope};
     use crate::acp::mcp_rewrite::test_support::SlotGuard;
     use crate::acp::mcp_rewrite::{
         set_rewriter, McpRewriteContext, McpRewriter, RewriteError, RewriteFuture,
     };
+    use crate::acp::protocol::AcpOperationMetadata;
     use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
     use crate::acp::runner_lifecycle::RunnerIdentity;
+    use crate::acp::state::NativeEventOrigin;
     use crate::acp::supervisor::test_support::attested_test_birth;
     use crate::acp::supervisor::{ChannelSink, Supervisor};
     use crate::acp::Event;
@@ -472,6 +476,37 @@ mod tests {
     fn publish(supervisor: &Supervisor<ChannelSink>, id: &str, event: &Event) {
         let seq = supervisor.settled_seq(id).unwrap();
         assert!(supervisor.publish_if_seq(id, event, seq));
+    }
+
+    // The command recorder has no SDK drain, so use the same journal scope for admission and completion.
+    fn turn_metadata(state: &AppState, row: &Instance, owner: RunnerIdentity) -> EventMetadata {
+        let lease = state.acp_supervisor.running_lease(&row.id).unwrap();
+        let scope = lease.native_scope().unwrap().unwrap();
+        EventMetadata {
+            scope: EventScope::OperationCurrent,
+            native_origin: Some(NativeEventOrigin {
+                context: scope.context,
+                generation: row.lifecycle_generation,
+                attempt_id: scope.choice.unwrap().authority.unwrap().id,
+                producer: uuid::Uuid::new_v4(),
+                owner: Some(owner),
+            }),
+            operation: Some(AcpOperationMetadata {
+                correlation: NativeOperationCorrelation::new(None),
+                outcome: None,
+            }),
+            ..EventMetadata::history()
+        }
+    }
+
+    fn record_turn_event(state: &AppState, id: &str, event: &Event, metadata: &EventMetadata) {
+        let supervisor = &state.acp_supervisor;
+        let seq = supervisor.settled_seq(id).unwrap() + 1;
+        state
+            .acp_event_store
+            .record(id, seq, event, metadata)
+            .unwrap();
+        supervisor.hydrate_seqs([(id.to_owned(), seq)]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -705,6 +740,7 @@ mod tests {
                 _ => Vec::new(),
             };
             let record = reload_record(&row, extra_roots);
+            let owner = RunnerIdentity::from_record(&record);
             match work {
                 Work::NoRecord => {}
                 Work::BadRecord => {
@@ -721,10 +757,7 @@ mod tests {
                 supervisor.test_bind_native_scope(&lease, &row);
             } else {
                 supervisor
-                    .test_insert_attested_native_worker_cmd_recording(
-                        &row,
-                        RunnerIdentity::from_record(&record),
-                    )
+                    .test_insert_attested_native_worker_cmd_recording(&row, owner)
                     .await;
             }
             let inputs = McpStamp {
@@ -763,6 +796,7 @@ mod tests {
                 publish(supervisor, "s-mcp", &ended);
             }
             let mut admission = None;
+            let mut turn = None;
             match work {
                 Work::Idle
                 | Work::Unusable
@@ -801,6 +835,20 @@ mod tests {
                 }
                 Work::Turn => {
                     supervisor.publish_user_prompt("s-mcp", "go".into()).await;
+                    let store = &state.acp_event_store;
+                    assert_eq!(
+                        store.holds_live_work("s-mcp").unwrap(),
+                        Known(false),
+                        "{case}: recording host input does not admit a Native turn"
+                    );
+                    let metadata = turn_metadata(&state, &row, owner);
+                    record_turn_event(&state, &row.id, &Event::ThinkingStarted, &metadata);
+                    turn = Some(metadata);
+                    assert_eq!(
+                        store.has_in_flight_main_turn("s-mcp").unwrap(),
+                        Known(true),
+                        "{case}: the Native operation is now admitted"
+                    );
                 }
                 Work::BackgroundTask => {
                     publish(
@@ -899,16 +947,28 @@ mod tests {
                     ended_at: Some(crate::time::Timestamp::now()),
                 },
             };
-            publish(supervisor, "s-mcp", &ends_work);
-            // A finished task holds the worker until the agent's follow-up turn ends.
-            publish(
-                supervisor,
-                "s-mcp",
-                &Event::Stopped {
-                    reason: "prompt_complete".into(),
-                    initiator: None,
-                },
-            );
+            if let Some(metadata) = turn {
+                record_turn_event(&state, &row.id, &ends_work, &metadata);
+                assert_eq!(
+                    state
+                        .acp_event_store
+                        .has_in_flight_main_turn(&row.id)
+                        .unwrap(),
+                    Known(false),
+                    "{case}: the same Native operation ended"
+                );
+            } else {
+                publish(supervisor, "s-mcp", &ends_work);
+                // A finished task holds the worker until the agent's follow-up turn ends.
+                publish(
+                    supervisor,
+                    "s-mcp",
+                    &Event::Stopped {
+                        reason: "prompt_complete".into(),
+                        initiator: None,
+                    },
+                );
+            }
             restart_changed_sessions(&state).await;
             assert_eq!(
                 supervisor.take_respawn_requests(),

@@ -5585,7 +5585,7 @@ pub(crate) async fn recovery_restart(
     id: String,
     expected_generation: u64,
 ) -> axum::response::Response {
-    prepare_agent_session_inner(
+    Box::pin(prepare_agent_session_inner(
         state,
         id,
         Ok(None),
@@ -5599,7 +5599,7 @@ pub(crate) async fn recovery_restart(
         RestartOrigin::StartupRecovery,
         None,
         None,
-    )
+    ))
     .await
 }
 

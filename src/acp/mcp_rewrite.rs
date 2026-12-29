@@ -680,15 +680,20 @@ pub(crate) async fn probe<T>(resolution: impl std::future::Future<Output = T>) -
 }
 
 /// The flag is true when a plugin failed to answer or the settings could not be read.
-pub(crate) async fn noting_unanswered<T>(
-    resolution: impl std::future::Future<Output = T>,
-) -> (T, bool) {
-    UNANSWERED
-        .scope(Default::default(), async {
-            let out = resolution.await;
-            (out, UNANSWERED.with(std::cell::Cell::get))
-        })
-        .await
+pub(crate) fn noting_unanswered<T>(
+    resolution: impl Future<Output = T>,
+) -> impl Future<Output = (T, bool)> {
+    // Pin before entering the async block so launch and drain futures do not
+    // store the resolver inline, even before the scope is first polled.
+    let resolution = Box::pin(resolution);
+    async move {
+        UNANSWERED
+            .scope(Default::default(), async move {
+                let out = resolution.await;
+                (out, UNANSWERED.with(std::cell::Cell::get))
+            })
+            .await
+    }
 }
 
 pub(crate) fn probing() -> bool {

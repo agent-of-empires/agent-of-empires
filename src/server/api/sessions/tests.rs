@@ -14886,7 +14886,7 @@ async fn restart_admission_decides_on_the_incoming_tool() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// A restart the user asked for may start a new conversation where an MCP reload may not.
+/// Explicit Restart releases the MCP hold without clearing the saved ACP selection.
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
@@ -14947,6 +14947,8 @@ async fn starting_a_running_session_keeps_the_mcp_reload_hold() -> anyhow::Resul
     row.tool = "claude".into();
     row.agent_name = Some("claude".into());
     row.view = crate::session::View::Structured;
+    row.status = Status::Running;
+    row.acp_session_id = Some("native".into());
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
     let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
@@ -14969,6 +14971,9 @@ async fn starting_a_running_session_keeps_the_mcp_reload_hold() -> anyhow::Resul
         [row.id.clone()]
     );
     assert!(crate::acp::mcp_stamp::McpStamp::reload_held(&row.id));
+    let persisted =
+        crate::session::Storage::open_unwatched("default")?.load_instances_complete()?;
+    assert_eq!(persisted[0].acp_session_id.as_deref(), Some("native"));
     Ok(())
 }
 
