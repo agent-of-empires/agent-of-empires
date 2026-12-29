@@ -9,6 +9,7 @@ mod dialogs;
 mod file_watch_tests;
 mod hover_preview;
 pub(crate) use icons::get_indent;
+pub(in crate::tui) use input::WorkerOpen;
 pub(in crate::tui) mod icons;
 mod input;
 pub(crate) mod keybinds;

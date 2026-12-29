@@ -32,6 +32,19 @@ use crate::tui::responsive;
 use crate::tui::settings::{SettingsAction, SettingsView};
 use crate::tui::suggestions::SuggestionsAction;
 
+/// What opening a worker Session in the TUI offers, or why it offers nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum WorkerOpen {
+    /// The Switch to terminal dialog opened.
+    Switch,
+    /// The structured fork it is still preparing has not landed, so the offer waits.
+    ForkPending,
+    /// The Session is archived, so it has to be unarchived first.
+    Archived,
+    /// The Session's agent has no terminal command; only the Web dashboard draws it.
+    WebOnly,
+}
+
 /// Empty Trash checkbox keys.
 const EMPTY_TRASH_FORCE_FAILED: &str = "force_failed";
 const EMPTY_TRASH_DROP_FAILED: &str = "drop_failed";
@@ -4193,18 +4206,35 @@ impl HomeView {
         }
     }
 
-    /// Opening a worker Session in the TUI: the TUI has no terminal surface for
-    /// it, so offer the Switch to terminal dialog when the Session can run in a
-    /// terminal, naming the Web dashboard as the other way. Returns false for a
-    /// Session that cannot run in a terminal, which stays Web-only.
-    pub(in crate::tui) fn offer_terminal_for_worker_session(&mut self, id: &str) -> bool {
-        if !self
-            .get_instance(id)
-            .is_some_and(|inst| inst.terminal_launch_resolves_command())
-        {
-            return false;
+    /// How opening worker Session `id` in the TUI behaves. The TUI has no
+    /// terminal surface for it, so only a Session whose agent resolves a
+    /// terminal command can be switched. A fork still being prepared is held:
+    /// a switch there plans no conversation, which drops the forked one.
+    pub(in crate::tui) fn worker_open(&self, id: &str) -> WorkerOpen {
+        let Some(inst) = self.get_instance(id) else {
+            return WorkerOpen::WebOnly;
+        };
+        if inst.is_archived() {
+            return WorkerOpen::Archived;
         }
-        self.prompt_switch_view_for_session(id, true)
+        if inst.fork_pending.is_some() && inst.acp_session_id.is_none() {
+            return WorkerOpen::ForkPending;
+        }
+        if inst.terminal_launch_resolves_command() {
+            WorkerOpen::Switch
+        } else {
+            WorkerOpen::WebOnly
+        }
+    }
+
+    /// Offer the Switch to terminal dialog when worker Session `id` can run in
+    /// one, naming the Web dashboard as the other way.
+    pub(in crate::tui) fn offer_terminal_for_worker_session(&mut self, id: &str) -> WorkerOpen {
+        let open = self.worker_open(id);
+        if open == WorkerOpen::Switch && !self.prompt_switch_view_for_session(id, true) {
+            return WorkerOpen::WebOnly;
+        }
+        open
     }
 
     /// Confirm before flipping `id`'s view: enabling structured view destroys the
@@ -8146,7 +8176,7 @@ impl HomeView {
             else {
                 self.info_dialog = Some(InfoDialog::new(
                     "No Pending Approval",
-                    "The daemon has no pending approval for this session.",
+                    "The daemon has no pending approval for this session. If it is waiting on a question, open this Session in the Web dashboard to answer it.",
                 ));
                 return;
             };
@@ -8155,8 +8185,8 @@ impl HomeView {
             // where the choices are rendered.
             if approval.choice {
                 self.info_dialog = Some(InfoDialog::new(
-                    "Answer in the Structured View",
-                    "This request offers several answers, not allow/deny. Open the structured view to pick one.",
+                    "Answer in the Web dashboard",
+                    "This request offers several answers. Open this Session in the Web dashboard to pick one.",
                 ));
                 return;
             }

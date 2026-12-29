@@ -79,7 +79,7 @@ builds and the nightly channel are covered in
 
 **What happens when I close aoe?** Nothing. Sessions keep running in the
 background until you delete them. `Ctrl+b d` detaches from a terminal session;
-`Ctrl+Q` leaves the structured view.
+`aoe acp attach` opens the structured view, where `Ctrl+Q` leaves it.
 
 **Which agents are supported?** Run `aoe agents` for the list and what is
 installed on your machine.

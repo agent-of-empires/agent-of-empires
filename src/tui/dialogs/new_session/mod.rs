@@ -480,30 +480,6 @@ enum ProjectOverridesLookup {
 
 const OVERRIDES_UNRESOLVED_ERROR: &str = "Could not load this project's settings, so its sandbox and worktree defaults are unknown. Re-enter the path to retry.";
 
-/// The dialog's tool list: the profile's pickable tools plus custom agents configured only
-/// with an ACP command. Those can run only in Structured view, so choosing one is refused
-/// with a pointer to the Web dashboard instead of launching.
-fn dialog_tool_list(
-    tools: &crate::tmux::AvailableTools,
-    session: &crate::session::config::SessionConfig,
-) -> Vec<String> {
-    let mut list = tools.for_session(session).into_list();
-    let mut worker_only: Vec<String> = session
-        .agent_acp_cmd
-        .iter()
-        .filter(|(name, command)| {
-            !name.trim().is_empty()
-                && crate::acp::AgentSpec::from_acp_cmd(name, command).is_ok()
-                && session.launch_command_for(name).trim().is_empty()
-                && !list.iter().any(|tool| tool == *name)
-        })
-        .map(|(name, _)| name.clone())
-        .collect();
-    worker_only.sort();
-    list.extend(worker_only);
-    list
-}
-
 /// Whether `tool` can back a structured-view (ACP) session, judged against
 /// the resolved config.
 fn compute_structured_capable(tool: &str, config: &crate::session::Config) -> bool {
@@ -666,7 +642,7 @@ impl NewSessionDialog {
             )
         };
 
-        let available_tools = dialog_tool_list(&tools, &config.session);
+        let available_tools = tools.for_session(&config.session).into_list();
 
         let (initial_overrides, overrides_unresolved, overrides_resolved_for) = if path_required {
             (None, false, None)
@@ -1474,7 +1450,7 @@ impl NewSessionDialog {
         let profile = self.selected_profile().to_string();
         self.profile = profile.clone();
         let config = self.resolve_config_for_path(&profile);
-        self.available_tools = dialog_tool_list(&self.tools, &config.session);
+        self.available_tools = self.tools.for_session(&config.session).into_list();
         self.agent_acp_cmd = config.session.agent_acp_cmd.clone();
         self.agent_detect_as = config.session.agent_detect_as.clone();
         self.custom_agents = config.session.custom_agents.clone();
@@ -2931,7 +2907,7 @@ impl NewSessionDialog {
             && tool_is_worker_only(self.selected_tool(), self.command_override.value(), &config)
         {
             self.error_message = Some(format!(
-                "{} can only run in Structured view. Create this session in the Web dashboard.",
+                "'{}' has no terminal command, so it can't start here. Add one for it under custom_agents, then try again.",
                 self.selected_tool()
             ));
             return false;

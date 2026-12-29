@@ -930,7 +930,8 @@ fn approval_actions_line(
     use crate::acp::protocol::ApprovalDecisionWire as Decision;
 
     if !active {
-        let hint = Span::styled("Enter to respond", Style::default().fg(theme.hint));
+        // The preview has no keyboard of its own; Home's `a` answers it.
+        let hint = Span::styled("a to respond", Style::default().fg(theme.hint));
         return (Line::from(hint), Vec::new());
     }
     let resolve = Intent::ResolveApproval;
@@ -2162,7 +2163,7 @@ fn render_status(
             state.prompt_above.get().is_some(),
         )
     } else {
-        " Enter reply · wheel history "
+        " wheel scrolls history "
     };
     let hint_width = hint.chars().count() as u16;
     if left_area.width > hint_width.saturating_add(24) {
@@ -2281,10 +2282,9 @@ fn render_composer(
             "Enter steers or queues"
         }
         .to_string()
-    } else if active {
-        String::new()
     } else {
-        "Press Enter to reply".to_string()
+        // Inactive is the Home preview: the composer takes no keys there.
+        String::new()
     };
     let chrome_rows = COMPOSER_CHROME_ROWS.min(area.height);
     if !context.is_empty() && chrome_rows > 0 {

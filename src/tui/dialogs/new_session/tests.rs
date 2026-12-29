@@ -1311,10 +1311,10 @@ fn structured_fork_without_a_structured_capable_agent_is_refused() {
 }
 
 /// A tool with an ACP adapter and no terminal command runs only in Structured view,
-/// so the terminal app refuses the create and points at the Web dashboard.
+/// so the terminal app refuses the create and names the command it needs.
 #[test]
 #[serial_test::serial]
-fn a_worker_only_tool_is_refused_and_points_to_the_web_dashboard() {
+fn a_worker_only_tool_is_refused_and_names_custom_agents() {
     let temp_home = tempfile::tempdir().expect("temp home");
     let _home = crate::session::test_support::isolate_home(temp_home.path());
     crate::session::config::update_config(|config| {
@@ -1330,76 +1330,8 @@ fn a_worker_only_tool_is_refused_and_points_to_the_web_dashboard() {
         DialogResult::Continue
     ));
     let message = dialog.error_message.as_deref().unwrap_or_default();
-    assert!(message.contains("Structured view"), "{message}");
-    assert!(message.contains("Web dashboard"), "{message}");
-}
-
-/// Project overrides that resolve on submit can reseed the tool to a worker-only one. The
-/// refusal must run after that, on the tool that would actually be sent.
-#[test]
-#[serial_test::serial]
-fn a_worker_only_tool_reseeded_from_project_overrides_is_refused() {
-    let temp_home = tempfile::tempdir().expect("temp home");
-    let _home = crate::session::test_support::isolate_home(temp_home.path());
-    crate::session::config::update_config(|config| {
-        config
-            .session
-            .agent_acp_cmd
-            .insert("worker-only".into(), "worker-only-acp".into());
-    })
-    .unwrap();
-    let repo = temp_home.path().join("repo");
-    std::fs::create_dir_all(&repo).expect("create repo");
-    crate::session::projects::add(
-        "default",
-        crate::session::ProjectScope::Global,
-        crate::session::Project::new(
-            "demo",
-            repo.to_string_lossy(),
-            crate::session::ProjectScope::Global,
-        )
-        .with_overrides(crate::session::ProjectOverrides {
-            default_tool: Some("worker-only".into()),
-            ..Default::default()
-        }),
-        false,
-    )
-    .expect("register project");
-
-    let mut dialog =
-        NewSessionDialog::new_with_tools(vec!["claude", "worker-only"], TEST_PATH.to_string());
-    dialog.path = Input::new(repo.to_string_lossy().to_string());
-    dialog.overrides_unresolved = true;
-    dialog.overrides_resolved_for = None;
-    focus(&mut dialog, |f| f.title);
-    assert_eq!(dialog.selected_tool(), "claude");
-
-    assert!(matches!(
-        dialog.handle_key(key(KeyCode::Enter)),
-        DialogResult::Continue
-    ));
-    assert_eq!(dialog.selected_tool(), "worker-only");
-    let message = dialog.error_message.as_deref().unwrap_or_default();
-    assert!(message.contains("Web dashboard"), "{message}");
-}
-
-/// A custom agent configured with only an ACP command is listed in the dialog so choosing
-/// it can be refused, rather than missing from the picker.
-#[test]
-#[serial_test::serial]
-fn a_worker_only_tool_configured_for_acp_only_is_listed_in_the_dialog() {
-    let temp_home = tempfile::tempdir().expect("temp home");
-    let _home = crate::session::test_support::isolate_home(temp_home.path());
-    crate::session::config::update_config(|config| {
-        config
-            .session
-            .agent_acp_cmd
-            .insert("aoe-agent".into(), "aoe-agent --acp".into());
-    })
-    .unwrap();
-    let dialog = dialog_on_profile(&["claude"], "default", &["default"]);
-    assert!(dialog.available_tools.iter().any(|t| t == "claude"));
-    assert!(dialog.available_tools.iter().any(|t| t == "aoe-agent"));
+    assert!(message.contains("no terminal command"), "{message}");
+    assert!(message.contains("custom_agents"), "{message}");
 }
 
 #[test]

@@ -484,7 +484,7 @@ pub struct AcpConfig {
         label = "New Sessions open in",
         widget = "select",
         options = "auto:Auto,off:Off,terminal:Terminal view,structured:Structured view",
-        summary = "Auto preselects Structured view for new Sessions in the Web dashboard and Terminal view in the terminal app. The TUI new Session dialog always creates Terminal view Sessions. Off removes Structured view from the new Session wizard and the view switch; you can still switch a Structured view Session to Terminal view."
+        summary = "Auto preselects Structured view for new Sessions in the Web dashboard; in the terminal app, new Sessions open in Terminal view. Off removes Structured view from the new Session wizard and the view switch; you can still switch a Structured view Session to Terminal view."
     )]
     pub structured_view: StructuredView,
     /// Agent names that open a new Session in Structured view whatever
@@ -496,7 +496,7 @@ pub struct AcpConfig {
     #[setting(
         label = "Agents that open in Structured view",
         widget = "list",
-        summary = "New Sessions for these Agents start in Structured view in the Web dashboard and the CLI; the TUI new Session dialog still creates Terminal view Sessions (a fork of a Structured view conversation keeps Structured view). Every other Agent follows the setting above."
+        summary = "New Sessions for these Agents start in Structured view in the Web dashboard and the CLI; in the terminal app, new Sessions open in Terminal view (a fork of a Structured view conversation keeps Structured view). Every other Agent follows the setting above."
     )]
     pub structured_view_agents: Vec<String>,
     /// Acp agent used when --agent is not specified (e.g. claude-code,
@@ -1875,15 +1875,14 @@ pub struct SessionConfig {
     )]
     pub show_activity_age: bool,
 
-    /// Show the `[Web]` badge on worker-runtime rows in the TUI session list.
-    /// Those Sessions open in the Web dashboard. Hiding it returns that width
-    /// to the title and plugin row badges.
+    /// Show the `[Web]` badge on Structured view rows in the TUI session list.
+    /// Hiding it returns that width to the title and plugin row badges.
     #[serde(default = "default_true")]
     #[setting(
-        label = "Show Web-only badge",
+        label = "Show Web badge",
         widget = "toggle",
         tui_only,
-        summary = "The [Web] marker on worker-runtime rows in the TUI session list."
+        summary = "The [Web] marker on Structured view Sessions in the session list."
     )]
     pub show_structured_badge: bool,
 

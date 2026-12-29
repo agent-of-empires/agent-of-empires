@@ -3667,6 +3667,9 @@ impl App {
                 self.run_background_tool_session(&id, &tool_name);
             }
             // These need the async loop, which drains them after this returns.
+            // The TUI draws only a terminal surface, so opening one here offers the
+            // switch to Terminal view instead. A row that is not a worker Session has
+            // no Structured view left in the TUI, so the press does nothing.
             Action::OpenStructuredView(id) => {
                 if self
                     .home
@@ -3674,8 +3677,6 @@ impl App {
                     .is_some_and(|inst| inst.is_structured())
                 {
                     self.offer_terminal_for_worker_session(&id);
-                } else {
-                    self.pending_structured_view_open = Some(id);
                 }
             }
             Action::SwitchSessionView(id, to_structured) => {
@@ -3708,11 +3709,25 @@ impl App {
     }
 
     /// A worker-runtime Session opened in the TUI: it has no terminal surface
-    /// here, so offer the switch to terminal view, and point a Web-only Session
-    /// at the Web dashboard.
+    /// here, so offer the switch to Terminal view, and say why a Session cannot
+    /// be opened this way.
     fn offer_terminal_for_worker_session(&mut self, session_id: &str) {
-        if !self.home.offer_terminal_for_worker_session(session_id) {
-            self.set_status("Open it in the Web dashboard. This Session has no terminal.");
+        use crate::tui::home::WorkerOpen;
+
+        match self.home.offer_terminal_for_worker_session(session_id) {
+            WorkerOpen::Switch => {}
+            WorkerOpen::ForkPending => self.set_status(
+                "The fork of this Session's conversation is still being prepared. Try again in a moment.",
+            ),
+            WorkerOpen::Archived => {
+                self.set_status("This Session is archived. Unarchive it to open it.")
+            }
+            WorkerOpen::WebOnly => {
+                let key = self.home.key_label(crate::tui::home::bindings::ActionId::Serve);
+                self.set_status(format!(
+                    "This Session runs only in Structured view. Press {key} to open the Web dashboard."
+                ));
+            }
         }
     }
 
@@ -4216,7 +4231,48 @@ mod tests {
         assert!(app.home.confirm_dialog.is_none());
         assert_eq!(
             app.update_status.as_ref().map(|s| s.text.as_str()),
-            Some("Open it in the Web dashboard. This Session has no terminal.")
+            Some("This Session runs only in Structured view. Press R to open the Web dashboard.")
+        );
+    }
+
+    /// An archived worker Session cannot be opened, and a switch would drop a
+    /// forked conversation that has not landed yet, so both only say why.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_archived_or_unforked_worker_row_holds_the_offer() {
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.home.mutate_instance(&id, |inst| {
+            inst.archived_at = Some(crate::time::Timestamp::now());
+        });
+        app.execute_action(Action::OpenStructuredView(id.clone()), &mut terminal)
+            .unwrap();
+        assert!(app.home.confirm_dialog.is_none());
+        assert_eq!(
+            app.update_status.as_ref().map(|s| s.text.as_str()),
+            Some("This Session is archived. Unarchive it to open it.")
+        );
+
+        app.update_status = None;
+        app.home.mutate_instance(&id, |inst| {
+            inst.archived_at = None;
+            inst.fork_pending = Some("parent-acp".into());
+            inst.acp_session_id = None;
+        });
+        app.execute_action(Action::OpenStructuredView(id), &mut terminal)
+            .unwrap();
+        assert!(app.home.confirm_dialog.is_none());
+        assert_eq!(
+            app.update_status.as_ref().map(|s| s.text.as_str()),
+            Some(
+                "The fork of this Session's conversation is still being prepared. Try again in a moment."
+            )
         );
     }
 

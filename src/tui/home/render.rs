@@ -13,10 +13,10 @@ use super::bindings::ActionId;
 use super::hover_preview::HoverBody;
 use super::update_bar::UpdateBar;
 use super::{
-    get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
-    ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_HOME_TERMINAL,
-    ICON_IDLE, ICON_PINNED, ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL,
-    ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
+    get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, WorkerOpen,
+    ICON_ARCHIVED_SECTION, ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED,
+    ICON_HOME_TERMINAL, ICON_IDLE, ICON_PINNED, ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED,
+    ICON_TERMINAL, ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
 };
 use crate::plugin::ui_state::TerminalPageState;
 use crate::session::config::{GroupByMode, NarrowLayout, RowTagMode, SidebarPosition, SortOrder};
@@ -4754,7 +4754,7 @@ impl HomeView {
     }
 
     /// The action's primary key in the active hotkey mode, or "" when it is unbound.
-    pub(super) fn key_label(&self, id: ActionId) -> String {
+    pub(in crate::tui) fn key_label(&self, id: ActionId) -> String {
         super::bindings::label(id, self.strict_hotkeys)
     }
 
@@ -4766,7 +4766,21 @@ impl HomeView {
 
     /// Calm placeholder for a pane that is simply gone (the generic gone-error), in
     /// place of the red crash error; the row's status icon still signals the state.
+    ///
+    /// A worker row is started from the Web dashboard, so Enter is not the way
+    /// there and the hint names that instead of a start.
     fn render_stopped_preview(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let worker = self
+            .selected_session
+            .as_deref()
+            .and_then(|id| self.get_instance(id))
+            .is_some_and(|inst| inst.is_structured());
+        let hint = if worker {
+            let key = self.key_label(ActionId::Serve);
+            (!key.is_empty()).then(|| press_hint(theme, key, " to open the Web dashboard."))
+        } else {
+            self.activate_hint(theme, " to start it.")
+        };
         render_placeholder(
             frame,
             area,
@@ -4775,7 +4789,7 @@ impl HomeView {
                 heading: "Stopped",
                 body: "This session isn't running.".into(),
                 inst: None,
-                hint: self.activate_hint(theme, " to start it."),
+                hint,
                 wrap: false,
             },
         );
@@ -5159,16 +5173,24 @@ impl HomeView {
             }
 
             // A worker row has no terminal view to open here: Enter offers the
-            // switch to terminal when the Session can run in one, and a Web-only
-            // row only names where it opens.
-            let worker_web_only = matches!(
-                self.flat_items.get(self.cursor),
-                Some(Item::Session { id, .. })
-                    if self.structured_view_selected(id)
-                        && self
-                            .get_instance(id)
-                            .is_none_or(|inst| !inst.terminal_launch_resolves_command())
-            );
+            // switch to terminal when the Session can run in one. An archived or
+            // Web-only row has no switch to offer, so the footer only names where
+            // it does open.
+            let worker_row = match self.flat_items.get(self.cursor) {
+                Some(Item::Session { id, .. }) if self.structured_view_selected(id) => {
+                    self.get_instance(id).map(|inst| {
+                        if inst.is_archived() {
+                            WorkerOpen::Archived
+                        } else if inst.terminal_launch_resolves_command() {
+                            WorkerOpen::Switch
+                        } else {
+                            WorkerOpen::WebOnly
+                        }
+                    })
+                }
+                _ => None,
+            };
+            let worker_web_only = worker_row == Some(WorkerOpen::WebOnly);
             // The Suggested row and a plugin row open with both keys, so they advertise only
             // Enter. Neither is a session: view, tool and group keys do not apply.
             let no_session_keys = self.on_suggested_row() || self.plugin_page_at_cursor().is_some();
@@ -5181,10 +5203,10 @@ impl HomeView {
                 }) => (Some("Collapse"), None),
                 Some(Item::Session { id, .. }) => {
                     if self.structured_view_selected(id) {
-                        if worker_web_only {
-                            (None, None)
-                        } else {
+                        if worker_row == Some(WorkerOpen::Switch) {
                             (Some("Switch"), None)
+                        } else {
+                            (None, None)
                         }
                     } else {
                         (Some("Live"), Some("Attach"))
@@ -5287,7 +5309,8 @@ impl HomeView {
 
             // Priority 1 is the core daily workflow (new, message, the web dashboard), which
             // survives the greedy pack at ~80 cols; del stays at p3 and can drop first.
-            if self.selected_session.is_some() {
+            // A worker row has no message to compose here: `m` opens the same switch offer.
+            if self.selected_session.is_some() && worker_row.is_none() {
                 let (click, key) = bound(ActionId::SendMessage);
                 groups.push((1, click, mk(&key, "Msg")));
             }
