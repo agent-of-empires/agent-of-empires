@@ -2,9 +2,6 @@ import type { KeyboardState } from "./keyboard.ts";
 import { countWaiting } from "./sessions.ts";
 import { PAGE_COLORS, readLook, type Look } from "./theme.ts";
 
-/** As in web/src/hooks/useSessions.ts. */
-const POLL_DEADLINE_MS = 15000;
-
 /**
  * Runs in the dashboard before its own code and listens to what it reads and says anyway. It sends no request itself,
  * so it needs no credential and cannot count toward the Daemon's sign-in lockout. It also gives the page `window.aoeApp`
@@ -36,7 +33,33 @@ export function bridgeScript(key: string, serverName: string): string {
     from = read;
     send(message);
   }
+  // What the dashboard itself says it shows (web/src/lib/phoneApp.ts). Null until it does: one from before that never
+  // does, and its state is guessed from what it reads.
+  var shown = null;
+  // The newest list, while the page still shows something else.
+  var held = null;
+  function pageIs(state) {
+    shown = state;
+    if (state === "connected") {
+      if (held) send(held);
+    } else if (state === "signed-out") {
+      from = started + 1;
+      send({ kind: "sign-in" });
+    } else send({ kind: "unreachable" });
+    held = null;
+  }
+  function gotList(read, body) {
+    var message = { kind: "sessions", body: body };
+    if (shown === null || shown === "connected") return news(read, message);
+    if (read < from) return;
+    from = read;
+    held = message;
+  }
+  function guess(read, message) {
+    if (shown === null) news(read, message);
+  }
   function signedOut() {
+    if (shown !== null) return;
     from = started + 1;
     send({ kind: "sign-in" });
   }
@@ -46,7 +69,8 @@ export function bridgeScript(key: string, serverName: string): string {
   window.aoeApp = {
     serverName: ${JSON.stringify(serverName)},
     openServers: function () { post({ kind: "open-servers" }); },
-    hasSwitcher: function () { post({ kind: "switcher", shown: true }); }
+    hasSwitcher: function () { post({ kind: "switcher", shown: true }); },
+    pageIs: pageIs
   };
   // For unsavedScript.
   window.aoeAppUnsaved = function (unsaved) { post({ kind: "unsaved", unsaved: unsaved }); };
@@ -116,25 +140,16 @@ export function bridgeScript(key: string, serverName: string): string {
     var check = path === "/api/login/status";
     if (list || check) {
       var read = ++started;
-      var signal = list && init && init.signal;
-      if (signal) {
-        var asked = Date.now();
-        // After POLL_DEADLINE_MS (web/src/hooks/useSessions.ts) the dashboard gives a list up and shows "Disconnected".
-        // One given up earlier made way for a newer one or the sign-in page, or had another reader's own limit.
-        signal.addEventListener("abort", function () {
-          if (Date.now() - asked > ${POLL_DEADLINE_MS - 1000}) news(read, { kind: "unreachable" });
-        });
-      }
       answer.then(function (res) {
         return res.clone().json().then(function (body) {
-          if (check) return res.ok && body.required && !body.authenticated && news(read, { kind: "sign-in" });
-          if (res.ok && body.sessions) return news(read, { kind: "sessions", body: body });
+          if (check) return res.ok && body.required && !body.authenticated && guess(read, { kind: "sign-in" });
+          if (res.ok && body.sessions) return gotList(read, body);
           // aoe's own refusals. The dashboard is still connected then, and says itself when one ends the sign-in.
           if (!/^(login_required|unauthorized|rate_limited)$/.test(body.error)) throw body;
         });
       }).catch(function () {
-        // As the dashboard: any other answer than a list means that the server is not there.
-        if (list && !(signal && signal.aborted)) news(read, { kind: "unreachable" });
+        // Any other answer than a list means that the server is not there. One that was given up says nothing.
+        if (list && !(init && init.signal && init.signal.aborted)) guess(read, { kind: "unreachable" });
       });
     }
     return answer;

@@ -222,7 +222,6 @@ function page(answer: (path: string) => Promise<Response>) {
     }
     observe() {}
   }
-  const clock = { now: 0 };
   const document = { documentElement: { dataset: { themeAppearance: "light" } } };
   // A dashboard from before the newest names of colors.
   const getComputedStyle = () => ({
@@ -231,7 +230,6 @@ function page(answer: (path: string) => Promise<Response>) {
   const context = vm.createContext({
     ...{ window, document, getComputedStyle, MutationObserver, Event, URL },
     location: new URL(HOME.origin),
-    Date: { now: () => clock.now },
   });
   vm.runInContext(bridgeScript("k", HOME.name), context);
   const first = sent.splice(0).map((text) => readMessage(text, "k"));
@@ -240,7 +238,6 @@ function page(answer: (path: string) => Promise<Response>) {
     first,
     renamed,
     heard,
-    clock,
     read,
     kinds,
     app: window.aoeApp,
@@ -287,7 +284,7 @@ test("signing out brings the app's own row back once, also when the server canno
 /** A page whose answers come when the test gives them. */
 function slowPage() {
   const waiting: ((res: Response) => void)[] = [];
-  const { first, heard, clock, kinds, read } = page(() => new Promise((resolve) => waiting.push(resolve)));
+  const { first, app, heard, kinds, read } = page(() => new Promise((resolve) => waiting.push(resolve)));
   /** Asks now, and returns how to answer. That waits until the bridge is done with the answer. */
   const ask = (path: string, signal?: AbortSignal) => {
     const done = read(path, { signal });
@@ -299,7 +296,7 @@ function slowPage() {
   };
   const list = (body: BodyInit = '{"sessions":[]}') => new Response(body);
   const login = (authenticated: boolean, required = true) => Response.json({ required, authenticated });
-  return { first, heard, clock, ask, list, login, kinds };
+  return { first, app, heard, ask, list, login, kinds };
 }
 
 test("a ready page that loads again is ready no more, and signed out when it says so", async () => {
@@ -365,47 +362,64 @@ test("a list from before signing out changes nothing any more", async () => {
   assert.equal(kinds(), "sign-in", "neither an old list nor one that was still being read");
 });
 
-test("a list the dashboard gives up at its deadline means unreachable, one given up earlier says nothing", async () => {
-  const file = dashboard("hooks/useSessions.ts");
-  assert.ok(file.includes("const POLL_DEADLINE_MS = 15000;") && file.includes("}, POLL_DEADLINE_MS);"));
-  for (const [after, reads, want] of [
-    [15000, false, "sessions unreachable"],
-    // The next one can start at once, also behind the deadline.
-    [15000, true, "sessions unreachable sessions"],
-    [3000, true, "sessions sessions"],
-    [3000, false, "sessions"],
-  ] as const) {
-    const { ask, clock, kinds, list } = slowPage();
-    await ask("/api/sessions")(list());
-    const poll = new AbortController();
-    const given = ask("/api/sessions", poll.signal);
-    clock.now += after;
-    poll.abort();
-    const next = reads && ask("/api/sessions");
-    await assert.rejects(given(new Response()));
-    if (next) await next(list('{"sessions":[{"status":"Waiting"}]}'));
-    assert.equal(kinds(), want, `after ${after} ms`);
-  }
-});
+const TWO = '{"sessions":[{"status":"Waiting"},{"status":"Error"}]}';
 
-test("a list that ends with the sign-in page does not hide it", async () => {
-  const { ask, heard, clock, login, kinds } = slowPage();
-  const check = ask("/api/login/status");
-  const early = new AbortController();
-  const list = ask("/api/sessions", early.signal);
-  await check(login(false));
-  early.abort();
-  await assert.rejects(list(new Response()));
-  const late = new AbortController();
-  const old = ask("/api/sessions", late.signal);
+test("what the dashboard says it shows counts, and nothing the bridge could guess", async () => {
+  assert.ok(dashboard("App.tsx").includes("usePhoneAppPageState(!!signedOut);"));
+  const { app, heard, ask, list, login, kinds } = slowPage();
+  app.pageIs("connected");
+  assert.equal(kinds(), "", "connecting until there is a list");
+  await ask("/api/sessions")(list());
+  // A reconnect gives up the read of before, however long that took, and reads again.
+  const old = new AbortController();
+  const given = ask("/api/sessions", old.signal);
+  const hanging = new AbortController();
+  const poll = ask("/api/sessions", hanging.signal);
+  old.abort();
+  await assert.rejects(given(new Response()));
+  assert.equal(kinds(), "sessions");
+  // Another reader's newer list does not hide that the poll before it ran out.
+  await ask("/api/sessions")(list());
+  hanging.abort();
+  app.pageIs("unreachable");
+  await assert.rejects(poll(new Response()));
+  assert.equal(kinds(), "sessions unreachable");
+  await ask("/api/sessions")(list(TWO));
+  assert.equal(kinds(), "sessions unreachable", "nor does one that comes while the page still says so");
+  app.pageIs("connected");
+  assert.equal(kinds(), "sessions unreachable sessions");
+  // Failures, sign-in checks and events alone change nothing.
+  await ask("/api/sessions")(new Response("", { status: 502 }));
+  await ask("/api/login/status")(login(false));
+  await ask("/api/logout")(new Response());
   heard["aoe:login-required"]!();
-  clock.now += 15000;
-  late.abort();
-  await assert.rejects(old(new Response()));
-  assert.equal(kinds(), "sign-in");
+  assert.equal(kinds(), "sessions unreachable sessions");
 });
 
-test("an answer that is no list means unreachable, as in the dashboard, unless aoe itself refuses", async () => {
+test("after the dashboard's word for a sign-out, lists from before it are old", async () => {
+  const { app, ask, list, kinds } = slowPage();
+  app.pageIs("connected");
+  const before = ask("/api/sessions");
+  app.pageIs("signed-out");
+  await before(list());
+  const first = ask("/api/sessions");
+  app.pageIs("connected");
+  assert.equal(kinds(), "sign-in", "until the first list of the new sign-in");
+  await first(list());
+  assert.equal(kinds(), "sign-in sessions");
+});
+
+test("an older dashboard says nothing: a read it gave up does not count, whatever its age", async () => {
+  const { ask, list, kinds } = slowPage();
+  await ask("/api/sessions")(list());
+  const poll = new AbortController();
+  const given = ask("/api/sessions", poll.signal);
+  poll.abort();
+  await assert.rejects(given(new Response()));
+  assert.equal(kinds(), "sessions");
+});
+
+test("in an older dashboard an answer that is no list means unreachable, unless aoe itself refuses", async () => {
   const list = "/api/sessions?state=untrashed";
   for (const [status, body, want] of [
     [502, "", "unreachable "],
