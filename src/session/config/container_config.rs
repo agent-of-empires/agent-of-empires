@@ -1117,7 +1117,8 @@ fn sync_shared_credential(
             .map_or(Ok(()), |content| {
                 write_credential_in_place(&shared, &content)
             })
-    })?;
+    })
+    .map_err(|error| unfolded(error, credential, &shared, copy, fold, needs_shared))?;
     Ok(Some(shared))
 }
 
@@ -1151,26 +1152,29 @@ fn check_shared_credential(
     } else {
         SymlinkPolicy::Never
     };
-    if !matches!(
-        read_credential_file(source, name, links),
-        Ok(CredentialRead::Oversized)
-    ) {
+    let copy = (source, links);
+    if hidden_copy(credential, &shared, copy, fold, needs_shared, None).is_none() {
         return Ok(());
     }
-    let copy = (source, links);
     let candidates = credential_candidates(mount, host_dir, copy, name, fold, |service| {
         crate::process::read_keychain_credential(service, STORE_FILE_READ_MAX)
     });
-    let decide =
-        || shared_credential_write(credential, &shared, copy, &candidates, fold, needs_shared);
+    let decide = || {
+        let write =
+            shared_credential_write(credential, &shared, copy, &candidates, fold, needs_shared)?;
+        if write.is_some() && shared.is_file() {
+            open_shared_credential(&shared)?;
+        }
+        Ok(())
+    };
     // Locking a missing file would create its root and lock file.
     let decided = if shared.exists() {
         crate::hooks::with_config_lock_policy(&shared, "lock", SymlinkPolicy::Never, decide)
     } else {
         decide()
     };
-    match decided {
-        Err(error) if error.is::<OversizedCredentialCopy>() => Err(error),
+    match decided.map_err(|error| unfolded(error, credential, &shared, copy, fold, needs_shared)) {
+        Err(error) if error.is::<HiddenCredentialCopy>() => Err(error),
         // The sync only warns about any other failure.
         _ => Ok(()),
     }
@@ -1233,12 +1237,13 @@ pub(crate) fn unlaunched_refusal(
         let checked =
             check_moving_credential(mount, &root.host, instance_id, legacy_store, fold, true);
         if let Err(error) = checked {
-            let refusal = error.downcast::<OversizedCredentialCopy>()?;
+            let Some((problem, fix, cost)) = refused_seeds(&error) else {
+                return Err(error);
+            };
+            let cost = cost.map_or(String::new(), |cost| format!(" {cost}"));
             return Ok(Some(format!(
-                "This session was not moved. Its saved login file `{}` is too large for AoE to \
-                 read, and there is no usable shared login. The session and its container are \
-                 unchanged. Delete that file, then run `aoe migrate` again.",
-                refusal.copy.display()
+                "This session was not moved. {problem} The session and its container are \
+                 unchanged. {fix}, then run `aoe migrate` again.{cost}"
             )));
         }
     }
@@ -1247,13 +1252,12 @@ pub(crate) fn unlaunched_refusal(
 
 /// What a come-up writes to the `shared` credential file; `None` keeps it.
 ///
-/// A store copy over the cap may be the only login there is: keep it, and
-/// refuse a come-up whose route needs the shared file while that file keeps no
-/// usable credential.
+/// The store's copy may be the only login there is: refuse a come-up that would
+/// mount a shared file with no usable credential over it, see [`hidden_copy`].
 fn shared_credential_write(
     credential: &Credential,
     shared: &Path,
-    (store, links): (&Path, SymlinkPolicy),
+    copy: (&Path, SymlinkPolicy),
     candidates: &[(String, bool)],
     fold: CredentialFold,
     needs_shared: bool,
@@ -1261,22 +1265,11 @@ fn shared_credential_write(
     let (Some(root), name) = (shared.parent(), credential.file()) else {
         return Ok(None);
     };
-    let refusal = |shared_state: Option<String>| {
-        (fold == CredentialFold::Freshest
-            && needs_shared
-            && matches!(
-                read_credential_file(store, name, links),
-                Ok(CredentialRead::Oversized)
-            ))
-        .then(|| OversizedCredentialCopy {
-            copy: store.join(name),
-            shared: shared_state.map(|state| (shared.to_path_buf(), state)),
-        })
-    };
-    let existing = match read_credential_file(root, name, SymlinkPolicy::Never) {
-        Ok(CredentialRead::Present(content)) => Some(content),
-        Ok(CredentialRead::Absent) => None,
-        Ok(CredentialRead::Oversized) => {
+    let refusal = |state| hidden_copy(credential, shared, copy, fold, needs_shared, state);
+    let existing = match read_credential_file(root, name, SymlinkPolicy::Never)? {
+        CredentialRead::Present(content) => Some(content),
+        CredentialRead::Absent => None,
+        CredentialRead::Oversized => {
             let state = format!("is over the {STORE_FILE_READ_MAX} byte cap");
             if let Some(refusal) = refusal(Some(state)) {
                 return Err(refusal.into());
@@ -1284,12 +1277,6 @@ fn shared_credential_write(
             tracing::warn!(target: "session.profile", path = %shared.display(),
                 "Keeping the shared credential: it exceeds the cap");
             return Ok(None);
-        }
-        Err(error) => {
-            return Err(match refusal(Some(format!("cannot be read ({error:#})"))) {
-                Some(refusal) => refusal.into(),
-                None => error,
-            });
         }
     };
     let existing_usable = credential.usable(existing.as_deref());
@@ -1304,6 +1291,7 @@ fn shared_credential_write(
             winner = Some(candidate);
         }
     }
+    let mut unmerged = None;
     let write = match (existing.as_deref(), winner) {
         (None, None) => Some("{}".to_owned()),
         (_, None) => None,
@@ -1312,6 +1300,9 @@ fn shared_credential_write(
             if merged.len() as u64 > STORE_FILE_READ_MAX {
                 tracing::warn!(target: "session.profile", path = %shared.display(),
                     max = STORE_FILE_READ_MAX, "Keeping the shared credential: the merge exceeds the cap");
+                unmerged = Some(format!(
+                    "has no room for a login under the {STORE_FILE_READ_MAX} byte cap"
+                ));
                 None
             } else {
                 Some(merged)
@@ -1319,46 +1310,119 @@ fn shared_credential_write(
         }
     };
     if !credential.usable(write.as_deref().or(existing.as_deref())) {
-        if let Some(refusal) = refusal(None) {
+        if let Some(refusal) = refusal(unmerged) {
             return Err(refusal.into());
         }
     }
     Ok(write)
 }
 
-/// A store's own credential copy over the read cap while the shared file holds
-/// no usable credential. Neither file is changed.
-#[derive(Debug)]
-struct OversizedCredentialCopy {
-    copy: PathBuf,
-    /// The shared file and why it is unusable, when AoE could not read it.
-    shared: Option<(PathBuf, String)>,
+/// The refusal for a come-up that needs the shared file, when that file has no
+/// usable credential and `copy` holds one, or might: AoE cannot read it.
+/// `shared_state` is what keeps a login out of the shared file.
+fn hidden_copy(
+    credential: &Credential,
+    shared: &Path,
+    (store, links): (&Path, SymlinkPolicy),
+    fold: CredentialFold,
+    needs_shared: bool,
+    shared_state: Option<String>,
+) -> Option<HiddenCredentialCopy> {
+    if fold != CredentialFold::Freshest || !needs_shared {
+        return None;
+    }
+    let state = match read_credential_file(store, credential.file(), links) {
+        Ok(CredentialRead::Oversized) => CopyState::Oversized,
+        Ok(CredentialRead::Present(copy)) if credential.usable(Some(&copy)) => CopyState::Usable,
+        Ok(_) => return None,
+        Err(error) => CopyState::Unreadable(format!("{error:#}")),
+    };
+    Some(HiddenCredentialCopy {
+        copy: store.join(credential.file()),
+        state,
+        shared: shared.to_path_buf(),
+        shared_state,
+    })
 }
 
-impl std::fmt::Display for OversizedCredentialCopy {
+/// `error` kept the fold from reading or writing the shared file. A file left
+/// there without a usable credential is still mounted, so it is a refusal when
+/// it would hide the store's copy.
+fn unfolded(
+    error: anyhow::Error,
+    credential: &Credential,
+    shared: &Path,
+    copy: (&Path, SymlinkPolicy),
+    fold: CredentialFold,
+    needs_shared: bool,
+) -> anyhow::Error {
+    if error.is::<HiddenCredentialCopy>() || !shared.is_file() {
+        return error;
+    }
+    let held = shared
+        .parent()
+        .map(|root| read_credential_file(root, credential.file(), SymlinkPolicy::Never));
+    if matches!(held, Some(Ok(CredentialRead::Present(held))) if credential.usable(Some(&held))) {
+        return error;
+    }
+    let state = Some(format!("cannot be used ({error:#})"));
+    hidden_copy(credential, shared, copy, fold, needs_shared, state).map_or(error, Into::into)
+}
+
+#[derive(Debug)]
+enum CopyState {
+    Usable,
+    Oversized,
+    Unreadable(String),
+}
+
+/// A store's own credential copy that the mount of a shared file without a
+/// usable credential would hide. The copy is never changed.
+#[derive(Debug)]
+struct HiddenCredentialCopy {
+    copy: PathBuf,
+    state: CopyState,
+    shared: PathBuf,
+    /// Why no login can go into the shared file, when it is at fault.
+    shared_state: Option<String>,
+}
+
+impl std::fmt::Display for HiddenCredentialCopy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let copy = self.copy.display();
-        match &self.shared {
+        let (copy, shared) = (self.copy.display(), self.shared.display());
+        let state = match &self.state {
+            CopyState::Usable => {
+                let state = self.shared_state.as_deref();
+                return write!(
+                    f,
+                    "the shared credential {shared} {}, and mounting it would hide the login in \
+                     {copy}; stop the sandboxes that mount the shared file and delete it to seed \
+                     it from that copy",
+                    state.unwrap_or("holds no usable login")
+                );
+            }
+            CopyState::Oversized => format!("is over the {STORE_FILE_READ_MAX} byte cap"),
+            CopyState::Unreadable(error) => format!("cannot be read ({error})"),
+        };
+        match &self.shared_state {
             None => write!(
                 f,
-                "{copy} is over the {STORE_FILE_READ_MAX} byte cap and cannot seed the shared \
+                "{copy} {state} and cannot seed the shared \
                  credential; delete it to seed from the host login, or log in with \
                  `aoe sandbox login` under sandbox.shared_credential = \"separate_login\""
             ),
-            Some((shared, state)) => write!(
+            Some(shared_state) => write!(
                 f,
-                "the shared credential {} {state}, and the store's copy {copy} is over the \
-                 {STORE_FILE_READ_MAX} byte cap, so this launch has no usable login; delete \
-                 both to seed from the host login, or delete {} and log in with \
-                 `aoe sandbox login` under sandbox.shared_credential = \"separate_login\"",
-                shared.display(),
-                shared.display()
+                "the shared credential {shared} {shared_state}, and the store's copy {copy} \
+                 {state}, so this launch has no usable login; delete \
+                 both to seed from the host login, or delete {shared} and log in with \
+                 `aoe sandbox login` under sandbox.shared_credential = \"separate_login\""
             ),
         }
     }
 }
 
-impl std::error::Error for OversizedCredentialCopy {}
+impl std::error::Error for HiddenCredentialCopy {}
 
 /// What is wrong, how to fix it and what that costs, in words for the user, when
 /// what a store seeds caused `error`.
@@ -1366,24 +1430,44 @@ pub(crate) fn refused_seeds(error: &anyhow::Error) -> Option<(String, String, Op
     if let Some(shared) = error.downcast_ref::<SharedConfigDir>() {
         return Some((shared.problem(), shared.fix(), Some(shared.cost())));
     }
-    let OversizedCredentialCopy { copy, shared } = error.downcast_ref()?;
-    let copy = copy.display();
-    let (problem, fix) = match shared {
-        None => (
+    let hidden: &HiddenCredentialCopy = error.downcast_ref()?;
+    let (copy, shared) = (hidden.copy.display(), hidden.shared.display());
+    let state = match hidden.state {
+        CopyState::Usable => {
+            return Some((
+                format!(
+                    "AoE could not add its saved login in `{copy}` to the shared login file \
+                     `{shared}`, which holds no login AoE can use."
+                ),
+                "Stop the other sandboxes that use the shared login file and delete that shared \
+                 file"
+                    .to_owned(),
+                Some("Deleting it also removes anything else the sandboxes saved in it.".into()),
+            ));
+        }
+        CopyState::Oversized => "is too large for AoE to read",
+        CopyState::Unreadable(_) => "cannot be read by AoE",
+    };
+    let (problem, fix) = if hidden.shared_state.is_none() {
+        (
+            format!("Its saved login file `{copy}` {state}, and there is no usable shared login."),
+            "Delete that file",
+        )
+    } else {
+        (
             format!(
-                "Its saved login file `{copy}` is too large for AoE to read, and there is no \
-                 usable shared login."
+                "Its saved login file `{copy}` {state}, and the shared login file `{shared}` is \
+                 not usable."
             ),
-            "Delete that file".to_owned(),
+            "Delete both files",
+        )
+    };
+    let fix = match hidden.state {
+        CopyState::Unreadable(_) => format!(
+            "Make the saved login file readable, or {}",
+            fix.to_lowercase()
         ),
-        Some((shared, _)) => (
-            format!(
-                "Its saved login file `{copy}` is too large for AoE to read, and the shared \
-                 login file `{}` is not usable.",
-                shared.display()
-            ),
-            "Delete both files".to_owned(),
-        ),
+        _ => fix.to_owned(),
     };
     Some((problem, fix, None))
 }
@@ -1534,8 +1618,15 @@ fn place_credential_mountpoint(path: &Path, replace: bool) -> Result<()> {
 /// sees an empty file.
 fn write_credential_in_place(path: &Path, content: &str) -> Result<()> {
     use std::io::Write;
+    let mut file = open_shared_credential(path)?;
+    file.write_all(content.as_bytes())
+        .and_then(|()| file.set_len(content.len() as u64))
+        .with_context(|| format!("writing shared credential {}", path.display()))
+}
+
+fn open_shared_credential(path: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
@@ -1544,9 +1635,7 @@ fn write_credential_in_place(path: &Path, content: &str) -> Result<()> {
         .open(path)
         .with_context(|| format!("opening shared credential {}", path.display()))?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.write_all(content.as_bytes())
-        .and_then(|()| file.set_len(content.len() as u64))
-        .with_context(|| format!("writing shared credential {}", path.display()))
+    Ok(file)
 }
 
 /// Return a sandbox config path. A supplied instance ID creates the physically
@@ -2329,7 +2418,7 @@ fn seed_sandbox_dir_from(
     let mut refusal = None;
     if let Some(name) = mount.credential.map(Credential::file) {
         match sync_shared_credential(mount, &host_dir, &sandbox_dir, name, fold, needs_shared) {
-            Err(e) if e.is::<OversizedCredentialCopy>() => refusal = Some(e),
+            Err(e) if e.is::<HiddenCredentialCopy>() => refusal = Some(e),
             Err(e) => tracing::warn!(target: "session.profile",
                 "Failed to sync shared credential {} for {}: {}", name, mount.host_rel, e),
             Ok(_) => {}
@@ -4458,7 +4547,7 @@ pub(crate) fn build_container_config(
         }
         .map_err(|error| {
             // Its message is the recovery, so no context may hide it.
-            if error.is::<OversizedCredentialCopy>() {
+            if error.is::<HiddenCredentialCopy>() {
                 error
             } else {
                 error.context(format!(
@@ -6198,6 +6287,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&shared).unwrap(), sibling);
 
         // A file already over the cap is kept by the fold and the placeholder writer.
+        fs::remove_file(store.join(".credentials.json")).unwrap();
         let oversized =
             serde_json::json!({ "mcpOAuth": "x".repeat(STORE_FILE_READ_MAX as usize) }).to_string();
         fs::write(&shared, &oversized).unwrap();
@@ -6206,14 +6296,13 @@ mod tests {
         assert_eq!(fs::read_to_string(&shared).unwrap(), oversized);
     }
 
-    /// A store copy over the cap is never replaced by an empty shared file. A
-    /// come-up whose route reads the shared file, and whose file keeps no usable
-    /// credential once the cap applies, names the copy and the cap; another
-    /// route starts. Either way the copy keeps its bytes, and a shared file
-    /// AoE cannot read keeps its own.
+    /// A shared file that keeps no usable credential once the cap applies never
+    /// hides a store's copy. The check and the come-up of a route that reads the
+    /// shared file name the copy and the cap; another route starts. Either way
+    /// both files keep their bytes.
     #[test]
     #[serial_test::serial]
-    fn an_oversized_store_copy_is_reported_not_shadowed() {
+    fn a_store_copy_the_shared_file_cannot_take_is_reported_not_shadowed() {
         let half = (STORE_FILE_READ_MAX as usize / 2) + 1024;
         let siblings = serde_json::json!({ "mcpOAuth": "x".repeat(half) }).to_string();
         let mut login: serde_json::Value =
@@ -6223,15 +6312,17 @@ mod tests {
         let oversized =
             serde_json::json!({ "mcpOAuth": "x".repeat(STORE_FILE_READ_MAX as usize) }).to_string();
         let (siblings, oversized) = (siblings.as_bytes(), oversized.as_bytes());
-        // (route reads the shared file, shared file, host login, refused); the
-        // third merges over the cap, so the file keeps its unusable siblings.
-        for (needs_shared, kept, host_login, refused) in [
-            (true, None, None, true),
-            (false, None, None, false),
-            (true, Some(siblings), Some(&login), true),
-            (true, Some(oversized), Some(&login), true),
-            (false, Some(oversized), Some(&login), false),
-            (true, Some(&b"\xff"[..]), None, true),
+        // (route reads the shared file, shared file, host login, store copy, refused);
+        // `login` merges into `siblings` over the cap, though each is under it.
+        for (needs_shared, kept, host_login, stored, refused) in [
+            (true, None, None, oversized, true),
+            (false, None, None, oversized, false),
+            (true, Some(siblings), Some(&login), oversized, true),
+            (true, Some(oversized), Some(&login), oversized, true),
+            (false, Some(oversized), Some(&login), oversized, false),
+            (true, Some(&b"\xff"[..]), None, oversized, true),
+            (true, Some(siblings), None, login.as_bytes(), true),
+            (true, Some(oversized), None, login.as_bytes(), true),
         ] {
             let (_hook_guard, _, _application) = BaseGuard::ready();
             let home = TempDir::new().unwrap();
@@ -6248,10 +6339,15 @@ mod tests {
                 })
                 .unwrap();
             let copy = store.join(".credentials.json");
-            fs::write(&copy, oversized).unwrap();
+            fs::write(&copy, stored).unwrap();
             certify_fixture_content(&store, ".claude").unwrap();
+            let mount = claude_mount_without_keychain();
+            let (source, fold) = ((store.as_path(), false), CredentialFold::Freshest);
+            let checked =
+                check_shared_credential(&mount, &host, &store, source, fold, needs_shared);
+            assert_eq!(checked.is_err(), refused, "{checked:?}");
             let result = super::prepare_sandbox_dir_from(
-                &claude_mount_without_keychain(),
+                &mount,
                 host.clone(),
                 store.clone(),
                 home.path(),
@@ -6271,7 +6367,7 @@ mod tests {
                 assert!(!shadowed_copy_is_folded(&root, &store, ".credentials.json"));
                 assert!(kept.is_none() || fs::read(&shared).ok().as_deref() == kept);
             }
-            assert_eq!(fs::read(&copy).unwrap(), oversized);
+            assert_eq!(fs::read(&copy).unwrap(), stored);
         }
     }
 
