@@ -145,15 +145,19 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
         return Some(check);
     }
     let fence = supervisor.notice_fence(id);
-    // A probe takes time: a replaced worker is compared on its own.
-    let replaced = || supervisor.running_lease(id).map(|now| now.epoch()) != Some(lease.epoch());
-    if replaced() {
+    // A probe takes time: a replaced worker is compared on its own. A switch owns its worker,
+    // also while it waits for the new agent without the session locks.
+    let overtaken = || {
+        supervisor.is_switching(id)
+            || supervisor.running_lease(id).map(|now| now.epoch()) != Some(lease.epoch())
+    };
+    if overtaken() {
         return Some(check);
     }
     if !check.changed {
         let compared = supervisor.mcp_revision();
         let probed = probe(state, id, check).await;
-        if replaced() || !supervisor.mcp_unchanged_since(compared) {
+        if overtaken() || !supervisor.mcp_unchanged_since(compared) {
             return Some(check);
         }
         let fingerprint = match probed {
@@ -179,7 +183,7 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
             }
         };
         if let Some(refusal) = refusal {
-            if replaced() {
+            if overtaken() {
                 return Some(check);
             }
             let change = format!("{}:{:?}", process_start_ms(id), fingerprint);
@@ -230,7 +234,7 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
     let compared = supervisor.mcp_revision();
     let probed = probe(state, id, check).await;
     // A change signalled meanwhile, such as a revert, makes the answer stale.
-    if replaced() || !supervisor.mcp_unchanged_since(compared) {
+    if overtaken() || !supervisor.mcp_unchanged_since(compared) {
         return Some(check);
     }
     match probed {
@@ -504,6 +508,7 @@ mod tests {
             ExpiredMonitor,
             Loaded,
             Admitted,
+            Switching,
             ExtraRoot,
             NoRecord,
             BadRecord,
@@ -529,6 +534,7 @@ mod tests {
             (true, Work::ExpiredMonitor, true, false, Some(RELOADED)),
             (true, Work::Loaded, true, false, Some(RELOADED)),
             (true, Work::Admitted, true, true, None),
+            (true, Work::Switching, true, true, None),
             (
                 true,
                 Work::ExtraRoot,
@@ -635,6 +641,7 @@ mod tests {
                 _ => worker_registry::save(&record).unwrap(),
             }
             let mut admission = None;
+            let mut switching = None;
             match work {
                 Work::Idle
                 | Work::Loaded
@@ -649,6 +656,9 @@ mod tests {
                     crate::session::update_config(|config| config.sandbox.required = true).unwrap()
                 }
                 Work::Admitted => admission = supervisor.test_note_admission("s-mcp"),
+                Work::Switching => {
+                    switching = Some(supervisor.begin_switch_request("s-mcp").unwrap())
+                }
                 Work::ExpiredMonitor => {
                     let armed = Event::MonitorArmed {
                         description: None,
@@ -746,6 +756,16 @@ mod tests {
                         supervisor.take_respawn_requests(),
                         ["s-mcp"],
                         "{case}: the prompt settled"
+                    );
+                    continue;
+                }
+                Work::Switching => {
+                    drop(switching.take());
+                    restart_changed_sessions(&state).await;
+                    assert_eq!(
+                        supervisor.take_respawn_requests(),
+                        ["s-mcp"],
+                        "{case}: the switch ended"
                     );
                     continue;
                 }

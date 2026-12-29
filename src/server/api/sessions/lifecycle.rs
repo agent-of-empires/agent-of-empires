@@ -4185,11 +4185,11 @@ struct StructuredRestartLaunch {
     /// A limit rejecting this launch is the target account's: it comes back on the error and
     /// parks nothing.
     defers_rate_limit: bool,
+    /// A restart the user asked for may begin a new conversation.
+    user_requested: bool,
     /// The row before and after a switch to another agent, and whether that set the container
     /// aside.
     switch: Option<((Box<Instance>, Box<Instance>), bool)>,
-    /// A restart the user asked for may begin a new conversation.
-    user_requested: bool,
 }
 
 /// Whether the launch failed before it started a process of the agent.
