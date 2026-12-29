@@ -1050,8 +1050,11 @@ mod tests {
         mut instance: Instance,
     ) -> (Instance, crate::containers::DockerContainer, bool) {
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let (container, created) = instance
-                .ensure_structured_agent_container_in(&*store, Instance::mint_before_start_env)?;
+            let (container, created) = instance.ensure_structured_agent_container_in(
+                &*store,
+                Instance::mint_before_start_env,
+                None,
+            )?;
             Ok((instance, container, created))
         })
         .await
@@ -2787,6 +2790,7 @@ mod tests {
                 // The row may still hold the id of the switch. A container that a paired terminal
                 // creates later does not carry it, so the next one keeps it.
                 assert!(row.unsaved_container.is_some(), "{case}: precondition");
+                assert_eq!(stored(), before, "{case}");
                 let (_next, store) = native(&row).await;
                 construct_for_test(store.clone(), row.clone()).await;
                 std::fs::write(built.join("shared"), "/root/.claude/.credentials.json").unwrap();
@@ -2794,8 +2798,10 @@ mod tests {
                 std::fs::write(built.join("file"), "").unwrap();
                 let (_, _, created) = construct_for_test(store, row).await;
                 assert!(!created && built.join("file").exists(), "{case}");
+                // The terminal saves what it builds.
+                assert_eq!(stored().2.as_deref(), Some("built-target"), "{case}");
+                assert_eq!((stored().0, stored().1), (before.0, before.1), "{case}");
             }
-            assert_eq!(stored(), before, "{case}");
         }
     }
 

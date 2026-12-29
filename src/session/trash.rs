@@ -17,7 +17,9 @@ use crate::time::Timestamp;
 
 use crate::git::GitWorktree;
 use crate::session::rename_transaction::RenameRefusal;
-use crate::session::worktree_edit::{has_sandbox_container, release_sandbox_container};
+use crate::session::worktree_edit::{
+    has_sandbox_container, release_sandbox_container, RecordedFound,
+};
 use crate::session::Instance;
 
 /// Hidden, product-owned holding directory for trashed worktrees. A relocated
@@ -196,6 +198,13 @@ fn not_moved(why: &str) -> String {
 /// Idempotent: a session that already carries `pre_trash_project_path` is
 /// [`RelocateOutcome::Skipped`].
 pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
+    relocate(inst, has_container)
+}
+
+fn relocate(
+    inst: &mut Instance,
+    has_container: impl FnOnce(&Instance) -> crate::containers::error::Result<bool>,
+) -> RelocateOutcome {
     if !inst.is_trashed() || !is_managed_single_worktree(inst) {
         return RelocateOutcome::Skipped;
     }
@@ -428,10 +437,15 @@ pub const STOP_FAILED: &str =
 
 /// Stop, but retain, the sandbox container of a trashed session. `Err` is for the user.
 pub fn stop_trashed_sandbox(inst: &Instance) -> Result<(), String> {
-    crate::session::worktree_edit::stop_sandbox_container(
+    stop_and_find(inst, false).map(drop)
+}
+
+fn stop_and_find(inst: &Instance, find: bool) -> Result<RecordedFound, String> {
+    crate::session::worktree_edit::stop_sandbox_container_finding(
         &inst.id,
         is_sandboxed(inst),
         inst.sandbox_pin.as_ref(),
+        find,
     )
     .map_err(|error| {
         tracing::warn!(target: "session.trash", session = %inst.id,
@@ -446,8 +460,11 @@ pub fn stop_trashed_sandbox(inst: &Instance) -> Result<(), String> {
 /// Blocking: container stop and git movement must run off the UI/async thread.
 pub fn prepare_trashed_worktree(inst: &mut Instance) -> RelocateOutcome {
     // A failed stop ends here: asking a silent endpoint again would outlast the client.
-    match stop_trashed_sandbox(inst) {
-        Ok(()) => relocate_worktree_to_trash(inst),
+    match stop_and_find(inst, is_managed_single_worktree(inst)) {
+        // What the recorded endpoint answered during the stop, not a second search.
+        Ok(recorded) => relocate(inst, |inst| {
+            Ok(has_sandbox_container(&inst.id, is_sandboxed(inst), None)? || recorded?)
+        }),
         Err(reason) => RelocateOutcome::Failed { reason },
     }
 }

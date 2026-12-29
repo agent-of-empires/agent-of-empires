@@ -347,7 +347,7 @@ impl RuntimeExecutionSnapshot {
 
     /// Stops container `id` on this endpoint; an absent container is already stopped.
     pub(crate) fn stop_container(&self, id: &str) -> anyhow::Result<()> {
-        self.stop(id, None)
+        self.stop(id, None).map(drop)
     }
 
     /// [`Self::stop_container`] for an endpoint the configured runtime does not reach, which may
@@ -357,11 +357,12 @@ impl RuntimeExecutionSnapshot {
         &self,
         id: &str,
         deadline: std::time::Instant,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         self.stop(id, Some(deadline))
     }
 
-    fn stop(&self, id: &str, deadline: Option<std::time::Instant>) -> anyhow::Result<()> {
+    /// `false` when there is no such container.
+    fn stop(&self, id: &str, deadline: Option<std::time::Instant>) -> anyhow::Result<bool> {
         let runtime = self.runtime();
         let left = |limit: std::time::Duration| {
             deadline.map_or(limit, |deadline| {
@@ -397,7 +398,7 @@ impl RuntimeExecutionSnapshot {
             "stop failed: {}",
             stderr.trim()
         );
-        Ok(())
+        Ok(output.status.success())
     }
 
     /// Checks that the recorded container is stopped, and with `release` deletes it: its folder
@@ -463,13 +464,19 @@ impl RuntimeExecutionSnapshot {
         let current = present.then_some(id);
         // A removal is not a question: it gets the full limit.
         let runtime = self.runtime();
-        // The pinned one last: an error then means it is still there.
+        // The pinned one last: an error then leaves it there, or unknown.
         for name in asides.iter().map(String::as_str).chain(current) {
             match runtime
                 .base
                 .remove_with_command(name, false, &mut self.command(&[]))
             {
                 Ok(()) | Err(DockerError::ContainerNotFound(_)) => {}
+                // The engine can remove it and the command still fail, as when the answer
+                // is lost.
+                Err(error) if matches!(exists(name), Ok(false)) => {
+                    tracing::warn!(target: "containers.runtime", %error, container = %name,
+                        "removed the pinned sandbox container despite an error");
+                }
                 Err(error) => return Err(error.into()),
             }
         }

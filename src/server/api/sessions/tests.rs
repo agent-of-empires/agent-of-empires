@@ -4659,8 +4659,39 @@ async fn trash_reports_a_hanging_pinned_endpoint_every_time() -> anyhow::Result<
     let program = pin.runtime.program.clone();
     row.sandbox_pin = Some(pin);
     let id = row.id.clone();
-    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    // Slow before the stop, silent after it, with a worktree, so the move asks what is left.
+    // Its own folder: a shared one stays for the other session.
+    let own = root.path().join("slow");
+    std::fs::create_dir(&own)?;
+    let mut slow = Instance::new("slow", &own.to_string_lossy());
+    slow.sandbox_info.clone_from(&row.sandbox_info);
+    slow.sandbox_pin.clone_from(&row.sandbox_pin);
+    slow.worktree_info = Some(serde_json::from_value(serde_json::json!({
+        "branch": "feature", "main_repo_path": root.path(), "managed_by_aoe": true,
+        "created_at": "2026-01-01T00:00:00Z",
+    }))?);
+    let slow_id = slow.id.clone();
+    let (storage, state) =
+        build_rename_test_state(vec![row.clone(), slow.clone()], vec![row, slow]);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    std::fs::write(
+        &program,
+        "#!/bin/sh\ncase \"$1\" in inspect|stop) sleep 1;; container|ps) sleep 300;; esac\n",
+    )?;
+    let asked = std::time::Instant::now();
+    let body = TrashSessionBody {
+        kill_pane: false,
+        ..Default::default()
+    };
+    let response = trash_session(State(state.clone()), Path(slow_id), Some(Json(body)));
+    let body = start_response_json(response.await.into_response()).await;
+    assert!(asked.elapsed().as_secs() < 13, "slow: {body}");
+    let reason = body["outcome"]["relocation"]["reason"].as_str();
+    assert!(
+        reason.is_some_and(|r| r.contains("container uses it")),
+        "{body}"
+    );
 
     // Silent from the start, then silent only once asked to stop.
     for (attempt, script, stops) in [

@@ -218,7 +218,7 @@ pub(crate) fn purge_pinned_sandbox_container(
     let route = &pin.runtime;
     let removed = route
         .stop_container_elsewhere(&pin.container_id, deadline)
-        .and_then(|()| {
+        .and_then(|_| {
             if !remove {
                 return Ok(false);
             }
@@ -404,12 +404,27 @@ pub fn stop_sandbox_container(
     is_sandboxed: bool,
     pin: Option<&SandboxPin>,
 ) -> anyhow::Result<()> {
+    stop_sandbox_container_finding(session_id, is_sandboxed, pin, false).map(drop)
+}
+
+/// Whether the recorded endpoint has a container, when asked to find out.
+pub(crate) type RecordedFound = crate::containers::error::Result<bool>;
+
+/// [`stop_sandbox_container`], then with `find` asks the recorded endpoint what it still has,
+/// inside the same [`RECORDED_STOP_BUDGET`].
+pub(crate) fn stop_sandbox_container_finding(
+    session_id: &str,
+    is_sandboxed: bool,
+    pin: Option<&SandboxPin>,
+    find: bool,
+) -> anyhow::Result<RecordedFound> {
     if !is_sandboxed {
-        return Ok(());
+        return Ok(Ok(false));
     }
+    let name = find.then(|| DockerContainer::generate_name(session_id));
     // Together, so a silent recorded endpoint does not add to the configured runtime's time.
     let (configured, pinned) = std::thread::scope(|scope| {
-        let pinned = scope.spawn(|| stop_recorded_elsewhere(pin));
+        let pinned = scope.spawn(|| stop_recorded(pin, name));
         let configured = stop_configured_container(session_id);
         let pinned = pinned
             .join()
@@ -422,11 +437,46 @@ pub fn stop_sandbox_container(
 /// Stops the pinned container when the configured runtime does not reach it, within
 /// [`RECORDED_STOP_BUDGET`].
 pub(crate) fn stop_recorded_elsewhere(pin: Option<&SandboxPin>) -> anyhow::Result<()> {
+    stop_recorded(pin, None).map(drop)
+}
+
+/// The recorded side of a stop, and with `find` the search for a container there. Another thread
+/// does the work, so that finding the route counts against the budget too.
+fn stop_recorded(pin: Option<&SandboxPin>, find: Option<String>) -> anyhow::Result<RecordedFound> {
+    let Some(pin) = pin.cloned() else {
+        return Ok(Ok(false));
+    };
     let deadline = std::time::Instant::now() + RECORDED_STOP_BUDGET;
-    pinned_elsewhere(pin).map_or(Ok(()), |pin| {
-        pin.runtime
-            .stop_container_elsewhere(&pin.container_id, deadline)
-    })
+    let (stopped, stop_result) = std::sync::mpsc::channel();
+    let (found, find_result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Some(route) = pinned_elsewhere(Some(&pin)) else {
+            let _ = stopped.send(Ok(()));
+            let _ = found.send(Ok(false));
+            return;
+        };
+        let result = route
+            .runtime
+            .stop_container_elsewhere(&route.container_id, deadline);
+        let was_there = result.as_ref().ok().copied();
+        let _ = stopped.send(result.map(drop));
+        if let Some(was_there) = was_there {
+            let _ = found.send(match find {
+                // A container that stopped is there: asking again could outlast the budget.
+                Some(name) if !was_there => route.runtime.exists_under_any_name(&name),
+                _ => Ok(was_there),
+            });
+        }
+    });
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+    stop_result
+        .recv_timeout(left())
+        .map_err(|_| anyhow::anyhow!("the recorded endpoint did not finish the stop in time"))??;
+    Ok(find_result.recv_timeout(left()).unwrap_or_else(|_| {
+        Err(DockerError::InspectFailed(
+            "the recorded sandbox endpoint did not answer in time".into(),
+        ))
+    }))
 }
 
 /// Whether the configured runtime confirms that container `id` is gone, under any name, after a
@@ -494,7 +544,9 @@ pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()
             let deadline = std::time::Instant::now() + RECORDED_STOP_BUDGET;
             let (elsewhere, runtime) = pin.resolve();
             if elsewhere {
-                runtime.stop_container_elsewhere(&pin.container_id, deadline)
+                runtime
+                    .stop_container_elsewhere(&pin.container_id, deadline)
+                    .map(drop)
             } else {
                 runtime.stop_container(&pin.container_id)
             }
@@ -985,17 +1037,21 @@ mod tests {
         let id = "0123456789abcdef";
         let name = DockerContainer::generate_name(id);
         // (the pin is on the configured endpoint, what the configured runtime does with `rm`,
-        // whether the release goes through, whether the pinned container is the sidecar). The
-        // last two refuse only the sidecar's removal.
+        // whether the release goes through, whether the pinned container is the sidecar). Rows
+        // that refuse only a sidecar's removal use `sidecar`; `lost` is a pinned runtime that
+        // removes and then reports an error.
         let sidecar = "case $target in old-*) exit 1;; esac";
-        for (configured, rm, ok, parked) in [
-            (false, "exit 1", false, false),
-            (true, ":", true, false),
-            (true, sidecar, false, false),
-            (true, sidecar, false, true),
+        let lost = "rm \"$target\"; exit 1";
+        for (configured, rm, pinned_rm, ok, parked) in [
+            (false, "exit 1", ":", false, false),
+            (false, ":", lost, true, false),
+            (false, ":", "exit 1", false, false),
+            (true, ":", ":", true, false),
+            (true, sidecar, ":", false, false),
+            (true, sidecar, ":", false, true),
         ] {
             let root = tempfile::tempdir().unwrap();
-            let (_, pinned) = container_files_runtime(&root.path().join("pinned"), ":");
+            let (_, pinned) = container_files_runtime(&root.path().join("pinned"), pinned_rm);
             let (path, containers) = container_files_runtime(root.path(), rm);
             let _path = path.and_set("DOCKER_HOST", "unix:///configured.sock");
             std::fs::write(pinned.join(&name), "false").unwrap();
@@ -1015,8 +1071,9 @@ mod tests {
             let mut removed = false;
             let released =
                 release_sandbox_container(id, true, Some(&pin), root.path(), true, &mut removed);
-            assert_eq!(released.is_ok(), ok, "{rm}");
-            assert_eq!(removed, !parked, "{rm}");
+            assert_eq!(released.is_ok(), ok, "{rm} {pinned_rm}");
+            let gone = !parked && pinned_rm != "exit 1";
+            assert_eq!(removed, gone, "{rm} {pinned_rm}");
         }
     }
 
