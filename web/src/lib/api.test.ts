@@ -635,18 +635,18 @@ const requestCases: RequestCase[] = [
   ["GET /api/mcp/servers?refresh=true&only=docs%2F1", () => api.fetchMcpServers(undefined, "docs/1")],
   [
     "POST /api/mcp/servers/a%2Fb/resolve",
-    () => api.resolveMcpConflict("a/b", "claude", "aoe", "fp"),
-    { body: { agent: "claude", winner: "aoe", fingerprint: "fp" }, result: "applied" },
+    () => api.resolveMcpConflict("a/b", "claude", "/s", "aoe", "fp"),
+    { body: { agent: "claude", store: "/s", winner: "aoe", fingerprint: "fp" }, result: "applied" },
   ],
   [
     "POST /api/mcp/servers/fs/keep",
-    () => api.keepMcpServer("fs", "claude"),
-    { body: { agent: "claude" }, result: true },
+    () => api.keepMcpServer("fs", "claude", "/s"),
+    { body: { agent: "claude", store: "/s" }, result: "applied" },
   ],
   [
     "POST /api/mcp/servers/fs/drop",
-    () => api.dropMcpServer("fs", "claude"),
-    { body: { agent: "claude" }, result: true },
+    () => api.dropMcpServer("fs", "claude", "/s"),
+    { body: { agent: "claude", store: "/s" }, result: "applied" },
   ],
   [
     "POST /api/mcp/servers",
@@ -1017,7 +1017,7 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
   ["renameSession", () => api.renameSession("s1", "x"), { ok: false }],
   ["smartRenameSession", () => api.smartRenameSession("s1"), { ok: false }],
   ["attachSessionProject", () => api.attachSessionProject("s1", "p", { epoch: "boot" }), { ok: false }],
-  ["resolveMcpConflict", () => api.resolveMcpConflict("n", "a", "aoe", "fp"), "error"],
+  ["resolveMcpConflict", () => api.resolveMcpConflict("n", "a", "/s", "aoe", "fp"), "error"],
   ["invokePluginAction", () => api.invokePluginAction("p", "m"), null],
   ["callPluginWorker", () => api.callPluginWorker("p", "picture", {}), { ok: false }],
   ["resolvePluginOptions", () => api.resolvePluginOptions("p", "s", []), []],
@@ -2231,6 +2231,23 @@ describe("closing a home tab after another page started a newer shell with its n
     expect(deletes()).toHaveLength(2);
     vi.restoreAllMocks();
   });
+});
+
+it.each([
+  ["mcp_server_exists", 409, { refused: "taken" }],
+  ["mcp_choice_not_recorded", 500, { refused: "taken" }],
+  ["elevation_required", 403, "elevation"],
+  ["", 409, "stale"],
+])("MCP drift actions report a %s %s refusal", async (code, status, expected) => {
+  const headers = { "AoE-Error-Code": code };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ message: "taken" }, { status, headers })),
+  );
+  expect(await api.resolveMcpConflict("n", "a", "/s", "aoe", "fp")).toEqual(expected);
+  expect(await api.keepMcpServer("n", "a", "/s")).toEqual(expected);
+  expect(await api.dropMcpServer("n", "a", "/s")).toEqual(expected);
+  vi.unstubAllGlobals();
 });
 
 it("takes an empty answer for a removed Speech connection, in Safari too", async () => {

@@ -1120,6 +1120,7 @@ export interface PluginAgentLaunch {
     hook_disabling?: string[];
     hook_disabling_unless?: { option: string; contains: string }[];
   };
+  fork?: { args: string };
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
   /** Environment the launch adds on the host and in a sandbox, templated over
@@ -1179,10 +1180,12 @@ export interface PluginAcpDeclaration {
     binary?: { assets: Record<string, string>; digests: "sha256_asset" | "release_api" };
   };
   adapter_args?: string[];
+  structured_fork?: boolean;
   env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
   compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
   profile?: { modes?: { id: string; approval_class: string }[]; initial_mode?: string };
   failure_policy: "neutral_boot" | "refuse";
+  transcript_shared_with_cli?: boolean;
 }
 
 export interface PluginAgentPaneRule {
@@ -3955,6 +3958,13 @@ export async function setSessionArchive(
   }
 }
 
+/** Archives these unused Sessions. One used in the meantime is in neither list. */
+export const archiveUnusedSessions = (ids: string[]) =>
+  fetchJson<{ archived: string[]; failed: string[]; automatic: boolean }>(
+    "/api/sessions/archive-unused",
+    jsonInit("POST", { ids }),
+  );
+
 /** Move a session to the trash (#2489): stops the live session (ACP
  *  shutdown, which preserves the transcript, plus optional tmux teardown)
  *  and hides it from the normal list while keeping every durable artifact so
@@ -4246,7 +4256,12 @@ export interface McpServerView {
   loginAction?: McpLoginAction;
   loginSupport?: "required" | "not_required" | "unknown";
   loginSupportReason?: string;
+  /** On a kept server: what the global mcp.json holds under this name. */
+  globalEntry?: McpGlobalEntry | null;
 }
+
+/** Keeping a server is refused unless the global entry is absent or `same`. */
+export type McpGlobalEntry = "same" | "differs" | "bundle";
 
 export type McpLoginAction = "log_in" | "log_in_again" | "check_login" | "none";
 
@@ -4256,6 +4271,9 @@ export interface McpConflictView {
   previous: string;
   current: string;
   fingerprint: string;
+  /** `global`, `profile:<name>` or `project-local` when that layer, not the native file, supplies this name. */
+  shadowedBy?: string | null;
+  globalEntry?: McpGlobalEntry | null;
 }
 
 export interface McpServersResponse {
@@ -4266,6 +4284,8 @@ export interface McpServersResponse {
   disabled: McpServerView[];
   conflicts: McpConflictView[];
   driftPaused: boolean;
+  /** The native config file the drift is about; keep, drop and resolve send it back. */
+  nativeStore: string;
 }
 
 export function fetchMcpServers(agent?: string, refresh: boolean | string = false): Promise<McpServersResponse | null> {
@@ -4278,30 +4298,49 @@ export function fetchMcpServers(agent?: string, refresh: boolean | string = fals
   return fetchJson<McpServersResponse>(`/api/mcp/servers${q}`);
 }
 
-export type McpResolveResult = "applied" | "stale" | "error";
+/** A refusal the Daemon explains in a sentence for the user. */
+export interface McpRefusal {
+  refused: string;
+}
 
-export async function resolveMcpConflict(
-  name: string,
-  agent: string,
-  winner: "aoe" | "native",
-  fingerprint: string,
-): Promise<McpResolveResult> {
-  const url = mcpPath(name, "resolve");
+/** `elevation`: the passphrase prompt is up and nothing was changed. */
+async function mcpRefusal(res: Response): Promise<McpRefusal | "elevation" | null> {
+  const code = res.headers.get("AoE-Error-Code");
+  if (code === "elevation_required") return "elevation";
+  if (code !== "mcp_server_exists" && code !== "mcp_choice_not_recorded") return null;
+  const body = (await res.json()) as { message: string };
+  return { refused: body.message };
+}
+
+export type McpResolveResult = "applied" | "stale" | "error" | "elevation" | McpRefusal;
+
+/** Resolve, keep and drop answer alike: a 409 without a code means the list is out of date. */
+async function mcpDriftAction(url: string, body: unknown): Promise<McpResolveResult> {
   try {
-    const res = await fetch(url, jsonInit("POST", { agent, winner, fingerprint }));
+    const res = await fetch(url, jsonInit("POST", body));
     if (res.ok) return "applied";
-    return res.status === 409 ? "stale" : "error";
+    return (await mcpRefusal(res)) ?? (res.status === 409 ? "stale" : "error");
   } catch {
     return "error";
   }
 }
 
-export async function keepMcpServer(name: string, agent: string): Promise<boolean> {
-  return fetchOk(mcpPath(name, "keep"), jsonInit("POST", { agent }));
+export function resolveMcpConflict(
+  name: string,
+  agent: string,
+  store: string,
+  winner: "aoe" | "native",
+  fingerprint: string,
+): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "resolve"), { agent, store, winner, fingerprint });
 }
 
-export async function dropMcpServer(name: string, agent: string): Promise<boolean> {
-  return fetchOk(mcpPath(name, "drop"), jsonInit("POST", { agent }));
+export function keepMcpServer(name: string, agent: string, store: string): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "keep"), { agent, store });
+}
+
+export function dropMcpServer(name: string, agent: string, store: string): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "drop"), { agent, store });
 }
 
 /** `value` omitted keeps the stored secret on edit. */

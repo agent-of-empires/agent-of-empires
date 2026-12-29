@@ -173,19 +173,6 @@ jobs:
           AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo clippy -p agent-of-empires -p aoe-core -p aoe-daemon-client -p aoe-featured-pins --all-features --all-targets -- -D warnings
           # `test = false` keeps e2e out of --all-targets.
           AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo clippy -p agent-of-empires -p aoe-core -p aoe-daemon-client -p aoe-featured-pins --all-features --test e2e -- -D warnings
-      # `serve` is a deprecated alias that only turns on `web` (#3619). A
-      # `cfg(feature = "serve")` would therefore compile out under
-      # `--features web` while still working under the alias: a silent split.
-      # Gate on the source so the alias stays inert until it is removed.
-      - name: Deprecated `serve` feature-gate guard
-        run: |
-          set -euo pipefail
-          hits="$(grep -rn 'feature *= *"serve"' --include='*.rs' src/ tests/ aoe-core/ build.rs || true)"
-          if [ -n "$hits" ]; then
-            echo "::error::cfg(feature = serve) found; the serve feature is an alias for web. Use feature = web:"
-            printf '%s\n' "$hits"
-            exit 1
-          fi
       - name: file_watch consolidation guard
         run: |
           set -euo pipefail

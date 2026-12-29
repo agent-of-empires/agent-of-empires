@@ -134,6 +134,7 @@ pub fn open(db_path: &Path, schema: &Schema) -> Result<Connection> {
     let attachments = schema.attachments_table();
     let pending_attachments = schema.pending_attachments_table();
     let rate_limit_budgets = schema.rate_limit_budgets_table();
+    // The primary key already supplies the ordered (session_id, seq) index.
     conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS {events} (
             session_id   TEXT    NOT NULL,
@@ -143,8 +144,6 @@ pub fn open(db_path: &Path, schema: &Schema) -> Result<Connection> {
             discriminant TEXT,
             PRIMARY KEY (session_id, seq)
         );
-        CREATE INDEX IF NOT EXISTS idx_{events}_session_seq
-            ON {events}(session_id, seq);
         CREATE INDEX IF NOT EXISTS idx_{events}_session_created_at
             ON {events}(session_id, created_at);
         CREATE TABLE IF NOT EXISTS {attachments} (

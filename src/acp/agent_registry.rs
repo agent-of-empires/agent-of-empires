@@ -367,6 +367,21 @@ impl AgentRegistry {
             }
             agent.provenance = Provenance::of_plugin(plugin.validation);
             agent.declared_profile = profile.cloned();
+            // A takeover that says nothing keeps the bundled agent's answer.
+            agent.structured_fork = acp.structured_fork.unwrap_or_else(|| {
+                replaced
+                    .iter()
+                    .filter_map(|id| self.agents.get(id))
+                    .any(|bundled| bundled.structured_fork)
+            });
+            // A takeover that says nothing keeps the replaced adapter's answer.
+            if acp.transcript_shared_with_cli.is_none() {
+                agent.transcript_shared_with_cli = replaced.iter().any(|id| {
+                    self.agents
+                        .get(id)
+                        .is_some_and(|row| row.transcript_shared_with_cli)
+                });
+            }
             if profile.is_some_and(|declared| {
                 SessionProfile::trusted(agent.provenance)
                     && resolve(&agent.id).execution.merged(declared).is_none()
@@ -933,6 +948,102 @@ mod tests {
             .agents
             .values()
             .all(|a| a.source == AcpAgentSource::Builtin));
+    }
+
+    /// The bit follows the adapter a session launches, whichever name the session records, and
+    /// the user's own command is not the plugin's adapter.
+    #[test]
+    fn a_declared_structured_fork_follows_the_row_a_session_launches() {
+        use crate::session::fork::{configured_structured_fork_capable, structured_fork_capable};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(temp.path(), "acme");
+        let row = |plugin: &str, tool: &str, id: &str, structured: Option<bool>| {
+            let mut loaded = acp_plugin(plugin, tool, id, &[], &dir);
+            if let Some(structured) = structured {
+                let acp = loaded.manifest.agent_integrations[0].acp.as_mut();
+                acp.unwrap().structured_fork = Some(structured);
+            }
+            registry_of(vec![loaded])
+        };
+        let zeta = row("acme.zeta", "zzzeta", "zeta-acp", Some(true));
+        let mut session = crate::session::config::SessionConfig::default();
+        for name in ["zzzeta", "zeta-acp"] {
+            assert!(configured_structured_fork_capable(
+                &zeta, name, None, &session
+            ));
+        }
+        session
+            .agent_acp_cmd
+            .insert("zzzeta".into(), "my-adapter".into());
+        assert!(!configured_structured_fork_capable(
+            &zeta, "zzzeta", None, &session
+        ));
+
+        // A takeover that declares no fork keeps the bundled agent's.
+        for (declared, forks) in [(None, true), (Some(false), false)] {
+            let claude = row("aoe.claude", "claude", "claude", declared);
+            for name in ["claude", "claude-code"] {
+                assert_eq!(
+                    structured_fork_capable(&claude, name, None),
+                    forks,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// A takeover keeps the bundled answer unless it states its own; any other agent has none.
+    #[test]
+    fn transcript_shared_with_cli_is_inherited_only_by_a_silent_takeover() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(temp.path(), "acme");
+        for (plugin, tool, declared, want) in [
+            ("aoe.claude", "claude", None, true),
+            ("aoe.claude", "claude", Some(false), false),
+            ("acme.zz", "zzplain", None, false),
+            ("acme.zz", "zzplain", Some(true), true),
+        ] {
+            let mut entry = acp_plugin(plugin, tool, tool, &[], &dir);
+            let acp = entry.manifest.agent_integrations[0].acp.as_mut().unwrap();
+            acp.transcript_shared_with_cli = declared;
+            let registry = registry_of(vec![entry]);
+            assert_eq!(
+                registry.resolved(tool).unwrap().transcript_shared_with_cli,
+                want,
+                "{plugin} {declared:?}"
+            );
+            // Without a declared transcript layout the flag has no effect.
+            assert_eq!(
+                crate::agents::acp_transcript_cli_resumable(&registry, tool, tool),
+                want && tool == "claude",
+                "{plugin} {declared:?}"
+            );
+            // An unshared adapter's id must not replace the Terminal binding.
+            let mut row = crate::session::Instance::new("row", "/w");
+            row.tool = tool.into();
+            let observed = crate::session::ExecutionBinding {
+                agent: "claude".into(),
+                stores: vec!["/s".into()],
+                configuration: vec![],
+                cwd: "/w".into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            };
+            assert_eq!(
+                row.record_observed_acp_store(&registry, "adapter", Some(&observed)),
+                want && tool == "claude",
+                "{plugin} {declared:?}"
+            );
+        }
+        // The worker records no store under an alias, so there is nothing to resume from.
+        let entry = acp_plugin("aoe.claude", "claude", "claude", &["claude-next"], &dir);
+        let registry = registry_of(vec![entry]);
+        assert!(!crate::agents::acp_transcript_cli_resumable(
+            &registry,
+            "claude",
+            "claude-next"
+        ));
     }
 
     #[test]
