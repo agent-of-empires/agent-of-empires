@@ -686,14 +686,11 @@ struct Starting {
     signals: Option<(crate::server::Termination, tokio::task::JoinHandle<()>)>,
 }
 
-fn exit_on_signal(
-    termination: &crate::server::Termination,
-    code: i32,
-) -> tokio::task::JoinHandle<()> {
+fn exit_on_signal(termination: &crate::server::Termination) -> tokio::task::JoinHandle<()> {
     let token = termination.token.clone();
     tokio::spawn(async move {
         token.cancelled().await;
-        std::process::exit(code);
+        std::process::exit(0);
     })
 }
 
@@ -703,7 +700,7 @@ impl Starting {
         let signals = hosts.then(|| {
             let termination = crate::server::watch_termination_signals();
             // Success keeps launchd from starting the Daemon again. There is no serve state yet.
-            let exit = exit_on_signal(&termination, 0);
+            let exit = exit_on_signal(&termination);
             (termination, exit)
         });
         Self {
@@ -783,11 +780,7 @@ pub async fn lock_for_startup(
                 return Err(serve_settings_unsupported());
             }
             // The Daemon owns the replacement transaction; the request pins its Unix peer.
-            if let Some((termination, exit)) = starting.and_then(|starting| starting.signals) {
-                // This is no start anymore, so a signal must not look like success.
-                exit.abort();
-                exit_on_signal(&termination, 130);
-            }
+            drop(starting);
             drop(transaction);
             let open_browser = args.opens_browser();
             apply_serve_settings(pid, ServeSettingsChange::take(args, profile), open_browser)
