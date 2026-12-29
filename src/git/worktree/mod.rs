@@ -199,7 +199,7 @@ impl GitWorktree {
     /// mounted read-write into a sandbox, so its own `gitdir:` line proves nothing:
     /// only the admin dir, outside that mount, can vouch that the link is real.
     pub(super) fn admin_points_back_to(admin: &Path, workdir: &Path) -> bool {
-        let Some(back) = Self::worktree_git_file(admin) else {
+        let Ok(Some(back)) = Self::worktree_git_file(admin) else {
             return false;
         };
         let git_file = workdir.join(".git");
@@ -210,17 +210,20 @@ impl GitWorktree {
     }
 
     /// The `<workdir>/.git` that the admin dir's `gitdir` file names.
-    fn worktree_git_file(admin: &Path) -> Option<PathBuf> {
+    fn worktree_git_file(admin: &Path) -> anyhow::Result<Option<PathBuf>> {
         // Bounded like `linked_admin`.
-        let dir = AnchoredDir::open_traversal(admin).ok()?;
-        let raw = dir.read_regular(Path::new("gitdir"), 8192).ok()??;
-        Some(admin.join(std::str::from_utf8(&raw).ok()?.trim()))
+        let Some(dir) = AnchoredDir::find(admin)? else {
+            return Ok(None);
+        };
+        let raw = dir.read_regular(Path::new("gitdir"), 8192)?;
+        let raw = raw.and_then(|raw| String::from_utf8(raw).ok());
+        Ok(raw.map(|raw| admin.join(raw.trim())))
     }
 
     /// The linked worktree that an admin dir belongs to, where that is now.
-    pub(crate) fn worktree_of(admin: &Path) -> Option<PathBuf> {
+    pub(crate) fn worktree_of(admin: &Path) -> anyhow::Result<Option<PathBuf>> {
         let git_file = Self::worktree_git_file(admin)?;
-        git_file.parent().map(Path::to_path_buf)
+        Ok(git_file.and_then(|file| file.parent().map(Path::to_path_buf)))
     }
 
     /// `path` with its parent canonicalized and its last component left alone, so a
@@ -692,7 +695,7 @@ mod tests {
         assert_eq!(GitWorktree::linked_admin(&victim_wt), None);
         std::fs::remove_file(admin.join("gitdir")).unwrap();
         nix::unistd::mkfifo(&admin.join("gitdir"), nix::sys::stat::Mode::S_IRWXU).unwrap();
-        assert_eq!(GitWorktree::worktree_of(&admin), None);
+        assert!(matches!(GitWorktree::worktree_of(&admin), Ok(None)));
     }
 
     #[cfg(unix)]

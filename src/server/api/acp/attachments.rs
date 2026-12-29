@@ -1,6 +1,5 @@
 //! Prompt attachment validation, and the files an agent cannot take inline.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -10,7 +9,7 @@ use axum::http::StatusCode;
 
 use crate::acp::event_store::AttachmentBlob;
 use crate::acp::protocol::PromptAttachmentUpload;
-use crate::containers::DockerContainer;
+use crate::containers::get_container_runtime;
 use crate::daemon::PromptAttachmentKind;
 use crate::process::run_with_timeout;
 use crate::server::AppState;
@@ -65,7 +64,7 @@ pub(crate) fn save_attachments(
 fn save_and_read(
     instance: &Instance,
     files: &[AttachmentBlob],
-    read: impl FnOnce(&str, &[String]) -> anyhow::Result<Vec<u8>>,
+    read: impl Fn(&str, &str) -> anyhow::Result<Vec<u8>>,
 ) -> anyhow::Result<SavedFiles> {
     let project = Path::new(&instance.project_path);
     let worktree = AnchoredDir::open_traversal(&project.canonicalize()?)?;
@@ -74,23 +73,24 @@ fn save_and_read(
     }
     let agent_root = instance.container_workdir().into();
     let saved = attached_files::save(worktree, agent_root, &instance.id, files)?;
-    // The container can have another folder there, or an agent user who may not open the files.
-    let mut paths: HashMap<_, _> = saved.places().map(|(id, _, path)| (id, path)).collect();
-    let paths = files
-        .iter()
-        .filter_map(|file| paths.remove(file.id.as_str()));
-    let paths: Vec<_> = paths.map(|path| path.display().to_string()).collect();
-    let seen = read(&instance.id, &paths)?;
-    let same = files.iter().flat_map(|file| &file.data).eq(&seen);
-    anyhow::ensure!(same, "the Sandbox has something else at {paths:?}");
+    let sandbox = instance.sandbox_info.as_ref().context("no Sandbox")?;
+    // The one that the agent is started in.
+    let container = sandbox.container_id.as_ref();
+    let container = container.unwrap_or(&sandbox.container_name);
+    // It can have another folder there, or an agent user who may not open the files.
+    for (id, _, path) in saved.places() {
+        let path = path.display().to_string();
+        let seen = read(container, &path)?;
+        let same = files.iter().any(|file| file.id == id && file.data == seen);
+        anyhow::ensure!(same, "the Sandbox has something else at {path}");
+    }
     Ok(saved)
 }
 
-/// What the agent's user reads at `paths`: like the agent, `exec` runs as the container's user.
-fn read_in_sandbox(session_id: &str, paths: &[String]) -> anyhow::Result<Vec<u8>> {
-    let container = DockerContainer::from_session_id(session_id);
-    let cat = [&["cat".to_string()][..], paths].concat();
-    let argv = container.build_exec_argv("", &cat);
+/// What the agent's user reads at `path`: like the agent, `exec` runs as the container's user.
+fn read_in_sandbox(container: &str, path: &str) -> anyhow::Result<Vec<u8>> {
+    let cat = ["cat", path].map(String::from);
+    let argv = get_container_runtime().build_exec_argv(container, "", &cat);
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]).stdin(Stdio::null());
     let output = run_with_timeout(&mut command, Duration::from_secs(30))?;
@@ -243,13 +243,13 @@ mod tests {
         instance.sandbox_info = serde_json::from_value(sandbox).unwrap();
         let mut files = ["application/zip"; 2].map(file);
         files[1].id = "second".into();
-        files[1].data = b"more".to_vec();
+        files[0].data = b"ab".to_vec();
+        files[1].data = b"c".to_vec();
         let save = |mounted: &Path| {
-            let read = |_: &str, paths: &[String]| {
-                let inside = |path: &String| path.replace("/workspace/repo/", "");
-                let host = paths.iter().map(|path| mounted.join(inside(path)));
-                let read = host.map(std::fs::read);
-                Ok(read.collect::<Result<Vec<_>, _>>()?.concat())
+            let read = |container: &str, path: &str| {
+                assert_eq!(container, "box");
+                let inside = path.strip_prefix("/workspace/repo/").unwrap();
+                Ok(std::fs::read(mounted.join(inside))?)
             };
             let saved = save_and_read(&instance, &files, read).ok()?;
             let path = saved.places().find(|(id, ..)| *id == "second");
@@ -258,11 +258,11 @@ mod tests {
         let path = "/workspace/repo/.aoe-attachments/2/a.zip";
         assert_eq!(save(repo.path()), Some(path.into()));
         assert_eq!(save(other.path()), None);
-        // An older file at that path is not the one that was sent.
-        for number in ["1", "2"] {
+        // Older files at the paths are not the ones that were sent, though all bytes are there.
+        for (number, old) in [("1", "a"), ("2", "bc")] {
             let dir = other.path().join(".aoe-attachments").join(number);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("a.zip"), "old").unwrap();
+            std::fs::write(dir.join("a.zip"), old).unwrap();
         }
         assert_eq!(save(other.path()), None);
         assert!(!repo.path().join(".aoe-attachments").exists());

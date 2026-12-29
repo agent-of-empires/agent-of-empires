@@ -116,7 +116,10 @@ impl AttachmentRoot {
     /// fails stays as it was, for the next try.
     pub(crate) fn remove(&self, session_id: &str) -> Result<(), Failure> {
         // The worktree moves when another Session in it gets a project.
-        let now = self.admin.as_deref().and_then(GitWorktree::worktree_of);
+        let now = match &self.admin {
+            Some(admin) => GitWorktree::worktree_of(admin).map_err(|e| (admin.clone(), e))?,
+            None => None,
+        };
         let folder = now.as_ref().unwrap_or(&self.checkout).join(&self.path);
         remove_from(&folder, session_id, &self.numbers).map_err(|error| (folder.join(DIR), error))
     }
@@ -317,6 +320,8 @@ pub(crate) fn changed(folder: &Path) -> Result<Vec<PathBuf>> {
             continue;
         };
         let Some(name) = marked_file(&marker, session_id) else {
+            // With another marker, the file can't be checked.
+            changed.push(dir.join(MARKER));
             continue;
         };
         let file = dir.join(name);
@@ -437,7 +442,8 @@ pub(crate) mod tests {
         let closed = files.join("5");
         std::fs::create_dir(&closed).unwrap();
         let set_mode = |path: &Path, mode| {
-            std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+            // Root reads and removes them all the same.
+            let _ = std::fs::set_permissions(path, PermissionsExt::from_mode(mode));
         };
         set_mode(&closed, 0);
 
@@ -446,7 +452,10 @@ pub(crate) mod tests {
         // Neither says that the file was changed, so the Session stays for another try.
         for whole_folder in [false, true] {
             let file = save_in(repo.path(), "session", name);
-            let path = if whole_folder { file.parent().unwrap() } else { &file };
+            let path = match whole_folder {
+                true => file.parent().unwrap(),
+                false => &file,
+            };
             set_mode(path, 0);
             let removed = root.remove("session");
             set_mode(path, 0o700);

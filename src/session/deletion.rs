@@ -4371,6 +4371,20 @@ mod tests {
         test_git_in(&main_repo, &["worktree", "move", from, to]);
         // What is at the old place now can't be read.
         std::os::unix::fs::symlink(&worktree, &worktree).unwrap();
+        // While AoE can't read where the worktree is, the files aren't gone.
+        let admin = main_repo.join(".git/worktrees");
+        let admin = admin.join(worktree.file_name().unwrap());
+        let set_mode = |mode| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            std::fs::set_permissions(admin.join("gitdir"), mode).unwrap();
+        };
+        if !nix::unistd::geteuid().is_root() {
+            set_mode(0);
+            let mut errors = Vec::new();
+            remove_attached_files(&request, &mut errors);
+            set_mode(0o600);
+            assert_eq!(errors.len(), 2);
+        }
         assert!(files.iter().all(|file| file.exists()));
         purge(request);
         assert!(files.iter().all(|file| !file.exists()));
@@ -6019,11 +6033,24 @@ mod tests {
 
             let mut request = test_request(instance);
             request.delete_worktree = true;
-            let result = perform_deletion(&request);
-            let errors = result.errors.join("; ");
-            assert!(errors.contains("q3.xlsx"), "{errors}");
-            assert!(errors.contains("(1;"), "only what changed: {errors}");
-            assert_eq!(std::fs::read(&edited).unwrap(), b"filled in");
+            let refused = |named: &str| {
+                let errors = perform_deletion(&request).errors.join("; ");
+                assert!(errors.contains(named), "{errors}");
+                assert!(errors.contains("(1;"), "only what changed: {errors}");
+                assert_eq!(std::fs::read(&edited).unwrap(), b"filled in");
+            };
+            refused("q3.xlsx");
+            // Git hides the file with a longer marker too.
+            let marker = edited.with_file_name(".gitignore");
+            let text = std::fs::read_to_string(&marker).unwrap();
+            std::fs::write(&marker, format!("{text}\n")).unwrap();
+            refused("3/.gitignore");
+            std::fs::write(&marker, text).unwrap();
+            // Without its pointer, git can't say what is in the worktree.
+            let pointer = std::fs::read(worktree.join(".git")).unwrap();
+            std::fs::remove_file(worktree.join(".git")).unwrap();
+            refused("q3.xlsx");
+            std::fs::write(worktree.join(".git"), pointer).unwrap();
 
             // The refusal changed nothing, so the file is known again once the edit is undone.
             std::fs::write(&edited, "cells").unwrap();

@@ -99,7 +99,8 @@ and unused checkouts in the repository at the current directory. Full cleanup
 requires the local Unix socket. Use `--sessions-only` to clean up eligible Session
 records on a remote Daemon without touching checkouts. Use `--force` to confirm removal.
 Cleanup keeps checkouts with uncommitted changes or unreadable status and prints the Git
-command to remove them manually. Ignored files do not count as changes.
+command to remove them manually. Ignored files do not count as changes, except a changed
+copy of a file that was attached to a prompt.
 
 ### Trashing relocates the worktree
 

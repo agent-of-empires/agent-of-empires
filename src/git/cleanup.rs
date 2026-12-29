@@ -195,11 +195,11 @@ pub fn is_not_a_worktree_error(error: &str) -> bool {
 /// libgit2. Returns a vec of `"<status> <path>"` entries (e.g.
 /// `"modified src/foo.rs"`, `"untracked debug.log"`).
 ///
-/// Returns an empty vec if the path is not a git repo or the status walk fails;
-/// the caller treats this as "no list available" and falls back to the bare
-/// stderr.
+/// Has only the edited attachments if the path is not a git repo or the status
+/// walk fails; the caller treats an empty vec as "no list available" and falls
+/// back to the bare stderr.
 pub fn list_dirty_files(worktree_path: &Path) -> Vec<String> {
-    dirty_files(worktree_path).unwrap_or_default()
+    dirty_files(worktree_path).unwrap_or_else(|_| edited_attachments(worktree_path))
 }
 
 /// Whether `worktree_path` has modified, staged or untracked files. A checkout that cannot be read
@@ -225,18 +225,22 @@ fn dirty_files(worktree_path: &Path) -> Result<Vec<String>, git2::Error> {
         let label = describe_status(entry.status());
         out.push(format!("{} {}", label, path));
     }
-    // Git hides an attached file, also once the agent has edited it.
+    out.extend(edited_attachments(worktree_path));
+    Ok(out)
+}
+
+/// Git hides an attached file, also once the agent has edited it.
+fn edited_attachments(worktree_path: &Path) -> Vec<String> {
     match attached_files::changed(worktree_path) {
         Ok(files) => {
             let files = files.iter().map(|file| file.display());
-            out.extend(files.map(|file| format!("modified {file}")));
+            files.map(|file| format!("modified {file}")).collect()
         }
         Err(error) => {
             tracing::warn!(target: "git.worktree", "attached files not checked: {error:#}");
-            out.push(format!("unreadable {}", attached_files::DIR));
+            vec![format!("unreadable {}", attached_files::DIR)]
         }
     }
-    Ok(out)
 }
 
 fn describe_status(status: git2::Status) -> &'static str {
