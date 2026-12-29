@@ -2578,8 +2578,8 @@ mod tests {
                 let aside = tmp.path().join("aside");
                 std::fs::rename(&original, &aside).unwrap();
                 git.repair_moved_worktree(&aside).unwrap();
-                git.move_worktree(&tmp.path().join("actual-checkout"), &original)
-                    .unwrap();
+                std::fs::rename(tmp.path().join("actual-checkout"), &original).unwrap();
+                git.repair_moved_worktree(&original).unwrap();
                 let retried = relocate_worktree_to_trash(&mut inst);
                 assert!(
                     matches!(retried, RelocateOutcome::Relocated { .. }),
