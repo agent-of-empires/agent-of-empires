@@ -639,7 +639,10 @@ async fn toggle_scope(
                 .ok_or_else(session_not_found)?;
             (
                 non_empty(inst.source_profile.clone()),
-                inst.agent_name.clone().unwrap_or_else(|| inst.tool.clone()),
+                inst.agent_name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| inst.tool.clone()),
                 (!inst.scratch).then(|| std::path::PathBuf::from(inst.project_registry_path())),
                 (!inst.scratch).then(|| std::path::PathBuf::from(&inst.project_path)),
                 (!inst.scratch).then(|| inst.repo_config_path().to_path_buf()),
