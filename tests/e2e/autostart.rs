@@ -641,6 +641,10 @@ async fn a_stop_asks_systemd_while_it_does_not_see_the_daemon_as_ready() {
         ("activating", false, true, false),
         ("activating", true, true, true),
         ("active", false, false, false),
+        // A start timeout, after which systemd starts it again.
+        ("deactivating\nSubState=stop-sigterm", false, true, false),
+        // `ExecStop`, also in a restart, which a stop request would cancel.
+        ("deactivating\nSubState=stop", false, false, false),
     ] {
         let _ = fs::remove_file(app.join("client.log"));
         let mut daemon = service.start();

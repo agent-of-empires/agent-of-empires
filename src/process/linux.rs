@@ -51,7 +51,8 @@ pub(super) fn stop_unready_service(service: &super::Service, pid: u32) -> bool {
         return false;
     };
     let mut query = systemctl(service.manager);
-    query.args(["show", "-p", "MainPID", "-p", "ActiveState", "--", unit]);
+    query.args(["show", "-p", "MainPID", "-p", "ActiveState"]);
+    query.args(["-p", "SubState", "--", unit]);
     let Ok(Some(output)) = super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) else {
         return false;
     };
@@ -64,8 +65,12 @@ pub(super) fn stop_unready_service(service: &super::Service, pid: u32) -> bool {
         return false;
     };
     // A unit that runs another process does not start this one again, and one that is ready takes
-    // its exit for a success.
-    if main_pid != pid.to_string() || matches!(state, "active" | "reloading") {
+    // its exit for a success. While systemd runs `ExecStop`, which can be this very command, a stop
+    // request would cancel the start that follows in a `systemctl restart`.
+    if main_pid != pid.to_string()
+        || matches!(state, "active" | "reloading")
+        || property("SubState") == Some("stop")
+    {
         return true;
     }
     let mut stop = systemctl(service.manager);
