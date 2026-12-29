@@ -371,7 +371,7 @@ pub async fn acp_set_config_option(
         if !show_pick(&state, &id, &req.config_id, &req.value).await {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Your next message uses this choice, but AoE couldn't show it here yet.",
+                "Your choice is saved for the next start, but AoE couldn't show it here yet.",
             )
                 .into_response();
         }
@@ -750,7 +750,7 @@ mod tests {
         state.acp_event_store.test_set_writes_failing(true);
         let (status, text) = answer(&state, "effort", "high").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(text.starts_with("Your next message uses"), "{text}");
+        assert!(text.starts_with("Your choice is saved"), "{text}");
         assert!(frames.try_recv().is_err());
         let row = &state.instances.read().await[0];
         assert_eq!(row.acp_effort.as_deref(), Some("high"));
