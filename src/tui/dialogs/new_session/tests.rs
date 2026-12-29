@@ -1842,6 +1842,16 @@ fn an_agent_that_turns_host_only_drops_the_hidden_sandbox_and_worktree() {
             assert!(!data.sandbox && !data.worktree_enabled);
         }
     }
+
+    // The question closes when the agent it asks about goes away.
+    dialog.unconfirmed = [true, false, false, false];
+    dialog.handle_key(key(KeyCode::Enter));
+    for (tools, open) in [(&["hostplug", "claude"][..], true), (&["claude"], false)] {
+        dialog.refresh_available_tools(AvailableTools::with_tools(tools));
+        assert_eq!(dialog.confirm_host_fork.is_some(), open, "{tools:?}");
+    }
+    let result = dialog.handle_key(key(KeyCode::Enter));
+    assert!(matches!(result, DialogResult::Continue));
 }
 
 #[test]

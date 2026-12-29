@@ -1129,7 +1129,10 @@ impl NewSessionDialog {
             let host_only = self.selected_tool_host_only();
             let [sandbox, worktree, yolo, view] = self.unconfirmed;
             self.unconfirmed = [
-                host_only && (sandbox || self.sandbox_enabled && !self.sandbox_required),
+                // The Daemon sandboxes a fork of a sandboxed Session whatever the form says.
+                host_only
+                    && !self.fork_source_sandboxed
+                    && (sandbox || self.sandbox_enabled && !self.sandbox_required),
                 host_only && (worktree || self.worktree_enabled),
                 self.yolo_locked() && (yolo || !shown_yolo),
                 !self.structured_capable && !self.structured_fork() && (view || shown_structured),
@@ -2417,6 +2420,7 @@ impl NewSessionDialog {
                     self.drop_host_only_toggles();
                     if self.structured_fork() && self.fork_leaves_sandbox {
                         self.confirm_host_fork = Some(false);
+                        self.confirmed_launch = Some(self.effective_launch());
                         DialogResult::Continue
                     } else {
                         self.check_path_and_submit()
@@ -3469,12 +3473,12 @@ impl NewSessionDialog {
     }
 
     fn check_path_and_submit(&mut self) -> DialogResult<NewSessionData> {
+        // Covers every prompt from here on, and whatever HomeView asks about the submitted data.
+        self.confirmed_launch = Some(self.effective_launch());
         if self.unconfirmed != [false; 4] {
             self.confirm_host_fork = Some(false);
             return DialogResult::Continue;
         }
-        // Covers `Create?` and whatever HomeView asks about the submitted data.
-        self.confirmed_launch = Some(self.effective_launch());
         // The server provisions the scratch dir, so no path check.
         if !self.scratch {
             let path_str = self.path.value().trim().to_string();
