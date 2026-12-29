@@ -328,6 +328,8 @@ impl Instance {
     pub fn swap_tool_from(&mut self, new_tool: &str, launched: bool) {
         if launched && new_tool == self.tool {
             if let Some(account) = self.agent_name.take() {
+                // The link belongs to the tool being renamed, so park it first.
+                self.park_agent_switch_link();
                 self.tool = account;
             }
         }
@@ -346,12 +348,14 @@ impl Instance {
         if new_tool == self.tool {
             return;
         }
+        let mut owner = None;
         if !matches!(self.resume_intent, ResumeIntent::Fork { .. }) {
             let outgoing = PriorToolSession {
                 agent_session_id: self.agent_session_id.take(),
                 agent_session_binding: self.agent_session_binding.take(),
                 pi_session_path: self.pi_session_path.take(),
                 acp_session_id: self.acp_session_id.take(),
+                agent_name: self.agent_name.take().filter(|name| *name != self.tool),
             };
             if !outgoing.is_empty() {
                 self.prior_tool_session_ids
@@ -367,6 +371,7 @@ impl Instance {
                 restored.pi_session_path,
             );
             self.acp_session_id = restored.acp_session_id;
+            owner = restored.agent_name;
             self.resume_intent = ResumeIntent::Default;
             self.resume_binding = None;
         }
@@ -386,7 +391,9 @@ impl Instance {
         self.import_pending = None;
         self.fork_pending = None;
 
-        self.agent_name = None;
+        // As after an agent switch, a restored owner needs the Terminal rebind.
+        self.terminal_rebind_pending = owner.is_some();
+        self.agent_name = owner;
     }
 
     /// Move this row to a different `tool` that runs the SAME agent on another
@@ -455,6 +462,7 @@ impl Instance {
                 agent_session_binding: link.agent_session_binding,
                 pi_session_path: link.pi_session_path,
                 acp_session_id: link.acp_session_id,
+                agent_name: link.agent_name.filter(|name| *name != self.tool),
             });
     }
 
@@ -1327,6 +1335,37 @@ mod tests {
         assert!(!inst.prior_tool_session_ids.contains_key("claude"));
     }
 
+    /// Parked ids keep the agent that owns them, on both park paths.
+    #[test]
+    fn swap_tool_restores_the_agent_that_owns_the_parked_ids() {
+        for switch_link in [false, true] {
+            let mut inst = tool_instance("claude", "/home/user/project");
+            if switch_link {
+                inst.agent_switch_undo =
+                    Some(Box::new(crate::session::instance::AgentSwitchUndo {
+                        agent_name: Some("codex".into()),
+                        acp_session_id: Some("codex-acp".into()),
+                        ..Default::default()
+                    }));
+            } else {
+                inst.agent_name = Some("codex".into());
+                inst.acp_session_id = Some("codex-acp".into());
+            }
+
+            inst.swap_tool("pi");
+            assert_eq!(inst.agent_name, None, "switch_link={switch_link}");
+            assert!(!inst.terminal_rebind_pending);
+            inst.swap_tool("claude");
+
+            assert_eq!(
+                (inst.agent_name.as_deref(), inst.acp_session_id.as_deref()),
+                (Some("codex"), Some("codex-acp")),
+                "switch_link={switch_link}"
+            );
+            assert!(inst.terminal_rebind_pending);
+        }
+    }
+
     /// The cross-profile move re-applies the swap to the freshly locked disk
     /// row, so it has to be told which swap the restart classified. Left to
     /// park, an account swap lands the moved row with no session id and the
@@ -1395,6 +1434,7 @@ mod tests {
                 acp_session_id: None,
                 agent_session_binding: None,
                 pi_session_path: None,
+                agent_name: None,
             },
         );
 
@@ -1434,6 +1474,7 @@ mod tests {
                 acp_session_id: None,
                 agent_session_binding: None,
                 pi_session_path: None,
+                agent_name: None,
             },
         );
         inst.swap_account("claude-2");

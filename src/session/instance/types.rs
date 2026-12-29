@@ -212,6 +212,9 @@ pub struct PriorToolSession {
     pub(crate) pi_session_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) acp_session_id: Option<String>,
+    /// The `agent_name` these ids belong to; absent means the tool's own agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_name: Option<String>,
 }
 
 impl PriorToolSession {

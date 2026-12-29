@@ -406,6 +406,7 @@ impl Instance {
             fork_pending,
             agent_name,
             agent_switch_undo,
+            terminal_rebind_pending,
         );
         restore_group!(command);
         restore_group!(extra_args);

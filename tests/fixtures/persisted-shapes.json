@@ -1036,6 +1036,7 @@
       "prior_tool_session_ids": {
         "claude": {
           "acp_session_id": "string",
+          "agent_name": "string",
           "agent_session_binding": {
             "execution": {
               "agent": "string",
