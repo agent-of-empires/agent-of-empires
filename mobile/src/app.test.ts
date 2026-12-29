@@ -19,6 +19,7 @@ import { readScan } from "./scan.ts";
 import { countWaiting } from "./sessions.ts";
 import { PAGE_COLORS, readStoredLooks, type Look } from "./theme.ts";
 import { loadAgain } from "./unsaved.ts";
+import { wayBack } from "./wayBack.ts";
 
 const HOME = { origin: "https://mini.example.ts.net", name: "mini" };
 const LIGHT = {
@@ -179,10 +180,10 @@ test("the list counts the sessions that need you, quiet ones left out", () => {
 });
 
 /** Runs the script as the page would, with `answer` as the network. */
-function page(answer: (path: string) => Promise<Response>) {
+function page(answer: (path: string) => Promise<Response>, html = dashboard("../index.html")) {
   const sent: string[] = [];
   const renamed: string[] = [];
-  const heard: Record<string, () => void> = {};
+  const heard: Record<string, (event?: object) => void> = {};
   const bodies = new WeakMap<Response, Promise<unknown>>();
   const watched = async (path: string, init?: RequestInit) => {
     const res = await new Promise<Response>((resolve, reject) => {
@@ -222,7 +223,12 @@ function page(answer: (path: string) => Promise<Response>) {
     }
     observe() {}
   }
-  const document = { documentElement: { dataset: { themeAppearance: "light" } } };
+  let parsed = () => {};
+  const document = {
+    documentElement: { dataset: { themeAppearance: "light" } },
+    addEventListener: (_: string, listener: () => void) => (parsed = listener),
+    querySelector: (selector: string) => (html.includes(selector.replace(/^script\[|\]$/g, "")) ? {} : null),
+  };
   // A dashboard from before the newest names of colors.
   const getComputedStyle = () => ({
     getPropertyValue: (name: string) => (/brand-hover|waiting-text/.test(name) ? "" : " #faf9f5"),
@@ -232,6 +238,7 @@ function page(answer: (path: string) => Promise<Response>) {
     location: new URL(HOME.origin),
   });
   vm.runInContext(bridgeScript("k", HOME.name), context);
+  parsed();
   const first = sent.splice(0).map((text) => readMessage(text, "k"));
   return {
     sent,
@@ -453,6 +460,95 @@ test("the dashboard's own switcher opens the app's list, every time it is tapped
   const name = '"; alert(1); "';
   vm.runInContext(renameScript(name), context);
   assert.deepEqual(renamed, [`aoe-app-renamed ${name}`]);
+});
+
+/** Follows a web view through documents of a server. `null` is one that runs no script. */
+function webView(said: string[] = []) {
+  const web = wayBack((back, failed) => said.push(`${back ? "Back" : "no Back"}${failed ? ", failed" : ""}`));
+  const hear = (words: ReturnType<typeof readMessage>[], canGoBack: boolean) =>
+    words.forEach((word) => word && web.says(word.kind, canGoBack));
+  /** Opens one, and returns what it does once it is back from WebKit's cache. */
+  const opens = (html: string | null, { canGoBack = true, status = 200 } = {}) => {
+    web.starts();
+    if (status >= 500) web.fails();
+    const { first, sent, heard } = page(async () => new Response(), html ?? "");
+    if (html !== null) hear(first, canGoBack);
+    if (status < 500) web.loaded(canGoBack);
+    return () => {
+      web.starts();
+      sent.length = 0;
+      heard.pageshow!({ persisted: true });
+      hear(
+        sent.map((text) => readMessage(text, "k")),
+        canGoBack,
+      );
+      web.loaded(canGoBack);
+    };
+  };
+  return { web, opens, now: () => said.at(-1), said };
+}
+const ANSWER = '{"version":"1.31.0"}';
+
+test("a link that leaves the dashboard for another document of the server shows the way back", async () => {
+  const { opens, now, said } = webView();
+  opens(dashboard("../index.html"), { canGoBack: false });
+  assert.equal(now(), "no Back");
+  // Cancel leaves the page where it is, and the same link after a yes does not.
+  const follow = () => void opens(ANSWER);
+  said.length = 0;
+  await loadAgain({ unsaved: async () => true }, () => {}, follow);
+  assert.deepEqual(said, []);
+  await loadAgain({ unsaved: async () => true }, (load) => load(), follow);
+  assert.equal(now(), "Back", "the server's own answer, such as /api/about");
+  opens(dashboard("../index.html"));
+  assert.equal(now(), "no Back");
+  opens(null);
+  assert.equal(now(), "Back", "a PDF");
+  opens("<title>Sign in</title>", { canGoBack: false });
+  assert.equal(now(), "no Back", "a proxy's sign-in has nothing behind it");
+});
+
+test("Back stays while the dashboard is still behind a document, also one from the cache or one that fails", () => {
+  const { web, opens, now } = webView();
+  const dashboardAgain = opens(dashboard("../index.html"), { canGoBack: false });
+  const answerAgain = opens(ANSWER);
+  opens("<h1>another document</h1>");
+  answerAgain();
+  assert.equal(now(), "Back", "from the cache");
+  // No network: no document comes, and nothing is said.
+  web.starts();
+  web.fails();
+  assert.equal(now(), "Back");
+  opens("<h1>Bad gateway</h1>", { status: 502 });
+  assert.equal(now(), "Back, failed", "and the server stays unreachable");
+  dashboardAgain();
+  assert.equal(now(), "no Back");
+});
+
+test("a page made anew, for a scanned code, starts without Back, also when it does not load", () => {
+  const { opens, now, said } = webView();
+  opens(ANSWER);
+  assert.equal(now(), "Back");
+  const { web } = webView(said);
+  web.begins();
+  web.starts();
+  web.fails();
+  assert.equal(now(), "no Back");
+});
+
+test("a page that goes on after Back says again what it is", async () => {
+  const { sent, app, heard, read } = page(async () => Response.json({ sessions: [{ status: "Waiting" }] }));
+  app.hasSwitcher();
+  app.pageIs("connected");
+  await read("/api/sessions");
+  sent.length = 0;
+  heard.pageshow!({ persisted: false });
+  assert.equal(sent.length, 0);
+  heard.pageshow!({ persisted: true });
+  assert.deepEqual(
+    sent.map((text) => readMessage(text, "k")),
+    [{ kind: "connecting" }, { kind: "switcher", shown: true }, { kind: "sessions", waiting: 1 }],
+  );
 });
 
 test("a sign-in link reaches the page's address without being part of the request", () => {

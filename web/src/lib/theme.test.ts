@@ -55,7 +55,12 @@ describe("setResolvedTheme", () => {
 
 // A grey palette from before the count colours: white unread text reads 4.17:1 on its #7c7c7c page.
 describe("withCountFallbacks", () => {
-  const grey = { "--color-surface-900": "#7c7c7c", "--color-status-unread": "#fff", "--color-status-error": "red" };
+  const grey = {
+    "--color-surface-900": "#7c7c7c",
+    "--color-surface-800": "#101010",
+    "--color-status-unread": "#fff",
+    "--color-status-error": "red",
+  };
   it.each([
     [
       "fills what a previous-format projection lacks",
@@ -63,6 +68,8 @@ describe("withCountFallbacks", () => {
       {
         ...grey,
         "--color-status-unread-badge-text": "#000000",
+        "--color-status-waiting-badge-text": "#000000",
+        "--color-status-waiting-control-text": "#ffffff",
         "--color-status-unread-count": "#fff",
         "--color-status-unread-count-text": "#000000",
       },
@@ -72,6 +79,8 @@ describe("withCountFallbacks", () => {
       {
         ...grey,
         "--color-status-unread-badge-text": "#0f0f0f",
+        "--color-status-waiting-badge-text": "#0f0f0f",
+        "--color-status-waiting-control-text": "#0f0f0f",
         "--color-status-unread-count": "#fff1a",
         "--color-status-unread-count-text": "#111",
       },

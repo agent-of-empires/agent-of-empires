@@ -69,14 +69,31 @@ export function bridgeScript(key: string, serverName: string): string {
   window.aoeApp = {
     serverName: ${JSON.stringify(serverName)},
     openServers: function () { post({ kind: "open-servers" }); },
-    hasSwitcher: function () { post({ kind: "switcher", shown: true }); },
+    hasSwitcher: function () { switcher = true; post({ kind: "switcher", shown: true }); },
     pageIs: pageIs
   };
   // For unsavedScript.
   window.aoeAppUnsaved = function (unsaved) { post({ kind: "unsaved", unsaved: unsaved }); };
   // A page that loads again is neither signed in nor signed out, and has no switcher, until it says so.
-  post({ kind: "connecting" });
-  post({ kind: "switcher", shown: false });
+  var switcher = false;
+  var other = false;
+  function begin() {
+    post({ kind: "connecting" });
+    post({ kind: "switcher", shown: switcher });
+    if (other) post({ kind: "other" });
+  }
+  begin();
+  // Only the dashboard has this script.
+  document.addEventListener("DOMContentLoaded", function () {
+    other = !document.querySelector('script[src="/theme-bootstrap.js"]');
+    if (other) post({ kind: "other" });
+  });
+  // Back from another document the page can go on where it was, without running this again.
+  window.addEventListener("pageshow", function (event) {
+    if (!event.persisted) return;
+    begin();
+    if (last) post(JSON.parse(last));
+  });
   // The document, since its root element may not be there yet.
   new MutationObserver(function () {
     var root = document.documentElement;
@@ -322,6 +339,8 @@ export type BridgeMessage =
   | { kind: "unreachable" }
   | { kind: "sessions"; waiting: number }
   | { kind: "open-servers" }
+  /** The document is no dashboard. */
+  | { kind: "other" }
   /** Whether the page has its own button for the list of servers. */
   | { kind: "switcher"; shown: boolean }
   | { kind: "look"; look: Look }
@@ -348,6 +367,7 @@ export function readMessage(data: string, key: string): BridgeMessage | null {
     case "sign-in":
     case "unreachable":
     case "open-servers":
+    case "other":
       return { kind: message.kind };
     case "unsaved":
       return { kind: "unsaved", unsaved: message.unsaved === true };

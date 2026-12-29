@@ -168,6 +168,26 @@ describe("a microphone that does not open as it should, as an iPhone's can after
   });
 });
 
+type Place = { secure?: boolean; app?: boolean; touch?: number; media?: object };
+const denied = { getUserMedia: () => Promise.reject(new DOMException("", "NotAllowedError")) };
+it.each([
+  ["http", { secure: false }, /needs https/],
+  ["the app on a Mac", { app: true, touch: 0 }, /^The app can't use the microphone yet\. Open aoe in a browser/],
+  ["the app on a phone", { app: true, touch: 5 }, /^The app gets no microphone\. If Lockdown Mode is on/],
+  ["a browser", {}, /^This browser gives web pages no microphone\. If Lockdown Mode is on/],
+  ["refused in the app", { app: true, touch: 5, media: denied }, /for the aoe app in this device's settings/],
+  ["refused in a browser", { media: denied }, /for this site in the browser's settings/],
+])("says why there is no microphone: %s", async (_, { secure = true, app = false, touch = 0, media }: Place, why) => {
+  vi.stubGlobal("window", { isSecureContext: secure, location: { hostname: "aoe.example" } });
+  const userAgent = app ? "Safari AoEApp/1" : "Safari";
+  vi.stubGlobal("navigator", { userAgent, maxTouchPoints: touch, mediaDevices: media });
+  const started = startRecorder(
+    { hints: [], policy: async () => CLOUD, signal: new AbortController().signal },
+    { onDraft: () => {}, onEnded: () => {} },
+  );
+  await expect(started).rejects.toThrow(why);
+});
+
 it("closes the microphone at once when cancelled while it opens", async () => {
   const track = { stop: vi.fn() };
   const close = vi.fn(async () => {});

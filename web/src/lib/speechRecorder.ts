@@ -3,6 +3,7 @@
 import { transcribeSpeech, type SpeechText } from "./api";
 // Served as a file, since the page's policy allows no inline script.
 import workletUrl from "./speechWorklet.js?url&no-inline";
+import { isNativeApp, isSecureOrigin } from "./platform";
 import { holdSounds } from "./soundPlayer";
 import { holdScreenWakeLock } from "./wakeLock";
 
@@ -134,6 +135,11 @@ const REFUSED: Record<string, string> = {
   NotReadableError: "Another app is using the microphone.",
 };
 
+const refused = (name: string) =>
+  name === "NotAllowedError" && isNativeApp()
+    ? "Allow the microphone for the aoe app in this device's settings."
+    : (REFUSED[name] ?? "The microphone did not open.");
+
 /** No sound came from the microphone in time. */
 export class NoSound extends Error {
   constructor() {
@@ -146,6 +152,16 @@ const inTime = <T>(step: Promise<T>, ms: number) => {
   let limit: ReturnType<typeof setTimeout>;
   const late = new Promise<never>((_, reject) => (limit = setTimeout(() => reject(new NoSound()), ms)));
   return Promise.race([step, late]).finally(() => clearTimeout(limit));
+};
+
+/** Why the page has no `mediaDevices`. Lockdown Mode takes it away; WebKit has none for an iPhone app on a Mac. */
+const noMicrophone = () => {
+  if (!isSecureOrigin()) return "The microphone needs https. Open aoe over its https address.";
+  if (!isNativeApp())
+    return "This browser gives web pages no microphone. If Lockdown Mode is on, it blocks it. Otherwise try another browser.";
+  // The app's name for itself is the same everywhere, but only a Mac has no touch points.
+  if (navigator.maxTouchPoints === 0) return "The app can't use the microphone yet. Open aoe in a browser to dictate.";
+  return "The app gets no microphone. If Lockdown Mode is on, it blocks it, also in browsers.";
 };
 
 let inUse = false;
@@ -170,7 +186,7 @@ export async function startRecorder(
   },
   { onDraft, onSilent, onEnded }: RecorderEvents,
 ): Promise<Recorder> {
-  if (!navigator.mediaDevices) throw new Error("The microphone needs https. Open aoe over its https address.");
+  if (!navigator.mediaDevices) throw new Error(noMicrophone());
   if (inUse) throw new Error("Another recording is still running.");
   inUse = true;
   holdSounds(true);
@@ -230,7 +246,7 @@ export async function startRecorder(
   } catch (e) {
     close();
     if (e instanceof NoSound) throw e;
-    throw new Error(REFUSED[(e as Error).name] ?? "The microphone did not open.", { cause: e });
+    throw new Error(refused((e as Error).name), { cause: e });
   } finally {
     clearTimeout(slowly);
     signal.removeEventListener("abort", close);
