@@ -137,7 +137,7 @@ impl DirId {
 
     /// Whether this is the directory a scan stamped.
     fn is(&self, stamp: Option<&Stamp>) -> bool {
-        stamp.is_some_and(|&(dev, ino, _)| (dev, ino) == (self.dev, self.ino))
+        stamp.is_some_and(|&(dev, ino, ..)| (dev, ino) == (self.dev, self.ino))
     }
 }
 
@@ -185,6 +185,7 @@ pub fn transcript_dirs(
     let leaf = transcript_name(layout, session_id).ok()?;
     let root = store.join(layout.directory);
     let root_id = DirId::of(&root)?;
+    let linked = own(&root)?;
     match (0..STABLE_SCAN_ATTEMPTS).find_map(|_| search(&root, &leaf)) {
         // Never stable: the conversation may be in a folder this view missed.
         None => Some(TranscriptDirs {
@@ -192,13 +193,13 @@ pub fn transcript_dirs(
             folders: Vec::new(),
         }),
         Some(found) if found.holders.is_empty() => None,
-        Some(found) => Some(record(&root, root_id, found)),
+        Some(found) => Some(record(&root, root_id, linked, found)),
     }
 }
 
 /// The folders `found` saw the file in. It proves nothing if one of their names, or the
 /// root, now leads elsewhere.
-fn record(root: &Path, root_id: DirId, found: Search) -> TranscriptDirs {
+fn record(root: &Path, root_id: DirId, linked: Own, found: Search) -> TranscriptDirs {
     let folders: Option<Vec<_>> = found
         .holders
         .iter()
@@ -207,7 +208,7 @@ fn record(root: &Path, root_id: DirId, found: Search) -> TranscriptDirs {
             Some((name.to_str()?.to_owned(), folder))
         })
         .collect();
-    let same_root = DirId::of(root).as_ref() == Some(&root_id);
+    let same_root = DirId::of(root).as_ref() == Some(&root_id) && own(root) == Some(linked);
     TranscriptDirs {
         folders: folders
             .filter(|_| found.complete && same_root)
@@ -235,9 +236,17 @@ const STABLE_SCAN_ATTEMPTS: usize = 3;
 /// A folder changed this recently may change again within the same timestamp.
 const SETTLED_SECS: i64 = 2;
 
-/// An entry's device and inode, plus a folder's `mtime` and `ctime`, which a file moved in
-/// or out changes.
-type Stamp = (u64, u64, Option<(i64, i64, i64, i64)>);
+/// An entry's device and inode, a folder's `mtime` and `ctime`, which a file moved in or out
+/// changes, and the entry's own identity.
+type Stamp = (u64, u64, Option<(i64, i64, i64, i64)>, Own);
+/// A path's own device, inode and `ctime`, not a link's target: replacing a link, even back
+/// to the same place, changes them.
+type Own = (u64, u64, i64, i64);
+
+fn own(path: &Path) -> Option<Own> {
+    let found = std::fs::symlink_metadata(path).ok()?;
+    Some((found.dev(), found.ino(), found.ctime(), found.ctime_nsec()))
+}
 
 /// Every entry of `root` by name; `None` when they can't all be listed.
 fn stamps(root: &Path) -> Option<BTreeMap<OsString, Stamp>> {
@@ -251,7 +260,8 @@ fn stamps(root: &Path) -> Option<BTreeMap<OsString, Stamp>> {
             let (mtime, ctime) = (found.mtime(), found.ctime());
             (mtime, found.mtime_nsec(), ctime, found.ctime_nsec())
         });
-        stamps.insert(entry.file_name(), (found.dev(), found.ino(), changed));
+        let stamp = (found.dev(), found.ino(), changed, own(&entry.path())?);
+        stamps.insert(entry.file_name(), stamp);
         if stamps.len() > PROJECT_DIR_SCAN_MAX {
             return None;
         }
@@ -271,13 +281,14 @@ struct Search {
 /// Every entry of `root` searched for `leaf`; `None` when the entries changed meanwhile, as
 /// a file can move from a folder not yet searched into one already searched.
 fn search(root: &Path, leaf: &str) -> Option<Search> {
+    let link = own(root)?;
     let mut search = Search {
         stamps: stamps(root)?,
         holders: Vec::new(),
         complete: true,
         changed: i64::MIN,
     };
-    for (name, (.., changed)) in &search.stamps {
+    for (name, (_, _, changed, _)) in &search.stamps {
         search.changed = changed.map_or(search.changed, |(mtime, ..)| search.changed.max(mtime));
         match holds(&root.join(name), leaf) {
             Some(true) => search.holders.push(name.clone()),
@@ -285,7 +296,7 @@ fn search(root: &Path, leaf: &str) -> Option<Search> {
             None => search.complete = false,
         }
     }
-    (stamps(root)? == search.stamps).then_some(search)
+    (stamps(root)? == search.stamps && own(root)? == link).then_some(search)
 }
 
 /// Whether the conversation is certainly gone, for a caller about to replace its id: the
@@ -644,6 +655,13 @@ mod tests {
         assert_ne!(stamps(&at("one")), Some(before));
         std::fs::remove_dir_all(at("one/other")).unwrap();
         std::fs::remove_file(at("one/launch/moving")).unwrap();
+        // So does a link replaced by another to the same place.
+        link("empty", "one/linked");
+        let before = stamps(&at("one")).unwrap();
+        std::fs::rename(at("one/linked"), at("aside")).unwrap();
+        link("empty", "one/linked");
+        assert_ne!(stamps(&at("one")), Some(before));
+        std::fs::remove_file(at("one/linked")).unwrap();
         std::fs::write(at("one/a-stray-file"), "").unwrap();
         assert!(gone());
 
@@ -727,9 +745,10 @@ mod tests {
         std::fs::write(&copies[0], "").unwrap();
         let root = at("store/projects");
         let root_id = DirId::of(&root).unwrap();
+        let linked = own(&root).unwrap();
         let found = search(&root, &format!("{id}.jsonl")).unwrap();
         std::fs::rename(at("two/launch"), at("moved-on")).unwrap();
         make("two/launch");
-        assert!(record(&root, root_id, found).folders.is_empty());
+        assert!(record(&root, root_id, linked, found).folders.is_empty());
     }
 }
