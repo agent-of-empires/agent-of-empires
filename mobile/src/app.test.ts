@@ -463,8 +463,7 @@ test("the dashboard's own switcher opens the app's list, every time it is tapped
 });
 
 /** Follows a web view through documents of a server. `null` is one that runs no script. */
-function webView() {
-  const said: string[] = [];
+function webView(said: string[] = []) {
   const web = wayBack((back, failed) => said.push(`${back ? "Back" : "no Back"}${failed ? ", failed" : ""}`));
   const hear = (words: ReturnType<typeof readMessage>[], canGoBack: boolean) =>
     words.forEach((word) => word && web.says(word.kind, canGoBack));
@@ -523,6 +522,17 @@ test("Back stays while the dashboard is still behind a document, also one from t
   opens("<h1>Bad gateway</h1>", { status: 502 });
   assert.equal(now(), "Back, failed", "and the server stays unreachable");
   dashboardAgain();
+  assert.equal(now(), "no Back");
+});
+
+test("a page made anew, for a scanned code, starts without Back, also when it does not load", () => {
+  const { opens, now, said } = webView();
+  opens(ANSWER);
+  assert.equal(now(), "Back");
+  const { web } = webView(said);
+  web.begins();
+  web.starts();
+  web.fails();
   assert.equal(now(), "no Back");
 });
 

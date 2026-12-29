@@ -7,6 +7,10 @@ export function wayBack(show: (back: boolean, failed: boolean) => void) {
   let spoke = true;
   let failed = false;
   return {
+    /** A new page has nothing behind it, whatever the one before it showed. */
+    begins() {
+      show(false, false);
+    },
     starts() {
       spoke = false;
       failed = false;

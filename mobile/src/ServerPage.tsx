@@ -124,6 +124,7 @@ export function ServerPage(props: {
       if (back && !failed) onState(origin, { kind: "connecting" });
     }),
   );
+  useEffect(() => watch.begins(), [watch]);
   const answer = useRef<((unsaved: boolean) => void) | null>(null);
   const unsaved = async () =>
     loaded.current &&
