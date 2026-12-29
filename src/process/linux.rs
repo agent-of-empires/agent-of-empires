@@ -2460,6 +2460,9 @@ pub fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
 }
 
 pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
+    if super::positive_pid(pid).is_none() {
+        return Vec::new();
+    }
     let children_map = build_children_map();
     let mut pids = vec![pid];
     super::collect_descendants_from_map(pid, &children_map, &mut pids);
@@ -2486,6 +2489,9 @@ fn read_children_map(deadline: std::time::Instant) -> Option<(HashMap<u32, Vec<u
         let Ok(child_pid) = name_str.parse::<u32>() else {
             continue;
         };
+        if child_pid == 0 {
+            continue;
+        }
 
         let stat_path = entry.path().join("stat");
         // `comm` may hold arbitrary bytes, so read lossily; only a vanished entry is skipped.
@@ -2503,8 +2509,9 @@ fn read_children_map(deadline: std::time::Instant) -> Option<(HashMap<u32, Vec<u
             }
         };
 
-        if let Some(ppid) = parse_stat_field(&content, 3) {
-            children_map.entry(ppid as u32).or_default().push(child_pid);
+        if let Some(ppid) = parse_stat_field(&content, 3).and_then(|ppid| u32::try_from(ppid).ok())
+        {
+            children_map.entry(ppid).or_default().push(child_pid);
         }
     }
 
@@ -2542,6 +2549,7 @@ pub(super) fn collect_descendant_pids(
     pid: u32,
     deadline: std::time::Instant,
 ) -> Option<(Vec<u32>, bool)> {
+    super::positive_pid(pid)?;
     let (children_map, read_complete) = read_children_map(deadline)?;
     let mut pids = vec![pid];
     let walked = super::collect_descendants_until(pid, &children_map, Some(deadline), &mut pids);

@@ -250,7 +250,7 @@ A scheduled re-invocation of an Agent, started by the Agent itself rather than b
 _Avoid_: monitor
 
 **Attach**:
-Entering a Session's tmux pane from the TUI. Unrelated to attaching a Worktree to an existing branch.
+Entering a Session's tmux pane from the TUI or CLI. Unrelated to attaching a Worktree to an existing branch.
 
 **Live-send**:
 An attach mode that keeps the TUI on the home view and forwards keystrokes to whichever pane is on screen: agent, Paired terminal or Tool session.
@@ -313,7 +313,7 @@ Target (#4394): who a request to the Daemon acts as: the local owner over the Un
 _Avoid_: user, owner, account
 
 **Push subscription**:
-A browser's Web Push registration, bound to the current access token and the browser's login session, and dropped when either is revoked or rotates. Each registration also carries a random id so a notification button from before an unsubscribe or re-register stops resolving.
+A browser's Web Push registration, bound to the browser's login session and dropped when that login ends. Without a passphrase login it belongs to the access token it was made with. Each registration also carries a random id so a notification button from before an unsubscribe or re-register stops resolving.
 _Avoid_: device
 
 ### Plugins and events
