@@ -4515,11 +4515,21 @@ fn reserve_structured_restart(
             LifecycleTargetError::HostOnlyRefused(format!("{message} Nothing changed.")).into(),
         );
     }
+    let explicit = matches!(restart_origin, RestartOrigin::Explicit);
+    if explicit && keeps_prepared_restart_route(body) {
+        use crate::acp::establishment::EstablishmentRefusal;
+
+        let refusal = state
+            .session_service
+            .explain_acp_restart_refusal(&probe, EstablishmentRefusal::Unresolved);
+        if refusal == EstablishmentRefusal::FirstStartInProgress {
+            return Err(refusal.into());
+        }
+    }
     anyhow::ensure!(
         probe.acp_establishment == instance.acp_establishment,
         crate::acp::establishment::EstablishmentRefusal::Superseded
     );
-    let explicit = matches!(restart_origin, RestartOrigin::Explicit);
     let launched = crate::session::conversation_carry::launched_account(&probe).is_some();
     let account_swap = keeps_account(
         &probe,

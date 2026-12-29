@@ -97,21 +97,25 @@ pub(in crate::server::api) async fn rate_limit_resume_probe(
 /// The memory check runs before the handler's awaits, during which a peer such as
 /// `aoe session archive` or `aoe rm --purge` can shelve or remove the stored row, so
 /// recheck it right before spawning.
+async fn load_startable_row(
+    state: &AppState,
+    instance: &crate::session::Instance,
+) -> Result<crate::session::Instance, Response> {
+    let stored =
+        crate::server::api::load_persisted_instance(state, &instance.source_profile, &instance.id)
+            .await?
+            .ok_or_else(session_not_found)?;
+    stored
+        .ensure_startable()
+        .map_err(crate::server::api::start_blocked_response)?;
+    Ok(stored)
+}
+
 async fn refuse_if_stored_row_shelved(
     state: &AppState,
     instance: &crate::session::Instance,
 ) -> Option<Response> {
-    match crate::server::api::load_persisted_instance(state, &instance.source_profile, &instance.id)
-        .await
-    {
-        // A purge removes the row while the cache may still hold it.
-        Ok(None) => Some(session_not_found()),
-        Ok(Some(stored)) => stored
-            .ensure_startable()
-            .err()
-            .map(crate::server::api::start_blocked_response),
-        Err(resp) => Some(resp),
-    }
+    load_startable_row(state, instance).await.err()
 }
 
 pub async fn spawn_acp(
@@ -638,8 +642,43 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         )
             .into_response();
     }
-    if let Some(resp) = refuse_if_stored_row_shelved(&state, &preflight_instance).await {
-        return resp;
+    let stored = match load_startable_row(&state, &preflight_instance).await {
+        Ok(stored) => stored,
+        Err(response) => return response,
+    };
+    if req.recovery.is_none() {
+        use crate::acp::establishment::EstablishmentRefusal;
+
+        if stored.created_at != preflight_instance.created_at
+            || stored.lifecycle_generation != preflight_instance.lifecycle_generation
+        {
+            return restart_retirement_error(
+                "restart preflight",
+                &crate::session::LifecycleReservationError::Superseded.into(),
+            );
+        }
+        // The runner records dispatch on disk before the daemon cache sees it.
+        let refusal = state
+            .session_service
+            .explain_acp_restart_refusal(&stored, EstablishmentRefusal::Unresolved);
+        if refusal == EstablishmentRefusal::FirstStartInProgress {
+            return crate::server::api::api_error(
+                StatusCode::CONFLICT,
+                "restart_recovery_refused",
+                refusal.to_string(),
+            );
+        }
+        if stored.prepared_acp_retry().is_none() {
+            if let Err(refusal) = stored.require_resolved_acp_selection() {
+                return supervisor_error_response("restart refused", &refusal.into());
+            }
+        }
+        if stored.acp_establishment != preflight_instance.acp_establishment {
+            return restart_retirement_error(
+                "restart preflight",
+                &crate::session::LifecycleReservationError::Superseded.into(),
+            );
+        }
     }
     let preflight_explicit = req
         .agent
@@ -666,14 +705,6 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             Err(response) => return response,
         }
     } else {
-        if preflight_instance.prepared_acp_retry().is_none() {
-            if let Err(refusal) = preflight_instance.require_resolved_acp_selection() {
-                let refusal = state
-                    .session_service
-                    .explain_acp_restart_refusal(&preflight_instance, refusal);
-                return supervisor_error_response("restart refused", &refusal.into());
-            }
-        }
         None
     };
 
