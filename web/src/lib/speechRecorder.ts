@@ -5,6 +5,7 @@ import { transcribeSpeech, type SpeechText } from "./api";
 import workletUrl from "./speechWorklet.js?url&no-inline";
 import { holdSounds } from "./soundPlayer";
 import { holdScreenWakeLock } from "./wakeLock";
+import { type AppSound, phoneApp } from "./phoneApp";
 
 /** What Speech servers take. */
 const RATE = 16_000;
@@ -152,6 +153,21 @@ let inUse = false;
 /** Whether something in this dashboard records: one microphone serves one text field at a time. */
 export const microphoneInUse = () => inUse;
 
+/** Reads the app's recording until it is over, and cuts it into blocks as the worklet does. */
+async function readBlocks(sound: AppSound, onBlock: (block: Float32Array<ArrayBuffer>) => void): Promise<void> {
+  let block = new Float32Array(BLOCK);
+  let filled = 0;
+  for (let piece = await sound.read(); piece; piece = await sound.read()) {
+    for (const sample of piece) {
+      block[filled++] = sample;
+      if (filled < BLOCK) continue;
+      onBlock(block);
+      block = new Float32Array(BLOCK);
+      filled = 0;
+    }
+  }
+}
+
 /**
  * Opens the microphone, and resolves once sound comes from it. Rejects with a message for the user; with `NoSound`,
  * trying again can help.
@@ -170,18 +186,23 @@ export async function startRecorder(
   },
   { onDraft, onSilent, onEnded }: RecorderEvents,
 ): Promise<Recorder> {
-  if (!navigator.mediaDevices) throw new Error("The microphone needs https. Open aoe over its https address.");
+  const openMicrophone = phoneApp()?.openMicrophone;
+  if (!openMicrophone && !navigator.mediaDevices)
+    throw new Error("The microphone needs https. Open aoe over its https address.");
   if (inUse) throw new Error("Another recording is still running.");
   inUse = true;
   holdSounds(true);
   let asked: Promise<SpeechPolicy | null> | null = policy();
   let stream: MediaStream | undefined;
   let context: AudioContext | undefined;
+  let fromApp: AppSound | undefined;
   let closed = false;
   const close = () => {
     stream?.getTracks().forEach((track) => track.stop());
     context?.close().catch(() => {});
+    fromApp?.close();
     context = undefined;
+    fromApp = undefined;
     if (closed) return;
     closed = true;
     inUse = false;
@@ -192,6 +213,29 @@ export async function startRecorder(
   };
   /** What came before the recording began. */
   const early: Float32Array<ArrayBuffer>[] = [];
+  let onBlock: (block: Float32Array<ArrayBuffer>) => void = (block) => early.push(block);
+  let onOver = () => {};
+  /** Resolves with the first block. */
+  const firstBlock = () =>
+    new Promise<void>((come, over) => {
+      onBlock = (block) => come(void early.push(block));
+      onOver = () => over(new NoSound());
+    });
+  const openAppSound = async (open: () => Promise<AppSound>) => {
+    const given = open().then((sound) => {
+      fromApp = sound;
+      if (closed) close();
+      return sound;
+    });
+    const sound = await inTime(given, ASK_MS);
+    stillWanted();
+    const first = firstBlock();
+    readBlocks(sound, (block) => onBlock(block))
+      .catch(() => {})
+      .then(() => onOver());
+    await inTime(first, SOUND_MS);
+    return sound.rate;
+  };
   const openSound = async () => {
     const given = navigator.mediaDevices
       .getUserMedia({
@@ -210,25 +254,26 @@ export async function startRecorder(
     await inTime(sound.audioWorklet.addModule(workletUrl), SOUND_MS);
     stillWanted();
     const node = new AudioWorkletNode(sound, "aoe-speech");
-    const first = new Promise<void>((come) => {
-      node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => come(void early.push(data));
-    });
+    const first = firstBlock();
+    node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => onBlock(data);
     // It puts out silence; only a connected node runs in every browser.
     sound.createMediaStreamSource(stream!).connect(node).connect(sound.destination);
     await inTime(first, SOUND_MS);
-    stillWanted();
-    // Nobody sees that it records.
-    if (document.hidden) throw new NoSound();
-    return { node, rate: sound.sampleRate };
+    return sound.sampleRate;
   };
   signal.addEventListener("abort", close);
   let slow = false;
   const slowly = setTimeout(() => !closed && onSilent?.((slow = true)), SLOW_MS);
-  let opened: Awaited<ReturnType<typeof openSound>>;
+  let rate: number;
   try {
-    opened = await openSound();
+    rate = await (openMicrophone ? openAppSound(openMicrophone) : openSound());
+    stillWanted();
+    // Nobody sees that it records.
+    if (document.hidden) throw new NoSound();
   } catch (e) {
     close();
+    if (openMicrophone && !(e instanceof NoSound))
+      throw new Error((e as Error).message || "The microphone did not open.", { cause: e });
     if (e instanceof NoSound) throw e;
     throw new Error(REFUSED[(e as Error).name] ?? "The microphone did not open.", { cause: e });
   } finally {
@@ -237,7 +282,6 @@ export async function startRecorder(
   }
   if (slow) onSilent?.(false);
 
-  const { node, rate } = opened;
   const perSecond = rate / BLOCK;
   const blocks: Float32Array<ArrayBuffer>[] = [];
   const levels: number[] = [];
@@ -338,8 +382,9 @@ export async function startRecorder(
     if (silent !== (!cutter.heard && blocks.length >= SILENT_S * perSecond)) onSilent?.((silent = !silent));
     if (blocks.length >= LONGEST_S * perSecond) finish();
   };
-  for (const track of stream!.getAudioTracks()) track.onended = finish;
-  node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => take(data);
+  onOver = finish;
+  for (const track of stream?.getAudioTracks() ?? []) track.onended = finish;
+  onBlock = take;
   early.forEach(take);
 
   return {

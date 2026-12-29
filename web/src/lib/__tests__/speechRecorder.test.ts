@@ -204,6 +204,8 @@ function fakeMicrophone() {
   const answers: PromiseWithResolvers<SpeechText>[] = [];
   /** How many blocks each request holds. */
   const sizes: number[] = [];
+  /** The first sample of each block that was encoded. */
+  const samples: number[] = [];
   const media = { getTracks: () => [], getAudioTracks: () => [] };
   vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: async () => media } });
   vi.stubGlobal("document", { addEventListener: () => {}, removeEventListener: () => {} });
@@ -230,9 +232,9 @@ function fakeMicrophone() {
   vi.stubGlobal(
     "OfflineAudioContext",
     class {
-      createBuffer = (_: number, samples: number) => {
-        sizes.push(samples / 2048);
-        return { copyToChannel: () => {} };
+      createBuffer = (_: number, length: number) => {
+        sizes.push(length / 2048);
+        return { copyToChannel: (block: Float32Array) => samples.push(block[0]!) };
       };
       createBufferSource = () => ({ connect: () => {}, start: () => {} });
       startRendering = () => encoded.then(() => ({ getChannelData: () => new Float32Array(1) }));
@@ -242,6 +244,7 @@ function fakeMicrophone() {
   return {
     answers,
     sizes,
+    samples,
     /** Holds the encoding of every piece until `done`. */
     hold: (done: Promise<void>) => (encoded = done),
     open: (policy = async (): Promise<SpeechPolicy | null> => CLOUD, onEnded = () => {}) =>
@@ -280,6 +283,87 @@ it("refuses a second recording until the first ends, and starts no request after
   mic.answers[0]!.resolve(FAILED);
   await final;
   expect(transcribeSpeech).toHaveBeenCalledTimes(2);
+});
+
+describe("where a page has no microphone and the phone app records", () => {
+  /** `say` hands over what the app recorded, null when it ended the recording by itself. */
+  function app() {
+    const mic = fakeMicrophone();
+    const pieces: (Float32Array | null)[] = [];
+    let next = () => {};
+    const close = vi.fn();
+    const read = async () => {
+      if (pieces.length === 0) await new Promise<void>((resolve) => (next = resolve));
+      return pieces.shift()!;
+    };
+    const openMicrophone = vi.fn(async () => ({ rate: 16_000, read, close }));
+    vi.stubGlobal("navigator", { userAgent: "AoEApp/1" });
+    vi.stubGlobal("window", { aoeApp: { openMicrophone } });
+    const say = (piece: Float32Array | null) => {
+      pieces.push(piece);
+      next();
+    };
+    return { ...mic, close, openMicrophone, say };
+  }
+
+  it("takes its sound in pieces of any length, and ends with it", async () => {
+    const { answers, sizes, samples, open, say, close } = app();
+    const onEnded = vi.fn();
+    const opening = open(undefined, onEnded);
+    // Each block with its own loudness.
+    const spoken = Float32Array.from({ length: 8 * 2048 }, (_, i) => (Math.floor(i / 2048) + 1) / 16);
+    say(spoken.slice(0, 1000));
+    say(spoken.slice(1000, 2600));
+    const recorder = await opening;
+    say(spoken.slice(2600));
+    await settle();
+    expect(recorder.levels).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map((n) => n / 16));
+    expect(onEnded).not.toHaveBeenCalled();
+    say(null);
+    await settle();
+    expect(onEnded).toHaveBeenCalledOnce();
+    const final = recorder.stop()!();
+    expect(close).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    expect([sizes, samples]).toEqual([[8], recorder.levels]);
+    answers[0]!.resolve({ ok: true, text: "run clippy" });
+    expect(await final).toEqual({ ok: true, text: "run clippy" });
+  });
+
+  it("says why the app gives none, and lets go of what it had", async () => {
+    const { open, say, close, openMicrophone } = app();
+    openMicrophone.mockRejectedValueOnce(new Error("Allow the microphone in System Settings."));
+    await expect(open()).rejects.toThrow("Allow the microphone in System Settings.");
+    const none = open();
+    say(null);
+    await expect(none).rejects.toBeInstanceOf(NoSound);
+    expect(close).toHaveBeenCalledOnce();
+    expect(microphoneInUse()).toBe(false);
+  });
+
+  it.each([
+    ["a cancel", 1000],
+    ["the limit", 30_000],
+  ])("is allowed only after %s: closes the microphone at once", async (_, ms) => {
+    vi.useFakeTimers();
+    const { close, openMicrophone } = app();
+    const allowed = Promise.withResolvers<Awaited<ReturnType<typeof openMicrophone>>>();
+    openMicrophone.mockReturnValueOnce(allowed.promise);
+    const abort = new AbortController();
+    const refused = expect(
+      startRecorder(
+        { hints: [], policy: async () => CLOUD, signal: abort.signal },
+        { onDraft: () => {}, onEnded: () => {} },
+      ),
+    ).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(ms);
+    abort.abort();
+    expect(close).not.toHaveBeenCalled();
+    allowed.resolve({ rate: 16_000, read: async () => null, close });
+    await refused;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(close).toHaveBeenCalledOnce();
+  });
 });
 
 it("lets go of the microphone when the sound can't be read, so the next recording starts", async () => {
