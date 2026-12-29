@@ -558,7 +558,10 @@ request ID, with a result such as `{"stdout":"up to date\n","stderr":"","exit_co
 The streams may total up to 64 KiB of UTF-8 bytes; the exit code must be 0 to 124.
 The Daemon waits up to 30 seconds, including queueing. The CLI writes each stream
 unchanged and exits with the returned code. CLI, API and transport failures exit
-125; Ctrl-C exits 130. A timeout or disconnect may leave the outcome unknown.
+125 for `aoe plugin run` and for recognized aliases. Ctrl-C exits 130. If the CLI
+cannot check whether an unknown verb is an alias, it keeps the core diagnostic
+and exit code 2. Explicit plugin listing and help report catalog failures
+directly and exit 125. A timeout or disconnect may leave the outcome unknown.
 AoE does not retry or stop the shared worker.
 
 Treat argv as untrusted. Return only output suitable for an authenticated Client.
