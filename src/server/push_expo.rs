@@ -3,16 +3,18 @@
 //! Unused until the app asks for them: only its `expo:` address leads here. The notification itself
 //! is encrypted for the phone. Expo and Apple see that address, the neutral text, how long to keep
 //! the message, the ids that let them recognise messages of the same server or about the same thing,
-//! and each message's size and time. Expo also sees the daemon's internet address.
+//! and each message's size and time. They can tell a message that shows nothing apart. Expo also sees the daemon's internet address.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::push::{device_id, PushState, Subscription};
+use super::needs_you::{self, NeedsYou};
+use super::push::{deliver_all, device_id, PushState, Subscription};
 use super::push_send::{b64url, encrypt_aes128gcm, SendOutcome};
 
 /// The phone app's name.
@@ -44,8 +46,27 @@ const RECEIPT_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 /// Most receipts Expo gives in one request.
 const MAX_TICKETS: usize = 1_000;
 
+/// The tag of a message that shows nothing and only brings the number for the app's icon. One
+/// tag, so that the newest replaces the ones a phone has not fetched yet.
+const NUMBER_TAG: &str = "aoe-needs-you";
+
+/// How long the number has to differ before such a message goes out. What changes together goes
+/// together, and a notification that brings the number makes it unnecessary.
+const NUMBER_WAITS: Duration = Duration::from_secs(60);
+
+/// Apple may drop them when a phone gets more than two or three an hour.
+const NUMBERS_APART: Duration = Duration::from_secs(20 * 60);
+
+const NUMBER_TTL_SECS: u32 = 24 * 60 * 60;
+
 pub struct Expo {
     service: String,
+    /// Where the number comes from. Unset until the Daemon runs.
+    state: OnceLock<Weak<super::AppState>>,
+    /// In memory only, like `started`: a restart counts as a silent message, so that restarts
+    /// can't add up to too many.
+    numbers: Mutex<HashMap<String, SentNumber>>,
+    started: Instant,
     /// In memory only: after a restart the next message brings a new one.
     tickets: Mutex<Vec<Ticket>>,
     /// Cancelled when aoe stops.
@@ -62,10 +83,24 @@ struct Ticket {
     ask: Instant,
 }
 
+/// What a phone knows about the number.
+#[derive(Default)]
+struct SentNumber {
+    /// The last one it got, and the subscription's generation then: with new keys the app may
+    /// have been installed again.
+    last: Option<(u64, NeedsYou)>,
+    /// Since when the number is another one.
+    differs: Option<Instant>,
+    silent: Option<Instant>,
+}
+
 impl Default for Expo {
     fn default() -> Self {
         Self {
             service: SERVICE.to_string(),
+            state: Default::default(),
+            numbers: Default::default(),
+            started: Instant::now(),
             tickets: Default::default(),
             shutdown: Default::default(),
         }
@@ -88,6 +123,40 @@ impl Expo {
                 ask: sent + RECEIPT_AFTER,
             });
         }
+    }
+
+    fn sent_number(&self, phone: &Subscription, number: NeedsYou) {
+        let mut numbers = self.numbers.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = numbers.entry(phone.endpoint.clone()).or_default();
+        let newer = |(generation, last): (u64, NeedsYou)| {
+            (generation, last.at) > (phone.generation, number.at)
+        };
+        if !sent.last.is_some_and(newer) {
+            sent.last = Some((phone.generation, number));
+            sent.differs = None;
+        }
+    }
+
+    /// Whether `phone` should get a silent message with `number` now. Yes counts as sent.
+    fn number_is_due(&self, phone: &Subscription, number: NeedsYou, now: Instant) -> bool {
+        let mut numbers = self.numbers.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = numbers.entry(phone.endpoint.clone()).or_default();
+        // By its time: since the same count was sent, the open page may have told the app another.
+        let known = |(generation, last): (u64, NeedsYou)| {
+            generation == phone.generation && last.at == number.at
+        };
+        if sent.last.is_some_and(known) {
+            sent.differs = None;
+            return false;
+        }
+        let differs = *sent.differs.get_or_insert(now);
+        let before = sent.silent.unwrap_or(self.started);
+        if now.duration_since(differs) < NUMBER_WAITS || now.duration_since(before) < NUMBERS_APART
+        {
+            return false;
+        }
+        sent.silent = Some(now);
+        true
     }
 
     /// Wait until a message may be tried again. False when aoe stops, which leaves no time for it.
@@ -147,6 +216,61 @@ pub(super) fn spawn_receipts(state: Arc<super::AppState>) {
             }
         }
     });
+}
+
+/// Whether the app said that it takes silent messages, and so knows the number.
+fn takes_number(phone: &Subscription) -> bool {
+    phone.silent == Some(true) && token(&phone.endpoint).is_some()
+}
+
+/// Tell the phones when the number changed and no notification brought it.
+pub(super) fn spawn_numbers(state: &Arc<super::AppState>) {
+    let Some(push) = state.push.clone() else {
+        return;
+    };
+    let _ = push.expo.state.set(Arc::downgrade(state));
+    let work = state.runtime.work.clone();
+    let state = state.clone();
+    work.spawn("server.push_numbers", async move {
+        let client = match super::push_send::build_client() {
+            Ok(client) => client,
+            Err(e) => {
+                tracing::error!(target: "push", error = %e, "push: numbers have no reqwest client");
+                return;
+            }
+        };
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = state.shutdown.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            send_numbers(&state, &push, &client, Instant::now()).await;
+        }
+    });
+}
+
+async fn send_numbers(
+    state: &Arc<super::AppState>,
+    push: &PushState,
+    client: &reqwest::Client,
+    now: Instant,
+) {
+    let mut phones = push.store.snapshot().await;
+    phones.retain(takes_number);
+    if phones.is_empty() {
+        return;
+    }
+    let Some(number) = needs_you::current(state).await else {
+        return;
+    };
+    phones.retain(|phone| push.expo.number_is_due(phone, number, now));
+    let payload = json!({"tag": NUMBER_TAG, "badge": number.count, "badgeAt": number.at});
+    let messages = phones.into_iter().map(|p| (p, payload.clone())).collect();
+    let logins = &state.login_manager;
+    deliver_all(push, logins, client, messages, NUMBER_TTL_SECS, false).await;
 }
 
 async fn fetch_receipts(expo: &Expo, client: &reqwest::Client, due: &[Ticket]) -> Result<Value> {
@@ -221,18 +345,19 @@ pub fn token(endpoint: &str) -> Option<&str> {
     valid.then_some(token)
 }
 
-/// What the phone decrypts: the payload, without its buttons when it is too big with them.
-/// `None` when it is too big either way.
-fn content(mut payload: Value) -> Result<Option<Vec<u8>>> {
-    let whole = serde_json::to_vec(&payload)?;
-    if whole.len() <= MAX_CONTENT_BYTES {
-        return Ok(Some(whole));
+/// What the phone decrypts: the payload, which loses the number and then its buttons when it is
+/// too big with them. `None` when it is too big either way.
+fn content(payload: &mut Value) -> Result<Option<Vec<u8>>> {
+    for extra in [&[][..], &["badge", "badgeAt"], &["actions"]] {
+        if let Some(fields) = payload.as_object_mut() {
+            fields.retain(|name, _| !extra.contains(&name.as_str()));
+        }
+        let content = serde_json::to_vec(payload)?;
+        if content.len() <= MAX_CONTENT_BYTES {
+            return Ok(Some(content));
+        }
     }
-    if let Some(fields) = payload.as_object_mut() {
-        fields.remove("actions");
-    }
-    let bare = serde_json::to_vec(&payload)?;
-    Ok((bare.len() <= MAX_CONTENT_BYTES).then_some(bare))
+    Ok(None)
 }
 
 /// `token` is the one in the subscription's address.
@@ -241,7 +366,7 @@ pub(super) async fn send(
     expo: &Expo,
     subscription: &Subscription,
     token: &str,
-    payload: Value,
+    mut payload: Value,
     ttl_secs: u32,
 ) -> Result<SendOutcome> {
     // A phone has one token for all its computers, but a key pair for each. The key's name tells
@@ -249,16 +374,22 @@ pub(super) async fn send(
     let key = &subscription.p256dh;
     let tag = payload["tag"].as_str().unwrap_or_default();
     let collapse_id = device_id(&format!("{key}\n{tag}"));
-    let Some(content) = content(payload)? else {
+    let silent = tag == NUMBER_TAG;
+    if !silent && takes_number(subscription) {
+        let state = expo.state.get().and_then(Weak::upgrade);
+        if let Some(state) = state {
+            if let Some(number) = needs_you::current(&state).await {
+                payload["badge"] = json!(number.count);
+                payload["badgeAt"] = json!(number.at);
+            }
+        }
+    }
+    let Some(content) = content(&mut payload)? else {
         tracing::warn!(target: "push", "push: content too big for the phone app");
         return Ok(SendOutcome::TooLarge);
     };
-    let message = json!({
+    let mut message = json!({
         "to": token,
-        "title": APP_NAME,
-        "body": "You have a new notification",
-        "sound": "default",
-        "mutableContent": true,
         "ttl": ttl_secs,
         "collapseId": collapse_id,
         "data": {
@@ -266,6 +397,15 @@ pub(super) async fn send(
             "message": b64url(&encrypt_aes128gcm(subscription, &content)?),
         },
     });
+    if silent {
+        message["contentAvailable"] = json!(true);
+        message["priority"] = json!("normal");
+    } else {
+        message["title"] = json!(APP_NAME);
+        message["body"] = json!("You have a new notification");
+        message["sound"] = json!("default");
+        message["mutableContent"] = json!(true);
+    }
     let response = client
         .post(format!("{}/send", expo.service))
         .json(&message)
@@ -276,6 +416,9 @@ pub(super) async fn send(
     let outcome = classify(status, &reply);
     if outcome == SendOutcome::Delivered {
         expo.keep_ticket(&reply, subscription);
+        if let (Some(count), Some(at)) = (payload["badge"].as_u64(), payload["badgeAt"].as_i64()) {
+            expo.sent_number(subscription, NeedsYou { count, at });
+        }
     } else {
         // Expo repeats the phone's token in its messages, so only the code is logged.
         tracing::warn!(target: "push",
@@ -329,9 +472,7 @@ fn error_code(ticket: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::super::login::LoginManager;
-    use super::super::push::{
-        base64_url_decode, deliver, deliver_all, deliver_while, login_binding, PushState,
-    };
+    use super::super::push::{base64_url_decode, deliver, deliver_while, login_binding, PushState};
     use super::*;
     use axum::{extract::State, http::StatusCode, http::Uri, Json};
     use tokio::sync::{mpsc, oneshot};
@@ -401,6 +542,7 @@ mod tests {
             login: Some(login_binding(&login)),
             registration: "reg-1".into(),
             client: None,
+            silent: None,
         };
         push.store.upsert(phone).await.unwrap();
         (dir, push, logins, login, expo)
@@ -475,7 +617,7 @@ mod tests {
     fn content_too_big_with_its_buttons_goes_without_them() {
         let payload = |body: usize, token: usize| json!({"body": "b".repeat(body), "actions": [{"token": "t".repeat(token)}]});
         let sent = |payload| {
-            content(payload)
+            content(&mut { payload })
                 .unwrap()
                 .map(|c| String::from_utf8(c).unwrap())
         };
@@ -483,6 +625,76 @@ mod tests {
         let bare = sent(payload(100, MAX_CONTENT_BYTES)).unwrap();
         assert!(bare.contains("bbb") && !bare.contains("actions"));
         assert_eq!(sent(payload(MAX_CONTENT_BYTES, 100)), None);
+
+        let mut numbered = payload(100, MAX_CONTENT_BYTES - 140);
+        numbered["badge"] = json!(3);
+        numbered["badgeAt"] = json!(1_767_000_000_000_i64);
+        let kept = sent(numbered).unwrap();
+        assert!(kept.contains("actions") && !kept.contains("badge"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_phone_that_takes_silent_messages_learns_the_number_but_not_too_often() {
+        use crate::session::{Instance, Status};
+        for takes in [true, false] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let (_dir, push, logins, _login, mut expo) = signed_in_phone().await;
+            let mut phone = push.store.get(PHONE).await.unwrap();
+            phone.silent = Some(takes);
+            push.store.upsert(phone).await.unwrap();
+            let phone = push.store.get(PHONE).await.unwrap();
+            let mut waits = Instance::new("s", "/tmp");
+            waits.status = Status::Waiting;
+            let push = Arc::new(push);
+            let configure = |state: &mut crate::server::AppState| {
+                state.push = Some(push.clone());
+                state.login_manager = Arc::new(logins);
+            };
+            let state = crate::server::test_support::build_test_app_state_configured(
+                vec![waits],
+                configure,
+            );
+            push.expo.state.set(Arc::downgrade(&state)).unwrap();
+            let client = super::super::push_send::build_client().unwrap();
+            let ok = || json!({"data": {"status": "ok", "id": "ticket"}});
+
+            let payload = json!({"title": "Waiting", "tag": "session-s"});
+            let (_, (_, message)) = tokio::join!(
+                deliver(&push, &state.login_manager, &client, &phone, &payload, 60),
+                expo.answer(200, ok())
+            );
+            let badge = open(&message["data"]["message"])["badge"].clone();
+            assert_eq!(badge, if takes { json!(1) } else { Value::Null });
+
+            // Each step is a status, minutes since the start, and the number that goes out.
+            for (status, minute, sent) in [
+                (Status::Waiting, 30, None), // the notification brought it
+                (Status::Running, 31, None),
+                (Status::Running, 32, Some(0)),
+                (Status::Waiting, 33, None),
+                (Status::Waiting, 51, None),
+                (Status::Waiting, 52, Some(1)),
+                (Status::Waiting, 90, None),
+                // Back to the number sent last: the page may have told the app the 0.
+                (Status::Running, 91, None),
+                (Status::Waiting, 92, Some(1)),
+            ] {
+                state.instances.write().await[0].status = status;
+                state.runtime.publish(&state).await.unwrap();
+                let now = push.expo.started + Duration::from_secs(minute * 60);
+                let round = send_numbers(&state, &push, &client, now);
+                let Some(sent) = sent.filter(|_| takes) else {
+                    round.await;
+                    assert!(expo.0.try_recv().is_err(), "sent at {minute}");
+                    continue;
+                };
+                let (_, (_, message)) = tokio::join!(round, expo.answer(200, ok()));
+                assert_eq!(message["contentAvailable"], true);
+                assert!(message.get("title").is_none(), "{message}");
+                assert_eq!(open(&message["data"]["message"])["badge"], sent);
+            }
+        }
     }
 
     #[test]

@@ -371,11 +371,17 @@ impl TerminalPage {
 impl UiSnapshot {
     /// The count a page's pushed state carries under its reserved `aoe` key, 0 without one.
     pub fn page_count(&self, page: &TerminalPage) -> u64 {
+        self.page_state(&page.plugin_id, &page.id)
+            .and_then(|state| state.get("aoe")?.get("count")?.as_u64())
+            .unwrap_or(0)
+    }
+
+    /// The state a page's worker pushed.
+    pub fn page_state(&self, plugin_id: &str, page_id: &str) -> Option<&Value> {
         self.entries
             .iter()
-            .find(|e| e.slot == UiSlot::Page && e.plugin_id == page.plugin_id && e.id == page.id)
-            .and_then(|e| e.payload.get("aoe")?.get("count")?.as_u64())
-            .unwrap_or(0)
+            .find(|e| e.slot == UiSlot::Page && e.plugin_id == plugin_id && e.id == page_id)
+            .map(|e| &e.payload)
     }
 }
 

@@ -349,6 +349,7 @@ pub struct AppState {
     pub status_tx: broadcast::Sender<StatusChange>,
     /// Publishes committed and disk-observed session lifecycle changes.
     pub lifecycle: Arc<super::lifecycle_feed::LifecycleFeed>,
+    pub(crate) needs_you: tokio::sync::Mutex<super::needs_you::Tracker>,
     /// Web Push state; absent when web notifications are disabled.
     pub push: Option<Arc<PushState>>,
     /// Orders login sign-out against subscription registration, so a refresh authenticated

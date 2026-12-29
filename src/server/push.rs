@@ -349,6 +349,10 @@ pub struct Subscription {
     /// `None` on subscriptions stored before device tracking.
     #[serde(default)]
     pub client: Option<[u8; 32]>,
+    /// Whether the phone app takes messages that show nothing, as it said when it subscribed.
+    /// `None` for a browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent: Option<bool>,
 }
 
 impl Subscription {
@@ -775,9 +779,11 @@ impl SubscriptionStore {
                     && existing.auth == sub.auth
                     && !existing.registration.is_empty()
                 {
-                    // Sends queued for the unchanged row stay valid.
                     sub.registration = existing.registration.clone();
-                    sub.generation = existing.generation;
+                    // Sends queued for the unchanged row stay valid.
+                    if existing.silent == sub.silent {
+                        sub.generation = existing.generation;
+                    }
                 }
             }
             guard.insert(sub.endpoint.clone(), sub);
@@ -885,6 +891,7 @@ impl SubscriptionStore {
                 created_at: retired.at,
                 registration: String::new(),
                 client: None,
+                silent: None,
                 ..sub
             },
             retired: Some(retired),
@@ -992,12 +999,25 @@ struct Shown {
     cleared: Option<i64>,
     /// When the last clear came. Only some kinds count their `seq` in milliseconds.
     cleared_at: i64,
+    /// When a device was last added.
+    noted_at: i64,
 }
 
 impl Shown {
     fn add(&mut self, endpoint: &str, seq: i64) {
+        self.noted_at = Timestamp::now().as_millis();
         let latest = self.devices.entry(endpoint.to_string()).or_insert(seq);
         *latest = seq.max(*latest);
+    }
+
+    /// Whether the tag is still needed at `now`. Browsers stay for a later clear. The phone app
+    /// gets none, so it goes once no older message can still wait for a try.
+    fn keep(&mut self, now: i64) -> bool {
+        if self.noted_at <= now - i64::from(PUSH_TTL_SECS) * 1000 {
+            self.devices
+                .retain(|endpoint, _| super::push_expo::token(endpoint).is_none());
+        }
+        !self.devices.is_empty() || self.cleared_at > now - CLEAR_REMEMBERED_MS
     }
 }
 
@@ -1242,8 +1262,7 @@ impl PushState {
     pub(super) fn take_shown(&self, tag: &str, seq: i64) -> HashMap<String, i64> {
         let now = Timestamp::now().as_millis();
         let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
-        shown
-            .retain(|_, tag| !tag.devices.is_empty() || tag.cleared_at > now - CLEAR_REMEMBERED_MS);
+        shown.retain(|_, tag| tag.keep(now));
         let tag = shown.entry(tag.to_string()).or_default();
         tag.cleared = tag.cleared.max(Some(seq));
         tag.cleared_at = now;
@@ -2351,7 +2370,7 @@ pub fn is_apple_endpoint(endpoint: &str) -> bool {
 }
 
 /// Whether a push that the service worker handles without showing anything may go to
-/// this subscription. Everything sent through Expo shows at least its neutral text.
+/// this subscription. Never to the phone app, which gets only its number that way (`push_expo`).
 pub fn accepts_silent_push(sub: &Subscription) -> bool {
     super::push_expo::token(&sub.endpoint).is_none() && !is_apple_endpoint(&sub.endpoint)
 }
@@ -2477,6 +2496,9 @@ use super::AppState;
 pub struct SubscribeBody {
     pub endpoint: String,
     pub keys: SubscribeKeys,
+    /// [`Subscription::silent`]. Browsers do not send it.
+    #[serde(default)]
+    pub silent: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2600,6 +2622,8 @@ async fn subscription_status(
         // Another key than the device's own means that it can't read its messages.
         "p256dh": sub.as_ref().filter(|_| owned).map(|s| &s.p256dh),
         "session_bound": session_bound,
+        // After an update the phone app can answer otherwise; the dashboard then registers it again.
+        "silent": sub.as_ref().and_then(|s| s.silent),
         "owned": owned,
         "last_success_at": delivery.last_success_at,
         "last_failure_at": delivery.last_failure_at,
@@ -2622,7 +2646,7 @@ pub async fn get_vapid_public_key(
 /// POST /api/push/subscribe
 /// Stores a browser subscription, binding it to the requesting token's
 /// hash. Idempotent: re-subscribing the same endpoint updates the stored
-/// keys/user-agent. A changed owner, login or key bumps the generation
+/// keys/user-agent. A changed owner, login, key or `silent` bumps the generation
 /// counter, so a send or a 410 for the old row does not reach the new one.
 /// An address that its push service gave up is refused with 410 until the device made new keys.
 pub async fn subscribe(
@@ -2694,6 +2718,7 @@ pub async fn subscribe(
         login: login_session.as_deref().map(login_binding),
         registration: new_registration_id(),
         client: Some(client),
+        silent: body.silent,
     };
     let stored = push
         .store
@@ -3162,6 +3187,7 @@ mod tests {
             login: login.map(login_binding),
             registration: TEST_REGISTRATION.into(),
             client: None,
+            silent: None,
         }
     }
 
@@ -3337,6 +3363,7 @@ mod tests {
                     p256dh: "pk".into(),
                     auth: "auth".into(),
                 },
+                silent: None,
             })),
         )
         .await;
@@ -3380,6 +3407,7 @@ mod tests {
                     p256dh: "pk".into(),
                     auth: "auth".into(),
                 },
+                silent: None,
             })),
         )
         .await;
@@ -3840,11 +3868,11 @@ mod tests {
         let live = gated
             .create_session(&[0xAB; 32], "203.0.113.7", "agent")
             .await;
-        push.store
-            .upsert(subscription("https://p/a", Some(&live)))
-            .await
-            .unwrap();
+        let mut row = subscription("https://p/a", Some(&live));
+        row.silent = Some(true);
+        push.store.upsert(row).await.unwrap();
         let status = subscription_status(&push, "https://p/a", None, Some("other"), &gated).await;
+        assert_eq!(status["silent"], true);
         assert_eq!(status["session_bound"], false);
         let status = subscription_status(&push, "https://p/a", None, Some(&live), &gated).await;
         assert_eq!(status["session_bound"], true);
@@ -4115,6 +4143,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         store.upsert(sub.clone()).await.unwrap();
         store.upsert(sub.clone()).await.unwrap();
@@ -4265,6 +4294,7 @@ mod tests {
                 login: None,
                 registration: String::new(),
                 client: None,
+                silent: None,
             })
             .await
             .unwrap();
@@ -4334,6 +4364,7 @@ mod tests {
             login: None,
             registration: "reg-1".into(),
             client,
+            silent: None,
         };
         let all = || {
             vec![
@@ -4405,6 +4436,7 @@ mod tests {
                 login: None,
                 registration: String::new(),
                 client: None,
+                silent: None,
             };
             assert_eq!(accepts_silent_push(&sub), silent_ok, "{endpoint}");
         }
@@ -4453,6 +4485,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         for endpoint in ["https://p/unsub", "https://p/dead"] {
             store.upsert(sub(endpoint)).await.unwrap();
@@ -4498,6 +4531,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         store.upsert(sub).await.unwrap();
 
@@ -4532,6 +4566,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         assert_eq!(
             build_push_url(&sub, "/session/abc").as_deref(),
@@ -4553,6 +4588,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         assert_eq!(
             build_push_url(&sub, "/").as_deref(),
@@ -4574,6 +4610,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
         assert_eq!(build_push_url(&sub, "/session/abc"), None);
     }
@@ -4893,6 +4930,27 @@ mod tests {
     }
 
     #[test]
+    fn a_day_later_only_browsers_are_kept_for_a_clear() {
+        let (_dir, push) = push_state();
+        let phone = "expo:ExponentPushToken[example]";
+        let message = |tag: &str| serde_json::json!({ "tag": tag, "seq": 7 });
+        assert!(push.note_shown("both", 7, &[subscription("https://p/a", None)]));
+        assert!(push.note_for_app(phone, &message("both")));
+        assert!(push.note_for_app(phone, &message("phone")));
+        for tag in push.shown.lock().unwrap().values_mut() {
+            tag.noted_at -= i64::from(PUSH_TTL_SECS) * 1000;
+        }
+
+        assert!(push.note_for_app(phone, &message("new")));
+        assert!(push.take_shown("other", 7).is_empty());
+        let shown = push.shown.lock().unwrap();
+        assert!(!shown.contains_key("phone"));
+        assert!(shown["new"].devices.contains_key(phone));
+        let browser = HashMap::from([("https://p/a".to_string(), 7)]);
+        assert_eq!(shown["both"].devices, browser);
+    }
+
+    #[test]
     fn a_status_notification_does_not_replace_a_login_request() {
         let login = SandboxLoginPush::new("s", "claude", None);
         assert_ne!(login.tag, session_tag("s"));
@@ -5099,6 +5157,7 @@ mod tests {
                 p256dh: "key".into(),
                 auth: "auth".into(),
             },
+            silent: None,
         };
         let result = subscribe(
             State(state.clone()),
@@ -5225,6 +5284,7 @@ mod tests {
             login: None,
             registration: "reg-test".into(),
             client: None,
+            silent: None,
         };
         store.upsert(sub).await.unwrap();
         for path in [vapid, subs] {
@@ -5247,6 +5307,15 @@ mod tests {
         let row = push.store.get(endpoint).await.unwrap();
         assert_eq!(row.registration, TEST_REGISTRATION);
         assert!(subscription_is_current(&push, &login, &queued).await);
+
+        sub.silent = Some(false);
+        push.store.upsert(sub.clone()).await.unwrap();
+        assert!(!subscription_is_current(&push, &login, &queued).await);
+        let row = push.store.get(endpoint).await.unwrap();
+        assert_eq!(
+            row.registration, TEST_REGISTRATION,
+            "its buttons still work"
+        );
 
         sub.auth = "new-auth".into();
         push.store.upsert(sub).await.unwrap();

@@ -3494,6 +3494,7 @@ mod tests {
             login: None,
             registration: "reg-1".into(),
             client: None,
+            silent: None,
         }
     }
 

@@ -28,6 +28,8 @@ interface PhoneApp {
   pageIs?: (state: PageState) => void;
   /** Only where a page gets no microphone from its web view, as on a Mac. Rejects with a sentence for the user. */
   openMicrophone?: () => Promise<AppSound>;
+  /** What needs the user on this server, and when that changed last by its clock. Missing before 5.2. */
+  setCount?: (badge: number, badgeAt: number) => void;
 }
 
 declare global {

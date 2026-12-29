@@ -952,6 +952,9 @@ with no body and the same `aoe-runtime-*` headers. A snapshot's revision changes
 exactly when its contents do, so polling an unchanged list costs headers only.
 `GET /api/plugins/ui-state` follows the same scheme, with an `ETag` derived from
 the response body.
+Its `needs_you` is what the phone app shows on its icon for this server: a `count`,
+and in `at` when that changed last, in milliseconds by the server's clock. It is
+missing while the plugin pages still have to report after a start.
 
 Each session row includes `context_resume`, the request-invariant availability
 of preserving that agent's context across a later lifecycle transition. It is

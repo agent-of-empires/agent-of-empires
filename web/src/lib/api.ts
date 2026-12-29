@@ -1543,6 +1543,9 @@ export interface PluginUiState {
   registry_revision?: number;
   /** Changes when the effective configuration changes, even without new entries. Absent on older daemons. */
   config_revision?: number;
+  /** What needs the user on this server, and when that changed last by its clock. Absent on older daemons, and while
+   *  the plugin pages still have to report after a start. */
+  needs_you?: { count: number; at: number };
 }
 
 /** A plugin's sessions in its worker's `sessions.list` row shape; null unless it declares `session.read`. */

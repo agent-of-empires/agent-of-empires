@@ -696,6 +696,18 @@ pub async fn plugin_commands(State(state): State<std::sync::Arc<AppState>>) -> R
     Json(json!({ "commands": commands })).into_response()
 }
 
+/// The config that decides which pages are listed. Clients poll them, so it is read only for a page
+/// that depends on a setting.
+pub(crate) async fn page_config(registry: &plugin::PluginRegistry) -> crate::session::Config {
+    let mut enabled = registry.all().iter().filter(|p| p.enabled);
+    if !enabled.any(|p| p.has_conditional_page()) {
+        return crate::session::Config::default();
+    }
+    tokio::task::spawn_blocking(crate::session::Config::load_or_warn)
+        .await
+        .unwrap_or_default()
+}
+
 /// `GET /api/plugins/ui-state`: the plugin host's aggregated UI-state snapshot
 /// Includes worker slots, notifications, and active plugin pages.
 pub async fn plugin_ui_state(
@@ -707,19 +719,17 @@ pub async fn plugin_ui_state(
         return resp;
     }
     let registry = plugin::registry();
-    // Clients poll this route, so read the config only for a page that depends on a setting.
-    let enabled = || registry.all().iter().filter(|p| p.enabled);
-    let config = if enabled().any(|p| p.has_conditional_page()) {
-        tokio::task::spawn_blocking(crate::session::Config::load_or_warn)
-            .await
-            .unwrap_or_default()
-    } else {
-        crate::session::Config::default()
-    };
+    let mut tracker = state.needs_you.lock().await;
+    let config = page_config(&registry).await;
     let mut pages: Vec<_> = registry
         .active()
         .flat_map(|p| p.pages(&config, &registry))
         .collect();
+    let snapshot = state.plugin_host.as_ref().map(|h| h.ui_snapshot());
+    let none = plugin::ui_state::UiSnapshot::default();
+    let ui = snapshot.as_ref().unwrap_or(&none);
+    let needs_you = tracker.read(&state, &pages, ui).await;
+    drop(tracker);
     if let Some(host) = &state.plugin_host {
         let workers = host.worker_names(&registry).await;
         for page in pages.iter_mut().filter(|page| page.search) {
@@ -733,11 +743,12 @@ pub async fn plugin_ui_state(
     // must not learn about each other's.
     let mut terminal_pages = Vec::new();
     if authorize(principal.as_deref(), Capability::NativeInteraction) {
-        terminal_pages.extend(enabled().flat_map(|p| p.terminal_pages(&config)));
+        let enabled = registry.all().iter().filter(|p| p.enabled);
+        terminal_pages.extend(enabled.flat_map(|p| p.terminal_pages(&config)));
         terminal_pages = with_stopped_pages(&state, terminal_pages).await;
     }
     let empty = || json!({ "entries": [], "notifications": [] });
-    let mut body = match state.plugin_host.as_ref().map(|h| h.ui_snapshot()) {
+    let mut body = match snapshot {
         Some(snapshot) => serde_json::to_value(snapshot).unwrap_or_else(|e| {
             // Serializing the snapshot should never fail; keep the response
             // shape stable rather than returning JSON null if it does.
@@ -750,6 +761,9 @@ pub async fn plugin_ui_state(
     body["terminal_pages"] = json!(terminal_pages);
     body["registry_revision"] = json!(plugin::registry_revision());
     body["config_revision"] = json!(crate::session::config::config_revision());
+    if let Some(needs_you) = needs_you {
+        body["needs_you"] = json!(needs_you);
+    }
     mark_lazy_panes(&mut body);
     annotate_entry_plugin_names(&mut body);
     // The snapshot is ordered, so equal state serializes to equal bytes. `no-cache` makes the browser revalidate
@@ -4444,6 +4458,8 @@ id = "voice"
             .await
             .unwrap();
         let snapshot: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let number = &snapshot["needs_you"];
+        assert!(number["count"] == 0 && number["at"].is_i64(), "{number}");
         let marked: std::collections::BTreeMap<_, _> = snapshot["entries"]
             .as_array()
             .unwrap()

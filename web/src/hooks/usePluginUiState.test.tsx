@@ -38,6 +38,25 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 
+describe("usePluginUiState and the phone app", () => {
+  it("passes the server's number on once it is known, and again only when it changes", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 AoEApp/5.2");
+    const setCount = vi.fn();
+    window.aoeApp = { serverName: "Mac", openServers: vi.fn(), hasSwitcher: vi.fn(), setCount };
+    const waiting = (count: number, at: number) => ({ ...snapshot(), needs_you: { count, at } });
+    mountPolling(snapshot(), waiting(3, 100), waiting(3, 100), waiting(0, 200));
+    await tick(0);
+    expect(setCount).not.toHaveBeenCalled();
+    for (let i = 0; i < 4; i++) await tick(3000);
+    expect(setCount.mock.calls).toEqual([
+      [3, 100],
+      [0, 200],
+    ]);
+    delete window.aoeApp;
+    vi.restoreAllMocks();
+  });
+});
+
 describe("usePluginUiState notifications", () => {
   it("adopts the first backlog silently, then toasts only newer seqs once", async () => {
     const failed = note(2, "Build failed", { tone: "danger", body: "tests" });

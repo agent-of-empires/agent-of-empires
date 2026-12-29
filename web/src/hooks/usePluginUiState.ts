@@ -7,6 +7,7 @@ import {
   type PluginUiState,
 } from "../lib/api";
 import { onDaemonChanged } from "../lib/connectionState";
+import { phoneApp } from "../lib/phoneApp";
 import { reportError, reportInfo, reportOpenLink } from "../lib/toastBus";
 
 const POLL_INTERVAL = 3000;
@@ -56,6 +57,7 @@ export function usePluginUiState() {
     let inFlight = false;
     let boostUntil = 0;
     let outage = false;
+    let toldApp: number | undefined;
     let lastRevisions: Record<string, Record<string, number>> = {};
     let shown = 0;
     let askAgain = false;
@@ -106,6 +108,11 @@ export function usePluginUiState() {
       setRegistryRevision(state.registry_revision ?? 0);
       setConfigRevision(state.config_revision ?? 0);
       setPages((prev) => keepIfEqual(prev, state.pages ?? []));
+      const needsYou = state.needs_you;
+      if (needsYou && needsYou.at !== toldApp) {
+        toldApp = needsYou.at;
+        phoneApp()?.setCount?.(needsYou.count, needsYou.at);
+      }
       apply(state.notifications);
     };
 

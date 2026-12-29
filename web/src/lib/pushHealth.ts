@@ -25,6 +25,8 @@ export interface ServerSubscriptionStatus {
   session_bound?: boolean;
   /** The public key the server encrypts with, when the row is this caller's. */
   p256dh?: string | null;
+  /** Whether the row says that the device takes messages that show nothing. */
+  silent?: boolean | null;
   owned: boolean;
   last_success_at: string | null;
   last_failure_at: string | null;

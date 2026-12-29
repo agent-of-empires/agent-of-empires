@@ -228,7 +228,7 @@ async function act_(result: { current: Hook }, action: keyof Omit<Hook, "state">
 }
 
 describe("usePushSubscription in the phone app", () => {
-  const subscription = { endpoint: "expo:example", keys: { p256dh: "key", auth: "auth" } };
+  const subscription = { endpoint: "expo:example", keys: { p256dh: "key", auth: "auth" }, silent: false };
 
   function installApp(permission: NotificationPermission) {
     let held: typeof subscription | null = null;
@@ -367,7 +367,7 @@ describe("usePushSubscription in the phone app", () => {
     const app = installApp("granted");
     const { result } = await mountAndSettle();
     await act_(result, "enable");
-    const row = { registered: false, owned: false, session_bound: false };
+    const row = { registered: false, owned: false, session_bound: false, silent: null };
     installFetch(statusWith(serverSub({ ...row, last_failure: "gone", last_failure_at: "2026-09-01T10:00:00Z" })));
     for (let i = 0; i < 2; i++) await act_(result, "refresh");
     expect(called("/api/push/subscribe")).toBe(false);
@@ -376,6 +376,21 @@ describe("usePushSubscription in the phone app", () => {
     expect(await act_(result, "enable")).toEqual({ kind: "enabled" });
     expect(app.unsubscribe).toHaveBeenCalledOnce();
     expect(app.subscribe).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { stored: true, subscribe: 200, again: true },
+    { stored: true, subscribe: 500, again: true }, // what is stored still works
+    { stored: false, subscribe: 200, again: false },
+  ])("registers again when an update changed what the app takes: %o", async ({ stored, subscribe, again }) => {
+    installApp("granted");
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    installFetch({ subscribe, ...statusWith(serverSub({ silent: stored })) });
+    calls = [];
+    await act_(result, "refresh");
+    expect(called("/api/push/subscribe")).toBe(again);
+    expect(result.current.health).toBe("healthy");
   });
 
   it("registers no keys the app is still about to forget", async () => {

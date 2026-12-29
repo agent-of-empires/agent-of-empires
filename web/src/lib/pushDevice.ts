@@ -4,6 +4,8 @@ export interface DeviceSubscription {
   endpoint: string;
   /** What `/api/push/subscribe` stores. */
   body: { endpoint?: string; keys?: { p256dh?: string } };
+  /** Whether it takes messages that show nothing; only the app says. */
+  silent?: boolean;
   /** Whether it was made with this server key; null when the browser does not say. */
   keyMatches(publicKey: string): boolean | null;
   unsubscribe(): Promise<unknown>;
@@ -20,6 +22,8 @@ export interface PushDevice {
 interface AppSubscription {
   endpoint: string;
   keys: { p256dh: string; auth: string };
+  /** Whether this version of the app takes messages that show nothing. */
+  silent: boolean;
 }
 
 /**
@@ -77,6 +81,7 @@ function appDevice(app: AppPush): PushDevice {
   const wrap = (sub: AppSubscription): DeviceSubscription => ({
     endpoint: sub.endpoint,
     body: sub,
+    silent: sub.silent,
     keyMatches: () => true, // the app's messages are not signed with the server key
     unsubscribe: () => change(app.unsubscribe()),
   });

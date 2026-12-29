@@ -1281,6 +1281,7 @@ pub(crate) async fn start_server(
         ),
         remote_serve_url: remote_serve_url.clone(),
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
+        needs_you: Default::default(),
         push: push_state,
         push_login_gate: tokio::sync::Mutex::new(()),
         push_enabled,
@@ -1538,6 +1539,7 @@ pub(crate) async fn start_server(
     push::spawn_login_required_consumer(state.clone(), login_notices).await;
     super::plugin_push::spawn_consumer(state.clone());
     super::push_expo::spawn_receipts(state.clone());
+    super::push_expo::spawn_numbers(&state);
     {
         let profile = state.served_profile().clone();
         let scopes = login_helper_scopes(&state).await;

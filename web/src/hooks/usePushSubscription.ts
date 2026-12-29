@@ -223,12 +223,15 @@ async function refresh() {
     // The server would encrypt with keys this device no longer has.
     const serverKey = status.subscription?.p256dh;
     const otherKeys = !!serverKey && serverKey !== sub?.body.keys?.p256dh;
+    // An update of the app can change what it takes.
+    const stored = status.subscription?.silent;
+    const outdated = sub?.silent !== undefined && stored !== undefined && stored !== sub.silent;
     if (
       sub &&
       wanted &&
       perm === "granted" &&
       !isRetired(status.subscription ?? null) && // only Enable makes new keys
-      (next === "server-forgot" || (next === "healthy" && !status.subscription) || unbound || otherKeys)
+      (next === "server-forgot" || (next === "healthy" && !status.subscription) || unbound || otherKeys || outdated)
     ) {
       const post = postPush("subscribe", sub.body).catch(() => null);
       registration = Promise.all([registration, post]);
@@ -237,7 +240,7 @@ async function refresh() {
       // A failed POST must not leave a missing or unbound row looking healthy.
       const ok = (await post)?.ok === true;
       if (ok && (next === "server-forgot" || next === "healthy")) next = "healthy";
-      else if (!ok && next === "healthy") next = "server-forgot";
+      else if (!ok && next === "healthy" && (!status.subscription || unbound)) next = "server-forgot";
     }
     if (perm === "denied") publish(gen, { health: next, state: { kind: "denied" } });
     else publish(gen, { health: next, state: { kind: perm === "granted" && sub && wanted ? "enabled" : "off" } });

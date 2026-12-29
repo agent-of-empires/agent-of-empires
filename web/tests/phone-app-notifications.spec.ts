@@ -7,7 +7,7 @@ import { test, expect } from "./helpers/mockedTest";
 const iPhone = devices["iPhone 13"];
 test.use({ ...iPhone, userAgent: `${iPhone.userAgent} AoEApp/1` });
 
-const SUBSCRIPTION = { endpoint: "expo:example", keys: { p256dh: "key", auth: "auth" } };
+const SUBSCRIPTION = { endpoint: "expo:example", keys: { p256dh: "key", auth: "auth" }, silent: false };
 
 test("the phone app turns notifications on, sends a test and turns them off", async ({ page }) => {
   await page.addInitScript((subscription) => {

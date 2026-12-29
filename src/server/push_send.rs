@@ -364,6 +364,7 @@ mod tests {
             login: None,
             registration: String::new(),
             client: None,
+            silent: None,
         };
 
         let body = encrypt_aes128gcm(&subscription, b"hello").expect("encrypt");

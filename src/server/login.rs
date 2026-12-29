@@ -1647,6 +1647,7 @@ mod tests {
             login: Some(crate::server::push::login_binding(login)),
             registration: "reg-1".into(),
             client: None,
+            silent: None,
         }
     }
 
@@ -1834,6 +1835,7 @@ mod tests {
                     login: Some(crate::server::push::login_binding(&sid)),
                     registration: "reg-1".into(),
                     client: None,
+                    silent: None,
                 })
                 .await
                 .unwrap();

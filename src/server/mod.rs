@@ -32,6 +32,7 @@ pub mod mcp_auth;
 pub(crate) mod mcp_oauth_proxy;
 mod mcp_plugins;
 pub mod mcp_probe;
+pub mod needs_you;
 mod orphan_session_cleanup;
 mod pane;
 pub mod passkeys;
