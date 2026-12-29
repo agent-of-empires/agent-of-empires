@@ -42,13 +42,16 @@ fn forwards_env_key(key: &std::ffi::OsStr) -> bool {
 }
 
 /// How the process that builds this starts a tool found on `PATH`.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct PathLaunch {
     pub path: Option<String>,
     /// The session gets a variable the version probe doesn't: a plugin's default, or an
     /// exported one on the allowlist.
     pub env_beyond_probe: bool,
 }
+
+/// [`PathLaunch`] by registry id.
+pub type PathLaunches = std::collections::HashMap<String, PathLaunch>;
 
 impl PathLaunch {
     /// `None` for an adapter aoe installs, which never runs from `PATH`.

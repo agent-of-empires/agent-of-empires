@@ -9,7 +9,7 @@ use crate::acp::command_lookup::{command_present, doctor_environment, find_in_pa
 use crate::acp::install_hints::install_hint_for;
 use crate::acp::node;
 use crate::acp::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
-use crate::acp::version_probe::PathLaunch;
+use crate::acp::version_probe::{PathLaunch, PathLaunches};
 use crate::agents::registry_lifecycle;
 
 #[derive(Subcommand)]
@@ -436,10 +436,8 @@ fn config_may_change_copy(config: &crate::session::Config) -> bool {
         || !config.environment.is_empty()
 }
 
-type PathLaunches = std::collections::HashMap<String, PathLaunch>;
-
 /// How this host's running Daemon starts each `PATH` tool: `None` without a Daemon, empty
-/// when it doesn't answer or predates the field.
+/// when it doesn't answer or predates the route.
 async fn daemon_path_launches() -> Option<PathLaunches> {
     use crate::daemon::status::{daemon_status, DaemonStatus};
     if matches!(daemon_status(), DaemonStatus::Absent) {
@@ -673,7 +671,7 @@ fn version_verdict(
             };
             if provisional {
                 notes.push(format!(
-                    "{why}, but your config, a plugin, an exported variable or the Daemon's `PATH` may make a session run another copy; only its handshake checks >={min}"
+                    "{why}, but your config, a plugin, an exported variable or a running Daemon with another `PATH` or an older aoe may make a session run another copy; only its handshake checks >={min}"
                 ));
                 None
             } else if plugin.is_some() {
@@ -1991,7 +1989,6 @@ mod tests {
                 env = env.and_set(key, "key");
             }
             let launch = PathLaunch::of(&row.spec).unwrap();
-            drop(env);
             PathLaunches::from([(row.id.clone(), launch)])
         };
         let same = as_daemon(&bins[0], None);
