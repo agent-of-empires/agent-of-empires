@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { setHeaderPageSlot } from "../lib/headerSlot";
 import { ChevronLeft, Folder, LayoutGrid, Menu, type LucideIcon } from "lucide-react";
+import { countText } from "../lib/countText";
 import { pageBackRef } from "../lib/pageBackFocus";
 import { getStatusTextClass } from "../lib/session";
 import { headerStatusLine } from "../lib/headerStatusLine";
@@ -14,6 +15,7 @@ import { PluginHeaderStartSegments } from "./plugin/PluginSlots";
 import { SandboxPullChip } from "./SandboxPullChip";
 import { TopBarPluginStrip } from "./plugin/TopBarPluginStrip";
 import { PanelControl, TerminalToggle, type PanelControlProps, type TerminalToggleProps } from "./PanelControl";
+import { needsYouText, type PhoneNeedsYou } from "../hooks/useNeedsYouCount";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useSidebarCountsShown } from "../lib/sidebarCounts";
 import { StrokeIcon } from "./icons";
@@ -65,6 +67,8 @@ interface Props {
   /** Sessions that need you, counted as the sidebar headers count them; the sidebar toggle shows it while the
    *  sidebar is hidden. */
   needsYouCount: number;
+  /** What a phone's ☰ shows instead, counting the plugin pages its drawer lists. */
+  phoneNeedsYou: PhoneNeedsYou;
   /** When true, render a "DEV" badge (in the `status-warning` amber) in the right-hand status zone so debug builds
    *  (port 8081 / `aoe_dev_` tmux / `~/.agent-of-empires-dev/`) are visually distinct from release builds at a
    *  glance, including in PWA installs where the port is not visible in the window chrome. */
@@ -105,6 +109,7 @@ export function TopBar({
   phoneViews,
   appMenu,
   needsYouCount,
+  phoneNeedsYou,
   isDevBuild,
   onGoDashboard,
   onExitFocusMode,
@@ -145,10 +150,11 @@ export function TopBar({
   const hideWordmark = sidebarColumnVisible && webSettings.sidebarCompact;
   const toggleLabel = onExitFocusMode ? "All Sessions" : "Toggle sidebar";
   const countsShown = useSidebarCountsShown();
-  const menuBadge = countsShown ? needsYouCount : 0;
+  const menuBadge = countsShown ? phoneNeedsYou.count : 0;
+  const pageWaits = countsShown && phoneNeedsYou.pageWaits;
   // The headers show the count while the sidebar is open.
-  const badge = sidebarColumnVisible ? 0 : menuBadge;
-  const needsYouText = `${needsYouCount} need${needsYouCount === 1 ? "s" : ""} you`;
+  const badge = countsShown && !sidebarColumnVisible ? needsYouCount : 0;
+  const toggleText = needsYouText(needsYouCount);
 
   return (
     <header
@@ -168,18 +174,24 @@ export function TopBar({
           // A phone opens the session list as a drawer from here, as Muse and Claude's app do, carrying its counts.
           <button
             onClick={onToggleSidebar}
-            aria-label={menuBadge > 0 ? `Show sessions, ${needsYouText}` : "Show sessions"}
+            aria-label={menuBadge > 0 ? `Show sessions, ${phoneNeedsYou.text}` : "Show sessions"}
             data-testid="topbar-menu"
             data-sidebar-toggle=""
-            className="md:hidden relative w-11 h-11 flex items-center justify-center shrink-0 rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
+            className={`md:hidden relative w-11 h-11 flex items-center justify-center shrink-0 rounded-full float-control cursor-pointer active:scale-95 transition-transform ${
+              pageWaits ? "text-status-waiting-control-text" : "text-text-secondary"
+            }`}
           >
             <Menu className="size-5" strokeWidth={1.75} aria-hidden />
             {menuBadge > 0 && (
               <span
                 aria-hidden="true"
-                className="absolute -top-0.5 -right-0.5 min-w-[1.1rem] rounded-full bg-surface-900 px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-status-unread-badge-text ring-1 ring-status-unread/60"
+                className={`absolute -top-0.5 -right-0.5 min-w-[1.1rem] rounded-full bg-surface-900 px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center ring-1 ${
+                  pageWaits
+                    ? "text-status-waiting-badge-text ring-status-waiting/60"
+                    : "text-status-unread-badge-text ring-status-unread/60"
+                }`}
               >
-                {menuBadge}
+                {countText(menuBadge)}
               </span>
             )}
           </button>
@@ -193,7 +205,7 @@ export function TopBar({
           title={toggleLabel}
           data-testid={onExitFocusMode ? "topbar-exit-focus" : undefined}
           data-sidebar-toggle={onExitFocusMode ? undefined : ""}
-          aria-label={badge > 0 ? `${toggleLabel}, ${needsYouText}` : toggleLabel}
+          aria-label={badge > 0 ? `${toggleLabel}, ${toggleText}` : toggleLabel}
         >
           {/* The badge is pinned to this icon box, not the button, so a labelled button keeps it on the icon. */}
           <span className="relative w-8 h-8 flex items-center justify-center shrink-0">
@@ -205,7 +217,7 @@ export function TopBar({
               // On this wrapper, not inside Tooltip, whose in-flow trigger would inflate the button's box. The
               // button's label and the live region below carry the count.
               <span className="absolute -top-1 -right-1" aria-hidden="true">
-                <Tooltip text={needsYouText}>
+                <Tooltip text={toggleText}>
                   <span
                     className="block min-w-[1.1rem] rounded-full bg-surface-900 px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-status-unread-badge-text ring-1 ring-status-unread/60"
                     data-testid="topbar-needs-you-badge"
@@ -225,7 +237,7 @@ export function TopBar({
         {/* Persistent and carrying the count even at zero, so clearing the last one is a text change screen readers
            announce, not a removal they may skip. */}
         <span className="sr-only" aria-live="polite" aria-atomic="true" data-testid="topbar-attention-live-region">
-          {countsShown && needsYouText}
+          {countsShown && (phoneFloat ? phoneNeedsYou.text : toggleText)}
         </span>
 
         {!onExitFocusMode && (

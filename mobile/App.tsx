@@ -55,6 +55,7 @@ function Home() {
   const [servers, setServers] = useState<Server[] | null>(null);
   const [states, setStates] = useState<Record<string, ServerState>>({});
   const [switchers, setSwitchers] = useState<Record<string, boolean>>({});
+  const [away, setAway] = useState<Record<string, boolean>>({});
   // Kept for the next start, or the app would be dark until a light page has loaded.
   const [looks, setLooks] = useState<Record<string, Look>>({});
   const [last, setLast] = useState<string | null>(null);
@@ -95,6 +96,7 @@ function Home() {
     (origin: string, shown: boolean) => setSwitchers((all) => ({ ...all, [origin]: shown })),
     [],
   );
+  const onAway = useCallback((origin: string, is: boolean) => setAway((all) => ({ ...all, [origin]: is })), []);
   const onLook = useCallback((origin: string, look: Look) => setLooks((all) => ({ ...all, [origin]: look })), []);
   // Neither before the stored ones are read.
   useEffect(() => {
@@ -127,6 +129,7 @@ function Home() {
             list.change((all) => all.filter((s) => s.origin !== server.origin));
             setStates(({ [server.origin]: _, ...rest }) => rest);
             setSwitchers(({ [server.origin]: _, ...rest }) => rest);
+            setAway(({ [server.origin]: _, ...rest }) => rest);
             setLooks(({ [server.origin]: _, ...rest }) => rest);
             dropLink(server.origin);
             setLast((used) => (used === server.origin ? null : used));
@@ -192,7 +195,8 @@ function Home() {
   if (!servers) return <View style={styles.screen} />;
   // The sign-in page has no sidebar, and so no switcher. A page that has one keeps clear of the clock itself, as it does
   // when installed from Safari.
-  const switcher = !!current && !!switchers[current.origin] && states[current.origin]?.kind !== "sign-in";
+  const left = !!current && !!away[current.origin];
+  const switcher = !!current && !!switchers[current.origin] && states[current.origin]?.kind !== "sign-in" && !left;
   const underClock = switcher && !scanning;
 
   const page = (
@@ -207,28 +211,40 @@ function Home() {
         />
       )}
       {current && !switcher && !scanning && keyboard !== "cramped" && (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`${current.name}, switch server`}
-          hitSlop={{ top: 4 }}
-          style={styles.bar}
-          onPress={() => {
-            pages.current[current.origin]?.closeKeyboard();
-            openServers();
-          }}
-        >
-          <Initial name={current.name} />
-          <View style={styles.barText}>
-            <Text style={styles.barName} numberOfLines={1}>
-              {current.name}
-            </Text>
-            {/* Cut at its start: the end says whose address it is. */}
-            <Text style={styles.barAddress} numberOfLines={1} ellipsizeMode="head">
-              {new URL(current.origin).host}
-            </Text>
-          </View>
-          <Text style={styles.chevron}>⌄</Text>
-        </Pressable>
+        <View style={styles.top}>
+          {left && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Back to ${current.name}`}
+              style={styles.back}
+              onPress={() => pages.current[current.origin]?.goBack()}
+            >
+              <Text style={styles.backText}>‹ Back</Text>
+            </Pressable>
+          )}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`${current.name}, switch server`}
+            hitSlop={{ top: 4 }}
+            style={styles.bar}
+            onPress={() => {
+              pages.current[current.origin]?.closeKeyboard();
+              openServers();
+            }}
+          >
+            <Initial name={current.name} />
+            <View style={styles.barText}>
+              <Text style={styles.barName} numberOfLines={1}>
+                {current.name}
+              </Text>
+              {/* Cut at its start: the end says whose address it is. */}
+              <Text style={styles.barAddress} numberOfLines={1} ellipsizeMode="head">
+                {new URL(current.origin).host}
+              </Text>
+            </View>
+            <Text style={styles.chevron}>⌄</Text>
+          </Pressable>
+        </View>
       )}
       <View style={styles.body}>
         {/* Every page stays mounted, so the list keeps saying which server needs you. */}
@@ -251,6 +267,7 @@ function Home() {
               onAgain={mountAgain}
               onState={onState}
               onSwitcher={onSwitcher}
+              onAway={onAway}
               onLook={onLook}
               onOpenServers={openServers}
               onSwitch={show}
@@ -305,11 +322,14 @@ const makeStyles = (colors: Colors) =>
   StyleSheet.create({
     screen: { flex: 1, backgroundColor: colors.surface },
     body: { flex: 1 },
-    bar: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, minHeight: 40 },
+    bar: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, minHeight: 40 },
     barText: { flexShrink: 1 },
     barName: { color: colors.text, fontSize: 16, fontWeight: "500" },
     barAddress: { color: colors.dim, fontSize: 12 },
     chevron: { color: colors.dim, fontSize: 16 },
+    top: { flexDirection: "row" },
+    back: { justifyContent: "center", paddingHorizontal: 16 },
+    backText: { color: colors.link, fontSize: 16 },
     cover: { zIndex: 3, backgroundColor: colors.surface },
     welcome: { flexGrow: 1, justifyContent: "center", padding: 24 },
     welcomeTitle: { color: colors.text, fontSize: 28, fontWeight: "600" },
