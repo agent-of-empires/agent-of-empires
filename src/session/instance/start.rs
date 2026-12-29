@@ -2105,8 +2105,8 @@ mod tests {
         assert_eq!(recorded.stores, std::slice::from_ref(&store));
     }
 
-    /// A launch-only takeover captures nothing, so core still confirms the reserved id and takes
-    /// an explicit rebind.
+    /// A launch-only takeover captures nothing, so core still confirms the reserved id. It cannot
+    /// resume either, so an explicit rebind is refused.
     #[test]
     #[serial_test::serial]
     fn a_launch_only_takeover_leaves_the_conversation_to_core() {
@@ -2137,7 +2137,7 @@ mod tests {
             inst.agent_session_binding.as_ref().unwrap().provenance,
             ConversationProvenance::Observed
         );
-        inst.asserted_resume_binding(sid, None).unwrap();
+        assert!(inst.asserted_resume_binding(sid, None).is_err());
         // The poller too: the transcript can appear after the launch.
         inst.agent_session_binding.as_mut().unwrap().provenance =
             ConversationProvenance::Preallocated;
