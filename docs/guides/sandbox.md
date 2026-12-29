@@ -262,21 +262,22 @@ that store can go on using it. The other one is refused if it has no such record
 giving it its own directory does not affect the first agent. If both have one, both
 go on sharing the store.
 
-When several agents were set to one directory, a v1.31.0 record names all of them. It
-still counts for one agent when AoE can tell which one ran:
+When several agents were set to one directory, a v1.31.0 record names all of them and
+not the one that ran. It still counts for one agent in two cases:
 
-- A built-in agent's own record counts for that agent.
-- A custom agent's record counts for the agent of the terminal conversation that AoE
-  still has recorded for it in that store. Without one, it counts for the agent whose
-  command it saved, such as `claude --model opus`. v1.31.0 saved the command only when it
-  moved an existing session to its own store, not for a session it created.
+- AoE still has a terminal conversation recorded for that agent in the store.
+- v1.31.0 moved an existing session to its own store, and saved with it a command that
+  runs the agent directly, such as `claude --model opus`, or a built-in agent without a
+  custom command. This covers only the agent the session was set to at that time.
 
-A saved command that is a wrapper, sets variables first or uses shell syntax does not
-tell. Neither does the record of a built-in agent that ran through such a command while
-`session.agent_detect_as` mapped it to another agent. AoE then refuses that store to every
+The name of the agent is not enough, because `session.agent_detect_as` could have had it
+run another one. A saved command that is a wrapper, sets variables first or uses shell
+syntax does not tell either. A session that v1.31.0 created has no saved command, so there
+only a recorded conversation counts. In all other cases AoE refuses that store to every
 agent without a record of its own, even if its settings never changed. Start a new
 session, or give the agent its own directory as above. The old files are kept. A record
-that names a single agent always counts.
+that names a single agent always counts, so agents that each use their own directory, as
+they do by default, are not affected.
 
 An agent that already has a conversation in the session cannot find it after its
 directory changes. In Structured view it starts a new conversation. In a terminal,

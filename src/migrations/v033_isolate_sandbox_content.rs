@@ -1079,44 +1079,31 @@ fn recorded_agent(
         .map(|ran| (ran.name, paths)))
 }
 
-/// The agent `command` runs by its own binary, whatever the settings say. A wrapper,
-/// an environment prefix or shell syntax proves none.
-fn direct_agent(tool: &str, command: &str) -> Option<&'static str> {
-    let unset = crate::session::config::SessionConfig::default();
-    crate::session::Instance::execution_agent_for(tool, command, &unset)
-        .ok()
-        .filter(|agent| command.split_whitespace().next() == Some(agent.binary))
-        .map(|agent| agent.name)
+/// The agent v1.31.0 ran `tool` as, when the row saved in its receipt proves it. It
+/// saved the command only for the current tool of a session it moved, and ran a
+/// built-in one with an empty command by its own binary. The tool's name proves
+/// nothing, as the settings could have it run another agent.
+fn planned_agent(planned: &Value, tool: &str) -> Option<&'static str> {
+    if planned.get("tool").and_then(Value::as_str) != Some(tool) {
+        return None;
+    }
+    match planned.get("command").and_then(Value::as_str)? {
+        "" => crate::agents::native_definition(tool).map(|agent| agent.name),
+        command => crate::session::Instance::directly_run_agent(tool, command),
+    }
 }
 
 /// The agent that ran `receipt`'s tool, when its plan names several. Only history
-/// tells: the conversation in the store, the command saved in the plan, or a
-/// built-in tool's own name. No setting of today does, as a custom agent may have
-/// run another agent then.
+/// tells: the conversation in the store, or the command saved in the plan.
 fn receipt_agent(
     row: &Value,
     receipt: &Receipt,
     launched: &[ContentRoot],
 ) -> Result<Option<&'static str>> {
-    if let Some((ran, _)) = recorded_agent(row, &receipt.tool, launched)? {
-        return Ok(Some(ran));
-    }
-    // The plan's command and detection are those of its current tool, not of a
-    // parked one.
-    let planned = &receipt.retired_identity;
-    let text = |key: &str| {
-        let own = planned.get("tool").and_then(Value::as_str) == Some(&receipt.tool);
-        let value = planned.get(key).and_then(Value::as_str);
-        value.filter(|value| own && !value.is_empty())
-    };
-    let native = crate::agents::native_definition(&receipt.tool).map(|agent| agent.name);
-    let Some(command) = text("command") else {
-        return Ok(native);
-    };
-    // v1.31.0 asked the detection only about a command that names no agent.
-    Ok(direct_agent(&receipt.tool, command).or_else(|| {
-        native.filter(|name| text("detect_as").is_none_or(|detected| detected == *name))
-    }))
+    Ok(match recorded_agent(row, &receipt.tool, launched)? {
+        Some((ran, _)) => Some(ran),
+        None => planned_agent(&receipt.retired_identity, &receipt.tool),
+    })
 }
 
 /// Refuse `launched`, the roots of one agent, when the session `row` already
@@ -5887,10 +5874,12 @@ mod tests {
     }
 
     /// v1.31.0 refused no second agent and certified a store for every agent set
-    /// to its directory, so only a launch that added one left a receipt.
+    /// to its directory, so only a launch that added one left a receipt. That
+    /// receipt has the whole row only when v1.31.0 `moved` an existing store.
     fn admit_as_v1_31(
         instance: &crate::session::Instance,
         launched: &str,
+        moved: bool,
         config: &crate::session::Config,
     ) {
         let app = crate::session::get_app_dir().unwrap();
@@ -5908,7 +5897,9 @@ mod tests {
         if roots_ready(&app, &instance.id, launched, &roots).unwrap() {
             return;
         }
-        let (path, mut receipt) = checked_receipt(&app, &row, launched, &roots).unwrap();
+        let minimal = serde_json::json!({"id": instance.id, "tool": launched});
+        let planned = if moved { &row } else { &minimal };
+        let (path, mut receipt) = checked_receipt(&app, planned, launched, &roots).unwrap();
         fs::create_dir_all(&roots[0].path).unwrap();
         receipt.roots[0].published = identity(&roots[0].path).unwrap();
         receipt.phase = Phase::Committed;
@@ -5917,20 +5908,38 @@ mod tests {
     }
 
     #[test]
-    fn only_a_direct_command_names_the_agent_it_ran() {
+    fn only_a_saved_command_names_the_agent_v1_31_ran() {
+        let session = |tool: &str| serde_json::json!({"id": "s", "tool": tool});
+        // A session v1.31.0 created, then the parked tool of one it moved.
+        assert_eq!(planned_agent(&session("claude"), "claude"), None);
+        let mut parked = session("codex");
+        parked["command"] = "".into();
+        assert_eq!(planned_agent(&parked, "claude"), None);
+
         for (tool, command, agent) in [
+            ("claude", "", Some("claude")),
+            ("work", "", None),
             ("work", "claude", Some("claude")),
             ("work", "codex --model x", Some("codex")),
-            ("claude", "claude", Some("claude")),
+            ("work", "\"claude\" --model x", Some("claude")),
+            ("work", "'claude'", Some("claude")),
+            ("claude", "'claude'", Some("claude")),
             ("claude", "codex", None),
+            ("claude", "wrap claude", None),
             ("work", "wrap claude", None),
+            ("work", "'wrap claude'", None),
             ("work", "env claude", None),
             ("work", "FOO=1 claude", None),
+            ("work", "FOO=1 'claude'", None),
             ("work", "/opt/claude", None),
             ("work", "claude; codex", None),
+            ("work", "'claude'; codex", None),
             ("work", "claude 'x", None),
         ] {
-            assert_eq!(direct_agent(tool, command), agent, "{tool}: {command}");
+            let mut planned = session(tool);
+            planned["command"] = command.into();
+            planned["detect_as"] = tool.into();
+            assert_eq!(planned_agent(&planned, tool), agent, "{tool}: {command}");
         }
     }
 
@@ -5938,10 +5947,9 @@ mod tests {
     /// session that ran another agent there is refused, even one that left no
     /// conversation. `+` starts another session, `-` gives the tool its own
     /// directory, `=` the shared one again, `~` has the custom agents run Codex,
-    /// `*` launches as v1.31.0 did, `!` marks a refusal. `&` has v1.31.0
-    /// set up a parked agent while the current one is detected as Codex, and
-    /// `^` has it move a session that saved a Claude command and that detection. Only
-    /// `work` has a recorded conversation.
+    /// `!` marks a refusal. v1.31.0 creates the store at `*`, at `@` with a recorded
+    /// conversation, moves the store of a parked agent at `&`, and that of a session
+    /// with a saved Claude command at `^`.
     #[test]
     #[serial_test::serial]
     fn a_store_is_refused_only_to_a_second_agent_of_its_own_session() {
@@ -5949,13 +5957,16 @@ mod tests {
             "codex +claude +codex",
             "codex claude! -claude codex",
             "-codex claude =codex! claude",
-            "*claude *codex claude codex! claude -codex",
-            "-codex *claude =*codex claude codex",
+            "@claude @codex claude codex! claude -codex",
+            "-codex @claude =@codex claude codex",
+            "-codex *claude =*codex claude codex!",
+            "*claude claude! codex! -claude",
+            "@claude -view claude codex!",
             "work ~work! claude codex!",
-            "*work work codex! ~work! claude",
+            "@work work codex! ~work! claude",
             "*view view! ~view! claude! -view",
-            "~*work *claude work claude!",
-            "-view &claude claude",
+            "~@work *claude work claude!",
+            "-view &claude claude!",
             "^claude claude codex!",
             "^view view claude codex!",
         ] {
@@ -5991,7 +6002,7 @@ mod tests {
             let new = || crate::session::Instance::new("s", project.to_str().unwrap());
             let mut instance = new();
             for launch in launches.split(' ') {
-                let tool = launch.trim_matches(['+', '-', '=', '~', '*', '&', '^', '!']);
+                let tool = launch.trim_matches(['+', '-', '=', '~', '*', '@', '&', '^', '!']);
                 if launch.starts_with('+') {
                     instance = new();
                 } else if launch.starts_with('-') {
@@ -6004,8 +6015,7 @@ mod tests {
                 let config = crate::session::Config::load().unwrap();
                 let mut next = instance.clone();
                 if launch.starts_with('&') {
-                    next.detect_as = "codex".into();
-                    admit_as_v1_31(&next, tool, &config);
+                    admit_as_v1_31(&next, tool, true, &config);
                     continue;
                 }
                 if next.tool != tool {
@@ -6014,8 +6024,7 @@ mod tests {
                 next.swap_tool(tool);
                 if launch.starts_with('^') {
                     next.command = "claude --model x".into();
-                    next.detect_as = "codex".into();
-                    admit_as_v1_31(&next, tool, &config);
+                    admit_as_v1_31(&next, tool, true, &config);
                     instance = next;
                     continue;
                 }
@@ -6023,8 +6032,8 @@ mod tests {
                     tool,
                     (!next.command.is_empty()).then_some(next.command.as_str()),
                 );
-                let admitted = if launch.contains('*') {
-                    admit_as_v1_31(&next, tool, &config);
+                let admitted = if launch.contains(['*', '@']) {
+                    admit_as_v1_31(&next, tool, false, &config);
                     Ok(())
                 } else {
                     check_launched_agent(&next, selection, &config)
@@ -6054,8 +6063,8 @@ mod tests {
                 if !refused {
                     next.agent_session_id = Some(tool.to_owned());
                     let root = instance_roots(&next).unwrap().remove(0);
-                    next.agent_session_binding = (tool == "work").then(|| {
-                        serde_json::from_value(serde_json::json!({
+                    if launch.contains('@') {
+                        next.agent_session_binding = serde_json::from_value(serde_json::json!({
                             "session_id": tool,
                             "execution": {
                                 "agent": container_config::root_agent(&root),
@@ -6066,8 +6075,8 @@ mod tests {
                             },
                             "provenance": "observed",
                         }))
-                        .unwrap()
-                    });
+                        .unwrap();
+                    }
                     instance = next;
                 }
             }

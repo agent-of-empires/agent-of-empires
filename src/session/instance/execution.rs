@@ -2027,6 +2027,20 @@ impl Instance {
         Self::execution_agent_from(tool, command, config, crate::plugin::registry())
     }
 
+    /// The agent `command` runs by its own binary, whatever the settings say. A
+    /// wrapper, an environment prefix or shell syntax proves none.
+    pub(crate) fn directly_run_agent(tool: &str, command: &str) -> Option<&'static str> {
+        let unset = crate::session::config::SessionConfig::default();
+        let agent = Self::execution_agent_for(tool, command, &unset).ok()?;
+        let parsed = super::launch_command::parse_launch_command(command)?;
+        let direct = parsed.assignments.is_empty()
+            && parsed
+                .words
+                .first()
+                .is_some_and(|word| word == agent.binary);
+        direct.then_some(agent.name)
+    }
+
     fn execution_agent_from(
         tool: &str,
         command: &str,
