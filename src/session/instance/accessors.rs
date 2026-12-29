@@ -189,6 +189,7 @@ impl Instance {
             host_terminal_takeover_owner: None,
             pi_extension_launched: false,
             identity_publisher_launched: false,
+            checked_hook_root: None,
             pi_session_path: None,
             last_error_evidence: None,
             last_error: LastError::default(),
