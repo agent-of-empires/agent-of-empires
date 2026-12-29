@@ -3804,7 +3804,8 @@ impl App {
         // terminal, and re-assert preview geometry afterwards.
         tmux_session.reset_size_to_latest_client();
         self.home.clear_preview_pane_sync(session_id);
-        let attach_result = self.with_raw_mode_disabled(terminal, || tmux_session.attach())?;
+        let attach_result =
+            self.with_raw_mode_disabled(terminal, || tmux_session.attach_if(true, || Ok(())))?;
 
         self.needs_redraw = true;
         crate::tmux::refresh_session_cache();
@@ -3886,8 +3887,10 @@ impl App {
     ) -> Result<()> {
         self.home
             .clear_preview_pane_sync(session.unwrap_or(tmux_name));
-        let attach_result =
-            self.with_raw_mode_disabled(terminal, || hand_over(tmux_name, pane.as_ref(), &lease))?;
+        let guard_environment = session.is_some();
+        let attach_result = self.with_raw_mode_disabled(terminal, || {
+            hand_over(tmux_name, pane.as_ref(), &lease, guard_environment)
+        })?;
         self.needs_redraw = true;
         self.home.apply_session_feed_before_input();
         if let Some(id) = session {
@@ -3978,6 +3981,7 @@ pub(in crate::tui) fn hand_over(
     tmux_name: &str,
     pane: Option<&crate::session::LegacyToolObservation>,
     lease: &crate::tui::session_feed::NativeLease,
+    guard_environment: bool,
 ) -> Result<()> {
     // Whether tmux confirmed the pane. The permission comes last, as it can be revoked while tmux
     // answers.
@@ -4004,7 +4008,7 @@ pub(in crate::tui) fn hand_over(
     };
     let target = crate::tmux::Session::from_name(target);
     target.reset_size_to_latest_client();
-    target.attach_if(|| check().map(drop))
+    target.attach_if(guard_environment, || check().map(drop))
 }
 
 fn spawn_background_tool(

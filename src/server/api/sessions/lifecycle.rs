@@ -4188,6 +4188,8 @@ struct StructuredRestartLaunch {
     /// The row before and after a switch to another agent, and whether that set the container
     /// aside.
     switch: Option<((Box<Instance>, Box<Instance>), bool)>,
+    /// A restart the user asked for may begin a new conversation.
+    user_requested: bool,
 }
 
 /// Whether the launch failed before it started a process of the agent.
@@ -4348,6 +4350,7 @@ async fn finish_structured_restart(
             reason: _,
             defers_rate_limit,
             switch: _,
+            user_requested,
         } = launch;
         // Read before the spawn: the new worker's session assignment retires the park.
         let resumes_rate_limit = if account_swap {
@@ -4476,6 +4479,9 @@ async fn finish_structured_restart(
         drop(guard);
         drop(submission);
         drop(namespace);
+        if user_requested {
+            crate::acp::mcp_stamp::McpStamp::release_reload(id);
+        }
         let spawned = state
             .acp_supervisor
             .spawn_inner(request, reservation)
@@ -5995,6 +6001,7 @@ async fn prepare_agent_session_inner(
                     reason,
                     defers_rate_limit: failover_claim.is_some(),
                     switch,
+                    user_requested: matches!(restart_origin, RestartOrigin::Explicit),
                 },
             )
             .await;
