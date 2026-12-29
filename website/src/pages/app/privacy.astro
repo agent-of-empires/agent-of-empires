@@ -1,0 +1,103 @@
+---
+import Base from '../../layouts/Base.astro';
+import Nav from '../../components/Nav.astro';
+import Footer from '../../components/Footer.astro';
+import AppPublisher from '../../components/AppPublisher.astro';
+---
+
+<Base
+  title="aoe app privacy policy - Agent of Empires"
+  description="What the aoe app keeps on your device, what it sends, and to whom."
+>
+  <Nav />
+
+  <main class="max-w-3xl mx-auto pt-28 pb-16 px-6">
+    <h1 class="text-4xl md:text-5xl font-semibold tracking-hero font-display text-white mb-6">Privacy in the aoe app</h1>
+    <p class="text-lg md:text-xl text-gray-300 leading-relaxed">
+      The app has no account with us and no ads, and it does not track you across other apps or websites. What you write,
+      attach and dictate goes to the aoe servers you add, not to us.
+    </p>
+
+    <div class="prose-content mt-8">
+      <AppPublisher />
+      <p>This policy is about the app on iPhone, iPad and Mac, from version 6.0 on. It is not about this website. Last changed: 29 December 2026.</p>
+
+      <h2>What stays on your device</h2>
+      <ul>
+        <li>The app keeps the names, addresses and colors of the servers you add, and which one you used last.</li>
+        <li>Each server's page keeps its sign-in, your drafts and files you attached but did not send, as in a browser.</li>
+        <li>Removing a server from the list ends its sign-in on this device. Messages you have not sent there are lost.</li>
+      </ul>
+
+      <h2>What goes to your server</h2>
+      <p>
+        The app shows the dashboard of each server in your list and stays connected to all of them while it is open. A server
+        is a computer that runs aoe, usually your own. The app takes only addresses that start with <code>https://</code>.
+      </p>
+      <ul>
+        <li>If you reach your server through a service such as Tailscale or Cloudflare, your data passes through that service.</li>
+        <li>aoe hands your messages to the coding agents on your server. What an agent sends to an AI service depends on the agent and that service.</li>
+      </ul>
+
+      <h2>Dictation</h2>
+      <p>
+        A recording goes to your server. aoe does not save it. Your server sends it on to the speech service that is set up
+        there, with some words to expect, such as the session's title. That is a speech server of your own, or OpenAI,
+        ElevenLabs or xAI.
+      </p>
+
+      <h2>Camera, microphone and photos</h2>
+      <p>
+        Your device asks you before the app can use the camera or the microphone. The app uses the camera to read a sign-in code; it
+        does not save that picture. A server's page can use the camera, your photos and the microphone when you attach a
+        picture or dictate.
+      </p>
+
+      <h2>App updates</h2>
+      <p>
+        The app asks Expo, a service for app makers, for updates. It does so when it starts, which iOS can also do in the
+        background without you, and when you come back to it. Each time it sends a random number for this installation and the
+        app's version, and after a failed start a short error text. Expo also sees your internet address. From these requests
+        Expo counts how much the app is used and on how many installations. We can see these counts. We use them only for the app itself, not for ads.
+      </p>
+
+      <h2>Notifications</h2>
+      <p>
+        To get an address for your device, the app sends Expo a second random number, the app's name and Apple's address for the
+        device. This happens only if you turn on notifications.
+      </p>
+      <p>
+        If you turn on notifications for a server, it keeps an address of your device. It sends each notification through Expo,
+        which passes it to Apple. Your server encrypts the text for your device. Expo and Apple get the encrypted text,
+        the device's address, the words "You have a new notification" and a few technical values. If your aoe shows a number on
+        the app's icon, it sends changes to it in the same way. Turning notifications off removes the address from that server.
+      </p>
+      <p>
+        Expo handles updates and notifications for us. <a href="https://expo.dev/privacy">Its privacy policy</a> says how it
+        protects and keeps this data.
+      </p>
+
+      <h2>Other websites</h2>
+      <ul>
+        <li>The dashboard loads some pictures straight from GitHub, such as those of project owners. GitHub then sees your internet address. The pages of some plugins load pictures from other websites.</li>
+        <li>Links to other websites open outside the app. A file you save goes where you choose in the share menu.</li>
+      </ul>
+
+      <h2>Usage counts of aoe</h2>
+      <p>
+        aoe on your computer can send usage counts to the project. This is off until you turn it on there. The counts
+        have a random number for that installation and can include that aoe was opened on a phone. They do not include messages,
+        file names or project names. <a href="/docs/telemetry/">What is counted</a>
+      </p>
+
+      <h2>What you can do</h2>
+      <p>
+        Take back the camera, the microphone or notifications in the settings of your device at any time. Delete the app to
+        delete what it keeps there. Only the random number for notifications may stay, because iOS keeps it. Your sessions
+        stay on your server, where you can delete them. For questions, write to the address above.
+      </p>
+    </div>
+  </main>
+
+  <Footer />
+</Base>
