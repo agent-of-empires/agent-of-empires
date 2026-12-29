@@ -64,6 +64,7 @@ function serve({
         disabled: [],
         conflicts: [],
         driftPaused: false,
+        nativeStore: "/h/.claude.json",
         ...servers,
       });
     }),

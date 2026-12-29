@@ -714,6 +714,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 &req.tool,
                 req.source_profile.clone().unwrap_or_default(),
                 req.cwd.clone(),
+                req.minted_host_env.as_ref(),
             )
             .await?
         } else {
@@ -2096,10 +2097,13 @@ pub async fn host_spawn_environment(
     tool: &str,
     profile: String,
     cwd: PathBuf,
+    minted: Option<&crate::acp::mcp_rewrite::McpCredentialEnv>,
 ) -> Result<(Vec<(String, String)>, Vec<(String, String)>), SupervisorError> {
     let base = crate::session::environment::resolve_host_environment_pairs(&cfg.environment);
     let mut host = base.clone();
-    if !cfg.host_hooks.before_session.is_empty() {
+    if let Some(minted) = minted {
+        overlay_env(&mut host, minted.into_iter().cloned().collect());
+    } else if !cfg.host_hooks.before_session.is_empty() {
         let minted = before_session_env(session_id, tool, profile, cwd)
             .await
             .map_err(|e| {

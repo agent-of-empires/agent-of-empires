@@ -102,6 +102,7 @@ mod v087_plugin_grant_run_files;
 mod v088_suggestion_link_displaced;
 mod v089_push_login_ids;
 mod v090_drop_event_sequence_index;
+mod v091_mcp_drift_stores;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -136,7 +137,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 90;
+const CURRENT_VERSION: u32 = 91;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -425,6 +426,7 @@ const MIGRATIONS: &[Migration] = &[
         "drop_event_sequence_index",
         v090_drop_event_sequence_index::run,
     ),
+    (91, "mcp_drift_stores", v091_mcp_drift_stores::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -649,10 +651,10 @@ pub(crate) fn profile_gone(app_dir: &std::path::Path, name: &str) {
     }
 }
 
-/// Retry v002's deferred import under the exclusion a migration needs:
-/// serve.lock, which also serializes its marker, and no live daemon. Ordinary
-/// TUI and CLI starts hold neither, so only daemon starts and `aoe migrate`
-/// retry.
+/// Rerun v089 and retry v002's deferred import under the exclusion a migration
+/// needs: serve.lock, which also serializes v002's marker, and no live daemon.
+/// Ordinary TUI and CLI starts hold neither, so only daemon starts and
+/// `aoe migrate` retry.
 fn retry_unfinished(
     explicit: bool,
     transaction: Option<&crate::daemon::lifecycle::Transaction>,

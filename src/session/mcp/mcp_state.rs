@@ -1,9 +1,9 @@
 //! Drift store for the unified MCP surface (#1996).
 //!
 //! AoE keeps no live daemon state for MCP servers, so "what AoE last knew about
-//! a server" must be persisted. `<app_dir>/mcp_state.json` records, per agent,
-//! the last-seen definition of every server read from that agent's native
-//! config. On each surface open, the current native config is reconciled against
+//! a server" must be persisted. `<app_dir>/mcp_state.json` records, per agent
+//! and native config file, the last-seen definition of every server read from
+//! it. On each surface open, the current native config is reconciled against
 //! this snapshot to detect drift:
 //!
 //! - a server whose definition CHANGED since the snapshot is a conflict the user
@@ -34,14 +34,37 @@ use serde::{Deserialize, Serialize};
 use super::mcp_model::NativeRead;
 use super::project_mcp::ProjectMcpServer;
 
-/// On-disk shape of `<app_dir>/mcp_state.json`. A missing file is an empty
-/// state. New optional file (no existing data shape changes), so no migration:
-/// absence is the default and older binaries simply never read it.
+type Snapshot = BTreeMap<String, ProjectMcpServer>;
+
+/// On-disk shape of `<app_dir>/mcp_state.json`. A missing file is an empty state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct McpState {
-    /// Per-agent last-seen native snapshot: agent key -> (server name -> def).
+    /// Last-seen native snapshot: agent key -> native config file -> server name.
     #[serde(default)]
-    native_snapshots: BTreeMap<String, BTreeMap<String, ProjectMcpServer>>,
+    store_snapshots: BTreeMap<String, BTreeMap<String, Snapshot>>,
+    /// Kept on write, so state a migration could not move is not lost.
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde_json::Value>,
+}
+
+impl McpState {
+    fn snapshot_mut(&mut self, agent: &str, store: &str) -> Option<&mut Snapshot> {
+        self.store_snapshots.get_mut(agent)?.get_mut(store)
+    }
+
+    fn forget(&mut self, agent: &str, store: &str, name: &str) {
+        if let Some(stores) = self.store_snapshots.get_mut(agent) {
+            if let Some(snapshot) = stores.get_mut(store) {
+                snapshot.remove(name);
+                if snapshot.is_empty() {
+                    stores.remove(store);
+                }
+            }
+            if stores.is_empty() {
+                self.store_snapshots.remove(agent);
+            }
+        }
+    }
 }
 
 /// A server whose agent-native definition diverged from AoE's last-seen
@@ -51,6 +74,8 @@ struct McpState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpConflict {
     pub agent: String,
+    /// The native config file both sides belong to.
+    pub store: String,
     /// AoE's last-seen definition (the snapshot side).
     pub previous: ProjectMcpServer,
     /// What the native config holds right now (the native side).
@@ -109,13 +134,13 @@ pub struct McpReconcile {
     pub paused: bool,
 }
 
-/// Path to the drift store, shared across all profiles (a server's drift is a
-/// property of the host config, not of a session profile).
+/// Path to the drift store. Profiles that read the same native file share its
+/// snapshot.
 fn mcp_state_path() -> Result<PathBuf> {
     Ok(crate::session::get_app_dir()?.join("mcp_state.json"))
 }
 
-/// Reconcile one agent's CURRENT native read against the stored snapshot,
+/// Reconcile one agent's CURRENT native read against that file's snapshot,
 /// updating the snapshot and returning the drift the surface must show.
 ///
 /// Write policy: NEW servers are adopted into the snapshot immediately (so the
@@ -143,6 +168,11 @@ pub fn reconcile_agent(agent: &str, read: &NativeRead) -> Result<McpReconcile> {
         });
     }
 
+    // No file to key the definitions by.
+    if read.store.is_empty() {
+        return Ok(McpReconcile::default());
+    }
+
     let current: BTreeMap<String, ProjectMcpServer> = read
         .servers
         .iter()
@@ -150,7 +180,12 @@ pub fn reconcile_agent(agent: &str, read: &NativeRead) -> Result<McpReconcile> {
         .collect();
 
     with_locked_state(|state| {
-        let snapshot = state.native_snapshots.entry(agent.to_string()).or_default();
+        let snapshot = state
+            .store_snapshots
+            .entry(agent.to_string())
+            .or_default()
+            .entry(read.store.clone())
+            .or_default();
 
         let mut conflicts = Vec::new();
         for (name, cur) in &current {
@@ -158,6 +193,7 @@ pub fn reconcile_agent(agent: &str, read: &NativeRead) -> Result<McpReconcile> {
                 if prev != cur {
                     conflicts.push(McpConflict {
                         agent: agent.to_string(),
+                        store: read.store.clone(),
                         previous: prev.clone(),
                         current: cur.clone(),
                     });
@@ -192,36 +228,26 @@ pub fn reconcile_agent(agent: &str, read: &NativeRead) -> Result<McpReconcile> {
 /// being reported as kept-on-removal. By NAME so every surface can call it
 /// (the web client never holds the unredacted definition). Returns `false` if
 /// no such kept entry exists (already kept or dropped by another surface).
-/// Reads the definition, promotes, then forgets, so a failed global write
-/// leaves the entry intact and still keepable.
-pub fn keep_removed(agent: &str, name: &str) -> Result<bool> {
-    let def = with_locked_state(|state| {
-        state
-            .native_snapshots
-            .get(agent)
-            .and_then(|m| m.get(name))
-            .cloned()
-    })?;
-    let Some(def) = def else {
-        return Ok(false);
-    };
-    super::mcp_overrides::upsert_global_server(&def)?;
-    forget_native(agent, name)?;
-    Ok(true)
+/// One locked step (drift store, then global `mcp.json`), so a concurrent drop
+/// cannot land in between; a failed global write leaves the entry keepable.
+pub fn keep_removed(agent: &str, store: &str, name: &str) -> Result<bool> {
+    let kept = with_promotion(name, |state, promoted| {
+        let Some(def) = state.snapshot_mut(agent, store).and_then(|m| m.get(name)) else {
+            return Ok(false);
+        };
+        super::mcp_overrides::promote_global_server(def)?;
+        *promoted = true;
+        state.forget(agent, store, name);
+        Ok::<_, super::mcp_overrides::McpWriteError>(true)
+    })??;
+    Ok(kept)
 }
 
-/// Drop a server from an agent's snapshot. Finalizes a keep-on-removal "drop"
-/// decision (or the second half of [`keep_removed`]). The server stops being
-/// reported as kept-on-removal on the next open. A no-op if already gone.
-pub fn forget_native(agent: &str, name: &str) -> Result<()> {
-    with_locked_state(|state| {
-        if let Some(snapshot) = state.native_snapshots.get_mut(agent) {
-            snapshot.remove(name);
-            if snapshot.is_empty() {
-                state.native_snapshots.remove(agent);
-            }
-        }
-    })
+/// Drop a server from a store's snapshot. Finalizes a keep-on-removal "drop"
+/// decision. The server stops being reported as kept-on-removal on the next open.
+/// A no-op if already gone.
+pub fn forget_native(agent: &str, store: &str, name: &str) -> Result<()> {
+    with_locked_state(|state| state.forget(agent, store, name))
 }
 
 /// Resolve a conflict between AoE's snapshot and the native config (feature C).
@@ -234,11 +260,12 @@ pub fn forget_native(agent: &str, name: &str) -> Result<()> {
 /// it (the native config changed again, or another surface re-baselined the
 /// snapshot), so nothing changes and [`ResolveStatus::Stale`] is returned. Under
 /// the store lock this is re-checked against the on-disk snapshot to close the
-/// window between the caller's reconcile and this write. Otherwise the snapshot
-/// is re-baselined to the native definition (so the conflict does not
-/// re-surface), and for [`ConflictWinner::Aoe`] the AoE-side definition is
-/// additionally promoted into the global `mcp.json`. AoE never writes the native
-/// config either way.
+/// window between the caller's reconcile and this write. For
+/// [`ConflictWinner::Aoe`] the AoE-side definition is then promoted into the
+/// global `mcp.json`; only once that succeeds is the snapshot re-baselined to the
+/// native definition. AoE never writes the native config either way.
+///
+/// Lock order: the drift store, then the global `mcp.json`.
 pub fn resolve_conflict(
     conflict: &McpConflict,
     winner: ConflictWinner,
@@ -254,55 +281,43 @@ pub fn resolve_conflict(
         return Ok(ResolveStatus::Stale);
     }
 
-    // Recheck and rebaseline under the sidecar lock. None is stale; Some(None)
-    // means a native win, while Some(Some(def)) promotes the previous AoE value.
-    let decision = with_locked_state(|state| {
-        let snapshot = state.native_snapshots.get_mut(&conflict.agent)?;
-        let previous = snapshot
-            .get(&name)
-            .filter(|previous| *previous == &conflict.previous)?;
-        let promote = (winner == ConflictWinner::Aoe).then(|| previous.clone());
-        snapshot.insert(name.clone(), conflict.current.clone());
-        Some(promote)
-    })?;
-
-    match decision {
-        None => Ok(ResolveStatus::Stale),
-        Some(promote) => {
-            // Publish globally only after the locked snapshot write commits.
-            if let Some(def) = promote {
-                if let Err(e) = super::mcp_overrides::upsert_global_server(&def) {
-                    // Keep the conflict open when the global write is refused.
-                    rollback_provisional(
-                        &conflict.agent,
-                        &name,
-                        &conflict.current,
-                        &conflict.previous,
-                    )?;
-                    return Err(e.into());
-                }
-            }
-            Ok(ResolveStatus::Applied)
+    // An error leaves the snapshot alone, so the conflict stays open.
+    let applied = with_promotion(&name, |state, promoted| {
+        let Some(entry) = state
+            .snapshot_mut(&conflict.agent, &conflict.store)
+            .and_then(|snapshot| snapshot.get_mut(&name))
+            .filter(|entry| **entry == conflict.previous)
+        else {
+            return Ok(false);
+        };
+        if winner == ConflictWinner::Aoe {
+            super::mcp_overrides::promote_global_server(&conflict.previous)?;
+            *promoted = true;
         }
-    }
+        *entry = conflict.current.clone();
+        Ok::<_, super::mcp_overrides::McpWriteError>(true)
+    })??;
+
+    Ok(if applied {
+        ResolveStatus::Applied
+    } else {
+        ResolveStatus::Stale
+    })
 }
 
-/// Restore `previous` only while this attempt's `current` still owns the entry;
-/// a newer baseline from a competing resolver is left alone.
-fn rollback_provisional(
-    agent: &str,
-    name: &str,
-    current: &ProjectMcpServer,
-    previous: &ProjectMcpServer,
-) -> Result<()> {
-    with_locked_state(|state| {
-        if let Some(entry) = state
-            .native_snapshots
-            .get_mut(agent)
-            .and_then(|snapshot| snapshot.get_mut(name))
-            .filter(|entry| *entry == current)
-        {
-            *entry = previous.clone();
+/// The global `mcp.json` write landed and the drift store write after it failed.
+#[derive(Debug, thiserror::Error)]
+#[error("\"{0}\" was promoted but mcp_state.json was not updated")]
+pub struct ChoiceNotRecorded(pub String);
+
+/// [`with_locked_state`] for a closure that sets the flag once it has promoted `name`.
+fn with_promotion<R>(name: &str, f: impl FnOnce(&mut McpState, &mut bool) -> R) -> Result<R> {
+    let mut promoted = false;
+    with_locked_state(|state| f(state, &mut promoted)).map_err(|error| {
+        if promoted {
+            error.context(ChoiceNotRecorded(name.to_string()))
+        } else {
+            error
         }
     })
 }
@@ -334,6 +349,7 @@ mod tests {
             servers: parse_standard_mcp_servers(json).unwrap(),
             disabled_names: Default::default(),
             skipped: Vec::new(),
+            store: "store".to_string(),
         }
     }
 
@@ -356,7 +372,12 @@ mod tests {
     #[serial_test::serial]
     fn resolve_conflict_aoe_wins_promotes_to_global_and_clears() {
         let _home = set_tmp_home();
+        let state_path = mcp_state_path().unwrap();
+        std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        std::fs::write(&state_path, r#"{ "native_snapshots": 1 }"#).unwrap();
         let conflict = make_conflict("claude");
+        let state = std::fs::read_to_string(&state_path).unwrap();
+        assert!(state.contains("native_snapshots"), "{state}");
         let fp = conflict.fingerprint();
         let status = resolve_conflict(&conflict, ConflictWinner::Aoe, &fp).unwrap();
         assert_eq!(status, ResolveStatus::Applied);
@@ -389,6 +410,76 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn a_stale_aoe_resolve_writes_no_global_config() {
+        let _home = set_tmp_home();
+        let conflict = make_conflict("claude");
+        forget_native("claude", "store", "fs").unwrap();
+
+        let fp = conflict.fingerprint();
+        let status = resolve_conflict(&conflict, ConflictWinner::Aoe, &fp).unwrap();
+
+        assert_eq!(status, ResolveStatus::Stale);
+        let app_dir = crate::session::get_app_dir().unwrap();
+        assert!(!app_dir.join("mcp.json").exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_store_write_failing_after_promotion_says_so_and_can_be_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return; // root writes into a read-only directory
+        }
+        let _home = set_tmp_home();
+        let conflict = make_conflict("claude");
+        // Only the drift store's directory is read-only, so the global write lands.
+        let path = mcp_state_path().unwrap();
+        let dir = path.with_file_name("ro");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::rename(&path, dir.join("state")).unwrap();
+        std::os::unix::fs::symlink(dir.join("state"), &path).unwrap();
+        drop(crate::session::LockedDataFile::open(&path).unwrap());
+        let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        let fp = conflict.fingerprint();
+
+        mode(0o500);
+        let failed = resolve_conflict(&conflict, ConflictWinner::Aoe, &fp);
+        mode(0o700);
+
+        let error = failed.unwrap_err();
+        assert!(
+            error.downcast_ref::<ChoiceNotRecorded>().is_some(),
+            "{error:?}"
+        );
+        let retried = resolve_conflict(&conflict, ConflictWinner::Aoe, &fp).unwrap();
+        assert_eq!(retried, ResolveStatus::Applied);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn keep_refuses_to_replace_a_different_global_server() {
+        let _home = set_tmp_home();
+        reconcile_agent(
+            "claude",
+            &read(r#"{ "mcpServers": { "fs": { "command": "a" } } }"#),
+        )
+        .unwrap();
+        let path = crate::session::get_app_dir().unwrap().join("mcp.json");
+        let global = r#"{ "mcpServers": { "fs": { "command": "b" } } }"#;
+        std::fs::write(&path, global).unwrap();
+
+        let err = keep_removed("claude", "store", "fs").unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<crate::session::mcp::mcp_overrides::McpWriteError>(),
+            Some(crate::session::mcp::mcp_overrides::McpWriteError::Exists(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), global);
+        let r = reconcile_agent("claude", &read(r#"{ "mcpServers": {} }"#)).unwrap();
+        assert_eq!(r.removed.len(), 1);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn keep_and_resolve_refuse_a_bundle_owned_name() {
         let _home = set_tmp_home();
         let conflict = make_conflict("claude");
@@ -414,7 +505,7 @@ mod tests {
         assert_eq!(r.conflicts[0].fingerprint(), fp);
 
         reconcile_agent("claude", &read(r#"{ "mcpServers": {} }"#)).unwrap();
-        let err = keep_removed("claude", "fs").unwrap_err();
+        let err = keep_removed("claude", "store", "fs").unwrap_err();
         assert!(matches!(
             err.downcast_ref::<crate::session::mcp::mcp_overrides::McpWriteError>(),
             Some(crate::session::mcp::mcp_overrides::McpWriteError::ReadOnly(

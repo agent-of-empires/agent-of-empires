@@ -87,6 +87,7 @@ impl Instance {
             ignored_at: None,
             hidden_at: None,
             snoozed_until: None,
+            unused_reset_at: None,
             unread: false,
             idle_dormant_since: None,
             pinned_at: None,
@@ -1367,6 +1368,11 @@ impl Instance {
         (crate::session::capture::store::transcript_layout(&execution.agent).is_some()
             && execution.filesystem == "host")
             .then_some((sid, execution))
+    }
+
+    /// What `before_session` printed for the launch in progress.
+    pub fn minted_host_env(&self) -> crate::acp::mcp_rewrite::McpCredentialEnv {
+        self.pending_host_env.clone().into()
     }
 
     /// Legacy route markers follow current launch configuration so alias changes stay visible.

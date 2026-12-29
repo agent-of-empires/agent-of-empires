@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use rattles::presets::prelude as spinners;
 
+use super::ask::AskText;
 use super::bindings::ActionId;
 use super::hover_preview::HoverBody;
 use super::update_bar::UpdateBar;
@@ -1088,7 +1089,7 @@ impl HomeView {
         self.footer_buttons.clear();
         self.tips_badge_rect = None;
         self.web_link_rect = None;
-        self.telemetry_ask_targets.clear();
+        self.home_ask_targets.clear();
         self.setting_notice_dismiss = None;
         self.update_bar_drawn = false;
         if !self.show_shortcut_bar {
@@ -1214,7 +1215,7 @@ impl HomeView {
             || self.hidden_pull.is_some();
         let has_update_bar = update_bar.is_some();
         // Live send relays `+` and `-` to the agent, so the question waits until it ends.
-        let show_telemetry_ask = self.telemetry_ask && !self.is_live_send_capturing();
+        let ask = self.home_ask().filter(|_| !self.is_live_send_capturing());
         let setting_notice = if self.is_live_send_capturing() {
             None
         } else {
@@ -1225,7 +1226,7 @@ impl HomeView {
         if last_prompt.is_some() {
             constraints.push(Constraint::Length(1)); // last-prompt footer
         }
-        if show_telemetry_ask {
+        if ask.is_some() {
             constraints.push(Constraint::Length(1));
         }
         if let Some(rows) = &setting_notice {
@@ -1248,7 +1249,7 @@ impl HomeView {
             next_row += 1;
             i
         });
-        let telemetry_ask_idx = show_telemetry_ask.then(|| {
+        let ask_idx = ask.as_ref().map(|_| {
             let i = next_row;
             next_row += 1;
             i
@@ -1365,8 +1366,8 @@ impl HomeView {
         if let (Some(idx), Some(text)) = (last_prompt_idx, last_prompt.as_deref()) {
             self.render_last_prompt_footer(frame, main_chunks[idx], theme, text);
         }
-        if let Some(idx) = telemetry_ask_idx {
-            self.render_telemetry_ask(frame, main_chunks[idx], theme);
+        if let (Some(idx), Some(ask)) = (ask_idx, ask) {
+            self.render_home_ask(frame, main_chunks[idx], theme, ask.text());
         }
         if let (Some(idx), Some(rows)) = (setting_notice_idx, setting_notice.as_deref()) {
             self.render_setting_notice(frame, main_chunks[idx], theme, rows);
@@ -1471,6 +1472,7 @@ impl HomeView {
             skills_manager_dialog,
             command_palette,
             tool_picker_dialog,
+            plugin_link_picker_dialog,
             send_message_dialog,
             permission_response_dialog,
             agent_question_dialog,
@@ -1988,6 +1990,7 @@ impl HomeView {
             || self.plugin_manager_dialog.is_some()
             || self.skills_manager_dialog.is_some()
             || self.command_palette.is_some()
+            || self.plugin_link_picker_dialog.is_some()
             || self.send_message_dialog.is_some()
             || self.update_confirm_dialog.is_some()
             || serve_open
@@ -2423,7 +2426,10 @@ impl HomeView {
             return Line::from(line_spans);
         };
 
-        let show_structured = inst.is_structured() && self.show_structured_badge;
+        let unused_badge = self.is_marked_unused(id).then_some(" unused");
+        // A list of the usual width has no room for both.
+        let show_structured =
+            inst.is_structured() && self.show_structured_badge && unused_badge.is_none();
         let badge_text: Option<&'static str> =
             if self.view_mode == ViewMode::Terminal && inst.is_sandboxed() {
                 Some(match self.get_terminal_mode(id) {
@@ -2443,7 +2449,8 @@ impl HomeView {
         let setup_badge = inst.created_without_setup.then_some(" [no setup]");
         let badge_width = badge_text.map_or(0, |s| s.len())
             + terminal_badge.as_ref().map_or(0, |s| s.len())
-            + setup_badge.map_or(0, |s| s.len());
+            + setup_badge.map_or(0, |s| s.len())
+            + unused_badge.map_or(0, |s| s.len());
         let age = if self.show_activity_age {
             row_age(inst)
         } else {
@@ -2527,6 +2534,17 @@ impl HomeView {
         }
         if let Some(badge) = badge_text {
             let badge_style = Style::default().fg(theme.sandbox);
+            line_spans.push(Span::styled(
+                badge,
+                if is_selected {
+                    selected_row_style(badge_style, theme)
+                } else {
+                    badge_style
+                },
+            ));
+        }
+        if let Some(badge) = unused_badge {
+            let badge_style = Style::default().fg(theme.dimmed);
             line_spans.push(Span::styled(
                 badge,
                 if is_selected {
@@ -5603,7 +5621,7 @@ impl HomeView {
         frame.render_widget(Paragraph::new(Line::from(spans)).style(row_style), area);
     }
 
-    fn render_telemetry_ask(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    fn render_home_ask(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, ask: AskText) {
         let key = Style::default().fg(theme.accent).bold();
         let hint = Style::default().fg(theme.hint);
         // A key Home binds elsewhere is not offered; its label stays clickable.
@@ -5617,22 +5635,20 @@ impl HomeView {
                 ]
             }
         };
-        let share = answer('+', "share");
+        let yes = answer('+', ask.yes);
         let separator = Span::styled(" · ", hint);
-        let decline = answer('-', "no");
-        let answers =
-            share.iter().chain(&decline).map(Span::width).sum::<usize>() + separator.width();
+        let no = answer('-', ask.no);
+        let answers = yes.iter().chain(&no).map(Span::width).sum::<usize>() + separator.width();
         // A narrow row keeps both answers visible over the full question.
-        let full = " Share anonymous usage counts? ";
-        let text = if full.len() + answers <= area.width as usize {
-            full
+        let text = if ask.question.len() + 2 + answers <= area.width as usize {
+            ask.question
         } else {
-            " Usage counts? "
+            ask.short
         };
-        let question = Span::styled(text, Style::default().fg(theme.text));
+        let question = Span::styled(format!(" {text} "), Style::default().fg(theme.text));
 
         let mut x = area.x.saturating_add(question.width() as u16);
-        for (opt_in, spans) in [(true, &share[..]), (false, &decline[..])] {
+        for (target, spans) in [(true, &yes[..]), (false, &no[..])] {
             let width = spans.iter().map(Span::width).sum::<usize>() as u16;
             let rect = Rect {
                 x,
@@ -5642,17 +5658,17 @@ impl HomeView {
             }
             .intersection(area);
             if !rect.is_empty() {
-                self.telemetry_ask_targets.push((opt_in, rect));
+                self.home_ask_targets.push((target, rect));
             }
             x = x.saturating_add(width + separator.width() as u16);
         }
 
         let mut spans = vec![question];
-        spans.extend(share);
+        spans.extend(yes);
         spans.push(separator);
-        spans.extend(decline);
+        spans.extend(no);
         spans.push(Span::styled(
-            "  ·  counts only, never prompts or paths",
+            format!("  ·  {}", ask.remark),
             Style::default().fg(theme.dimmed),
         ));
         frame.render_widget(
