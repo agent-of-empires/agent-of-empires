@@ -417,14 +417,28 @@ test("two recordings at once, others wait their turn, and none starts once anoth
   assert.equal(answers.length, 3);
 });
 
-test("another speech server or provider gets no sound before the user allows it", async (t) => {
-  t.mock.timers.enable({ apis: ["Date"] });
+test("no recording goes out once its page or the app is left while the app asks the chosen server", async () => {
+  for (const [leave, says] of [
+    [(app: ReturnType<typeof phone>) => void (app.live.shown = STUDIO.origin), /not in front/],
+    [(app: ReturnType<typeof phone>) => app.desk.left(), /interrupted/],
+  ] as const) {
+    const app = phone();
+    const offer = (await app.status()).connection.provider;
+    app.speech[STUDIO.origin] = () => {
+      leave(app);
+      return json({ connection: SPEECH });
+    };
+    assert.match((await app.say(offer)).message, says);
+    assert.ok(app.got.every((line) => !line.includes("POST")));
+  }
+});
+
+test("another speech server or provider gets no sound before the user allows it", async () => {
   for (const next of [PAID, { ...SPEECH, address: "http://other:8090" }]) {
     const app = phone();
     const old = (await app.status()).connection.provider;
     app.speech[STUDIO.origin] = () => json({ connection: next });
-    // Also with the offer from before, as in Try again.
-    t.mock.timers.tick(61_000);
+    // Also with the offer from a moment before, as in Try again.
     assert.match((await app.say(old)).message, /not allowed yet/);
     const { connection } = await app.status();
     assert.match((await app.say(connection.provider)).message, /not allowed yet/);
@@ -470,8 +484,10 @@ test("a question from behind, or one that fails, does not end a recording that s
   await app.status();
   app.live.shown = MINI.origin;
   assert.equal((await app.say(offer)).text, "rebase the worktree");
+  const there = app.speech[STUDIO.origin]!;
   app.speech[STUDIO.origin] = () => Promise.reject(new TypeError("away for a moment"));
   assert.equal((await app.status()).connection.live_drafts, true);
+  app.speech[STUDIO.origin] = there;
   assert.equal((await app.say(offer)).text, "rebase the worktree");
 });
 

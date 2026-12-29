@@ -5,7 +5,7 @@ import { canStep, type SizeStep } from "./size.ts";
 const native = requireNativeModule<{
   onMac: boolean;
   setWindowTitle: (title: string) => Promise<void>;
-  clearServer: (origin: string) => Promise<boolean>;
+  clearServer: (origin: string, others: string[]) => Promise<boolean>;
   coverPages: (covered: boolean) => Promise<void>;
   forgetMicrophone: (server: string) => Promise<void>;
   showSizeMenu: (larger: boolean, smaller: boolean) => Promise<void>;
@@ -27,7 +27,8 @@ export function coverPages(covered: boolean): void {
 
 /** Forgets what a server's page stored: its sign-in, drafts and caches. Says whether none of that is left. For a server
  *  whose page is gone. */
-export const clearServer = (origin: string): Promise<boolean> => native.clearServer(origin).catch(() => false);
+export const clearServer = (origin: string, others: string[]): Promise<boolean> =>
+  native.clearServer(origin, others).catch(() => false);
 
 /** A server that was removed asks again before it uses the microphone, on every device. */
 export function forgetMicrophone(origin: string): void {

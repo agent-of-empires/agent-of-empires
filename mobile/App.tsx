@@ -283,9 +283,11 @@ function Home() {
           // After its page has gone, which could sign the phone up again.
           if (push) void forgetPush(push.phone, server.origin).catch(() => {});
           forgetMicrophone(server.origin);
+          const others = list.now().map((s) => s.origin);
+          const cleared = await clearServer(server.origin, others);
           const left = [
             ...(gone ? [] : ["It did not end its notifications. They may still arrive, but without their text."]),
-            ...((await clearServer(server.origin)) ? [] : ["Its sign-in could not be cleared from this device."]),
+            ...(cleared ? [] : ["Its sign-in could not be cleared from this device."]),
           ];
           if (left.length > 0) Alert.alert(`${server.name} is removed`, left.join(" "));
         },

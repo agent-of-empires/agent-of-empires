@@ -86,8 +86,6 @@ export const LIMITS = {
   free: { window: 12_500, day: 300_000 },
   paid: { window: 960, day: 14_400 },
 };
-/** A recording and Try again keep to one offer, so what it stands for is looked at again. */
-const CHECK_MS = 60_000;
 /** Of any kind, in ten minutes. */
 const MAX_REQUESTS = 900;
 /** Loading and answering together stay below the 15 seconds the dashboard waits. */
@@ -269,7 +267,6 @@ interface Offer {
   /** Null while the chosen server has not said it, or the user has not allowed it. */
   own: OwnSpeech | null;
   problem: Problem | null;
-  at: number;
 }
 
 const newId = () => Array.from({ length: 3 }, () => Math.random().toString(36).slice(2)).join("");
@@ -379,7 +376,7 @@ export class SpeechDesk {
     const own = typeof seen === "object" && allowed ? seen : null;
     const problem = typeof seen === "string" ? seen : allowed ? null : "new-speech";
     const last = this.offers.get(asking);
-    let offer: Offer = { id: `aoe-app-${newId()}`, from, own, problem, at: Date.now() };
+    let offer: Offer = { id: `aoe-app-${newId()}`, from, own, problem };
     if (last?.own && last.from === from) {
       // The same name for the same thing, or a second look would end a recording that still runs.
       if (last.own.by === own?.by) offer = { ...offer, id: last.id };
@@ -405,19 +402,22 @@ export class SpeechDesk {
     const done = await this.turn(asking, sound.length);
     if (typeof done === "string") return refuse(done);
     try {
-      if (!allowed()) return refuse("changed");
-      if (this.phone.shown() !== asking) return refuse("hidden");
+      await this.phone.inFront();
+      const { absences } = this;
+      const stopped = (): Problem | null => {
+        if (!allowed()) return "changed";
+        if (this.phone.shown() !== asking) return "hidden";
+        return absences === this.absences ? null : "interrupted";
+      };
+      const before = stopped();
+      if (before) return refuse(before);
       if (!offer.own) return refuse(offer.problem ?? "failed");
-      if (Date.now() - offer.at > CHECK_MS) {
-        const seen = await this.look(offer.from);
-        if (!allowed()) return refuse("changed");
-        if (typeof seen !== "object") return refuse(seen);
-        if (seen.by !== offer.own.by) return refuse("new-speech");
-        offer.at = Date.now();
-      }
-      const problem = await this.reach(offer.from);
-      if (!allowed()) return refuse("changed");
-      if (problem) return refuse(problem);
+      // For each recording, as the chosen server's setup can change at any time.
+      const seen = await this.ask(offer.from);
+      const meanwhile = stopped();
+      if (meanwhile) return refuse(meanwhile);
+      if (typeof seen !== "object") return refuse(seen);
+      if (seen.by !== offer.own.by) return refuse("new-speech");
       const over = this.spend(asking, offer.from, Math.max(1, seconds), offer.own.free);
       if (over) return refuse(over);
       const { provider } = offer.own;

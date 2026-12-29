@@ -19,20 +19,27 @@ final class ServerData: NSObject, WKNavigationDelegate {
     """
 
   private let web = WKWebView(frame: .zero)
+  private let origin: URL
+  private let others: [URL]
   private var loaded: CheckedContinuation<Void, Never>?
 
-  /// Says whether no sign-in, draft or database is left.
-  static func clear(_ origin: URL) async -> Bool {
-    let page = ServerData()
-    await page.open(origin)
-    _ = await page.clearOnce(origin)
+  private init(_ origin: URL, others: [URL]) {
+    self.origin = origin
+    self.others = others
+  }
+
+  /// Says whether no sign-in, draft or database is left. `others` are the servers that stay in the list.
+  static func clear(_ origin: URL, others: [URL]) async -> Bool {
+    let page = ServerData(origin, others: others)
+    await page.open()
+    _ = await page.clearOnce()
     // The server's page has just closed, and can still store a last draft.
     try? await Task.sleep(nanoseconds: 1_000_000_000)
-    return await page.clearOnce(origin)
+    return await page.clearOnce()
   }
 
   /// An empty page at the server's address, without asking the server.
-  private func open(_ origin: URL) async {
+  private func open() async {
     web.navigationDelegate = self
     await withCheckedContinuation { done in
       loaded = done
@@ -40,18 +47,21 @@ final class ServerData: NSObject, WKNavigationDelegate {
     }
   }
 
-  private func clearOnce(_ origin: URL) async -> Bool {
+  private func clearOnce() async -> Bool {
     let left = try? await web.callAsyncJavaScript(Self.script, contentWorld: .page) as? Int
     let cookies = WKWebsiteDataStore.default().httpCookieStore
-    for cookie in await cookies.allCookies() where isOf(origin, cookie) { await cookies.deleteCookie(cookie) }
-    let signedIn = await cookies.allCookies().contains { isOf(origin, $0) }
+    for cookie in await cookies.allCookies() where goes(cookie) { await cookies.deleteCookie(cookie) }
+    let signedIn = await cookies.allCookies().contains { goes($0) }
     return left == 0 && !signedIn
   }
 
-  /// One for a whole domain stays, as other servers may share it: that of a sign-in in front of several, for example.
-  private func isOf(_ origin: URL, _ cookie: HTTPCookie) -> Bool {
+  /// aoe's own are for its host alone. One with a dot in front, as from a sign-in in front of several servers, also
+  /// counts for the hosts below, and stays while another server uses it.
+  private func goes(_ cookie: HTTPCookie) -> Bool {
+    guard let host = origin.host?.lowercased() else { return false }
     let domain = cookie.domain.lowercased()
-    return (domain.hasPrefix(".") ? String(domain.dropFirst()) : domain) == origin.host?.lowercased()
+    if domain == host { return true }
+    return domain == ".\(host)" && !others.contains { ".\($0.host?.lowercased() ?? "")".hasSuffix(domain) }
   }
 
   func webView(_ web: WKWebView, didFinish navigation: WKNavigation!) { finish() }

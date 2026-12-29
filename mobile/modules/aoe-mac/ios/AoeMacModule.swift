@@ -18,7 +18,9 @@ public class AoeMacModule: Module {
     }.runOnQueue(.main)
 
     // On every device. Says whether nothing is left.
-    AsyncFunction("clearServer") { (origin: URL) async -> Bool in await ServerData.clear(origin) }
+    AsyncFunction("clearServer") { (origin: URL, others: [URL]) async -> Bool in
+      await ServerData.clear(origin, others: others)
+    }
 
     // The yes that modules/page-top/ios/PageTop.m keeps, on every device.
     AsyncFunction("forgetMicrophone") { (server: String) in
