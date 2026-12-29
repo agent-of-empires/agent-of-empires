@@ -527,6 +527,23 @@ fn sanitize_label(raw: &str) -> String {
     }
 }
 
+pub(crate) fn check_preserved_passkeys(
+    app_dir: &Path,
+    passphrase: Option<&str>,
+) -> anyhow::Result<()> {
+    let Some(passphrase) = passphrase else {
+        return Ok(());
+    };
+    if let Some(store) = load_store(&app_dir.join(STORE_FILE))? {
+        anyhow::ensure!(
+            store.credentials.is_empty() || store.passphrase_hash.as_deref()
+                .is_some_and(|hash| argon2_verify(passphrase, hash)),
+            "Stop and start the Daemon explicitly to change the passphrase protecting saved passkeys"
+        );
+    }
+    Ok(())
+}
+
 fn load_store(path: &Path) -> anyhow::Result<Option<PersistedStore>> {
     check_path_security(path)?;
     let bytes = match std::fs::read(path) {

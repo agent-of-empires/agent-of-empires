@@ -5,7 +5,8 @@ import { useCallback, useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useTranscriptScroll } from "./useTranscriptScroll";
-import { saveScrollState } from "../../lib/acpScrollState";
+import { clearAcpCache } from "../../hooks/acpSession/stateCache";
+import { loadScrollState, saveScrollState } from "../../lib/acpScrollState";
 
 class FakeResizeObserver {
   static instances: FakeResizeObserver[] = [];
@@ -56,7 +57,7 @@ function box(top: number, bottom: number): DOMRect {
 }
 
 function Harness({ metrics, sessionId, folded, closed, streamed }: HarnessProps) {
-  const { viewportRef, belowViewportRef, messagesContentRef } = useTranscriptScroll({
+  const { viewportRef, belowViewportRef, messagesContentRef, scrollToMessage } = useTranscriptScroll({
     sessionId,
     canLoadEarlierHistory: false,
     loadEarlierHistory: () => {},
@@ -104,7 +105,7 @@ function Harness({ metrics, sessionId, folded, closed, streamed }: HarnessProps)
       tool output
     </section>
   ) : (
-    <article ref={setCard} data-tool-id="tool-1">
+    <article ref={setCard} data-tool-id="tool-1" data-message-id="near-the-end">
       tool output
     </article>
   );
@@ -116,6 +117,9 @@ function Harness({ metrics, sessionId, folded, closed, streamed }: HarnessProps)
         {streamed && <p>Follow-up text</p>}
       </div>
       <div ref={belowViewportRef} />
+      <button type="button" onClick={() => scrollToMessage("near-the-end")}>
+        Go
+      </button>
     </div>
   );
 }
@@ -160,4 +164,79 @@ describe("useTranscriptScroll fold corrections", () => {
     act(() => contentObserver(content).fire());
     expect(viewport.scrollTop).toBe(1140);
   });
+});
+
+it("keeps the reader's place while an open file or a maximized dock hides the viewport", () => {
+  const reading = { clientHeight: 100, scrollHeight: 1200, scrollTop: 240, cardPageTop: 1150 };
+  const metrics: Metrics = { ...reading, scrollTop: 1100 };
+  const sessionId = "covered-reader";
+  const harness = (streamed: boolean) => (
+    <Harness metrics={metrics} sessionId={sessionId} folded={false} closed={false} streamed={streamed} />
+  );
+  const view = render(harness(false));
+  const viewport = view.getByTestId("viewport") as HTMLDivElement;
+  const observer = contentObserver(view.getByTestId("content"));
+  // Leaving the bottom saves 600, so a saved 240 can only come from the `pagehide` below.
+  for (const top of [1100, 600, reading.scrollTop]) {
+    act(() => {
+      viewport.scrollTop = top;
+      viewport.dispatchEvent(new Event("scroll"));
+    });
+  }
+
+  // Without layout everything measures 0; the browser gives the scroll position back with the layout.
+  Object.assign(metrics, { clientHeight: 0, scrollHeight: 0, scrollTop: 0 });
+  view.rerender(harness(true));
+  act(() => observer.fire());
+  act(() => window.dispatchEvent(new Event("pagehide")));
+  expect(loadScrollState(sessionId)).toMatchObject({ stuck: false, top: 240 });
+
+  Object.assign(metrics, reading);
+  act(() => observer.fire());
+  expect(viewport.scrollTop).toBe(240);
+});
+
+it.each([
+  ["a sign-out", undefined],
+  ["its deletion", "cleared"],
+])("doesn't store the place again when the view closes after %s, but does in a view opened later", (_, cleared) => {
+  const metrics: Metrics = { clientHeight: 100, scrollHeight: 1200, scrollTop: 1100, cardPageTop: 1150 };
+  const readAt = (top: number) => {
+    const view = render(
+      <Harness metrics={metrics} sessionId="cleared" folded={false} closed={false} streamed={false} />,
+    );
+    const viewport = view.getByTestId("viewport");
+    act(() => {
+      viewport.scrollTop = top;
+      viewport.dispatchEvent(new Event("scroll"));
+    });
+    return view;
+  };
+  const open = readAt(600);
+  expect(loadScrollState("cleared")).toMatchObject({ stuck: false });
+  clearAcpCache(cleared);
+  open.unmount();
+  expect(loadScrollState("cleared")).toBeNull();
+
+  readAt(300).unmount();
+  expect(loadScrollState("cleared")).toMatchObject({ stuck: false, top: 300 });
+});
+
+it("keeps a phone's reader at a message they went to that is close to the end", () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  vi.stubGlobal("CSS", { escape: (id: string) => id });
+  const metrics: Metrics = { clientHeight: 100, scrollHeight: 1200, scrollTop: 1100, cardPageTop: 1098 };
+  const view = render(<Harness metrics={metrics} sessionId="went" folded={false} closed={false} streamed={false} />);
+  const viewport = view.getByTestId("viewport") as HTMLDivElement;
+  const scrolled = () => act(() => viewport.dispatchEvent(new Event("scroll")));
+  scrolled();
+  // Their last swipe still counts as one.
+  act(() => viewport.dispatchEvent(new Event("touchmove")));
+  act(() => view.getByRole("button", { name: "Go" }).click());
+  scrolled();
+  for (const grown of [1205, 1400]) {
+    metrics.scrollHeight = grown;
+    act(() => contentObserver(view.getByTestId("content")).fire());
+    expect(viewport.scrollTop).toBe(1090);
+  }
 });

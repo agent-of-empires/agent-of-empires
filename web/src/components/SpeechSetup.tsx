@@ -1,9 +1,9 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { flushSync } from "react-dom";
+import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
 import { Check, ChevronRight } from "lucide-react";
 
 import {
   connectSpeech,
+  explainSpeech,
   fetchSpeech,
   fetchSpeechModels,
   forgetSpeech,
@@ -12,6 +12,7 @@ import {
   type SpeechSignIn,
   type SpeechStatus,
 } from "../lib/api";
+import { useBusy } from "../hooks/useBusy";
 import { writeClipboard } from "../lib/clipboard";
 import {
   BUTTON_DANGER_GHOST_SM,
@@ -26,6 +27,7 @@ import {
   INPUT,
   SECTION_HEADING,
 } from "../lib/surfaces";
+import { MyWords } from "./MyWords";
 
 const GUIDES = {
   mac: {
@@ -129,18 +131,6 @@ function RunGuide() {
   );
 }
 
-/** A locked form drops the keyboard focus; this puts it back once the form is open again. */
-function useBusy() {
-  const [busy, setBusy] = useState(false);
-  const focused = useRef<HTMLElement | null>(null);
-  const change = (next: boolean) => {
-    if (next) focused.current = document.activeElement as HTMLElement | null;
-    flushSync(() => setBusy(next));
-    if (!next && document.activeElement === document.body) focused.current?.focus();
-  };
-  return [busy, change] as const;
-}
-
 const shortAddress = (address: string) => address.replace(/^https?:\/\//, "");
 
 function Working({
@@ -174,7 +164,7 @@ function Working({
     const result = await connectSpeech({ provider: connection.provider, address: connection.address, model });
     setBusy(false);
     if (result.ok) onSaved(result.connection, result.seconds);
-    else setError(explain(result.code, result.message));
+    else setError(explainSpeech(result));
   };
   const forget = async () => {
     setError(null);
@@ -182,7 +172,7 @@ function Working({
     const result = await forgetSpeech();
     setBusy(false);
     if (result.ok) onForgotten();
-    else setError(explain(result.code, result.message));
+    else setError(explainSpeech(result));
   };
   return (
     <fieldset disabled={busy} className="min-w-0 space-y-2">
@@ -242,15 +232,20 @@ function Problem({ text }: { text: string | null }) {
   ) : null;
 }
 
-/** The Daemon words what went wrong with the Speech server, the same for every Client. */
-function explain(code: string | null, message: string | null): string {
-  if (code === "elevation_required") return "Confirm your passphrase, then try again.";
-  if (code === null) return "Could not reach the Daemon.";
-  return message ?? "That did not work.";
-}
-
 /** Connects aoe to a Speech server: own or cloud, then one field. The Daemon finds out the rest. */
-export function SpeechSetup({ readOnly = false, onConnected }: { readOnly?: boolean; onConnected?: () => void }) {
+export function SpeechSetup({
+  readOnly = false,
+  onConnected,
+  onSuggested,
+  showSuggested,
+}: {
+  readOnly?: boolean;
+  onConnected?: () => void;
+  /** The number of suggested words that wait may have changed. */
+  onSuggested?: () => void;
+  /** A new object opens the suggested words. */
+  showSuggested?: object | null;
+}) {
   const [status, setStatus] = useState<SpeechStatus | null>(null);
   const [failed, setFailed] = useState(false);
   const [seconds, setSeconds] = useState<number | null>(null);
@@ -290,6 +285,7 @@ export function SpeechSetup({ readOnly = false, onConnected }: { readOnly?: bool
     setKey("");
     setOther(null);
     setNeedsSignIn(false);
+    onSuggested?.();
     onConnected?.();
   };
   const restart = () => {
@@ -307,9 +303,9 @@ export function SpeechSetup({ readOnly = false, onConnected }: { readOnly?: bool
     if (result.ok) return saved(result.connection, result.seconds);
     if (result.code === "speech_sign_in_refused") {
       setNeedsSignIn(true);
-      setError(request.sign_in ? explain(result.code, result.message) : null);
+      setError(request.sign_in ? explainSpeech(result) : null);
     } else {
-      setError(explain(result.code, result.message));
+      setError(explainSpeech(result));
     }
   };
 
@@ -351,10 +347,14 @@ export function SpeechSetup({ readOnly = false, onConnected }: { readOnly?: bool
           onForgotten={() => {
             restart();
             setStatus({ ...status, connection: null });
+            onSuggested?.();
             setWhere(null);
             setAddress("");
           }}
         />
+        {status.connection.provider === "own" && !readOnly && (
+          <MyWords onSuggested={onSuggested} showSuggested={showSuggested} />
+        )}
       </div>
     );
   }

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Validate web/tests/coverage-matrix.json.
+// Validate web/tests/coverage-matrix.json and the paths in codecov.yml.
 //
 // Checks:
 //   1. Every `specs[]` path referenced exists on disk (relative to web/).
@@ -11,6 +11,8 @@
 //        b. coverage-matrix.exempt.json's `exempt[].path`.
 //   5. Every exempt entry has a `reason`.
 //   6. No two surfaces share an `id`.
+//   7. Every `components[]` path, exempt `path` and codecov.yml `paths:` item
+//      (minus a trailing `/**`) exists on disk (relative to the repo root).
 //
 // Run from anywhere; paths are resolved relative to this file.
 //
@@ -27,6 +29,7 @@ const repoRoot = resolve(webDir, "..");
 
 const matrixPath = resolve(__dirname, "coverage-matrix.json");
 const exemptPath = resolve(__dirname, "coverage-matrix.exempt.json");
+const codecovPath = resolve(repoRoot, "codecov.yml");
 const componentsRoot = resolve(webDir, "src", "components");
 
 async function pathExists(p) {
@@ -36,6 +39,23 @@ async function pathExists(p) {
   } catch {
     return false;
   }
+}
+
+// Not a YAML parser, so that CI can run this without installing anything.
+function codecovPaths(yaml) {
+  const out = [];
+  let keyIndent = Infinity;
+  for (const line of yaml.split(/\r?\n/)) {
+    if (/^\s*(#.*)?$/.test(line)) continue;
+    const item = line.match(/^(\s*)-\s*["']?([^"'\s#]+)/);
+    if (item && item[1].length >= keyIndent) {
+      out.push(item[2].replace(/\/\*\*$/, ""));
+    } else {
+      const key = line.match(/^(\s*)paths:\s*(#.*)?$/);
+      keyIndent = key ? key[1].length : Infinity;
+    }
+  }
+  return out;
 }
 
 async function walkTsx(dir) {
@@ -69,6 +89,14 @@ async function main() {
   const matrix = JSON.parse(await readFile(matrixPath, "utf8"));
   const exempt = JSON.parse(await readFile(exemptPath, "utf8"));
   const exemptPaths = new Set(exempt.exempt.map((e) => e.path));
+  const fromCodecov = codecovPaths(await readFile(codecovPath, "utf8"));
+  if (fromCodecov.length === 0) {
+    errors.push("codecov.yml: found no paths to check");
+  }
+  const listed = [
+    ...exempt.exempt.map((e) => ["coverage-matrix.exempt.json", e.path]),
+    ...fromCodecov.map((p) => ["codecov.yml", p]),
+  ];
 
   for (const e of exempt.exempt) {
     if (!e.reason || typeof e.reason !== "string") {
@@ -109,10 +137,7 @@ async function main() {
         errors.push(`coverage-matrix.json: surface '${tag}' (${surface.kind}) has no specs`);
       } else {
         for (const spec of surface.specs) {
-          const specPath = resolve(webDir, spec);
-          if (!(await pathExists(specPath))) {
-            errors.push(`coverage-matrix.json: surface '${tag}' references missing spec '${spec}'`);
-          }
+          listed.push([`coverage-matrix.json: surface '${tag}'`, `web/${spec}`]);
         }
       }
     } else {
@@ -120,6 +145,13 @@ async function main() {
     }
     for (const c of surface.components ?? []) {
       seenComponents.add(c);
+      listed.push([`coverage-matrix.json: surface '${tag}'`, c]);
+    }
+  }
+
+  for (const [source, path] of listed) {
+    if (!(await pathExists(resolve(repoRoot, path)))) {
+      errors.push(`${source} references missing path '${path}'`);
     }
   }
 

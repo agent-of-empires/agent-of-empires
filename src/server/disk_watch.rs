@@ -442,10 +442,25 @@ mod tests {
         }
 
         write(false);
+        // `Storage::new_unwatched` carries a noop watcher, so no in-process
+        // notification fires; nudge the live file-watch service to simulate the
+        // kernel event deterministically instead of waiting on FSEvents.
+        crate::file_watch::test_support::notify_local_change(
+            &state.file_watch,
+            &crate::session::get_profile_dir_path("lifecycle-p1")
+                .expect("profile dir")
+                .join("sessions.json"),
+        );
         let created = next(&mut rx).await;
         assert_eq!(created.kind, LifecycleKind::Created);
         assert_eq!(created.session_id, inst.id);
         write(true);
+        crate::file_watch::test_support::notify_local_change(
+            &state.file_watch,
+            &crate::session::get_profile_dir_path("lifecycle-p1")
+                .expect("profile dir")
+                .join("sessions.json"),
+        );
         assert_eq!(next(&mut rx).await.kind, LifecycleKind::Archived);
 
         consumer.abort();

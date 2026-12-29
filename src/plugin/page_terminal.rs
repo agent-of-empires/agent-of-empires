@@ -1,7 +1,7 @@
 //! The tmux pane behind a plugin page's terminal view: one per page, started on request and
 //! kept until the plugin no longer provides it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{bail, Context, Result};
@@ -12,10 +12,13 @@ use super::registry::PluginRegistry;
 use super::ui_state::{TerminalPage, TerminalPageState};
 use crate::session::environment::shell_escape;
 use crate::session::Config;
-use crate::tmux::utils::{append_session_setup_args, probe_pane, sanitize_session_name, PaneProbe};
+pub use crate::tmux::utils::input_pane;
+use crate::tmux::utils::{
+    append_session_setup_args, name_digest, probe_pane, running_by_kind, sanitize_session_name,
+    PaneProbe,
+};
 use crate::tmux::{
-    append_session_kind_args, run_tmux_command_with_timeout, tmux_no_server_running, SessionKind,
-    PAGE_PREFIX,
+    append_session_kind_args, run_tmux_command_with_timeout, SessionKind, PAGE_PREFIX,
 };
 
 /// Keeps a start from landing between a cleanup's read of the plugins and its kills. Holds whether
@@ -48,21 +51,13 @@ fn plugins_on_disk() -> Result<(Config, PluginRegistry)> {
     Ok((config, registry))
 }
 
-fn digest(parts: &[&str], len: usize) -> String {
-    use sha2::{Digest, Sha256};
-    let hash = Sha256::digest(parts.join("\0"));
-    let mut hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
-    hex.truncate(len);
-    hex
-}
-
 /// The start of every page pane's name here. It names the app dir, because Daemons of two app dirs
 /// can share one tmux server and must not stop each other's panes.
 fn name_prefix() -> Result<String> {
     let app_dir = crate::session::get_app_dir()?;
     Ok(format!(
         "{PAGE_PREFIX}{}_",
-        digest(&[&app_dir.to_string_lossy()], 8)
+        name_digest(&[&app_dir.to_string_lossy()], 8)
     ))
 }
 
@@ -71,7 +66,7 @@ fn plugin_prefix(prefix: &str, plugin_id: &str) -> String {
     format!(
         "{prefix}{}_{}",
         sanitize_session_name(plugin_id),
-        digest(&[plugin_id], 8)
+        name_digest(&[plugin_id], 8)
     )
 }
 
@@ -79,7 +74,7 @@ fn session_name(prefix: &str, plugin_id: &str, page_id: &str) -> String {
     format!(
         "{}_{}",
         plugin_prefix(prefix, plugin_id),
-        digest(&[page_id], 12)
+        name_digest(&[page_id], 12)
     )
 }
 
@@ -187,42 +182,6 @@ fn stop(name: &str) -> Result<()> {
 /// The tmux session, whether it was started, and the pane to type into.
 pub type Opened = (String, bool, Option<crate::session::LegacyToolObservation>);
 
-/// The identity of the view's pane, while its program runs.
-pub fn input_pane(name: &str) -> Option<crate::session::LegacyToolObservation> {
-    let deadline = crate::tmux::TmuxCommandDeadline::new();
-    let (pane, state, _) = crate::tmux::utils::observe_pane(name, &deadline).ok()??;
-    (state == PaneProbe::Alive).then_some(pane)
-}
-
-/// The running views, each with whether its program ended. `None` when that can't be told: without
-/// tmux, or without a folder for its output.
-fn views(prefix: &str) -> Result<Option<HashMap<String, bool>>> {
-    let output = match run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
-        "list-panes",
-        "-a",
-        "-F",
-        "#{@aoe_kind}|#{pane_dead}|#{session_name}",
-    ])) {
-        Ok(output) if output.status.success() => output,
-        Ok(output) if tmux_no_server_running(&output.stderr) => return Ok(Some(HashMap::new())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Ok(output) => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
-        Err(error) => return Err(error.into()),
-    };
-    // An agent's title can give it a name with this prefix. The program has the first pane, as in
-    // `probe_pane`; reversed, so that it is the one kept.
-    let views = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .rev()
-        .filter_map(|line| line.split_once('|'))
-        .filter(|(kind, _)| SessionKind::from_marker(kind) == Some(SessionKind::Page))
-        .filter_map(|(_, view)| view.split_once('|'))
-        .filter(|(_, name)| name.starts_with(prefix))
-        .map(|(dead, name)| (name.to_owned(), dead == "1"))
-        .collect();
-    Ok(Some(views))
-}
-
 /// Name the tmux session of each page whose program runs, and mark those whose program ended.
 /// Clients poll this, so it asks tmux only when a view may run.
 pub fn mark_views(pages: &mut [TerminalPage]) {
@@ -230,7 +189,7 @@ pub fn mark_views(pages: &mut [TerminalPage]) {
         return;
     }
     let Ok(prefix) = name_prefix() else { return };
-    let Ok(Some(views)) = views(&prefix) else {
+    let Ok(Some(views)) = running_by_kind(SessionKind::Page, &prefix) else {
         return;
     };
     for page in pages {
@@ -264,7 +223,7 @@ pub(crate) fn stop_undeclared() {
 /// was turned on in between isn't taken for undeclared.
 fn try_stop_undeclared() -> Result<bool> {
     let prefix = name_prefix()?;
-    let Some(running) = views(&prefix)? else {
+    let Some(running) = running_by_kind(SessionKind::Page, &prefix)? else {
         return Ok(true);
     };
     let running: Vec<&str> = running.keys().map(String::as_str).collect();
@@ -553,7 +512,7 @@ mod tests {
         *lock() = true;
         {
             let gone = home.path().join("gone");
-            let _tmpdir = EnvGuard::set(&[("TMPDIR", &gone)]);
+            let _path = EnvGuard::set(&[("PATH", &gone)]);
             stop_undeclared();
         }
         assert_eq!(probe_pane(off.name()), PaneProbe::Alive);

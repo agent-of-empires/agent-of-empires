@@ -2,7 +2,7 @@
 """Decide whether a Featured pins PR may merge itself.
 
     python3 .github/scripts/check-pin-pr.py --pr <number> --sha <head> --repo <owner/repo> --recompute <aoe-featured-pins>
-    python3 .github/scripts/check-pin-pr.py --pr <number> --sha <head> --repo <owner/repo> --author <login>
+    python3 .github/scripts/check-pin-pr.py --pr <number> --sha <head> --repo <owner/repo> --author <user id>...
     python3 .github/scripts/check-pin-pr.py --ineligible <plugin id> --repo <owner/repo>
     python3 .github/scripts/check-pin-pr.py --barred <plugin id> --repo <owner/repo> --main <index> --index <index>
     python3 .github/scripts/check-pin-pr.py --self-test
@@ -12,7 +12,7 @@ as it stands (any other change, a failed check, a change request). It reads the
 PR through the API as data and runs nothing from it.
 
 A PR qualifies when it comes from this repository's `featured-pin/<id>` branch,
-was opened by `--author` (the token the Featured pins workflow pushes with),
+was opened by an `--author` (a user whose token the Featured pins workflow uses),
 changes only `plugins/featured.toml`, and there only adds versions to the
 `<id>` entry, each a published stable release of that entry's
 `gh:agent-of-empires/...` source. That repository must require an approval on
@@ -26,7 +26,7 @@ those same trees may ask for `web_images`, which rests on a review here (ADR
 0005). It runs in a job without the merge token. Both jobs need main's full history
 checked out, for the pins main once withdrew.
 `--author` also needs the branch's newest
-push to be the head, pushed by that user, so a commit anyone else pushed never
+push to be the head, pushed by one of them, so a commit anyone else pushed never
 merges itself.
 
 `--ineligible` prints the tags of the unpinned releases the merge would refuse,
@@ -154,16 +154,16 @@ def check_states(required, jobs):
     return "ok"
 
 
-def last_push(activity, sha, author):
-    """None when the branch's newest activity pushed `sha` as `author`, else why not."""
+def last_push(activity, sha, authors):
+    """None when the branch's newest activity pushed `sha` as one of the user ids `authors`, else why not."""
     if not activity:
         return "the branch has no recorded push"
     latest = activity[0]
-    who = (latest.get("actor") or {}).get("login")
+    who = latest.get("actor") or {}
     if latest.get("after") != sha:
         return f"the branch's newest push is not {sha}"
-    if who != author:
-        return f"{who} pushed {sha}, not {author}"
+    if who.get("id") not in authors:
+        return f"{who.get('login')} pushed {sha}, not the Featured pins workflow"
     if latest.get("activity_type") not in ("push", "force_push", "branch_creation"):
         return f"{sha} came from a {latest.get('activity_type')}"
     return None
@@ -350,12 +350,12 @@ def list_ineligible(repo, plugin):
             print(tag)
 
 
-def decide(repo, number, sha, author=None, tool=None):
+def decide(repo, number, sha, authors=None, tool=None):
     """(exit code, reason) for one PR at head `sha`."""
     pr = api(f"repos/{repo}/pulls/{number}")[0]
     plugin = pr["head"]["ref"][len(BRANCH):]
     if (pr["state"] != "open" or pr["base"]["ref"] != "main" or pr["head"]["repo"]["full_name"] != repo
-            or not pr["head"]["ref"].startswith(BRANCH) or (author and pr["user"]["login"] != author)):
+            or not pr["head"]["ref"].startswith(BRANCH) or (authors and pr["user"]["id"] not in authors)):
         return 1, "not a Featured pins PR"
     if pr["draft"]:
         return 2, "a draft: it waits until it is ready"
@@ -399,8 +399,8 @@ def decide(repo, number, sha, author=None, tool=None):
         return 2, "required checks are still running"
     if state != "ok":
         return 1, state
-    if author:
-        why = last_push(api(f"repos/{repo}/activity?ref=refs/heads/{pr['head']['ref']}&per_page=1", paginate=False), sha, author)
+    if authors:
+        why = last_push(api(f"repos/{repo}/activity?ref=refs/heads/{pr['head']['ref']}&per_page=1", paginate=False), sha, authors)
         if why:
             return 1, why
     if tool:
@@ -575,16 +575,17 @@ def self_test():
             got = check_states([{"context": c} if isinstance(c, str) else c for c in required], last_jobs("o/r", "s1"))
         if not got.startswith(want):
             bad.append(f"{name}: {got}")
-    pushed = lambda kind="force_push", who="bot", after="s1": [{"activity_type": kind, "actor": {"login": who}, "after": after}]
+    pushed = lambda kind="force_push", who=1, after="s1": [{"activity_type": kind, "actor": {"login": "bot", "id": who}, "after": after}]
     pushes = [
         ("the bot's push", pushed(), None),
-        ("someone else's push", pushed(who="mallory"), "mallory pushed"),
+        ("the older author's push", pushed(who=2), None),
+        ("a push by another account that took the login", pushed(who=3), "bot pushed s1, not"),
         ("a newer push", pushed(after="s2"), "is not s1"),
         ("a merge from the page", pushed(kind="merge_queue_merge"), "came from a"),
         ("no activity", [], "no recorded push"),
     ]
     for name, activity, want in pushes:
-        got = last_push(activity, "s1", "bot")
+        got = last_push(activity, "s1", [1, 2])
         if (got is None) != (want is None) or (want and want not in got):
             bad.append(f"{name}: {got}")
     good, swapped = "sha256:" + "b" * 64, "sha256:" + "d" * 64
@@ -595,8 +596,12 @@ def self_test():
     ]
     bad += [f"{name}: {mismatched(['1.1.0'], head, again)}" for name, head, again, want in hashes
             if mismatched(["1.1.0"], head, again) != want]
-    pr = {"state": "open", "draft": False, "user": {"login": "bot"}, "base": {"ref": "main"},
+    pr = {"state": "open", "draft": False, "user": {"login": "bot", "id": 3}, "base": {"ref": "main"},
           "head": {"ref": "featured-pin/acme.a", "sha": "s1", "repo": {"full_name": "o/r"}}}
+    with patch.dict(globals(), api=lambda path: [pr]):
+        opened = [decide("o/r", 1, "s2", authors=ids)[1] for ids in ([1, 2], [1, 3])]
+    if opened != ["not a Featured pins PR", "the head moved past s2"]:
+        bad.append(f"the PR's author: {opened}")
     checks = lambda app: [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "Clippy", "integration_id": app}]}}]
     # Each branch was cut from `base`; main is where it is now. `want` is the reason given.
     metadata = added.replace("1.1.0", "1.1.0+build.1")
@@ -768,7 +773,7 @@ def main():
     p.add_argument("--pr", type=int)
     p.add_argument("--sha")
     p.add_argument("--repo")
-    p.add_argument("--author")
+    p.add_argument("--author", type=int, nargs="+", metavar="USER_ID")
     p.add_argument("--recompute", metavar="AOE_FEATURED_PINS")
     p.add_argument("--ineligible", metavar="PLUGIN_ID")
     p.add_argument("--barred", metavar="PLUGIN_ID")

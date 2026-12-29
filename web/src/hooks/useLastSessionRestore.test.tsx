@@ -73,6 +73,31 @@ describe("useLastSessionRestore", () => {
     await waitFor(() => expect(result.current.location.pathname).toBe(pathname));
   });
 
+  it.each([
+    ["nothing", null],
+    ["a deleted session", "gone"],
+  ])("a launch that stored %s stays on the dashboard when another window opens a session", async (_, saved) => {
+    stubStandalone(true);
+    if (saved) localStorage.setItem(LAST_SESSION_KEY, saved);
+    const { result, rerender } = setup("/");
+    expect(localStorage.getItem(LAST_SESSION_KEY)).toBeNull();
+
+    localStorage.setItem(LAST_SESSION_KEY, "s1");
+    rerender(params({ sessions: [{ id: "s1" }] }));
+    expect(result.current.location.pathname).toBe("/");
+    expect(localStorage.getItem(LAST_SESSION_KEY)).toBe("s1");
+  });
+
+  it("a launch that stored nothing keeps what another window stores at that moment", () => {
+    stubStandalone(true);
+    vi.spyOn(Storage.prototype, "getItem").mockImplementationOnce(() => {
+      localStorage.setItem(LAST_SESSION_KEY, "s1");
+      return null;
+    });
+    setup("/");
+    expect(localStorage.getItem(LAST_SESSION_KEY)).toBe("s1");
+  });
+
   it("resolves a stored id that is absent from the list through the trash before dropping it", async () => {
     stubStandalone(true);
     localStorage.setItem(LAST_SESSION_KEY, "trashed");
@@ -85,6 +110,20 @@ describe("useLastSessionRestore", () => {
 
     rerender(params({ trashedCount: 2, trashLoaded: true, sessions: [{ id: "s1" }, { id: "trashed" }], loadTrash }));
     await waitFor(() => expect(result.current.location.pathname).toBe("/session/trashed"));
+  });
+
+  it.each([
+    ["in the list", "s1"],
+    ["not in the list", "new"],
+  ])("neither opens nor forgets a session %s that another window stores during the trash lookup", (_, other) => {
+    stubStandalone(true);
+    localStorage.setItem(LAST_SESSION_KEY, "trashed");
+    const { result, rerender } = setup("/", params({ trashedCount: 2 }));
+
+    localStorage.setItem(LAST_SESSION_KEY, other);
+    rerender(params({ trashedCount: 2, trashLoaded: true, sessions: [{ id: "s1" }, { id: "trashed" }] }));
+    expect(result.current.location.pathname).toBe("/");
+    expect(localStorage.getItem(LAST_SESSION_KEY)).toBe(other);
   });
 
   it("waits for the plugin list, then restores a stored plugin page", async () => {

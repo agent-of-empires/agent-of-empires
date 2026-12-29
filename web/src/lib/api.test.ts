@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "./api";
 import { reportError } from "./logger";
@@ -303,7 +303,7 @@ const requestCases: RequestCase[] = [
   [
     "PATCH /api/sessions/s1/queue/q1",
     () => api.editServerQueuedPrompt("s1", "q1", "edited"),
-    { body: { text: "edited" }, result: "saved" },
+    { body: { text: "edited" }, respond: new Response(null, { status: 204 }), result: "saved" },
   ],
   [
     "DELETE /api/sessions/a%2Fb/queue/c%20d",
@@ -635,18 +635,18 @@ const requestCases: RequestCase[] = [
   ["GET /api/mcp/servers?refresh=true&only=docs%2F1", () => api.fetchMcpServers(undefined, "docs/1")],
   [
     "POST /api/mcp/servers/a%2Fb/resolve",
-    () => api.resolveMcpConflict("a/b", "claude", "aoe", "fp"),
-    { body: { agent: "claude", winner: "aoe", fingerprint: "fp" }, result: "applied" },
+    () => api.resolveMcpConflict("a/b", "claude", "/s", "aoe", "fp"),
+    { body: { agent: "claude", store: "/s", winner: "aoe", fingerprint: "fp" }, result: "applied" },
   ],
   [
     "POST /api/mcp/servers/fs/keep",
-    () => api.keepMcpServer("fs", "claude"),
-    { body: { agent: "claude" }, result: true },
+    () => api.keepMcpServer("fs", "claude", "/s"),
+    { body: { agent: "claude", store: "/s" }, result: "applied" },
   ],
   [
     "POST /api/mcp/servers/fs/drop",
-    () => api.dropMcpServer("fs", "claude"),
-    { body: { agent: "claude" }, result: true },
+    () => api.dropMcpServer("fs", "claude", "/s"),
+    { body: { agent: "claude", store: "/s" }, result: "applied" },
   ],
   [
     "POST /api/mcp/servers",
@@ -1017,7 +1017,7 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
   ["renameSession", () => api.renameSession("s1", "x"), { ok: false }],
   ["smartRenameSession", () => api.smartRenameSession("s1"), { ok: false }],
   ["attachSessionProject", () => api.attachSessionProject("s1", "p", { epoch: "boot" }), { ok: false }],
-  ["resolveMcpConflict", () => api.resolveMcpConflict("n", "a", "aoe", "fp"), "error"],
+  ["resolveMcpConflict", () => api.resolveMcpConflict("n", "a", "/s", "aoe", "fp"), "error"],
   ["invokePluginAction", () => api.invokePluginAction("p", "m"), null],
   ["callPluginWorker", () => api.callPluginWorker("p", "picture", {}), { ok: false }],
   ["resolvePluginOptions", () => api.resolvePluginOptions("p", "s", []), []],
@@ -1037,27 +1037,80 @@ describe("failure fallbacks", () => {
   });
 });
 
-it("callPluginWorker gives up on a reply whose body stalls, later than any declared call may run", async () => {
+/** Answers the next request with a body that never ends, and passes the call's deadline once it is being read. */
+async function stallBody<T>(call: () => Promise<T>, init?: ResponseInit) {
   const deadline = new AbortController();
   const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
   let reading = () => {};
   const read = new Promise<void>((resolve) => (reading = resolve));
-  fetchSpy.mockImplementationOnce(async (_url, init) => {
+  fetchSpy.mockImplementationOnce(async (_url, { signal } = {}) => {
     const body = new ReadableStream({
-      start: (c) => init?.signal?.addEventListener("abort", () => c.error(init.signal?.reason)),
+      start: (c) => signal?.addEventListener("abort", () => c.error(signal.reason)),
       pull: () => reading(),
     });
-    return new Response(body);
+    return new Response(body, init);
   });
   try {
-    const call = api.callPluginWorker("p", "picture", {});
+    const answer = call();
     await read;
     deadline.abort();
-    expect(await call).toEqual({ ok: false });
-    expect(timeout.mock.calls[0]![0]).toBeGreaterThan(60_000);
+    return { answer: await answer, deadlineMs: timeout.mock.calls[0]![0] };
   } finally {
     timeout.mockRestore();
   }
+}
+
+it("callPluginWorker gives up on a reply whose body stalls, later than any declared call may run", async () => {
+  const { answer, deadlineMs } = await stallBody(() => api.callPluginWorker("p", "picture", {}));
+  expect(answer).toEqual({ ok: false });
+  expect(deadlineMs).toBeGreaterThan(60_000);
+});
+
+it("invokePluginAction gives up on a Daemon that never answers", async () => {
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  fetchSpy.mockImplementationOnce(
+    (_url, { signal } = {}) =>
+      new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason))),
+  );
+  try {
+    const call = api.invokePluginAction("p", "m", "s1");
+    expect(timeout).toHaveBeenCalledWith(api.WRITE_RECEIPT_DEADLINE_MS);
+    deadline.abort();
+    expect(await call).toBeNull();
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
+describe("queue answers that are not the Daemon's", () => {
+  const page = (status: number) =>
+    new Response("<!doctype html>", { status, headers: { "Content-Type": "text/html" } });
+
+  it.each([
+    ["the Daemon's 404", new Response("queued prompt not found", { status: 404 }), "gone"],
+    ["a bare 404", new Response(null, { status: 404 }), "failed"],
+    ["a proxy's 404", page(404), "failed"],
+    ["a proxy's 409", page(409), "failed"],
+    ["a sign-in page", page(200), "failed"],
+  ])("an edit answered by %s", async (_, response, answer) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await api.editServerQueuedPrompt("s1", "q1", "edited")).toBe(answer);
+  });
+
+  it.each([404, 409])("an edit gives up on a %s whose body stalls", async (status) => {
+    const init = { status, headers: { "Content-Type": "text/plain" } };
+    const { answer } = await stallBody(() => api.editServerQueuedPrompt("s1", "q1", "edited"), init);
+    expect(answer).toBe("failed");
+  });
+
+  it.each([
+    ["null", json(null)],
+    ["an empty object", json({})],
+  ])("an enqueue answered by %s is unconfirmed", async (_, response) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await api.enqueueServerPrompt("s1", { id: "q1", text: "hi" })).toBe("unconfirmed");
+  });
 });
 
 describe("removeServerQueuedPrompt", () => {
@@ -1326,12 +1379,12 @@ describe("acpDisable", () => {
   });
 });
 
-it("pasteImage uploads raw base64 and returns the host path", async () => {
+it("pasteImage uploads raw base64 for the receiving terminal and returns its path", async () => {
   fetchSpy.mockResolvedValueOnce(json({ path: "/wt/img.png" }));
   const file = new File(["hi"], "img.png", { type: "image/png" });
-  expect(await api.pasteImage("s1", file, () => true)).toBe("/wt/img.png");
+  expect(await api.pasteImage("s1", file, "paired-host", () => true)).toBe("/wt/img.png");
   expect(lastCall().url).toBe("/api/sessions/s1/paste-image");
-  expect(bodyOf(lastCall().init)).toEqual({ mime_type: "image/png", data: btoa("hi") });
+  expect(bodyOf(lastCall().init)).toEqual({ mime_type: "image/png", data: btoa("hi"), surface: "paired-host" });
 });
 
 it.each([
@@ -1343,7 +1396,7 @@ it.each([
 ])("pasteImage throws a PasteImageError on %s", async (_name, reply, reason) => {
   fetchSpy.mockImplementationOnce(reply);
   const file = new File(["hi"], "img.png", { type: "image/png" });
-  const thrown = await api.pasteImage("s1", file, () => true).catch((e: unknown) => e);
+  const thrown = await api.pasteImage("s1", file, "agent", () => true).catch((e: unknown) => e);
   expect(thrown).toBeInstanceOf(api.PasteImageError);
   expect((thrown as InstanceType<typeof api.PasteImageError>).reason).toBe(reason);
 });
@@ -1362,7 +1415,7 @@ it("drops an image upload revoked during file decoding without replaying it", as
   );
   let readOnly = false;
   const file = new File(["hi"], "img.png", { type: "image/png" });
-  const pending = api.pasteImage("s1", file, () => !readOnly);
+  const pending = api.pasteImage("s1", file, "agent", () => !readOnly);
   readOnly = true;
   finish();
   expect(await pending).toBeNull();
@@ -1370,7 +1423,7 @@ it("drops an image upload revoked during file decoding without replaying it", as
   readOnly = false;
   expect(fetchSpy).not.toHaveBeenCalled();
   fetchSpy.mockResolvedValueOnce(json({ path: "/wt/new.png" }));
-  const fresh = api.pasteImage("s1", file, () => !readOnly);
+  const fresh = api.pasteImage("s1", file, "agent", () => !readOnly);
   finish();
   expect(await fresh).toBe("/wt/new.png");
   expect(fetchSpy).toHaveBeenCalledTimes(1);
@@ -1492,6 +1545,26 @@ describe("createSession errors", () => {
     const result = await api.reviewCreationTrust({ path: "/repo" });
     expect(result).toEqual({ ok: false, error: "Invalid creation trust review" });
     expect(JSON.stringify(result)).not.toContain(secret);
+  });
+
+  it("preserves the failed image-pull stage from the Daemon", async () => {
+    const message = "Couldn't download the sandbox image: no network connection.";
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: "sandbox_image_update_failed",
+          message,
+          stage: "pulling_image",
+          reference: "creation-ref",
+        }),
+        { status: 400 },
+      ),
+    );
+    expect(await api.createSession(body)).toEqual({
+      ok: false,
+      error: message,
+      failure: { code: "sandbox_image_update_failed", message, stage: "pulling_image", reference: "creation-ref" },
+    });
   });
 
   it("maps plain JSON, text, and network errors", async () => {
@@ -1841,6 +1914,34 @@ describe("plugin results", () => {
   });
 });
 
+it("a device code's end is told by its header when the body can't be read", async () => {
+  fetchSpy.mockResolvedValueOnce(
+    new Response("cut off", { status: 404, headers: { "AoE-Error-Code": "device_code_ended" } }),
+  );
+  expect(await api.fetchDeviceCodeStatus("one")).toMatchObject({ ok: false, code: "device_code_ended" });
+});
+
+it.each([
+  ["making a device code", () => api.createDeviceCode()],
+  ["allowing a device", () => api.allowDevice("one")],
+  ["using a device code", () => api.claimDeviceCode("BCDFGHJK")],
+])("%s is given up when it hangs, so the screen can go on", { timeout: 1000 }, async (_, ask) => {
+  const stalls = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(stalls.signal);
+  try {
+    fetchSpy.mockImplementation(
+      (_, init) =>
+        new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("timeout")))),
+    );
+    const answer = ask();
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalled());
+    stalls.abort();
+    expect(await answer).toMatchObject({ ok: false, error: "Network error" });
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
 it("an extension answer the Daemon never confirms counts as failed", { timeout: 1000 }, async () => {
   const stalls = new AbortController();
   const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(stalls.signal);
@@ -2061,4 +2162,144 @@ it.each([
   fetchSpy.mockResolvedValueOnce(reply());
   expect(await api.mintPluginPageTicket("/api/plugins/a/pages/b")).toBe(address);
   expect(lastCall().url).toBe("/api/plugins/a/pages/b/ticket");
+});
+
+it.each([
+  ["", () => {}],
+  [
+    " when storage refuses its pane",
+    () => vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => assert.fail()),
+  ],
+])("closing a home tab before its shell answered ends that shell%s", async (_name, arrange) => {
+  arrange();
+  let answer!: (response: Response) => void;
+  fetchSpy.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  void api.ensureHomeTerminal(3);
+  const closed = api.killTerminal("home", 3);
+  answer(json({ input_pane: "%3" }));
+  expect(await closed).toBe(true);
+  expect(lastCall().url).toBe("/api/home-terminal?index=3");
+  expect(lastCall().init?.method).toBe("DELETE");
+  expect(bodyOf(lastCall().init)).toEqual({ input_pane: "%3" });
+  vi.restoreAllMocks();
+});
+
+describe("closing a home tab after another page started a newer shell with its number", () => {
+  const start = async (pane: string) => {
+    fetchSpy.mockResolvedValueOnce(json({ input_pane: pane }));
+    await api.ensureHomeTerminal(4);
+  };
+  const deletes = () =>
+    fetchSpy.mock.calls.filter(([, init]) => init?.method === "DELETE").map(([, init]) => bodyOf(init));
+  const newer = () => localStorage.setItem("aoe-home-shell:4", '"newer"');
+
+  it("ends the pane this page showed", async () => {
+    await start("own");
+    newer();
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await api.killTerminal("home", 4)).toBe(true);
+    expect(deletes()).toEqual([{ input_pane: "own" }]);
+  });
+
+  it("leaves the newer shell's stored pane, so that its own tab still ends it", async () => {
+    await start("own");
+    fetchSpy.mockImplementationOnce(async () => {
+      newer();
+      return new Response(null, { status: 204 });
+    });
+    await api.killTerminal("home", 4);
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await api.killTerminal("home", 4);
+    expect(deletes()).toEqual([{ input_pane: "own" }, { input_pane: "newer" }]);
+  });
+
+  it("sends one request for two closes, and another once that one got no answer in time", async () => {
+    await start("own");
+    const deadline = new AbortController();
+    vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+    fetchSpy.mockImplementation(
+      (_url, init) => new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(new Error()))),
+    );
+    const closes = [api.killTerminal("home", 4), api.killTerminal("home", 4)];
+    await vi.waitFor(() => expect(deletes()).toHaveLength(1));
+    deadline.abort();
+    expect(await Promise.all(closes)).toEqual([false, false]);
+    expect(deletes()).toHaveLength(1);
+    fetchSpy.mockResolvedValue(new Response(null, { status: 204 }));
+    expect(await api.killTerminal("home", 4)).toBe(true);
+    expect(deletes()).toHaveLength(2);
+    vi.restoreAllMocks();
+  });
+});
+
+it.each([
+  ["mcp_server_exists", 409, { refused: "taken" }],
+  ["mcp_choice_not_recorded", 500, { refused: "taken" }],
+  ["elevation_required", 403, "elevation"],
+  ["", 409, "stale"],
+])("MCP drift actions report a %s %s refusal", async (code, status, expected) => {
+  const headers = { "AoE-Error-Code": code };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ message: "taken" }, { status, headers })),
+  );
+  expect(await api.resolveMcpConflict("n", "a", "/s", "aoe", "fp")).toEqual(expected);
+  expect(await api.keepMcpServer("n", "a", "/s")).toEqual(expected);
+  expect(await api.dropMcpServer("n", "a", "/s")).toEqual(expected);
+  vi.unstubAllGlobals();
+});
+
+it("takes an empty answer for a removed Speech connection, in Safari too", async () => {
+  const empty = new Response(null, { status: 204 });
+  // Safari's error for a body that is not JSON.
+  empty.json = () => Promise.reject(new DOMException("", "SyntaxError"));
+  fetchSpy.mockResolvedValueOnce(empty);
+  expect(await api.forgetSpeech()).toEqual({ ok: true });
+});
+
+it("keeps the code of a Speech refusal whose body breaks off", async () => {
+  const cut = new ReadableStream({ pull: (body) => body.error(new TypeError("network error")) });
+  fetchSpy.mockResolvedValueOnce(new Response(cut, { status: 409, headers: { "AoE-Error-Code": "speech_changed" } }));
+  expect(await api.transcribeSpeech(new Blob(), [], "own")).toMatchObject({ ok: false, code: "speech_changed" });
+});
+
+const speechWord = (word: string, ...heard: string[]) => ({ word, heard });
+it.each([
+  ["a rename that another word stood in for", ["beta"], "alpha", [["alpha"], ["beta"]], false],
+  ["a rename that went through", ["beta"], "alpha", [["beta"]], true],
+  ["a rename in capitals only", ["Alpha"], "alpha", [["Alpha"]], true],
+  ["texts the Daemon keeps apart", ["odos", "ΟΔΟΣ", "οδος"], undefined, [["odos", "ΟΔΟΣ", "οδος"]], true],
+  ["spaces as the Daemon counts them", ["a\u0085b", "\uFEFFc"], undefined, [["a b", "\uFEFFc"]], true],
+] as const)("judges a save of My words without an answer by the list: %s", async (_, sent, replaces, list, ok) => {
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  const words = list.map(([word, ...heard]) => speechWord(word, ...heard));
+  fetchSpy.mockResolvedValueOnce(json({ words, hinted: words.length }));
+  const [word, ...heard] = sent;
+  expect((await api.saveSpeechWord(speechWord(word, ...heard), replaces)).ok).toBe(ok);
+});
+
+it.each([
+  ["beside one added elsewhere", ["old", "new", "theirs"], true],
+  ["without one taken out elsewhere", ["new"], true],
+  ["not saved", ["old", "gone"], false],
+  ["with the text it took out", ["old", "gone", "new"], false],
+])("judges an edit of My words without an answer by its own changes: %s", async (_, heard, ok) => {
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  fetchSpy.mockResolvedValueOnce(json({ words: [speechWord("alpha", ...heard)], hinted: 1 }));
+  expect((await api.saveSpeechWord(speechWord("alpha", "old", "new"), "alpha", ["old", "gone"])).ok).toBe(ok);
+});
+
+it("asks once more for an Undo without an answer", async () => {
+  const undo = ["one", "two"];
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  fetchSpy.mockResolvedValueOnce(json({ words: [], hinted: 0 }));
+  expect((await api.undoSpeechWord(undo)).ok).toBe(true);
+  expect(fetchSpy.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ undo }, { undo }]);
+});
+
+it("counts a delete without an answer as done while a word the Daemon keeps apart is left", async () => {
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  fetchSpy.mockResolvedValueOnce(json({ words: [speechWord("ΟΔΟΣ")], hinted: 1 }));
+  expect((await api.deleteSpeechWord("οδος")).ok).toBe(true);
 });

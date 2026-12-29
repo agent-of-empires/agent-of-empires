@@ -1,5 +1,5 @@
 import { test, expect } from "./helpers/mockedTest";
-import { devices, type Locator } from "@playwright/test";
+import type { Locator } from "@playwright/test";
 import {
   agentMessageChunk,
   mockAcpSession,
@@ -8,6 +8,7 @@ import {
   waitForComposerConnected,
 } from "./helpers/acpMock";
 import { waitForInitialPin } from "./helpers/pin";
+import { DESKTOP, iPhone13 } from "./helpers/viewports";
 
 // Only a real wheel or touch gesture drops stick-to-bottom, so dispatch one before scrolling.
 async function userScroll(viewport: Locator, top: number) {
@@ -17,10 +18,47 @@ async function userScroll(viewport: Locator, top: number) {
   }, top);
 }
 
-// On a coarse pointer a jump-to-latest button appears while scrolled up.
-test.use({ ...devices["iPhone 13"] });
+test.describe("jump to latest with a mouse", () => {
+  test.use(DESKTOP);
+
+  test("appears while scrolled up, under the menus; a click goes to the end and the composer", async ({ page }) => {
+    const mock = await mockAcpSession(page, {
+      agent: "claude",
+      initialEvents: [agentMessageChunk(Array.from({ length: 60 }, (_, i) => `line ${i}`).join("\n\n")), stopped()],
+    });
+    await page.clock.install();
+    await openStructuredSession(page, mock);
+    await waitForComposerConnected(page);
+
+    const viewport = page.getByTestId("acp-viewport");
+    const button = page.getByTestId("acp-jump-to-bottom");
+    const composer = page.getByRole("textbox").first();
+    await waitForInitialPin(viewport, "line 59");
+    // The composer's focus timers after mounting run out first; they would hide a missing handover.
+    await page.clock.runFor(1_000);
+    await expect(button).toBeHidden();
+    await viewport.hover();
+    await page.mouse.wheel(0, -600);
+    await expect(button).toBeVisible();
+
+    const { x, y, width, height } = (await button.boundingBox())!;
+    await composer.fill("/");
+    await expect(page.getByRole("option", { name: "/clear" })).toBeVisible();
+    await page.mouse.click(x + width / 2, y + height / 2);
+    await expect(composer).toHaveValue("/clear ");
+
+    await button.click();
+    await expect(button).toBeHidden();
+    await expect
+      .poll(() => viewport.evaluate((el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 16))
+      .toBe(true);
+    await expect(composer).toBeFocused();
+  });
+});
 
 test.describe("mobile jump-to-bottom", () => {
+  test.use(iPhone13);
+
   test("appears while scrolled up in a long transcript, survives a reload, and re-pins on tap", async ({ page }) => {
     const longText = Array.from({ length: 120 }, (_, i) => `transcript line ${i}`).join("\n");
     const mock = await mockAcpSession(page, {

@@ -8,6 +8,7 @@ import {
   type ActivityRow,
   type Approval,
   type Elicitation,
+  type StartupCause,
 } from "../../lib/acpTypes";
 import type { ServerQueuedPrompt } from "../../lib/api";
 import { classifyResolveResponse, reducer, type Action } from "./reducer";
@@ -568,6 +569,11 @@ describe("a diagnosed startup cause", () => {
       ["container_missing", "removed", null, false],
     ],
     [
+      "a missing sign-in ending a Retry still compares errors",
+      [failed(1), retry, frame(2, { AgentStartupError: { message: "boom", cause: { kind: "auth_required" } } })],
+      ["auth_required", "boom", "boom", false],
+    ],
+    [
       "Recreate's hand-off to the startup line clears it",
       [gone(1), { ...retry, retriedError: "removed" }],
       [null, null, "removed", true],
@@ -598,6 +604,23 @@ describe("a diagnosed startup cause", () => {
     expect([state.startupCause?.kind ?? null, state.startupError, state.retriedError, state.restartInFlight]).toEqual(
       expected,
     );
+  });
+
+  const unreadable: StartupCause = {
+    kind: "sandbox_config_unreadable",
+    path: "/sandbox/s-1/.claude",
+    repair: "sudo chown -R 1000:1000 /sandbox/s-1/.claude",
+  };
+  const published = (seq: number) => frame(seq, { AgentStartupError: { message: "denied", cause: unreadable } });
+  const answered: Action = { kind: "restart_failed", epoch: 1, message: "Server returned 500." };
+  it.each<[string, Action[]]>([
+    ["event, then the 500", [published(2), answered]],
+    ["500, then the event", [answered, published(2)]],
+    ["two events, then the 500", [published(2), published(3), answered]],
+  ])("keeps a Retry's unreadable config cause, with no sent message stopped: %s", (_label, actions) => {
+    const state = run(empty(), failed(1), retry, ...actions);
+    expect(state.startupCause).toEqual(unreadable);
+    expect(state.restartFailedStart).toBe(false);
   });
 });
 
@@ -638,6 +661,12 @@ describe("a restart of a start in progress", () => {
       false,
     ],
     ["another stop ends it", [restarted, stop(1, "idle_auto_stop"), stop(2)], true, false],
+    [
+      "an Agent switch ends it, ignoring a delayed restart acknowledgement",
+      [stop(1), frame(2, { AgentSwitched: { from: "claude", to: "codex", reason: "manual" } }), restarted, stop(3)],
+      true,
+      false,
+    ],
   ])("%s", (_label, actions, workerStopped, restartInFlight) => {
     const state = run(empty(), ...actions);
     expect([state.workerStopped, state.restartInFlight]).toEqual([workerStopped, restartInFlight]);

@@ -79,6 +79,10 @@ _Avoid_: dismissed, ignored
 **Unread**:
 A Session with output the user has not looked at since it last changed.
 
+**Unused**:
+A Session that for 3 days nobody opened and whose Agent did nothing. The Daemon decides it, and the dashboard and the TUI show it. A Session never counts while its workspace holds a Pin, while it is hidden, dismissed or needs the user, while it or one of its side terminals is open, while its Agent works or is stopped at a usage limit, while a message waits in it, or while it manages a Session in the list. Unarchive, Restore and the end of a Snooze start its days over.
+_Avoid_: idle (a Status), inactive, stale
+
 ### Where sessions run
 
 **Project**:
@@ -210,6 +214,10 @@ _Avoid_: terminal (unqualified)
 A shell tmux session attached to a Session, on the host or inside its Sandbox.
 _Avoid_: terminal (unqualified), cterm, host terminal
 
+**Home terminal**:
+Shell tmux sessions that belong to no Session: they run on the Daemon's host, outside any Sandbox, and start in the home folder. The dashboard labels it "This computer", the TUI "Terminal".
+_Avoid_: host terminal, global terminal, orchestrator
+
 **Tool session**:
 A persistent tmux session running a user-configured dev tool such as lazygit in a Session's Working directory.
 
@@ -305,7 +313,7 @@ Target (#4394): who a request to the Daemon acts as: the local owner over the Un
 _Avoid_: user, owner, account
 
 **Push subscription**:
-A browser's Web Push registration, bound to the current access token and dropped when it rotates.
+A browser's Web Push registration, bound to the browser's login session and dropped when that login ends. Without a passphrase login it belongs to the access token it was made with. Each registration also carries a random id so a notification button from before an unsubscribe or re-register stops resolving.
 _Avoid_: device
 
 ### Plugins and events

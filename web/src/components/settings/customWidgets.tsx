@@ -14,6 +14,8 @@ export interface CustomWidgetProps {
   /** The row draws the label and plain line; the widget draws only its control. */
   row: RowLabel;
   value: unknown;
+  /** The whole section, for a widget that draws another of its fields too. */
+  values?: Record<string, unknown>;
   /** Returns the save result so a widget can gate side effects on success. */
   save: (value: unknown) => Promise<boolean> | unknown;
 }
@@ -157,6 +159,7 @@ const KNOWN_TARGETS: { value: string; group: string }[] = [
   { value: "auth.rate_limit", group: "Auth" },
   { value: "auth.passphrase", group: "Auth" },
   { value: "auth.passkey", group: "Auth" },
+  { value: "auth.device_code", group: "Auth" },
   { value: "process.signal", group: "Process" },
   { value: "process.tree", group: "Process" },
   { value: "process.reap", group: "Process" },

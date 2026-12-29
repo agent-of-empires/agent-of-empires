@@ -7,6 +7,7 @@ use crate::acp::protocol::{
     StopAcpWorkerBody, StopAcpWorkerReceipt, SwitchAgentRequest, SwitchAgentResponse,
     SwitchProviderRequest, SwitchProviderResponse,
 };
+use crate::acp::state::StartupCause;
 use crate::acp::version_probe::{PathLaunch, PathLaunches};
 use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
 use crate::server::acp_reconciler::{
@@ -161,6 +162,9 @@ pub async fn spawn_acp(
     if let Err(blocked) = instance.ensure_startable() {
         return crate::server::api::start_blocked_response(blocked);
     }
+    if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
+        return refused;
+    }
     if !instance.launch_is_finalized() {
         return (StatusCode::CONFLICT, Json(serde_json::json!({
             "error": "creation_not_finalized", "message": "The structured session launch is not finalized",
@@ -191,9 +195,9 @@ pub async fn spawn_acp(
     #[cfg(test)]
     crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#prepare")).await;
     let ensured = match preparation_fault(&id) {
-        Some(fault) => Err(fault),
+        Some(fault) => Err((fault, Some(exclusion))),
         None => {
-            crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
+            crate::server::acp_sandbox::ensure_container_holding_exclusion(
                 native.clone(),
                 instance.clone(),
                 exclusion,
@@ -212,9 +216,10 @@ pub async fn spawn_acp(
     }
     let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
-        Err(e) => {
-            if let Some(prepared) = prepared {
-                prepared.fail_preparation(&agent, &e);
+        Err((e, exclusion)) => {
+            match prepared {
+                Some(prepared) => prepared.fail_preparation(&agent, &e, exclusion),
+                None => publish_unreadable_config(&state, &instance, exclusion, &e).await,
             }
             return launch_error_response("sandbox container ensure", &e);
         }
@@ -448,6 +453,10 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     if let Err(blocked) = preflight_instance.ensure_startable() {
         return crate::server::api::start_blocked_response(blocked);
     }
+    if let Some(refused) = crate::server::api::refuse_host_launch(preflight_instance.is_sandboxed())
+    {
+        return refused;
+    }
     if !preflight_instance.launch_is_finalized() {
         return (
             StatusCode::CONFLICT,
@@ -559,6 +568,10 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             "restart cancelled by a stop request",
             &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
         );
+    }
+    // `sandbox.required` may have turned on while this waited: keep the running worker.
+    if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
+        return refused;
     }
     // Running workers are stopped only after the submission barrier is held.
     if !was_resuming {
@@ -673,12 +686,14 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     #[cfg(test)]
     crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#prepare")).await;
     let ensured = match preparation_fault(&id) {
-        Some(fault) => Err(fault),
+        Some(fault) => Err((fault, Some(exclusion))),
         None => {
-            crate::server::acp_sandbox::ensure_container_for_session(
+            crate::server::acp_sandbox::ensure_container_holding_exclusion(
                 native.clone(),
                 instance.clone(),
                 exclusion,
+                None,
+                Vec::new(),
             )
             .await
         }
@@ -692,9 +707,10 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     }
     let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
-        Err(error) => {
-            if let Some(prepared) = prepared {
-                prepared.fail_preparation(&agent, &error);
+        Err((error, exclusion)) => {
+            match prepared {
+                Some(prepared) => prepared.fail_preparation(&agent, &error, exclusion),
+                None => publish_unreadable_config(&state, &instance, exclusion, &error).await,
             }
             return launch_error_response("sandbox container ensure", &error);
         }
@@ -850,6 +866,46 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             }
             supervisor_error_response("restart spawn failed", &e)
         }
+    }
+}
+
+/// Published under the failed launch's `exclusion`, so its error can't land on a newer launch or
+/// replace a newer launch's error.
+async fn publish_unreadable_config(
+    state: &Arc<AppState>,
+    instance: &crate::session::Instance,
+    exclusion: Option<crate::server::acp_sandbox::LaunchExclusion>,
+    error: &anyhow::Error,
+) {
+    let (Some(cause @ StartupCause::SandboxConfigUnreadable { .. }), Some(_exclusion)) =
+        (StartupCause::of_launch_error(error), exclusion)
+    else {
+        return;
+    };
+    tracing::warn!(target: "http.api.acp", session = %instance.id,
+        "sandbox container ensure failed: {error:#}");
+    #[cfg(test)]
+    crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+        "{}#unreadable",
+        instance.id
+    ))
+    .await;
+    let message = format!(
+        "sandbox container ensure failed: {}",
+        crate::server::acp_sandbox::launch_error_text(error)
+    );
+    let current = super::view::launch_is_current(
+        state,
+        &instance.id,
+        &instance.source_profile,
+        instance.lifecycle_generation,
+    )
+    .await;
+    let worker = state.acp_supervisor.worker_state(&instance.id).await;
+    if current && worker == crate::daemon::AcpWorkerState::Absent {
+        state
+            .acp_supervisor
+            .publish_launch_error(&instance.id, message, Some(cause), false);
     }
 }
 
@@ -1164,6 +1220,7 @@ async fn stop_acp_worker_inner(
     let selected = StructuredStopTarget::Worker {
         runner,
         term_grace: Duration::from_secs(body.timeout_secs),
+        worker_only: body.worker_only,
         storage: bound.storage,
         profile_retention,
     };
@@ -1380,6 +1437,9 @@ pub async fn switch_acp_agent(
     if let Err(blocked) = instance.ensure_startable() {
         return crate::server::api::start_blocked_response(blocked);
     }
+    if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
+        return refused;
+    }
     let from_agent = match check_switch_target(&state, &instance, &target).await {
         Ok(agent) => agent,
         Err(resp) => return resp,
@@ -1411,7 +1471,10 @@ pub async fn switch_acp_agent(
         Err(e) => return launch_error_response("sandbox login admission", &e),
     };
     let before_seq = state.acp_event_store.highest_seq(&id);
-
+    // `sandbox.required` may have turned on while this waited: keep the running worker.
+    if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
+        return refused;
+    }
     if let Err(e) = state
         .acp_supervisor
         .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
@@ -1648,6 +1711,9 @@ pub async fn switch_acp_provider(
     if let Err(blocked) = instance.ensure_startable() {
         return crate::server::api::start_blocked_response(blocked);
     }
+    if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
+        return refused;
+    }
     if !instance.launch_is_finalized() {
         return super::super::api_error(
             StatusCode::CONFLICT,
@@ -1690,7 +1756,10 @@ pub async fn switch_acp_provider(
         Ok(store) => store,
         Err(response) => return response,
     };
-
+    // `sandbox.required` may have turned on while this waited: keep the running worker.
+    if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
+        return refused;
+    }
     if let Err(e) = state
         .acp_supervisor
         .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
@@ -1893,7 +1962,7 @@ mod tests {
             stop_acp_worker(
                 State(state.clone()),
                 Path(id.into()),
-                Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+                Ok(Json(StopAcpWorkerBody::stop(0))),
             )
         };
         let absent = request("exact").await;
@@ -1954,6 +2023,7 @@ mod tests {
         let selected = StructuredStopTarget::Worker {
             runner: RunnerIdentity::from_record(&original),
             term_grace: std::time::Duration::ZERO,
+            worker_only: false,
             storage: bound.storage,
             profile_retention,
         };
@@ -1985,7 +2055,7 @@ mod tests {
         let refused = stop_acp_worker(
             State(state.clone()),
             Path(row.id.clone()),
-            Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+            Ok(Json(StopAcpWorkerBody::stop(0))),
         )
         .await;
         assert_eq!(
@@ -1998,7 +2068,7 @@ mod tests {
         let refused = stop_acp_worker(
             State(state),
             Path(row.id.clone()),
-            Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+            Ok(Json(StopAcpWorkerBody::stop(0))),
         )
         .await;
         assert_eq!(refused.headers()["AoE-Error-Code"], "stale_target");
@@ -2191,6 +2261,15 @@ mod tests {
                     .await
             );
 
+            // The refusal's body is fixed text; only the log names the retirement error.
+            let (_logs_guard, logs) = crate::server::test_helpers::capture_logs();
+            let _diag = crate::test_diag::on_panic("late assignment after a stop", move || {
+                format!(
+                    "first_assignment={first_assignment} retire={retire}\n{}",
+                    String::from_utf8_lossy(&logs.lock().unwrap())
+                )
+            });
+
             let storage = Storage::open_unwatched("default").unwrap();
             let expected_status = if retire {
                 let stopped = shutdown_acp(
@@ -2295,9 +2374,20 @@ mod tests {
                 );
             }
 
-            let resumed = crate::server::api::sessions::resume_structured_stop(&state, cached)
-                .await
-                .unwrap_or_else(|response| panic!("manual resume failed: {}", response.status()));
+            let resumed =
+                match crate::server::api::sessions::resume_structured_stop(&state, cached).await {
+                    Ok(resumed) => resumed,
+                    Err(response) => {
+                        let status = response.status();
+                        let body = axum::body::to_bytes(response.into_body(), 4096)
+                            .await
+                            .unwrap();
+                        panic!(
+                            "manual resume failed: {status} {}",
+                            String::from_utf8_lossy(&body)
+                        );
+                    }
+                };
             assert_eq!(resumed.status, Status::Idle);
             assert!(!resumed.is_idle_dormant());
             if !retire {
@@ -2977,6 +3067,71 @@ mod tests {
                 "invalid target must not send shutdown to the worker"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn restart_keeps_the_worker_when_sandbox_required_turns_on_while_it_waits() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut instance = crate::session::Instance::new("restart-required", "/tmp/aoe-required");
+        instance.view = crate::session::View::Structured;
+        instance.agent_name = Some("claude".into());
+        instance.source_profile = "default".into();
+        let id = instance.id.clone();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            "default",
+            vec![instance.clone()],
+        );
+        let state = crate::server::test_support::build_test_app_state(vec![instance]);
+        let commands = state
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(&id)
+            .await;
+        // A submission in flight, which restart waits for before it stops the worker.
+        let submission = state
+            .session_service
+            .prompt_submission_for_session(&id)
+            .await;
+        let restarting = {
+            let (state, id) = (Arc::clone(&state), id.clone());
+            let request = SpawnAcpRequest {
+                agent: None,
+                model: None,
+                additional_dirs: Vec::new(),
+                provider_env: Vec::new(),
+            };
+            tokio::spawn(async move {
+                restart_acp(State(state), Path(id), Ok(Json(request)))
+                    .await
+                    .into_response()
+            })
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !state.acp_supervisor.stop_in_flight(&id) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "restart passed its first check"
+            );
+            tokio::task::yield_now().await;
+        }
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        drop(submission);
+
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), restarting)
+            .await
+            .expect("restart finishes")
+            .expect("restart task panicked");
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "sandbox_required"
+        );
+        let worker = state.acp_supervisor.worker_state(&id).await;
+        assert_eq!(worker, crate::daemon::AcpWorkerState::Running);
+        state.acp_supervisor.test_flush_worker_commands(&id).await;
+        assert!(
+            commands.lock().unwrap().is_empty(),
+            "no shutdown reached the worker"
+        );
     }
 
     /// A prompt accepted before the worker's session was assigned

@@ -206,6 +206,8 @@ pub enum SupervisorError {
     Superseded(String),
     #[error(transparent)]
     Blocked(crate::session::StartBlocked),
+    #[error(transparent)]
+    SandboxRequired(crate::session::config::SandboxRequired),
     /// A newer stop fence refused an explicit resume.
     #[error("session {0:?} was stopped again; resume refused")]
     StopSuperseded(String),
@@ -216,6 +218,16 @@ pub enum SupervisorError {
     /// The event log could not say whether a turn is open; the caller retries.
     #[error("session {0:?} event log is unavailable")]
     EventStoreUnavailable(String),
+}
+
+impl SupervisorError {
+    /// See [`AcpError::startup_cause`].
+    pub fn startup_cause(&self) -> Option<crate::acp::state::StartupCause> {
+        match self {
+            Self::Acp(error) => error.startup_cause(),
+            _ => None,
+        }
+    }
 }
 
 /// What the caller does with prompt text after it was published.
@@ -620,6 +632,8 @@ pub struct SpawnRequest {
     pub proxy: Option<crate::acp::acp_client::ProxySpec>,
     /// The account (config-root key) the launch runs on, recorded with any limit it hits.
     pub account: Option<String>,
+    /// What this launch's `before_session` hooks already printed; `None` has the spawn run them.
+    pub minted_host_env: Option<crate::acp::mcp_rewrite::McpCredentialEnv>,
 }
 
 impl SpawnRequest {
@@ -803,6 +817,44 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.lifecycle).phase(session_id).into()
     }
 
+    /// Whether the session's worker runs and no stop of it has begun. Covers a runner that a
+    /// previous Daemon left, or one still starting or being attached, even with its socket gone.
+    pub fn has_unstopped_worker(&self, session_id: &str) -> bool {
+        self.worker_not_stopping(
+            session_id,
+            crate::process::worker_registry::is_record_executing,
+        )
+    }
+
+    /// Whether a prompt reaches the session's worker without launching another: one this
+    /// Daemon runs, or a runner it can attach to, which needs its socket and current protocol.
+    pub fn has_reachable_worker(&self, session_id: &str) -> bool {
+        use crate::process::worker_registry;
+        self.worker_not_stopping(session_id, |record| {
+            worker_registry::is_record_live(record) && worker_registry::is_runner_current(record)
+        })
+    }
+
+    fn worker_not_stopping(
+        &self,
+        session_id: &str,
+        recorded: impl FnOnce(&crate::process::worker_registry::WorkerRecord) -> bool,
+    ) -> bool {
+        use crate::process::worker_registry;
+        if worker_registry::stop_requested(session_id) {
+            return false;
+        }
+        let phase = lock_recover(&self.lifecycle).phase(session_id);
+        match phase {
+            WorkerPhase::Running => true,
+            WorkerPhase::Absent | WorkerPhase::Resuming => worker_registry::load(session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| recorded(&record)),
+            WorkerPhase::Stopping => false,
+        }
+    }
+
     /// Drop bookkeeping only after the matching runner retirement is proven.
     pub fn forget_session(&self, session_id: &str) -> Result<(), SupervisorError> {
         let mut lifecycle = lock_recover(&self.lifecycle);
@@ -978,6 +1030,15 @@ impl<S: BroadcastSink> Supervisor<S> {
             return None;
         }
         handle.client.native_store.clone()
+    }
+
+    /// Whether the running worker's proxy claims `rate_limit` and has not lost it.
+    pub async fn proxy_handles_rate_limit(&self, session_id: &str) -> bool {
+        let workers = self.workers.lock().await;
+        workers.get(session_id).is_some_and(|handle| {
+            lock_recover(&self.lifecycle).is_running(session_id)
+                && handle.client.handles_rate_limit()
+        })
     }
 
     /// Whether this daemon holds the session's lease in any phase, including stopping.

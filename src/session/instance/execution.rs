@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use aoe_plugin_api::agent_integration::TranscriptLayout;
 use serde::{Deserialize, Serialize};
 
 use super::Held;
@@ -198,42 +199,40 @@ pub(crate) fn attest_observed_default_store(
     true
 }
 
-/// A Claude `--store` must be the config root holding the transcript. When it
-/// does not, a `projects` directory (or `projects/<encoded cwd>`) is the likely
+/// `--store` must be the config root holding the transcript. When it does not, a
+/// directory inside it (the layout's, or one working directory's) is the likely
 /// mistake, so the error names the root to use instead.
 fn ensure_claude_store_root(
+    layout: TranscriptLayout,
     store: &std::path::Path,
     cwd: &std::path::Path,
     sid: &str,
 ) -> Result<()> {
     let store = crate::session::capture::canonicalize_or_raw(store);
     let store = store.as_path();
-    if !crate::session::capture::claude_host_transcript_confirmed_absent(
-        &cwd.to_string_lossy(),
-        sid,
-        &[],
-        Some(store),
-    ) {
+    let cwd = crate::session::capture::canonicalize_or_raw(cwd);
+    if crate::session::capture::store::transcript_lookup(layout, store, &cwd.to_string_lossy(), sid)
+        != Some(false)
+    {
         return Ok(());
     }
-    let named_projects = |p: Option<&std::path::Path>| {
-        p.and_then(std::path::Path::file_name)
-            .is_some_and(|n| n == "projects")
+    let directory = layout.directory;
+    let root_above = |path: &std::path::Path| {
+        path.ends_with(directory)
+            .then(|| {
+                path.ancestors()
+                    .nth(std::path::Path::new(directory).components().count())
+                    .map(std::path::Path::to_path_buf)
+            })
+            .flatten()
     };
-    let root = if named_projects(Some(store)) {
-        store.parent()
-    } else if named_projects(store.parent()) {
-        store.parent().and_then(std::path::Path::parent)
-    } else {
-        None
-    };
-    match root {
+    match root_above(store).or_else(|| store.parent().and_then(root_above)) {
         Some(root) => anyhow::bail!(
-            "--store must be the Claude config root (the directory containing projects/), not a projects subdirectory; use {}",
+            "--store must be the agent's settings folder, the one that contains {directory}/, not a folder inside it. Nothing changed. Use {}.",
             root.display()
         ),
         None => anyhow::bail!(
-            "no transcript for this conversation under {}/projects; --store must be the Claude config root (the directory containing projects/)",
+            "No saved conversation was found under {}/{directory}. Nothing changed. Set --store to the folder that contains {directory}/.",
             store.display()
         ),
     }
@@ -248,6 +247,8 @@ fn ensure_claude_store_root(
 /// transcript. Existence uses the same probe as the `--resume` arm.
 ///
 /// `container_cwd` is the cwd a sandboxed agent sees, under which it names its project.
+///
+/// Not for a launch whose plugin captures: that plugin answers for its conversations.
 pub(super) fn transcript_confirms_reserved_claude_conversation(
     binding: &ConversationBinding,
     container_cwd: Option<&str>,
@@ -298,7 +299,19 @@ pub(super) struct ReservedClaudeConfirmation {
 
 impl ReservedClaudeConfirmation {
     pub(super) fn for_instance(instance: &Instance) -> Option<Self> {
-        if !matches!(instance.resume_intent, ResumeIntent::Default) {
+        // A plugin that captures confirms its own launches with `session.capture.exists`.
+        let plugin_captures = instance.launch_declaration.is_some()
+            && instance.declared_agent().is_some_and(|agent| {
+                agent
+                    .with_definition(|agent| {
+                        agent
+                            .session_support
+                            .and_then(|support| support.capture)
+                            .is_some()
+                    })
+                    .unwrap_or(false)
+            });
+        if !matches!(instance.resume_intent, ResumeIntent::Default) || plugin_captures {
             return None;
         }
         let active = instance.active_execution.as_ref()?;
@@ -401,6 +414,9 @@ pub struct ActiveExecution {
     /// before it was kept have none and fall back to the configured workdir.
     #[serde(default)]
     pub container_cwd: Option<String>,
+    /// The plugin whose declared capture this launch ran under.
+    #[serde(default)]
+    pub capture_plugin: Option<String>,
 }
 
 /// A plugin's report that the conversation a launch minted was never written, so
@@ -2326,13 +2342,12 @@ impl Instance {
             .and_then(|support| support.capture)
             .map(|capture| capture.backend);
         let omp_backend = capture_backend == Some(crate::agents::SessionCaptureBackend::Omp);
-        // A declared sidecar has no conversation store of its own: the provider's
-        // extension publishes identity through the hook directory. It therefore
-        // skips the per-agent namespace dispatch, which has no entry for a
-        // plugin-provided tool.
         let sidecar_backend =
             capture_backend == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar);
-        let mut roots = if omp_backend || sidecar_backend {
+        // The per-agent namespace dispatch below has no entry for a plugin-provided
+        // tool, so a sidecar without a store skips it.
+        let storeless_sidecar = sidecar_backend && agent.native_store.is_none();
+        let mut roots = if omp_backend || storeless_sidecar {
             Vec::new()
         } else if let Some(store) = agent.native_store {
             let recorded_execution = (inputs.container.is_none())
@@ -3080,14 +3095,17 @@ impl Instance {
             && left.cwd_filesystem == right.cwd_filesystem
             && paths_match(&left.cwd, &right.cwd, &left.cwd_filesystem)
             && locations_match(&left.configuration, &right.configuration)
-            && left.stores.len() == right.stores.len()
-            && left
-                .stores
-                .iter()
-                .zip(&right.stores)
-                .all(|(left_store, right_store)| {
-                    paths_match(left_store, right_store, &left.filesystem)
-                })
+            // `left` is the recorded side. A sidecar launch recorded before its store was
+            // routed has none to compare.
+            && (left.stores.is_empty()
+                || (left.stores.len() == right.stores.len()
+                    && left
+                        .stores
+                        .iter()
+                        .zip(&right.stores)
+                        .all(|(left_store, right_store)| {
+                            paths_match(left_store, right_store, &left.filesystem)
+                        })))
     }
 
     pub(super) fn validate_conversation_target(
@@ -3152,8 +3170,9 @@ impl Instance {
     pub fn attested_carry_destination(&self) -> Result<ExecutionBinding> {
         let native = self.resolve_native_execution(None)?;
         anyhow::ensure!(
-            native.binding.agent == "claude" && native.binding.filesystem == "host",
-            "conversation carry requires a host Claude launch destination"
+            crate::session::capture::store::transcript_layout(&native.binding.agent).is_some()
+                && native.binding.filesystem == "host",
+            "conversation carry requires a host launch of an agent with a declared transcript"
         );
         Ok(native.binding)
     }
@@ -3178,9 +3197,11 @@ pub(super) fn follows_omp_argv_contract(agent: &AgentDef<'_>) -> bool {
 }
 
 /// The resume contract a recorded binding answers to: whether its identity
-/// declares resume, and the capture backend that identity names.
+/// declares resume, and the capture backend that identity names. `plugin_launch`
+/// says a declaration, not the built-in identity, produced the binding.
 fn resume_contract(
     execution: &ExecutionBinding,
+    plugin_launch: bool,
     own_tool: &str,
     declared: Option<crate::plugin::agent_integration::DeclaredAgent>,
 ) -> (bool, Option<crate::agents::SessionCaptureBackend>) {
@@ -3194,17 +3215,16 @@ fn resume_contract(
         )
     };
     let builtin = crate::agents::native_definition(&execution.agent);
-    // A declaration that speaks for this pane's tool is what launched it, so it
-    // names the backend even where a retained built-in identity still answers: a
-    // declared sidecar has no store for the built-in reader to consult. A binding
-    // that has stores launched under the built-in reader, and a store-bearing
-    // declaration answers it only by resolving that same route, so the reader and
-    // its backend stay.
+    // A binding without a store is always a declaration's. One with a store stays with
+    // the built-in reader unless a declaration that resumes its own launches made it.
     if execution.agent == own_tool {
-        if let Some(declared) =
-            declared.filter(|_| builtin.is_none() || execution.stores.is_empty())
+        if let Some(answer) = declared
+            .map(|declared| declared.with_definition(contract).unwrap_or((false, None)))
+            .filter(|(resumes, _)| {
+                builtin.is_none() || execution.stores.is_empty() || (plugin_launch && *resumes)
+            })
         {
-            return declared.with_definition(contract).unwrap_or((false, None));
+            return answer;
         }
     }
     builtin.map_or((false, None), contract)
@@ -3418,12 +3438,39 @@ impl ConversationState {
         matches!(self.intent, ResumeIntent::Fork { .. }) && self.session_id.is_none()
     }
 
-    /// Whether a launch spends this intent, so the durable state falls back to
-    /// `Default`.
-    pub(crate) fn promotes_on_launch(&self, has_publisher: bool) -> bool {
-        matches!(self.intent, ResumeIntent::Cleared)
-            || (matches!(self.intent, ResumeIntent::Fork { .. }) && !self.awaits_fork_child())
-            || (matches!(self.intent, ResumeIntent::Use(_)) && has_publisher)
+    /// Falls back to `Default` if a launch spends this intent; returns whether it did.
+    pub(crate) fn promote_on_launch(&mut self, has_publisher: bool) -> bool {
+        let is_fork = matches!(self.intent, ResumeIntent::Fork { .. });
+        let promotes = matches!(self.intent, ResumeIntent::Cleared)
+            || (is_fork && !self.awaits_fork_child())
+            || (matches!(self.intent, ResumeIntent::Use(_)) && has_publisher);
+        if promotes {
+            // Claude writes a fork's child only on its first prompt, so the parent outlives the launch.
+            if !is_fork || self.pending_fork_parent().is_none() {
+                self.resume_binding = None;
+            }
+            self.intent = ResumeIntent::Default;
+        }
+        promotes
+    }
+
+    pub(crate) fn pending_fork_parent(&self) -> Option<&ConversationBinding> {
+        let child = self.session_id.as_deref()?;
+        let binding = self.binding.as_ref()?;
+        let execution = binding.execution.as_ref()?;
+        let seeded = binding.session_id == child
+            && self
+                .minted_launch
+                .as_ref()
+                .is_some_and(|minted| minted.session_id == child)
+            && crate::agents::native_definition(&execution.agent).is_some_and(|agent| {
+                agent.fork_strategy == crate::agents::ForkStrategy::ClaudeFork
+            })
+            && execution.filesystem == "host"
+            && execution.cwd_filesystem == "host";
+        self.resume_binding
+            .as_ref()
+            .filter(|parent| seeded && parent.session_id != child)
     }
 
     pub fn matches(&self, instance: &Instance) -> bool {
@@ -3584,8 +3631,9 @@ impl Instance {
     fn binding_resume_contract(
         &self,
         execution: &ExecutionBinding,
+        plugin_launch: bool,
     ) -> (bool, Option<crate::agents::SessionCaptureBackend>) {
-        resume_contract(execution, &self.tool, self.declared_agent())
+        resume_contract(execution, plugin_launch, &self.tool, self.declared_agent())
     }
 
     pub fn asserted_resume_binding(
@@ -3597,17 +3645,24 @@ impl Instance {
             crate::session::capture::is_valid_session_id(sid),
             "invalid conversation ID"
         );
-        let mut execution = if store.is_none() {
+        anyhow::ensure!(
+            store.is_none() || !self.is_sandboxed(),
+            "sandbox recovery must use its managed mounted store"
+        );
+        let (mut execution, plugin_launch) = if store.is_none() {
             self.active_execution
                 .as_ref()
-                .map(|active| active.binding.clone())
+                .map(|active| (active.binding.clone(), self.launch_declaration.is_some()))
         } else {
             None
         }
         .map(Ok)
         .unwrap_or_else(|| {
             self.resolve_native_execution(None)
-                .map(|execution| execution.binding)
+                .map(|execution| {
+                    let plugin_launch = matches!(execution.agent, NativeAgent::Declared(_));
+                    (execution.binding, plugin_launch)
+                })
                 .map_err(|error| {
                     let context = if error.is::<UnattestedCodexPolicy>() {
                         "aoe session set-session-id cannot bind a Codex conversation in this context; clear it with set-session-id <session> \"\", restart, and run /resume <native-id> in Codex"
@@ -3617,10 +3672,17 @@ impl Instance {
                     error.context(context)
                 })
         })?;
-        let (supports_resume, capture_backend) = self.binding_resume_contract(&execution);
+        let (supports_resume, capture_backend) =
+            self.binding_resume_contract(&execution, plugin_launch);
         anyhow::ensure!(
             supports_resume,
             "agent does not support exact native resume"
+        );
+        // The Structured view worker resumes without the declaration's launch.
+        let terminal_launch = !self.is_structured() || self.terminal_handoff.is_some();
+        anyhow::ensure!(
+            !terminal_launch || self.declaration_resumes(),
+            "The plugin that launches this agent doesn't support resuming in Terminal view, so nothing was linked. To start fresh, run `aoe session set-session-id <session> \"\"`."
         );
         let mut transcript_path = None;
         if matches!(
@@ -3632,7 +3694,7 @@ impl Instance {
         ) {
             let file = store.context("recovery requires --store with the exact transcript file")?;
             anyhow::ensure!(
-                !self.is_sandboxed() && file.is_absolute(),
+                file.is_absolute(),
                 "recovery requires an absolute host transcript path"
             );
             let file = file.canonicalize().context("transcript is unavailable")?;
@@ -3656,14 +3718,10 @@ impl Instance {
                 .to_path_buf();
             transcript_path = Some(file);
         } else if let Some(store) = store {
-            anyhow::ensure!(
-                capture_backend == Some(crate::agents::SessionCaptureBackend::Claude),
-                "--store routing is only supported for Claude; other agents resolve their store from configuration"
-            );
-            anyhow::ensure!(
-                !self.is_sandboxed(),
-                "sandbox recovery must use its managed mounted store"
-            );
+            let (declared_store, layout) =
+                crate::session::capture::store::declared_store(&execution.agent)
+                    .and_then(|declared| Some((declared, declared.transcript_layout()?)))
+                    .context("--store doesn't work with this agent. Nothing changed. For a session in Terminal view, run the command again without --store.")?;
             let primary = execution
                 .stores
                 .first_mut()
@@ -3672,7 +3730,7 @@ impl Instance {
                 store.is_absolute(),
                 "--store must be an absolute native store path"
             );
-            ensure_claude_store_root(store, &execution.cwd, sid)?;
+            ensure_claude_store_root(layout, store, &execution.cwd, sid)?;
             *primary = crate::session::capture::canonicalize_or_raw(
                 store.to_str().context("store path must be UTF-8")?,
             );
@@ -3680,8 +3738,14 @@ impl Instance {
                 .context("native HOME is unavailable")?;
             execution.exported_default_store = Some(
                 crate::git::template::lexical_normalize(store)
-                    != crate::git::template::lexical_normalize(&selected_home.join(".claude"))
-                    && crate::session::capture::is_default_claude_store(primary, &selected_home),
+                    != crate::git::template::lexical_normalize(
+                        &selected_home.join(&declared_store.default_dir),
+                    )
+                    && crate::session::capture::store::is_default(
+                        declared_store,
+                        primary,
+                        &selected_home,
+                    ),
             );
         }
         Ok(ConversationBinding {
@@ -3817,10 +3881,12 @@ mod tests {
         let canonical = crate::session::capture::canonicalize_or_raw(root.path());
         let projects = root.path().join("projects");
         let project_dir = projects.join(&encoded);
-        let check = |store: &std::path::Path| ensure_claude_store_root(store, cwd.path(), sid);
+        let layout = crate::session::capture::store::transcript_layout("claude").unwrap();
+        let check =
+            |store: &std::path::Path| ensure_claude_store_root(layout, store, cwd.path(), sid);
 
         let missing = check(root.path()).unwrap_err().to_string();
-        assert!(missing.contains("no transcript"), "{missing}");
+        assert!(missing.contains("No saved conversation"), "{missing}");
 
         std::fs::create_dir_all(&project_dir).unwrap();
         std::fs::write(project_dir.join(format!("{sid}.jsonl")), "{}\n").unwrap();
@@ -3829,7 +3895,7 @@ mod tests {
         for wrong in [&projects, &project_dir] {
             let err = check(wrong).unwrap_err().to_string();
             assert!(
-                err.contains(&format!("use {}", canonical.display())),
+                err.contains(&format!("Use {}", canonical.display())),
                 "{err}"
             );
         }
@@ -3841,7 +3907,7 @@ mod tests {
             std::os::unix::fs::symlink(&projects, &link).unwrap();
             let err = check(&link).unwrap_err().to_string();
             assert!(
-                err.contains(&format!("use {}", canonical.display())),
+                err.contains(&format!("Use {}", canonical.display())),
                 "{err}"
             );
         }
@@ -4458,7 +4524,10 @@ preassign = true
         // An absence report starts the id fresh only for the launch and store it covered.
         let mut container = execution.binding.clone();
         container.filesystem = "container".into();
+        let mut moved = execution.binding.clone();
+        moved.stores = vec!["/tmp/other-store".into()];
         for (pin, reported, fresh) in [
+            (Some(("stored-id", "last")), &moved, false),
             (Some(("stored-id", "last")), &execution.binding, true),
             (Some(("stored-id", "last")), &container, false),
             (Some(("stored-id", "earlier")), &execution.binding, false),
@@ -4466,6 +4535,7 @@ preassign = true
             (None, &execution.binding, false),
         ] {
             inst.active_execution = Some(ActiveExecution {
+                capture_plugin: None,
                 launch_id: "last".into(),
                 binding: reported.clone(),
                 capture: None,
@@ -4486,6 +4556,48 @@ preassign = true
     }
 
     #[test]
+    #[serial_test::serial]
+    fn set_session_id_requires_a_takeover_that_can_resume_on_restart() {
+        use super::super::test_helpers::{
+            reserved_claude_instance, write_reserved_claude_transcript,
+        };
+        use crate::plugin::agent_integration::tests::take_over_claude_with_its_store;
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let root = home.path().canonicalize().unwrap();
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            &root,
+            "claude",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let original = reserved_claude_instance(&root, sid);
+        write_reserved_claude_transcript(&original, sid);
+        let store = root.join("claude-store");
+        let resume = "[agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--resume\"\n\
+                      [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+                      host = \"pane_scoped\"\nsandbox = \"unsupported\"\n";
+        for (launch, resumes) in [(resume, true), ("", false)] {
+            let _plugin = take_over_claude_with_its_store(launch);
+            // An explicit store resolves anew. Otherwise the row retains its previous execution.
+            for target in [Some(store.as_path()), None] {
+                let mut row = original.clone();
+                let result = row.asserted_resume_binding(sid, target);
+                if let Ok(binding) = &result {
+                    row.resume_binding = Some(binding.clone());
+                    row.resume_intent = ResumeIntent::Use(sid.into());
+                    row.preflight_resume_launch().unwrap();
+                    let prepared = row
+                        .prepare_launch_command(row.conversation_state())
+                        .unwrap();
+                    assert!(prepared.is_existing);
+                }
+                assert_eq!(result.is_ok(), resumes, "{launch:?} {target:?}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
     fn declared_binding_answers_to_its_own_declaration() {
         let binding = |agent: &str, stores: &[&str]| ExecutionBinding {
             agent: agent.into(),
@@ -4502,6 +4614,7 @@ preassign = true
         assert_eq!(
             resume_contract(
                 &binding("example-helper", store),
+                false,
                 "example-helper",
                 Some(declared)
             ),
@@ -4510,14 +4623,14 @@ preassign = true
         // The bundled identity answers even while a declaration hides it from
         // listings, so recovery does not depend on which plugin provides OMP.
         assert_eq!(
-            resume_contract(&binding("omp", store), "omp", None),
+            resume_contract(&binding("omp", store), false, "omp", None),
             (true, omp)
         );
-        // A sidecar launch records no store, so it answers with the
-        // declaration's backend: there is nothing for the built-in reader.
+        // Without a recorded store there is nothing for the built-in reader.
         assert_eq!(
             resume_contract(
                 &binding("omp", &[]),
+                false,
                 "omp",
                 Some(declared_sidecar_fixture("omp"))
             ),
@@ -4531,15 +4644,30 @@ preassign = true
         assert_eq!(
             resume_contract(
                 &binding("omp", store),
+                false,
                 "omp",
                 Some(declared_sidecar_fixture("omp"))
             ),
             (true, omp)
         );
+        // The same binding from the declaration's own launch answers to the declaration.
+        assert_eq!(
+            resume_contract(
+                &binding("claude", store),
+                true,
+                "claude",
+                Some(declared_sidecar_fixture("claude"))
+            ),
+            (
+                true,
+                Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+            )
+        );
         // Another tool's binding never inherits this pane's declaration.
         assert_eq!(
             resume_contract(
                 &binding("other-helper", store),
+                false,
                 "example-helper",
                 Some(declared_omp_fixture())
             ),
@@ -4548,6 +4676,7 @@ preassign = true
         assert_eq!(
             resume_contract(
                 &binding("claude", store),
+                false,
                 "example-helper",
                 Some(declared_omp_fixture())
             ),

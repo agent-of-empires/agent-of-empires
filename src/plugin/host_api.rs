@@ -1,7 +1,7 @@
 //! The capability-gated host API a plugin worker calls over the worker
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -53,6 +53,8 @@ pub struct HostApiState {
     phone_pushes: PhonePushes,
     /// Where launch failures are recorded; absent in reduced hosts.
     pub(crate) start_errors: Option<std::sync::Arc<crate::acp::control_cache::ControlStateCache>>,
+    /// The server's handler for suggestions calls, installed once the state exists.
+    suggestions_rpc: OnceLock<std::sync::Arc<dyn crate::plugin::suggestions_rpc::SuggestionsRpc>>,
 }
 
 /// A worker that never answers stops counting as refreshing after this long.
@@ -94,7 +96,21 @@ impl HostApiState {
             auto_start_wakes: tokio::sync::broadcast::channel(AUTO_START_WAKES).0,
             phone_pushes: PhonePushes::new(),
             start_errors: None,
+            suggestions_rpc: OnceLock::new(),
         })
+    }
+
+    pub fn set_suggestions_rpc(
+        &self,
+        rpc: std::sync::Arc<dyn crate::plugin::suggestions_rpc::SuggestionsRpc>,
+    ) {
+        let _ = self.suggestions_rpc.set(rpc);
+    }
+
+    pub(crate) fn suggestions_rpc(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::plugin::suggestions_rpc::SuggestionsRpc>> {
+        self.suggestions_rpc.get().cloned()
     }
 
     /// Why a session in `status` failed to start; only an `Error` session has one.
@@ -445,6 +461,10 @@ pub fn dispatch(
             ctx.require(CAP_NOTIFICATIONS)?;
             ui_notify(state, ctx, params)
         }
+        "ui.notify.clear" => {
+            ctx.require(CAP_NOTIFICATIONS)?;
+            ui_notify_clear(state, ctx, params)
+        }
         "ui.open_url" => {
             ctx.require(CAP_BROWSER_OPEN)?;
             ui_open_url(state, ctx, params)
@@ -718,7 +738,9 @@ fn session_capture_exists(
     ctx: &PluginRpcContext,
     params: &Value,
 ) -> Result<Value, DispatchError> {
-    use crate::session::{ConversationProvenance, ResumeIntent, Status, UnwrittenPin};
+    use crate::session::{
+        CaptureContext, ConversationProvenance, ResumeIntent, Status, UnwrittenPin,
+    };
 
     let session_id = str_param(params, "session_id")?.to_string();
     let sid = str_param(params, "agent_session_id")?.to_string();
@@ -797,6 +819,24 @@ fn session_capture_exists(
             }
             if super::agent_integration::active_launch(row) != Some(launch_id.as_str()) {
                 return Ok(Some("stale"));
+            }
+            // Only the plugin whose capture ran that launch knows what it wrote.
+            // Launches recorded before they named that owner ran hook capture with no store.
+            let captured = row.active_execution.as_ref().is_some_and(|execution| {
+                match execution.capture_plugin.as_deref() {
+                    Some(owner) => owner == ctx.plugin_id,
+                    None => {
+                        matches!(execution.capture, Some(CaptureContext::Hooks(_)))
+                            && execution.binding.stores.is_empty()
+                            && row
+                                .launch_declaration
+                                .as_ref()
+                                .is_some_and(|launched| launched.plugin == ctx.plugin_id)
+                    }
+                }
+            });
+            if !captured {
+                return Ok(Some("unbound"));
             }
             if matches!(row.status, Status::Starting)
                 || row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
@@ -977,6 +1017,14 @@ pub fn session_summary(i: &crate::session::Instance) -> Value {
             "main_repo_path": w.main_repo_path,
             "managed_by_aoe": w.managed_by_aoe,
         });
+    }
+    // What `session.capture.exists` checks a report against, for an agent that exited before its
+    // extension published either.
+    if let Some(sid) = &i.agent_session_id {
+        row["agent_session_id"] = json!(sid);
+    }
+    if let Some(launch_id) = super::agent_integration::active_launch(i) {
+        row["launch_id"] = json!(launch_id);
     }
     // The suggestion this Session was started from. `source_url` is what the item
     // pointed at, stamped by the host when it claimed the link, so a provider can
@@ -1368,6 +1416,34 @@ fn ui_notify(
         reply["push"] = json!(if queued { "queued" } else { "rate_limited" });
     }
     Ok(reply)
+}
+
+fn ui_notify_clear(
+    state: &HostApiState,
+    ctx: &PluginRpcContext,
+    params: &Value,
+) -> Result<Value, DispatchError> {
+    let push_param = params
+        .get("push")
+        .ok_or_else(|| DispatchError::invalid_params("missing param \"push\""))?;
+    let tag = push_tag(Some(push_param))?
+        .ok_or_else(|| DispatchError::invalid_params("missing push tag"))?;
+    let session_id = optional_str_param(params, "session_id")?.map(str::to_string);
+    let target = match &session_id {
+        Some(id) => PushTarget::Session(id.clone()),
+        None => PushTarget::Dashboard,
+    };
+    let phone_push = PhonePush {
+        clear: true,
+        toast: false,
+        session_id: session_id.clone(),
+        ..PhonePush::new(&ctx.plugin_id, tag, "", None, target)
+    };
+    if !state.ui.is_current(&ctx.plugin_id, ctx.ui_generation) {
+        return Err(ui_dispatch_error(UiError::StaleWorker));
+    }
+    let queued = state.phone_pushes.request(phone_push);
+    Ok(json!({ "push": if queued { "queued" } else { "rate_limited" } }))
 }
 
 /// The `tag` of a notification's `push` `{ tag }`: what the notification is about.
@@ -2207,6 +2283,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ui_notify_clear_retracts_with_a_queued_or_rate_limited_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        let c = ui_ctx(&state, &[CAP_NOTIFICATIONS], UiSlot::Notification, "n");
+        let mut sent = state.phone_pushes();
+        let params = json!({ "push": { "tag": "c-1" } });
+        let reply = dispatch(&state, &c, "ui.notify.clear", &params).unwrap();
+        assert_eq!(reply["push"], json!("queued"));
+        assert!(sent.try_recv().unwrap().clear);
+        // Missing push tag is invalid_params.
+        let err = dispatch(&state, &c, "ui.notify.clear", &json!({})).unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+    }
+
+    #[test]
     fn ui_notify_link_builds_a_dashboard_path_for_an_opted_in_page() {
         let tmp = tempfile::tempdir().unwrap();
         let state = state(tmp.path());
@@ -2451,10 +2542,16 @@ method = "{tool}.session_id"
         let dir = crate::plugin::plugins_dir().unwrap().join(plugin_id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        // Only a dev install may use the reserved namespace here.
+        let reserved = aoe_plugin_api::PluginId::new(plugin_id)
+            .unwrap()
+            .is_reserved_namespace();
         crate::session::update_config(|config| {
             config.plugins.insert(
                 plugin_id.to_string(),
                 crate::session::PluginConfig {
+                    dev: reserved,
+                    source: reserved.then(|| "local".to_owned()),
                     grant: Some(crate::session::CapabilityGrant {
                         manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
                             manifest.as_bytes(),
@@ -2690,6 +2787,7 @@ method = "{tool}.session_id"
                 transcript_path: None,
             });
             inst.active_execution = Some(crate::session::ActiveExecution {
+                capture_plugin: Some("acme.capture".into()),
                 launch_id: "launch-1".into(),
                 binding,
                 capture: None,
@@ -2860,6 +2958,10 @@ method = "{tool}.session_id"
             "an Error row with no live pane"
         );
         assert_eq!(row(&stopped).unwritten_pin.unwrap().launch_id, "launch-1");
+        let summary = session_summary(&row(&stopped));
+        assert_eq!(summary["launch_id"], "launch-1");
+        assert_eq!(summary["agent_session_id"], "minted");
+        assert!(session_summary(&row(&unbound)).get("launch_id").is_none());
         assert_eq!(
             report(&state, &stopped, "launch-0", true).unwrap(),
             json!({ "applied": false, "reason": "stale" }),
@@ -2915,6 +3017,60 @@ method = "{tool}.session_id"
             refusal(&row(&id)),
             crate::session::fork::ForkDenied::AgentCannotFork { .. }
         ));
+    }
+
+    /// A launch the plugin's capture did not run is not its to report on. One recorded before
+    /// launches named that owner counts when it ran hook capture without a store and this
+    /// plugin is on record as its launcher.
+    #[test]
+    #[serial_test::serial]
+    fn capture_exists_refuses_a_launch_the_plugin_did_not_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
+        let state = state(tmp.path());
+        let refused = json!({ "applied": false, "reason": "unbound" });
+        // (recorded launcher, hook capture, routed store, accepted)
+        for (launcher, hooks, store, accepted) in [
+            (None, true, false, false),
+            (Some("acme.other"), true, false, false),
+            (Some("acme.capture"), false, false, false),
+            (Some("acme.capture"), true, true, false),
+            (Some("acme.capture"), true, false, true),
+        ] {
+            let id = seed_reserved(
+                tmp.path(),
+                "capture-helper",
+                crate::session::Status::Stopped,
+            );
+            crate::session::Storage::new_unwatched("default")
+                .unwrap()
+                .update(|instances, _groups| {
+                    let row = instances.iter_mut().find(|row| row.id == id).unwrap();
+                    row.launch_declaration =
+                        launcher.map(|plugin| crate::session::LaunchDeclaration {
+                            plugin: plugin.into(),
+                            command: "capture-helper".into(),
+                        });
+                    let active = row.active_execution.as_mut().unwrap();
+                    active.capture_plugin = None;
+                    active.capture =
+                        hooks.then(|| serde_json::from_value(json!({ "Hooks": "/h" })).unwrap());
+                    active.binding.stores = store.then(|| "/s".into()).into_iter().collect();
+                    Ok(())
+                })
+                .unwrap();
+            for exists in [false, true] {
+                let answer = report(&state, &id, "launch-1", exists).unwrap();
+                let expected = if accepted {
+                    json!({ "applied": true })
+                } else {
+                    refused.clone()
+                };
+                assert_eq!(answer, expected, "{launcher:?} {hooks} {store}");
+            }
+        }
     }
 
     #[test]
