@@ -906,6 +906,26 @@ fn managed_word_ok(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
+/// A transcript directory: a relative path of safe ASCII components, at most 64 bytes.
+fn transcript_dir_ok(directory: &str) -> bool {
+    directory.len() <= 64
+        && directory.split('/').all(|part| {
+            !part.is_empty()
+                && !matches!(part, "." | "..")
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        })
+}
+
+/// A transcript file-name part: safe ASCII letters, digits, `.`, `_`, `-` and `*`.
+fn transcript_file_part_ok(part: &str, max: usize) -> bool {
+    part.len() <= max
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '*'))
+}
+
 /// A `managed_argv` option: `-` or `--` before a bare word, with no `=`.
 fn managed_option_ok(value: &str) -> bool {
     value.len() <= crate::agent_integration::MANAGED_ARGV_TOKEN_MAX
@@ -2119,15 +2139,14 @@ fn validate_agent_store(
     check(
         store.transcript.is_none()
             || store.transcript_layout().is_some_and(|layout| {
-                declaration_rel_path_ok(layout.directory)
-                    && !layout.directory.contains(['{', '}'])
+                transcript_dir_ok(layout.directory)
+                    && transcript_file_part_ok(layout.prefix, 64)
                     && layout.suffix.starts_with('.')
-                    && layout.suffix.len() <= 32
-                    && !layout
-                        .suffix
-                        .contains(|c: char| c.is_control() || matches!(c, '/' | '{' | '}'))
+                    && transcript_file_part_ok(layout.suffix, 32)
             }),
-        format!("agent_integrations[{i}].store.transcript must be <dir>/{{cwd}}/{{id}}<suffix>"),
+        format!(
+            "agent_integrations[{i}].store.transcript must be <dir>/{{cwd|*}}/<prefix>{{id}}<suffix>, with a suffix starting with '.'"
+        ),
     );
 }
 
@@ -3435,6 +3454,41 @@ impl PluginManifest {
                             }),
                         format!(
                             "agent_integrations[{i}].launch.managed_argv lists a selector, resume or fork flag as a switch or value option"
+                        ),
+                    );
+                }
+                if let Some(turns) = &launch.startup_turns {
+                    check(
+                        self.api_version >= 75,
+                        format!(
+                            "agent_integrations[{i}].launch.startup_turns requires api_version >= 75"
+                        ),
+                    );
+                    for (field, list) in [
+                        ("value_options", &turns.value_options),
+                        ("optional_value_options", &turns.optional_value_options),
+                        ("switches", &turns.switches),
+                    ] {
+                        check(
+                            managed_list_ok(list.iter(), managed_option_ok),
+                            format!(
+                                "agent_integrations[{i}].launch.startup_turns.{field} must hold at most 64 distinct entries of at most 64 bytes, each [A-Za-z0-9][-A-Za-z0-9_]* (options start with - or --)"
+                            ),
+                        );
+                    }
+                    let lists = [
+                        &turns.value_options,
+                        &turns.optional_value_options,
+                        &turns.switches,
+                    ];
+                    check(
+                        (0..lists.len()).all(|left| {
+                            (left + 1..lists.len()).all(|right| {
+                                !lists[left].iter().any(|flag| lists[right].contains(flag))
+                            })
+                        }),
+                        format!(
+                            "agent_integrations[{i}].launch.startup_turns declares an option in more than one list"
                         ),
                     );
                 }

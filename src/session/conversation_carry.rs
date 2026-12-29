@@ -58,11 +58,12 @@ best= odd=
 if [ ! -L "$base" ]; then
   for dir in "$base"/* "$base"/.[!.]* "$base"/..?*; do
     [ -L "$dir" ] && continue
-    file=$dir/$leaf
-    if [ -L "$file" ]; then odd=1; continue; fi
-    [ -e "$file" ] || continue
-    if [ ! -f "$file" ]; then odd=1; continue; fi
-    if [ -z "$best" ] || [ "$file" -nt "$best" ]; then best=$file; fi
+    for file in "$dir"/$leaf; do
+      if [ -L "$file" ]; then odd=1; continue; fi
+      [ -e "$file" ] || continue
+      if [ ! -f "$file" ]; then odd=1; continue; fi
+      if [ -z "$best" ] || [ "$file" -nt "$best" ]; then best=$file; fi
+    done
   done
 fi
 if [ -z "$best" ]; then
@@ -433,6 +434,7 @@ fn a_sidecar_takeover_of_claude_carries_account_swaps() {
     let at = |root: &str| {
         let cwd = cwd.to_string_lossy();
         crate::session::capture::store::transcript_path(layout, &home.join(root), &cwd, "sid")
+            .unwrap()
     };
     std::fs::create_dir_all(at("source").parent().unwrap()).unwrap();
     std::fs::write(at("source"), "sid").unwrap();
@@ -522,7 +524,8 @@ fn a_takeover_of_claude_hands_a_structured_row_back_to_its_store() {
         &source,
         &cwd.to_string_lossy(),
         sid,
-    );
+    )
+    .unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, "conversation\n").unwrap();
     let mut instance = Instance::new("handoff", project.to_str().unwrap());
@@ -558,6 +561,7 @@ fn another_agent_with_a_declared_store_carries_its_conversation() {
     let at = |root: &str| {
         let cwd = cwd.to_string_lossy();
         crate::session::capture::store::transcript_path(layout, &home.join(root), &cwd, "sid-a")
+            .unwrap()
     };
     std::fs::create_dir_all(at("source").parent().unwrap()).unwrap();
     std::fs::write(at("source"), "thread\n").unwrap();
@@ -596,7 +600,8 @@ fn a_carry_to_an_unfit_destination_writes_nothing() {
     let temp = tempfile::tempdir().unwrap();
     let (source, target) = (temp.path().join("source"), temp.path().join("target"));
     let layout = transcript_layout("claude").unwrap();
-    let path = crate::session::capture::store::transcript_path(layout, &source, "/w", "sid");
+    let path =
+        crate::session::capture::store::transcript_path(layout, &source, "/w", "sid").unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "x\n").unwrap();
     let execution = |agent: &str, store: &Path| ExecutionBinding {

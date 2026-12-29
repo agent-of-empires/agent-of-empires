@@ -631,6 +631,13 @@ impl DeclaredAgent {
             }
             definition.native_store = fallback.native_store;
             definition.argv_grammar = fallback.argv_grammar();
+            if entry
+                .launch
+                .as_ref()
+                .is_none_or(|launch| launch.startup_turns.is_none())
+            {
+                definition.startup_turns = fallback.startup_turns;
+            }
         } else {
             definition.native_store = None;
         }
@@ -1545,10 +1552,39 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             };
             lines.push(format!("  resume: {resume}"));
         }
+        if let Some(turns) = &launch.startup_turns {
+            let join = |list: &[String]| {
+                list.iter()
+                    .map(|value| display_command(value))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut tables = Vec::new();
+            for (label, list) in [
+                ("value options", &turns.value_options),
+                ("optional value options", &turns.optional_value_options),
+                ("switches", &turns.switches),
+            ] {
+                if !list.is_empty() {
+                    tables.push(format!("{label}: {}", join(list)));
+                }
+            }
+            if tables.is_empty() {
+                lines.push("  startup turns: positional words are turns".to_string());
+            } else {
+                lines.push(format!("  startup turns: {}", tables.join("; ")));
+            }
+        }
         if let Some(capture) = &launch.capture {
+            let deprecated =
+                if capture.backend == aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp {
+                    " (deprecated)"
+                } else {
+                    ""
+                };
             lines.push(format!(
-                "  capture: {:?} (host {:?}, sandbox {:?})",
-                capture.backend, capture.host, capture.sandbox
+                "  capture: {:?}{} (host {:?}, sandbox {:?})",
+                capture.backend, deprecated, capture.host, capture.sandbox
             ));
         }
         lines.push(format!(
@@ -6860,6 +6896,54 @@ switches = ["--verbose", "--session"]
             })
             .unwrap();
         }
+    }
+
+    #[test]
+    fn an_omp_takeover_inherits_or_replaces_the_bundled_startup_turns() {
+        let agent = |turns: &str| {
+            let manifest = toml::from_str(&format!(
+                r#"
+id = "aoe.omp-test"
+name = "OMP test"
+version = "1.0.0"
+api_version = 75
+[[agent_integrations]]
+tool = "omp"
+command = "omp"
+[agent_integrations.launch]
+{turns}
+"#
+            ))
+            .unwrap();
+            let registry =
+                std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(vec![
+                    super::super::LoadedPlugin {
+                        manifest,
+                        enabled: true,
+                        trust: aoe_plugin_api::TrustLevel::Community,
+                        validation: super::super::registry::ValidationState::Local,
+                        source: None,
+                        dir: None,
+                        manifest_hash: String::new(),
+                        granted: true,
+                    },
+                ]));
+            declared_agent(registry, "omp", std::iter::empty()).unwrap()
+        };
+        agent("")
+            .with_definition(|definition| {
+                let turns = definition.startup_turns.expect("inherits bundled turns");
+                assert!(turns.value_options.contains(&"--model"));
+                assert!(turns.switches.contains(&"--yolo"));
+            })
+            .unwrap();
+        agent("[agent_integrations.launch.startup_turns]\nswitches = [\"--custom\"]\n")
+            .with_definition(|definition| {
+                let turns = definition.startup_turns.expect("declares turns");
+                assert_eq!(turns.switches, ["--custom"]);
+                assert!(turns.value_options.is_empty());
+            })
+            .unwrap();
     }
 
     #[test]

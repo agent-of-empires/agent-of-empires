@@ -2725,7 +2725,10 @@ impl Instance {
             } else {
                 self.selected_agent_args()
             };
-            let options = super::OmpCliCaptureOptions::parse(&args, &self.declared_options())?;
+            let options = super::OmpCliCaptureOptions::parse(
+                &args,
+                &self.startup_turns().unwrap_or_default(),
+            )?;
             if let Some(declared) = &declared {
                 let directory = inputs.canonical_path(declared)?;
                 inputs.environment.insert(
@@ -3213,13 +3216,6 @@ impl Instance {
         expected.stores = destination.stores.clone();
         Self::execution_identity_matches(&expected, destination)
     }
-}
-
-/// Whether a managed agent reads a bare word as a turn: its argv grammar is OMP's.
-/// Session launch filtering and managed validation share this so a launch is validated under
-/// one grammar and rewritten under the same one.
-pub(super) fn follows_omp_argv_contract(agent: &AgentDef<'_>) -> bool {
-    agent.argv_grammar() == Some(crate::agents::SessionCaptureBackend::Omp)
 }
 
 /// The resume contract a recorded binding answers to: whether its identity

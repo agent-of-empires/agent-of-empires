@@ -1,6 +1,6 @@
 use aoe_plugin_api::{
-    lucide_icon_name_ok, screenshot_path_ok, ManifestError, PluginManifest, RuntimeSpec,
-    SettingType, UiSlot,
+    agent_integration::TranscriptCwd, lucide_icon_name_ok, screenshot_path_ok, ManifestError,
+    PluginManifest, RuntimeSpec, SettingType, UiSlot,
 };
 
 fn manifest(api_version: u32, body: &str) -> String {
@@ -175,7 +175,17 @@ fn store_transcript_needs_api_75_and_one_shape() {
     let parsed = parse(75, &body("a/b/{cwd}/{id}.jsonl"));
     let store = parsed.agent_integrations[0].store.as_ref().unwrap();
     let layout = store.transcript_layout().unwrap();
-    assert_eq!((layout.directory, layout.suffix), ("a/b", ".jsonl"));
+    assert_eq!(
+        (layout.directory, layout.cwd, layout.prefix, layout.suffix),
+        ("a/b", TranscriptCwd::Flattened, "", ".jsonl")
+    );
+    let parsed = parse(75, &body("sessions/*/*_{id}.jsonl"));
+    let store = parsed.agent_integrations[0].store.as_ref().unwrap();
+    let layout = store.transcript_layout().unwrap();
+    assert_eq!(
+        (layout.directory, layout.cwd, layout.prefix, layout.suffix),
+        ("sessions", TranscriptCwd::Any, "*_", ".jsonl")
+    );
     let errors = invalid(74, &body("projects/{cwd}/{id}.jsonl"));
     let want = "store.transcript requires api_version >= 75";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
@@ -187,6 +197,7 @@ fn store_transcript_needs_api_75_and_one_shape() {
         "projects/{cwd}/{id}.{cwd}",
         "../projects/{cwd}/{id}.jsonl",
         "{cwd}/x/{cwd}/{id}.jsonl",
+        "sessions/*/{id}.a b",
     ] {
         let errors = invalid(75, &body(transcript));
         assert!(
@@ -194,6 +205,44 @@ fn store_transcript_needs_api_75_and_one_shape() {
                 .iter()
                 .any(|e| e.contains("store.transcript must be")),
             "{transcript}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn startup_turns_need_api_75_and_disjoint_option_lists() {
+    let body = |tables: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch.startup_turns]\n{tables}\n"
+        )
+    };
+    let valid = "value_options = [\"--model\"]\noptional_value_options = [\"--resume\"]\nswitches = [\"--yolo\"]";
+    let manifest = parse(75, &body(valid));
+    let turns = manifest.agent_integrations[0]
+        .launch
+        .as_ref()
+        .unwrap()
+        .startup_turns
+        .as_ref()
+        .unwrap();
+    assert_eq!(turns.value_options, ["--model"]);
+    assert_eq!(turns.optional_value_options, ["--resume"]);
+    assert_eq!(turns.switches, ["--yolo"]);
+    let overlap = "value_options = [\"--model\"]\nswitches = [\"--model\"]";
+    for (api, tables, expected) in [
+        (74, valid, "launch.startup_turns requires api_version >= 75"),
+        (75, overlap, "declares an option in more than one list"),
+        (
+            75,
+            "switches = [\"--bad option\"]",
+            "startup_turns.switches",
+        ),
+    ] {
+        let errors = invalid(api, &body(tables));
+        assert!(
+            errors.iter().any(|e| e.contains(expected)),
+            "{expected}: {errors:?}"
         );
     }
 }
