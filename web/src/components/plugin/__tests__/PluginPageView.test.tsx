@@ -71,11 +71,13 @@ const board: PluginPage = {
 function Host({
   readOnly = false,
   link = null,
+  push = null,
   onBack = () => {},
   initial = null,
 }: {
   readOnly?: boolean;
   link?: string | null;
+  push?: string | null;
   onBack?: () => void;
   initial?: string | null;
 }) {
@@ -89,6 +91,7 @@ function Host({
       cityhall={false}
       theme={null}
       link={link}
+      push={push}
       selectedSessionId={selected}
       onSelectSession={setSelected}
       renderSession={() => h.renderSession(selected!)}
@@ -379,7 +382,7 @@ describe("PluginPageView", () => {
     }
   });
 
-  it("pushes a changed link to an open page without reloading it", async () => {
+  it("pushes a changed link, or the same from a later notification, to an open page without reloading it", async () => {
     h.pages = [{ ...board, deep_link: true }];
     h.mint.mockResolvedValue(board.url);
     const { rerender } = render(<Host link="one" />);
@@ -394,9 +397,11 @@ describe("PluginPageView", () => {
     act(() => window.dispatchEvent(event));
     expect(pushes(port, "context")[0].link).toBe("one");
 
-    rerender(<Host link="two" />);
-    rerender(<Host link={null} />);
-    expect(pushes(port, "link")).toEqual([{ link: "two" }, { link: null }]);
+    rerender(<Host link="two" push="7" />);
+    rerender(<Host link="two" push="8" />);
+    rerender(<Host link={null} push="9" />);
+    rerender(<Host link={null} push="10" />);
+    expect(pushes(port, "link")).toEqual([{ link: "two" }, { link: "two" }, { link: null }]);
     expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
   });
 

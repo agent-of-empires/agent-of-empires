@@ -47,6 +47,8 @@ interface Props {
   theme: ResolvedTheme | null;
   /** The `?link=` value of the dashboard URL; forwarded only to a page that declares `deep_link`. */
   link: string | null;
+  /** The `?push=` value: which notification the link came from. */
+  push?: string | null;
   /** The split pane's pending session, `?session=`; the pane may not show it, such as on a page without split view. */
   selectedSessionId: string | null;
   onSelectSession: (id: string | null) => void;
@@ -216,6 +218,7 @@ export function PluginPageView({
   cityhall,
   theme,
   link: rawLink,
+  push,
   selectedSessionId,
   onSelectSession,
   renderSession,
@@ -359,11 +362,13 @@ export function PluginPageView({
       }),
     [readOnly, cityhall, pageUpdated, pluginId, pageId, webLinks, webImages, speech],
   );
-  // A second link while the page is open arrives here instead of remounting it.
+  // A second link while the page is open arrives here instead of remounting it. So does the same one from a later
+  // notification, as the page may have moved on.
+  const tapped = link && push;
   useEffect(() => {
     linkRef.current = link;
     port.current?.postMessage(bridgePush("link", { link }));
-  }, [link]);
+  }, [link, tapped]);
 
   // The tabs the open channel asked for; closing it drops them.
   const [tabs, setTabs] = useState<PageTabList | null>(null);
