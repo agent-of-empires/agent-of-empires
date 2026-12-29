@@ -24,10 +24,11 @@ export function headerPages(pages: PluginPage[] | null, sidebarVisible: boolean)
 const pageAoe = (entries: PluginUiEntry[], page: PluginPage) =>
   entries.find((e) => e.slot === "page" && e.plugin_id === page.plugin_id && e.id === page.id)?.payload.aoe;
 
-/** The Sessions a page's count already covers, from `aoe.sessions`. */
+/** The Sessions a page speaks for, from `aoe.sessions` beside a valid count. */
 export function pageCountedSessions(entries: PluginUiEntry[], page: PluginPage): unknown[] {
   const aoe = pageAoe(entries, page);
-  return isRecord(aoe) && Array.isArray(aoe.sessions) ? aoe.sessions : [];
+  if (!isRecord(aoe) || !Number.isSafeInteger(aoe.count) || (aoe.count as number) < 0) return [];
+  return Array.isArray(aoe.sessions) ? aoe.sessions : [];
 }
 
 /** The count a page's pushed state carries under its reserved `aoe` key. `label` says it in words. */

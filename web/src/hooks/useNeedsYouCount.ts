@@ -30,13 +30,15 @@ export interface PhoneNeedsYou {
 }
 
 /** What a phone's ☰ counts, as its drawer lists the plugin pages too: the Sessions needing you and the pages' own
- *  counts. A Session that a page counts is left to the first such page, so nothing counts twice. */
+ *  counts. A page speaks for the Sessions it names, also with a count of 0; what two pages count goes to the first. */
 export function usePhoneNeedsYou(sessions: readonly SessionResponse[]): PhoneNeedsYou {
   const needing = useNeedsYouSessions(sessions);
   const pages = usePluginPages();
   const entries = usePluginUiEntries();
   return useMemo(() => {
-    const waiting = listedPluginPages(pages).filter((page) => pageCount(entries, page));
+    const listed = listedPluginPages(pages);
+    const waiting = listed.filter((page) => pageCount(entries, page));
+    const spokenFor = new Set(listed.flatMap((page) => pageCountedSessions(entries, page)));
     const covered = new Set<unknown>();
     let paged = 0;
     for (const page of waiting) {
@@ -45,7 +47,7 @@ export function usePhoneNeedsYou(sessions: readonly SessionResponse[]): PhoneNee
       paged += Math.max(0, (pageCount(entries, page)?.count ?? 0) - again);
       named.forEach((id) => covered.add(id));
     }
-    const own = needing.filter((s) => !covered.has(s.id)).length;
+    const own = needing.filter((s) => !spokenFor.has(s.id)).length;
     const names = waiting.map((page) => pageName(entries, page));
     return {
       count: own + paged,
