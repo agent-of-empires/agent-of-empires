@@ -1167,11 +1167,17 @@ fn check_shared_credential(
         }
         Ok(())
     };
-    // Locking a missing file would create its root and lock file.
-    let decided = if shared.exists() {
+    // Taking a missing lock would create it.
+    let decided = if shared.with_extension("lock").symlink_metadata().is_ok() {
         crate::hooks::with_config_lock_policy(&shared, "lock", SymlinkPolicy::Never, decide)
     } else {
-        decide()
+        // The sync creates its root and lock first: fail where it could not.
+        match shared.ancestors().skip(1).find(|dir| dir.exists()) {
+            Some(dir) => nix::unistd::access(dir, nix::unistd::AccessFlags::W_OK)
+                .with_context(|| format!("creating the lock of {}", shared.display()))
+                .and_then(|()| decide()),
+            None => decide(),
+        }
     };
     match decided.map_err(|error| unfolded(error, credential, &shared, copy, fold, needs_shared)) {
         Err(error) if error.is::<HiddenCredentialCopy>() => Err(error),
@@ -3756,8 +3762,8 @@ fn git_exec_surface_overlays(
             };
             let needed = is_dir || path.file_name().is_some_and(|n| n == "config.worktree");
             if needed && !create {
-                // Fail where creating it would.
-                if !path.exists() {
+                // Fail where creating it would. A dangling link fails only as a directory.
+                if path.symlink_metadata().is_err() {
                     let parent = path.parent().context("git path has no parent")?;
                     nix::unistd::access(parent, nix::unistd::AccessFlags::W_OK)
                         .with_context(|| format!("creating {}", path.display()))?;
@@ -5406,6 +5412,10 @@ mod tests {
         git_exec_surface_overlays(&covered, &[], false).unwrap();
         assert!(!main.join(".git/hooks").exists());
         assert!(!main.join(".git/config.worktree").exists());
+        // A dangling link where a directory is due fails there too.
+        std::os::unix::fs::symlink("missing", main.join(".git/hooks")).unwrap();
+        assert!(git_exec_surface_overlays(&covered, &[], false).is_err());
+        std::fs::remove_file(main.join(".git/hooks")).unwrap();
 
         // Only the worktree is mounted: its main repo's `.git` has no overlay,
         // so nothing may be created there.
@@ -6375,6 +6385,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn a_store_copy_the_shared_file_cannot_take_is_reported_not_shadowed() {
+        use std::os::unix::fs::PermissionsExt;
         let half = (STORE_FILE_READ_MAX as usize / 2) + 1024;
         let siblings = serde_json::json!({ "mcpOAuth": "x".repeat(half) }).to_string();
         let mut login: serde_json::Value =
@@ -6386,7 +6397,8 @@ mod tests {
         let (siblings, oversized) = (siblings.as_bytes(), oversized.as_bytes());
         // (route reads the shared file, shared file, host login, store copy, refused);
         // `login` merges into `siblings` over the cap, though each is under it.
-        for (needs_shared, kept, host_login, stored, refused) in [
+        // The last row's root takes no lock, so no shared file is made to mount.
+        let rows = [
             (true, None, None, oversized, true),
             (false, None, None, oversized, false),
             (true, Some(siblings), Some(&login), oversized, true),
@@ -6395,7 +6407,14 @@ mod tests {
             (true, Some(&b"\xff"[..]), None, oversized, true),
             (true, Some(siblings), None, login.as_bytes(), true),
             (true, Some(oversized), None, login.as_bytes(), true),
-        ] {
+            (true, None, None, oversized, false),
+        ];
+        for (row, (needs_shared, kept, host_login, stored, refused)) in rows.into_iter().enumerate()
+        {
+            let locked = row == rows.len() - 1;
+            if locked && nix::unistd::geteuid().is_root() {
+                continue;
+            }
             let (_hook_guard, _, _application) = BaseGuard::ready();
             let home = TempDir::new().unwrap();
             let host = home.path().join(".claude");
@@ -6414,10 +6433,21 @@ mod tests {
             fs::write(&copy, stored).unwrap();
             certify_fixture_content(&store, ".claude").unwrap();
             let mount = claude_mount_without_keychain();
+            let mode = |mode| fs::set_permissions(&root, fs::Permissions::from_mode(mode));
+            mode(if locked { 0o500 } else { 0o700 }).unwrap();
             let (source, fold) = ((store.as_path(), false), CredentialFold::Freshest);
             let checked =
                 check_shared_credential(&mount, &host, &store, source, fold, needs_shared);
             assert_eq!(checked.is_err(), refused, "{checked:?}");
+            assert!(!shared.with_extension("lock").exists());
+            if locked {
+                // The sync only warns: nothing to mount, so nothing is hidden.
+                let name = ".credentials.json";
+                let synced = sync_shared_credential(&mount, &host, &store, name, fold, true);
+                assert!(!synced.unwrap_err().is::<HiddenCredentialCopy>());
+                mode(0o700).unwrap();
+                continue;
+            }
             let result = super::prepare_sandbox_dir_from(
                 &mount,
                 host.clone(),
