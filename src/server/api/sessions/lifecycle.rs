@@ -9651,6 +9651,7 @@ mod restart_quota_tests {
                         admission: None,
                         reason: "user",
                         defers_rate_limit: false,
+                        user_requested: true,
                         quota: Some(PreparedQuotaRestart {
                             park_seq,
                             resets_at,

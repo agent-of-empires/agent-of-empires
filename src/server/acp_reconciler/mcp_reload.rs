@@ -460,9 +460,10 @@ mod tests {
         state
             .acp_event_store
             .replay_from(id, 0)
+            .expect("MCP notices are readable")
             .into_iter()
-            .filter_map(|(_, event)| match event {
-                Event::SessionNotice { title, .. } => Some(title),
+            .filter_map(|stored| match stored.event.as_ref() {
+                Event::SessionNotice { title, .. } => Some(title.clone()),
                 _ => None,
             })
             .collect()
