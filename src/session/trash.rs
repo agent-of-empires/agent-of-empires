@@ -678,36 +678,19 @@ pub(crate) fn settle_record(inst: &Instance, holding: &Path) -> String {
 }
 
 /// Whether the files at `holding` are this session's checkout: its marked record and their `.git`
-/// file name each other, or git has pruned the record that the file names (#3171).
+/// file name each other. The mark goes away with a record that git pruned, so a `.git` file that
+/// names one proves nothing: any other worktree of the repository can have it too.
 fn holds_own_checkout(inst: &Instance, holding: &Path) -> bool {
-    match holding_record(inst) {
-        Ok(Some(admin)) => is_marked(inst, &admin) && checkout_record(inst, holding) == Some(admin),
-        Ok(None) => {
-            matches!(has_marked_record(inst), Ok(false)) && names_pruned_record(inst, holding)
-        }
-        Err(_) => false,
-    }
-}
-
-fn names_pruned_record(inst: &Instance, checkout: &Path) -> bool {
-    let Some(info) = inst.worktree_info.as_ref() else {
-        return false;
-    };
-    let Ok(repo) = git2::Repository::open(&info.main_repo_path) else {
+    let repo = inst.worktree_info.as_ref().map(|info| &info.main_repo_path);
+    if repo.is_some_and(|repo| git2::Repository::open(repo).is_err()) {
         // A purge fails without the repository, and removes nothing.
         return true;
-    };
-    let Some(admin) = crate::git::cleanup::read_linked_worktree_gitdir(checkout) else {
-        return false;
-    };
-    // Git removes `worktrees` with its last record, so only the directory above it must exist.
-    let in_repo = admin.parent().is_some_and(|records| {
-        let named = records.parent().and_then(|git| git.canonicalize().ok());
-        records.ends_with("worktrees")
-            && named.is_some()
-            && named == repo.commondir().canonicalize().ok()
-    });
-    in_repo && matches!(admin.try_exists(), Ok(false))
+    }
+    holding_record(inst).is_ok_and(|admin| {
+        admin.is_some_and(|admin| {
+            is_marked(inst, &admin) && checkout_record(inst, holding) == Some(admin)
+        })
+    })
 }
 
 /// The holding path of a checkout that something other than git moved or deleted, also when other
