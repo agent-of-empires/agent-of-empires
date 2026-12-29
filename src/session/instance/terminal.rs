@@ -1,5 +1,6 @@
 //! Companion terminal panes, on the host and inside a container.
 
+use super::container::refuse_if_gone;
 use super::*;
 
 /// Command run inside the sandbox container for the web Container terminal tab.
@@ -448,15 +449,17 @@ impl Instance {
         // would end a launch admitted after the caller looked for a worker.
         // Its ID, which a replacement under the same name does not have. Read before the
         // checks, and needed only to attach.
-        let admitted = if exists {
+        let admit_running = || -> Result<Option<String>> {
+            if !exists {
+                return Ok(None);
+            }
             let id = existing.id();
-            (existing.is_running()?
+            Ok((existing.is_running()?
                 && existing.agent_tool_matches(&self.container_agent_identity()?)? != Some(false))
             .then_some(id)
-            .transpose()?
-        } else {
-            None
+            .transpose()?)
         };
+        let admitted = refuse_if_gone(&existing, admit_running())?;
         let attach = admitted.is_some();
         // Refuse before the reservation, which ends the launch of a starting worker.
         anyhow::ensure!(
@@ -515,7 +518,7 @@ impl Instance {
             let container = if let Some(id) = &admitted {
                 let container = self.attach_to_running_container_in(store, hook)?;
                 anyhow::ensure!(
-                    container.id()? == *id,
+                    refuse_if_gone(&container, container.id().map_err(Into::into))? == *id,
                     crate::session::ContainerNotAttachable
                 );
                 container

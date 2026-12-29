@@ -184,6 +184,15 @@ pub struct AgentStillStarting;
 #[error("The sandbox container changed while the terminal was opening. Open the terminal again.")]
 pub struct ContainerNotAttachable;
 
+/// Refuses an attach whose container went away outside AoE, between two probes of it.
+pub(super) fn refuse_if_gone<T>(container: &DockerContainer, attach: Result<T>) -> Result<T> {
+    // Asked again: a label or inspect probe does not say that the container is missing.
+    attach.map_err(|error| match container.exists() {
+        Ok(false) => error.context(ContainerNotAttachable),
+        _ => error,
+    })
+}
+
 /// What the sandbox login admission of a launch ran with, kept on the row for the come-up
 /// of that launch. The request's environment may hold a key: it is never printed.
 #[derive(Clone)]
@@ -582,8 +591,9 @@ impl Instance {
         run_hook: impl BeforeStartHook,
     ) -> Result<containers::DockerContainer> {
         let cancel = tokio_util::sync::CancellationToken::new();
-        self.ensure_container_guarded(store, &cancel, None, run_hook, true, true)
-            .map(|(container, _)| container)
+        let named = DockerContainer::from_session_id(&self.id);
+        let attached = self.ensure_container_guarded(store, &cancel, None, run_hook, true, true);
+        refuse_if_gone(&named, attached).map(|(container, _)| container)
     }
 
     /// Prepares the running container of this session's tool for another process in it.
@@ -594,8 +604,9 @@ impl Instance {
         run_hook: impl BeforeStartHook,
     ) -> Result<containers::DockerContainer> {
         let cancel = tokio_util::sync::CancellationToken::new();
-        self.ensure_container_guarded(store, &cancel, None, run_hook, false, true)
-            .map(|(container, _)| container)
+        let named = DockerContainer::from_session_id(&self.id);
+        let attached = self.ensure_container_guarded(store, &cancel, None, run_hook, false, true);
+        refuse_if_gone(&named, attached).map(|(container, _)| container)
     }
 
     /// `agent_launch` starts the agent, so a running container that does not hold its

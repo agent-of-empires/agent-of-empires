@@ -3282,6 +3282,8 @@ mod tests {
             "exit",
             "exit-aside",
             "gone-aside",
+            "gone-id",
+            "gone-label",
             "replaced",
             "stop",
             "hook-exit",
@@ -3314,6 +3316,10 @@ mod tests {
             match change {
                 "attach" => {}
                 "exit" => std::fs::write(resource.join("stops"), "").unwrap(),
+                // Gone after the recheck that reads the ID next.
+                "gone-id" => std::fs::write(resource.join("vanishes"), "3").unwrap(),
+                // Gone before the label read, which fails as an inspect error.
+                "gone-label" => std::fs::write(resource.join("vanishes"), "0").unwrap(),
                 "replaced" => std::fs::write(resource.join("replaced"), "").unwrap(),
                 "exit-aside" | "gone-aside" => {
                     let name = &instance.sandbox_info.as_ref().unwrap().container_name;
@@ -3414,7 +3420,7 @@ mod tests {
                     let refused = error.is::<crate::session::ContainerNotAttachable>();
                     assert!(refused, "{change}: {error:#}");
                     assert_eq!(generation(), entry, "{change}");
-                    if !["gone-aside", "replaced"].contains(&change) {
+                    if !["gone-aside", "gone-id", "gone-label", "replaced"].contains(&change) {
                         let running = std::fs::read_to_string(resource.join("running")).unwrap();
                         assert_eq!(running, "false", "{change}: not restarted");
                     }
