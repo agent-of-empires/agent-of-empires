@@ -30,7 +30,8 @@ use crate::agents::{native_definition, AgentDef};
 use crate::session::anchored_fs::missing_or_hostile;
 use crate::session::capture::is_valid_session_id;
 use crate::session::capture::store::{
-    host_store, regular_transcripts, transcript_layout, transcript_name, transcripts_by_id,
+    host_store, never_written, regular_transcripts, transcript_layout, transcript_name,
+    transcripts_by_id,
 };
 use crate::session::config::container_config;
 use crate::session::config::profile_config::resolve_config_or_warn;
@@ -619,7 +620,7 @@ fn a_carry_to_an_unfit_destination_writes_nothing() {
         ..execution("claude", &target)
     };
     for destination in [execution("other", &target), storeless] {
-        assert!(relocate_known_bindings(&destination, &mut bindings, layout).is_err());
+        assert!(relocate_known_bindings(&destination, &mut bindings, layout, true).is_err());
         assert!(!target.exists());
     }
 }
@@ -817,16 +818,13 @@ fn carry_preserves_known_conversation_already_in_destination() {
     );
 }
 
-/// Claude reports its id before it writes a transcript (#8178).
+/// A Claude row bound to `~/source` by an observed id, `sid`.
 #[cfg(test)]
-#[test]
-#[serial_test::serial]
-fn an_account_swap_carries_a_known_id_that_was_never_written() {
-    let (_guards, home, profile) = two_accounts("claude");
+fn observed_claude_row(home: &Path, profile: &str) -> Instance {
     let source = home.join("source");
     std::fs::create_dir_all(&source).unwrap();
     let mut row = Instance::new("unwritten", home.to_str().unwrap());
-    row.source_profile = profile.clone();
+    row.source_profile = profile.to_string();
     row.tool = "claude".into();
     row.command = "claude".into();
     row.agent_session_id = Some("sid".into());
@@ -838,12 +836,22 @@ fn an_account_swap_carries_a_known_id_that_was_never_written() {
             agent: "claude".into(),
             stores: vec![source.canonicalize().unwrap()],
             configuration: vec![],
-            cwd: home.clone(),
+            cwd: home.to_path_buf(),
             cwd_filesystem: "host".into(),
             filesystem: "host".into(),
             exported_default_store: None,
         }),
     });
+    row
+}
+
+/// Claude reports its id before it writes a transcript (#8178).
+#[cfg(test)]
+#[test]
+#[serial_test::serial]
+fn an_account_swap_carries_a_known_id_that_was_never_written() {
+    let (_guards, home, profile) = two_accounts("claude");
+    let mut row = observed_claude_row(&home, &profile);
     let ToolSwap::KeepConversation(Some(carry)) = classify(&row, &profile, "b") else {
         panic!("different configured roots must plan a carry");
     };
@@ -855,6 +863,29 @@ fn an_account_swap_carries_a_known_id_that_was_never_written() {
     let stores = &binding.execution.as_ref().unwrap().stores;
     assert_eq!(stores, &[home.join("destination").canonicalize().unwrap()]);
 }
+
+/// A transcript behind a linked project folder is not copied, so it is not proof of absence.
+#[cfg(test)]
+#[test]
+#[serial_test::serial]
+fn an_account_swap_refuses_an_id_whose_project_folder_is_a_link() {
+    let (_guards, home, profile) = two_accounts("claude");
+    let mut row = observed_claude_row(&home, &profile);
+    let elsewhere = home.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("sid.jsonl"), "{}\n").unwrap();
+    std::fs::create_dir_all(home.join("source/projects")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, home.join("source/projects/-repo")).unwrap();
+    let ToolSwap::KeepConversation(Some(carry)) = classify(&row, &profile, "b") else {
+        panic!("different configured roots must plan a carry");
+    };
+    row.swap_account("b");
+    assert!(carry.run_for(&mut row).is_err());
+    let binding = row.agent_session_binding.as_ref().unwrap();
+    let stores = &binding.execution.as_ref().unwrap().stores;
+    assert_eq!(stores, &[home.join("source").canonicalize().unwrap()]);
+}
+
 #[cfg(test)]
 #[test]
 #[serial_test::serial]
@@ -1093,7 +1124,7 @@ impl ConversationCarry {
                 .filter(|_| !unwritten_fork),
             instance.resume_binding.clone(),
         ];
-        let relocated = relocate_known_bindings(&destination, &mut bindings, self.layout)?;
+        let relocated = relocate_known_bindings(&destination, &mut bindings, self.layout, true)?;
         if bindings.iter().flatten().any(|binding| binding.is_known()) {
             // A binding covers only its own id; copy the others too.
             let mut rest = planned.clone();
@@ -1231,6 +1262,7 @@ fn relocate_known_bindings(
     destination: &ExecutionBinding,
     bindings: &mut [Option<ConversationBinding>],
     layout: TranscriptLayout,
+    unwritten_moves: bool,
 ) -> Result<bool> {
     for binding in bindings.iter().flatten() {
         if !binding.is_known() {
@@ -1276,14 +1308,18 @@ fn relocate_known_bindings(
         // the binding carries the physical host cwd while the agent wrote
         // the transcript under the container's cwd namespace, so a
         // cwd-derived path would miss the very file the store holds.
-        let (found, capped) = transcripts_by_id(layout, &source, &binding.session_id)?;
+        let (found, _) = transcripts_by_id(layout, &source, &binding.session_id)?;
         let (relatives, unknown) = regular_transcripts(found);
         if let Some(error) = unknown {
             return Err(error);
         }
-        // Claude reports its id before it writes a transcript. An id with no transcript
-        // anywhere in its store has nothing to lose, so it moves with the account.
-        if relatives.is_empty() && !capped {
+        // Claude reports its id before it writes a transcript. An id with provably no
+        // transcript in its store has nothing to lose, so an account swap moves it. A fork
+        // still needs its parent's file.
+        if relatives.is_empty()
+            && unwritten_moves
+            && never_written(layout, &source, &binding.session_id)?
+        {
             execution.stores[0] = target_root;
             relocated = true;
             continue;
@@ -1336,7 +1372,7 @@ pub(crate) fn carry_fork_parent(instance: &mut Instance) -> Result<()> {
             return Ok(());
         }
     };
-    if relocate_known_bindings(&destination, &mut binding, layout)? {
+    if relocate_known_bindings(&destination, &mut binding, layout, false)? {
         let [mut resume] = binding;
         if let Some(execution) = resume
             .as_mut()
