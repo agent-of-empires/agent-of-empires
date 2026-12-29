@@ -1581,7 +1581,7 @@ impl Session {
             // A host stop is not a Native prompt response. Project it with the
             // submitted stop operation, not the prompt's older generation.
             let (sender, scope) = match &turn.stop_scope {
-                Some(scope) if flags.force_stopped || flags.agent_unresponsive => {
+                Some(scope) if turn.flags.force_stopped || turn.flags.agent_unresponsive => {
                     let scope = Some(scope.clone());
                     let mut sender = scoped_sender(&shared, native, &scope);
                     if let Some(window_id) = shared

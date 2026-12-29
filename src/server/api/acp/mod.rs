@@ -175,6 +175,8 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
             | SupervisorError::RegistryBusy
             | SupervisorError::Acp(
                 AcpError::RegistryBusy
+                    | AcpError::AttachInterrupted
+                    | AcpError::AttachTimedOut
                     | AcpError::ConnectionUnavailable(_)
                     | AcpError::RetainedRuntimeUnavailable(_)
             )
@@ -216,10 +218,13 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
             (StatusCode::CONFLICT, err.to_string())
         }
         SupervisorError::ControlStateUnavailable => return prompt::control_state_unavailable(),
-        SupervisorError::Acp(AcpError::AttachInterrupted) => (
+        SupervisorError::Acp(AcpError::AttachInterrupted | AcpError::AttachTimedOut) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "We could not reconnect to the agent. Try again in a moment.".to_string(),
         ),
+        SupervisorError::Acp(AcpError::RetainedRuntimeUnavailable(refusal)) => {
+            return connection_unavailable_response(refusal.observation(), &refusal.to_string());
+        }
         SupervisorError::CapacityFull { .. }
         | SupervisorError::TeardownPending(_)
         | SupervisorError::PurgeInProgress(_)
@@ -677,6 +682,35 @@ mod tests {
         .into_body();
         let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
         assert!(String::from_utf8_lossy(&bytes).starts_with("worker_not_ready"));
+    }
+
+    #[tokio::test]
+    async fn retained_attachment_distinguishes_transient_failure_from_unconfirmed_ownership() {
+        for transient in [AcpError::AttachInterrupted, AcpError::AttachTimedOut] {
+            let response =
+                supervisor_error_response("retained attachment failed", &transient.into());
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(std::str::from_utf8(&body)
+                .unwrap()
+                .starts_with("We could not reconnect"));
+        }
+
+        let refusal = crate::process::worker_registry::ControlAdmissionRefusal::unconfirmed(None);
+        let response = supervisor_error_response(
+            "retained attachment failed",
+            &AcpError::RetainedRuntimeUnavailable(Box::new(refusal)).into(),
+        );
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "acp_connection_unavailable");
+        assert_eq!(body["unavailability"]["cause"], "ownership_unconfirmed");
+        assert!(body["message"].as_str().unwrap().contains("Restart"));
     }
 
     /// #4116: a peer can archive or purge the stored row after the handler's memory check; the

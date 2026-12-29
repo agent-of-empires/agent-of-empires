@@ -1587,7 +1587,7 @@ pub type SessionMutation<'a> = dyn FnMut(&mut Vec<Instance>, &mut Vec<Group>) ->
 
 #[derive(Debug, thiserror::Error)]
 #[error("session mutation would make the profile unreadable")]
-pub(crate) struct InvalidSessionMutation;
+pub struct InvalidSessionMutation;
 
 #[derive(Debug, thiserror::Error)]
 #[error("runtime state is unavailable")]

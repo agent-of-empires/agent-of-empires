@@ -1024,6 +1024,91 @@ async fn cancelling_turn_recovers_with_only_the_original_grace_remaining() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn live_first_start_admits_prompt_intent_for_its_unissued_attempt() {
+    use crate::acp::establishment::{AcpEstablishment, EstablishmentDispatch};
+    use crate::session::Storage;
+
+    with_managed(|scope| {
+        Box::pin(async move {
+            let project = scope.tempdir();
+            let (initializing, initialized) = oneshot::channel();
+            let mut initializing = Some(initializing);
+            let (config, peer) =
+                scope.native_peer(project.path().into(), "gemini", "gemini", move |request| {
+                    let id = request.get("id")?;
+                    match request["method"].as_str()? {
+                        "initialize" => {
+                            initializing.take().unwrap().send(id.clone()).unwrap();
+                            None
+                        }
+                        "session/new" => Some(
+                            json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"first-native"}}),
+                        ),
+                        method => panic!("unexpected Native request: {method}"),
+                    }
+                });
+            let live = scope.spawn(config, "first-start-composer").await.unwrap();
+            let initialize_id = bounded(initialized).await.unwrap();
+            let row = Storage::open_unwatched("test")
+                .unwrap()
+                .load_instances_complete()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.id == live.id)
+                .unwrap();
+            assert!(matches!(
+                row.acp_establishment.as_ref(),
+                Some(AcpEstablishment::Pending {
+                    attempt,
+                    dispatch: Some(EstablishmentDispatch::Unissued),
+                }) if attempt.producer == Some(live.lease.producer_id())
+            ));
+
+            let service = &scope.state.session_service;
+            let active = service.native_control_observation(&live.id, None, 0).await;
+            let (active, revision) =
+                bounded(service.settle_native_control_observation(&live.id, active)).await;
+            assert!(revision.is_some());
+            assert!(active.prompt_wake_eligible && !active.ready);
+            assert!(active.unavailable.is_none() && active.host_prompt_intent.is_none());
+            assert!(!active.retry_same);
+
+            let route = (row.source_profile, row.created_at, row.lifecycle_generation);
+            let (unobserved, unobserved_revision) = bounded(async {
+                loop {
+                    match service.acp_control_cache.native_projection(
+                        &live.id,
+                        None,
+                        0,
+                        Some(route.clone()),
+                        None,
+                        true,
+                    ) {
+                        Ok(result) => break result,
+                        Err(wait) => assert!(wait.settle().await),
+                    }
+                }
+            })
+            .await;
+            assert_eq!(unobserved_revision, revision);
+            assert!(unobserved.prepared_retry);
+            assert!(!unobserved.ready && !unobserved.prompt_wake_eligible);
+            assert_eq!(peer.requests(), ["initialize"]);
+
+            peer.send(json!({"jsonrpc":"2.0","id":initialize_id,"result":{
+                "protocolVersion":1,"agentCapabilities":{}
+            }}))
+            .await;
+            live.ready().await;
+            assert_eq!(peer.requests(), ["initialize", "session/new"]);
+            live.stop_and_forget().await;
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn active_turn_can_be_cancelled_and_force_stopped_after_tool_pane_generation_change() {
     use crate::acp::acp_client::commands::ClientCmd;
     use crate::acp::acp_client::CancelOutcome;
