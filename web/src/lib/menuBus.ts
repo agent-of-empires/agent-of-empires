@@ -9,3 +9,15 @@ export const menuBus = new EventTarget();
 export function closeOtherContextMenus(): void {
   menuBus.dispatchEvent(new Event("close"));
 }
+
+let dragActive = false;
+
+/** Set while a sidebar or pane drag runs. Escape then cancels the drag, whether a menu was open before it or
+ *  opened during it. */
+export function setDragActive(active: boolean): void {
+  dragActive = active;
+}
+
+export function isDragActive(): boolean {
+  return dragActive;
+}

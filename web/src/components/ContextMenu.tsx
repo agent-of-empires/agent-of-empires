@@ -26,6 +26,7 @@ import {
   SHEET,
   SHEET_HANDLE,
 } from "../lib/surfaces";
+import { isDragActive } from "../lib/menuBus";
 import { moveMenuFocus } from "./menuFocus";
 
 // Below Tailwind's `md`, where `sheetOnMobile` docks the menu as a sheet.
@@ -99,7 +100,8 @@ export function ContextMenu({
   useEffect(() => {
     if (modal || !onClose) return;
     const closeOnEscape = (e: globalThis.KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      // A drag cancels first, also one a menu was opened over (Shift+F10).
+      if (e.key !== "Escape" || isDragActive()) return;
       // A held key closes one surface only: each needs its own press. Stopped before the yields below,
       // or the handler of a focused row would close this menu on the repeat.
       if (e.repeat) {
@@ -178,7 +180,7 @@ export function ContextMenu({
         onKeyDown={(e) => {
           // Only the sheet: the window listener above decides for a desktop menu, also when it leaves the key
           // to a surface in front.
-          if (modal && e.key === "Escape" && onClose) {
+          if (modal && e.key === "Escape" && onClose && !isDragActive()) {
             e.preventDefault();
             keepHeldEscape();
             onClose();

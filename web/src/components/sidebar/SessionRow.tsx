@@ -11,6 +11,7 @@ import {
 } from "react";
 import { MoreHorizontal, Pin } from "lucide-react";
 import type { Workspace } from "../../lib/types";
+import { isDragActive } from "../../lib/menuBus";
 import { renameSession, type SessionMutation } from "../../lib/api";
 import { isFreshIdle, isSessionActive } from "../../lib/session";
 import { useIdleDecayWindowMs } from "../../lib/idleDecay";
@@ -116,7 +117,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   };
   // Focus can stay on the row or its ⋯ while the menu is open; Escape there closes it too.
   const closeOnEscape = (e: KeyboardEvent) => {
-    if (e.key !== "Escape" || !menu) return false;
+    if (e.key !== "Escape" || !menu || isDragActive()) return false;
     e.preventDefault();
     closeMenu();
     return true;

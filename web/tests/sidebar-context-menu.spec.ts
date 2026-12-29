@@ -589,3 +589,30 @@ test("Escape cancels a header drag started while a group menu is open", async ({
   await page.waitForTimeout(500);
   expect(reorders).toEqual([]);
 });
+
+test("Escape cancels a header drag when a menu was opened over it", async ({ page }) => {
+  const reorders: string[] = [];
+  page.on("request", (r) => {
+    if (r.method() !== "GET" && /workspace-ordering|reorder/.test(r.url())) reorders.push(r.url());
+  });
+  await openSidebar(page, THREE);
+  const headers = page.locator("[data-testid='sidebar-group-header']");
+  const from = (await headers.last().boundingBox())!;
+  const to = (await headers.first().boundingBox())!;
+  // On the header's name, so the press focuses the button that Shift+F10 reads.
+  await page.mouse.move(from.x + 60, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(from.x + 60, from.y - 12, { steps: 4 });
+  await page.mouse.move(to.x + 60, to.y + 4, { steps: 10 });
+  const groupMenu = page.locator(GROUP_MENU);
+  await page.keyboard.press("Shift+F10");
+  await expect(groupMenu).toBeVisible();
+  // The drag is cancelled first; the menu waits for its own press.
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeVisible();
+  await page.mouse.up();
+  await page.waitForTimeout(500);
+  expect(reorders).toEqual([]);
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});

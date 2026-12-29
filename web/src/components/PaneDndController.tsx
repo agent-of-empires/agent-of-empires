@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   DndContext,
   DragOverlay,
@@ -16,7 +16,7 @@ import {
 } from "@dnd-kit/core";
 
 import type { DockLocation } from "../lib/panes";
-import { closeOtherContextMenus } from "../lib/menuBus";
+import { closeOtherContextMenus, setDragActive } from "../lib/menuBus";
 import type { PaneDisplay } from "./Dock";
 import {
   PaneDndStateContext,
@@ -96,6 +96,7 @@ export function PaneDndController({ groupsByDock, descriptorFor, onPlaceTab, chi
   const onDragStart = useCallback((e: DragStartEvent) => {
     // An open menu would take the Escape that cancels the drag.
     closeOtherContextMenus();
+    setDragActive(true);
     const data = e.active.data.current as PaneTabData | undefined;
     setActiveTab(String(e.active.id));
     setSource(data ? { dock: data.dock, group: data.group } : null);
@@ -105,10 +106,14 @@ export function PaneDndController({ groupsByDock, descriptorFor, onPlaceTab, chi
   const onDragOver = useCallback((e: DragOverEvent) => setDropTarget(resolveTarget(e)), [resolveTarget]);
 
   const reset = useCallback(() => {
+    setDragActive(false);
     setActiveTab(null);
     setSource(null);
     setDropTarget(null);
   }, []);
+
+  // A controller that goes away mid-drag reports neither an end nor a cancel.
+  useEffect(() => () => setDragActive(false), []);
 
   const onDragEnd = useCallback(
     (e: DragEndEvent) => {

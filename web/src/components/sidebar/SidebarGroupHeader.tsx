@@ -13,6 +13,7 @@ import {
 } from "../../lib/sidebarSort";
 import { useSidebarCountsShown } from "../../lib/sidebarCounts";
 import { useSidebarCompact } from "../../lib/sidebarCompact";
+import { isDragActive } from "../../lib/menuBus";
 import { OFFLINE_TITLE } from "../../lib/connectionState";
 import { ContextMenu, MenuItem, MenuSeparator } from "../ContextMenu";
 import { OwnerAvatar } from "../OwnerAvatar";
@@ -144,7 +145,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               );
               return;
             }
-            if (e.key === "Escape" && menu) {
+            if (e.key === "Escape" && menu && !isDragActive()) {
               e.preventDefault();
               closeMenu();
               return;
