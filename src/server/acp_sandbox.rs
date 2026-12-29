@@ -1079,9 +1079,11 @@ mod tests {
             );
             let warning = row.left_container_warning();
             assert_eq!(warning.is_some(), left_after.is_some(), "{case}");
+            // The address of the session's container is never one to go back to.
+            let now = row.sandbox_pin.as_ref().map(|pin| &*pin.runtime.endpoint);
             let named = warning.zip(left_after);
             assert!(
-                named.is_none_or(|(text, (at, _))| text.contains(at)),
+                named.is_none_or(|(text, (at, _))| text.contains(at) != (now == Some(at))),
                 "{case}"
             );
         }
@@ -1975,7 +1977,8 @@ mod tests {
         let switch = |built_for: Option<&str>| OldContainer::Replace {
             built_for: built_for.map(str::to_owned),
         };
-        // (runtime, asked for, the tool label, the old container's new name; `None`: removed).
+        // (runtime, asked for, the tool label, the old container's new name; `None`: removed,
+        // whether a start left it on the address the session is back on).
         // `own`: built for the tool the session switches to, after a switch away from it failed.
         let rows = [
             ("docker", switch(Some("fish")), "own", Some("")),
@@ -1988,7 +1991,7 @@ mod tests {
         ];
         for row in rows {
             let case = format!("{row:?}");
-            let (binary, asked, label, prefix) = row;
+            let (binary, asked, label, prefix, left) = row;
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|config| {
                 config.sandbox.container_runtime = match binary {
@@ -1998,6 +2001,7 @@ mod tests {
             })
             .unwrap();
             let (runtime, _path) = construction_runtime();
+            let _host = crate::session::test_support::EnvGuard::set(&[("DOCKER_HOST", "fake://a")]);
             let bin = runtime.path().join("bin");
             std::os::unix::fs::symlink(bin.join("docker"), bin.join("container")).unwrap();
             let project = runtime.path().join("project");
@@ -2011,6 +2015,12 @@ mod tests {
                 .container_name
                 .clone();
             seed_running_resource(runtime.path(), "old", name);
+            if left {
+                let (mut pin, _) =
+                    crate::session::test_support::fake_sandbox_pin(runtime.path(), "old", 0, "");
+                pin.runtime.endpoint = "fake://a".into();
+                instance.left_sandbox_pins = vec![pin];
+            }
             let old = runtime.path().join("resources/old");
             let own = instance.container_agent_identity().unwrap();
             let built_for = if label == "own" { &own } else { label };
@@ -2024,9 +2034,9 @@ mod tests {
             .unwrap();
             let refused = prefix == Some("") && label != "own";
             assert_eq!(cleared.is_err(), refused, "{case}: {cleared:?}");
-            let left = std::fs::read_to_string(old.join("name")).ok();
+            let now = std::fs::read_to_string(old.join("name")).ok();
             assert_eq!(
-                left,
+                now,
                 prefix.map(|prefix| format!("{prefix}{name}")),
                 "{case}"
             );

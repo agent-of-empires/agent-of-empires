@@ -4103,6 +4103,9 @@ fn reserve_structured_restart(
         if switches_agent(instance, body) {
             gated.ensure_agent_can_change()?;
         }
+        if body.discard_sandbox_container {
+            gated.ensure_recreate_keeps_no_two_containers()?;
+        }
     }
     if let Some(target) = body
         .profile
@@ -5583,6 +5586,9 @@ async fn prepare_agent_session_inner(
                 )?;
                 if switches_agent(&instance, body) {
                     probe.ensure_agent_can_change()?;
+                }
+                if body.discard_sandbox_container {
+                    probe.ensure_recreate_keeps_no_two_containers()?;
                 }
             }
             if let Some(target_native) = &target_native {

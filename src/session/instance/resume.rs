@@ -1587,10 +1587,11 @@ impl Instance {
         }
         let mut container = DockerContainer::from_session_id(&self.id);
         container.keep = self.left_container_ids();
-        // Not the one the session ran in, so it stays. Forgotten, so that the next restart clears
-        // it, also when no start can use it.
+        // A left one is not the one the session ran in, so Recreate keeps it. Forgotten, so that
+        // the next restart clears it, also when no start can use it. A switch replaces it, as
+        // any other.
         let recreate = old_container == OldContainer::Discard;
-        if self.forget_left_container_here(storage, &container, recreate)? {
+        if self.forget_left_container_here(storage, &container, recreate)? && recreate {
             return Ok(false);
         }
         if let OldContainer::Replace { built_for } = old_container {

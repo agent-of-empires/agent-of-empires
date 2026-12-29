@@ -43,6 +43,18 @@ use crate::containers::error::DockerError;
 use crate::session::sandbox_login::LaunchAuth;
 use crate::session::{SessionStore, Storage};
 
+const UNCHECKED_CONTAINERS: &str =
+    "AoE could not check which container this session has, so it removed none. Check that the \
+     container engine is running, then try again.";
+
+fn two_kept_containers(usual: &str, aside: &str) -> anyhow::Error {
+    DockerError::ContainerKept(format!(
+        "This session has two sandbox containers, {usual} and {aside}, and AoE kept both. \
+         Remove the one you do not need, then try again"
+    ))
+    .into()
+}
+
 const IDENTITY_PUBLISHER_DEPENDENCY_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(2);
 
@@ -662,25 +674,14 @@ impl Instance {
                     "AoE could not tell which container engine it is set to use, so it removed no \
                      container. Check that the engine is running, then try again.",
                 )?;
-        let (usual, asides) = container.every_container().context(
-            "AoE could not check which container this session has, so it removed none. Check that \
-             the container engine is running, then try again.",
-        )?;
-        let aside = |left: &crate::session::SandboxPin| {
-            (asides.iter()).find(|(_, id)| *id == left.container_id)
-        };
-        let parked = self.left_sandbox_pins.iter().find_map(aside);
-        if let (true, Some(_), Some((name, _))) = (refuse_parked, &usual, parked) {
-            return Err(DockerError::ContainerKept(format!(
-                "This session has two sandbox containers, {} and {name}, and AoE kept both. \
-                 Remove the one you do not need, then try again",
-                container.name
-            ))
-            .into());
+        let (usual, asides) = container.every_container().context(UNCHECKED_CONTAINERS)?;
+        let parked = self.parked_left_container(&asides);
+        if let (true, Some(_), Some(name)) = (refuse_parked, &usual, parked) {
+            return Err(two_kept_containers(&container.name, name));
         }
         // A set-aside one stays listed until it has the usual name again.
         let stays = |left: &crate::session::SandboxPin| {
-            aside(left).is_some()
+            asides.iter().any(|(_, id)| *id == left.container_id)
                 || usual.as_ref() != Some(&left.container_id) && !left.runtime.same_endpoint(&here)
         };
         if self.left_sandbox_pins.iter().all(stays) {
@@ -697,9 +698,35 @@ impl Instance {
         Ok(true)
     }
 
-    /// What to tell the user while containers of this session are left on other endpoints.
+    /// The name of a left container that is set aside.
+    fn parked_left_container<'a>(&self, asides: &'a [(String, String)]) -> Option<&'a str> {
+        (self.left_sandbox_pins.iter()).find_map(|left| {
+            (asides.iter())
+                .find(|(_, id)| *id == left.container_id)
+                .map(|(name, _)| name.as_str())
+        })
+    }
+
+    /// Refuses Recreate container, before anything is stopped, while a left container is set
+    /// aside next to the session's. `forget_left_container_here` checks again before removing.
+    pub fn ensure_recreate_keeps_no_two_containers(&self) -> Result<()> {
+        if !self.is_sandboxed() || self.left_sandbox_pins.is_empty() {
+            return Ok(());
+        }
+        let container = DockerContainer::from_session_id(&self.id);
+        let (usual, asides) = container.every_container().context(UNCHECKED_CONTAINERS)?;
+        match (usual, self.parked_left_container(&asides)) {
+            (Some(_), Some(name)) => Err(two_kept_containers(&container.name, name)),
+            _ => Ok(()),
+        }
+    }
+
+    /// What to tell the user while this session has left containers.
     pub fn left_container_warning(&self) -> Option<String> {
+        // One on the address the session is on is set aside next to its container.
+        let now = self.sandbox_pin.as_ref();
         let places: Vec<_> = (self.left_sandbox_pins.iter())
+            .filter(|left| !now.is_some_and(|now| left.runtime.same_endpoint(&now.runtime)))
             .map(|left| {
                 let local = left.runtime.endpoint.starts_with("local://");
                 format!(
@@ -709,21 +736,34 @@ impl Instance {
                 )
             })
             .collect();
-        let (built, again) = match places.as_slice() {
-            [] => return None,
-            [place] => (format!("its old one was built on {place}"), place.as_str()),
-            _ => (
+        let name = DockerContainer::generate_name(&self.id);
+        let elsewhere = match places.as_slice() {
+            [] => None,
+            [place] => Some((format!("its old one was built on {place}"), place.as_str())),
+            _ => Some((
                 format!("its old ones were built on {}", places.join(" and ")),
                 "one of those addresses",
-            ),
-        };
-        Some(format!(
-            "This session now runs in another sandbox container: {built}, which AoE no longer \
-             uses. A container named {} may still be running there, and holds any files saved \
-             outside the mounted folders. To go back to it, set AoE to use {again} again, then \
-             restart this session. If you don't need it, remove it there.",
-            DockerContainer::generate_name(&self.id),
-        ))
+            )),
+        }
+        .map(|(built, again)| {
+            format!(
+                "This session now runs in another sandbox container: {built}, which AoE no \
+                 longer uses. A container named {name} may still be running there, and holds any \
+                 files saved outside the mounted folders. To go back to it, set AoE to use \
+                 {again} again, then restart this session. If you don't need it, remove it there."
+            )
+        });
+        let set_aside = (places.len() < self.left_sandbox_pins.len()).then(|| {
+            format!(
+                "AoE kept an earlier sandbox container of this session next to the one it uses \
+                 now, under a name that ends in {name}. It holds any files saved outside the \
+                 mounted folders. If you don't need it, remove it, then restart this session."
+            )
+        });
+        match (elsewhere, set_aside) {
+            (Some(elsewhere), Some(set_aside)) => Some(format!("{elsewhere} {set_aside}")),
+            (elsewhere, set_aside) => elsewhere.or(set_aside),
+        }
     }
 
     /// `agent_launch` starts the agent, so a running container that does not hold its
