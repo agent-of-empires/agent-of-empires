@@ -904,6 +904,23 @@ fn managed_option_ok(value: &str) -> bool {
             .is_some_and(managed_word_ok)
 }
 
+/// Fork arguments: single-spaced options, with one `{parent}` and at most one
+/// `{child}`, each right after an option.
+fn fork_args_ok(value: &str) -> bool {
+    let words: Vec<&str> = value.split(' ').collect();
+    let count = |placeholder| words.iter().filter(|word| **word == placeholder).count();
+    value.len() <= crate::agent_integration::AGENT_FORK_ARGS_MAX
+        && count("{parent}") == 1
+        && count("{child}") <= 1
+        && words.iter().enumerate().all(|(index, word)| {
+            if matches!(*word, "{parent}" | "{child}") {
+                index > 0 && managed_option_ok(words[index - 1])
+            } else {
+                managed_option_ok(word)
+            }
+        })
+}
+
 /// At most [`MANAGED_ARGV_LIST_MAX`](crate::agent_integration::MANAGED_ARGV_LIST_MAX)
 /// distinct entries, each accepted by `ok`.
 fn managed_list_ok<'a>(
@@ -3170,6 +3187,12 @@ impl PluginManifest {
                         "agent_integrations[{i}].acp.profile.initial_mode requires api_version >= 60"
                     ),
                 );
+                check(
+                    self.api_version >= 75 || acp.structured_fork.is_none(),
+                    format!(
+                        "agent_integrations[{i}].acp.structured_fork requires api_version >= 75"
+                    ),
+                );
                 validate_acp_declaration(i, acp, &mut check);
             }
             for (table, declared) in [
@@ -3232,6 +3255,20 @@ impl PluginManifest {
                     ),
                 );
             }
+            // The worker reports forks, and from API 75 claude conversations, through
+            // `session.capture.*`.
+            let forks = integration
+                .launch
+                .as_ref()
+                .is_some_and(|launch| launch.fork.is_some());
+            check(
+                integration.session_id.is_none()
+                    || !(forks || (integration.tool == "claude" && self.api_version >= 75))
+                    || self.capabilities.iter().any(|c| c.as_str() == "session.write"),
+                format!(
+                    "agent_integrations[{i}]: session_id with launch.fork, or for claude from api_version 75, requires the session.write capability"
+                ),
+            );
             if let Some(launch) = integration.launch.as_ref() {
                 for (field, set) in [
                     ("session_name_flag", launch.session_name_flag.is_some()),
@@ -3255,6 +3292,49 @@ impl PluginManifest {
                         resume_command_ok(command),
                         format!(
                             "agent_integrations[{i}].launch.resume_command must be a shell-safe command of at most 128 bytes with exactly one {{id}} placeholder"
+                        ),
+                    );
+                }
+                if let Some(fork) = &launch.fork {
+                    check(
+                        self.api_version >= 75,
+                        format!("agent_integrations[{i}].launch.fork requires api_version >= 75"),
+                    );
+                    check(
+                        launch.capture.is_some(),
+                        format!("agent_integrations[{i}].launch.fork requires launch.capture"),
+                    );
+                    // A declared fork runs on the host only.
+                    check(
+                        launch.capture.as_ref().is_none_or(|capture| {
+                            capture.host == crate::agent_integration::AgentCaptureContext::PaneScoped
+                        }),
+                        format!(
+                            "agent_integrations[{i}].launch.fork requires launch.capture.host = \"pane_scoped\""
+                        ),
+                    );
+                    // AoE chooses a `{child}` id, so it mints it as for a fresh launch.
+                    check(
+                        !fork.args.contains("{child}")
+                            || launch.capture.as_ref().is_none_or(|capture| capture.preassign),
+                        format!(
+                            "agent_integrations[{i}].launch.fork.args with {{child}} requires launch.capture.preassign = true"
+                        ),
+                    );
+                    // Only the capture worker can report a chosen child as never written.
+                    // AoE reads a claude takeover's transcript itself.
+                    check(
+                        !fork.args.contains("{child}")
+                            || integration.session_id.is_some()
+                            || integration.tool == "claude",
+                        format!(
+                            "agent_integrations[{i}].launch.fork.args with {{child}} requires session_id"
+                        ),
+                    );
+                    check(
+                        fork_args_ok(&fork.args),
+                        format!(
+                            "agent_integrations[{i}].launch.fork.args must be at most 128 bytes of single-spaced options with exactly one {{parent}} and at most one {{child}}, each right after an option"
                         ),
                     );
                 }
@@ -3312,16 +3392,22 @@ impl PluginManifest {
                         }) => vec![existing, new_session],
                         _ => Vec::new(),
                     };
+                    let fork_args = launch.fork.iter().flat_map(|fork| fork.args.split(' '));
                     check(
                         !argv
                             .selector_flags
                             .iter()
                             .chain(resume_flags)
+                            .map(String::as_str)
+                            .chain(fork_args)
                             .any(|flag| {
-                                argv.switches.contains(flag) || argv.value_options.contains(flag)
+                                argv.switches
+                                    .iter()
+                                    .chain(&argv.value_options)
+                                    .any(|option| option == flag)
                             }),
                         format!(
-                            "agent_integrations[{i}].launch.managed_argv lists a selector or resume flag as a switch or value option"
+                            "agent_integrations[{i}].launch.managed_argv lists a selector, resume or fork flag as a switch or value option"
                         ),
                     );
                 }

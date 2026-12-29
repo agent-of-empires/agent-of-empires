@@ -247,6 +247,7 @@ pub(super) fn session_response_from_instance_with_plan(
         // Same rules as the create guard, so the web "Fork" action and server
         // acceptance cannot drift. list_sessions overlays custom agents.
         acp_can_fork: crate::session::fork::offers_structured_fork(
+            registry,
             inst,
             &crate::session::config::SessionConfig::default(),
         ),

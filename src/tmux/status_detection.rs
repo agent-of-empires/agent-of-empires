@@ -167,9 +167,6 @@ pub struct DetectionPlan<'a> {
     declared_fallback: bool,
     /// A declaration's pane rules read the status, and the mode line stays core's.
     owned: bool,
-    /// An OMP session launched by a plugin older than 0.9.1 whose declared pane
-    /// rules did not match: treat an undecided screen as Waiting (ADR 0008).
-    legacy_omp_undecided: bool,
 }
 
 impl<'a> DetectionPlan<'a> {
@@ -187,7 +184,6 @@ impl<'a> DetectionPlan<'a> {
             mode_detector: detector,
             declared_fallback: !configured && !super::detect::has_manifest(agent),
             owned: false,
-            legacy_omp_undecided: false,
         })
     }
 
@@ -208,8 +204,6 @@ impl<'a> DetectionPlan<'a> {
                 plan.detector = Some(declared);
                 plan.declared_fallback = false;
                 plan.owned = true;
-                plan.legacy_omp_undecided =
-                    crate::plugin::agent_integration::omp_plugin_predates(instance, "0.9.1");
             }
         }
         Some(plan)
@@ -276,9 +270,7 @@ impl<'a> DetectionPlan<'a> {
         let dialog = self
             .mode_detector
             .detect(visible, &Observation::new("", None));
-        if dialog.status == Some(Status::Waiting)
-            || (self.legacy_omp_undecided && dialog.rule == Detection::idle_by_default().rule)
-        {
+        if dialog.status == Some(Status::Waiting) {
             return Some((Status::Waiting, dialog.rule));
         }
         if !idle {
