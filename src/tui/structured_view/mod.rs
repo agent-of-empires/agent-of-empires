@@ -2188,7 +2188,7 @@ fn toast_new_switch_failure(
     if prior.iter().flat_map(|p| p.open()).any(same) {
         return;
     }
-    let switch = |failure: &ConfigOptionSwitchFailure| {
+    let labels = |failure: &ConfigOptionSwitchFailure| {
         let option = state
             .transcript
             .config_options
@@ -2198,12 +2198,18 @@ fn toast_new_switch_failure(
         let value = option
             .and_then(|o| o.options.iter().find(|c| c.value == failure.value))
             .map_or(failure.value.as_str(), |c| c.name.as_str());
-        format!("{name} could not switch to {value}")
+        (name.to_string(), value.to_string())
     };
-    // This toast replaces an earlier one, and a narrow terminal cuts its end.
-    let switches: Vec<_> = newest.open().map(switch).collect();
+    // This toast replaces an earlier one, and a narrow terminal cuts its end,
+    // so every option's name comes first.
+    let (names, values): (Vec<_>, Vec<_>) = newest.open().map(labels).unzip();
     let reasons: Vec<_> = newest.open().map(|f| f.reason.as_str()).collect();
-    let text = format!("{}: {}", switches.join(", "), reasons.join(". "));
+    let text = format!(
+        "{} could not switch to {}: {}",
+        names.join(", "),
+        values.join(", "),
+        reasons.join(". ")
+    );
     set_toast(state, deadline, text, ToastKind::Error);
 }
 
@@ -2979,7 +2985,11 @@ mod tests {
             apply_ws_message(&mut state, &mut deadline, frame(&acp, seq)).await;
         }
         let text = state.toast.take().expect("rejections toasted").text;
-        assert!(text.contains("model") && text.contains("effort"), "{text}");
+        let (names, _) = text.split_once(" could").unwrap();
+        assert!(
+            names.contains("model") && names.contains("effort"),
+            "{text}"
+        );
     }
 
     fn select_question(
