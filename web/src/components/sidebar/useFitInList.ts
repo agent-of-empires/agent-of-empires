@@ -2,7 +2,7 @@ import { useLayoutEffect, type RefObject } from "react";
 
 const GAP_PX = 8;
 /** About five entries. */
-const SHORT_PX = 200;
+export const SHORT_PX = 200;
 
 /** Ends a menu that opens down inside the session list where the list ends, above the footer and a phone's keyboard,
  *  so it scrolls to its last entry. */

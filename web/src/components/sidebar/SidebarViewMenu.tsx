@@ -16,6 +16,7 @@ import { moveMenuFocus } from "../menuFocus";
 import { Tooltip } from "../Tooltip";
 import { useOutsideDismiss } from "../useOutsideDismiss";
 import { TOOLBAR_BUTTON, TOOLBAR_TINT } from "./styles";
+import { SHORT_PX } from "./useFitInList";
 
 type PluginSortRef = { pluginId: string; entryId: string };
 
@@ -114,8 +115,8 @@ export function SidebarViewMenu({
   const [pos, setPos] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
   // Portalled and fixed, so the sidebar's scroll box and stacking context cannot clip it, and clamped to the window:
   // 15rem can outgrow a narrow sidebar or a small viewport with enlarged text. Tracked every frame while open so it
-  // follows the trigger through a scroll, a resize or a banner above; its height stops at the visual viewport's bottom
-  // edge so a phone keyboard cannot cover it.
+  // follows the trigger through a scroll, a resize or a banner above. It ends above the window's bottom edge and a phone's
+  // keyboard; with less than SHORT_PX below the trigger, it slides up over it.
   useLayoutEffect(() => {
     const menu = menuRef.current;
     const anchor = anchorRef.current;
@@ -138,7 +139,7 @@ export function SidebarViewMenu({
         viewportWidth: window.innerWidth,
         viewportHeight: bottom,
       });
-      const top = a.bottom + 4;
+      const top = Math.min(a.bottom + 4, Math.max(8, bottom - SHORT_PX - 8));
       const maxHeight = Math.max(0, bottom - top - 8);
       setPos((p) => (p?.left === x && p.top === top && p.maxHeight === maxHeight ? p : { left: x, top, maxHeight }));
       frame = requestAnimationFrame(place);

@@ -262,6 +262,29 @@ test.describe("shared sidebar view (#5896)", () => {
     await expect(menu.locator(":focus")).toBeInViewport({ ratio: 1 });
   });
 
+  test("List options keeps room to scroll when its button is near the bottom of the window", async ({ page }) => {
+    const pages = Array.from({ length: 8 }, (_, i) => ({
+      plugin_id: "acme.kit",
+      id: `p${i}`,
+      title: `Page ${i}`,
+      url: "/",
+      placement: "sidebar",
+    }));
+    await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: [], notifications: [], pages } }));
+    await open(page);
+    await expect(page.getByText("Page 7")).toBeVisible();
+    // The button sits just above the sidebar's footer, with room for one option under it.
+    const trigger = (await page.locator(TOGGLE).boundingBox())!;
+    await page.setViewportSize({ width: 1280, height: Math.ceil(trigger.y + trigger.height) + 60 });
+    await page.locator(TOGGLE).click();
+    await page.keyboard.press("End");
+    const menu = page.getByTestId("sidebar-view-menu");
+    const last = menu.getByTestId("sidebar-filter-toggle");
+    await expect(last).toBeFocused();
+    await expect(last).toBeInViewport({ ratio: 1 });
+    await expect(menu.getByTestId("sidebar-view-sort-name")).toBeInViewport({ ratio: 1 });
+  });
+
   test("List options closes with the sidebar it opened from", async ({ page }) => {
     await open(page);
     await page.locator(TOGGLE).click();
