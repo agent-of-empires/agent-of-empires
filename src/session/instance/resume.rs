@@ -1237,6 +1237,10 @@ impl Instance {
             anyhow::ensure!(owned, LifecycleReservationError::Superseded);
             Ok(container.undo_switch(&self.container_agent_identity()?)?)
         })();
+        // A paired terminal may have recorded the one it removed.
+        if let Some(id) = sandbox.and_then(|sandbox| sandbox.container_id) {
+            crate::session::worktree_edit::forget_pin_if_gone(storage, &self.id, &container, &id);
+        }
         if let Err(error) = taken_back {
             tracing::warn!(target: "containers.runtime", session = %self.id, error = %format_args!("{error:#}"),
                 "kept both sandbox containers of a failed launch for the next one");

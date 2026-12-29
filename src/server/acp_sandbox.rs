@@ -367,7 +367,15 @@ impl UnsavedContainer {
         if !unsaved && id(&row.sandbox_info).as_ref() == Some(&built) {
             return Ok(());
         }
-        Ok(self.container.abandon_created(&built, false)?)
+        let abandoned = self.container.abandon_created(&built, false);
+        // A paired terminal may have recorded it.
+        crate::session::worktree_edit::forget_pin_if_gone(
+            store.storage(),
+            &self.session,
+            &self.container,
+            &built,
+        );
+        Ok(abandoned?)
     }
 }
 
@@ -521,6 +529,12 @@ fn abandon_if_superseded(
                 .storage()
                 .acquire_instance_lifecycle_lock(&instance.id)
                 .and_then(|_lifecycle| Ok(container.abandon_created(id, gone)?));
+            crate::session::worktree_edit::forget_pin_if_gone(
+                store.storage(),
+                &instance.id,
+                container,
+                id,
+            );
             if let Err(cleanup) = cleanup {
                 anyhow::bail!("Sandbox construction was superseded: {error:#}; created container {id} requires cleanup: {cleanup}");
             }
@@ -2645,10 +2659,26 @@ mod tests {
             let before = stored();
             let launching = Arc::new(tokio::sync::Notify::new());
             let (started, target) = (launching.clone(), built.clone());
+            // A paired terminal records the container it finds while the agent starts.
+            let paired = (recorded.is_none() && !cut).then(|| runtime.path().to_owned());
             let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_, _| {
                 assert!(target.exists(), "precondition");
                 started.notify_one();
+                let paired = paired.clone();
                 Box::pin(async move {
+                    if let Some(dir) = paired {
+                        use crate::session::test_support::fake_sandbox_pin;
+                        let (pin, _) = fake_sandbox_pin(&dir, "built-target", 0, "");
+                        let store = crate::session::Storage::open_unwatched("default").unwrap();
+                        store
+                            .update(|rows, _| {
+                                let sandbox = rows[0].sandbox_info.as_mut().unwrap();
+                                sandbox.container_id = Some(pin.container_id.clone());
+                                rows[0].sandbox_pin = Some(pin);
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
                     if cut {
                         std::future::pending::<()>().await;
                     }
@@ -2679,6 +2709,8 @@ mod tests {
                 let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
                 assert!(calls.lines().any(|call| call.starts_with("run ")), "{case}");
                 assert!(!built.exists(), "{case}");
+                let row = support::load_instances_from_disk_for_test("default").remove(0);
+                assert!(row.sandbox_pin.is_none(), "{case}");
             }
             assert_eq!(stored(), before, "{case}");
         }
