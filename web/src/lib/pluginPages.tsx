@@ -21,10 +21,19 @@ export function headerPages(pages: PluginPage[] | null, sidebarVisible: boolean)
   return listedPluginPages(pages).filter((page) => !sidebarVisible || !inSidebar(page));
 }
 
+const pageAoe = (entries: PluginUiEntry[], page: PluginPage) =>
+  entries.find((e) => e.slot === "page" && e.plugin_id === page.plugin_id && e.id === page.id)?.payload.aoe;
+
+/** The Sessions a page speaks for, from `aoe.sessions` beside a valid count. */
+export function pageCountedSessions(entries: PluginUiEntry[], page: PluginPage): unknown[] {
+  const aoe = pageAoe(entries, page);
+  if (!isRecord(aoe) || !Number.isSafeInteger(aoe.count) || (aoe.count as number) < 0) return [];
+  return Array.isArray(aoe.sessions) ? aoe.sessions : [];
+}
+
 /** The count a page's pushed state carries under its reserved `aoe` key. `label` says it in words. */
 export function pageCount(entries: PluginUiEntry[], page: PluginPage): { count: number; label: string } | null {
-  const entry = entries.find((e) => e.slot === "page" && e.plugin_id === page.plugin_id && e.id === page.id);
-  const aoe = entry?.payload.aoe;
+  const aoe = pageAoe(entries, page);
   if (!isRecord(aoe) || !Number.isSafeInteger(aoe.count)) return null;
   const count = aoe.count as number;
   if (count <= 0) return null;

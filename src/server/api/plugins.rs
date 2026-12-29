@@ -1885,6 +1885,7 @@ fn spawn_bundle_job(
     auto_update_complete: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> bool {
     let task_state = state.clone();
+    let mcp_state = state.clone();
     spawn_tracked_job(
         state,
         PluginJobKind::Install,
@@ -1894,8 +1895,12 @@ fn spawn_bundle_job(
                 let _ = rx.await;
             }
             let mut report = match base {
-                Some(bundle) => match tokio::task::spawn_blocking(move || {
-                    crate::session::cityhall_bundle::apply_base(&bundle)
+                Some(bundle) => match tokio::task::spawn_blocking({
+                    let writing = mcp_state.acp_supervisor.mcp_write();
+                    move || {
+                        let _writing = writing;
+                        crate::session::cityhall_bundle::apply_base(&bundle)
+                    }
                 })
                 .await
                 {

@@ -7,7 +7,9 @@ import type { ResolvedTheme } from "../../../lib/theme";
 import { setResolvedTheme } from "../../../lib/theme";
 import { setHeaderPageSlot } from "../../../lib/headerSlot";
 import { useEffect, useState, type ReactNode } from "react";
+import { PageRowCount } from "../PluginPageButtons";
 import { PluginPageView } from "../PluginPageView";
+import { PluginUiProvider } from "../../../lib/pluginUiContext";
 import { feedDrawerSwipe, useDrawerSwipe } from "../../../hooks/useDrawerSwipe";
 import { mayHaveSoftKeyboard } from "../../../lib/editingFocus";
 import { microphoneInUse, NoSound, startRecorder } from "../../../lib/speechRecorder";
@@ -247,6 +249,25 @@ describe("PluginPageView", () => {
     });
     const sent = port.postMessage.mock.calls.map(([m]) => m).filter((m) => m.id === 7);
     expect(sent).toHaveLength(1);
+  });
+
+  it("shows a page's read in the sidebar at once, and no older poll's answer after it", async () => {
+    const counted = (count: number) => ({
+      entries: [{ plugin_id: board.plugin_id, slot: "page", id: board.id, payload: { aoe: { count } } }],
+      notifications: [],
+    });
+    let answerPoll!: (state: unknown) => void;
+    h.uiState.mockReturnValueOnce(new Promise((r) => (answerPoll = r))).mockResolvedValue(counted(2));
+    const { request } = await readyFrame(
+      <PluginUiProvider>
+        <PageRowCount page={board} />
+        <Host />
+      </PluginUiProvider>,
+    );
+    await request({ aoeBridge: 1, id: 3, method: "plugins.uiState" });
+    expect((await screen.findByTestId("plugin-page-count")).textContent).toBe("2");
+    await act(async () => answerPoll(counted(3)));
+    expect(screen.getByTestId("plugin-page-count").textContent).toBe("2");
   });
 
   it("keeps `hidden` on its own plugin's pages in plugins.uiState and off every other plugin's", async () => {

@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 
 use axum::{
@@ -433,6 +434,24 @@ fn verified(completed: Result<Completed, LoginError>) -> Result<McpLoginComplete
     })
 }
 
+/// Detached, so a caller that hangs up cannot end the write early.
+async fn signalled<T: Send + 'static>(
+    state: &Arc<AppState>,
+    mutation: impl Future<Output = Result<T, LoginError>> + Send + 'static,
+    changed: fn(&Result<T, LoginError>) -> bool,
+) -> Result<T, LoginError> {
+    let writing = state.acp_supervisor.mcp_write();
+    tokio::spawn(async move {
+        let result = mutation.await;
+        if !changed(&result) {
+            writing.stored_nothing();
+        }
+        result
+    })
+    .await
+    .unwrap_or_else(|error| Err(LoginError::Store(error.into())))
+}
+
 pub async fn complete_mcp_login(
     State(state): State<Arc<AppState>>,
     _guard: ElevatedMutationGuard,
@@ -441,13 +460,12 @@ pub async fn complete_mcp_login(
     let Ok(Json(body)) = body else {
         return invalid_body();
     };
-    let completed = state
-        .mcp_auth
-        .complete(
-            &body.attempt_id,
-            CallbackInput::RedirectUrl(body.redirect_url),
-        )
-        .await;
+    let manager = state.mcp_auth.clone();
+    let completion = async move {
+        let input = CallbackInput::RedirectUrl(body.redirect_url);
+        manager.complete(&body.attempt_id, input).await
+    };
+    let completed = signalled(&state, completion, Result::is_ok).await;
     match verified(completed) {
         Ok(completed) => Json(completed).into_response(),
         Err(error) => login_error(error),
@@ -519,10 +537,11 @@ pub async fn mcp_login_callback(
             return callback_page(StatusCode::BAD_REQUEST, LOGIN_FAILED_PAGE);
         }
     };
-    let completed = state
-        .mcp_auth
-        .complete_by_state(&login_state, code, iss)
-        .await;
+    let manager = state.mcp_auth.clone();
+    let answered = login_state.clone();
+    let completion = async move { manager.complete_by_state(&answered, code, iss).await };
+    // The redirect stores a login on a GET; a replayed one is refused as unknown.
+    let completed = signalled(&state, completion, Result::is_ok).await;
     if matches!(completed, Err(LoginError::UnknownAttempt)) {
         return match state.mcp_auth.used_state(&login_state) {
             Some(AttemptStatus::LoggedIn { verified: true }) => {
@@ -541,7 +560,8 @@ pub async fn mcp_login_callback(
             }
         };
     }
-    match verified(completed) {
+    let completed = verified(completed);
+    match completed {
         Ok(completed) if completed.verified => callback_page(StatusCode::OK, LOGIN_DONE_PAGE),
         Ok(_) => callback_page(StatusCode::OK, LOGIN_UNCONFIRMED_PAGE),
         Err(error) => {
@@ -694,7 +714,11 @@ pub async fn delete_mcp_login(
             "An MCP login id is 64 lowercase hex characters",
         );
     };
-    let revocation_failed = match state.mcp_auth.logout(&id).await {
+    let manager = state.mcp_auth.clone();
+    let logout = async move { manager.logout(&id).await };
+    // A failure to remove it still marks the login, so only an unknown one changes nothing.
+    let changed = |result: &Result<(), LoginError>| !matches!(result, Err(LoginError::NotLoggedIn));
+    let revocation_failed = match signalled(&state, logout, changed).await {
         Ok(()) => false,
         Err(LoginError::RevocationFailed(error)) => {
             tracing::warn!(target: "http.api", %error, "MCP login removed, revocation failed");
@@ -817,7 +841,13 @@ mod tests {
         };
         for session_config in [&worktree, &main] {
             let logins = OAuthLogins::load(&store, session_config);
-            let out = inject_oauth_proxies(vec![resolved()], &logins, Ok(route), "s", true);
+            let out = inject_oauth_proxies(
+                vec![resolved()],
+                &logins,
+                Ok(route),
+                "s",
+                Some(crate::acp::mcp_rewrite::McpEnvRefs::Braced),
+            );
             let ProjectMcpTransport::Http { url, .. } = &out.servers[0].def.transport else {
                 panic!("http entry");
             };
