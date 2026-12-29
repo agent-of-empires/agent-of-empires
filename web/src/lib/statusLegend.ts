@@ -1,4 +1,4 @@
-import type { SessionStatus } from "./types";
+import type { SessionResponse, SessionStatus } from "./types";
 import { STATUS_TEXT_CLASS } from "./session";
 import { meaningText } from "./sidebarMarks";
 
@@ -31,6 +31,19 @@ export function statusMeaning(status: SessionStatus, { fresh = false, dormant = 
   if (dormant) return DORMANT_MEANING;
   if (fresh && status === "Idle") return FRESH_IDLE_MEANING;
   return STATUS_MEANING[status];
+}
+
+/** A Session's state in a word, for a list row's end. `at` is since when, where that is known. */
+export function sessionStateText(session: SessionResponse): { text: string; className?: string; at?: string | null } {
+  if (session.trashed_at) return { text: "In Trash", at: session.trashed_at };
+  if (session.archived_at) return { text: "Archived", at: session.archived_at };
+  if (session.snoozed_until) return { text: "Snoozed" };
+  const { status, dormant } = session;
+  if (dormant) return { text: DORMANT_MEANING.label };
+  if (status === "Waiting") return { text: "Waiting", className: "text-status-waiting-text" };
+  if (status === "Error") return { text: "Error", className: "text-status-error-text" };
+  if (status === "Deleting") return { text: "Deleting…" };
+  return { text: STATUS_MEANING[status]?.label ?? status, at: status === "Idle" ? session.idle_entered_at : null };
 }
 
 /** The first non-blank line of AoE's recorded error, or null when there is none. */
