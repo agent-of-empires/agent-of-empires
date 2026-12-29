@@ -197,6 +197,11 @@ mod tests {
             ],
         );
 
+        store
+            .conn()
+            .execute("UPDATE acp_events SET created_at = seq", [])
+            .unwrap();
+
         let hits = store.search_content("reconciler", 10);
         assert!(ids(&hits).contains(&"s1") && ids(&hits).contains(&"s3"));
         assert!(!ids(&hits).contains(&"s2"));
@@ -209,6 +214,7 @@ mod tests {
         let quick = store.search_content("QUICK", 10);
         assert_eq!(ids(&quick), ["s4"], "case-insensitive, one hit per session");
         assert_eq!(quick[0].match_count, 2);
+        assert_eq!(quick[0].seq, 2, "the newest match is the one shown");
 
         // The limit caps distinct sessions, not raw rows.
         record_from(
