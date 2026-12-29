@@ -1629,7 +1629,6 @@ pub struct TerminalAttachTarget {
     pub lifecycle_generation: u64,
     pub pane: crate::LegacyToolObservation,
     pub pane_birth: crate::ProcessBirthIdentity,
-    pub foreground_command: String,
 }
 
 #[derive(Serialize, Deserialize)]

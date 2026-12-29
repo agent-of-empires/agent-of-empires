@@ -924,12 +924,11 @@ impl Session {
         );
         let marker = crate::tmux::env::AOE_INSTANCE_ID_KEY;
         let id = Self::tmux_format_literal(&receipt.id);
-        let foreground = Self::tmux_format_literal(&receipt.foreground_command);
+        // tmux 3.8 can silently decline to select a different pane while a modal pane is open.
+        let selectable = "#{||:#{==:#{window_modal_pane},},#{==:#{window_modal_pane},#{pane_id}}}";
         Ok((
             target,
-            format!(
-                "#{{&&:{scope},#{{&&:#{{==:#{{{marker}}},{id}}},#{{==:#{{pane_current_command}},{foreground}}}}}}}"
-            ),
+            format!("#{{&&:{scope},#{{&&:#{{==:#{{{marker}}},{id}}},{selectable}}}}}"),
         ))
     }
 
@@ -981,9 +980,8 @@ impl Session {
             crate::tmux::utils::is_pane_id(&pane),
             "Could not verify the caller's tmux pane."
         );
-        // Newer tmux counts a whole session group as one link.
-        const UNIQUE_ORIGIN: &str =
-            "#{&&:#{==:#{window_linked_sessions},1},#{==:#{?session_grouped,#{session_group_size},1},1}}";
+        // Each group member links this window; any extra winlink lengthens the comma-joined list.
+        const SOURCE: &str = "#{==:#{n:window_linked_sessions_list},#{?session_grouped,#{n:session_group_list},#{n:session_name}}}";
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let mut command = crate::tmux::tmux_query_command_for_socket(socket);
         command.args([
@@ -993,7 +991,7 @@ impl Session {
             &pane,
             "-F",
             &format!(
-                "#{{pane_id}}|#{{pid}}|{UNIQUE_ORIGIN}|#{{session_attached}}|#{{session_id}}|\
+                "#{{pane_id}}|#{{pid}}|{SOURCE}|#{{session_attached}}|#{{session_id}}|\
                  #{{client_name}}|#{{client_pid}}|#{{client_session}}|#{{L:1}}|#{{client_flags}}"
             ),
         ]);
@@ -1005,14 +1003,14 @@ impl Session {
             .filter(|_| out.status.success())
             .context("Could not verify the caller's tmux pane.")?
             .splitn(4, '|');
-        let (Some(unique), Some(attached), Some(session_id), Some(client)) =
+        let (Some(source), Some(attached), Some(session_id), Some(client)) =
             (origin.next(), origin.next(), origin.next(), origin.next())
         else {
             bail!("Could not verify the caller's tmux pane.");
         };
         anyhow::ensure!(
-            unique == "1",
-            "The caller's pane is not unique to one tmux session. Attach from outside tmux."
+            source == "1",
+            "The caller's pane is linked outside a tmux session group. Attach from outside tmux."
         );
 
         // display-message uses tmux's best client for the pane's session.
@@ -1057,7 +1055,7 @@ impl Session {
         let origin_identity = format!(
             "#{{&&:#{{==:#{{session_id}},{caller_session}}},#{{==:#{{pane_id}},{caller_pane}}}}}"
         );
-        let origin_owner = format!("#{{&&:#{{==:#{{session_name}},{session}}},{UNIQUE_ORIGIN}}}");
+        let origin_owner = format!("#{{&&:#{{==:#{{session_name}},{session}}},{SOURCE}}}");
         Ok(Some(NativeSwitchClient {
             name: InputPane::word(name),
             condition: format!("#{{==:#{{L:#{{?#{{&&:{same},{shared_pane}}},1,}}}},1}}"),
@@ -1073,15 +1071,25 @@ impl Session {
         let (target, condition) = Self::native_attach_scope(receipt)?;
         let target_word = InputPane::word(&target);
         let refuse = "display-message -p aoe-attach-refused";
-        // Keep -E: update-environment can overwrite hidden ownership after verification.
+        // Only a complete list of literal, non-AoE names is safe to refresh. Older tmux
+        // formats cannot expose the full array. Check it in the same queue as the effect.
+        const SAFE_ENV: &str =
+            "#{&&:#{update-environment},#{==:#{m/r:(^| )AOE_|[^A-Za-z0-9_ ],#{update-environment}},0}}";
+        let native = |verb: &str| {
+            format!(
+                "if-shell -t {target_word} -F {} {} {}",
+                InputPane::quoted(SAFE_ENV),
+                InputPane::quoted(&format!("{verb} -t {target_word}")),
+                InputPane::quoted(&format!("{verb} -E -t {target_word}")),
+            )
+        };
         if let Some(caller) = caller {
-            let client = caller.name;
             let client_condition = caller.condition;
             let condition = format!("#{{&&:{condition},{client_condition}}}");
             let handoff = format!(
                 "if-shell -t {target_word} -F {} {} {}",
                 InputPane::quoted(&condition),
-                InputPane::quoted(&format!("switch-client -c {client} -E -t {target_word}")),
+                InputPane::quoted(&native(&format!("switch-client -c {}", caller.name))),
                 InputPane::quoted(refuse),
             );
             command.args([
@@ -1100,7 +1108,7 @@ impl Session {
                 &target,
                 "-F",
                 &condition,
-                &format!("attach-session -E -t {target_word}"),
+                &native("attach-session"),
                 refuse,
             ]);
         }

@@ -1542,18 +1542,16 @@ async fn attach_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let info = daemon.runtime_info().await.map_err(refusal)?;
     anyhow::ensure!(
         info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.cli_terminal_attach,
-        "The Daemon does not support Terminal attach. Upgrade and restart the local Daemon."
+        "The running Daemon does not support Terminal attach. Run `aoe serve --restart`, \
+         or restart its foreground process or service, then try again."
     );
-    let target = daemon
-        .terminal_attach_target(
-            &crate::daemon::TerminalAttachQuery {
-                identifier: args.identifier,
-                profile: profile.to_owned(),
-            },
-            &info.epoch,
-        )
+    let query = crate::daemon::TerminalAttachQuery {
+        identifier: args.identifier,
+        profile: profile.to_owned(),
+    };
+    let target = admit_terminal_attach(&daemon, &query, &info.epoch)
         .await
-        .map_err(attach_refusal)?;
+        .map_err(|error| attach_refusal(error, &query.identifier))?;
     anyhow::ensure!(
         info.tmux_socket.as_deref() == Some(target.pane.server.socket.as_str()),
         "The Daemon's tmux socket changed. Nothing was attached."
@@ -1572,25 +1570,90 @@ async fn attach_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     })
 }
 
-fn attach_refusal(error: DaemonClientError) -> anyhow::Error {
-    let message = match &error {
-        DaemonClientError::Status {
-            code: Some(ApiErrorCode::SessionNotRunning),
-            ..
-        } => "The session is not running. Start it with `aoe session start` before attaching.",
+async fn admit_terminal_attach(
+    daemon: &crate::daemon::DaemonClient,
+    query: &crate::daemon::TerminalAttachQuery,
+    epoch: &str,
+) -> Result<crate::daemon::TerminalAttachTarget, DaemonClientError> {
+    use std::time::Duration;
+
+    let request = || daemon.terminal_attach_target(query, epoch);
+    let busy = match request().await {
+        Err(busy) if attach_admission_busy(&busy) => busy,
+        response => return response,
+    };
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            match request().await {
+                Err(error) if attach_admission_busy(&error) => continue,
+                response => break response,
+            }
+        }
+    })
+    .await
+    .unwrap_or(Err(busy))
+}
+
+fn attach_admission_busy(error: &DaemonClientError) -> bool {
+    matches!(
+        error,
         DaemonClientError::Status {
             code: Some(ApiErrorCode::LifecycleLocked),
             ..
-        } => "The session is busy. Nothing was attached. Try again when the other operation finishes.",
-        DaemonClientError::Status {
-            code: Some(ApiErrorCode::SurfaceUnavailable),
-            ..
-        } => "This is a Structured session. Use `aoe acp attach` instead.",
-        DaemonClientError::Status {
-            code: Some(ApiErrorCode::AmbiguousSession),
-            ..
-        } => "More than one session matches. Specify its full ID.",
-        _ => return refusal(error),
+        }
+    )
+}
+
+fn attach_refusal(error: DaemonClientError, identifier: &str) -> anyhow::Error {
+    use reqwest::StatusCode;
+
+    let DaemonClientError::Status {
+        status,
+        code,
+        body,
+        truncated,
+    } = error
+    else {
+        return refusal(error);
+    };
+    let message = match (code, status) {
+        (Some(ApiErrorCode::SessionNotFound) | None, StatusCode::NOT_FOUND) => {
+            return anyhow::anyhow!(
+                "Session not found: {}. Run `aoe list` to see your sessions.",
+                super::terminal_text(identifier)
+            );
+        }
+        (Some(ApiErrorCode::ProfileNotFound), _) =>
+            "That profile does not exist. Run `aoe profile list` to see your profiles.",
+        (Some(ApiErrorCode::RuntimeEpochMismatch), _) =>
+            "The Daemon changed before attach. Nothing was attached. Try again.",
+        (Some(ApiErrorCode::CityhallMode), _) =>
+            "This Daemon runs in CityHall mode. Nothing was attached.",
+        (Some(ApiErrorCode::ReadOnly), _) =>
+            "This Daemon is read-only. Nothing was attached.",
+        (Some(ApiErrorCode::AccessPolicyDenied), _) =>
+            "Terminal attach requires the local Daemon.",
+        (Some(ApiErrorCode::LifecycleLocked), _) =>
+            "The session is busy. Nothing was attached. Try again when the other operation finishes.",
+        (Some(ApiErrorCode::AmbiguousSession), _) =>
+            "More than one session matches. Specify its full ID.",
+        (Some(ApiErrorCode::StaleTarget), _) =>
+            "The selected session or pane changed. Nothing was attached. Try again.",
+        (Some(ApiErrorCode::SessionTrashed), _) =>
+            return anyhow::anyhow!(crate::session::StartBlocked::Trashed),
+        (Some(ApiErrorCode::SessionNotRunning | ApiErrorCode::SurfaceUnavailable | ApiErrorCode::LaunchIndeterminate), _) if !truncated => {
+            #[derive(serde::Deserialize)]
+            struct AttachRefusal {
+                message: String,
+            }
+            if let Ok(refusal) = serde_json::from_str::<AttachRefusal>(&body) {
+                return anyhow::anyhow!("{}", super::terminal_text(&refusal.message));
+            }
+            "The Daemon refused Terminal attach. Run `aoe list` to check the session."
+        }
+        _ =>
+            "The Daemon could not verify the session's pane. Nothing was attached. Check the Daemon logs before trying again.",
     };
     anyhow::anyhow!(message)
 }
@@ -2619,7 +2682,7 @@ mod wait_decision_tests {
 
 #[cfg(test)]
 mod daemon_route_tests {
-    use super::{pick_trashed, row_from_snapshot};
+    use super::{admit_terminal_attach, pick_trashed, row_from_snapshot};
     use crate::daemon::{SessionResponse, RUNTIME_PROTOCOL_VERSION};
     use axum::{routing::get, Json, Router};
 
@@ -2636,6 +2699,55 @@ mod daemon_route_tests {
         assert_eq!(pick_trashed(&rows, "same").unwrap().id, "gone1");
         let error = pick_trashed(&rows, "live1").unwrap_err();
         assert_eq!(error.to_string(), "No trashed session matching 'live1'");
+    }
+
+    #[tokio::test]
+    async fn attach_retries_contention_but_not_a_changed_epoch() {
+        use crate::daemon::{
+            ApiErrorCode, DaemonClient, DaemonClientError, TerminalAttachQuery,
+            RUNTIME_EPOCH_HEADER,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let requests = attempts.clone();
+        let app = Router::new().route(
+            "/api/sessions/terminal-attach",
+            get(move |headers: axum::http::HeaderMap| {
+                let count = requests.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    assert_eq!(headers[RUNTIME_EPOCH_HEADER], "original");
+                    let code = if count == 0 {
+                        ApiErrorCode::LifecycleLocked
+                    } else {
+                        ApiErrorCode::RuntimeEpochMismatch
+                    };
+                    (code.status(), code.header(), ())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            DaemonClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let query = TerminalAttachQuery {
+            identifier: "title".into(),
+            profile: "test".into(),
+        };
+        let result = admit_terminal_attach(&client, &query, "original").await;
+        assert!(matches!(
+            result,
+            Err(DaemonClientError::Status {
+                code: Some(ApiErrorCode::RuntimeEpochMismatch),
+                ..
+            })
+        ));
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        server.abort();
     }
 
     #[tokio::test]

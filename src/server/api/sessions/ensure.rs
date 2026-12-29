@@ -385,7 +385,10 @@ pub async fn terminal_attach_target(
             Ok((_, row)) if row.is_structured() => {
                 return refuse(
                     ApiErrorCode::SurfaceUnavailable,
-                    "A Structured session has no native pane to attach to.",
+                    format!(
+                        "This is a Structured session. Use `aoe acp attach -- {}` instead.",
+                        shell_words::quote(&row.id),
+                    ),
                 );
             }
             Ok((_, row)) => row.clone(),
@@ -401,35 +404,83 @@ pub async fn terminal_attach_target(
     let Ok(lock) = state.instance_lock(&selected.id).await.try_lock_owned() else {
         return attach_target_busy();
     };
-    let worker = state.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let response = tokio::task::spawn_blocking(move || {
         let _guards = (namespace, lock);
-        observe_terminal_attach_target(worker, selected)
+        match observe_terminal_attach_target(&state, &selected) {
+            Ok(target) => (
+                [
+                    (RUNTIME_EPOCH_HEADER, state.runtime.epoch()),
+                    ("cache-control", "no-store"),
+                ],
+                Json(target),
+            )
+                .into_response(),
+            Err(error) => attach_target_rejection(&state, &selected, error),
+        }
     })
     .await;
-    match result {
-        Ok(Ok(target)) => (
-            [
-                (RUNTIME_EPOCH_HEADER, state.runtime.epoch()),
-                ("cache-control", "no-store"),
-            ],
-            Json(target),
-        )
-            .into_response(),
-        Ok(Err(error)) if error.is::<AttachTargetBusy>() => attach_target_busy(),
-        Ok(Err(error)) if error.is::<crate::tmux::InputTargetChanged>() => refuse(
+    response.unwrap_or_else(|error| {
+        tracing::warn!(target: "http.api.sessions", %error, "native attach admission task failed");
+        attach_target_unavailable()
+    })
+}
+
+fn attach_target_rejection(
+    state: &AppState,
+    row: &Instance,
+    error: anyhow::Error,
+) -> axum::response::Response {
+    use crate::daemon::ApiErrorCode;
+    use crate::server::api::api_error_with_code_header as refuse;
+
+    if error.is::<AttachTargetBusy>() {
+        return attach_target_busy();
+    }
+    if error.is::<crate::tmux::InputTargetChanged>() {
+        return refuse(
             ApiErrorCode::StaleTarget,
             "The selected pane changed. Attach again to select it anew.",
-        ),
-        Ok(Err(error)) => lifecycle_rejection(&state, &error).unwrap_or_else(|| {
-            tracing::warn!(target: "http.api.sessions", %error, "native attach admission failed");
-            attach_target_unavailable()
-        }),
-        Err(error) => {
-            tracing::warn!(target: "http.api.sessions", %error, "native attach admission task failed");
-            attach_target_unavailable()
-        }
+        );
     }
+    if error.is::<crate::session::SessionGone>() {
+        return refuse(
+            ApiErrorCode::SessionNotFound,
+            "The session no longer exists.",
+        );
+    }
+    if error.is::<crate::session::PaneNotRunning>() {
+        return refuse(
+            ApiErrorCode::SessionNotRunning,
+            format!(
+                "The session is not running. Start it with `{}`. \
+                 If its pane is still available, `{}` shows its last output.",
+                attach_session_command(row, "start"),
+                attach_session_command(row, "capture"),
+            ),
+        );
+    }
+    if error.is::<crate::session::LaunchIndeterminateCause>() {
+        return refuse(
+            ApiErrorCode::LaunchIndeterminate,
+            format!(
+                "AoE could not confirm that the pane belongs to the session. Nothing was attached. \
+                 Inspect its output with `{}`.",
+                attach_session_command(row, "capture"),
+            ),
+        );
+    }
+    lifecycle_rejection(state, &error).unwrap_or_else(|| {
+        tracing::warn!(target: "http.api.sessions", %error, "native attach admission failed");
+        attach_target_unavailable()
+    })
+}
+
+fn attach_session_command(row: &Instance, verb: &str) -> String {
+    format!(
+        "aoe --profile={} session {verb} -- {}",
+        shell_words::quote(&row.source_profile),
+        shell_words::quote(&row.id),
+    )
 }
 
 fn ambiguous_attach_target() -> axum::response::Response {
@@ -458,8 +509,8 @@ fn attach_target_unavailable() -> axum::response::Response {
 }
 
 fn observe_terminal_attach_target(
-    state: Arc<AppState>,
-    selected: Instance,
+    state: &AppState,
+    selected: &Instance,
 ) -> anyhow::Result<crate::daemon::TerminalAttachTarget> {
     let storage =
         crate::session::Storage::open(&selected.source_profile, state.file_watch.clone())?;
@@ -483,7 +534,7 @@ fn observe_terminal_attach_target(
             && !row.is_structured(),
         crate::tmux::InputTargetChanged
     );
-    row.source_profile = selected.source_profile;
+    row.source_profile.clone_from(&selected.source_profile);
     anyhow::ensure!(!row.is_trashed(), crate::session::StartBlocked::Trashed);
     row.check_auxiliary_lifecycle()?;
     anyhow::ensure!(
@@ -519,9 +570,6 @@ fn observe_terminal_attach_target(
             && pane.identity.pane_pid == observed.pane_pid,
         crate::tmux::InputTargetChanged
     );
-    let foreground_command = observed
-        .pane_current_command
-        .ok_or(crate::tmux::InputTargetChanged)?;
     anyhow::ensure!(
         state.runtime.tmux_socket() == Some(pane.server.socket.as_str()),
         crate::tmux::InputTargetChanged
@@ -538,7 +586,6 @@ fn observe_terminal_attach_target(
         lifecycle_generation: row.lifecycle_generation,
         pane,
         pane_birth,
-        foreground_command,
     };
     crate::tmux::Session::verify_native_attach_target(&target)?;
     storage.verify_bound_profile()?;

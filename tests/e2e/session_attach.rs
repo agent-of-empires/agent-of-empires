@@ -1,4 +1,9 @@
-use std::{fmt::Write as _, fs, path::Path, time::Duration};
+use std::{
+    fmt::Write as _,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use serial_test::parallel;
 
@@ -70,17 +75,29 @@ fn attach_from_pty(h: &TuiTestHarness, id: &str, status: &Path) {
     );
 }
 
-fn attach_caller_client(h: &TuiTestHarness, outer: &str, flags: &str) -> String {
-    let socket = tmux(h, &["display-message", "-pt", "=caller:", "#{socket_path}"]);
+const SSH_SOCKET: &str = "/attach-test/ssh-agent.sock";
+
+fn attach_caller_client(h: &TuiTestHarness, outer: &str, source: &str, flags: &str) -> String {
+    let target = format!("={source}");
+    let socket = tmux(
+        h,
+        &[
+            "display-message",
+            "-pt",
+            &format!("{target}:"),
+            "#{socket_path}",
+        ],
+    );
     let command = format!(
-        "unset TMUX TMUX_PANE; export TERM=xterm-256color; exec tmux -S {} attach-session {flags} -t =caller",
+        "unset TMUX TMUX_PANE; export TERM=xterm-256color SSH_AUTH_SOCK={SSH_SOCKET}; \
+         exec tmux -S {} attach-session {flags} -t '{target}'",
         quote(Path::new(&socket)),
     );
     h.tmux_new_detached(outer, &command);
     let outer_pane = format!("={outer}:");
     let pid = tmux(h, &["display-message", "-pt", &outer_pane, "#{pane_pid}"]);
     wait_until(TIMEOUT, POLL, || {
-        let clients = tmux(h, &["list-clients", "-t", "=caller", "-F", "#{client_pid}"]);
+        let clients = clients(h, &target);
         clients
             .lines()
             .any(|client| client == pid)
@@ -88,6 +105,54 @@ fn attach_caller_client(h: &TuiTestHarness, outer: &str, flags: &str) -> String 
             .ok_or_else(|| format!("waiting for the caller's tmux client {pid}"))
     });
     pid
+}
+
+fn clients(h: &TuiTestHarness, target: &str) -> String {
+    tmux(h, &["list-clients", "-t", target, "-F", "#{client_pid}"])
+}
+
+fn session_target(id: &str, title: &str) -> String {
+    format!(
+        "={}",
+        agent_of_empires::tmux::Session::generate_name(id, title)
+    )
+}
+
+fn pane_identity(h: &TuiTestHarness, pane: &str) -> String {
+    tmux(
+        h,
+        &["display-message", "-pt", pane, "#{pane_id}|#{pane_pid}"],
+    )
+}
+
+fn split_decoy(h: &TuiTestHarness, window: &str) -> String {
+    let admitted = pane_identity(h, window);
+    tmux(h, &["split-window", "-t", window, "sleep 600"]);
+    assert_ne!(pane_identity(h, window), admitted);
+    admitted
+}
+
+fn wait_attached(h: &TuiTestHarness, target: &str) {
+    wait_until(TIMEOUT, POLL, || {
+        (!clients(h, target).is_empty())
+            .then_some(())
+            .ok_or_else(|| {
+                format!(
+                    "waiting for native attach: {}",
+                    tmux(h, &["capture-pane", "-pt", "=attach-client:"])
+                )
+            })
+    });
+}
+
+fn prefer_client(h: &TuiTestHarness, client: &str) {
+    let pane = tmux(h, &["display-message", "-pt", "=caller:", "#{pane_id}"]);
+    tmux(h, &["send-keys", "-t", "=attach-client:", "-l", " "]);
+    wait_until(TIMEOUT, POLL, || {
+        (tmux(h, &["display-message", "-pt", &pane, "#{client_pid}"]) == client)
+            .then_some(())
+            .ok_or_else(|| "waiting for tmux to prefer the client that just sent input".into())
+    });
 }
 
 fn send_attach_from_caller(h: &TuiTestHarness, id: &str, status: &Path) {
@@ -114,8 +179,23 @@ fn cli_session_attach_refuses_stopped_and_never_falls_back() {
     let id = stopped_session(&h, "Attach refuses");
     let name = agent_of_empires::tmux::Session::generate_name(&id, "Attach refuses");
     let before = fs::read(h.sessions_path()).unwrap();
-    let stopped = h.run_cli_err(&["session", "attach", &id]);
+    let stopped = h.run_cli_err(&["session", "attach", "Attach refuses"]);
     assert!(stopped.contains("The session is not running"), "{stopped}");
+    assert!(
+        stopped.contains(&format!("session start -- {id}")),
+        "{stopped}"
+    );
+    assert!(
+        stopped.contains(&format!("session capture -- {id}")),
+        "{stopped}"
+    );
+    let missing = h.run_cli_err(&["session", "attach", "not-a-session"]);
+    assert!(
+        missing.contains("Session not found: not-a-session"),
+        "{missing}"
+    );
+    assert!(missing.contains("`aoe list`"), "{missing}");
+    assert!(!missing.contains("HTTP"), "{missing}");
     assert_eq!(fs::read(h.sessions_path()).unwrap(), before);
     assert!(!h.tmux_has_session(&name));
 
@@ -201,23 +281,7 @@ fn cli_session_attach_rejects_respawn_after_admission() {
         ],
     );
     let pid = tmux(&h, &["display-message", "-pt", &pane, "#{pane_pid}"]);
-    let real_tmux = which::which("tmux").unwrap();
-    let entered = h.home_path().join("handoff-entered");
-    let release = h.home_path().join("handoff-release");
-    let shim = h.install_path_command("tmux").join("tmux");
-    write_executable(&shim, &format!(
-        "#!/bin/sh\nif [ \"${{3-}}\" = if-shell ]; then\n  : > {}\n  while [ ! -e {} ]; do sleep .02; done\nfi\nexec {} \"$@\"\n",
-        quote(&entered), quote(&release), quote(&real_tmux),
-    ));
-    let status = h.home_path().join("attach-exit");
-    let release_handoff = ReleaseOnDrop(&release);
-    attach_from_pty(&h, &id, &status);
-    wait_until(TIMEOUT, POLL, || {
-        entered
-            .is_file()
-            .then_some(())
-            .ok_or_else(|| "not admitted".into())
-    });
+    let (release_handoff, status) = block_handoff(&mut h, &id);
     tmux(&h, &["respawn-pane", "-k", "-t", &pane, "sleep 600"]);
     assert_ne!(
         tmux(&h, &["display-message", "-pt", &pane, "#{pane_pid}"]),
@@ -244,7 +308,14 @@ fn cli_session_attach_refuses_a_tmux_client_with_a_private_active_pane() {
     h.run_cli_ok(&["session", "start", &id]);
     let name = agent_of_empires::tmux::Session::generate_name(&id, title);
     h.tmux_new_detached("caller", "exec /bin/sh");
-    attach_caller_client(&h, "attach-client", "-f active-pane");
+    attach_caller_client(&h, "attach-client", "caller", "-f active-pane");
+    let flags = tmux(
+        &h,
+        &["list-clients", "-t", "=caller", "-F", "#{client_flags}"],
+    );
+    if !flags.split(',').any(|flag| flag == "active-pane") {
+        return;
+    }
     let status = h.home_path().join("attach-exit");
     send_attach_from_caller(&h, &id, &status);
     assert_eq!(wait_for_exit(&status), 1);
@@ -258,33 +329,76 @@ fn cli_session_attach_refuses_a_tmux_client_with_a_private_active_pane() {
 
 #[test]
 #[parallel]
-fn cli_session_attach_refuses_an_ambiguous_linked_caller_pane() {
+fn cli_session_attach_switches_a_grouped_client_and_preserves_hidden_metadata() {
     require_tmux!();
-    let mut h = TuiTestHarness::new_in_tmp("cli_attach_linked_pane");
+    let mut h = TuiTestHarness::new_in_tmp("cli_attach_grouped_pane");
     h.stop_daemon_on_drop();
-    let id = stopped_session(&h, "Attach linked caller");
+    let title = "Attach grouped caller";
+    let id = stopped_session(&h, title);
     h.run_cli_ok(&["session", "start", &id]);
+    let target = session_target(&id, title);
+    let window = format!("{target}:");
+    let admitted = split_decoy(&h, &window);
+    tmux(
+        &h,
+        &[
+            "set-option",
+            "-t",
+            &window,
+            "update-environment",
+            "SSH_AUTH_SOCK AOE_INSTANCE_ID",
+        ],
+    );
     h.tmux_new_detached("caller", "exec /bin/sh");
     tmux(&h, &["new-session", "-d", "-t", "caller", "-s", "linked"]);
+    let client = attach_caller_client(&h, "attach-client", "linked", "");
+    prefer_client(&h, &client);
+
     let status = h.home_path().join("attach-exit");
     send_attach_from_caller(&h, &id, &status);
-    assert_eq!(wait_for_exit(&status), 1);
-    let output = tmux(&h, &["capture-pane", "-pt", "=caller:"]);
-    assert!(
-        output.contains("The caller's pane is not unique to one tmux session"),
-        "{output}"
+    assert_eq!(wait_for_exit(&status), 0);
+    assert_eq!(clients(&h, &target), client);
+    assert_eq!(pane_identity(&h, &window), admitted);
+    assert_eq!(
+        tmux(
+            &h,
+            &["show-environment", "-h", "-t", &target, "AOE_INSTANCE_ID"]
+        ),
+        format!("AOE_INSTANCE_ID={id}")
     );
 }
 
 #[test]
 #[parallel]
-fn cli_session_attach_switches_its_client_to_an_archived_shell_pane() {
+fn cli_session_attach_refuses_a_grouped_pane_with_an_outside_link() {
     require_tmux!();
-    let mut h = TuiTestHarness::new_in_tmp("cli_attach_nested_archived");
+    let mut h = TuiTestHarness::new_in_tmp("cli_attach_linked_pane");
     h.stop_daemon_on_drop();
+    let title = "Attach linked caller";
+    let id = stopped_session(&h, title);
+    h.run_cli_ok(&["session", "start", &id]);
+    h.tmux_new_detached("caller", "exec /bin/sh");
+    h.tmux_new_detached("outside", "exec /bin/sh");
+    tmux(&h, &["new-session", "-d", "-t", "caller", "-s", "linked"]);
+    tmux(&h, &["link-window", "-s", "=caller:", "-t", "=outside:9"]);
+    let client = attach_caller_client(&h, "attach-client", "linked", "");
+    prefer_client(&h, &client);
+
+    let status = h.home_path().join("attach-exit");
+    send_attach_from_caller(&h, &id, &status);
+    assert_eq!(wait_for_exit(&status), 1);
+    let output = tmux(&h, &["capture-pane", "-pt", "=caller:"]);
+    assert!(
+        output.contains("linked outside a tmux session group"),
+        "{output}"
+    );
+    assert_eq!(clients(&h, "=linked"), client);
+    assert!(clients(&h, &session_target(&id, title)).is_empty());
+}
+
+fn archived_shell(h: &mut TuiTestHarness, title: &str) -> String {
     let tool = h.install_path_command("fake-agent").join("fake-agent");
     write_executable(&tool, "#!/bin/sh\nexec sleep 600\n");
-    let title = "Attach archived";
     let id = h.add_session(&[
         h.project_path().to_str().unwrap(),
         "-t",
@@ -295,102 +409,162 @@ fn cli_session_attach_switches_its_client_to_an_archived_shell_pane() {
     ]);
     h.run_cli_ok(&["session", "start", &id]);
     h.run_cli_ok(&["session", "archive", &id, "--no-kill"]);
-    let archived_at = session_by_title(&h.read_sessions(), title)["archived_at"].clone();
-    assert!(archived_at.is_string());
-    let name = agent_of_empires::tmux::Session::generate_name(&id, title);
-    let target = format!("={name}");
-    let window = format!("{target}:");
-    let pane = tmux(&h, &["display-message", "-pt", &window, "#{pane_id}"]);
-    tmux(&h, &["respawn-pane", "-k", "-t", &pane, "exec /bin/sh -i"]);
+    let window = format!("{}:", session_target(&id, title));
+    let pane = tmux(h, &["display-message", "-pt", &window, "#{pane_id}"]);
+    tmux(h, &["respawn-pane", "-k", "-t", &pane, "exec /bin/sh -i"]);
     wait_until(TIMEOUT, POLL, || {
         let foreground = tmux(
-            &h,
+            h,
             &["display-message", "-pt", &pane, "#{pane_current_command}"],
         );
         matches!(foreground.as_str(), "sh" | "dash" | "bash")
             .then_some(())
             .ok_or_else(|| format!("waiting for the shell, saw {foreground}"))
     });
-    let admitted = tmux(
-        &h,
-        &["display-message", "-pt", &window, "#{pane_id}|#{pane_pid}"],
-    );
-    tmux(&h, &["split-window", "-t", &window, "sleep 600"]);
-    assert_ne!(
-        tmux(
-            &h,
-            &["display-message", "-pt", &window, "#{pane_id}|#{pane_pid}"]
-        ),
-        admitted
-    );
+    id
+}
 
+#[test]
+#[parallel]
+fn cli_session_attach_switches_its_client_to_an_archived_shell_pane() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_attach_nested_archived");
+    h.stop_daemon_on_drop();
+    let title = "Attach archived";
+    let id = archived_shell(&mut h, title);
+    let archived_at = session_by_title(&h.read_sessions(), title)["archived_at"].clone();
+    assert!(archived_at.is_string());
+    let target = session_target(&id, title);
+    let window = format!("{target}:");
+    let admitted = split_decoy(&h, &window);
     tmux(
         &h,
         &[
             "set-option",
             "-t",
-            &pane,
+            &window,
             "update-environment",
-            "AOE_INSTANCE_ID",
+            "SSH_AUTH_SOCK",
         ],
     );
     h.tmux_new_detached("caller", "exec /bin/sh");
-    let client = attach_caller_client(&h, "attach-client", "");
-    let other = attach_caller_client(&h, "other-client", "");
-    tmux(&h, &["send-keys", "-t", "=attach-client:", "-l", " "]);
-    wait_until(TIMEOUT, POLL, || {
-        (tmux(&h, &["display-message", "-pt", "=caller:", "#{client_pid}"]) == client)
-            .then_some(())
-            .ok_or_else(|| "waiting for tmux to prefer the client that just sent input".into())
-    });
+    let client = attach_caller_client(&h, "attach-client", "caller", "");
+    let other = attach_caller_client(&h, "other-client", "caller", "");
+    prefer_client(&h, &client);
+
     let status = h.home_path().join("attach-exit");
     send_attach_from_caller(&h, &id, &status);
     assert_eq!(wait_for_exit(&status), 0);
-    assert_eq!(
-        tmux(&h, &["list-clients", "-t", &target, "-F", "#{client_pid}"]),
-        client
-    );
-    assert_eq!(
-        tmux(
-            &h,
-            &["list-clients", "-t", "=caller", "-F", "#{client_pid}"]
-        ),
-        other
-    );
-    assert_eq!(
-        tmux(
-            &h,
-            &["show-environment", "-h", "-t", &target, "AOE_INSTANCE_ID"]
-        ),
-        format!("AOE_INSTANCE_ID={id}")
-    );
-    assert_eq!(
-        tmux(
-            &h,
-            &["display-message", "-pt", &window, "#{pane_id}|#{pane_pid}"]
-        ),
-        admitted
-    );
+    assert_eq!(clients(&h, &target), client);
+    assert_eq!(clients(&h, "=caller"), other);
+    assert_eq!(pane_identity(&h, &window), admitted);
+    if !tmux(
+        &h,
+        &["display-message", "-pt", &window, "#{update-environment}"],
+    )
+    .is_empty()
+    {
+        assert_eq!(
+            tmux(&h, &["show-environment", "-t", &target, "SSH_AUTH_SOCK"]),
+            format!("SSH_AUTH_SOCK={SSH_SOCKET}")
+        );
+    }
     assert_eq!(
         session_by_title(&h.read_sessions(), title)["archived_at"],
         archived_at
     );
 }
 
-struct ReleaseOnDrop<'a>(&'a Path);
-
-impl Drop for ReleaseOnDrop<'_> {
-    fn drop(&mut self) {
-        let _ = fs::write(self.0, "release");
-    }
+#[test]
+#[parallel]
+fn cli_session_attach_keeps_the_pane_when_its_foreground_changes() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_attach_foreground");
+    h.stop_daemon_on_drop();
+    let title = "Attach foreground";
+    let id = archived_shell(&mut h, title);
+    let target = session_target(&id, title);
+    let window = format!("{target}:");
+    let identity = pane_identity(&h, &window);
+    let (handoff, status) = block_handoff(&mut h, &id);
+    tmux(&h, &["send-keys", "-t", &window, "sleep 600", "Enter"]);
+    wait_until(TIMEOUT, POLL, || {
+        let foreground = tmux(
+            &h,
+            &["display-message", "-pt", &window, "#{pane_current_command}"],
+        );
+        (foreground == "sleep").then_some(()).ok_or(foreground)
+    });
+    assert_eq!(pane_identity(&h, &window), identity);
+    drop(handoff);
+    wait_attached(&h, &target);
+    tmux(&h, &["detach-client", "-s", &target]);
+    assert_eq!(wait_for_exit(&status), 0);
 }
 
 #[test]
 #[parallel]
-fn cli_session_attach_preserves_pi_identity_after_detach_and_daemon_restart() {
+fn cli_session_attach_refuses_when_a_modal_pane_obstructs_the_admitted_pane() {
     require_tmux!();
-    let mut h = TuiTestHarness::new_in_tmp("cli_attach_capture");
+    let mut h = TuiTestHarness::new_in_tmp("cli_attach_modal");
     h.stop_daemon_on_drop();
+    let title = "Attach modal";
+    let id = stopped_session(&h, title);
+    h.run_cli_ok(&["session", "start", &id]);
+    let commands = tmux(&h, &["list-commands"]);
+    if !commands.lines().any(|line| {
+        line.starts_with("new-pane ")
+            && line
+                .split_once('[')
+                .and_then(|(_, usage)| usage.split_once(']'))
+                .is_some_and(|(flags, _)| flags.contains('O'))
+    }) {
+        return;
+    }
+    let target = session_target(&id, title);
+    let window = format!("{target}:");
+    let (handoff, status) = block_handoff(&mut h, &id);
+    tmux(&h, &["new-pane", "-O", "-t", &window, "sleep 600"]);
+    assert!(!tmux(
+        &h,
+        &["display-message", "-pt", &window, "#{window_modal_pane}"]
+    )
+    .is_empty());
+    drop(handoff);
+    assert_eq!(wait_for_exit(&status), 1);
+    assert!(clients(&h, &target).is_empty());
+}
+
+fn block_handoff(h: &mut TuiTestHarness, id: &str) -> (ReleaseOnDrop, PathBuf) {
+    let real_tmux = which::which("tmux").unwrap();
+    let entered = h.home_path().join("handoff-entered");
+    let release = h.home_path().join("handoff-release");
+    let shim = h.install_path_command("tmux").join("tmux");
+    write_executable(&shim, &format!(
+        "#!/bin/sh\nif [ \"${{3-}}\" = if-shell ]; then\n  : > {}\n  while [ ! -e {} ]; do sleep .02; done\nfi\nexec {} \"$@\"\n",
+        quote(&entered), quote(&release), quote(&real_tmux),
+    ));
+    let status = h.home_path().join("attach-exit");
+    let handoff = ReleaseOnDrop(release);
+    attach_from_pty(h, id, &status);
+    wait_until(TIMEOUT, POLL, || {
+        entered
+            .is_file()
+            .then_some(())
+            .ok_or_else(|| "not admitted".into())
+    });
+    (handoff, status)
+}
+
+struct ReleaseOnDrop(PathBuf);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, "release");
+    }
+}
+
+fn install_pi_identity_publisher(h: &mut TuiTestHarness) -> (PathBuf, PathBuf) {
     let store = h.home_path().join("pi-sessions");
     fs::create_dir(&store).unwrap();
     let store = fs::canonicalize(store).unwrap();
@@ -418,6 +592,16 @@ done
             quote(&published)
         ),
     );
+    (store, published)
+}
+
+#[test]
+#[parallel]
+fn cli_session_attach_preserves_pi_identity_after_detach_and_daemon_restart() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_attach_capture");
+    h.stop_daemon_on_drop();
+    let (store, published) = install_pi_identity_publisher(&mut h);
     let title = "AttachPi";
     let id = h.add_session(&[
         h.project_path().to_str().unwrap(),
@@ -428,33 +612,12 @@ done
         "--terminal-view",
     ]);
     h.run_cli_ok(&["session", "start", &id]);
-    let name = agent_of_empires::tmux::Session::generate_name(&id, title);
-    let target = format!("={name}");
+    let target = session_target(&id, title);
     let window = format!("{target}:");
-    let original = tmux(
-        &h,
-        &["display-message", "-pt", &window, "#{pane_id}|#{pane_pid}"],
-    );
-    tmux(&h, &["split-window", "-t", &window, "sleep 600"]);
-    assert_ne!(
-        tmux(
-            &h,
-            &["display-message", "-pt", &window, "#{pane_id}|#{pane_pid}"]
-        ),
-        original,
-        "the client must select the admitted pane, not just its session"
-    );
+    let original = split_decoy(&h, &window);
     let exit = h.home_path().join("attach-exit");
     attach_from_pty(&h, &id, &exit);
-    let clients = || tmux(&h, &["list-clients", "-t", &target, "-F", "#{client_pid}"]);
-    wait_until(TIMEOUT, POLL, || {
-        (!clients().is_empty()).then_some(()).ok_or_else(|| {
-            format!(
-                "waiting for native attach: {}",
-                tmux(&h, &["capture-pane", "-pt", "=attach-client:"])
-            )
-        })
-    });
+    wait_attached(&h, &target);
 
     h.run_cli_ok(&["serve", "--stop"]);
     let before_detach = fs::read(h.sessions_path()).unwrap();
@@ -481,11 +644,5 @@ done
         .then_some(())
         .ok_or_else(|| "Daemon has not persisted the original pane's conversation".into())
     });
-    assert_eq!(
-        tmux(
-            &h,
-            &["display-message", "-pt", &window, "#{pane_id}|#{pane_pid}"]
-        ),
-        original
-    );
+    assert_eq!(pane_identity(&h, &window), original);
 }
