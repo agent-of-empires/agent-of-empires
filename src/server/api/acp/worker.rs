@@ -4154,6 +4154,7 @@ mod tests {
                     let body = MoveGroupBody {
                         source: at("default"),
                         target: at("other"),
+                        expected_session_ids: None,
                     };
                     crate::server::api::move_group(State(state), Ok(Json(body))).await
                 }
