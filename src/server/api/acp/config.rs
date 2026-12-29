@@ -97,13 +97,17 @@ async fn persist_selector(
     id: &str,
     selector: PersistedSelector,
     value: &str,
+    stopped: bool,
 ) -> anyhow::Result<()> {
-    persist_with(state, id, |inst| selector.apply(inst, value.to_string())).await
+    let apply = |inst: &mut crate::session::Instance| selector.apply(inst, value.to_string());
+    persist_with(state, id, stopped, apply).await
 }
 
+/// With no worker, the stored row is all that keeps the pick, so `stopped` requires it.
 async fn persist_with(
     state: &Arc<AppState>,
     id: &str,
+    stopped: bool,
     apply: impl Fn(&mut crate::session::Instance),
 ) -> anyhow::Result<()> {
     let _reload = state.session_service.disk_mutation_guard().await;
@@ -116,9 +120,9 @@ async fn persist_with(
     };
     crate::session::Storage::new(&profile, state.file_watch.clone())?.update(
         |instances, _groups| {
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-                apply(inst);
-            }
+            let stored = instances.iter_mut().find(|i| i.id == id).map(&apply);
+            let kept = stored.is_some() || !stopped;
+            anyhow::ensure!(kept, "the Session has no stored row");
             Ok(())
         },
     )?;
@@ -332,7 +336,8 @@ pub async fn acp_set_config_option(
         }
     }
     if let Some(selector) = selector {
-        if let Err(e) = persist_selector(&state, &id, selector, &req.value).await {
+        let saved = persist_selector(&state, &id, selector, &req.value, stopped.is_some());
+        if let Err(e) = saved.await {
             if stopped.is_some() {
                 tracing::error!(
                     target: "http.api.acp",
@@ -372,7 +377,7 @@ pub async fn acp_set_config_option(
     }
     if is_model_config {
         let (config_id, value) = (req.config_id.clone(), req.value.clone());
-        if let Err(e) = persist_with(&state, &id, |inst| {
+        if let Err(e) = persist_with(&state, &id, false, |inst| {
             inst.acp_model_config
                 .insert(config_id.clone(), value.clone());
         })
@@ -469,7 +474,7 @@ mod tests {
                 .mutation_epoch
                 .load(std::sync::atomic::Ordering::SeqCst);
             let metadata = state.canonical_metadata.read().await.clone();
-            persist_selector(&state, &id, selector, value)
+            persist_selector(&state, &id, selector, value, false)
                 .await
                 .unwrap();
             crate::server::reload::reload_state_instances_from_disk(
@@ -719,6 +724,18 @@ mod tests {
         assert_eq!(pick(&state, "model", "pinned").await, StatusCode::NOT_FOUND);
         std::fs::remove_file(record).unwrap();
         assert_eq!(pick(&state, "model", "pinned").await, StatusCode::ACCEPTED);
+
+        // A row that can't be read is passed over, so nothing would keep the pick.
+        let storage = crate::session::Storage::new("default", state.file_watch.clone()).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.clear();
+                Ok(())
+            })
+            .unwrap();
+        let (status, text) = answer(&state, "model", "pinned").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(text.starts_with("Couldn't save your choice."), "{text}");
     }
 
     /// The answer reports a pick that couldn't be shown. No agent failed to start.
