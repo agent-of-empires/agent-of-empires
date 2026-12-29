@@ -486,7 +486,7 @@ With `[acp] rate_limit_auto_resume`, the reconciler resumes the same worker once
 
 ## Crash-loop park
 
-During automatic recovery, a fresh ACP initialize timeout gets one retry after the failed runner has stopped. If the retry also times out, the Daemon reports the startup error.
+During automatic recovery, a fresh ACP initialize timeout gets one retry after the failed runner has stopped, subject to the respawn budget. If the retry also times out, the Daemon reports the startup error.
 
 A worker that exits within ~10s (broken command, missing adapter, failed handshake) logs a `warn` on the `acp.runner` target and counts against a respawn budget: more than 3 spawns in a rolling 60s parks the session, publishes one `AgentStartupError`, and stops auto-respawning. When the last start failed on a sandbox config folder the Daemon can't open (`cause` `{"kind": "sandbox_config_unreadable"}`) or a missing sign-in (`{"kind": "auth_required"}`), that error stays instead, since it names the fix. The supervisor's own crash-loop notice replaces the message and keeps the `auth_required` cause. Recovery is a dashboard retry, `aoe acp restart <session>`, or an `aoe serve` restart.
 

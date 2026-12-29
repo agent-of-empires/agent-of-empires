@@ -383,21 +383,23 @@ pub(super) async fn resume_one(
             }
         }
         Err(SupervisorError::TeardownPending(_)) => return ResumeOutcome::Retry,
-        Err(e @ SupervisorError::Acp(AcpError::InitializeTimedOut(_))) => {
-            let retry = if initialize_retry_owed {
-                report_spawn_failure(&state.session_service, &target, &agent, &e).await;
-                InitializeRetry::Exhausted
-            } else {
-                InitializeRetry::Owed
-            };
-            return ResumeOutcome::InitializeTimedOut {
+        Err(SupervisorError::Acp(AcpError::InitializeTimedOut(_))) if !initialize_retry_owed => {
+            return ResumeOutcome::InitializeRetry {
                 lifecycle_generation: target.lifecycle_generation,
-                retry,
+                retry: InitializeRetry::Owed,
             };
         }
         // The supervisor already parked the session; a startup error would bury it.
-        Err(SupervisorError::Acp(crate::acp::acp_client::AcpError::RateLimited(_))) | Ok(()) => {}
-        Err(e) => report_spawn_failure(&state.session_service, &target, &agent, &e).await,
+        Err(SupervisorError::Acp(AcpError::RateLimited(_))) | Ok(()) => {}
+        Err(e) => {
+            report_spawn_failure(&state.session_service, &target, &agent, &e).await;
+            if initialize_retry_owed {
+                return ResumeOutcome::InitializeRetry {
+                    lifecycle_generation: target.lifecycle_generation,
+                    retry: InitializeRetry::Exhausted,
+                };
+            }
+        }
     }
     ResumeOutcome::SpawnFinished
 }

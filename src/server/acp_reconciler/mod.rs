@@ -153,7 +153,7 @@ const STOP_FENCE_MESSAGE: &str = "Structured view worker was stopped (aoe acp st
 #[derive(Debug, Clone)]
 enum ResumeOutcome {
     Attached,
-    InitializeTimedOut {
+    InitializeRetry {
         lifecycle_generation: u64,
         retry: InitializeRetry,
     },
@@ -474,8 +474,14 @@ pub async fn reconcile_acp_workers(
     let mut tasks = Vec::new();
     for mut target in targets {
         let id = target.id.clone();
+        // An independent wake clears `attempted` and starts a new recovery.
         let mut initialize_retry = match respawn_history.initialize_retries.get(&id).copied() {
-            Some((generation, retry)) if generation == target.lifecycle_generation => Some(retry),
+            Some((generation, retry))
+                if generation == target.lifecycle_generation
+                    && (retry == InitializeRetry::Owed || attempted.contains(&id)) =>
+            {
+                Some(retry)
+            }
             Some(_) => {
                 respawn_history.initialize_retries.remove(&id);
                 attempted.remove(&id);
@@ -484,7 +490,7 @@ pub async fn reconcile_acp_workers(
             None => None,
         };
         let worker_state = supervisor.worker_state(&id).await;
-        if attempted.contains(&id) || initialize_retry == Some(InitializeRetry::Exhausted) {
+        if attempted.contains(&id) {
             // A queued prompt normally re-arms a failed launch (#5200).
             let retry_for_queue = initialize_retry != Some(InitializeRetry::Exhausted)
                 && pending_not_stopped.contains(&id)
@@ -677,7 +683,7 @@ pub async fn reconcile_acp_workers(
         match result {
             Ok((
                 id,
-                ResumeOutcome::InitializeTimedOut {
+                ResumeOutcome::InitializeRetry {
                     lifecycle_generation,
                     retry,
                 },
@@ -1109,38 +1115,58 @@ mod tests {
         use crate::acp::supervisor::Launcher;
         use crate::server::test_support as fixtures;
 
-        let home = crate::session::test_support::isolate_app_dir();
-        let row = workerless_restart_row(home.path(), crate::session::Status::Idle);
-        let id = row.id.clone();
-        let launches = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&launches);
-        let success = fixtures::succeeding_launcher();
-        let launcher: Launcher = Arc::new(move |config, id| {
-            if counted.fetch_add(1, Ordering::Relaxed) == 0 {
-                Box::pin(async { Err(AcpError::InitializeTimedOut("initialize timed out".into())) })
-            } else {
-                success(config, id)
+        for failure in [
+            None,
+            Some(AcpError::InitializeTimedOut("initialize timed out".into())),
+            Some(AcpError::Transport("transport closed".into())),
+        ] {
+            let home = crate::session::test_support::isolate_app_dir();
+            let fails = failure.is_some();
+            let mut row = workerless_restart_row(home.path(), crate::session::Status::Idle);
+            if fails {
+                row.queued_prompts.push(test_fixtures::queued_prompt());
             }
-        });
-        let state = fixtures::build_test_app_state_with_launcher(vec![row], launcher);
-        fixtures::seed_native_rows_for_test(&state).await;
+            let id = row.id.clone();
+            let launches = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&launches);
+            let success = fixtures::succeeding_launcher();
+            let failure = std::sync::Mutex::new(failure);
+            let launcher: Launcher = Arc::new(move |config, id| {
+                let error = if counted.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Some(AcpError::InitializeTimedOut("initialize timed out".into()))
+                } else {
+                    failure.lock().unwrap().take()
+                };
+                match error {
+                    Some(error) => Box::pin(async move { Err(error) }),
+                    None => success(config, id),
+                }
+            });
+            let state = fixtures::build_test_app_state_with_launcher(vec![row], launcher);
+            fixtures::seed_native_rows_for_test(&state).await;
 
-        let mut tick = Tick::default();
-        tick.run(&state).await;
-        assert_eq!(launches.load(Ordering::Relaxed), 1);
-        assert_eq!(startup_errors(&state, &id), 0);
+            let mut tick = Tick::default();
+            tick.run(&state).await;
+            assert_eq!(launches.load(Ordering::Relaxed), 1);
+            assert_eq!(startup_errors(&state, &id), 0);
 
-        let lease = state.acp_supervisor.test_hold_stopping(&id).unwrap();
-        tick.run(&state).await;
-        assert_eq!(launches.load(Ordering::Relaxed), 1);
+            let lease = state.acp_supervisor.test_hold_stopping(&id).unwrap();
+            tick.run(&state).await;
+            assert_eq!(launches.load(Ordering::Relaxed), 1);
 
-        state.acp_supervisor.test_settle_stopping(&lease);
-        tick.run(&state).await;
-        assert_eq!(launches.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            state.acp_supervisor.worker_state(&id).await,
-            AcpWorkerState::Running
-        );
+            state.acp_supervisor.test_settle_stopping(&lease);
+            tick.run(&state).await;
+            if fails {
+                tick.run(&state).await;
+                assert_eq!(startup_errors(&state, &id), 1);
+            } else {
+                assert_eq!(
+                    state.acp_supervisor.worker_state(&id).await,
+                    AcpWorkerState::Running
+                );
+            }
+            assert_eq!(launches.load(Ordering::Relaxed), 2);
+        }
     }
 
     async fn restart_response(
