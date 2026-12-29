@@ -11,7 +11,7 @@ use super::{
     lock_recover, BroadcastSink, RestartRequestGuard, Supervisor, SupervisorError, WorkerHandle,
     WorkerKind,
 };
-use crate::acp::acp_client::{AcpClient, DeleteSessionOutcome};
+use crate::acp::acp_client::{AcpClient, AcpError, DeleteSessionOutcome};
 use crate::acp::establishment::{AcpEstablishment, EstablishmentTarget};
 use crate::acp::mcp_stamp::{McpStamp, ReloadHold};
 use crate::acp::runner_lifecycle::{

@@ -50,7 +50,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Taken before slow work, so a notice about it is refused once the session is purged.
     pub fn notice_fence(&self, session_id: &str) -> NoticeFence {
-        NoticeFence(super::session_seq(&self.next_seqs, session_id))
+        NoticeFence(super::sequence_slot(&self.next_seqs, session_id))
     }
 
     /// False when the notice could not be stored.
