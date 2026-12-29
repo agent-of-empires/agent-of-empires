@@ -74,9 +74,10 @@ impl PathLaunch {
         })
     }
 
-    pub fn same_binary(&self, other: &Self) -> bool {
-        let real = |launch: &Self| std::fs::canonicalize(launch.path.as_ref()?).ok();
-        real(self).is_some_and(|path| Some(path) == real(other))
+    /// Compares paths as found, not the files they link to: a launch puts the entry's own
+    /// directory first on `PATH`, so two links to one wrapper can find different helpers.
+    pub fn same_path(&self, other: &Self) -> bool {
+        self.path.is_some() && self.path == other.path
     }
 }
 

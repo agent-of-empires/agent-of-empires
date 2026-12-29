@@ -461,7 +461,7 @@ fn probe_matches_launch(row: &ResolvedAcpAgent, daemon: Option<&PathLaunches>) -
         None => !here.env_beyond_probe,
         Some(launches) => launches
             .get(&row.id)
-            .is_some_and(|there| !there.env_beyond_probe && here.same_binary(there)),
+            .is_some_and(|there| !there.env_beyond_probe && here.same_path(there)),
     }
 }
 
@@ -1981,10 +1981,13 @@ mod tests {
         let row = reg.resolved("opencode").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let bins = ["old", "new"].map(|name| dir.path().join(name));
+        let wrapper = dir.path().join("wrapper");
+        crate::session::test_support::write_script(&wrapper, "exec opencode-helper");
         for (bin, version) in bins.iter().zip(["1.15.0", "99.0.0"]) {
             std::fs::create_dir(bin).unwrap();
-            let tool = bin.join("opencode");
-            crate::session::test_support::write_script(&tool, &format!("echo {version}"));
+            std::os::unix::fs::symlink(&wrapper, bin.join("opencode")).unwrap();
+            let helper = bin.join("opencode-helper");
+            crate::session::test_support::write_script(&helper, &format!("echo {version}"));
         }
         let allowlist = crate::acp::install_hints::env_allowlist_for("opencode");
         let as_daemon = |bin: &std::path::Path, key: Option<&'static str>| {
@@ -2008,7 +2011,7 @@ mod tests {
         for (label, daemon, definitive) in [
             ("no daemon", None, true),
             ("same copy", Some(&same), true),
-            ("another PATH", Some(&other), false),
+            ("same wrapper, another helper", Some(&other), false),
             ("daemon's variable", Some(&exported), false),
             ("no answer", Some(&silent), false),
         ] {
