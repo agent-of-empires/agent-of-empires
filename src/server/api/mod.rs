@@ -62,6 +62,8 @@ pub use groups::{collapse_group, create_group, delete_group, hide_group, move_gr
 pub use home_terminal::{close_home_terminal, list_home_terminals, open_home_terminal};
 pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
+#[cfg(test)]
+pub(crate) use mcp::run_write;
 pub use mcp::{
     create_mcp_server, delete_mcp_server, drop_mcp_server, edit_mcp_server, get_mcp_servers,
     get_mcp_toggles, keep_mcp_server, put_mcp_toggle, resolve_mcp_conflict,
