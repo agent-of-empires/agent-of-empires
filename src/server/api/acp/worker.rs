@@ -646,6 +646,17 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         Ok(stored) => stored,
         Err(response) => return response,
     };
+    let preflight_explicit = req
+        .agent
+        .clone()
+        .or_else(|| preflight_instance.agent_name.clone());
+    let preflight_agent =
+        pick_agent(&state, &preflight_instance, preflight_explicit.as_deref()).await;
+    if let Err(response) =
+        validate_restart_agent(&state, &preflight_instance, &preflight_agent).await
+    {
+        return response;
+    }
     if req.recovery.is_none() {
         use crate::acp::establishment::EstablishmentRefusal;
 
@@ -679,17 +690,6 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
                 &crate::session::LifecycleReservationError::Superseded.into(),
             );
         }
-    }
-    let preflight_explicit = req
-        .agent
-        .clone()
-        .or_else(|| preflight_instance.agent_name.clone());
-    let preflight_agent =
-        pick_agent(&state, &preflight_instance, preflight_explicit.as_deref()).await;
-    if let Err(response) =
-        validate_restart_agent(&state, &preflight_instance, &preflight_agent).await
-    {
-        return response;
     }
     let mut checked_recovery = if let Some(recovery) = req.recovery.as_ref() {
         match current_is_noop(&state, &preflight_instance, Some(recovery)).await {
