@@ -85,6 +85,7 @@ enum ErrorDetails {
     Default,
     SetBase,
     GuardedTerminalRestart,
+    TerminalAttach,
 }
 
 /// Failure from constructing or calling a [`DaemonClient`].
@@ -684,6 +685,26 @@ impl DaemonClient {
             transport::path_segment(session_id)?
         );
         self.request_mutation(self.http.post(url), epoch).await
+    }
+
+    pub async fn terminal_attach_target(
+        &self,
+        query: &TerminalAttachQuery,
+        epoch: &str,
+    ) -> Result<TerminalAttachTarget, DaemonClientError> {
+        let url = format!("{}/terminal-attach", self.sessions_url);
+        let response = self
+            .request_response_with_peer(
+                self.http
+                    .get(url)
+                    .query(query)
+                    .header(RUNTIME_EPOCH_HEADER, epoch),
+                None,
+                ErrorDetails::TerminalAttach,
+            )
+            .await?;
+        validate_receipt_epoch(response.headers(), epoch)?;
+        decode_json(response).await
     }
 
     /// Prepare the agent pane; apply the receipt snapshot before using its target.
@@ -1659,6 +1680,28 @@ impl DaemonClient {
         let status = response.status();
         if !status.is_success() {
             let code = ApiErrorCode::from_headers(status, response.headers(), false);
+            if details == ErrorDetails::TerminalAttach {
+                let (body, truncated) = if self.is_unix()
+                    && !self.authenticated()
+                    && matches!(
+                        code,
+                        Some(
+                            ApiErrorCode::SessionNotRunning
+                                | ApiErrorCode::SurfaceUnavailable
+                                | ApiErrorCode::LaunchIndeterminate
+                        )
+                    ) {
+                    self.read_error_body(&mut response).await?
+                } else {
+                    (String::new(), false)
+                };
+                return Err(DaemonClientError::Status {
+                    status,
+                    code,
+                    body,
+                    truncated,
+                });
+            }
             if matches!(
                 code,
                 Some(

@@ -1190,13 +1190,21 @@ pub fn acquire_recovery_identity_lock() -> Result<StorageFlock> {
 /// rekeying finishes. Keeping it separate from lifecycle locks limits its
 /// scope to title writers while still covering cross-profile moves.
 pub fn acquire_session_title_lock(instance_id: &str) -> Result<StorageFlock> {
+    let name = session_title_lock_name(instance_id)?;
+    acquire_storage_flock(&get_app_dir()?, &name)
+}
+
+pub fn try_acquire_session_title_lock(instance_id: &str) -> Result<Option<StorageFlock>> {
+    let name = session_title_lock_name(instance_id)?;
+    try_acquire_storage_flock(&get_app_dir()?, &name)
+}
+
+fn session_title_lock_name(instance_id: &str) -> Result<String> {
     super::validate_instance_id(instance_id)
         .context("refusing session title lock for invalid instance id")?;
-    acquire_storage_flock(
-        &get_app_dir()?,
-        &format!("{SESSION_TITLE_LOCK_PREFIX}{instance_id}.lock"),
-    )
+    Ok(format!("{SESSION_TITLE_LOCK_PREFIX}{instance_id}.lock"))
 }
+
 pub struct TerminalHandoffDriver {
     session_id: String,
     _flock: StorageFlock,
@@ -2694,6 +2702,23 @@ impl Storage {
         self.load_complete_with_groups_inner(None)
     }
 
+    pub fn try_load_complete_with_groups(&self) -> Result<Option<(Vec<Instance>, Vec<Group>)>> {
+        let files = self
+            .files
+            .as_deref()
+            .context("profile store is not bound")?;
+        let (file, _) = files
+            .directory
+            .open_lock(std::ffi::OsStr::new(STORAGE_LOCK_FILENAME))?;
+        match FileExt::try_lock_shared(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let _flock = StorageFlock { file };
+        self.read_complete_bundle(files, None).map(Some)
+    }
+
     pub fn load_complete_with_groups_cached(
         &self,
         cache: &mut SessionsFileCache,
@@ -2717,6 +2742,14 @@ impl Storage {
             .directory
             .open_lock(std::ffi::OsStr::new(STORAGE_LOCK_FILENAME))?;
         let _flock = acquire_open_storage_shared_flock(file, &path)?;
+        self.read_complete_bundle(files, cache)
+    }
+
+    fn read_complete_bundle(
+        &self,
+        files: &ProfileFiles,
+        cache: Option<&mut SessionsFileCache>,
+    ) -> Result<(Vec<Instance>, Vec<Group>)> {
         let instances = match cache {
             Some(cache) => self.load_cached_instances(files, ReadPolicy::Complete(files), cache)?,
             None => self.load_instances(ReadPolicy::Complete(files))?,

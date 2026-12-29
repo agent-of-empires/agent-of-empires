@@ -84,6 +84,17 @@ describe("UrlElicitationCard", () => {
     expect(screen.queryByText(/blocked the popup/)).toBeNull();
   });
 
+  it("leaves an address of this server to the user in the phone app, which may ask first whether to leave the page", async () => {
+    uaSpy.mockReturnValue("Mozilla/5.0 (iPhone) Mobile/15E148 AoEApp/1");
+    const onResolve = renderCard(`${window.location.origin}/session/1`);
+    fireEvent.click(button("Open link"));
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(onResolve).not.toHaveBeenCalled();
+    expect((screen.getByRole("link") as HTMLAnchorElement).href).toBe(`${window.location.origin}/session/1`);
+    fireEvent.click(button("I opened the link"));
+    await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
+  });
+
   it("keeps Open disabled and inert until the first session snapshot, but not Decline", () => {
     const onResolve = renderCard(URL_, undefined, true);
     const openButton = button("Open link") as HTMLButtonElement;

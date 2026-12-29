@@ -23,10 +23,11 @@ function SidebarSkeleton() {
 }
 
 /** Main content placeholder: a heading block over a few ragged lines. Fills the
- *  main pane while the session list (or a session's view) loads. */
+ *  main pane while the session list (or a session's view) loads. A start draws it
+ *  anew at several steps, so it has no fade, which would blink each time. */
 export function MainPaneSkeleton() {
   return (
-    <div className="flex h-full flex-1 flex-col gap-3 p-4 animate-fade-in">
+    <div className="flex h-full flex-1 flex-col gap-3 p-4">
       <div className={`${BLOCK} h-7 w-40`} />
       <div className="flex flex-col gap-2">
         {ROW_WIDTHS.slice(0, 5).map((w) => (
