@@ -116,7 +116,7 @@ pub fn transcript_name(layout: TranscriptLayout, session_id: &str) -> Result<Str
 }
 
 /// A directory as it was: a retargeted link, a swapped mount or a new folder differs.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DirId {
     path: PathBuf,
     dev: u64,
@@ -142,20 +142,28 @@ impl DirId {
 }
 
 /// The directories a store's declared `transcript` layout led to for one conversation.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// The default is a look that could not tell, which proves nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TranscriptDirs {
     /// The layout's `<dir>`.
     root: DirId,
     /// Every `{cwd}` folder that held the conversation, by name. Empty when not all of them
     /// could be seen, which proves nothing.
     folders: Vec<(String, DirId)>,
+    /// This look found the conversation, whether or not it could see every folder.
+    #[serde(default)]
+    held: bool,
 }
 
 impl TranscriptDirs {
+    pub fn saw_it(&self) -> bool {
+        self.held
+    }
+
     /// Adds the folders `previous` saw under the same root. A replaced folder keeps its
     /// first identity, and an incomplete view stays incomplete.
     pub fn including(mut self, previous: &Self) -> Self {
-        if previous.root != self.root {
+        if previous.root != self.root && previous.root != DirId::default() {
             return self;
         }
         if previous.folders.is_empty() || self.folders.is_empty() {
@@ -176,7 +184,8 @@ impl TranscriptDirs {
     }
 }
 
-/// Where `store` holds `session_id`; `None` unless its file is there.
+/// Where `store` holds `session_id`. `None` when it is certainly not there; a look that
+/// can't tell records nothing to prove from.
 pub fn transcript_dirs(
     layout: TranscriptLayout,
     store: &Path,
@@ -184,15 +193,24 @@ pub fn transcript_dirs(
 ) -> Option<TranscriptDirs> {
     let leaf = transcript_name(layout, session_id).ok()?;
     let root = store.join(layout.directory);
-    let root_id = DirId::of(&root)?;
-    let linked = own(&root)?;
+    // Not created yet. A dangling link may point to an unmounted disk.
+    if std::fs::metadata(&root).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        && !root.is_symlink()
+    {
+        return None;
+    }
+    let Some((root_id, linked)) = DirId::of(&root).zip(own(&root)) else {
+        return Some(TranscriptDirs::default());
+    };
+    // Never stable: the conversation may be in a folder this view missed.
+    let unseen = |root| TranscriptDirs {
+        root,
+        folders: Vec::new(),
+        held: false,
+    };
     match (0..STABLE_SCAN_ATTEMPTS).find_map(|_| search(&root, &leaf)) {
-        // Never stable: the conversation may be in a folder this view missed.
-        None => Some(TranscriptDirs {
-            root: root_id,
-            folders: Vec::new(),
-        }),
-        Some(found) if found.holders.is_empty() => None,
+        None => Some(unseen(root_id)),
+        Some(found) if found.holders.is_empty() => (!found.complete).then(|| unseen(root_id)),
         Some(found) => Some(record(&root, root_id, linked, found)),
     }
 }
@@ -214,6 +232,7 @@ fn record(root: &Path, root_id: DirId, linked: Own, found: Search) -> Transcript
             .filter(|_| found.complete && same_root)
             .unwrap_or_default(),
         root: root_id,
+        held: true,
     }
 }
 
@@ -227,7 +246,10 @@ fn holds(entry: &Path, leaf: &str) -> Option<bool> {
         Err(error) if error.kind() == NotFound => {
             (entry.exists() && !file.is_symlink()).then_some(false)
         }
-        Err(error) => (error.kind() == NotADirectory).then_some(false),
+        // A stray file holds nothing; a link that leads through one may be an unmounted disk.
+        Err(error) => (error.kind() == NotADirectory
+            && std::fs::metadata(entry).is_ok_and(|found| !found.is_dir()))
+        .then_some(false),
     }
 }
 
@@ -665,6 +687,16 @@ mod tests {
         std::fs::write(at("one/a-stray-file"), "").unwrap();
         assert!(gone());
 
+        // A link through a file answers ENOTDIR, which is no more telling than a dangling one.
+        for from in ["one/through".to_owned(), format!("one/launch/{id}.jsonl")] {
+            link("one/a-stray-file/x", &from);
+            assert!(!gone(), "{from}");
+            let partial = transcript_dirs(layout, &store, id).expect("an ambiguous look");
+            assert!(!partial.saw_it());
+            std::fs::remove_file(at(&from)).unwrap();
+        }
+        assert!(gone());
+
         link("unmounted", "one/dangling");
         assert!(!gone(), "a dangling folder could hold it");
         std::fs::remove_file(at("one/dangling")).unwrap();
@@ -734,6 +766,7 @@ mod tests {
         std::fs::remove_file(at("two/dangling")).unwrap();
         std::fs::remove_file(&copies[0]).unwrap();
         assert!(!gone(&partial));
+        assert!(partial.saw_it(), "incomplete, but it is there");
         for merged in [
             seen.clone().including(&partial),
             partial.clone().including(&seen),

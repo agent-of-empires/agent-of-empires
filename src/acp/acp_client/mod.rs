@@ -810,9 +810,14 @@ impl AcpClient {
                         } else {
                             launched_store.conversation.clone()
                         };
+                        let root = store
+                            .as_deref()
+                            .zip(transcript_layout(&config.store_agent))
+                            .map(|(store, layout)| store.join(layout.directory));
                         Box::new(ForkCheck {
                             parent,
                             store,
+                            root,
                             sandboxed,
                         })
                     }),
@@ -1178,15 +1183,22 @@ impl AcpClient {
 
     /// What this worker makes the conversation `acp_session_id` with.
     pub(crate) fn origin_of(&self, acp_session_id: &str) -> crate::session::AcpOrigin {
+        let layout = self.store_agent.as_deref().and_then(transcript_layout);
+        let stored = self.conversation_store.as_deref().zip(layout);
         crate::session::AcpOrigin {
             session_id: acp_session_id.to_owned(),
             adapter: self.adapter_name.get().cloned(),
             store: self.conversation_store.clone(),
             other_stores: Vec::new(),
-            transcripts: self
-                .conversation_store
-                .as_deref()
-                .zip(self.store_agent.as_deref().and_then(transcript_layout))
+            transcript_root: stored.and_then(|(store, layout)| {
+                let root = store.join(layout.directory);
+                // A dangling link does not say where it will lead.
+                if root.is_symlink() && !root.exists() {
+                    return None;
+                }
+                crate::session::capture::canonicalize_allowing_missing_leaf(&root)
+            }),
+            transcripts: stored
                 .and_then(|(store, layout)| transcript_dirs(layout, store, acp_session_id))
                 .map(Box::new),
         }

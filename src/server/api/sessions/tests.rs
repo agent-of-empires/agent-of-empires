@@ -5077,6 +5077,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
         session_id: acp_id.into(),
         adapter: Some("adapter".into()),
         store: Some("/store".into()),
+        transcript_root: None,
         other_stores: Vec::new(),
         transcripts: None,
     });
@@ -6037,6 +6038,7 @@ fn a_fork_takes_the_origin_that_duplicate_rows_agree_on() {
             session_id: "parent-uuid".into(),
             adapter: None,
             store: Some(store.into()),
+            transcript_root: None,
             other_stores: Vec::new(),
             transcripts: None,
         });
@@ -15149,6 +15151,7 @@ async fn a_failed_failover_swap_leaves_the_row_on_its_account() {
         session_id: "acp".into(),
         adapter: None,
         store: Some("/a".into()),
+        transcript_root: None,
         other_stores: Vec::new(),
         transcripts: None,
     });

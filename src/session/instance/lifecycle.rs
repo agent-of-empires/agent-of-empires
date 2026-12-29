@@ -1038,6 +1038,7 @@ mod tests {
             session_id: "sid".into(),
             adapter: None,
             store: None,
+            transcript_root: None,
             other_stores: Vec::new(),
             transcripts: None,
         });

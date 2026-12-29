@@ -964,6 +964,7 @@ done
                 session_id: "parent".into(),
                 adapter: Some("adapter".into()),
                 store: Some(store),
+                transcript_root: None,
                 other_stores: Vec::new(),
                 transcripts: None,
             };
@@ -992,7 +993,14 @@ done
                 assert!(message.contains("/other"), "{message}");
             } else {
                 assert_eq!(outcome.as_deref(), Ok("forked"));
-                assert_eq!(client.origin_of("parent"), origin);
+                let transcript_root = used.canonicalize().ok().map(|used| used.join("projects"));
+                assert_eq!(
+                    client.origin_of("parent"),
+                    crate::session::AcpOrigin {
+                        transcript_root,
+                        ..origin
+                    }
+                );
                 assert!(client
                     .keep_conversation
                     .load(std::sync::atomic::Ordering::Relaxed));
@@ -1046,6 +1054,7 @@ done
                 session_id: stored.into(),
                 adapter: None,
                 store: Some(used.clone()),
+                transcript_root: None,
                 other_stores: Vec::new(),
                 transcripts: seen.clone().filter(|_| case != "unrecorded").map(Box::new),
             });

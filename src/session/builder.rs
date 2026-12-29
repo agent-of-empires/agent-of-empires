@@ -2896,6 +2896,7 @@ mod tests {
             session_id: "parent-acp-id".into(),
             adapter: Some("adapter".into()),
             store: Some("/store".into()),
+            transcript_root: None,
             other_stores: Vec::new(),
             transcripts: None,
         };

@@ -308,7 +308,7 @@ pub(crate) fn instance() -> Value {
     });
     row["acp_fork_child"] = json!("child");
     row["fork_source_store"] = json!("/store");
-    row["acp_origin"] = json!({"session_id": "parent", "adapter": "adapter", "store": "/store", "other_stores": ["/store"], "transcripts": {"root": {"path": "/store", "dev": 1, "ino": 2}, "folders": [["project", {"path": "/store", "dev": 1, "ino": 3}]]}});
+    row["acp_origin"] = json!({"session_id": "parent", "adapter": "adapter", "store": "/store", "transcript_root": "/store", "other_stores": [{"store": "/store", "transcript_root": "/store"}], "transcripts": {"root": {"path": "/store", "dev": 1, "ino": 2}, "folders": [["project", {"path": "/store", "dev": 1, "ino": 3}]], "held": true}});
     for part in [rest, rest2] {
         row.as_object_mut()
             .unwrap()

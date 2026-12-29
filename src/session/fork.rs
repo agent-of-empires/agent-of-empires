@@ -47,12 +47,23 @@ pub struct AcpOrigin {
     /// The canonical native store of the launch environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<PathBuf>,
+    /// Where the declared transcript directory of `store` led, so a retargeted link shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_root: Option<PathBuf>,
     /// On a pending fork, the other folders that rows agreeing with `store` recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub other_stores: Vec<PathBuf>,
+    pub other_stores: Vec<RecordedStore>,
     /// Where `store` held this conversation's file, to tell a deleted one from a moved one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcripts: Option<Box<TranscriptDirs>>,
+}
+
+/// A store and its `transcript_root`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecordedStore {
+    pub store: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_root: Option<PathBuf>,
 }
 
 impl AcpOrigin {
@@ -61,6 +72,10 @@ impl AcpOrigin {
         if let Some(previous) = previous.filter(|p| p.session_id == self.session_id) {
             self.adapter = self.adapter.or_else(|| previous.adapter.clone());
             self.store = self.store.or_else(|| previous.store.clone());
+            // Only a worker that saw the conversation may move the saved root.
+            if !self.transcripts.as_ref().is_some_and(|seen| seen.saw_it()) {
+                self.transcript_root.clone_from(&previous.transcript_root);
+            }
             if self.store == previous.store {
                 self.transcripts = match (self.transcripts, &previous.transcripts) {
                     (Some(seen), Some(before)) => Some(Box::new(seen.including(before))),
@@ -76,7 +91,14 @@ impl AcpOrigin {
         self.session_id == other.session_id
             && self.adapter == other.adapter
             && match (&self.store, &other.store) {
-                (Some(a), Some(b)) => same_store(a, b),
+                (Some(a), Some(b)) => {
+                    let roots = [&self.transcript_root, &other.transcript_root]
+                        .map(|root| root.as_deref().filter(|root| root.exists()));
+                    match roots {
+                        [Some(a), Some(b)] => a == b,
+                        _ => same_store(a, b),
+                    }
+                }
                 (a, b) => a == b,
             }
     }
@@ -84,10 +106,12 @@ impl AcpOrigin {
     /// Why a worker on `adapter` and `store` cannot fork this conversation, for the user. What
     /// was not recorded is not compared; what this worker cannot show counts as different.
     /// A `sandboxed` fork's `store` is the one its copy was taken from, fixed when it was made.
+    /// `root` is that store's declared transcript directory.
     pub fn refusal(
         &self,
         adapter: Option<&str>,
         store: Option<&Path>,
+        root: Option<&Path>,
         sandboxed: bool,
     ) -> Option<String> {
         if let Some(recorded) = self
@@ -105,10 +129,20 @@ impl AcpOrigin {
                  Structured view command back to the original one, then start this session again."
             ));
         }
-        let recorded = self.store.as_deref()?;
-        let folders =
-            || std::iter::once(recorded).chain(self.other_stores.iter().map(PathBuf::as_path));
-        (!may_hold_conversation(folders, store)).then(|| {
+        let mut recorded = self.store.as_deref()?;
+        let others = self
+            .other_stores
+            .iter()
+            .map(|other| (other.store.as_path(), other.transcript_root.as_deref()));
+        let folders = std::iter::once((recorded, self.transcript_root.as_deref())).chain(others);
+        (!may_hold_conversation(folders, store, root)).then(|| {
+            // One path for both: name the transcript directories, which differ.
+            let mut store = store;
+            if let Some((saved, root)) = self.transcript_root.as_deref().zip(root) {
+                if store == Some(recorded) {
+                    (recorded, store) = (saved, Some(root));
+                }
+            }
             let used = store.map_or_else(
                 || "its folder is unknown".to_owned(),
                 |store| match sandboxed {
@@ -133,18 +167,27 @@ impl AcpOrigin {
     }
 }
 
-/// Whether a launch on `store` can reach a conversation recorded in any of `folders`. When all of
-/// them are gone it was moved, so the adapter decides.
-fn may_hold_conversation<'a, I: Iterator<Item = &'a Path>>(
-    folders: impl Fn() -> I,
+/// Whether a launch on `store` can reach a conversation recorded in any of `folders`, given as
+/// store and transcript root. A saved root decides while it exists. When every folder is gone
+/// the conversation was moved, so the adapter decides.
+fn may_hold_conversation<'a>(
+    folders: impl Iterator<Item = (&'a Path, Option<&'a Path>)> + Clone,
     store: Option<&Path>,
+    root: Option<&Path>,
 ) -> bool {
-    store.is_some_and(|store| folders().any(|recorded| same_store(recorded, store)))
-        || folders().all(|recorded| {
-            recorded
-                .canonicalize()
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    let gone = |path: &Path| {
+        path.canonicalize()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    folders.clone().any(|(recorded, saved)| {
+        store.is_some_and(|store| match saved.filter(|saved| !gone(saved)).zip(root) {
+            // `saved` is not resolved again: that path may now be another directory.
+            Some((saved, root)) => root.canonicalize().is_ok_and(|root| root == saved),
+            None => same_store(recorded, store),
         })
+    }) || folders
+        .into_iter()
+        .all(|(recorded, saved)| gone(recorded) && saved.is_none_or(gone))
 }
 
 /// The same folder however spelled, or two that share their `projects` directory.
@@ -839,10 +882,11 @@ mod tests {
                 session_id: "parent".into(),
                 adapter: adapter.map(Into::into),
                 store: recorded.map(dir),
+                transcript_root: None,
                 other_stores: Vec::new(),
                 transcripts: None,
             };
-            let message = origin.refusal(worker.0, worker.1.map(dir).as_deref(), false);
+            let message = origin.refusal(worker.0, worker.1.map(dir).as_deref(), None, false);
             assert_eq!(message.is_some(), refusal.is_some(), "{message:?}");
             assert!(message
                 .unwrap_or_default()
@@ -852,19 +896,56 @@ mod tests {
             session_id: "parent".into(),
             adapter: None,
             store: Some(dir(folder)),
+            transcript_root: None,
             other_stores: Vec::new(),
             transcripts: None,
         };
         // A fork of two agreeing rows keeps both, so one folder's link may change later.
         let both = AcpOrigin {
-            other_stores: vec![dir("shares")],
+            other_stores: vec![RecordedStore {
+                store: dir("shares"),
+                transcript_root: None,
+            }],
             transcripts: None,
             ..record("other")
         };
-        assert_eq!(both.refusal(None, Some(&dir("shares")), false), None);
-        assert!(both.refusal(None, Some(&dir("third")), false).is_some());
+        assert_eq!(both.refusal(None, Some(&dir("shares")), None, false), None);
+        assert!(both
+            .refusal(None, Some(&dir("third")), None, false)
+            .is_some());
         assert!(record("store").agrees_with(&record("shares")));
         assert!(!record("store").agrees_with(&record("other")));
+
+        // A link retargeted since the record is another store, even under the same path.
+        for folder in ["a", "b", "linked", "peer"] {
+            std::fs::create_dir(dir(folder)).unwrap();
+        }
+        let link = |to: &str, from: &str| std::os::unix::fs::symlink(dir(to), dir(from)).unwrap();
+        link("a", "linked/projects");
+        link("a", "peer/projects");
+        let saved = AcpOrigin {
+            transcript_root: dir("a").canonicalize().ok(),
+            ..record("linked")
+        };
+        let admitted = |folder: &str| {
+            let (store, root) = (dir(folder), dir(folder).join("projects"));
+            saved
+                .refusal(None, Some(&store), Some(&root), false)
+                .is_none()
+        };
+        assert!(admitted("linked") && admitted("peer"));
+        std::fs::remove_file(dir("linked/projects")).unwrap();
+        link("b", "linked/projects");
+        assert!(!admitted("linked") && admitted("peer"));
+        // A later report that did not see the conversation keeps the saved root.
+        let unseen = AcpOrigin {
+            transcript_root: dir("b").canonicalize().ok(),
+            ..record("linked")
+        };
+        assert_eq!(
+            unseen.keeping(Some(&saved)).transcript_root,
+            saved.transcript_root
+        );
     }
 
     fn bound(provenance: ConversationProvenance) -> ConversationBinding {
@@ -1304,6 +1385,7 @@ mod tests {
             session_id: "a".into(),
             adapter: Some("adapter".into()),
             store: Some("/store".into()),
+            transcript_root: None,
             other_stores: Vec::new(),
             transcripts: None,
         };

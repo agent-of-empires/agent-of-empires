@@ -203,10 +203,12 @@ fn refuse_foreign_fork(
     adapter: Option<&str>,
     label: &str,
 ) -> Result<(), agent_client_protocol::Error> {
-    let Some(message) = check
-        .parent
-        .refusal(adapter, check.store.as_deref(), check.sandboxed)
-    else {
+    let Some(message) = check.parent.refusal(
+        adapter,
+        check.store.as_deref(),
+        check.root.as_deref(),
+        check.sandboxed,
+    ) else {
         return Ok(());
     };
     warn!(

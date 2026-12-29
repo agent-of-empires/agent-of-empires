@@ -105,9 +105,18 @@ fn merged_origin(
         .iter()
         .filter_map(|row| row.acp_origin_of(parent_id));
     let mut merged = origins.next()?.clone();
-    for store in origins.filter_map(|origin| origin.store.as_ref()) {
-        if merged.store.as_ref() != Some(store) && !merged.other_stores.contains(store) {
-            merged.other_stores.push(store.clone());
+    for origin in origins {
+        let Some(store) = origin.store.clone() else {
+            continue;
+        };
+        let other = crate::session::RecordedStore {
+            store,
+            transcript_root: origin.transcript_root.clone(),
+        };
+        let first = merged.store.as_ref() == Some(&other.store)
+            && merged.transcript_root == other.transcript_root;
+        if !first && !merged.other_stores.contains(&other) {
+            merged.other_stores.push(other);
         }
     }
     Some(merged)

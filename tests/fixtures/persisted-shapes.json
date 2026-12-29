@@ -445,10 +445,14 @@
       "acp_origin": {
         "adapter": "string",
         "other_stores": [
-          "string"
+          {
+            "store": "string",
+            "transcript_root": "string"
+          }
         ],
         "session_id": "string",
         "store": "string",
+        "transcript_root": "string",
         "transcripts": {
           "folders": [
             [
@@ -460,6 +464,7 @@
               }
             ]
           ],
+          "held": "boolean",
           "root": {
             "dev": "number",
             "ino": "number",

@@ -1207,9 +1207,9 @@ accepted and fails when the agent starts if the host does not have that
 conversation.
 
 A Structured view fork also fails when the agent starts if its adapter differs
-from the one the source session last ran with, or its folder neither is nor
-shares the `projects` directory of that session's folder while that folder still
-exists; it stays pending, so starting it again after the setup is put back forks
+from the one the source session last ran with, or its folder's transcript
+directory (`projects` for Claude) does not lead where that session's led when
+recorded, while that directory still exists; it stays pending, so starting it again after the setup is put back forks
 the conversation. A source with no such record is not checked. For a sandboxed
 fork, the folder compared is the source sandbox's folder that the conversation is
 copied from, fixed when the fork is made, so a refused one is deleted and forked

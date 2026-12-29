@@ -183,5 +183,7 @@ pub(super) struct ForkCheck {
     /// The store the parent conversation is read from: this launch's, or the one a sandboxed
     /// fork was copied from.
     pub(super) store: Option<std::path::PathBuf>,
+    /// The declared transcript directory of `store`.
+    pub(super) root: Option<std::path::PathBuf>,
     pub(super) sandboxed: bool,
 }
