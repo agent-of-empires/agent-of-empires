@@ -676,6 +676,7 @@ impl SubscriptionStore {
                     && existing.login == sub.login
                     && existing.p256dh == sub.p256dh
                     && existing.auth == sub.auth
+                    && existing.silent == sub.silent
                     && !existing.registration.is_empty()
                 {
                     // Sends queued for the unchanged row stay valid.
@@ -2418,7 +2419,7 @@ pub async fn get_vapid_public_key(
 /// POST /api/push/subscribe
 /// Stores a browser subscription, binding it to the requesting token's
 /// hash. Idempotent: re-subscribing the same endpoint updates the stored
-/// keys/user-agent. A changed owner, login or key bumps the generation
+/// keys/user-agent. A changed owner, login, key or `silent` bumps the generation
 /// counter, so a send or a 410 for the old row does not reach the new one.
 pub async fn subscribe(
     State(state): State<Arc<AppState>>,
@@ -4927,6 +4928,11 @@ mod tests {
         assert_eq!(row.registration, TEST_REGISTRATION);
         assert!(subscription_is_current(&push, &login, &queued).await);
 
+        sub.silent = Some(false);
+        push.store.upsert(sub.clone()).await.unwrap();
+        assert!(!subscription_is_current(&push, &login, &queued).await);
+
+        let queued = push.store.get(endpoint).await.unwrap();
         sub.auth = "new-auth".into();
         push.store.upsert(sub).await.unwrap();
         assert!(!subscription_is_current(&push, &login, &queued).await);
