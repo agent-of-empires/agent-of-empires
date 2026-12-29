@@ -1576,11 +1576,11 @@ impl SessionService {
                     resume_reservation: None,
                 };
             }
-            // A stopped, unissued creation may enter the fenced resume path below.
-            // That path must admit its original attempt before any prompt can dispatch.
+            // Only a foreground prompt may take a stopped, unissued creation into
+            // fenced resume. The original attempt must be admitted before dispatch.
             let initial_prompt = if let Some(refusal) = Self::require_prompt_selection(&expected)
                 .err()
-                .filter(|_| !(needs_resume && expected.ready_acp_creation()))
+                .filter(|_| !(allow_explicit_stop && needs_resume && expected.ready_acp_creation()))
             {
                 if !needs_resume && self.admitted_queue_start(&expected, Some(native.storage())) {
                     return PromptTouch::Touched {
@@ -2131,26 +2131,37 @@ impl SessionService {
         host.then(|| SandboxRefusal::for_launch(false)).flatten()
     }
 
-    /// Preflight rejected the launch before Native input. Undo only the ordinary
-    /// selection this reservation armed, so a later wake can select the same conversation.
+    /// Preflight rejected the launch before Native input. Restore only the unissued
+    /// selection this reservation armed, keeping the original creation eligible to start.
     async fn restore_preflight_selection(
         &self,
-        attempt: Option<&Arc<crate::acp::establishment::EstablishmentAttempt>>,
+        reservation: Option<&crate::acp::supervisor::ResumeReservation>,
     ) -> Result<(), SendTurnError> {
         use crate::acp::establishment::{
-            AcpEstablishment, AuthorityPhase, EstablishmentDispatch, EstablishmentOrigin,
-            EstablishmentRefusal,
+            AcpEstablishment, AuthorityPhase, CreationStage, EstablishmentDispatch,
+            EstablishmentOrigin, EstablishmentRefusal,
         };
+        use crate::process::worker_registry;
         use crate::session::SessionStore;
 
-        let Some(attempt) = attempt
-            .filter(|attempt| {
-                attempt.origin == EstablishmentOrigin::Selection && attempt.producer.is_none()
-            })
-            .cloned()
+        let Some(reservation) = reservation else {
+            return Ok(());
+        };
+        let Some(attempt) = reservation
+            .establishment
+            .as_ref()
+            .filter(|attempt| attempt.producer.is_none())
         else {
             return Ok(());
         };
+        let creation = match attempt.origin {
+            EstablishmentOrigin::Selection => None,
+            EstablishmentOrigin::Creation {
+                stage: CreationStage::Admitted,
+            } => Some((self.acp_supervisor.clone(), reservation.lease().clone())),
+            _ => return Ok(()),
+        };
+        let attempt = Arc::clone(attempt);
         let state = self
             .native_state()
             .map_err(|_| SendTurnError::ControlStateUnavailable)?;
@@ -2162,6 +2173,23 @@ impl SessionService {
             )?;
             let storage = store.storage();
             let _lifecycle = storage.acquire_instance_lifecycle_lock(&attempt.session_id)?;
+            // No launch was given this reservation. Keep a newer Stop or a
+            // different runner from racing the rollback of this creation.
+            let _registry = if let Some((supervisor, lease)) = &creation {
+                let registry = worker_registry::try_registry_lock(&attempt.session_id)?
+                    .ok_or(worker_registry::RegistryBusy)?;
+                supervisor.validate_reserved_resume(lease)?;
+                anyhow::ensure!(
+                    !lease.is_borrowed_attach()
+                        && lease.spawned_runner().is_none()
+                        && registry.stop()?.is_none()
+                        && registry.record()?.is_none(),
+                    EstablishmentRefusal::Superseded
+                );
+                Some(registry)
+            } else {
+                None
+            };
             store.commit_unissued_selection(&mut |rows, _| {
                 let row = rows
                     .iter_mut()
@@ -2174,17 +2202,24 @@ impl SessionService {
                             dispatch: Some(EstablishmentDispatch::Unissued), ..
                         })
                     ) && row.unissued_acp_switch().is_none()
-                        && attempt.matches_pending(row, storage)?
-                        && attempt.preimage.selection_matches(row),
+                        && attempt.matches_pending(row, storage)?,
                     EstablishmentRefusal::Superseded
                 );
-                row.acp_establishment = match attempt.preimage.authority {
-                    None => None,
-                    Some(key) if key.phase == AuthorityPhase::Applied => {
-                        Some(AcpEstablishment::Applied { attempt_id: key.id })
-                    }
-                    Some(_) => return Err(EstablishmentRefusal::Superseded.into()),
-                };
+                if creation.is_some() {
+                    row.release_unissued_acp_selection(storage, &attempt)?;
+                } else {
+                    anyhow::ensure!(
+                        attempt.preimage.selection_matches(row),
+                        EstablishmentRefusal::Superseded
+                    );
+                    row.acp_establishment = match attempt.preimage.authority {
+                        None => None,
+                        Some(key) if key.phase == AuthorityPhase::Applied => {
+                            Some(AcpEstablishment::Applied { attempt_id: key.id })
+                        }
+                        Some(_) => return Err(EstablishmentRefusal::Superseded.into()),
+                    };
+                }
                 row.validate_acp_establishment(storage)
             })
         })
@@ -2330,13 +2365,12 @@ impl SessionService {
         if no_revive && needs_resume {
             return Err(SendTurnError::RevivalRefused);
         }
-        let preflight_attempt = resume_reservation
-            .as_ref()
-            .and_then(|reservation| reservation.establishment.as_ref());
+        let preflight_reservation = resume_reservation.as_ref();
         if needs_resume {
             match self.waits_on_missing_container(id).await {
                 Some(true) => {
-                    self.restore_preflight_selection(preflight_attempt).await?;
+                    self.restore_preflight_selection(preflight_reservation)
+                        .await?;
                     return Err(SendTurnError::ContainerMissing);
                 }
                 Some(false) => {}
@@ -2387,7 +2421,8 @@ impl SessionService {
                             // The hook's own failure, not a login refusal: the caller keeps
                             // the turn and its pending turn.
                             Ok(hook) => {
-                                self.restore_preflight_selection(preflight_attempt).await?;
+                                self.restore_preflight_selection(preflight_reservation)
+                                    .await?;
                                 return Err(SendTurnError::HookFailed(hook.to_string()));
                             }
                             // A runtime that cannot log in is refused by the launch itself,
@@ -2399,7 +2434,8 @@ impl SessionService {
                     Err(_) => Ok(()),
                 };
                 if let Err(blocked) = gate {
-                    self.restore_preflight_selection(preflight_attempt).await?;
+                    self.restore_preflight_selection(preflight_reservation)
+                        .await?;
                     // The held session resumes after the login under automatic authority,
                     // which a stop token fences: admit the explicit revival now. The
                     // reservation is dropped at once; a stop landing later still wins.
@@ -12662,6 +12698,103 @@ ready_markers = ["ask anything"]
             );
         }
         assert_eq!(std::fs::read_to_string(&calls).unwrap_or_default(), "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_login_after_explicit_wake_releases_the_same_unissued_creation() {
+        use crate::acp::establishment::{
+            insert_created_instance, AcpEstablishment, CreationStage, EstablishmentDispatch,
+            EstablishmentOrigin,
+        };
+        use crate::process::worker_registry::ResumeAuthority;
+        use crate::server::sandbox_login::LaunchOrigin;
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let _auth = crate::session::test_support::unset_claude_auth_routes();
+        let (_runtime, calls) =
+            crate::session::test_support::failing_container_runtime(home.path());
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let mut row = Instance::new("login-wake-creation", home.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.view = crate::session::View::Structured;
+        row.status = crate::session::Status::Stopped;
+        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        insert_created_instance(&mut Vec::new(), &mut row, &storage).unwrap();
+        let preparing = row
+            .acp_establishment
+            .as_ref()
+            .and_then(AcpEstablishment::attempt)
+            .unwrap()
+            .clone();
+        let original = row.finish_acp_creation(&storage, &preparing).unwrap();
+        row.release_unissued_acp_selection(&storage, &original)
+            .unwrap();
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        let service = &state.session_service;
+
+        let _submission = service.prompt_submission(&id).await;
+        let PromptTouch::Touched {
+            idle_dormant,
+            resume_reservation: Some(reservation),
+        } = service.touch_and_wake_on_prompt(&id, false).await
+        else {
+            panic!("the stopped creation must admit its original attempt");
+        };
+        let admitted = reservation.establishment.as_ref().unwrap();
+        assert_eq!(admitted.id, original.id);
+        assert!(matches!(
+            admitted.origin,
+            EstablishmentOrigin::Creation {
+                stage: CreationStage::Admitted,
+            }
+        ));
+        let result = service
+            .send_turn(
+                &SessionCaller::User,
+                &id,
+                SendTurnRequest {
+                    resume_reservation: Some(reservation),
+                    resume_authority: ResumeAuthority::Explicit,
+                    text: "keep this prompt",
+                    attachments: &[],
+                    woke_idle_dormant: idle_dormant,
+                    prompt_ids: Vec::new(),
+                    synthesized: false,
+                    origin_session: None,
+                    no_revive: false,
+                    origin: crate::daemon::PromptOrigin::Dashboard,
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(SendTurnError::LoginRequired(_))));
+        assert_eq!(
+            service.sandbox_login.held_origin(&id),
+            Some(LaunchOrigin::Interactive)
+        );
+        assert_eq!(
+            service.acp_supervisor.worker_state(&id).await,
+            crate::daemon::AcpWorkerState::Absent
+        );
+        assert_eq!(std::fs::read_to_string(calls).unwrap_or_default(), "");
+
+        let mut stored = storage.load().unwrap().remove(0);
+        assert!(matches!(
+            &stored.acp_establishment,
+            Some(AcpEstablishment::Pending {
+                attempt,
+                dispatch: Some(EstablishmentDispatch::Unissued),
+            }) if attempt.same_source(&original)
+                && matches!(attempt.origin, EstablishmentOrigin::Creation {
+                    stage: CreationStage::Ready,
+                })
+        ));
+        let retry = stored.arm_acp_establishment(&storage, None).unwrap();
+        assert_eq!(retry.id, original.id);
+        assert_eq!(retry.target, original.target);
+        assert_eq!(retry.source_context, original.source_context);
     }
 
     async fn receipt_service(id: &str) -> Arc<crate::server::AppState> {

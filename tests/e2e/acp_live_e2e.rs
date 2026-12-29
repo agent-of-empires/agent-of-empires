@@ -221,13 +221,25 @@ fn acp_prompt_after_stop_before_native_new_reuses_the_original_creation() {
         );
     });
     let stopped = acp_session_row(&h, &id);
-    assert_eq!(stopped["status"], "Stopped");
+    assert_eq!(stopped["status"], "stopped");
     assert_eq!(stopped["acp_establishment"]["attempt"]["id"], *attempt);
     assert_eq!(stopped["acp_establishment"]["dispatch"], "unissued");
     assert!(stopped["acp_establishment"]["attempt"]["producer"].is_null());
     assert!(!std::fs::read_to_string(&log)
         .unwrap()
         .contains("handleRequest method=session/new"));
+
+    runtime.block_on(async {
+        let response = client
+            .post(format!("{url}/acp/prompt"))
+            .json(&serde_json::json!({ "text": "send without wake authority" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    });
+    let refused = acp_session_row(&h, &id);
+    assert_eq!(refused["acp_establishment"], stopped["acp_establishment"]);
 
     std::fs::write(
         h.home_path()

@@ -1200,24 +1200,65 @@ pub(crate) async fn spawn_structured_session(
                     };
                     // A before_start hook may call back into aoe, so admit without the guards.
                     let validation = match validation {
-                        Ok(()) => {
-                            let admitted =
-                                admit_created_sandbox(native.clone(), admission_row).await;
-                            if admitted.is_err() {
-                                // We still own the reservation and have not called spawn_inner.
-                                // Release this exact attempt before publishing a login hold.
-                                launch_admission
-                                    .release_unissued_selection(reservation.lease().producer_id())
-                                    .await;
+                        Ok(()) => match admit_created_sandbox(native.clone(), admission_row).await {
+                            Ok(()) => Ok(()),
+                            Err(refusal) => {
+                                // Nothing called spawn_inner. Keep the reservation until the
+                                // exact unissued attempt is released and any login hold is installed.
+                                let cancelled = reservation.lease().cancellation();
+                                let Some(guards) = acquire_spawn_guards(
+                                    &service_for_check,
+                                    &spawn_state.profile_namespace,
+                                    &id,
+                                    cancelled,
+                                )
+                                .await
+                                else {
+                                    return;
+                                };
+                                if cancelled.is_cancelled() {
+                                    return;
+                                }
+                                let release = release_refused_created_sandbox(
+                                    native.clone(),
+                                    launch_admission.establishment.clone(),
+                                    generation,
+                                )
+                                .await;
+                                if cancelled.is_cancelled() {
+                                    return;
+                                }
+                                if let Err(error) = release {
+                                    if error.is::<crate::session::LifecycleReservationError>() {
+                                        return;
+                                    }
+                                    tracing::warn!(target: "acp.supervisor", session = %id,
+                                        "could not confirm release of the unissued creation attempt: {error:#}");
+                                    Err(anyhow::anyhow!(
+                                        "Couldn't confirm the sandbox start was released. Check the session before trying again."
+                                    ))
+                                } else {
+                                    if let Some(blocked) =
+                                        refusal.downcast_ref::<crate::session::SandboxLoginRequired>()
+                                    {
+                                        service_for_check.sandbox_login.hold(&id, origin, blocked);
+                                    }
+                                    // The event writer may wait for queue space; only the
+                                    // in-memory hold needs to be installed under these guards.
+                                    drop(guards);
+                                    Err(refusal)
+                                }
                             }
-                            admitted
-                        }
+                        },
                         refused => refused,
                     };
                     let source_profile_for_spawn = Some(source_profile);
                     let mut launch_cause = None;
                     let spawned = match validation {
-                        Err(error) => Err(error),
+                        Err(error) => {
+                            drop(reservation);
+                            Err(error)
+                        }
                         Ok(()) => supervisor
                             .spawn_inner(
                                 crate::acp::supervisor::SpawnRequest {
@@ -1266,7 +1307,6 @@ pub(crate) async fn spawn_structured_session(
                         report_failed_auto_spawn(
                             &service_for_check,
                             &id,
-                            origin,
                             error,
                             launch_cause,
                         );
@@ -1304,20 +1344,17 @@ pub(crate) async fn spawn_structured_session(
     }
 }
 
-/// Reports an auto-spawn after a create that did not start: the startup error every client
-/// shows, and for a launch refused for the sandbox login the hold that releases it when the
-/// login appears (a push notice only for an unattended origin).
+/// Reports an auto-spawn after a create that did not start. A login refusal
+/// reaches this reporter only after the corresponding hold was installed.
 fn report_failed_auto_spawn(
     service: &SessionService,
     id: &str,
-    origin: crate::server::sandbox_login::LaunchOrigin,
     error: &anyhow::Error,
     cause: Option<crate::acp::state::StartupCause>,
 ) {
     if let Some(blocked) = error.downcast_ref::<crate::session::SandboxLoginRequired>() {
         tracing::warn!(target: "acp.supervisor", session = %id,
             "auto-spawn after create held: {blocked}");
-        service.sandbox_login.hold(id, origin, blocked);
         service.acp_supervisor.publish_login_required(id, blocked);
         return;
     }
@@ -1345,6 +1382,43 @@ async fn admit_created_sandbox(
     })
     .await
     .map_err(anyhow::Error::from)?
+}
+
+/// The caller holds namespace, submission and instance guards. Commit directly
+/// through the native store rather than reentering the namespace read lock.
+async fn release_refused_created_sandbox(
+    native: Arc<crate::server::session_store::NativeSessionStore>,
+    attempt: Option<Arc<crate::acp::establishment::EstablishmentAttempt>>,
+    generation: u64,
+) -> anyhow::Result<()> {
+    use crate::session::{LifecycleReservationError, SessionStore};
+
+    let attempt = attempt.ok_or(crate::acp::establishment::EstablishmentRefusal::Unconfirmed)?;
+    tokio::task::spawn_blocking(move || {
+        let _title = crate::session::acquire_session_title_lock(&attempt.session_id)?;
+        let _lifecycle = native
+            .storage()
+            .acquire_instance_lifecycle_lock(&attempt.session_id)?;
+        native.commit_metadata(&mut |rows, _| {
+            let row = rows
+                .iter_mut()
+                .find(|row| row.id == attempt.session_id)
+                .ok_or(LifecycleReservationError::Superseded)?;
+            anyhow::ensure!(
+                row.lifecycle_generation == generation
+                    && attempt.matches_pending_source(row, native.storage())?,
+                LifecycleReservationError::Superseded
+            );
+            row.ensure_startable()?;
+            row.release_unissued_acp_selection(native.storage(), &attempt)?;
+            anyhow::ensure!(
+                row.ready_acp_creation(),
+                crate::acp::establishment::EstablishmentRefusal::Unconfirmed
+            );
+            Ok(())
+        })
+    })
+    .await?
 }
 
 /// Takes the namespace, submission and instance guards, or `None` once a stop
@@ -1474,6 +1548,78 @@ mod tests {
         .into_response();
         assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
         state.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn refused_sandbox_creation_releases_while_namespace_writer_is_queued() {
+        use crate::acp::establishment::{insert_created_instance, AcpEstablishment};
+        use crate::server::session_store::NativeSessionStore;
+        use crate::server::test_support as support;
+        use crate::session::{Instance, Storage, View};
+        use std::time::{Duration, Instant};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let profile = "test";
+        support::seed_instances_on_disk_for_test(profile, Vec::new());
+        let storage = Storage::open_unwatched(profile).unwrap();
+        let mut row = Instance::new("waiting on sandbox login", home.path().to_str().unwrap());
+        row.source_profile = profile.into();
+        row.view = View::Structured;
+        let mut rows = Vec::new();
+        insert_created_instance(&mut rows, &mut row, &storage).unwrap();
+        let prepared = row
+            .acp_establishment
+            .as_ref()
+            .and_then(AcpEstablishment::attempt)
+            .unwrap()
+            .clone();
+        let attempt = Arc::new(row.finish_acp_creation(&storage, &prepared).unwrap());
+        let generation = row.lifecycle_generation;
+        let id = row.id.clone();
+        let state = support::build_native_test_app_state(vec![row]).await;
+        let store = {
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || NativeSessionStore::open(state, profile, None))
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let namespace = &state.profile_namespace;
+        let guards = acquire_spawn_guards(
+            &state.session_service,
+            namespace,
+            &id,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let writer = tokio::spawn(namespace.clone().write_owned());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while namespace.try_read().is_ok() {
+            assert!(Instant::now() < deadline, "namespace writer never queued");
+            tokio::task::yield_now().await;
+        }
+        let attempt_id = attempt.id;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            release_refused_created_sandbox(Arc::new(store), Some(attempt), generation),
+        )
+        .await
+        .expect("release must not reacquire the namespace behind its queued writer")
+        .unwrap();
+        let stored = storage.load().unwrap().remove(0);
+        assert!(stored.ready_acp_creation());
+        assert_eq!(
+            stored
+                .acp_establishment
+                .as_ref()
+                .and_then(AcpEstablishment::attempt)
+                .map(|attempt| attempt.id),
+            Some(attempt_id)
+        );
+        drop(guards);
+        writer.await.unwrap();
     }
 
     #[tokio::test]

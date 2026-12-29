@@ -216,6 +216,10 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
             (StatusCode::CONFLICT, err.to_string())
         }
         SupervisorError::ControlStateUnavailable => return prompt::control_state_unavailable(),
+        SupervisorError::Acp(AcpError::AttachInterrupted) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "We could not reconnect to the agent. Try again in a moment.".to_string(),
+        ),
         SupervisorError::CapacityFull { .. }
         | SupervisorError::TeardownPending(_)
         | SupervisorError::PurgeInProgress(_)
@@ -673,6 +677,22 @@ mod tests {
         .into_body();
         let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
         assert!(String::from_utf8_lossy(&bytes).starts_with("worker_not_ready"));
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_attach_returns_a_retryable_response() {
+        let response = supervisor_error_response(
+            "retained attachment failed",
+            &SupervisorError::Acp(AcpError::AttachInterrupted),
+        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            b"We could not reconnect to the agent. Try again in a moment."
+        );
     }
 
     /// #4116: a peer can archive or purge the stored row after the handler's memory check; the

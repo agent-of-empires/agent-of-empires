@@ -1328,12 +1328,22 @@ describe("host-only Stop while the same Native constructor is pending", () => {
     expect(screen.queryByRole("button", { name: /^(Retry|Start fresh)/ })).toBeNull();
   });
 
-  it("leaves a refused saved load's Retry to the recovery line while the daemon permits it", async () => {
+  it("keeps a failed replacement's Retry after a previously usable worker", async () => {
     const post = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => "" });
     vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
       init?.method === "POST" ? post(url, init) : Promise.resolve(json(null)),
     );
-    const initial = currentControlSnapshot(emptyAcpState(), { ready: false }, 2);
+    const assigned = reducer(emptyAcpState(), {
+      kind: "frame",
+      frame: {
+        session_id: props.sessionId,
+        seq: 1,
+        event: { AcpSessionAssigned: { acp_session_id: "previous" } },
+      },
+    });
+    const ready = reducer(assigned, currentControlSnapshot(assigned, { ready: true }, 1));
+    expect(nativeInputAvailable(ready)).toBe(true);
+    const initial = currentControlSnapshot(ready, { ready: false }, 2);
     initial.state.establishment_revision = revision;
     initial.state.retry_same = true;
     const recovery = (state: AcpState) => (
@@ -1345,7 +1355,7 @@ describe("host-only Stop while the same Native constructor is pending", () => {
         onSwitchToTerminal={vi.fn()}
       />
     );
-    const eligible = reducer(emptyAcpState(), initial);
+    const eligible = reducer(ready, initial);
     const view = render(recovery(eligible));
     const banner = screen.getByRole("region", { name: "Structured view startup error" });
     expect(banner.textContent).toContain("Saved Load refused");
