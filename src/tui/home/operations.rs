@@ -513,6 +513,7 @@ impl HomeView {
                 profile: profile.to_owned(),
                 path: path.to_owned(),
             },
+            expected_session_ids: None,
         };
         self.submit_namespace_intent(
             crate::daemon::NamespaceMutation::MoveGroup(body),
