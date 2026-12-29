@@ -307,26 +307,13 @@ impl<S: BroadcastSink> Drain<S> {
         event: &mut Event,
     ) -> Result<Option<Persisted>, ()> {
         // Scanning the agent's account is slow, so it happens before the supervisor-wide locks.
-        let origin = match event {
-            Event::AcpSessionAssigned { acp_session_id } => {
-                let client = self
-                    .workers
-                    .lock()
+        // The lease's client, not the handle's: a stop may have removed the handle already.
+        let origin = match (&*event, lease.retirement().client()) {
+            (Event::AcpSessionAssigned { acp_session_id }, Some(client)) => {
+                let id = acp_session_id.clone();
+                tokio::task::spawn_blocking(move || client.origin_of(&id))
                     .await
-                    .get(&self.session_id)
-                    .map(|handle| Arc::clone(&handle.client));
-                match client {
-                    Some(client) => {
-                        let id = acp_session_id.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let origin = client.origin_of(&id);
-                            (client, origin)
-                        })
-                        .await
-                        .ok()
-                    }
-                    None => None,
-                }
+                    .ok()
             }
             _ => None,
         };
@@ -334,15 +321,6 @@ impl<S: BroadcastSink> Drain<S> {
             if matches!(event, Event::AcpSessionAssigned { .. }) {
                 lock_recover(&self.assigned_origins).remove(&self.session_id);
             }
-            // A replaced worker did not make this conversation; a stopped one, with no
-            // handle left, still did.
-            let origin = origin
-                .filter(|(client, _)| {
-                    workers
-                        .get(&self.session_id)
-                        .is_none_or(|handle| Arc::ptr_eq(client, &handle.client))
-                })
-                .map(|(_, origin)| origin);
             if let Some(origin) = &origin {
                 lock_recover(&self.assigned_origins)
                     .insert(self.session_id.clone(), origin.clone());
@@ -2446,7 +2424,7 @@ mod tests {
         config.fork_from = Some("parent".into());
         let lease = sup.test_install_runner("s-fork", config, None).await;
         let (tx, rx) = mpsc::channel(4);
-        let drain = sup.start_drain_task("s-fork".into(), lease, rx, None);
+        let drain = sup.start_drain_task("s-fork".into(), lease.clone(), rx, None);
         tx.send(Event::AcpSessionAssigned {
             acp_session_id: "child".into(),
         })
@@ -2466,11 +2444,24 @@ mod tests {
         })
         .await
         .unwrap();
-        drain.abort();
         assert_eq!(fork_from, None);
-        // The record outlives the worker, which can park before the listener reads it.
-        sup.workers.lock().await.remove("s-fork");
-        assert!(sup.conversation_origin("s-fork", "child").is_some());
+        // An exact stop removes the handle but keeps the drain, whose assignments still have
+        // an origin for a listener that reads them after the worker is gone.
+        let handle = sup.workers.lock().await.remove("s-fork").unwrap();
+        lease.retirement().record_worker(handle);
+        tx.send(Event::AcpSessionAssigned {
+            acp_session_id: "after-stop".into(),
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sup.conversation_origin("s-fork", "after-stop").is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drain.abort();
     }
 
     #[tokio::test]

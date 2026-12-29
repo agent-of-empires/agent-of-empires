@@ -116,6 +116,13 @@ impl RetirementResources {
         }));
     }
 
+    /// The connection this lease's drain reads, kept after its worker handle is removed.
+    pub(super) fn client(&self) -> Option<Arc<AcpClient>> {
+        let clients = lock_recover(&self.clients);
+        let first = clients.iter().flatten().next()?;
+        Some(Arc::clone(&first.client))
+    }
+
     /// A reattach supersedes a lost connection, keeping any close it owed.
     pub(super) fn replace_client(&self, lost: &Arc<AcpClient>, next: &Arc<AcpClient>) {
         use std::sync::atomic::Ordering;

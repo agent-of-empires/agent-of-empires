@@ -1008,6 +1008,14 @@ done
         std::fs::write(used.join("projects/p/deleted.jsonl"), "").unwrap();
         let seen = crate::session::capture::store::transcript_dirs(layout, &used, "deleted");
         std::fs::remove_file(used.join("projects/p/deleted.jsonl")).unwrap();
+        std::fs::File::open(used.join("projects/p"))
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new().set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+                ),
+            )
+            .unwrap();
         // `deleted` was last used on this store and its transcript is gone, so it starts over.
         for (case, stored, fork_child, expected) in [
             ("fork", "child", Some("child"), Err("could not load")),

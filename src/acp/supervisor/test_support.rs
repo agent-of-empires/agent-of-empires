@@ -476,10 +476,13 @@ impl<S: BroadcastSink> Supervisor<S> {
                 .expect("test fixture installs its own lease");
             lease
         };
+        // As at a real launch, the lease keeps the client for its drain and retirement.
+        let client = Arc::new(client);
+        lease.retirement().record_client(&client, false);
         workers.insert(
             session_id.to_string(),
             WorkerHandle {
-                client: Arc::new(client),
+                client,
                 native_session_id: None,
                 drain_task: tokio::spawn(async {}),
                 restart_history: vec![],

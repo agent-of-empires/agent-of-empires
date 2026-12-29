@@ -1218,12 +1218,14 @@ only.
 `fork_source_id` names the session row picked for a Structured `fork_from`, which
 several rows can share: the fork takes that row's record. It returns
 `409 fork_source_unavailable` when that row no longer holds the conversation, or without
-`fork_source_id` when the rows holding it recorded different setups.
+`fork_source_id` when the rows it compares recorded different setups. Without it, sandboxed
+rows are not compared when a host row holds the conversation, and when every holder is
+sandboxed only the one with the lowest id that is ready to copy is compared.
 Once forked, a session whose conversation cannot be loaded fails to start instead
 of starting an empty one, unless its transcript is certainly deleted, on the host
 or in its sandbox: the folder it last used and every transcript directory it was
-seen in are unchanged, and all of its directories can be searched and stay the
-same during the search. It then starts a new conversation and says so. A moved,
+seen in are unchanged, and all of its directories can be searched, have not just
+changed, and stay the same during the search. It then starts a new conversation and says so. A moved,
 retargeted or unreadable directory, one never recorded or only partly seen, or a
 sandbox checked for its adapter only keeps the error.
 

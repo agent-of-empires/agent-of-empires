@@ -1,6 +1,6 @@
 //! An agent's native conversation store and the transcripts in it, from its declared `store`.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -179,35 +179,25 @@ pub fn transcript_dirs(
 ) -> Option<TranscriptDirs> {
     let leaf = transcript_name(layout, session_id).ok()?;
     let root = store.join(layout.directory);
-    let mut folders = Vec::new();
-    let mut complete = true;
-    for (index, entry) in std::fs::read_dir(&root).ok()?.enumerate() {
-        let (true, Ok(entry)) = (index < PROJECT_DIR_SCAN_MAX, entry) else {
-            complete = false;
-            break;
-        };
-        match holds(&entry.path(), &leaf) {
-            Some(false) => {}
-            Some(true) => match entry
-                .file_name()
-                .into_string()
-                .ok()
-                .zip(DirId::of(&entry.path()))
-            {
-                Some(folder) => folders.push(folder),
-                None => complete = false,
-            },
-            None => complete = false,
+    let root_id = DirId::of(&root)?;
+    let folders = match (0..STABLE_SCAN_ATTEMPTS).find_map(|_| search(&root, &leaf)) {
+        // Never stable: the conversation may be in a folder this view missed.
+        None => Vec::new(),
+        Some(found) if found.holders.is_empty() => return None,
+        Some(found) => {
+            let folders: Option<Vec<_>> = found
+                .holders
+                .into_iter()
+                .map(|name| {
+                    let folder = DirId::of(&root.join(&name))?;
+                    Some((name.into_string().ok()?, folder))
+                })
+                .collect();
+            folders.filter(|_| found.complete).unwrap_or_default()
         }
-    }
-    if folders.is_empty() {
-        return None;
-    }
-    if !complete {
-        folders.clear();
-    }
+    };
     Some(TranscriptDirs {
-        root: DirId::of(&root)?,
+        root: root_id,
         folders,
     })
 }
@@ -226,20 +216,61 @@ fn holds(entry: &Path, leaf: &str) -> Option<bool> {
     }
 }
 
-/// The entries of `root` by name and identity; `None` when they can't all be listed.
-fn entry_ids(root: &Path) -> Option<BTreeSet<(OsString, u64, u64)>> {
-    let mut ids = BTreeSet::new();
+/// Scans retried when the store changes while it is searched.
+const STABLE_SCAN_ATTEMPTS: usize = 3;
+/// A folder changed this recently may change again within the same timestamp.
+const SETTLED_SECS: i64 = 2;
+
+/// An entry's device and inode, plus a folder's `mtime` and `ctime`, which a file moved in
+/// or out changes.
+type Stamp = (u64, u64, Option<(i64, i64, i64, i64)>);
+
+/// Every entry of `root` by name; `None` when they can't all be listed.
+fn stamps(root: &Path) -> Option<BTreeMap<OsString, Stamp>> {
+    let mut stamps = BTreeMap::new();
     for entry in std::fs::read_dir(root).ok()? {
         let entry = entry.ok()?;
         let found = std::fs::metadata(entry.path())
             .or_else(|_| entry.metadata())
             .ok()?;
-        ids.insert((entry.file_name(), found.dev(), found.ino()));
-        if ids.len() > PROJECT_DIR_SCAN_MAX {
+        let changed = found.is_dir().then(|| {
+            let (mtime, ctime) = (found.mtime(), found.ctime());
+            (mtime, found.mtime_nsec(), ctime, found.ctime_nsec())
+        });
+        stamps.insert(entry.file_name(), (found.dev(), found.ino(), changed));
+        if stamps.len() > PROJECT_DIR_SCAN_MAX {
             return None;
         }
     }
-    Some(ids)
+    Some(stamps)
+}
+
+struct Search {
+    holders: Vec<OsString>,
+    /// Every entry could say whether it holds the file.
+    complete: bool,
+    /// The last `mtime` among the folders.
+    changed: i64,
+}
+
+/// Every entry of `root` searched for `leaf`; `None` when the entries changed meanwhile, as
+/// a file can move from a folder not yet searched into one already searched.
+fn search(root: &Path, leaf: &str) -> Option<Search> {
+    let before = stamps(root)?;
+    let mut search = Search {
+        holders: Vec::new(),
+        complete: true,
+        changed: i64::MIN,
+    };
+    for (name, (.., changed)) in &before {
+        search.changed = changed.map_or(search.changed, |(mtime, ..)| search.changed.max(mtime));
+        match holds(&root.join(name), leaf) {
+            Some(true) => search.holders.push(name.clone()),
+            Some(false) => {}
+            None => search.complete = false,
+        }
+    }
+    (stamps(root)? == before).then_some(search)
 }
 
 /// Whether the conversation is certainly gone, for a caller about to replace its id: the
@@ -266,14 +297,14 @@ pub fn transcript_certainly_absent(
     if last.folders.is_empty() || !witnessed() {
         return false;
     }
-    let Some(before) = entry_ids(&root) else {
-        return false;
-    };
-    before
-        .iter()
-        .all(|(name, ..)| holds(&root.join(name), &leaf) == Some(false))
-        && entry_ids(&root) == Some(before)
-        && witnessed()
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64);
+    search(&root, &leaf).is_some_and(|found| {
+        found.complete
+            && found.holders.is_empty()
+            && found.changed.saturating_add(SETTLED_SECS) < now
+    }) && witnessed()
 }
 
 /// What a later launch needs to prove a conversation deleted.
@@ -562,10 +593,37 @@ mod tests {
         std::fs::write(&file, "").unwrap();
         let store = at("store");
         let seen = transcript_dirs(layout, &store, id).unwrap();
-        let gone = || transcript_certainly_absent(layout, &store, id, &seen);
+        // Backdates every folder, which a proof needs to have been left alone.
+        let settle = |root: &str| {
+            let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            for entry in std::fs::read_dir(at(root)).unwrap().flatten() {
+                if let Ok(folder) = std::fs::File::open(entry.path()) {
+                    folder
+                        .set_times(std::fs::FileTimes::new().set_modified(hour_ago))
+                        .unwrap();
+                }
+            }
+        };
+        let gone = || {
+            settle("store/projects");
+            transcript_certainly_absent(layout, &store, id, &seen)
+        };
         assert!(!gone(), "it is there");
         std::fs::remove_file(&file).unwrap();
+        assert!(
+            !transcript_certainly_absent(layout, &store, id, &seen),
+            "deleted just now"
+        );
         assert!(gone(), "deleted");
+        // A move between folders during a search shows in their stamps.
+        make("one/other");
+        std::fs::write(at("one/other/moving"), "").unwrap();
+        settle("one");
+        let before = stamps(&at("one")).unwrap();
+        std::fs::rename(at("one/other/moving"), at("one/launch/moving")).unwrap();
+        assert_ne!(stamps(&at("one")), Some(before));
+        std::fs::remove_dir_all(at("one/other")).unwrap();
+        std::fs::remove_file(at("one/launch/moving")).unwrap();
         std::fs::write(at("one/a-stray-file"), "").unwrap();
         assert!(gone());
 
@@ -599,7 +657,10 @@ mod tests {
         std::fs::write(&file, "").unwrap();
         let seen = transcript_dirs(layout, &store, id).unwrap();
         std::fs::remove_file(&file).unwrap();
-        let gone = || transcript_certainly_absent(layout, &store, id, &seen);
+        let gone = || {
+            settle("store/projects");
+            transcript_certainly_absent(layout, &store, id, &seen)
+        };
         mode(0o000);
         let denied = gone();
         let enforced = std::fs::read_dir(at("two/launch")).is_err();
@@ -617,7 +678,10 @@ mod tests {
         copies
             .iter()
             .for_each(|file| std::fs::remove_file(file).unwrap());
-        let gone = |seen: &TranscriptDirs| transcript_certainly_absent(layout, &store, id, seen);
+        let gone = |seen: &TranscriptDirs| {
+            settle("store/projects");
+            transcript_certainly_absent(layout, &store, id, seen)
+        };
         assert!(gone(&seen));
         for dir in ["launch", "resumed"] {
             std::fs::rename(at(&format!("two/{dir}")), at("moved-on")).unwrap();
