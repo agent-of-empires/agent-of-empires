@@ -43,3 +43,6 @@ export function readStoredOrigins(json: string | null): string[] {
     return [];
   }
 }
+
+/** Whether someone has opened the app since it started. iOS can start it in the background and stay there. */
+export const wasOpened = (before: boolean, state: string | null | undefined) => before || state !== "background";

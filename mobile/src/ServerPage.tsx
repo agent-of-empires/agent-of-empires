@@ -3,13 +3,17 @@ import { use, useEffect, useImperativeHandle, useRef, useState, type Ref } from 
 import { Alert, AppState, Linking, Pressable, StyleSheet, Text, View } from "react-native";
 import { WebView } from "react-native-webview";
 import {
+  answerScript,
   bridgeScript,
   closeKeyboardScript,
   lookAgainScript,
+  frontScript,
   hideInstallCardScript,
+  openScript,
   readMessage,
   renameScript,
   saveScript,
+  signOffScript,
   signInScript,
   unsavedScript,
   writingScript,
@@ -19,6 +23,8 @@ import { leadsTo, linkTarget, windowTarget } from "./links.ts";
 import { onMac } from "./mac.ts";
 import { macScript } from "./macPage.ts";
 import type { Shell } from "./opening.ts";
+import { push } from "./push.ts";
+import { answerPush, pageCount, type PushCall } from "./pushCalls.ts";
 import type { Server } from "./servers.ts";
 import type { LendRequest, SpeechReply, SpeechRequest } from "./speech.ts";
 import { SizeContext } from "./Sized";
@@ -42,9 +48,13 @@ export interface ServerPageHandle {
   lend: (id: string, request: LendRequest) => void;
   /** The themes its server has. None when the page does not answer. */
   listThemes: () => Promise<AppTheme[]>;
+  open: (link: string) => void;
+  /** Tells the server to send this phone nothing more, and says whether that worked. */
+  signOff: (endpoint: string) => Promise<boolean>;
 }
 
 const ANSWER_LIMIT_MS = 1000;
+const SIGN_OFF_LIMIT_MS = 3000;
 const THEMES_LIMIT_MS = 8000;
 
 /** For `loadAgain`. */
@@ -73,6 +83,8 @@ export function ServerPage(props: {
   server: Server;
   servers: readonly Server[];
   inFront: boolean;
+  /** Whether the app itself is in front: on a Mac its window can be open behind another one. */
+  active: boolean;
   /** May carry a code or a token; `onLoaded` tells when it can go. */
   link: string | undefined;
   onLoaded: (origin: string) => void;
@@ -142,6 +154,11 @@ export function ServerPage(props: {
     web.current?.injectJavaScript(writingScript(keyboard));
   }, [keyboard]);
 
+  const lookedAt = inFront && props.active;
+  useEffect(() => {
+    web.current?.injectJavaScript(frontScript(lookedAt));
+  }, [lookedAt]);
+
   useEffect(() => {
     web.current?.injectJavaScript(renameScript(name));
   }, [name]);
@@ -177,6 +194,7 @@ export function ServerPage(props: {
       web.current?.injectJavaScript(unsavedScript);
     });
 
+  const signedOff = useRef<((gone: boolean) => void) | null>(null);
   useImperativeHandle(props.ref, () => ({
     retry,
     goBack: () => web.current?.goBack(),
@@ -185,7 +203,23 @@ export function ServerPage(props: {
     lend: (id, request) => web.current?.injectJavaScript(lendScript(origin, id, request)),
     closeKeyboard: () => web.current?.injectJavaScript(closeKeyboardScript),
     lookAgain: () => web.current?.injectJavaScript(lookAgainScript),
+    open: (link) => web.current?.injectJavaScript(openScript(link)),
+    signOff: (endpoint) =>
+      new Promise((resolve) => {
+        signedOff.current = resolve;
+        setTimeout(() => resolve(false), SIGN_OFF_LIMIT_MS);
+        web.current?.injectJavaScript(signOffScript(endpoint));
+      }),
   }));
+
+  const answer = (call: PushCall, id: string) => {
+    if (!push) return;
+    answerPush(push.phone, props.server, call).then(
+      (value) => web.current?.injectJavaScript(answerScript(id, { value })),
+      (e: unknown) =>
+        web.current?.injectJavaScript(answerScript(id, { error: e instanceof Error ? e.message : String(e) })),
+    );
+  };
 
   const follow = (url: string, isTopFrame: boolean) => {
     const elsewhere = isTopFrame && arriving.current ? leadsTo(url, origin) : null;
@@ -222,7 +256,7 @@ export function ServerPage(props: {
         injectedJavaScriptBeforeContentLoaded={
           (link ? signInScript(link) : "") +
           hideInstallCardScript +
-          bridgeScript(key, name, theme) +
+          bridgeScript(key, name, theme, push !== null) +
           macScript(onMac, key)
         }
         // The answer of a proxy may try again by itself.
@@ -253,6 +287,10 @@ export function ServerPage(props: {
             if (inFront) sizes?.change(message.by, "page");
           } else if (message.kind === "unsaved") asked.current?.(message.unsaved);
           else if (message.kind === "look") props.onLook(origin, message.look);
+          else if (message.kind === "push") answer(message.call, message.id);
+          else if (message.kind === "count") {
+            if (push) void pageCount(push.phone, origin, message.badge, message.badgeAt).catch(() => {});
+          } else if (message.kind === "signed-off") signedOff.current?.(message.gone);
           else if (message.kind === "themes") listed.current?.(readThemes(message.themes, origin));
           else if (message.kind === "speech-answer") props.onSpeechAnswer(origin, message.id, message.answer);
           else if (message.kind === "speech") {
@@ -272,6 +310,7 @@ export function ServerPage(props: {
               props.onShell(origin, "started");
             }
             props.onStart(origin);
+            web.current?.injectJavaScript(frontScript(lookedAt));
           }
         }}
         onError={fail}

@@ -587,11 +587,11 @@ test("a sign-in link reaches the page's address without being part of the reques
 
 test("the dashboard's card about notifications in Safari counts as dismissed", () => {
   const stored = new Map<string, string>();
-  const localStorage = { setItem: (key: string, value: string) => stored.set(key, value) };
+  const localStorage = { getItem: () => null, setItem: (key: string, value: string) => stored.set(key, value) };
   vm.runInNewContext(hideInstallCardScript, { localStorage });
   const card = readFileSync(new URL("../../web/src/components/InstallBanner.tsx", import.meta.url), "utf8");
   const key = /INSTALL_BANNER_DISMISSED_KEY = "(.+)"/.exec(card)?.[1];
-  assert.deepEqual([...stored], [[key, "1"]]);
+  assert.equal(stored.get(key!), "1");
 });
 
 test("a page whose address leads to another site is known by that site", () => {

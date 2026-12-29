@@ -1,4 +1,5 @@
 import type { KeyboardState } from "./keyboard.ts";
+import { PUSH_CALLS, type PushCall } from "./pushCalls.ts";
 import { countWaiting } from "./sessions.ts";
 import { readSpeechRequest, type SpeechRequest } from "./speech.ts";
 import type { SizeStep } from "./size.ts";
@@ -16,7 +17,7 @@ import { themeScript } from "./themePage.ts";
  * `key` stays inside this closure. Every frame of the page can reach the message handler, plugin pages too, so a
  * message without it is dropped.
  */
-export function bridgeScript(key: string, serverName: string, theme: PageTheme | null): string {
+export function bridgeScript(key: string, serverName: string, theme: PageTheme | null, push = false): string {
   return `(function () {
   var original = window.fetch;
   var last = "";
@@ -76,12 +77,23 @@ export function bridgeScript(key: string, serverName: string, theme: PageTheme |
     serverName: ${JSON.stringify(serverName)},
     openServers: function () { post({ kind: "open-servers" }); },
     hasSwitcher: function () { switcher = true; post({ kind: "switcher" }); },
-    pageIs: pageIs
+    pageIs: pageIs,
+    setCount: function (badge, badgeAt) { post({ kind: "count", badge: badge, badgeAt: badgeAt }); }
   };
   // For unsavedScript.
   window.aoeAppUnsaved = function (unsaved) { post({ kind: "unsaved", unsaved: unsaved }); };
   ${speechScript}
   ${themeScript(theme)}
+  ${push ? pushScript : ""}
+  // The pages behind stay loaded, and for WebKit visible and in focus. aoe holds back notifications of what is looked at
+  // (web/src/hooks/useDashboardPresence.ts).
+  var front = false;
+  document.hasFocus = function () { return front; };
+  window.aoeAppFront = function (now) {
+    if (now === front) return;
+    front = now;
+    window.dispatchEvent(new Event(now ? "focus" : "blur"));
+  };
   // A page that loads again is neither signed in nor signed out, and has no switcher, until it says so.
   post({ kind: "connecting" });
   var switcher = false;
@@ -187,9 +199,91 @@ export function bridgeScript(key: string, serverName: string, theme: PageTheme |
 true;`;
 }
 
+const CARD = "aoe-install-banner-dismissed";
+/** That it was the app that hid the card, and not the person. */
+const CARD_HIDDEN = "aoe-app-hid-card";
+
 /** Counts the dashboard's "Get notifications on this device" card as dismissed: its steps are for a page in Safari. */
-export const hideInstallCardScript =
-  'try { localStorage.setItem("aoe-install-banner-dismissed", "1"); } catch (e) {}\n';
+export const hideInstallCardScript = `try {
+  if (localStorage.getItem("${CARD}") !== "1") {
+    localStorage.setItem("${CARD}", "1");
+    localStorage.setItem("${CARD_HIDDEN}", "1");
+  }
+} catch (e) {}
+`;
+
+/** `window.aoeAppPush` (web/src/lib/pushDevice.ts). Its answers come back through `answerScript`, in this frame only. */
+const pushScript = `var asked = {};
+  var page = Math.random().toString(36).slice(2);
+  var count = 0;
+  var calls = {};
+  ${JSON.stringify(PUSH_CALLS)}.forEach(function (call) {
+    calls[call] = function () {
+      return new Promise(function (resolve, reject) {
+        // Named after this load of the page, or an answer for the one before could be taken for its own.
+        var id = page + ++count;
+        asked[id] = { resolve: resolve, reject: reject };
+        post({ kind: "push", call: call, id: id });
+      });
+    };
+  });
+  // Only a dashboard that can turn them on looks for this. Its card says how, so hideInstallCardScript steps back.
+  Object.defineProperty(window, "aoeAppPush", { get: function () {
+    try {
+      if (localStorage.getItem("${CARD_HIDDEN}")) {
+        localStorage.removeItem("${CARD_HIDDEN}");
+        localStorage.removeItem("${CARD}");
+      }
+    } catch (e) {}
+    return calls;
+  } });
+  // For signOffScript.
+  window.aoeAppSignedOff = function (gone) { post({ kind: "signed-off", gone: gone }); };
+  window.aoeAppPushAnswer = function (id, answer) {
+    var ask = asked[id];
+    if (!ask) return;
+    delete asked[id];
+    if ("error" in answer) ask.reject(new Error(answer.error));
+    else ask.resolve(answer.value);
+  };`;
+
+export const answerScript = (id: string, answer: { value: unknown } | { error: string }) =>
+  `window.aoeAppPushAnswer?.(${JSON.stringify(id)}, ${JSON.stringify(answer)}); true;`;
+
+/** Tells the page whether somebody can be looking at it. */
+export const frontScript = (front: boolean) => `if (window.aoeAppFront) window.aoeAppFront(${front}); true;`;
+
+/** Has the page tell its server to send this phone nothing more, as its own "Turn off" does. */
+export const signOffScript = (endpoint: string) => `(function () {
+  var endpoint = ${JSON.stringify(endpoint)};
+  function status(query, headers) {
+    return window.fetch("/api/push/status" + query, { headers: headers }).then(function (res) { return res.json(); });
+  }
+  window.fetch("/api/push/unsubscribe", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ endpoint: endpoint }),
+  }).then(function () {
+    // It refuses in the same way when the phone was not there any more.
+    return status("", { "X-Aoe-Push-Endpoint": endpoint });
+  }).then(function (answer) {
+    // An older aoe does not know the header.
+    return answer.subscription ? answer : status("?endpoint=" + encodeURIComponent(endpoint));
+  }).then(function (status) {
+    return !!status.subscription && status.subscription.registered === false;
+  }).catch(function () { return false; }).then(function (gone) {
+    if (window.aoeAppSignedOff) window.aoeAppSignedOff(gone);
+  });
+})();
+true;`;
+
+/** Opens an address of the dashboard in a page that has loaded, as a notification of the web version does. */
+export const openScript = (link: string) => {
+  // The full address: a path that starts with two slashes names another site.
+  const to = JSON.stringify(new URL(link).href);
+  // A page of a plugin may have moved on inside while its address stayed.
+  return `if (location.href !== ${to} || location.pathname.indexOf("/plugins/") === 0) location.assign(${to}); true;`;
+};
 
 export const renameScript = (serverName: string) =>
   `if (window.aoeApp) {
@@ -367,7 +461,12 @@ export type BridgeMessage =
   /** What came of `lendScript`. Whether it is one, speech.ts decides. */
   | { kind: "speech-answer"; id: unknown; answer: unknown }
   /** The answer to `unsavedScript`. */
-  | { kind: "unsaved"; unsaved: boolean };
+  | { kind: "unsaved"; unsaved: boolean }
+  | { kind: "push"; call: PushCall; id: string }
+  /** How much waits on this server, and since when by its own clock. */
+  | { kind: "count"; badge: number; badgeAt: number }
+  /** The answer to `signOffScript`: whether the server sends this phone nothing any more. */
+  | { kind: "signed-off"; gone: boolean };
 
 export function readMessage(data: string, key: string): BridgeMessage | null {
   let message: Record<string, unknown> | null;
@@ -402,6 +501,17 @@ export function readMessage(data: string, key: string): BridgeMessage | null {
       return { kind: "themes", themes: message.themes };
     case "speech-answer":
       return { kind: "speech-answer", id: message.id, answer: message.answer };
+    case "push": {
+      const call = PUSH_CALLS.find((name) => name === message.call);
+      return call && typeof message.id === "string" ? { kind: "push", call, id: message.id } : null;
+    }
+    case "count": {
+      const { badge, badgeAt } = message;
+      const isCount = typeof badge === "number" && Number.isInteger(badge) && badge >= 0 && badge <= 9_999;
+      return isCount && typeof badgeAt === "number" && badgeAt > 0 ? { kind: "count", badge, badgeAt } : null;
+    }
+    case "signed-off":
+      return { kind: "signed-off", gone: message.gone === true };
     case "sessions": {
       const waiting = countWaiting(message.body);
       return waiting === null ? null : { kind: "sessions", waiting };

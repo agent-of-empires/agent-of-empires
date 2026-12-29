@@ -1,13 +1,13 @@
 # aoe on the iPhone
 
 A thin phone app: your servers in one list, and each server's own dashboard inside. It is an experiment. You build it
-yourself, it sends no notifications, and it is not part of a release. It also runs on a Mac with Apple silicon. Android
-has never been tried and is switched off in `app.json`.
+yourself, and it is not part of a release. It also runs on a Mac with Apple silicon. Android has never been tried and is
+switched off in `app.json`.
 
 ## Build it
 
 You need a Mac with Xcode 26 or newer, [CocoaPods](https://cocoapods.org), Node 22.18 or newer, and an Apple Account in
-Xcode. A free one is enough.
+Xcode. A free one is enough, except for notifications.
 
 ```sh
 npm ci
@@ -33,11 +33,33 @@ the app stops opening after 7 days. Run the last line again; your servers stay.
 run the prebuild line between the two and set the same team and id again. With another id, iOS installs a second, empty
 app.
 
+## Notifications
+
+They are off until you name a project of your own at [Expo](https://expo.dev), which passes them on to Apple. Apple
+allows them only with a paid developer account.
+
+1. Put your own id into `ios.bundleIdentifier` in `app.json`, and the project's id into
+   `"extra": { "eas": { "projectId": "…" } }`.
+2. Give that Expo project a push key of your Apple account.
+3. Run the prebuild line with `--clean`, pick your team for both targets, and build.
+
+`AOE_PUSH=0` before the prebuild line leaves them out all the same. A build without them contains none of their native
+code (`app.config.ts`), and the dashboard is not told.
+
+- The dashboard of an aoe that can send them turns them on and off through `window.aoeAppPush` (`src/bridge.ts`,
+  `src/pushCalls.ts`).
+- Each server gets its own key pair, in the phone's keychain (`modules/aoe-push`). aoe encrypts for it; Expo and Apple
+  pass on a neutral text. `targets/aoe-push` runs when a message arrives and shows the real one.
+- A notification also shows while the app is open. aoe holds back by itself what the page in front says.
+- The number on the icon is the sum of what the servers sent, each for itself. iOS can start the app in the background
+  to correct it; no page loads then.
+
 ## Work on it
 
 ```sh
 npm run types
 npm test
+swift test --package-path modules/aoe-push   # opens a message made by aoe's Rust code; on a Mac or on Linux
 ```
 
 - A server is added by its address, which must be https, or by scanning the code of Add a device or
@@ -66,3 +88,5 @@ npm test
   from its web view there, so the app records for it (`modules/page-top/ios/PageSound.m`).
 - While the keyboard is open, `src/bridge.ts` makes room around the message box. It finds the box by names in the
   dashboard's code, and `src/app.test.ts` fails when one of them is gone from `web/src`.
+- `overrides` in `package.json` name newer versions of packages that only Expo's tools use while building, where the
+  ones they ask for have known faults. One can go once its tool asks for a fixed version itself.

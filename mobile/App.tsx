@@ -25,7 +25,9 @@ import { keyboardState, type KeyboardState } from "./src/keyboard.ts";
 import { coverPages, onMac, setWindowTitle } from "./src/mac.ts";
 import { appEdges } from "./src/macPage.ts";
 import { Opening } from "./src/OpeningCover";
-import { COVER_LIMIT_MS, openingView, readStoredOrigins, type Shell } from "./src/opening.ts";
+import { COVER_LIMIT_MS, openingView, readStoredOrigins, wasOpened, type Shell } from "./src/opening.ts";
+import { push } from "./src/push.ts";
+import { forgetPush, tapTarget, type Tapped } from "./src/pushCalls.ts";
 import { parseServer, serverList, type Server } from "./src/servers.ts";
 import type { ServerState } from "./src/sessions.ts";
 import {
@@ -105,6 +107,21 @@ function Home() {
   const pages = useRef<Record<string, ServerPageHandle | null>>({});
   // These may carry a code or a token, so they are never stored, and go once their page has loaded.
   const [links, setLinks] = useState<Record<string, string>>({});
+  const [active, setActive] = useState(AppState.currentState !== "background");
+  // iOS also starts the app for a message without a text (modules/aoe-push/ios/PushDelegate.swift). Until someone opens
+  // it, nothing is read and no page loads: to a server that would be a visit.
+  const [opened, setOpened] = useState(wasOpened(false, AppState.currentState));
+  useEffect(() => {
+    const changed = AppState.addEventListener("change", (state) => {
+      setActive(state === "active");
+      setOpened((before) => wasOpened(before, state));
+    });
+    // It can have changed since the first drawing.
+    setOpened((before) => wasOpened(before, AppState.currentState));
+    return () => changed.remove();
+  }, []);
+  const [tapped, setTapped] = useState<Tapped | null>(null);
+  useEffect(() => push?.onTap(setTapped), []);
 
   const [list] = useState(() =>
     serverList(setServers, (json) =>
@@ -132,7 +149,9 @@ function Home() {
       () => setUnread("failed"),
     );
   };
-  useEffect(read, []);
+  useEffect(() => {
+    if (opened) read();
+  }, [opened]);
 
   const saveSetting = (key: string, value: object) =>
     AsyncStorage.setItem(key, JSON.stringify(value)).catch(() =>
@@ -185,6 +204,8 @@ function Home() {
   const onState = useCallback(
     (origin: string, state: ServerState) => {
       setStates((all) => ({ ...all, [origin]: state }));
+      // aoe sends nothing to a device that signed out, so nothing would correct the number on the icon.
+      if (state.kind === "sign-in") void push?.phone.clearCount(origin).catch(() => {});
       desk.pageIs(origin, PAGE_STATE[state.kind]);
     },
     [desk],
@@ -228,17 +249,25 @@ function Home() {
       sharing.from === server.origin && sharing.on.length > 0
         ? " The servers that use its speech go back to their own."
         : "";
+    const pushed = (await push?.phone.load(server.origin).catch(() => null)) ?? null;
+    const tells = states[server.origin]?.kind === "ready";
+    const ends = !pushed
+      ? ""
+      : tells
+        ? " Its notifications end."
+        : " It can't be told now to end its notifications. They still arrive then, but without their text.";
     const theme = leavesTheme(theming, server.origin)
       ? " The theme you picked from it stays until you pick another."
       : "";
     const kept =
       "This phone keeps the sign-in and drafts of its page. To end the sign-in, sign out in its dashboard first.";
-    Alert.alert(`Remove ${server.name}?`, `${unsaved}${kept}${speech}${theme}`, [
+    Alert.alert(`Remove ${server.name}?`, `${unsaved}${kept}${ends}${speech}${theme}`, [
       { text: "Cancel", style: "cancel" },
       {
         text: "Remove",
         style: "destructive",
-        onPress: () => {
+        onPress: async () => {
+          const gone = !pushed || !tells || (await pages.current[server.origin]?.signOff(pushed.endpoint));
           list.change((all) => all.filter((s) => s.origin !== server.origin));
           saveSharing(keepListed(now.current.sharing, list.now()));
           saveTheming(keepSwitches(now.current.theming, list.now()));
@@ -251,6 +280,12 @@ function Home() {
           dropLink(server.origin);
           setLast((used) => (used === server.origin ? null : used));
           if (list.now().length === 0) setPanel(null);
+          // After its page has gone, which could sign the phone up again.
+          if (push) void forgetPush(push.phone, server.origin).catch(() => {});
+          if (!gone) {
+            const still = "It did not end its notifications. They may still arrive, but without their text.";
+            Alert.alert(`${server.name} is removed`, still);
+          }
         },
       },
     ]);
@@ -279,6 +314,24 @@ function Home() {
     const ask = askToLoad(`Sign in to ${server.name} again?`, "Signing in with the code", "Sign in");
     await loadAgain(pages.current[server.origin], ask, signIn);
   };
+
+  useEffect(() => {
+    if (!tapped || !servers) return;
+    setTapped(null);
+    const target = tapTarget(tapped, servers);
+    if (!target) return;
+    setScanning(false);
+    show(target.origin);
+    const { origin, link } = target;
+    if (!link) return;
+    const name = servers.find((s) => s.origin === origin)!.name;
+    const open = () => {
+      if (states[origin]?.kind === "ready") return pages.current[origin]?.open(link);
+      setLinks((all) => ({ ...all, [origin]: link }));
+      mountAgain(origin);
+    };
+    void loadAgain(pages.current[origin], askToLoad(`Open the notification in ${name}?`, "Opening it", "Open"), open);
+  }, [tapped, servers]);
 
   const scan = () => {
     setPanel(null);
@@ -407,6 +460,7 @@ function Home() {
               server={server}
               servers={servers}
               inFront={server === current && !scanning}
+              active={active}
               link={links[server.origin]}
               onLoaded={dropLink}
               onAgain={mountAgain}
@@ -460,7 +514,10 @@ function Home() {
         onPick={show}
         onAdd={add}
         onScan={scan}
-        onRename={(origin, name) => list.change((all) => all.map((s) => (s.origin === origin ? { ...s, name } : s)))}
+        onRename={(origin, name) => {
+          list.change((all) => all.map((s) => (s.origin === origin ? { ...s, name } : s)));
+          void push?.phone.rename(origin, name).catch(() => {});
+        }}
         onRemove={remove}
         sharing={sharing}
         onSharing={saveSharing}
