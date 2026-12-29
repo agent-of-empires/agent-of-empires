@@ -864,11 +864,15 @@ impl Session {
     }
 
     pub fn attach(&self) -> Result<()> {
-        self.attach_if(|| Ok(()))
+        self.attach_if(false, || Ok(()))
     }
 
-    /// [`Self::attach`], unless `check` fails. It runs right before the client starts.
-    pub fn attach_if(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    /// Attach after `check` passes, optionally preserving the session environment.
+    pub fn attach_if(
+        &self,
+        preserve_environment: bool,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         if !self.exists() {
             bail!("Session does not exist: {}", self.name);
         }
@@ -886,14 +890,18 @@ impl Session {
         };
         let mut command = crate::tmux::tmux_command();
         if switch_existing {
-            command.args(["switch-client", "-t", &target]);
+            command.arg("switch-client");
         } else {
             // An inherited TMUX without a caller client must not block a fresh client.
             command
-                .args(["attach-session", "-t", &target])
+                .arg("attach-session")
                 .env_remove("TMUX")
                 .env_remove("TMUX_PANE");
         }
+        if preserve_environment {
+            command.arg("-E");
+        }
+        command.args(["-t", &target]);
         check()?;
         let status = command.status()?;
         if !status.success() {
