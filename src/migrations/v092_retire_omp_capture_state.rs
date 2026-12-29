@@ -91,7 +91,12 @@ fn strip_conversation(parent: &mut Object, key: &str) -> bool {
 fn strip_execution(parent: &mut Object, key: &str) -> bool {
     let Some(capture) = object(parent, key)
         .and_then(|execution| execution.get_mut("capture"))
-        .filter(|capture| capture.get("Omp").is_some())
+        // An object with another entry too is malformed, and stays for its readers to refuse.
+        .filter(|capture| {
+            capture
+                .as_object()
+                .is_some_and(|entries| entries.len() == 1 && entries.contains_key("Omp"))
+        })
     else {
         return false;
     };
@@ -149,17 +154,18 @@ mod tests {
         old["terminal_handoff"]["launch"]["omp_capture_metadata"] = metadata();
         old["native_birth_checkpoint"]["omp_capture_metadata"] = metadata();
         let other = row(json!({"Hooks": "/hooks"}));
+        let mixed = row(json!({"Omp": null, "Hooks": "/hooks"}));
 
         // Through a linked profile directory, as an account switcher makes.
         let root = tempfile::tempdir()?;
         std::fs::create_dir(root.path().join("default"))?;
         std::os::unix::fs::symlink("default", root.path().join("alias"))?;
         let path = root.path().join("alias/sessions.json");
-        std::fs::write(&path, serde_json::to_vec(&json!([old, other]))?)?;
+        std::fs::write(&path, serde_json::to_vec(&json!([old, other, mixed]))?)?;
         for _ in 0..2 {
             migrate_file(&path)?;
             let migrated: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-            assert_eq!(migrated, json!([row(Value::Null), other]));
+            assert_eq!(migrated, json!([row(Value::Null), other, mixed]));
             assert_eq!(crate::session::migration_backups(&path)?.len(), 1);
         }
         Ok(())
