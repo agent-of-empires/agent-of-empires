@@ -1835,10 +1835,10 @@ pub struct AttachReplanRefused;
 #[error("the session's worktree could not be moved")]
 pub struct AttachMoveFailed;
 
-/// The failed attach had already deleted the container the session recorded, on this runtime.
+/// The attach failed, but the container the session recorded on this runtime is already gone.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "AoE had already removed this session's sandbox container on {0}, with the files the \
+    "The sandbox container this session was using on {0} has been removed, with the files the \
      session wrote outside its mounted folders"
 )]
 pub struct PinnedContainerRemoved(String);
