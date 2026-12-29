@@ -58,7 +58,8 @@ export function ThemeSettings(props: {
 
   // The picks too, whose server may be away.
   const picks = [theming.one, theming.light, theming.dark].filter((pick) => pick !== null);
-  const themes = mergeThemes([...found, ...picks]);
+  // A pick keeps its own server, also when another one has the same theme.
+  const themes = mergeThemes([...found, ...picks]).map((c) => ({ ...c, ...picks.find((pick) => isSame(pick, c)) }));
 
   const how = (value: Theming["how"], label: string) => {
     const checked = theming.how === value;

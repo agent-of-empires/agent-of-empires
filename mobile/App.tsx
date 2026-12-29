@@ -244,6 +244,8 @@ function Home() {
     pages.current[origin]?.retry();
   };
 
+  /** Servers that were removed, until their sign-in is cleared. It would take a new one with it. */
+  const clearing = useRef(new Map<string, Promise<boolean>>());
   const remove = async (server: Server) => {
     const unsaved = (await pages.current[server.origin]?.unsaved()) ? "Something there may not be saved yet. " : "";
     const speech =
@@ -284,7 +286,9 @@ function Home() {
           if (push) void forgetPush(push.phone, server.origin).catch(() => {});
           forgetMicrophone(server.origin);
           const others = list.now().map((s) => s.origin);
-          const cleared = await clearServer(server.origin, others);
+          const clear = clearServer(server.origin, others);
+          clearing.current.set(server.origin, clear);
+          const cleared = await clear;
           const left = [
             ...(gone ? [] : ["It did not end its notifications. They may still arrive, but without their text."]),
             ...(cleared ? [] : ["Its sign-in could not be cleared from this device."]),
@@ -298,6 +302,7 @@ function Home() {
   const add = async (address: string, name: string, left: AbortSignal): Promise<string | null> => {
     const parsed = parseServer(address, name, list.now());
     if (!parsed.ok) return parsed.error;
+    await clearing.current.get(parsed.server.origin);
     const problem = await lookAt(parsed.server.origin, left);
     if (left.aborted || problem) return problem;
     setLinks((all) => ({ ...all, [parsed.server.origin]: parsed.firstUrl }));
@@ -310,6 +315,7 @@ function Home() {
 
   const acceptScan = async ({ server, known, firstUrl }: Found, left: AbortSignal): Promise<string | null> => {
     if (!known) {
+      await clearing.current.get(server.origin);
       const problem = await lookAt(server.origin, left);
       if (left.aborted || problem) return problem;
     }

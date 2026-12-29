@@ -1,5 +1,5 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { createContext, use, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, use, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { StyleSheet, View } from "react-native";
 import { onMac, onSizeMenu, showSizeMenu } from "./mac.ts";
 import { countOnce, nextSize, readStoredSize, scaleOf, type SizeSource, type SizeStep } from "./size.ts";
@@ -17,18 +17,21 @@ export const SizeContext = createContext<Size | null>(null);
 
 export function SizeProvider({ children }: { children: ReactNode }) {
   const [size, setSize] = useState(1);
+  const picked = useRef(false);
   useEffect(() => {
     if (onMac)
       void AsyncStorage.getItem(STORAGE_KEY).then(
-        (stored) => setSize(readStoredSize(stored)),
+        (stored) => picked.current || setSize(readStoredSize(stored)),
         () => {},
       );
   }, []);
   const [counts] = useState(countOnce);
   const change = useCallback(
     (by: SizeStep, from: SizeSource) => {
-      if (!counts(from)) return;
       const next = nextSize(size, by);
+      // A step that changes nothing must not keep the other source from being heard.
+      if (next === size || !counts(from)) return;
+      picked.current = true;
       setSize(next);
       void AsyncStorage.setItem(STORAGE_KEY, String(next)).catch(() => {});
     },

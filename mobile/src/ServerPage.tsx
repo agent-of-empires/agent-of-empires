@@ -177,12 +177,13 @@ export function ServerPage(props: {
   );
   useEffect(() => watch.begins(), [watch]);
 
-  const listed = useRef<((themes: AppTheme[]) => void) | null>(null);
+  const listed = useRef<{ id: number; done: (themes: AppTheme[]) => void } | null>(null);
   const listThemes = () =>
     new Promise<AppTheme[]>((resolve) => {
-      listed.current = resolve;
+      const id = (listed.current?.id ?? 0) + 1;
+      listed.current = { id, done: resolve };
       setTimeout(() => resolve([]), THEMES_LIMIT_MS);
-      web.current?.injectJavaScript(listThemesScript);
+      web.current?.injectJavaScript(listThemesScript(id));
     });
 
   const asked = useRef<((unsaved: boolean) => void) | null>(null);
@@ -291,8 +292,10 @@ export function ServerPage(props: {
           else if (message.kind === "count") {
             if (push) void pageCount(push.phone, origin, message.badge, message.badgeAt).catch(() => {});
           } else if (message.kind === "signed-off") signedOff.current?.(message.gone);
-          else if (message.kind === "themes") listed.current?.(readThemes(message.themes, origin));
-          else if (message.kind === "speech-answer") props.onSpeechAnswer(origin, message.id, message.answer);
+          else if (message.kind === "themes") {
+            const asked = listed.current;
+            if (asked && message.id === asked.id) asked.done(readThemes(message.themes, origin));
+          } else if (message.kind === "speech-answer") props.onSpeechAnswer(origin, message.id, message.answer);
           else if (message.kind === "speech") {
             const { request } = message;
             void props

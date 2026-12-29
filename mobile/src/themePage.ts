@@ -80,13 +80,20 @@ export const themeScript = (theme: PageTheme | null) => `
       return more && more.source === "builtin" && more.appearance === side ? more : null;
     });
   }
+  var ownAsked = 0;
+  var ownKept = 0;
   function coverAnswer(answer) {
+    var turn = ++ownAsked;
     return answer.then(function (res) {
       if (!res.ok) return res;
       return res.clone().json().then(function (own) {
         return appTheme && missing(own).then(function (more) {
           if (!appTheme) return res;
-          try { localStorage.setItem(OWN, JSON.stringify(own)); } catch (e) {}
+          // Answers can come in another order than they were asked for.
+          if (turn > ownKept) {
+            ownKept = turn;
+            try { localStorage.setItem(OWN, JSON.stringify(own)); } catch (e) {}
+          }
           ["web", "terminal"].forEach(function (part) {
             Object.keys(colors(appTheme, part)).forEach(function (key) {
               if (!colors(own, part)[key]) document.documentElement.style.removeProperty(key);
@@ -108,7 +115,7 @@ export const themeScript = (theme: PageTheme | null) => `
       } catch (e) {}
       window.dispatchEvent(new Event("aoe:theme-picker-changed"));
     },
-    list: function () {
+    list: function (id) {
       read("/api/themes").then(function (list) {
         var names = (list || []).filter(function (item) { return !/^[.]+$/.test(item.name || item); });
         return Promise.all(names.slice(0, 60).map(function (item) {
@@ -117,7 +124,7 @@ export const themeScript = (theme: PageTheme | null) => `
             return { label: item.label || name, theme: theme };
           });
         }));
-      }).catch(function () { return []; }).then(function (themes) { post({ kind: "themes", themes: themes }); });
+      }).catch(function () { return []; }).then(function (themes) { post({ kind: "themes", id: id, themes: themes }); });
     }
   };
 `;
@@ -125,4 +132,4 @@ export const themeScript = (theme: PageTheme | null) => `
 export const setThemeScript = (theme: PageTheme | null) =>
   `window.aoeAppTheme && window.aoeAppTheme.set(${forPage(theme)}); true;`;
 
-export const listThemesScript = "window.aoeAppTheme && window.aoeAppTheme.list(); true;";
+export const listThemesScript = (id: number) => `window.aoeAppTheme && window.aoeAppTheme.list(${id}); true;`;

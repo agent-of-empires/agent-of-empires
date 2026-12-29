@@ -40,7 +40,9 @@ enum PushStore {
   static func rename(origin: String, to name: String) throws {
     guard var record = try record(origin: origin) else { return }
     record.name = name
-    try save(record)
+    // In place: a message can arrive at any moment and needs the keys.
+    let new = [kSecValueData: try JSONEncoder().encode(record)]
+    try check(SecItemUpdate(query(kSecAttrAccount, origin) as CFDictionary, new as CFDictionary))
   }
 
   static func forget(origin: String) throws { try delete(query(kSecAttrAccount, origin)) }
@@ -68,17 +70,23 @@ enum PushStore {
 
   static func clearCount(origin: String) throws { try delete(countItem(origin)) }
 
-  /// Of all servers. Nil when the numbers can't be read, which is not the same as none.
+  /// Of all servers with keys: a message that is opened while its server is removed can leave a number behind. Nil when
+  /// the numbers can't be read, which is not the same as none.
   static func total() -> Int? {
     var found: CFTypeRef?
     let all = [
       kSecClass: kSecClassGenericPassword, kSecAttrService: counts, kSecMatchLimit: kSecMatchLimitAll,
-      kSecReturnData: true,
+      kSecReturnAttributes: true, kSecReturnData: true,
     ] as [CFString: Any]
     switch SecItemCopyMatching(all as CFDictionary, &found) {
     case errSecItemNotFound: return 0
     case errSecSuccess:
-      return (found as? [Data])?.reduce(0) { $0 + ((try? JSONDecoder().decode(PushCount.self, from: $1))?.badge ?? 0) }
+      return (found as? [[String: Any]])?.reduce(0) { sum, item in
+        guard let origin = item[kSecAttrAccount as String] as? String, let data = item[kSecValueData as String] as? Data,
+          (try? record(origin: origin)) != nil, let count = try? JSONDecoder().decode(PushCount.self, from: data)
+        else { return sum }
+        return sum + count.badge
+      }
     default: return nil
     }
   }

@@ -457,7 +457,7 @@ export type BridgeMessage =
   | { kind: "look"; look: Look }
   | { kind: "speech"; request: SpeechRequest }
   /** The answer to `listThemesScript`. sharedTheme.ts reads it. */
-  | { kind: "themes"; themes: unknown }
+  | { kind: "themes"; id: unknown; themes: unknown }
   /** What came of `lendScript`. Whether it is one, speech.ts decides. */
   | { kind: "speech-answer"; id: unknown; answer: unknown }
   /** The answer to `unsavedScript`. */
@@ -498,7 +498,7 @@ export function readMessage(data: string, key: string): BridgeMessage | null {
       return request && { kind: "speech", request };
     }
     case "themes":
-      return { kind: "themes", themes: message.themes };
+      return { kind: "themes", id: message.id, themes: message.themes };
     case "speech-answer":
       return { kind: "speech-answer", id: message.id, answer: message.answer };
     case "push": {

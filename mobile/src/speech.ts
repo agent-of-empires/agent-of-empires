@@ -308,6 +308,8 @@ export class SpeechDesk {
       for (const { origin: asked, done } of [...this.waiting.values()]) {
         if (asked === origin) done({ problem: "interrupted" });
       }
+      // Nobody waits any more for what the page asked before.
+      this.offers.delete(origin);
       // The page that waited for these is gone.
       this.queues
         .get(origin)
@@ -320,7 +322,6 @@ export class SpeechDesk {
   forget(origin: string) {
     this.pageIs(origin, "loading");
     this.pages.delete(origin);
-    this.offers.delete(origin);
     this.days = Object.fromEntries(Object.entries(this.days).filter(([pair]) => !pair.split(" ").includes(origin)));
     this.phone.storeDays(JSON.stringify(this.days));
   }
@@ -402,9 +403,11 @@ export class SpeechDesk {
     const done = await this.turn(asking, sound.length);
     if (typeof done === "string") return refuse(done);
     try {
+      // One that waited its turn while the app was away still goes out: from here on everything is looked at anew.
       await this.phone.inFront();
       const { absences } = this;
       const stopped = (): Problem | null => {
+        if (this.offers.get(asking)?.id !== id) return "interrupted";
         if (!allowed()) return "changed";
         if (this.phone.shown() !== asking) return "hidden";
         return absences === this.absences ? null : "interrupted";

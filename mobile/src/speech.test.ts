@@ -49,7 +49,7 @@ const json = (body: unknown, status = 200, code?: string) =>
 function phone() {
   const servers = [STUDIO, MINI, OFFICE];
   const sharing: Sharing = { from: STUDIO.origin, on: [MINI.origin], by: BY };
-  const live = { sharing, shown: MINI.origin };
+  const live = { sharing, shown: MINI.origin, looks: 0 };
   const got: string[] = [];
   const retried: string[] = [];
   const stored = { days: null as string | null };
@@ -63,7 +63,10 @@ function phone() {
   const desk: SpeechDesk = new SpeechDesk({
     sharing: () => live.sharing,
     servers: () => servers,
-    shown: () => live.shown,
+    shown: () => {
+      live.looks++;
+      return live.shown;
+    },
     inFront: async () => {},
     lend: (origin, id, request) => void vm.runInContext(lendScript(origin, id, request), pages[origin]!),
     retry: (origin) => void retried.push(origin),
@@ -278,9 +281,27 @@ test("a page that loads waits for its sign-in, and one that loads again ends wha
   };
   const nobody = await Promise.race([app.say(offer), new Promise((done) => setTimeout(done, 50, "nothing"))]);
   assert.equal(nobody, "nothing");
+  // And while the app still asks the chosen server, no sound goes out for the page that is gone.
+  const again = (await app.status()).connection.provider;
+  const sent = () => app.got.filter((line) => line.includes("POST")).length;
+  const before = sent();
+  app.speech[STUDIO.origin] = () => {
+    app.load(MINI);
+    return json({ connection: SPEECH });
+  };
+  const request = { id: "1", ask: "text", offer: again, sound: wav().toString("base64"), hints: "" } as const;
+  const reply = await app.desk.handle(MINI.origin, request);
+  assert.equal(reply && "problem" in reply && reply.problem, "interrupted");
+  assert.equal(sent(), before);
 });
 
-const tick = () => new Promise((done) => setTimeout(done, 20));
+async function until(seen: () => boolean) {
+  const end = performance.now() + 5_000;
+  while (!seen()) {
+    assert.ok(performance.now() < end, "not seen in time");
+    await new Promise((next) => setImmediate(next));
+  }
+}
 
 test("only the dashboard's own kind of recording is taken, since others hold more sound in as many bytes", async () => {
   const { status, say, got } = phone();
@@ -380,8 +401,10 @@ test("another choice while a recording waits names no server that this page may 
   const app = phone();
   const offer = (await app.status()).connection.provider;
   app.desk.pageIs(STUDIO.origin, "loading");
+  const { looks } = app.live;
   const said = app.say(offer);
-  await tick();
+  // The last thing before it waits for the page.
+  await until(() => app.live.looks > looks);
   app.live.sharing = { from: OFFICE.origin, on: [], by: null };
   app.desk.pageIs(STUDIO.origin, "signed-out");
   const { code, message } = await said;
@@ -401,18 +424,15 @@ test("two recordings at once, others wait their turn, and none starts once anoth
   const answers: ((text: Response) => void)[] = [];
   app.text.now = () => new Promise((done) => answers.push(done));
   const said = [1, 2, 3, 4].map(() => app.say(offer));
-  await tick();
+  await until(() => answers.length === 2);
+  const large = [1, 2].map(() => app.say(offer, MINI, wav(300)));
+  assert.match((await Promise.race(large)).message, /Still busy with the last recordings/);
   assert.equal(answers.length, 2);
   answers[0]!(json({ text: "one" }));
-  await tick();
-  assert.equal(answers.length, 3);
-  const large = () => app.say(offer, MINI, wav(300));
-  const waits = large();
-  await tick();
-  assert.match((await large()).message, /Still busy with the last recordings/);
+  await until(() => answers.length === 3);
   app.live.shown = STUDIO.origin;
   answers.forEach((done) => done(json({ text: "more" })));
-  assert.match((await waits).message, /not in front/);
+  assert.ok((await Promise.all(large)).some(({ message }) => /not in front/.test(message)));
   assert.match((await said[3]!).message, /not in front/);
   assert.equal(answers.length, 3);
 });
