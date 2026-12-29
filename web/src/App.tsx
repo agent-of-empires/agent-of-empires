@@ -191,6 +191,7 @@ import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/syst
 import { toastBus, reportError, reportInfo } from "./lib/toastBus";
 import { writeClipboard } from "./lib/clipboard";
 import { startPendingCreates } from "./lib/pendingCreates";
+import { usePhoneAppPageState } from "./lib/phoneApp";
 import { isAbsolutePath, resolveToRepoRelative, type FileRef } from "./lib/fileRef";
 import {
   NAVIGATE_EVENT,
@@ -501,6 +502,7 @@ export default function App() {
   }, [refreshAppSettings]);
 
   const signedOut = tokenExpired || (loginRequired && !loginAuthenticated);
+  usePhoneAppPageState(!!signedOut);
   // A browser that is signed in has no use for a scanned code, also not after it signs out. `loginRequired` is true
   // only when the Daemon said so, not after a failed request.
   if (deviceSignIn && loginRequired && !signedOut) setDeviceSignIn(null);
