@@ -2135,7 +2135,10 @@ impl SessionService {
     /// selection this reservation armed, keeping the original creation eligible to start.
     async fn restore_preflight_selection(
         &self,
-        reservation: Option<&crate::acp::supervisor::ResumeReservation>,
+        preflight: Option<(
+            &Arc<crate::acp::establishment::EstablishmentAttempt>,
+            &crate::acp::runner_lifecycle::Lease,
+        )>,
     ) -> Result<(), SendTurnError> {
         use crate::acp::establishment::{
             AcpEstablishment, AuthorityPhase, CreationStage, EstablishmentDispatch,
@@ -2144,13 +2147,7 @@ impl SessionService {
         use crate::process::worker_registry;
         use crate::session::SessionStore;
 
-        let Some(reservation) = reservation else {
-            return Ok(());
-        };
-        let Some(attempt) = reservation
-            .establishment
-            .as_ref()
-            .filter(|attempt| attempt.producer.is_none())
+        let Some((attempt, lease)) = preflight.filter(|(attempt, _)| attempt.producer.is_none())
         else {
             return Ok(());
         };
@@ -2158,7 +2155,7 @@ impl SessionService {
             EstablishmentOrigin::Selection => None,
             EstablishmentOrigin::Creation {
                 stage: CreationStage::Admitted,
-            } => Some((self.acp_supervisor.clone(), reservation.lease().clone())),
+            } => Some((self.acp_supervisor.clone(), lease.clone())),
             _ => return Ok(()),
         };
         let attempt = Arc::clone(attempt);
@@ -2365,12 +2362,16 @@ impl SessionService {
         if no_revive && needs_resume {
             return Err(SendTurnError::RevivalRefused);
         }
-        let preflight_reservation = resume_reservation.as_ref();
+        let preflight = resume_reservation.as_ref().and_then(|reservation| {
+            reservation
+                .establishment
+                .as_ref()
+                .map(|attempt| (attempt, reservation.lease()))
+        });
         if needs_resume {
             match self.waits_on_missing_container(id).await {
                 Some(true) => {
-                    self.restore_preflight_selection(preflight_reservation)
-                        .await?;
+                    self.restore_preflight_selection(preflight).await?;
                     return Err(SendTurnError::ContainerMissing);
                 }
                 Some(false) => {}
@@ -2421,8 +2422,7 @@ impl SessionService {
                             // The hook's own failure, not a login refusal: the caller keeps
                             // the turn and its pending turn.
                             Ok(hook) => {
-                                self.restore_preflight_selection(preflight_reservation)
-                                    .await?;
+                                self.restore_preflight_selection(preflight).await?;
                                 return Err(SendTurnError::HookFailed(hook.to_string()));
                             }
                             // A runtime that cannot log in is refused by the launch itself,
@@ -2434,8 +2434,7 @@ impl SessionService {
                     Err(_) => Ok(()),
                 };
                 if let Err(blocked) = gate {
-                    self.restore_preflight_selection(preflight_reservation)
-                        .await?;
+                    self.restore_preflight_selection(preflight).await?;
                     // The held session resumes after the login under automatic authority,
                     // which a stop token fences: admit the explicit revival now. The
                     // reservation is dropped at once; a stop landing later still wins.
