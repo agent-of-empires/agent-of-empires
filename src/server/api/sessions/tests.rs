@@ -5672,6 +5672,62 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
     assert_eq!(made.fork_pending, None);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_sandboxed_fork_is_judged_by_the_session_it_copies() {
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    let home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let _runtime = crate::session::test_support::install_login_shell_path_command(
+        home.path(),
+        "docker",
+        CREATING_DOCKER,
+    );
+    crate::session::test_support::take_over_claude();
+    let own_adapter = serde_json::json!({
+        "agent_acp_cmd": { "claude": "/x/acp.sh" },
+        "agent_execution_as": { "claude": "claude" },
+        "agent_config_dir": { "claude": home.path().join("wrapped") },
+    });
+    std::fs::create_dir(home.path().join("wrapped")).unwrap();
+    save_claude_folder_profile("work", "/work", own_adapter);
+    for profile in ["test", "other"] {
+        save_claude_folder_profile(profile, "/other", serde_json::json!({}));
+    }
+    let mut wrapped = fork_source("a-wrapped", FORK_PARENT_ACP_ID, true);
+    wrapped.source_profile = "work".into();
+    crate::session::test_support::admit_sandbox_store(&wrapped);
+    wrapped.mcp_toggles.insert("wrapped".into(), false);
+    let mut own = fork_source("b-boxed", FORK_PARENT_ACP_ID, true);
+    own.mcp_toggles.insert("kept".into(), false);
+    let state = state_in_work(vec![wrapped, own]).await;
+    let project = tempfile::tempdir().unwrap();
+    for (profile, want) in [
+        ("test", StatusCode::CREATED),
+        ("other", StatusCode::BAD_REQUEST),
+    ] {
+        let request = serde_json::json!({
+            "path": project.path(), "tool": "claude", "view": "structured",
+            "profile": profile, "fork_from": FORK_PARENT_ACP_ID,
+        });
+        let (status, _, body) = post_create_raw(&state, request).await;
+        assert_eq!(status, want, "{profile}: {body}");
+        if want == StatusCode::CREATED {
+            let rows = state.instances.read().await;
+            let fork = rows.iter().find(|row| body["id"] == *row.id).unwrap();
+            assert!(created_fork_is(
+                fork,
+                ForkOutcome::Boxed,
+                FORK_PARENT_ACP_ID
+            ));
+        } else {
+            assert_eq!(body["error"], "fork_unsupported", "{profile}: {body}");
+        }
+    }
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {

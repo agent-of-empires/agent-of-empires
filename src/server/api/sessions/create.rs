@@ -185,20 +185,20 @@ pub(super) fn create_body_has_conflicting_sources(body: &CreateSessionBody) -> b
         > 1
 }
 
-/// What a Structured fork takes from a sandboxed source.
-struct SandboxedForkSource {
-    store: std::path::PathBuf,
-    sandbox: super::cli_create::InheritedSandbox,
-    mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
-    workspace: Option<crate::session::WorkspaceInfo>,
+/// Rows of the fork's own profile come first, so it can always stay there.
+fn sort_fork_sources(rows: &mut [Instance], profile: &str) {
+    let own = crate::session::config::effective_profile(profile);
+    rows.sort_by_key(|row| (row.effective_profile() != own, row.id.clone()));
 }
 
-/// The sandboxed session a Structured fork copies, or `None` when the source runs on the host
-/// or no row records it. Any host row recording a `fork_from` conversation makes it a host one.
+/// The sandboxed session a Structured fork copies and its store, or `None` when the source runs
+/// on the host or no row records it. Any host row recording a `fork_from` conversation makes it
+/// a host one.
 async fn sandboxed_fork_source(
     state: &Arc<AppState>,
     body: &CreateSessionBody,
-) -> Result<Option<SandboxedForkSource>, axum::response::Response> {
+    profile: &str,
+) -> Result<Option<(std::path::PathBuf, Instance)>, axum::response::Response> {
     if body.view != Some(crate::session::View::Structured) {
         return Ok(None);
     }
@@ -259,30 +259,24 @@ async fn sandboxed_fork_source(
             ),
         ));
     }
-    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    sort_fork_sources(&mut rows, profile);
     let tool = body.tool.clone();
     let picked = tokio::task::spawn_blocking(move || {
         let mut refusal = None;
-        let source =
-            rows.iter().find_map(
-                |row| match crate::session::conversation_carry::fork_source_store(row) {
-                    // The fork's sandbox has the store of its own tool.
-                    Ok(_) if row.tool != tool => {
-                        refusal = Some(FORK_AGENT_MISMATCH);
-                        None
-                    }
-                    Ok(store) => Some(SandboxedForkSource {
-                        store,
-                        sandbox: row.into(),
-                        mcp_toggles: row.mcp_toggles.clone(),
-                        workspace: row.workspace_info.clone(),
-                    }),
-                    Err(reason) => {
-                        refusal.get_or_insert(reason);
-                        None
-                    }
-                },
-            );
+        let source = rows.into_iter().find_map(|row| {
+            match crate::session::conversation_carry::fork_source_store(&row) {
+                // The fork's sandbox has the store of its own tool.
+                Ok(_) if row.tool != tool => {
+                    refusal = Some(FORK_AGENT_MISMATCH);
+                    None
+                }
+                Ok(store) => Some((store, row)),
+                Err(reason) => {
+                    refusal.get_or_insert(reason);
+                    None
+                }
+            }
+        });
         match (source, refusal) {
             (None, Some(reason)) => Err(reason),
             (source, _) => Ok(source),
@@ -1984,14 +1978,15 @@ pub(crate) async fn create_session_with(
         .claim_creation_profile(body.profile.as_deref().unwrap_or(&default_profile));
     drop(namespace);
 
-    let sandboxed_source = match sandboxed_fork_source(&state, &body).await {
-        Ok(source) => source.map(|source| {
-            let inherited = source.sandbox;
+    let source_profile = body.profile.as_deref().unwrap_or(&default_profile);
+    let sandboxed_source = match sandboxed_fork_source(&state, &body, source_profile).await {
+        Ok(source) => source.map(|(store, row)| {
+            let inherited = super::cli_create::InheritedSandbox::from(&row);
             body.sandbox = Some(true);
             body.sandbox_image = Some(inherited.image).filter(|image| !image.trim().is_empty());
             body.extra_env = inherited.extra_env;
             body.hook_env = inherited.hook_env;
-            (source.store, source.mcp_toggles, source.workspace)
+            (store, row)
         }),
         Err(response) => return response,
     };
@@ -2248,11 +2243,16 @@ pub(crate) async fn create_session_with(
                     return api_error(StatusCode::BAD_REQUEST, "fork_unsupported", message);
                 }
             }
-            // A host fork reads the host's copy, so sandboxed rows of the conversation don't count.
-            fork_parents = rows;
-            fork_parents.retain(|row| sandbox || !row.is_sandboxed());
-            let own = crate::session::config::effective_profile(validation_profile);
-            fork_parents.sort_by_key(|row| (row.effective_profile() != own, row.id.clone()));
+            fork_parents = match &sandboxed_source {
+                Some((_, copied)) => vec![copied.clone()],
+                // A host fork reads the host's copy, so sandboxed rows don't count.
+                None => {
+                    let mut hosts = rows;
+                    hosts.retain(|row| !row.is_sandboxed());
+                    sort_fork_sources(&mut hosts, validation_profile);
+                    hosts
+                }
+            };
         }
     }
 
@@ -2556,10 +2556,7 @@ pub(crate) async fn create_session_with(
     }
 
     if let Some(crate::session::ForkSeed::Structured { source_store, .. }) = &mut fork_seed {
-        if let Some((store, toggles, workspace)) = sandboxed_source {
-            *source_store = Some(store);
-            (fork_toggles, fork_workspace) = (toggles, workspace);
-        }
+        *source_store = sandboxed_source.map(|(store, _)| store);
     }
 
     let initial_turn = initial_turn.or(body

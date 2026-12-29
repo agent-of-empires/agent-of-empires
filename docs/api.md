@@ -1223,8 +1223,8 @@ waiting to be reset, an agent whose integration names no conversation file, and
 a plugin's own adapter or adapter arguments without a user `agent_acp_cmd`. A
 fork of a host session runs on the host, and `"sandbox": true` on it returns `400 fork_unsupported`. For
 `fork_from`, the source is on the host when any session on the host records the
-conversation, and otherwise it is the recording session with the lowest ID whose
-store is ready. An ID no session records counts as on the host, so the fork is
+conversation. Otherwise it is a recording session whose store is ready, one in the
+fork's own profile first, then the lowest ID. An ID no session records counts as on the host, so the fork is
 accepted and fails when the agent starts if the host does not have that
 conversation.
 
@@ -1233,7 +1233,8 @@ profiles run the same registry adapter. A sandboxed fork also needs the new prof
 to run the `tool` as that adapter's agent. A fork on the host also needs it to use
 the Claude folder recorded with the conversation. When none is recorded, the
 source's current settings stand in, so a folder changed since then isn't noticed.
-When several sessions record the `fork_from` conversation, one that fits is enough.
+When several sessions on the host record the `fork_from` conversation, one that fits
+is enough. A sandboxed fork is judged by the session it copies.
 Each side is judged by its profile, its repository's config and the checkout,
 workspace and command the new session will launch with, before any checkout is
 created. A host fork is refused when its profile has a `before_session` hook, which
