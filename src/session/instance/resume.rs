@@ -936,7 +936,7 @@ impl Instance {
         self.plugin_captures(self.active_execution.as_ref())
     }
 
-    pub(super) fn plugin_captures(&self, launch: Option<&crate::session::ActiveExecution>) -> bool {
+    pub(super) fn plugin_captures(&self, launch: Option<&ActiveExecution>) -> bool {
         launch
             .and_then(|active| active.capture_plugin.as_deref())
             .is_some_and(|plugin| crate::plugin::agent_integration::owns_capture(self, plugin))
