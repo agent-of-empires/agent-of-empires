@@ -44,12 +44,13 @@ interface Props {
 
 export function ToolCard({ tool, result: sent, nested }: Props) {
   const profile = useAgentProfile();
-  // The daemon's sentence is not output: a card would count its lines or list it as a match.
-  const withheld = sent?.outputRedacted === true;
-  const result = withheld ? { ...sent, text: "" } : sent;
   // A child's launch card, however the transcript folded it, shows its roster state.
   const hasRecord = useSubagentFor(tool.id) !== undefined;
   const delegated = hasRecord && !nested && !classifyWorkflow(tool, profile);
+  // The daemon's sentence is not output: a card would count its lines or list it as a match.
+  // A sub-agent card shows it as the report.
+  const withheld = sent?.outputRedacted === true && !delegated;
+  const result = withheld ? { ...sent, text: "" } : sent;
   const card = delegated ? (
     <SubagentCard tool={tool} result={result} children={[]} />
   ) : (
@@ -68,7 +69,7 @@ export function ToolCard({ tool, result: sent, nested }: Props) {
   return (
     <ToolIdProvider id={tool.id}>
       {content}
-      {withheld && <p className="px-3 pb-1 text-xs md:text-meta italic text-text-muted">{sent.text}</p>}
+      {withheld && <p className="px-3 pb-1 text-meta italic text-text-secondary">{sent.text}</p>}
     </ToolIdProvider>
   );
 }
