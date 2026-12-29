@@ -24,34 +24,35 @@ import AppPublisher from '../../components/AppPublisher.astro';
 
       <h2>What stays on your device</h2>
       <ul>
-        <li>The app keeps your list of servers, what you allowed each of them, and its settings, with how much speech one server turned into text for others.</li>
-        <li>Each server's page keeps its sign-in, its settings, copies of conversations, drafts and files you did not send, as in a browser. "Sign out" in the dashboard's menu deletes the sign-in and the copies. Old copies also go, but not on a fixed day.</li>
+        <li>The app keeps your list of servers, their colors, what you allowed each of them, its own settings, and how much speech one server turned into text for others.</li>
+        <li>Each server's page keeps its sign-in, its settings, copies of conversations, drafts and files you did not send, as in a browser. Old copies are cleared from time to time. "Sign out" in the dashboard's menu, there with a passphrase, ends the sign-in and clears most copies while the server can be reached.</li>
         <li>For notifications, the app keeps keys, names, addresses and the icon's number in a store of Apple's system.</li>
-        <li>Removing a server deletes what its page keeps, also messages you have not sent. A sign-in that several servers share can stay.</li>
+        <li>Removing a server clears what its page keeps, also messages you have not sent. That can fail, and a sign-in that several servers share can stay. <a href="/app/support/#remove">What to do then</a></li>
       </ul>
 
       <h2>What goes to your server</h2>
       <p>
         A server is a computer that runs aoe, usually your own. The app asks a new address whether aoe is there. While open, it
-        stays connected to your whole list.
+        contacts every server in your list.
       </p>
       <ul>
-        <li>A service between you and your server, such as Tailscale or Cloudflare, passes your data on.</li>
-        <li>Your server keeps a list of <a href="/guides/web-dashboard/#authentication">signed-in devices</a>: the whole text with which your device names itself, its internet address, times, and values to check the sign-in. This is for a limited time, not to the day. To end it sooner, sign out, or revoke the device under Settings, Devices &amp; passkeys. Removing the server in the app is not enough.</li>
-        <li>aoe's log there can hold the same, and errors of the page. By default it is limited by size, not by time.</li>
+        <li>A service between you and your server, such as Tailscale or Cloudflare, passes your data on, and some can read it.</li>
+        <li>A server with a passphrase keeps a list of <a href="/guides/web-dashboard/#authentication">signed-in devices</a>: the whole text with which your device names itself, an internet address, times, and values to check the sign-in. aoe clears old ones from time to time. To end one sooner, sign out, or revoke the device under Settings, Devices &amp; passkeys. Removing the server in the app is not enough.</li>
+        <li>aoe's log there can hold that text, the address, times, session names and errors of the page. By default it is limited by size, not by time.</li>
         <li>The coding agents on your server get your messages. What they keep, and send to an AI service, depends on them.</li>
-        <li>Sessions stay there until you delete them. By default they then wait in the Trash for a limited time.</li>
+        <li>Sessions stay there until they are deleted. By default they go to the Trash first, which aoe empties after a while.</li>
       </ul>
 
       <h2>Dictation</h2>
       <p>
         A recording goes to your server, or to another of yours that you chose in the app's settings. aoe does not save it. It
-        goes on to the speech service set up there, with some words to expect. That is a speech server of your own, or a service
+        goes on to the speech service set up there, with some words to expect, such as the session's title. That is a speech server of your own, or a service
         such as OpenAI, ElevenLabs or xAI.
       </p>
       <p>
-        With a speech server of your own, your server also keeps words you corrected, before and after, with a count and times,
-        but not the message. Old ones go, but not on a fixed day; dismissed ones stay longer. My words, your own list, stays
+        With a speech server of your own, your server also keeps words you corrected, before and after, with a count and a date,
+        but not the message. aoe clears old ones from time to time. Ones you dismissed stay until newer ones take their place or
+        you delete them. My words, your own list, stays
         until you delete it. You can turn corrections off under Settings, Speech. To delete them all, delete{' '}
         <code>speech-fixes.json</code> in <a href="/docs/guides/configuration/#file-locations">aoe's folder</a> there.{' '}
         <a href="/docs/structured-view/interface/#dictation">More about dictation</a>
@@ -59,8 +60,10 @@ import AppPublisher from '../../components/AppPublisher.astro';
 
       <h2>Camera, microphone and photos</h2>
       <p>
-        Your device asks you before the app uses the camera or the microphone. The app reads sign-in codes with the camera and
-        does not save that picture. A server's page can use both, and your photos, when you attach a picture or dictate.
+        Your device asks you before the app first uses the camera or the microphone. The app reads sign-in codes with the
+        camera and does not save that picture. A server's page gets no camera, and the microphone only after you allow it and
+        while it is the open page in the app. To attach a picture, you pick or take it in Apple's own window. The page gets
+        only that.
       </p>
 
       <h2>What goes to Expo and Apple</h2>
@@ -74,12 +77,12 @@ import AppPublisher from '../../components/AppPublisher.astro';
       <p>
         <strong>Notifications.</strong> Only if you turn them on, Expo also gets a second random number, the app's id and Apple's
         address for your device. Your server keeps an address of your device, keys, the text with which it names itself, times,
-        and values that tie this to your sign-in. It sends notifications and the icon's number through Expo and Apple. Expo also sees your server's internet address. The content
+        and values that tie this to your sign-in. It sends notifications through Expo and Apple. Expo also sees your server's internet address. The content
         is encrypted for your device; they see its address, a neutral text and technical values.
       </p>
       <p>
-        To delete this from your server, turn notifications off in its dashboard or sign out there. Your device's settings, or
-        deleting the app, are not enough. By <a href="https://expo.dev/privacy">its privacy policy</a>, Expo keeps data only as long
+        To delete this from your server, but not from Expo, turn notifications off in its dashboard or sign out there, while it can be reached.
+        Your device's settings, or deleting the app, are not enough. By <a href="https://expo.dev/privacy">its privacy policy</a>, Expo keeps data only as long
         as reasonably necessary for its purposes and protects it with reasonable security measures.
       </p>
 
@@ -92,8 +95,8 @@ import AppPublisher from '../../components/AppPublisher.astro';
       <h2>What you can do</h2>
       <p>
         Take back the camera, the microphone or notifications in your device's settings at any time. Delete the app to delete
-        what it keeps there. What it keeps for notifications may stay in Apple's system, and on a Mac its other data too. For
-        questions, write to the address above.
+        most of what it keeps there. What it keeps for notifications, backups of your device, and on a Mac its other data can
+        stay.
       </p>
     </div>
   </main>
