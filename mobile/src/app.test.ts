@@ -20,7 +20,7 @@ import { parseServer, readStoredServers, serverList, type Server } from "./serve
 import { readScan } from "./scan.ts";
 import { countWaiting } from "./sessions.ts";
 import { PAGE_COLORS, readStoredLooks, type Look } from "./theme.ts";
-import { loadAgain } from "./unsaved.ts";
+import { loadAgain, Questions } from "./unsaved.ts";
 import { wayBack } from "./wayBack.ts";
 
 const HOME = { origin: "https://mini.example.ts.net", name: "mini" };
@@ -620,8 +620,8 @@ test("a page is asked whether something is not saved, and stores its drafts then
     if (dirty) event.preventDefault();
   };
   for (dirty of [false, true]) {
-    vm.runInContext(unsavedScript, context);
-    assert.deepEqual(readMessage(sent.pop()!, "k"), { kind: "unsaved", unsaved: dirty });
+    vm.runInContext(unsavedScript(7), context);
+    assert.deepEqual(readMessage(sent.pop()!, "k"), { kind: "unsaved", id: 7, unsaved: dirty });
   }
 });
 
@@ -629,9 +629,9 @@ test("a page goes to a notification itself, or says what loading it would lose",
   const { sent, context } = page(async () => new Response());
   const link = `${HOME.origin}/session/s-1`;
   for (const [takes, dirty, answer] of [
-    [true, true, { kind: "went" }],
-    [false, true, { kind: "unsaved", unsaved: true }],
-    [false, false, { kind: "unsaved", unsaved: false }],
+    [true, true, { kind: "went", id: 7 }],
+    [false, true, { kind: "unsaved", id: 7, unsaved: true }],
+    [false, false, { kind: "unsaved", id: 7, unsaved: false }],
   ] as const) {
     context.window.dispatchEvent = (event: Event) => {
       const mine = event.type === "aoe-app-open";
@@ -639,12 +639,25 @@ test("a page goes to a notification itself, or says what loading it would lose",
       if (mine ? takes : dirty) event.preventDefault();
       return !event.defaultPrevented;
     };
-    vm.runInContext(goScript(link), context);
+    vm.runInContext(goScript(link, 7), context);
     assert.deepEqual(
       sent.splice(0).map((said) => readMessage(said, "k")),
       [answer],
     );
   }
+});
+
+test("an answer that comes too late, or from a page that is gone, settles no later question", async () => {
+  const page = new Questions<string>();
+  assert.equal(await page.ask(1, "silence", () => {}), "silence");
+  let second = 0;
+  const later = page.ask(100, "silence", (id) => (second = id));
+  page.answered(second - 1, "nothing unsaved");
+  page.answered(second, "unsaved");
+  assert.equal(await later, "unsaved");
+  const last = page.ask(100, "silence", () => {});
+  page.end("gone");
+  assert.equal(await last, "gone");
 });
 
 test("a page with something unsaved loads again only after a yes", async () => {

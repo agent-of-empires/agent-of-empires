@@ -81,9 +81,9 @@ export function bridgeScript(key: string, serverName: string, theme: PageTheme |
     setCount: function (badge, badgeAt) { post({ kind: "count", badge: badge, badgeAt: badgeAt }); }
   };
   // For unsavedScript.
-  window.aoeAppUnsaved = function (unsaved) { post({ kind: "unsaved", unsaved: unsaved }); };
+  window.aoeAppUnsaved = function (id, unsaved) { post({ kind: "unsaved", id: id, unsaved: unsaved }); };
   // For goScript.
-  window.aoeAppWent = function () { post({ kind: "went" }); };
+  window.aoeAppWent = function (id) { post({ kind: "went", id: id }); };
   ${speechScript}
   ${themeScript(theme)}
   ${push ? pushScript : ""}
@@ -281,10 +281,10 @@ true;`;
 
 /** Has the dashboard go to one of its addresses by itself (web/src/lib/phoneApp.ts). When it does not, as an older one or
  *  a sign-in page, it is asked what `unsavedScript` asks. */
-export const goScript = (link: string) => `(function () {
+export const goScript = (link: string, id: number) => `(function () {
   var open = new CustomEvent("aoe-app-open", { cancelable: true, detail: ${JSON.stringify(new URL(link).href)} });
-  if (window.dispatchEvent(open)) { ${unsavedScript} }
-  else window.aoeAppWent();
+  if (window.dispatchEvent(open)) { ${unsavedScript(id)} }
+  else window.aoeAppWent(${id});
 })();
 true;`;
 
@@ -440,10 +440,10 @@ true;`;
 }
 
 /** As when the page closes: the dashboard stores drafts, and objects while a change is not saved. */
-export const unsavedScript = `(function () {
+export const unsavedScript = (id: number) => `(function () {
   var leaving = new Event("beforeunload", { cancelable: true });
   window.dispatchEvent(leaving);
-  window.aoeAppUnsaved(leaving.defaultPrevented);
+  window.aoeAppUnsaved(${id}, leaving.defaultPrevented);
 })();
 true;`;
 
@@ -472,9 +472,9 @@ export type BridgeMessage =
   /** What came of `lendScript`. Whether it is one, speech.ts decides. */
   | { kind: "speech-answer"; id: unknown; answer: unknown }
   /** The answer to `unsavedScript`. */
-  | { kind: "unsaved"; unsaved: boolean }
+  | { kind: "unsaved"; id: unknown; unsaved: boolean }
   /** The dashboard goes to the address of `goScript` itself. */
-  | { kind: "went" }
+  | { kind: "went"; id: unknown }
   | { kind: "push"; call: PushCall; id: string }
   /** How much waits on this server, and since when by its own clock. */
   | { kind: "count"; badge: number; badgeAt: number }
@@ -496,10 +496,11 @@ export function readMessage(data: string, key: string): BridgeMessage | null {
     case "open-servers":
     case "switcher":
     case "other":
-    case "went":
       return { kind: message.kind };
+    case "went":
+      return { kind: "went", id: message.id };
     case "unsaved":
-      return { kind: "unsaved", unsaved: message.unsaved === true };
+      return { kind: "unsaved", id: message.id, unsaved: message.unsaved === true };
     case "size":
       return message.by === 1 || message.by === 0 || message.by === -1 ? { kind: "size", by: message.by } : null;
     case "look": {

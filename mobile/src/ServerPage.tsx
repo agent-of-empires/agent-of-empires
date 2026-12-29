@@ -34,7 +34,7 @@ import type { ServerState } from "./sessions.ts";
 import { readThemes, type AppTheme, type PageTheme } from "./sharedTheme.ts";
 import { useStyles, type Colors, type Look } from "./theme.ts";
 import { listThemesScript, setThemeScript } from "./themePage.ts";
-import { loadAgain } from "./unsaved.ts";
+import { loadAgain, Questions } from "./unsaved.ts";
 import { wayBack } from "./wayBack.ts";
 
 export interface ServerPageHandle {
@@ -124,9 +124,7 @@ export function ServerPage(props: {
 
   const loaded = useRef(false);
   const failed = useRef(false);
-  /** What the page was asked, and has not answered yet. It answers in the same order. */
-  const waiting = useRef<((answer: Went) => void)[]>([]);
-  const nobodyAnswers = () => waiting.current.splice(0).forEach((done) => done("ended"));
+  const [questions] = useState(() => new Questions<Went>());
   // A proxy or tunnel answers for a server that is off, which the web view does not count as an error.
   const [refused, setRefused] = useState(false);
   /** Nothing of the page is there yet. */
@@ -135,7 +133,7 @@ export function ServerPage(props: {
   const fail = () => {
     failed.current = true;
     loaded.current = false;
-    nobodyAnswers();
+    questions.end("ended");
     onState(origin, { kind: "unreachable" });
     props.onShell(origin, "other");
     watch.fails();
@@ -143,7 +141,7 @@ export function ServerPage(props: {
   const reload = () => {
     // iOS may have ended the page in the background: nothing of it is left to lose.
     loaded.current = false;
-    nobodyAnswers();
+    questions.end("ended");
     onState(origin, { kind: "connecting" });
     props.onShell(origin, "loading");
     arriving.current = true;
@@ -198,17 +196,10 @@ export function ServerPage(props: {
       web.current?.injectJavaScript(listThemesScript(id));
     });
 
-  const ask = async (script: string): Promise<Went> => {
-    if (!loaded.current) return "ended";
-    return new Promise((resolve) => {
-      waiting.current.push(resolve);
-      setTimeout(() => {
-        waiting.current = waiting.current.filter((done) => done !== resolve);
-        resolve("unsaved");
-      }, ANSWER_LIMIT_MS);
-      web.current?.injectJavaScript(script);
-    });
-  };
+  const ask = async (script: (id: number) => string): Promise<Went> =>
+    loaded.current
+      ? questions.ask(ANSWER_LIMIT_MS, "unsaved", (id) => web.current?.injectJavaScript(script(id)))
+      : "ended";
   const unsaved = async () => (await ask(unsavedScript)) === "unsaved";
 
   const signedOff = useRef<((gone: boolean) => void) | null>(null);
@@ -216,7 +207,7 @@ export function ServerPage(props: {
     retry,
     goBack: () => web.current?.goBack(),
     unsaved,
-    go: (link) => ask(goScript(link)),
+    go: (link) => ask((id) => goScript(link, id)),
     listThemes,
     lend: (id, request) => web.current?.injectJavaScript(lendScript(origin, id, request)),
     closeKeyboard: () => web.current?.injectJavaScript(closeKeyboardScript),
@@ -303,8 +294,8 @@ export function ServerPage(props: {
           } else if (message.kind === "switcher" || message.kind === "other") props.onShell(origin, message.kind);
           else if (message.kind === "size") {
             if (inFront) sizes?.change(message.by, "page");
-          } else if (message.kind === "unsaved") waiting.current.shift()?.(message.unsaved ? "unsaved" : "free");
-          else if (message.kind === "went") waiting.current.shift()?.("went");
+          } else if (message.kind === "unsaved") questions.answered(message.id, message.unsaved ? "unsaved" : "free");
+          else if (message.kind === "went") questions.answered(message.id, "went");
           else if (message.kind === "look") props.onLook(origin, message.look);
           else if (message.kind === "push") answer(message.call, message.id);
           else if (message.kind === "count") {
@@ -321,7 +312,7 @@ export function ServerPage(props: {
               .then((reply) => web.current?.injectJavaScript(speechAnswerScript(origin, request.id, reply)));
           } else if (message.kind !== "connecting") onState(origin, message);
           else {
-            nobodyAnswers();
+            questions.end("ended");
             arriving.current = false;
             setLedTo(null);
             // One from the cache may have an earlier theme.
