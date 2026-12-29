@@ -3110,9 +3110,35 @@ mod tests {
         finished.wait().unwrap();
     }
 
-    /// The pre-signal capture reads the kernel process list, not `ps`, and finds a child.
+    /// Pre-signal capture must not depend on `ps` starting (#7978): with `ps` unavailable on
+    /// `PATH`, it still reads the kernel process list and finds the child. Runs in a child
+    /// process so the empty `PATH` cannot race other tests that spawn by name.
     #[test]
-    fn descendant_capture_reads_the_kernel_process_list() {
+    fn descendant_capture_reads_the_kernel_process_list_without_ps() {
+        const CHILD: &str = "_AOE_DESCENDANT_CAPTURE_WITHOUT_PS";
+        if std::env::var_os(CHILD).is_none() {
+            let no_bin = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!(
+                        "{module}::descendant_capture_reads_the_kernel_process_list_without_ps"
+                    ),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("PATH", no_bin.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         use std::io::BufRead as _;
         use std::os::unix::process::CommandExt as _;
         struct Group(std::process::Child);
@@ -3123,9 +3149,13 @@ mod tests {
                 let _ = self.0.wait();
             }
         }
+        assert!(
+            Command::new("ps").output().is_err(),
+            "test PATH must not resolve ps"
+        );
         let mut shell = Group(
-            Command::new("sh")
-                .args(["-c", "sleep 300 & echo $!; wait"])
+            Command::new("/bin/sh")
+                .args(["-c", "/bin/sleep 300 & echo $!; wait"])
                 .process_group(0)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
