@@ -2341,6 +2341,23 @@ fn acp_agent_cli_needs_api_75_and_a_bare_binary_and_allowed_env() {
 }
 
 #[test]
+fn acp_structured_fork_requires_api_75() {
+    let body = acp_body(&ACP.replace(
+        "[agent_integrations.acp.proxy]",
+        "structured_fork = true\n[agent_integrations.acp.proxy]",
+    ));
+    let acp = parse(75, &body).agent_integrations[0].acp.clone().unwrap();
+    assert_eq!(acp.structured_fork, Some(true));
+    let errors = invalid(74, &body);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("structured_fork requires api_version >= 75")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn acp_initial_mode_requires_api_60() {
     let body = acp_body(&ACP.replace(
         "[[agent_integrations.acp.profile.modes]]",
@@ -2469,7 +2486,7 @@ fn managed_argv_requires_api_72_and_strict_tokens() {
         ),
         (
             "switches = [\"--continue\"]\nselector_flags = [\"--continue\"]",
-            "selector or resume flag",
+            "selector, resume or fork flag",
         ),
     ] {
         let errors = invalid(72, &declaration(bad));
@@ -2479,6 +2496,112 @@ fn managed_argv_requires_api_72_and_strict_tokens() {
         );
     }
     assert!(PluginManifest::from_toml_str(&manifest(72, &declaration("unknown = []"))).is_err());
+}
+
+#[test]
+fn fork_requires_api_75_and_a_flag_only_template() {
+    let declaration = |args: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch.managed_argv]\nswitches = [\"--verbose\"]\n\
+             [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--resume\"\n\
+             [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+             host = \"pane_scoped\"\nsandbox = \"unsupported\"\n\
+             [agent_integrations.launch.fork]\nargs = \"{args}\"\n"
+        )
+    };
+    parse(75, &declaration("--fork {parent}"));
+    let preassigned = |args: &str| {
+        declaration(args)
+            .replace(
+                "kind = \"flag\"\nflag = \"--resume\"",
+                "kind = \"flag_pair\"\nexisting = \"--resume\"\nnew_session = \"--session-id\"",
+            )
+            .replace(
+                "sandbox = \"unsupported\"",
+                "sandbox = \"unsupported\"\npreassign = true",
+            )
+    };
+    let captured = |caps: &str, body: String| {
+        format!(
+            "capabilities = [{caps}]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"worker\"]\n\
+             {body}[agent_integrations.session_id]\nmethod = \"example.session_id\"\n"
+        )
+    };
+    let worker = "\"runtime.worker\"";
+    let granted = "\"runtime.worker\", \"session.write\"";
+    let minting = "--resume {parent} --fork-session --session-id {child}";
+    let takeover = |body: String| body.replace("\"example\"", "\"claude\"");
+    parse(75, &captured(granted, preassigned(minting)));
+    parse(75, &takeover(preassigned(minting)));
+    let bare =
+        takeover("[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n".into());
+    parse(74, &captured(worker, bare.clone()));
+    for body in [
+        declaration("--fork {parent}"),
+        preassigned(minting),
+        takeover(preassigned(minting)),
+        bare,
+    ] {
+        let errors = invalid(75, &captured(worker, body));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("session.write capability")),
+            "{errors:?}"
+        );
+    }
+    for body in [declaration(minting), takeover(declaration(minting))] {
+        let errors = invalid(75, &captured(granted, body));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("capture.preassign = true")),
+            "{errors:?}"
+        );
+    }
+    for args in ["--fork {parent}", minting] {
+        let unsupported = preassigned(args).replace(
+            "host = \"pane_scoped\"\nsandbox = \"unsupported\"",
+            "host = \"unsupported\"\nsandbox = \"pane_scoped\"",
+        );
+        let errors = invalid(75, &captured(granted, unsupported));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("fork requires launch.capture.host")),
+            "{args}: {errors:?}"
+        );
+    }
+    let long = format!("--{} {{parent}}", "a".repeat(130));
+    for (version, args, want) in [
+        (74, "--fork {parent}", "fork requires api_version >= 75"),
+        (75, "", "fork.args must be"),
+        (75, "--fork", "fork.args must be"),
+        (75, "{parent} --fork", "fork.args must be"),
+        (75, "fork {parent}", "fork.args must be"),
+        (75, "--fork={parent}", "fork.args must be"),
+        (75, "--fork {parent} {child}", "fork.args must be"),
+        (75, "--fork {parent} --from {parent}", "fork.args must be"),
+        (75, "--fork {parent} --id {other}", "fork.args must be"),
+        (75, "--fork {parent} --x;ls", "fork.args must be"),
+        (75, long.as_str(), "fork.args must be"),
+        (75, "--verbose {parent}", "selector, resume or fork flag"),
+        (75, "--fork {parent} --id {child}", "requires session_id"),
+    ] {
+        let errors = invalid(version, &declaration(args));
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{args}: {errors:?}"
+        );
+    }
+    let uncaptured = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+                      [agent_integrations.launch.fork]\nargs = \"--fork {parent}\"\n";
+    let errors = invalid(75, uncaptured);
+    assert!(
+        errors.iter().any(|e| e.contains("requires launch.capture")),
+        "{errors:?}"
+    );
 }
 
 #[test]

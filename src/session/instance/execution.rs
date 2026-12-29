@@ -2090,13 +2090,9 @@ impl Instance {
     /// an explicit use or fork would otherwise fail the binding check and a
     /// default restart would lose the recorded store. A store-backed declaration
     /// resolves that same route itself, so it still answers the launch.
-    fn retains_bundled_execution(
-        &self,
-        target: Option<(&str, Option<&ConversationBinding>, bool)>,
-    ) -> bool {
+    pub(crate) fn retains_bundled_execution(&self, binding: Option<&ConversationBinding>) -> bool {
         crate::plugin::bundled_agents::definition(&self.tool).is_some()
-            && target
-                .and_then(|(_, binding, _)| binding)
+            && binding
                 .filter(|binding| binding.is_known())
                 .and_then(|binding| binding.execution.as_ref())
                 .is_some_and(|execution| !execution.stores.is_empty())
@@ -2215,7 +2211,9 @@ impl Instance {
                     &resolved,
                     Some(Ok(execution)) if !execution.binding.stores.is_empty()
                 );
-                if records_a_store || !self.retains_bundled_execution(target) {
+                if records_a_store
+                    || !self.retains_bundled_execution(target.and_then(|(_, binding, _)| binding))
+                {
                     return resolved.context("invalid agent declaration")?;
                 }
             }
@@ -3467,14 +3465,14 @@ impl ConversationState {
     }
 
     /// Falls back to `Default` if a launch spends this intent; returns whether it did.
-    pub(crate) fn promote_on_launch(&mut self, has_publisher: bool) -> bool {
+    pub(crate) fn promote_on_launch(&mut self, has_publisher: bool, plugin_captured: bool) -> bool {
         let is_fork = matches!(self.intent, ResumeIntent::Fork { .. });
         let promotes = matches!(self.intent, ResumeIntent::Cleared)
             || (is_fork && !self.awaits_fork_child())
             || (matches!(self.intent, ResumeIntent::Use(_)) && has_publisher);
         if promotes {
-            // Claude writes a fork's child only on its first prompt, so the parent outlives the launch.
-            if !is_fork || self.pending_fork_parent().is_none() {
+            // A fork's child may be unwritten after the launch, so the parent outlives it.
+            if !is_fork || self.pending_fork_parent(plugin_captured).is_none() {
                 self.resume_binding = None;
             }
             self.intent = ResumeIntent::Default;
@@ -3482,7 +3480,10 @@ impl ConversationState {
         promotes
     }
 
-    pub(crate) fn pending_fork_parent(&self) -> Option<&ConversationBinding> {
+    pub(crate) fn pending_fork_parent(
+        &self,
+        plugin_captured: bool,
+    ) -> Option<&ConversationBinding> {
         let child = self.session_id.as_deref()?;
         let binding = self.binding.as_ref()?;
         let execution = binding.execution.as_ref()?;
@@ -3491,9 +3492,13 @@ impl ConversationState {
                 .minted_launch
                 .as_ref()
                 .is_some_and(|minted| minted.session_id == child)
-            && crate::agents::native_definition(&execution.agent).is_some_and(|agent| {
-                agent.fork_strategy == crate::agents::ForkStrategy::ClaudeFork
-            })
+            && (plugin_captured
+                || crate::agents::native_definition(&execution.agent).is_some_and(|agent| {
+                    agent.fork_strategy
+                        == crate::agents::ForkStrategy::Template(
+                            crate::plugin::bundled_agents::CLAUDE_FORK_ARGS,
+                        )
+                }))
             && execution.filesystem == "host"
             && execution.cwd_filesystem == "host";
         self.resume_binding
@@ -5751,7 +5756,7 @@ sandbox = "unsupported"
             crate::session::fork::terminal_fork_seed(
                 instance.fork_parent_ref().unwrap(),
                 "child-uuid".into(),
-                false
+                &instance
             ),
             Ok(crate::session::ForkSeed::Terminal { .. })
         ));
@@ -5761,7 +5766,7 @@ sandbox = "unsupported"
             crate::session::fork::terminal_fork_seed(
                 instance.fork_parent_ref().unwrap(),
                 "child-uuid".into(),
-                false
+                &instance
             ),
             Err(crate::session::ForkDenied::UnqualifiedParent {
                 preallocated: false,

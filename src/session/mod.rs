@@ -117,9 +117,9 @@ pub use instance::{
     TMUX_SESSION_GONE_ERROR,
 };
 pub use instance::{
-    duplicate_session_error, is_duplicate_session, persist_session_with_storage,
-    HostHookApprovalRequired, PaneNotRunning, PassiveStatusPatch, ResumeIntent, SidWrite,
-    ToolLaunchUnavailable,
+    duplicate_session_error, is_duplicate_session, persist_session_guarded,
+    persist_session_with_storage, HostHookApprovalRequired, PaneNotRunning, PassiveStatusPatch,
+    ResumeIntent, SidWrite, ToolLaunchUnavailable,
 };
 pub use instance::{
     forget_before_start_resolution, BeforeStartHook, BeforeStartHookError, Releasing,

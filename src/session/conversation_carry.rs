@@ -1307,6 +1307,8 @@ pub(crate) fn carry_fork_parent(instance: &mut Instance) -> Result<()> {
 /// Why a sandboxed fork did not get its parent's conversation, in the user's words.
 #[derive(Debug, thiserror::Error)]
 enum ForkCopyRefusal {
+    #[error("This fork didn't start, because the source session's conversation id can't be used as a file name, so it wasn't copied into the sandbox. Delete this fork and start a new session.")]
+    UnsafeId,
     #[error("This fork didn't start, because the source session's conversation folder no longer exists. Delete this fork and fork a session that still has the conversation.")]
     StoreGone,
     #[error("This fork didn't start, because the source session's sandbox has no file for this conversation. Delete this fork and fork a session that still has the conversation.")]
@@ -1332,6 +1334,7 @@ enum ForkCopyRefusal {
 fn fork_store(instance: &Instance) -> Option<(&'static AgentDef<'static>, PathBuf)> {
     let profile = instance.effective_profile();
     let agent = crate::session::fork::structured_fork_native_agent(
+        &crate::acp::AgentRegistry::with_defaults(),
         &instance.tool,
         instance.agent_name.as_deref(),
         &resolve_config_or_warn(&profile).session,
@@ -1394,6 +1397,8 @@ fn try_copy_fork_conversation(
     child: &Instance,
     session_id: &str,
 ) -> Result<()> {
+    // The id names a file, and an ACP id can be any string.
+    anyhow::ensure!(is_valid_session_id(session_id), ForkCopyRefusal::UnsafeId);
     let (agent, child_store) = fork_store(child).context("the fork has no sandbox store")?;
     let layout = agent
         .native_store
@@ -2186,6 +2191,21 @@ esac
         assert_eq!(lines.read(&mut [0]).unwrap(), 1);
         let error = lines.read_to_end(&mut Vec::new()).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_fork_id_that_leaves_its_folder_is_never_copied() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().canonicalize().unwrap();
+        seed_transcript(&source, "real", FORK_SID, "a\n");
+        std::fs::write(source.join("projects/escape.jsonl"), "secret\n").unwrap();
+        let (child, store) = fork_child();
+
+        let error = copy_fork_conversation(&source, &child, "../escape").unwrap_err();
+        assert!(format!("{error:#}").contains("file name"), "{error:#}");
+        assert!(contents(&store).is_empty());
     }
 
     #[cfg(unix)]

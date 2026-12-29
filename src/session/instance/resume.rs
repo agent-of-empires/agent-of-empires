@@ -933,8 +933,11 @@ impl Instance {
 
     /// That plugin says with `session.capture.exists` whether a conversation was written.
     pub(super) fn plugin_captures_last_launch(&self) -> bool {
-        self.active_execution
-            .as_ref()
+        self.plugin_captures(self.active_execution.as_ref())
+    }
+
+    pub(super) fn plugin_captures(&self, launch: Option<&crate::session::ActiveExecution>) -> bool {
+        launch
             .and_then(|active| active.capture_plugin.as_deref())
             .is_some_and(|plugin| crate::plugin::agent_integration::owns_capture(self, plugin))
     }
@@ -976,7 +979,10 @@ impl Instance {
         }
         let on_disk = self.fork_child_on_disk();
         let spent = self.acp_session_id.is_some()
-            || self.conversation_state().pending_fork_parent().is_none()
+            || self
+                .conversation_state()
+                .pending_fork_parent(self.plugin_captures_last_launch())
+                .is_none()
             || self
                 .minted_launch
                 .as_ref()

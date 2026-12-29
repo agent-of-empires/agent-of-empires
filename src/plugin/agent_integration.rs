@@ -530,6 +530,11 @@ impl DeclaredAgent {
         self.plugin_id() == plugin && self.contribution().session_id.is_some()
     }
 
+    /// Whether the plugin's worker can report on a launch of this agent.
+    pub(crate) fn captures_launches(&self) -> bool {
+        self.contribution().session_id.is_some() && self.has_capability("session.write")
+    }
+
     /// Whether the declaration mints the conversation id itself on a fresh launch in this context.
     pub(crate) fn preassigns_in(&self, sandboxed: bool) -> bool {
         self.with_definition(|definition| {
@@ -609,37 +614,56 @@ impl DeclaredAgent {
         let mut definition = data.definition(entry, status)?;
         definition.mounts_hook_dir =
             status || entry.hooks.is_some() || definition.publishes_sandbox_sidecar();
-        // A manifest declares no fork mechanism or argv grammar, so a declaration
-        // that takes over a bundled tool keeps that fallback's: without it AoE reads a
-        // `--fork` launch as one that honours a reserved child id, and adopts a
-        // placeholder the agent never learns. The store stays the fallback's,
-        // which every route reads by native identity.
+        // A takeover that declares no fork keeps the fallback's whole fork. The argv
+        // grammar and the store, which every route reads by native identity, always
+        // stay the fallback's.
         let fallback = super::bundled_agents::definition(&entry.tool);
+        let mut kept_fork_flags = Vec::new();
         if let Some(fallback) = fallback {
-            definition.fork_strategy = fallback.fork_strategy;
-            definition.fork_host_only = fallback.fork_host_only;
+            if entry
+                .launch
+                .as_ref()
+                .is_none_or(|launch| launch.fork.is_none())
+            {
+                definition.fork_strategy = fallback.fork_strategy;
+                definition.fork_host_only = fallback.fork_host_only;
+                kept_fork_flags = fork_flags(fallback.fork_strategy);
+            }
             definition.native_store = fallback.native_store;
             definition.argv_grammar = fallback.argv_grammar();
         } else {
             definition.native_store = None;
         }
-        // An undeclared table stays the bundled one. A declared table replaces the
-        // switches, value options and refused subcommands; the bundled selector and
-        // hook-disabling rules describe the binary, so declared ones only add to them.
+        // An undeclared table stays the bundled one, else the generic one. A declared table
+        // replaces the switches, value options and refused subcommands; the bundled selector
+        // and hook-disabling rules describe the binary, so declared ones only add to them.
         let grammar = definition.argv_grammar();
         let argv_source = fallback
             .filter(|agent| agent.argv_grammar() == grammar)
             .or_else(|| bundled_agent_for(grammar));
         let bundled = argv_source.and_then(|agent| agent.managed_argv);
-        let floor = selector_floor(argv_source);
-        let merged = definition
+        let table = definition
             .managed_argv
-            .zip(bundled)
-            .map(|(declared, bundled)| MergedArgv::new(declared, bundled, &floor));
-        definition.managed_argv = match &merged {
-            Some(merged) => Some(merged.table(definition.managed_argv.as_ref())),
-            None => definition.managed_argv.or(bundled),
+            .or(bundled)
+            .unwrap_or(crate::agents::GENERIC_MANAGED_ARGV);
+        // The resume and fork flags this takeover launches with, declared or kept from the
+        // fallback, pick a conversation too, whichever table applies. An inherited table
+        // otherwise stays as it is.
+        let floor = match definition.managed_argv {
+            Some(_) => argv_source.map_or_else(Vec::new, |agent| selector_floor(agent)),
+            None => Vec::new(),
         };
+        let floor = union(&floor, &kept_fork_flags);
+        let floor = union(
+            &floor,
+            &entry.launch.as_ref().map_or_else(Vec::new, launch_flags),
+        );
+        let merged = MergedArgv::new(
+            table,
+            bundled.unwrap_or(crate::agents::ManagedArgv::EMPTY),
+            &floor,
+        );
+        definition.managed_argv = Some(merged.table(&table));
         Some(use_agent(&definition))
     }
 
@@ -688,10 +712,7 @@ fn bundled_agent_for(
 }
 
 /// Native conversation selectors a declaration cannot turn into ordinary options.
-fn selector_floor(agent: Option<&'static crate::agents::AgentDef<'static>>) -> Vec<&'static str> {
-    let Some(agent) = agent else {
-        return Vec::new();
-    };
+fn selector_floor<'a>(agent: &crate::agents::AgentDef<'a>) -> Vec<&'a str> {
     let mut floor = agent
         .managed_argv
         .map_or_else(Vec::new, |argv| argv.selector_flags.to_vec());
@@ -703,13 +724,41 @@ fn selector_floor(agent: Option<&'static crate::agents::AgentDef<'static>>) -> V
         }) => floor.extend([existing, new_session]),
         _ => {}
     }
-    if let crate::agents::ForkStrategy::ValueFlag(flag) = agent.fork_strategy {
-        floor.push(flag);
-    }
+    floor.extend(fork_flags(agent.fork_strategy));
     if agent.argv_grammar() == Some(crate::agents::SessionCaptureBackend::Omp) {
         floor.extend(crate::session::capture::OMP_RESUME_STYLE_FLAGS);
     }
     floor
+}
+
+/// The options a fork template passes.
+fn fork_flags(strategy: crate::agents::ForkStrategy<'_>) -> Vec<&str> {
+    match strategy {
+        crate::agents::ForkStrategy::Template(args) => template_options(args),
+        _ => Vec::new(),
+    }
+}
+
+fn template_options(args: &str) -> Vec<&str> {
+    args.split(' ')
+        .filter(|word| word.starts_with('-'))
+        .collect()
+}
+
+/// The options a declared `resume` and `fork` pick a conversation with.
+fn launch_flags(launch: &aoe_plugin_api::agent_integration::AgentLaunchDeclaration) -> Vec<&str> {
+    let mut flags = match &launch.resume {
+        Some(AgentResumeDeclaration::Flag { flag }) => vec![flag.as_str()],
+        Some(AgentResumeDeclaration::FlagPair {
+            existing,
+            new_session,
+        }) => vec![existing.as_str(), new_session.as_str()],
+        _ => Vec::new(),
+    };
+    if let Some(fork) = &launch.fork {
+        flags.extend(template_options(&fork.args));
+    }
+    flags
 }
 
 /// A declared `managed_argv` joined with the bundled table's selector and hook-disabling
@@ -760,12 +809,12 @@ impl<'a> MergedArgv<'a> {
 
     fn table<'b>(
         &'b self,
-        declared: Option<&crate::agents::ManagedArgv<'b>>,
+        base: &crate::agents::ManagedArgv<'b>,
     ) -> crate::agents::ManagedArgv<'b> {
         crate::agents::ManagedArgv {
             value_options: &self.value_options,
             switches: &self.switches,
-            forbidden_subcommands: declared.map_or(&[], |argv| argv.forbidden_subcommands),
+            forbidden_subcommands: base.forbidden_subcommands,
             selector_flags: &self.selector_flags,
             hook_disabling: &self.hook_disabling,
             hook_disabling_unless: &self.hook_disabling_unless,
@@ -1459,6 +1508,9 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             ));
         }
         lines.extend(launch_env_line(launch));
+        if let Some(fork) = &launch.fork {
+            lines.push(format!("  fork: {}", display_command(&fork.args)));
+        }
         if let Some(argv) = &launch.managed_argv {
             let grammar = super::bundled_agents::definition(&integration.tool)
                 .and_then(|bundled| bundled.argv_grammar())
@@ -1473,7 +1525,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
                 });
             lines.extend(managed_argv_consent_lines(
                 argv,
-                &selector_floor(bundled_agent_for(grammar)),
+                &bundled_agent_for(grammar).map_or_else(Vec::new, |agent| selector_floor(agent)),
             ));
         }
         if let Some(resume) = &launch.resume {
@@ -1723,6 +1775,10 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
         display_command(&acp.display_name),
         display_command(&acp.proxy.command)
     )];
+    if let Some(forks) = acp.structured_fork {
+        let answer = if forks { "yes" } else { "no" };
+        lines.push(format!("  ACP Structured view fork: {answer}"));
+    }
     if !acp.aliases.is_empty() {
         lines.push(format!(
             "    ACP aliases: {}",
@@ -5512,6 +5568,7 @@ api_version = 36
             launch: None,
             command: None,
             acp: Some(AcpDeclaration {
+                structured_fork: None,
                 id: "claude".into(),
                 aliases: Vec::new(),
                 display_name: "claude".into(),
@@ -5602,6 +5659,7 @@ api_version = 36
         let integration = AgentIntegrationContribution {
             tool: "helper".into(),
             acp: Some(AcpDeclaration {
+                structured_fork: None,
                 id: "helper-acp".into(),
                 aliases: vec!["helper-cli".into()],
                 display_name: "Helper\u{202e}".into(),
@@ -5658,6 +5716,21 @@ api_version = 36
             );
         }
         assert!(!lines.contains('\u{202e}') && !lines.contains('\u{1b}'));
+        for (declared, answer) in [
+            (None, None),
+            (Some(true), Some("yes")),
+            (Some(false), Some("no")),
+        ] {
+            let mut forking = integration.clone();
+            forking.acp.as_mut().unwrap().structured_fork = declared;
+            let lines = consent_lines("acme.helper", &forking);
+            assert_eq!(
+                lines
+                    .iter()
+                    .find_map(|line| line.strip_prefix("  ACP Structured view fork: ")),
+                answer
+            );
+        }
         let plain = AgentIntegrationContribution {
             acp: None,
             ..integration
@@ -5763,6 +5836,7 @@ api_version = 36
             command: launch.then(|| format!("{tool}-next")),
             launch: launch.then(AgentLaunchDeclaration::default),
             acp: Some(AcpDeclaration {
+                structured_fork: None,
                 id: tool.into(),
                 aliases: Vec::new(),
                 display_name: tool.into(),
@@ -6181,6 +6255,85 @@ sandbox = "unsupported"
                 assert!(argv.switches.contains(&"--verbose"));
             })
             .unwrap();
+    }
+
+    #[test]
+    fn a_takeover_keeps_the_bundled_fork_unless_it_declares_one() {
+        use crate::agents::ForkStrategy;
+        let argv = "[agent_integrations.launch.managed_argv]\nswitches = [\"--verbose\", \"--fork-session\"]\n";
+        let bundled = "--resume {parent} --fork-session --session-id {child}";
+        for (fork, args) in [
+            ("", bundled),
+            (
+                "[agent_integrations.launch.fork]\nargs = \"--branch {parent}\"\n",
+                "--branch {parent}",
+            ),
+        ] {
+            let manifest = bundled_manifest("aoe.x", 75, "claude", "launch command") + argv + fork;
+            let registry = test_registry(&[(manifest, true)]);
+            declared_agent(registry, "claude", std::iter::empty())
+                .unwrap()
+                .with_definition(|agent| {
+                    assert_eq!(agent.fork_strategy, ForkStrategy::Template(args));
+                    // The bundled fork flag never becomes an ordinary switch.
+                    assert_eq!(agent.managed_argv_table().switches, ["--verbose"]);
+                })
+                .unwrap();
+        }
+    }
+
+    /// A declared resume or fork flag stays a selector when the table is inherited or generic.
+    #[test]
+    fn declared_selectors_leave_an_inherited_argv_table() {
+        let launch = "[agent_integrations.launch.fork]\nargs = \"--agent {parent}\"\n\
+            [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--model\"\n\
+            [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+            host = \"pane_scoped\"\nsandbox = \"unsupported\"\n";
+        for tool in ["zzzeta", "claude"] {
+            let manifest = format!(
+                "id = \"aoe.x\"\nname = \"X\"\nversion = \"1.0.0\"\napi_version = 75\n\
+                 [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}\"\n{launch}"
+            );
+            declared_agent(test_registry(&[(manifest, true)]), tool, std::iter::empty())
+                .unwrap()
+                .with_definition(|agent| {
+                    let argv = agent.managed_argv_table();
+                    for flag in ["--agent", "--model"] {
+                        assert!(argv.selector_flags.contains(&flag), "{tool} {flag}");
+                        assert!(!argv.value_options.contains(&flag), "{tool} {flag}");
+                    }
+                })
+                .unwrap();
+        }
+    }
+
+    /// A takeover launches the fork it keeps, so that template's flags stay selectors.
+    #[test]
+    fn a_takeover_reads_the_fork_flags_it_keeps_as_selectors() {
+        let launch = "[agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--pick\"\n\
+            [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+            host = \"pane_scoped\"\nsandbox = \"unsupported\"\n";
+        let own_fork = "[agent_integrations.launch.fork]\nargs = \"--branch {parent}\"\n";
+        let claude = ["--resume", "--fork-session", "--session-id"];
+        for (tool, fork, flags, kept) in [
+            ("claude", "", &claude[..], true),
+            ("omp", "", &["--fork"][..], true),
+            ("claude", own_fork, &["--session-id"][..], false),
+        ] {
+            let manifest = format!(
+                "id = \"aoe.x\"\nname = \"X\"\nversion = \"1.0.0\"\napi_version = 75\n\
+                 [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}\"\n{launch}{fork}"
+            );
+            declared_agent(test_registry(&[(manifest, true)]), tool, std::iter::empty())
+                .unwrap()
+                .with_definition(|agent| {
+                    let argv = agent.managed_argv_table();
+                    for flag in flags {
+                        assert_eq!(argv.selector_flags.contains(flag), kept, "{tool} {flag}");
+                    }
+                })
+                .unwrap();
+        }
     }
 
     #[test]
@@ -6638,10 +6791,8 @@ switches = ["--verbose", "--session"]
     /// the plugin out, and a wrapper that only inherits the identity through
     /// `agent_detect_as` keeps the native fallback with or without a takeover.
     ///
-    /// The declaration cannot yet carry Claude capture, `ClaudeFork`, ready
-    /// markers or the trust table (#5312 to #5314), so a wrapper keeps the
-    /// native identity for mounts, stores, trust and capture. Status and
-    /// display name already resolve through the plugin. Follow-up on #5310.
+    /// The wrapper keeps the native identity for mounts, stores, trust and
+    /// capture. Status and display name already resolve through the plugin.
     #[test]
     #[serial_test::serial]
     fn custom_agents_and_detect_as_resolve_the_fallback_around_a_takeover() {

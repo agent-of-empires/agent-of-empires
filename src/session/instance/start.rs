@@ -394,7 +394,10 @@ impl Instance {
 
     fn normalized_handoff_launch_state(&self, launch: &TerminalHandoffLaunch) -> ConversationState {
         let mut desired = launch.launched.clone();
-        desired.promote_on_launch(self.launch_has_session_publisher());
+        desired.promote_on_launch(
+            self.launch_has_session_publisher(),
+            self.plugin_captures(launch.launched.active.as_ref()),
+        );
         desired
     }
 
@@ -1222,7 +1225,10 @@ impl Instance {
 
     fn published_launch_conversation(&self) -> ConversationState {
         let mut desired = self.conversation_state();
-        desired.promote_on_launch(self.launch_has_session_publisher());
+        desired.promote_on_launch(
+            self.launch_has_session_publisher(),
+            self.plugin_captures_last_launch(),
+        );
         desired
     }
 
@@ -1254,7 +1260,7 @@ impl Instance {
             let launch_id = execution.inputs.launch_id.clone();
             let capture_plugin = match &execution.agent {
                 super::execution::NativeAgent::Declared(declared)
-                    if declared.contribution().session_id.is_some() =>
+                    if declared.captures_launches() =>
                 {
                     Some(declared.plugin_id().to_string())
                 }
@@ -1838,6 +1844,185 @@ mod tests {
         assert_eq!(report(&state, &id, &launch, false).unwrap(), applied);
     }
 
+    /// A tool only a plugin declares passes the fork gate and launches with its declared arguments.
+    #[test]
+    #[serial_test::serial]
+    fn a_plugin_only_agent_forks_with_its_declared_arguments() {
+        use crate::plugin::host_api::tests::{
+            install_plugin_manifest, report, seed_reserved, set_capture, state,
+        };
+        use crate::session::fork::{apply_terminal_fork_seed, terminal_fork_seed, ForkSeed};
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            tmp.path(),
+            "fork-helper",
+            "#!/bin/sh\nexit 1\n",
+        );
+        install_plugin_manifest(
+            "acme.capture",
+            r#"id = "acme.capture"
+name = "Fork"
+version = "1.0.0"
+api_version = 75
+capabilities = ["runtime.worker", "session.write"]
+[runtime]
+kind = "command"
+system = true
+command = ["node"]
+[[agent_integrations]]
+tool = "fork-helper"
+command = "fork-helper"
+[agent_integrations.session_id]
+method = "fork-helper.session_id"
+[agent_integrations.launch.fork]
+args = "--from {parent} --branch --as {child}"
+[agent_integrations.launch.resume]
+kind = "flag_pair"
+existing = "--from"
+new_session = "--as-new"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "unsupported"
+preassign = true
+"#,
+        );
+        seed_reserved(tmp.path(), "fork-helper", crate::session::Status::Stopped);
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        // The child takes `minted`, the id `report` and `set_capture` name.
+        storage
+            .update(|rows, _| {
+                rows[0].agent_session_id = Some("source".into());
+                let binding = rows[0].agent_session_binding.as_mut().unwrap();
+                binding.session_id = "source".into();
+                binding.provenance = ConversationProvenance::Observed;
+                Ok(())
+            })
+            .unwrap();
+        let parent = storage.load().unwrap().remove(0);
+
+        let seed = terminal_fork_seed(parent.fork_parent_ref().unwrap(), "minted".into(), &parent);
+        let Ok(ForkSeed::Terminal {
+            parent: binding,
+            child_session_id,
+            ..
+        }) = seed
+        else {
+            panic!("the declared agent must fork: {seed:?}");
+        };
+        let mut child = Instance::new("child", &tmp.path().to_string_lossy());
+        child.tool = "fork-helper".into();
+        child.status = crate::session::Status::Stopped;
+        let config = crate::session::config::SessionConfig::default();
+        apply_terminal_fork_seed(
+            &mut child,
+            &config,
+            "default",
+            *binding,
+            child_session_id,
+            None,
+        )
+        .unwrap();
+        let id = child.id.clone();
+        storage
+            .update(|rows, _| {
+                rows.push(child.clone());
+                Ok(())
+            })
+            .unwrap();
+        let load = || {
+            let rows = storage.load().unwrap();
+            rows.into_iter().find(|row| row.id == id).unwrap()
+        };
+        let prepare = || {
+            let mut row = load();
+            let mut prepared = row
+                .prepare_launch_command(row.conversation_state())
+                .unwrap();
+            row.apply_prepared_launch_state(&mut prepared, None);
+            row.record_abandoned_launch_conversation(&prepared);
+            (row, prepared)
+        };
+        let publish = |(mut row, prepared): (Instance, PreparedLaunch)| {
+            assert_eq!(
+                row.persist_session_id_with_storage(&storage, &prepared.expected_conversation),
+                SidPersistOutcome::Published
+            );
+            let launch_id = row.active_execution.unwrap().launch_id;
+            (prepared.command.unwrap(), launch_id)
+        };
+        let launch = || publish(prepare());
+        let reserve = |held: bool| {
+            storage
+                .update(|rows, _| {
+                    let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                    row.lifecycle_reservation =
+                        held.then(|| crate::session::LifecycleReservation {
+                            op: crate::session::LifecycleOperation::Launch,
+                            generation: row.lifecycle_generation,
+                            at: crate::time::Timestamp::now(),
+                            owner: None,
+                        });
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let recorded_parent = || load().resume_binding.map(|parent| parent.session_id);
+        let state = state(tmp.path());
+        let applied = serde_json::json!({ "applied": true });
+        let fork = "--from source --branch --as minted";
+
+        let (command, first) = launch();
+        assert!(command.contains(fork), "{command}");
+        assert_eq!(recorded_parent().as_deref(), Some("source"));
+
+        assert_eq!(report(&state, &id, &first, false).unwrap(), applied);
+        // A delayed report naming the old launch must not change the row under the retry.
+        reserve(true);
+        let retry = prepare();
+        let before = load().conversation_state();
+        assert_eq!(
+            set_capture(&state, &id, &first).unwrap(),
+            serde_json::json!({ "applied": false, "reason": "active" })
+        );
+        assert!(before.matches(&load()));
+        let (command, second) = publish(retry);
+        assert!(command.contains(fork), "{command}");
+        assert_eq!(load().active_execution.unwrap().launch_id, second);
+        reserve(false);
+
+        // A restart before any report resumes the child, so no absence can be reported for it.
+        let (command, resumed) = launch();
+        assert!(
+            command.contains("--from minted") && !command.contains("--branch"),
+            "{command}"
+        );
+        let stale = serde_json::json!({ "applied": false, "reason": "stale" });
+        assert_eq!(report(&state, &id, &second, false).unwrap(), stale);
+        assert_eq!(report(&state, &id, &resumed, false).unwrap(), stale);
+        let (command, latest) = launch();
+        assert!(
+            command.contains("--from minted") && !command.contains("--branch"),
+            "{command}"
+        );
+
+        assert_eq!(set_capture(&state, &id, &latest).unwrap(), applied);
+        assert!(load().agent_session_binding.unwrap().is_known());
+        assert_eq!(recorded_parent().as_deref(), Some("source"));
+
+        assert_eq!(report(&state, &id, &latest, true).unwrap(), applied);
+        let (command, _) = launch();
+        assert!(
+            command.contains("--from minted") && !command.contains("--branch"),
+            "{command}"
+        );
+        assert_eq!(recorded_parent(), None);
+        let row = load();
+        terminal_fork_seed(row.fork_parent_ref().unwrap(), "next".into(), &row).unwrap();
+    }
+
     /// A reported-absent observed id whose recorded cwd is a symlink to the launch's cwd is the
     /// same execution: its binding is kept, nothing is excluded from capture, and the replacement
     /// launch's own report is accepted.
@@ -2067,6 +2252,33 @@ mod tests {
             assert_eq!(minted.session_id, sid);
             assert_eq!(minted.launch_id == launch_id, !resumes);
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_without_session_write_records_no_capture_plugin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().canonicalize().unwrap();
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let (_reload, _home, _path, _env, mut inst) = sidecar_takeover(tmp.path(), &store, sid);
+        let path = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("aoe.capture/aoe-plugin.toml");
+        let manifest = std::fs::read_to_string(path).unwrap();
+        crate::plugin::host_api::tests::install_plugin_manifest(
+            "aoe.capture",
+            // API 75 refuses this manifest; older ones still load.
+            &manifest
+                .replace(", \"session.write\"", "")
+                .replace("api_version = 75", "api_version = 74"),
+        );
+
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        inst.apply_prepared_launch_state(&mut prepared, None);
+        assert!(inst.launch_declaration.is_some());
+        assert_eq!(inst.active_execution.as_ref().unwrap().capture_plugin, None);
     }
 
     /// Launches recorded before the takeover's store was routed carry none. An accepted
@@ -2494,7 +2706,11 @@ mod tests {
             ("rebound", rebound, false),
             ("pi", pi, false),
         ] {
-            assert_eq!(state.pending_fork_parent().is_some(), pending, "{case}");
+            assert_eq!(
+                state.pending_fork_parent(false).is_some(),
+                pending,
+                "{case}"
+            );
         }
 
         let (second, mut restarted) = launch_and_reload(&mut stopped);

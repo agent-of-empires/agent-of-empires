@@ -1197,13 +1197,23 @@ source's conversation when its agent first starts. Leave `sandbox`,
 while `"sandbox": false` or any of the other three returns `400
 fork_unsupported`. So do a `tool` other than the source's, a source whose
 sandbox store hasn't moved to its own folder yet or whose conversation is
-waiting to be reset, and an agent whose integration names no conversation file. A fork of a host session runs on the
-host, and `"sandbox": true` on it returns `400 fork_unsupported`. For
+waiting to be reset, an agent whose integration names no conversation file, and
+a plugin's own adapter or adapter arguments without a user `agent_acp_cmd`. A
+fork of a host session runs on the host, and `"sandbox": true` on it returns `400 fork_unsupported`. For
 `fork_from`, the source is on the host when any session on the host records the
 conversation, and otherwise it is the recording session with the lowest ID whose
 store is ready. An ID no session records counts as on the host, so the fork is
 accepted and fails when the agent starts if the host does not have that
 conversation.
+
+The `acp_can_fork` field of `GET /api/sessions` says whether a Structured view
+session's ACP adapter forks, independently of terminal
+fork. A user `agent_acp_cmd` that replaces a plugin's adapter makes it `false`,
+unless that tool also sets `agent_config_dir` and an `agent_execution_as` naming
+a built-in agent whose adapter forks (Claude). A sandboxed session also needs
+the bundled adapter or such a user command, over an agent that names its
+conversation file (Claude): a plugin's own `adapter` or `adapter_args`, and an
+agent that only a plugin provides, are `false` there.
 
 At creation admission, an `import_acp_session_id` found already owned is refused
 with `400 create_failed` and the safe message “Import source is already owned by
