@@ -172,21 +172,61 @@ async fn plugin_cli_uses_one_remote_catalog_for_help_parsing_and_dispatch() {
         assert_eq!(output.status.code(), Some(exit), "{output:?}");
     }
     assert_eq!(catalog_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    for args in [
-        vec!["tools", "refresh", "--daemon-url", &url, "--help"],
-        vec![
-            "plugin",
-            "commands",
-            "tools",
-            "refresh",
-            "--daemon-url",
-            &url,
-        ],
+    for (args, identity) in [
+        (
+            vec!["tools", "refresh", "--daemon-url", &url, "--help"],
+            "acme.a refresh",
+        ),
+        (
+            vec![
+                "plugin",
+                "commands",
+                "tools",
+                "refresh",
+                "--daemon-url",
+                &url,
+            ],
+            "acme.a refresh",
+        ),
+        (
+            vec!["plugin", "commands", "flat.status", "--daemon-url", &url],
+            "acme.a flat.status",
+        ),
     ] {
         let output = run(&args).output().await.unwrap();
         assert!(output.status.success(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("acme.a refresh"));
+        assert!(String::from_utf8_lossy(&output.stdout).contains(identity));
     }
+    let flat_help = run(&[
+        "--daemon-url",
+        &url,
+        "plugin",
+        "commands",
+        "flat.status",
+        "--",
+        "--",
+    ])
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(flat_help.status.code(), Some(125), "{flat_help:?}");
+    assert_refused(&flat_help, "does not take a group member");
+    let group_help = run(&[
+        "--daemon-url",
+        &url,
+        "plugin",
+        "commands",
+        "tools",
+        "--",
+        "--",
+    ])
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(group_help.status.code(), Some(125), "{group_help:?}");
+    assert_refused(&group_help, "no plugin group member with that name");
+    let typo = run(&["lsit", "--daemon-url", &url]).output().await.unwrap();
+    assert_eq!(typo.status.code(), Some(2), "{typo:?}");
     for args in [
         vec![
             "tools",
@@ -231,7 +271,7 @@ async fn plugin_cli_uses_one_remote_catalog_for_help_parsing_and_dispatch() {
         "{listing}"
     );
     assert!(!listing.contains("aoe __vt-pipe"), "{listing}");
-    assert_eq!(catalog_calls.load(std::sync::atomic::Ordering::SeqCst), 7);
+    assert_eq!(catalog_calls.load(std::sync::atomic::Ordering::SeqCst), 11);
     assert_eq!(
         calls.lock().unwrap().as_slice(),
         [
@@ -439,8 +479,10 @@ async fn plugin_cli_interruption_and_connection_loss_do_not_replay() {
 #[parallel]
 fn only_a_valid_explicit_local_plugin_run_can_start_the_daemon() {
     let fixture = Fixture::new();
+    let typo = fixture.run(&["lsit"]);
+    assert_eq!(typo.status.code(), Some(2), "{typo:?}");
+    fixture.assert_not_started();
     for args in [
-        vec!["no-plugin-with-this-verb"],
         vec!["no-plugin-with-this-verb", "--help"],
         vec!["plugin", "commands"],
         vec!["plugin", "run", "acme.missing"],
@@ -519,7 +561,7 @@ async fn plugin_catalog_deadline_covers_receipt_of_the_response_body() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(output.status.code(), Some(125), "{output:?}");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("unrecognized subcommand 'mis-typed-command'"),

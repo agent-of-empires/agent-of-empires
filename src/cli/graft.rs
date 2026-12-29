@@ -215,7 +215,11 @@ pub fn handle_parse_error(args: &[OsString], error: clap::Error) -> i32 {
                 super::output::diagnostic(format_args!(
                     "Could not check the selected Daemon's plugin command catalog: {failure}"
                 ));
-                return FAILED;
+                return if explicit_help {
+                    FAILED
+                } else {
+                    error.exit_code()
+                };
             }
         };
         let aliases = aliases(&core, &catalog);
@@ -314,11 +318,25 @@ pub async fn run_explicit(command: CliCommands, url: Option<&str>, no_autostart:
                 let core = Cli::command();
                 let aliases = aliases(&core, &catalog);
                 if let Some(verb) = verb.as_deref() {
-                    if !aliases.contains_key(verb) {
+                    let Some(alias) = aliases.get(verb) else {
                         return failure(
                             "The selected Daemon has no plugin alias with that name.",
                             false,
                         );
+                    };
+                    if let Some(leaf) = leaf.as_deref() {
+                        let Alias::Group { leaves, .. } = alias else {
+                            return failure(
+                                "A flat plugin alias does not take a group member.",
+                                false,
+                            );
+                        };
+                        if !leaves.contains_key(leaf) {
+                            return failure(
+                                "The selected Daemon has no plugin group member with that name.",
+                                false,
+                            );
+                        }
                     }
                     let args = ["aoe", verb]
                         .into_iter()
@@ -326,7 +344,7 @@ pub async fn run_explicit(command: CliCommands, url: Option<&str>, no_autostart:
                         .chain(["--help"]);
                     match graft(core, &aliases).try_get_matches_from(args) {
                         Err(error) => print_parse_error(&error, FAILED),
-                        Ok(_) => unreachable!("help exits parsing"),
+                        Ok(_) => unreachable!("a validated alias path ends in --help"),
                     }
                 } else {
                     list(&catalog, &aliases)
