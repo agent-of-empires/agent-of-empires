@@ -385,6 +385,26 @@ pub struct ConfigOptionSwitchFailure {
     pub config_id: String,
     pub value: String,
     pub reason: String,
+    /// An earlier failure of another option, still open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier: Option<Box<Self>>,
+}
+
+impl ConfigOptionSwitchFailure {
+    /// Every failure still open, newest first.
+    pub fn open(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |f| f.earlier.as_deref())
+    }
+
+    /// The failures that `open` accepts, newest first.
+    fn retain(mut self, open: &dyn Fn(&Self) -> bool) -> Option<Box<Self>> {
+        let earlier = self.earlier.take().and_then(|f| f.retain(open));
+        if !open(&self) {
+            return earlier;
+        }
+        self.earlier = earlier;
+        Some(Box::new(self))
+    }
 }
 
 /// A startup failure aoe has diagnosed; clients branch on it instead of the message.
@@ -1835,16 +1855,15 @@ impl AcpState {
             Event::AuthStatusUpdated { status } => self.auth_status = status,
             Event::AvailableCommandsUpdated { commands } => self.available_commands = commands,
             Event::ConfigOptionsUpdated { options } => {
-                // The failed value is now current, so the notice is moot.
-                let confirmed = self.config_option_switch_failed.as_ref().is_some_and(|f| {
-                    options
+                // A failed value that is now current closes its own failure only.
+                let open = |f: &ConfigOptionSwitchFailure| {
+                    !options
                         .iter()
-                        .find(|opt| opt.id == f.config_id)
-                        .is_some_and(|opt| opt.current_value == f.value)
-                });
-                if confirmed {
-                    self.config_option_switch_failed = None;
-                }
+                        .any(|opt| opt.id == f.config_id && opt.current_value == f.value)
+                };
+                let failed = self.config_option_switch_failed.take();
+                self.config_option_switch_failed =
+                    failed.and_then(|f| f.retain(&open)).map(|f| *f);
                 self.config_options = options;
             }
             Event::ConfigOptionSwitchFailed {
@@ -1852,10 +1871,13 @@ impl AcpState {
                 value,
                 reason,
             } => {
+                let failed = self.config_option_switch_failed.take();
+                let earlier = failed.and_then(|f| f.retain(&|f| f.config_id != config_id));
                 self.config_option_switch_failed = Some(ConfigOptionSwitchFailure {
                     config_id,
                     value,
                     reason,
+                    earlier,
                 });
             }
             Event::PromptRuntimeError { evidence, .. } => {
@@ -3965,6 +3987,7 @@ mod tests {
                 config_id: "model".into(),
                 value: "claude-sonnet-4-6".into(),
                 reason: "rate limited".into(),
+                earlier: None,
             })
         );
         assert_eq!(s.config_options[0].current_value, "claude-opus-4-7");
@@ -3985,6 +4008,18 @@ mod tests {
         ]);
         assert!(s.config_option_switch_failed.is_none());
         assert_eq!(s.config_options[0].current_value, "claude-sonnet-4-6");
+
+        // Each of two failures waits for its own value.
+        let effort_failed = Event::ConfigOptionSwitchFailed {
+            config_id: "effort".into(),
+            value: "default".into(),
+            reason: "not offered".into(),
+        };
+        for (model, open) in [("claude-opus-4-7", Some("model")), ("claude-sonnet-4-6", None)] {
+            let s = applied([failed(), effort_failed.clone(), config_options(model)]);
+            let shown = s.config_option_switch_failed.map(|f| f.config_id);
+            assert_eq!(shown.as_deref(), open, "{model}");
+        }
     }
 
     /// Restoring a checkpoint taken at any seq and folding the rest of the log

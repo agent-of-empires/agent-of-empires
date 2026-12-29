@@ -163,6 +163,17 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// [`Self::publish_stopped_if_seq`] for any event. True only once the
     /// event is stored.
     pub fn publish_if_seq(&self, session_id: &str, event: &Event, expected_seq: u64) -> bool {
+        self.try_publish_if_seq(session_id, event, expected_seq)
+            .unwrap_or(false)
+    }
+
+    /// Whether the event was stored; `None` if a newer event came first.
+    pub fn try_publish_if_seq(
+        &self,
+        session_id: &str,
+        event: &Event,
+        expected_seq: u64,
+    ) -> Option<bool> {
         let counter = super::session_seq(&self.next_seqs, session_id);
         let persisted = super::sink::blocking_io(|| {
             let mut last = super::lock_recover(&counter.next);
@@ -171,12 +182,9 @@ impl<S: BroadcastSink> Supervisor<S> {
             }
             let seq = counter.allocate(&mut last);
             Some(self.sink.queue_persisted(session_id, seq, event))
-        });
-        let Some(persisted) = persisted else {
-            return false;
-        };
-        // A failed save is already broadcast as an AgentStartupError.
-        persisted.wait()
+        })?;
+        // The sink reports a failed save.
+        Some(persisted.wait())
     }
 
     pub fn publish_agent_switched(

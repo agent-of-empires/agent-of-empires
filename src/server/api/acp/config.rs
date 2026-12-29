@@ -180,16 +180,18 @@ async fn next_worker_takes_picks(state: &Arc<AppState>, id: &str) -> bool {
         .await
         .is_some_and(|i| i.is_structured() && i.launch_is_finalized())
         && state.acp_supervisor.worker_state(id).await == crate::daemon::AcpWorkerState::Absent
-        && !state.acp_supervisor.has_unstopped_worker(id)
         && !state.acp_supervisor.launch_requested(id)
-        && worker_record_readable(id).await
+        && no_runner_left(id).await
 }
 
-async fn worker_record_readable(id: &str) -> bool {
+async fn no_runner_left(id: &str) -> bool {
+    use crate::process::worker_registry::{is_record_executing, load_strict};
     let id = id.to_string();
-    tokio::task::spawn_blocking(move || crate::process::worker_registry::load_strict(&id).is_ok())
-        .await
-        .unwrap_or(false)
+    tokio::task::spawn_blocking(move || {
+        load_strict(&id).is_ok_and(|left| !left.is_some_and(|record| is_record_executing(&record)))
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// The refusal for a model that the next worker would replace with the pinned one.
@@ -229,8 +231,8 @@ async fn show_pick(state: &Arc<AppState>, id: &str, config_id: &str, value: &str
         };
         option.current_value = value.to_string();
         let event = Event::ConfigOptionsUpdated { options };
-        if supervisor.publish_if_seq(id, &event, seq) {
-            return true;
+        if let Some(stored) = supervisor.try_publish_if_seq(id, &event, seq) {
+            return stored;
         }
     }
     false
@@ -712,8 +714,29 @@ mod tests {
         let record = crate::process::worker_registry::record_path(&id).unwrap();
         std::fs::write(&record, "{").unwrap();
         assert_eq!(pick(&state, "model", "pinned").await, StatusCode::NOT_FOUND);
+        std::fs::remove_file(&record).unwrap();
+        crate::acp::supervisor::test_support::save_agent_record(&id, "claude", false);
+        assert_eq!(pick(&state, "model", "pinned").await, StatusCode::NOT_FOUND);
         std::fs::remove_file(record).unwrap();
         assert_eq!(pick(&state, "model", "pinned").await, StatusCode::ACCEPTED);
+    }
+
+    /// The answer reports a pick that couldn't be shown. No agent failed to start.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pick_that_cannot_be_shown_is_no_startup_error() {
+        let _tmp = isolate_app_dir();
+        let effort = effort_option(ConfigOptionCategory::ThoughtLevel, &["low", "high"]);
+        let state = stopped_session("claude", vec![effort]).await;
+        let mut frames = state.acp_events_tx.subscribe();
+        state.acp_event_store.test_set_writes_failing(true);
+        let (status, text) = answer(&state, "effort", "high").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(text.starts_with("Your next message uses"), "{text}");
+        assert!(frames.try_recv().is_err());
+        let row = &state.instances.read().await[0];
+        assert_eq!(row.acp_effort.as_deref(), Some("high"));
+        assert_eq!(state.acp_supervisor.settled_seq(&row.id), Some(2));
     }
 
     /// Only an option the catalog files under `model_config` is stored for

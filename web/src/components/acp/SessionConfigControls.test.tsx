@@ -2,7 +2,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
-import { SessionConfigControls, type ModelDefaultTarget } from "./SessionConfigControls";
+import {
+  ConfigOptionSwitchFailedNotice,
+  SessionConfigControls,
+  type ModelDefaultTarget,
+} from "./SessionConfigControls";
 import type { AcpState, ConfigOptionDescriptor } from "../../lib/acpTypes";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 
@@ -117,6 +121,14 @@ describe("SessionConfigControls", () => {
     expect((screen.getByRole("textbox", { name: "Search models" }) as HTMLInputElement).value).toBe("");
     expect(screen.getAllByRole("menuitem")).toHaveLength(models.options.length);
   });
+});
+
+it("names every refused option in one notice", () => {
+  const refused = (configId: string, value: string) => ({ configId, value, reason: "not offered", at: "" });
+  const failure = { ...refused("effort", "high"), earlier: refused("model", "claude-sonnet-4-6") };
+  render(<ConfigOptionSwitchFailedNotice failure={failure} configOptions={[MODEL]} onDismiss={vi.fn()} />);
+  screen.getByText("effort could not switch to high");
+  screen.getByText("Model could not switch to Claude Sonnet 4.6");
 });
 
 describe("provider picker", () => {

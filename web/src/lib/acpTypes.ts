@@ -146,6 +146,18 @@ export interface ConfigOptionSwitchFailure {
   value: string;
   reason: string;
   at: string;
+  /** An earlier failure of another option, still open. */
+  earlier?: ConfigOptionSwitchFailure | null;
+}
+
+/** The failures that `open` accepts, newest first. */
+function openFailures(
+  failure: ConfigOptionSwitchFailure | null | undefined,
+  open: (failure: ConfigOptionSwitchFailure) => boolean,
+): ConfigOptionSwitchFailure | null {
+  if (!failure) return null;
+  const earlier = openFailures(failure.earlier, open);
+  return open(failure) ? { ...failure, earlier } : earlier;
 }
 
 export type ApprovalOptionKind = "allow_once" | "allow_always" | "reject_once" | "reject_always";
@@ -1648,21 +1660,21 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     next.configOptions = options;
     // The snapshot is authoritative; rejections arrive via ConfigOptionSwitchFailed.
     next.pendingConfigOption = null;
-    if (next.configOptionSwitchFailed) {
-      const failure = next.configOptionSwitchFailed;
-      const confirmed = options.some((opt) => opt.id === failure.configId && opt.current_value === failure.value);
-      if (confirmed) {
-        next.configOptionSwitchFailed = null;
-      }
-    }
+    // A failed value that is now current closes its own failure only.
+    next.configOptionSwitchFailed = openFailures(
+      next.configOptionSwitchFailed,
+      (failure) => !options.some((opt) => opt.id === failure.configId && opt.current_value === failure.value),
+    );
     return next;
   }
   if ("ConfigOptionSwitchFailed" in event) {
+    const configId = event.ConfigOptionSwitchFailed.config_id;
     next.configOptionSwitchFailed = {
-      configId: event.ConfigOptionSwitchFailed.config_id,
+      configId,
       value: event.ConfigOptionSwitchFailed.value,
       reason: event.ConfigOptionSwitchFailed.reason,
       at: new Date().toISOString(),
+      earlier: openFailures(next.configOptionSwitchFailed, (failure) => failure.configId !== configId),
     };
     next.pendingConfigOption = null;
     return next;

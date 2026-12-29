@@ -877,6 +877,14 @@ impl Persister {
                 tracing::warn!(target: "acp.event_store", session = %session_id, seq, "failed handoff not stored: {e}");
                 return false;
             }
+            // Only a pick made without a worker repeats the options, and its answer reports this.
+            Err(e)
+                if worker_generation.is_none()
+                    && matches!(event, Event::ConfigOptionsUpdated { .. }) =>
+            {
+                tracing::error!(target: "acp.event_store", session = %session_id, seq, "picked option not stored: {e}");
+                return false;
+            }
             Err(e) => {
                 tracing::warn!(
                     target: "acp.event_store",

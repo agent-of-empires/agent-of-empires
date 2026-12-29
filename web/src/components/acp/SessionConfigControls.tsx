@@ -547,23 +547,30 @@ interface NoticeProps {
   onDismiss: () => void;
 }
 
-/** The adapter rejected a config change; the reducer clears this once a snapshot confirms the value. */
+/** The adapter rejected config changes; the reducer clears each once a snapshot confirms its value. */
 export function ConfigOptionSwitchFailedNotice({ failure, configOptions, onDismiss }: NoticeProps) {
   if (!failure) return null;
-  const config = configOptions.find((c) => c.id === failure.configId);
-  const optionLabel = config?.options.find((o) => o.value === failure.value)?.name ?? failure.value;
-  const configLabel = config?.name ?? failure.configId;
+  const open = [];
+  for (let next: typeof failure | null | undefined = failure; next; next = next.earlier) open.push(next);
   return (
     <div
       data-testid="config-option-switch-failed-notice"
       role="status"
       className="flex items-start gap-3 rounded-md border border-amber-700/60 bg-amber-900/30 px-3 py-2 text-[12px] md:text-meta text-amber-100"
     >
-      <div className="flex-1">
-        <div className="font-medium">
-          {configLabel} could not switch to {optionLabel}
-        </div>
-        <div className="text-[11px] md:text-meta text-amber-200/80">{failure.reason}</div>
+      <div className="flex-1 space-y-2">
+        {open.map(({ configId, value, reason }) => {
+          const config = configOptions.find((c) => c.id === configId);
+          return (
+            <div key={configId}>
+              <div className="font-medium">
+                {config?.name ?? configId} could not switch to{" "}
+                {config?.options.find((o) => o.value === value)?.name ?? value}
+              </div>
+              <div className="text-[11px] md:text-meta text-amber-200/80">{reason}</div>
+            </div>
+          );
+        })}
       </div>
       <button
         type="button"

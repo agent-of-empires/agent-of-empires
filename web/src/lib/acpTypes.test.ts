@@ -101,6 +101,20 @@ describe("applyEvent control state", () => {
     });
   });
 
+  const refused = (config_id: string): AcpEvent => ({
+    ConfigOptionSwitchFailed: { config_id, value: "new", reason: "not offered" },
+  });
+  const picked = (model: string, effort: string): AcpEvent => ({
+    ConfigOptionsUpdated: {
+      options: Object.entries({ model, effort }).map(([id, current_value]) => ({
+        id,
+        name: id,
+        category: id,
+        current_value,
+        options: [],
+      })),
+    },
+  });
   const transitions: [string, AcpEvent[], Partial<AcpState>][] = [
     ["AcpSessionAssigned touches no conversation state", [assigned], { lastSeq: 1, activity: [], sessionUsage: null }],
     ["user_stopped closes the turn", [prompt(), stopped("user_stopped")], { workerStopped: true, turnActive: false }],
@@ -354,6 +368,16 @@ describe("applyEvent control state", () => {
       "CurrentModeChanged clears a mode switch failure",
       [{ ModeSwitchFailed: { mode_id: "b", reason: "d" } }, { CurrentModeChanged: { current_mode_id: "acceptEdits" } }],
       { modeSwitchFailed: null },
+    ],
+    [
+      "a refused effort that lands later leaves the refused model open",
+      [refused("model"), refused("effort"), picked("old", "new")],
+      { configOptionSwitchFailed: expect.objectContaining({ configId: "model" }) },
+    ],
+    [
+      "the last refused option to land closes the notice",
+      [refused("model"), refused("effort"), picked("old", "new"), picked("new", "new")],
+      { configOptionSwitchFailed: null },
     ],
   ];
 

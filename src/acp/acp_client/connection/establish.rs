@@ -352,14 +352,9 @@ pub(super) async fn establish(
     };
     // A model without efforts drops the option, and the notice needs its id.
     let earlier_id = session.channels.thought_level_config_option_id.clone();
-    let model_refusal = session.apply_default_model().await;
+    session.apply_default_model().await;
     let effort_refusal = session.apply_default_effort().await;
     if let (Some(reason), true) = (effort_refusal, ctx.default_effort_explicit) {
-        // A session shows its last failed choice only, so this one names both.
-        let reason = match model_refusal {
-            Some(refusal) => format!("{reason}. {refusal}"),
-            None => reason,
-        };
         let current_id = session.channels.thought_level_config_option_id.clone();
         let event = config_option_failure_event(
             current_id.or(earlier_id).unwrap_or_else(|| "effort".into()),
@@ -810,10 +805,11 @@ impl Session {
     /// The persisted model pick, re-asserted after any establish path because
     /// claude-agent-acp ignores `AOE_AGENT_MODEL` and re-applies its settings
     /// pin inside `session/load`. Runs before the effort: a model switch
-    /// rebuilds the option set, so the effort's option id is re-read. Returns a
-    /// refusal, worded to follow the effort's.
-    async fn apply_default_model(&mut self) -> Option<String> {
-        let model = self.default_model.as_deref()?;
+    /// rebuilds the option set, so the effort's option id is re-read.
+    async fn apply_default_model(&mut self) {
+        let Some(model) = self.default_model.as_deref() else {
+            return;
+        };
         let label = &self.shared.session_label;
         let Some(option) = &self.channels.model_option else {
             debug!(
@@ -821,7 +817,7 @@ impl Session {
                 session = %label,
                 "structured view model skipped; no model option"
             );
-            return None;
+            return;
         };
         if option.is_current(model) {
             debug!(
@@ -830,7 +826,7 @@ impl Session {
                 model,
                 "structured view model already current"
             );
-            return None;
+            return;
         }
         let result = apply_config_default(
             &self.connection,
@@ -846,10 +842,8 @@ impl Session {
                 self.channels.thought_level_config_option_id =
                     thought_level_config_id(&options).map(|id| id.0.to_string());
                 self.channels.model_config = model_config_values(&options);
-                None
             }
             Err(reason) => {
-                let refusal = format!("The model could not switch to {model} either: {reason}");
                 let event = config_option_failure_event(
                     option.id.clone(),
                     model.to_string(),
@@ -857,7 +851,6 @@ impl Session {
                     ConfigOptionDispatchPurpose::Generic,
                 );
                 self.shared.emit(event).await;
-                Some(refusal)
             }
         }
     }

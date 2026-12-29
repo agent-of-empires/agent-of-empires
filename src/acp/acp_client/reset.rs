@@ -1206,12 +1206,13 @@ done
     async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         // The fake agent has no options left after it accepts a change.
-        for (refuse_config, model, picked, expected) in [
-            (true, None, true, Some("not offered")),
-            (true, Some("new"), true, Some("could not switch to new")),
-            (false, Some("new"), true, Some("no effort setting")),
-            (false, None, true, None),
-            (true, None, false, None),
+        let refused = "not offered";
+        for (refuse_config, model, picked, effort_notice, model_notice) in [
+            (true, None, true, Some(refused), None),
+            (true, Some("new"), true, Some(refused), Some(refused)),
+            (false, Some("new"), true, Some("no effort setting"), None),
+            (false, None, true, None, None),
+            (true, None, false, None, None),
         ] {
             let tmp = tempfile::TempDir::new().unwrap();
             let agent = FakeAgent {
@@ -1226,19 +1227,18 @@ done
             let mut client = AcpClient::spawn(config, id).await.unwrap();
             client.send_prompt("hello", &[]).await.unwrap();
             let events = events_until(&mut client, |e| matches!(e, Event::Stopped { .. })).await;
-            let shown = events.iter().rev().find_map(|event| match event {
-                Event::ConfigOptionSwitchFailed {
-                    config_id, reason, ..
-                } => Some((config_id.as_str(), reason)),
-                _ => None,
-            });
-            let as_expected = match (shown, expected) {
-                (Some((id, reason)), Some(text)) => {
-                    id == "reasoning_effort" && reason.contains(text)
-                }
-                (shown, expected) => shown.is_none() && expected.is_none(),
-            };
-            assert!(as_expected, "expected {expected:?}, got {shown:?}");
+            for (option, expected) in [("reasoning_effort", effort_notice), ("model", model_notice)]
+            {
+                let shown = events.iter().find_map(|event| match event {
+                    Event::ConfigOptionSwitchFailed {
+                        config_id, reason, ..
+                    } if config_id == option => Some(reason),
+                    _ => None,
+                });
+                let as_expected = shown.is_some() == expected.is_some()
+                    && shown.is_none_or(|reason| reason.contains(expected.unwrap()));
+                assert!(as_expected, "{option}: {expected:?}, got {shown:?}");
+            }
             let _ = client.shutdown().await;
         }
     }
