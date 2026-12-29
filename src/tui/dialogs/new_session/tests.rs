@@ -1844,6 +1844,8 @@ fn an_agent_that_turns_host_only_drops_the_hidden_sandbox_and_worktree() {
     }
 
     // The question closes when the agent it asks about goes away.
+    // As on a first Enter, with nothing saved from the submit above.
+    dialog.confirmed_launch = None;
     dialog.unconfirmed = [true, false, false, false];
     dialog.handle_key(key(KeyCode::Enter));
     for (tools, open) in [(&["hostplug", "claude"][..], true), (&["claude"], false)] {
