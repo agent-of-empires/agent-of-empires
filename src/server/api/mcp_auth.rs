@@ -841,7 +841,13 @@ mod tests {
         };
         for session_config in [&worktree, &main] {
             let logins = OAuthLogins::load(&store, session_config);
-            let out = inject_oauth_proxies(vec![resolved()], &logins, Ok(route), "s", true);
+            let out = inject_oauth_proxies(
+                vec![resolved()],
+                &logins,
+                Ok(route),
+                "s",
+                Some(crate::acp::mcp_rewrite::McpEnvRefs::Braced),
+            );
             let ProjectMcpTransport::Http { url, .. } = &out.servers[0].def.transport else {
                 panic!("http entry");
             };

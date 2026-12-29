@@ -5,9 +5,11 @@ use crate::acp::acp_client::{control, AcpClient, CancelGrace, SdkTestOptions, Se
 use crate::acp::control_protocol::{ControlBody, PromptCompletedMarker};
 use crate::acp::establishment::NativeRequestScope;
 use crate::acp::event_sender::EventScope;
+use crate::acp::event_store::AttachmentBlob;
 use crate::acp::protocol::{AcpOriginalRequestResult, AcpPromptObservation, AcpPromptWindowId};
 use crate::acp::runner_lifecycle::RunnerIdentity;
 use crate::acp::state::{Event, NativeEventOrigin};
+use crate::daemon::PromptAttachmentKind;
 use crate::process::runner::test_support::managed_runner::RunnerInspection;
 use crate::server::managed::{with_managed, ManagedClient, ManagedScope, NativePeer};
 use futures_util::FutureExt as _;
@@ -221,8 +223,16 @@ impl Runner {
     }
 
     async fn start(&mut self, text: &str) -> OriginalPrompt {
+        self.start_with_attachments(text, &[]).await
+    }
+
+    async fn start_with_attachments(
+        &mut self,
+        text: &str,
+        attachments: &[AttachmentBlob],
+    ) -> OriginalPrompt {
         let prefix = self.store.highest_seq(&self.client.id).unwrap();
-        self.client.send_prompt(text, &[]).await.unwrap();
+        self.client.send_prompt(text, attachments).await.unwrap();
         let request = self.native_request("session/prompt").await;
         let control = self.actual().test_control();
         let (scope, window) = bounded(async {
@@ -1139,6 +1149,65 @@ async fn local_cancel_escalates_after_registry_contention_clears() {
                     .filter(|method| method.as_str() == "session/cancel")
                     .count(),
                 1
+            );
+            runner.shutdown().await;
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn resource_attachments_keep_their_text_or_binary_form_on_the_native_wire() {
+    with_managed(|scope| {
+        Box::pin(async move {
+            let mut runner = Runner::new(scope).await;
+            for (mime, data, field, value) in [
+                ("text/markdown", b"# hi".as_slice(), "text", "# hi"),
+                (
+                    "application/json",
+                    br#"{"a":1}"#.as_slice(),
+                    "text",
+                    "{\"a\":1}",
+                ),
+                ("text/plain", b"hello".as_slice(), "text", "hello"),
+                ("text/plain", &[0xff, 0xfe], "blob", "//4="),
+                (
+                    "application/octet-stream",
+                    b"hello".as_slice(),
+                    "blob",
+                    "aGVsbG8=",
+                ),
+            ] {
+                let att = AttachmentBlob {
+                    id: "att-native".into(),
+                    kind: PromptAttachmentKind::Resource,
+                    mime_type: mime.into(),
+                    name: Some("notes".into()),
+                    data: data.to_vec(),
+                };
+                let original = runner.start_with_attachments("", &[att]).await;
+                let mut resource = json!({"uri": "attachment:///att-native", "mimeType": mime});
+                resource[field] = json!(value);
+                assert_eq!(
+                    original.request["params"]["prompt"],
+                    json!([{"type": "resource", "resource": resource}])
+                );
+                let start = runner.events.len();
+                runner.reply(&original, "end_turn").await;
+                runner.stopped_since(start, "prompt_complete").await;
+            }
+            assert_eq!(
+                runner.native.requests(),
+                [
+                    "initialize",
+                    "session/new",
+                    "session/prompt",
+                    "session/prompt",
+                    "session/prompt",
+                    "session/prompt",
+                    "session/prompt"
+                ]
             );
             runner.shutdown().await;
         })

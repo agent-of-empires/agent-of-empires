@@ -87,7 +87,7 @@ use crate::acp::terminal_handler::TerminalManager;
 use crate::daemon::PromptAttachmentKind;
 use agent_client_protocol::v1::schema::{
     AudioContent, BlobResourceContents, ContentBlock, EmbeddedResource, EmbeddedResourceResource,
-    ImageContent, McpServer, TextContent,
+    ImageContent, McpServer, TextContent, TextResourceContents,
 };
 use agent_client_protocol::ByteStreams;
 use std::collections::HashMap;
@@ -1994,17 +1994,29 @@ impl AcpClient {
             blocks.push(ContentBlock::Text(TextContent::new(text)));
         }
         for att in attachments {
-            let data = base64::engine::general_purpose::STANDARD.encode(&att.data);
+            let encode = || base64::engine::general_purpose::STANDARD.encode(&att.data);
             let mime = att.mime_type.clone();
             blocks.push(match att.kind {
-                PromptAttachmentKind::Image => ContentBlock::Image(ImageContent::new(data, mime)),
-                PromptAttachmentKind::Audio => ContentBlock::Audio(AudioContent::new(data, mime)),
+                PromptAttachmentKind::Image => {
+                    ContentBlock::Image(ImageContent::new(encode(), mime))
+                }
+                PromptAttachmentKind::Audio => {
+                    ContentBlock::Audio(AudioContent::new(encode(), mime))
+                }
                 PromptAttachmentKind::Resource => {
                     let uri = format!("attachment:///{}", att.id);
-                    let blob = BlobResourceContents::new(data, uri).mime_type(mime);
-                    ContentBlock::Resource(EmbeddedResource::new(
-                        EmbeddedResourceResource::BlobResourceContents(blob),
-                    ))
+                    let text = (mime.starts_with("text/") || mime == "application/json")
+                        .then(|| std::str::from_utf8(&att.data).ok())
+                        .flatten();
+                    let contents = match text {
+                        Some(text) => EmbeddedResourceResource::TextResourceContents(
+                            TextResourceContents::new(text, uri).mime_type(mime),
+                        ),
+                        None => EmbeddedResourceResource::BlobResourceContents(
+                            BlobResourceContents::new(encode(), uri).mime_type(mime),
+                        ),
+                    };
+                    ContentBlock::Resource(EmbeddedResource::new(contents))
                 }
             });
         }

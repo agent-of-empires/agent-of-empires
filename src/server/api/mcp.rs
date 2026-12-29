@@ -623,7 +623,7 @@ async fn toggle_scope(
     if let Some(id) = query.session {
         let (
             profile,
-            tool,
+            session_agent,
             project_path,
             launch_cwd,
             repo_config,
@@ -639,7 +639,10 @@ async fn toggle_scope(
                 .ok_or_else(session_not_found)?;
             (
                 non_empty(inst.source_profile.clone()),
-                inst.tool.clone(),
+                inst.agent_name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| inst.tool.clone()),
                 (!inst.scratch).then(|| std::path::PathBuf::from(inst.project_registry_path())),
                 (!inst.scratch).then(|| std::path::PathBuf::from(&inst.project_path)),
                 (!inst.scratch).then(|| inst.repo_config_path().to_path_buf()),
@@ -649,7 +652,7 @@ async fn toggle_scope(
                 std::path::PathBuf::from(&inst.project_path),
             )
         };
-        let agent = query.agent.unwrap_or(tool);
+        let agent = query.agent.unwrap_or(session_agent);
         return tokio::task::spawn_blocking(move || ToggleScope {
             toggles: mcp_toggle::load_toggle_layers(
                 &session_toggles,
