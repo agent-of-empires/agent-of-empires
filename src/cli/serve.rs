@@ -1517,7 +1517,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
         tracing::debug!(target: "serve.lifecycle", path = %path.display(), pid = std::process::id(), "wrote pid file");
     }
     let progress = crate::daemon::lifecycle::StartupProgress::begin();
-    // Applying the bundle blocks, and nothing needs cleanup yet. Success keeps launchd from
+    // The bundle and tmux can block, and nothing needs cleanup yet. Success keeps launchd from
     // starting the Daemon again.
     let exit_on_signal = tokio::spawn({
         let token = termination.token.clone();
@@ -1528,7 +1528,6 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
         }
     });
     let bundle = apply_cityhall_bundle(args.bundle_token.take()).await;
-    exit_on_signal.abort();
     let cityhall_plugins = match bundle {
         Ok(plugins) => plugins,
         Err(error) => {
@@ -1542,6 +1541,9 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     };
     // After the bundle, which can name the tmux server: the first tmux command settles it.
     clear_tmux_secrets().await;
+    // Either it ends the process here, or `start_server` watches for the signal from now on.
+    exit_on_signal.abort();
+    let _ = exit_on_signal.await;
 
     tracing::info!(
         target: "serve.daemon",
@@ -1758,7 +1760,7 @@ pub(crate) struct ServiceDown(String);
 
 /// How long auto-start leaves a service manager to bring its Daemon back. launchd waits 10 s
 /// between two starts of a job. Includes the wait for the lifecycle lock, which a replacement
-/// holds while it starts.
+/// holds while it starts, but not the question to the manager that names the service in the error.
 const SUPERVISED_RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Takes the lifecycle lock, first giving a service manager the time to replace its Daemon.
@@ -3519,9 +3521,17 @@ async fn stop_starting_daemon() -> Result<Option<u32>> {
     if !ours || process.exited()? {
         return Ok(None);
     }
-    tracing::info!(target: "serve.shutdown", pid, "sending SIGTERM to starting daemon");
-    // Twice, because the last startup steps finish before the normal shutdown runs.
-    terminate(&process, 2 * UNREADY_DAEMON_GRACE).await?;
+    if let Some(service) = crate::daemon::serve_files::recorded_service() {
+        let manager = service.manager.name();
+        if !tokio::task::spawn_blocking(move || service.stop_unready(pid)).await? {
+            eprintln!("Note: {manager} may start aoe again. If it does, stop its service there.");
+        }
+    }
+    if !process.exited()? {
+        tracing::info!(target: "serve.shutdown", pid, "sending SIGTERM to starting daemon");
+        // Twice, because the last startup steps finish before the normal shutdown runs.
+        terminate(&process, 2 * UNREADY_DAEMON_GRACE).await?;
+    }
     Ok(Some(pid))
 }
 

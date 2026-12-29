@@ -73,6 +73,11 @@ pub(super) fn service_state(_: super::ServiceManager, label: &str) -> super::Ser
     }
 }
 
+/// launchd goes by the exit status alone.
+pub(super) fn stop_unready_service(_: &super::Service, _: u32) -> bool {
+    true
+}
+
 /// A fixed-size disk image. The caller owns the recovery marker and must settle
 /// every Git writer before calling `close`. Deliberately no Drop cleanup: an
 /// interrupted attach or detach must leave its image available for recovery.

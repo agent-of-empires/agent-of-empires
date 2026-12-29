@@ -213,6 +213,12 @@ impl Service {
             _ => ServiceState::Unknown,
         }
     }
+
+    /// Stops the service whose process `pid` ends before it was ready, if its manager takes even
+    /// a successful exit at that point for a failure. False if the manager may start it again.
+    pub fn stop_unready(&self, pid: u32) -> bool {
+        platform::stop_unready_service(self, pid)
+    }
 }
 
 /// Whether the name can go into a command that a user or an agent runs.
@@ -284,6 +290,10 @@ mod platform {
 
     pub(super) fn service_state(_: super::ServiceManager, _: &str) -> super::ServiceState {
         super::ServiceState::Unknown
+    }
+
+    pub(super) fn stop_unready_service(_: &super::Service, _: u32) -> bool {
+        true
     }
 
     pub(super) fn configure_process_group(_: &mut std::process::Command) {}

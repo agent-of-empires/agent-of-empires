@@ -371,7 +371,9 @@ impl Supervised {
         let loaded = h.home_path().join("unit-loaded");
         fs::write(&loaded, "").unwrap();
         let script = format!(
-            "#!/bin/sh\n[ -e '{}' ] && echo loaded || echo not-found\n",
+            "#!/bin/sh\ncase \"$*\" in\n*MainPID*) cat \"$HOME/main-pid\"; exit ;;\n\
+             *' stop '*) echo \"$*\" > \"$HOME/unit-stopped\"; exit ;;\nesac\n\
+             [ -e '{}' ] && echo loaded || echo not-found\n",
             loaded.display()
         );
         fs::write(systemctl, script).unwrap();
@@ -552,7 +554,13 @@ async fn a_signal_or_stop_ends_a_daemon_that_is_still_starting() {
         let mut daemon = service.start();
         wait_for_blocked_start(&app);
         if command {
+            service.name_unit();
+            let home = service.h.home_path();
+            fs::write(home.join("main-pid"), daemon.id().unwrap().to_string()).unwrap();
             stop_blocked_start(&service.h);
+            // Else systemd starts it again: no exit before READY is a success to it.
+            let stopped = fs::read_to_string(home.join("unit-stopped")).unwrap();
+            assert_eq!(stopped.trim(), "--user --no-ask-password stop aoe.service");
         } else {
             terminate(&daemon);
         }
@@ -591,10 +599,44 @@ async fn a_stop_while_the_tunnel_starts_is_no_failure_to_restart() {
             .then_some(())
             .ok_or_else(|| "no tunnel start yet".into())
     });
+    service.name_unit();
+    let home = service.h.home_path();
+    fs::write(home.join("main-pid"), "1").unwrap();
+
+    stop_blocked_start(&service.h);
+    let stopped = home.join("unit-stopped");
+    assert!(
+        !stopped.exists(),
+        "stopped a unit that runs another process"
+    );
+    let status = daemon.wait().await.unwrap();
+    assert!(status.success(), "systemd would start it again: {status}");
+}
+
+/// The start clears secrets from tmux before the server can watch for a signal.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[parallel]
+async fn a_stop_does_not_wait_for_an_unresponsive_tmux() {
+    let mut service = Supervised::new("autostart_tmux_stop");
+    let pid_file = service.h.home_path().join("tmux-waiting");
+    let bin = service.h.install_path_command("tmux");
+    let script = "#!/bin/sh\ncase \"$*\" in *'set-environment -g -u'*) ;; *) exit 1 ;; esac\n\
+                  echo $$ > \"$HOME/tmux-waiting.new\"\n\
+                  mv \"$HOME/tmux-waiting.new\" \"$HOME/tmux-waiting\"\nexec sleep 60\n";
+    fs::write(bin.join("tmux"), script).unwrap();
+    let mut daemon = service.start();
+    let tmux = wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+        fs::read_to_string(&pid_file).map_err(|error| error.to_string())
+    });
 
     stop_blocked_start(&service.h);
     let status = daemon.wait().await.unwrap();
-    assert!(status.success(), "systemd would start it again: {status}");
+    assert!(status.success(), "{status}");
+    // aoe kills a tmux command that takes too long, so one that still runs was not waited for.
+    let tmux = nix::unistd::Pid::from_raw(tmux.trim().parse().unwrap());
+    nix::sys::signal::kill(tmux, nix::sys::signal::Signal::SIGKILL)
+        .expect("the stop waited for tmux");
 }
 
 /// The bundle is fetched before the server starts, so this start has only its PID file to be found by.
