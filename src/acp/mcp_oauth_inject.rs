@@ -582,8 +582,8 @@ mod tests {
         assert!(!args.iter().any(|arg| arg.contains("acme")), "{args:?}");
     }
 
-    /// A reference to another entry's credential must not reach the agent in a header the proxy
-    /// passes upstream, whether a hook copied it or session env expansion put it there.
+    /// A reference to another entry's credential in any header drops the server, whether a hook
+    /// copied it or session env expansion put it there.
     #[test]
     fn a_logged_in_server_with_a_copied_reference_is_dropped() {
         use crate::acp::mcp_config::{project_servers_to_acp, PluginCredentials};

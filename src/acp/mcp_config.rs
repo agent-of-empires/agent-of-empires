@@ -599,8 +599,8 @@ mod tests {
         }
     }
 
-    /// The entry key is checked too, and so is the projected entry: session env expansion
-    /// can assemble the reserved prefix after the raw check.
+    /// The entry key is checked too, and so are expanded headers: session env expansion can
+    /// assemble the reserved prefix after the raw check.
     #[test]
     fn the_reserved_prefix_is_caught_in_keys_and_after_session_env_expansion() {
         let (_, vars) = minted();
