@@ -1542,15 +1542,14 @@ async fn launch_definition(
         spec_from_registry,
         &resolved_cfg.session.agent_detect_as,
     );
-    let admitted = registry
-        .launched_row(agent, &resolved_cfg.session)
+    let row = registry.launched_row(agent, &resolved_cfg.session);
+    // Only core's own adapter: a plugin's or an `agent_acp_cmd` may not take the flag.
+    let yolo_flag = row
+        .filter(|row| row.source == AcpAgentSource::Builtin)
+        .and_then(|row| crate::acp::agent_profiles::resolve(&row.id).acp_yolo_flag);
+    let admitted = row
         .filter(|row| row.source != AcpAgentSource::Builtin)
         .map(|row| Box::new(row.clone()));
-    let (_, native) = launch_keys(agent, &wrapper_substitution);
-    // Not a plugin's adapter or the user's own command, which may not take the flag.
-    let yolo_flag = (spec_from_registry && registry.builtin_row(native).is_some())
-        .then(|| crate::acp::agent_profiles::resolve(native).acp_yolo_flag)
-        .flatten();
     let definition = LaunchDefinition {
         spec,
         yolo_flag,
