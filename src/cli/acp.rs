@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use clap::Subcommand;
 
+use crate::acp::agent_policy::AgentPolicy;
 use crate::acp::agent_registry::AgentRegistry;
 use crate::acp::command_lookup::{command_present, doctor_environment, find_in_path};
 use crate::acp::install_hints::install_hint_for;
@@ -446,11 +447,12 @@ fn probe_lacks_session_env(spec: &crate::acp::agent_registry::AgentSpec) -> bool
             .any(|(key, _)| !forwards_env_key(key.as_ref()))
 }
 
-/// What `row` runs for each agent name `config` still sends to it, and whether that launch
-/// exports an `agent_config_dir`. Empty when the config replaces every name.
+/// What `row` runs for each agent name `policy` allows and `config` still sends to it, and
+/// whether that launch exports an `agent_config_dir`. Empty when no name launches the row.
 fn launches(
     registry: &AgentRegistry,
     config: &crate::session::Config,
+    policy: &AgentPolicy,
     row: &ResolvedAcpAgent,
 ) -> Vec<(crate::acp::agent_registry::AgentSpec, bool)> {
     use crate::acp::supervisor::{
@@ -469,9 +471,10 @@ fn launches(
         .map(|name| (name.as_str(), name.as_str()));
     own.chain(custom)
         .filter(|(_, name)| {
-            registry
-                .launched_row(name, session)
-                .is_some_and(|launched| launched.id == row.id)
+            policy.allows(name)
+                && registry
+                    .launched_row(name, session)
+                    .is_some_and(|launched| launched.id == row.id)
         })
         .map(|(tool, name)| {
             let base = match registry.get(name) {
@@ -500,15 +503,16 @@ fn launches(
 async fn check_version(
     registry: &AgentRegistry,
     config: &crate::session::Config,
+    policy: &AgentPolicy,
     row: &ResolvedAcpAgent,
     command_present: bool,
     prebuilt: bool,
 ) -> VersionCheck {
     let required = required_version(row);
-    let launched = launches(registry, config, row);
+    let launched = launches(registry, config, policy, row);
     if launched.is_empty() {
         let note = required.map(|(min, _)| {
-            format!("your config's `agent_acp_cmd` or `agent_detect_as` replaces this agent, so doctor doesn't check >={min}")
+            format!("your config's `agent_acp_cmd`, `agent_detect_as` or `allowed_agents` keeps sessions from running this agent, so doctor doesn't check >={min}")
         });
         return VersionCheck {
             notes: note.into_iter().collect(),
@@ -858,11 +862,13 @@ async fn doctor(
     let config = crate::session::config::profile_config::resolve_config_or_warn(
         &crate::session::config::effective_profile(profile),
     );
+    let policy = AgentPolicy::load();
     let mut agent_entries: Vec<AgentDoctorEntry> = Vec::new();
     for row in &rows {
         let (name, spec) = (&row.id, &row.spec);
         let command_present = command_present(spec);
-        let version = check_version(&registry, &config, row, command_present, prebuilt).await;
+        let version =
+            check_version(&registry, &config, &policy, row, command_present, prebuilt).await;
         agent_entries.push(AgentDoctorEntry {
             lifecycle: registry_lifecycle(name),
             name: name.clone(),
@@ -1857,6 +1863,7 @@ mod tests {
     #[serial_test::serial]
     async fn doctor_judges_a_path_tool_by_its_probe_unless_another_copy_may_run() {
         let _app = crate::session::test_support::isolate_app_dir();
+        let unrestricted = AgentPolicy::for_test(false, &[]);
         let reg =
             AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
         let opencode = reg.resolved("opencode").unwrap();
@@ -1907,7 +1914,7 @@ mod tests {
                     issue,
                     notes,
                     maybe_too_old,
-                } = check_version(&reg, &config, &row, true, false).await;
+                } = check_version(&reg, &config, &unrestricted, &row, true, false).await;
                 assert_eq!(
                     (issue.is_some(), maybe_too_old),
                     (too_old && !deferred, too_old && deferred),
@@ -1925,7 +1932,8 @@ mod tests {
             row.spec.command = external.to_str().unwrap().into();
             row.spec.env_allowlist = None;
             let config = crate::session::Config::default();
-            let VersionCheck { issue, .. } = check_version(&reg, &config, &row, true, false).await;
+            let VersionCheck { issue, .. } =
+                check_version(&reg, &config, &unrestricted, &row, true, false).await;
             assert_eq!(issue.is_some(), too_old, "wraptool {host}: {issue:?}");
         }
     }
@@ -1935,6 +1943,7 @@ mod tests {
     #[serial_test::serial]
     async fn doctor_defers_a_path_tool_only_when_every_launch_has_its_own_config_dir() {
         let _app = crate::session::test_support::isolate_app_dir();
+        let unrestricted = AgentPolicy::for_test(false, &[]);
         let dir = tempfile::tempdir().unwrap();
         let command = dir.path().join("wraptool");
         crate::session::test_support::write_script(&command, "echo 1.0.0");
@@ -1976,7 +1985,7 @@ mod tests {
             }
             session.agent_config_dir = [(name.into(), config_dir.into())].into();
             let VersionCheck { issue, notes, .. } =
-                check_version(&reg, &config, &row, true, false).await;
+                check_version(&reg, &config, &unrestricted, &row, true, false).await;
             let label =
                 format!("{id} {replaced} {wrapped} {name} {config_dir}: {issue:?} {notes:?}");
             assert_eq!(issue.is_none(), deferred, "{label}");
@@ -1987,7 +1996,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn doctor_skips_the_minimum_of_a_plugin_row_the_config_replaces() {
+    async fn doctor_skips_the_minimum_of_a_plugin_row_no_session_runs() {
         let _app = crate::session::test_support::isolate_app_dir();
         let mut reg =
             AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
@@ -1998,18 +2007,38 @@ mod tests {
         };
         reg.agents
             .retain(|_, agent| agent.paired_tool.as_deref() != Some("claude"));
-        for (tool, commands, detect_as, replaced) in [
-            ("acme", &[][..], None, false),
-            ("acme", &["acme"], None, true),
-            ("acme", &[], Some(("acme", "opencode")), true),
-            ("acme", &["acme"], Some(("wrapper", "acme")), false),
-            ("acmetool", &["acmetool"], None, false),
-            ("acmetool", &["acme"], None, false),
-            ("acmetool", &["acme", "acmetool"], None, true),
-            ("aliased", &["acme", "aliased"], None, false),
-            ("aliased", &["acme", "aliased", "acme-old"], None, true),
-            ("claude", &["claude"], None, false),
-            ("claude", &["claude", "claude-code"], None, true),
+        for (tool, commands, detect_as, allowed, skipped) in [
+            ("acme", &[][..], None, None, false),
+            ("acme", &["acme"], None, None, true),
+            ("acme", &[], Some(("acme", "opencode")), None, true),
+            ("acme", &["acme"], Some(("wrapper", "acme")), None, false),
+            ("acmetool", &["acmetool"], None, None, false),
+            ("acmetool", &["acme"], None, None, false),
+            ("acmetool", &["acme", "acmetool"], None, None, true),
+            ("aliased", &["acme", "aliased"], None, None, false),
+            (
+                "aliased",
+                &["acme", "aliased", "acme-old"],
+                None,
+                None,
+                true,
+            ),
+            (
+                "aliased",
+                &["acme", "aliased"],
+                None,
+                Some(&["acme", "aliased"][..]),
+                true,
+            ),
+            (
+                "aliased",
+                &["acme", "aliased"],
+                None,
+                Some(&["acme-old"]),
+                false,
+            ),
+            ("claude", &["claude"], None, None, false),
+            ("claude", &["claude", "claude-code"], None, None, true),
         ] {
             row.id = if tool == "claude" { tool } else { "acme" }.into();
             row.aliases = Vec::from_iter((tool == "aliased").then(|| "acme-old".to_string()));
@@ -2024,11 +2053,13 @@ mod tests {
                 .iter()
                 .map(|(name, base)| (name.to_string(), base.to_string()))
                 .collect();
+            let policy = AgentPolicy::for_test(allowed.is_some(), allowed.unwrap_or_default());
             let VersionCheck { issue, notes, .. } =
-                check_version(&reg, &config, &row, true, false).await;
-            let label = format!("{tool} {commands:?} {detect_as:?}: {issue:?} {notes:?}");
-            assert_eq!(issue.is_none(), replaced, "{label}");
-            assert_eq!(notes.len(), usize::from(replaced), "{label}");
+                check_version(&reg, &config, &policy, &row, true, false).await;
+            let label =
+                format!("{tool} {commands:?} {detect_as:?} {allowed:?}: {issue:?} {notes:?}");
+            assert_eq!(issue.is_none(), skipped, "{label}");
+            assert_eq!(notes.len(), usize::from(skipped), "{label}");
         }
     }
 
@@ -2036,6 +2067,7 @@ mod tests {
     #[serial_test::serial]
     async fn doctor_defers_a_pin_only_when_every_launch_runs_the_configured_command() {
         let _app = crate::session::test_support::isolate_app_dir();
+        let unrestricted = AgentPolicy::for_test(false, &[]);
         let mut reg =
             AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
         let base = reg.resolved("omp").unwrap().clone();
@@ -2059,7 +2091,7 @@ mod tests {
             config.session.agent_command_override = [("omp".into(), command.into())].into();
             config.session.agent_config_dir = [("omp".into(), "/opt/omp".into())].into();
             let VersionCheck { issue, notes, .. } =
-                check_version(&reg, &config, &row, true, false).await;
+                check_version(&reg, &config, &unrestricted, &row, true, false).await;
             let label = format!("{aliases:?} {command:?}: {issue:?} {notes:?}");
             assert_eq!(issue.is_none(), deferred, "{label}");
             assert_eq!(notes.len(), usize::from(deferred), "{label}");
