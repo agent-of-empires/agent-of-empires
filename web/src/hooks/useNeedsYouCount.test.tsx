@@ -63,4 +63,12 @@ it("counts each thing once on a phone's ☰, a Session a page covers with the pa
   expect(phone()).toEqual({ count: 4, text: "1 needs you; Desks, 3 need you", pageWaits: true });
   push({ count: 0, sessions: ["desk"] });
   expect(phone()).toMatchObject({ count: 2, pageWaits: false });
+
+  // two pages that name the same Session: one of the second page's two is new
+  plugins.pages = [page, { ...page, id: "board" }] as PluginPage[];
+  plugins.entries = [
+    { plugin_id: "acme.kit", id: "desks", slot: "page", payload: { aoe: { count: 1, sessions: ["desk"] } } },
+    { plugin_id: "acme.kit", id: "board", slot: "page", payload: { aoe: { count: 2, sessions: ["desk", "x"] } } },
+  ];
+  expect(phone()).toMatchObject({ count: 3, pageWaits: true });
 });

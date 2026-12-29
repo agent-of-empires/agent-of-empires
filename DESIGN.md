@@ -128,10 +128,11 @@ content. It is denser and quieter than the marketing site.
   reaches 4.5:1 on all of them, it takes the step with the best worst case. A
   group header's counts have their own text token, stepped toward black or
   white, whichever first reads at 4.5:1 on the count over the header at rest
-  and hovered; where neither does, the count is its hue, opaque. The sidebar
-  toggle's count and a phone's ☰, on the page colour, step the same way
-  against that fill alone. Running has no `-text` token; the raw hues are for
-  fills, glyphs and borders.
+  and hovered; where neither does, the count is its hue, opaque. The counts on
+  the sidebar toggle and on a phone's ☰, on the page colour, step the same way
+  against that fill alone. The ☰ itself takes its count's waiting colour on a
+  `float-control`, a fill that step does not check. Running has no `-text`
+  token; the raw hues are for fills, glyphs and borders.
 - Prefer instant state changes or `transition-colors`. Named motion is limited
   to existing fade, slide, and terminal-cursor behavior, and to the dictation
   waveform, which shows the microphone's level.
