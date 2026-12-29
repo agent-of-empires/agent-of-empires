@@ -43,7 +43,12 @@ export function GroupRenameField({ path, onRename, onSaving, onClose, onLeave }:
 
   // The row is a drag handle; keys and presses here are the field's.
   return (
-    <div className="flex-1 min-w-0" onPointerDown={(e) => e.stopPropagation()}>
+    <div
+      className="flex-1 min-w-0"
+      onPointerDown={(e) => e.stopPropagation()}
+      // The browser's own menu, for Paste or Select, not the header's.
+      onContextMenu={(e) => e.stopPropagation()}
+    >
       <div className="flex items-center gap-1 min-w-0">
         {parent && (
           <span className="min-w-0 truncate md:text-body max-md:text-[15px] text-text-dim">

@@ -171,6 +171,8 @@ interface RenameNotice {
   from: string;
   to: string;
   left: RenameLeft[];
+  /** Why the last Retry didn't run, shown under the text, which keeps what the rename did. */
+  refusal?: string;
 }
 
 export function WorkspaceSidebar(props: Props) {
@@ -306,7 +308,7 @@ export function WorkspaceSidebar(props: Props) {
           const next = { id: retry?.id ?? ++noticeSeq.current, text: notice, from, to, left };
           return retry ? was.map((n) => (n.id === retry.id ? next : n)) : [next, ...was];
         }
-        if (refusal) return retry ? was.map((n) => (n.id === retry.id ? { ...n, text: refusal } : n)) : was;
+        if (refusal) return retry ? was.map((n) => (n.id === retry.id ? { ...n, refusal } : n)) : was;
         return retry ? was.filter((n) => n.id !== retry.id) : was;
       });
       onRefresh?.();
@@ -653,6 +655,11 @@ export function WorkspaceSidebar(props: Props) {
               >
                 <div className="min-w-0 flex-1">
                   <p>{n.text}</p>
+                  {n.refusal && (
+                    <p data-testid="sidebar-rename-notice-refusal" className="text-text-secondary">
+                      {n.refusal}
+                    </p>
+                  )}
                   {n.left.length > 0 && (
                     <button
                       type="button"

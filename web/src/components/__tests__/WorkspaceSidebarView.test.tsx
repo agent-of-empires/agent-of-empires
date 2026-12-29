@@ -515,7 +515,6 @@ describe("Rename group", () => {
     expect(within(header("web")).getByRole("button", { expanded: true }).hidden).toBe(false);
   });
 
-  const TAKEN = "Another group already has that name.";
   const PART = "Renamed web to app in the default profile.";
   const UNSURE = "Couldn't confirm it in the mid profile";
   const LEFT = ", so the zed profile wasn't tried.";
@@ -653,11 +652,50 @@ describe("Rename group", () => {
     await rename("web", "app");
     rerender(sidebar(at("crew", "app"), sidebarProps(at("crew", "app"))));
     expect(notices()).toEqual([expect.stringMatching(/^Renamed web/), expect.stringMatching(/^Renamed team/)]);
-    // Renaming what is left of team, even to the same name, is another rename: both results stay.
-    await rename("team", "crew");
+    // Renaming what is left of team is another rename: both results stay.
+    await rename("team", "squad");
     expect(notices()).toHaveLength(2);
     fireEvent.click(within(screen.getAllByTestId("sidebar-rename-notice")[0]).getByRole("button", { name: "Dismiss" }));
     expect(notices()).toEqual([expect.stringMatching(/^Renamed team/)]);
+  });
+
+  it("keeps an unconfirmed rename's notice when the same rename then goes through", async () => {
+    const answer = fetchSpy.getMockImplementation()!;
+    let patches = 0;
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (init?.method === "PATCH") return new Response(null, { status: patches++ ? 204 : 500 });
+      if (!String(url).startsWith("/api/sessions?")) return answer(url, init);
+      // Only the second write lands; the list after the first still shows the old path.
+      const sessions = [ws("a", { group_path: patches > 1 ? "app" : "web" })].flatMap((w) => w.sessions);
+      const headers = { "aoe-runtime-epoch": "boot", "aoe-runtime-revision": String(patches + 1) };
+      return Response.json({ sessions, workspace_ordering: [] }, { headers });
+    });
+    renderSidebar([ws("a", { group_path: "web" })]);
+    await rename("web", "app");
+    expect(notices()).toEqual([expect.stringContaining("Couldn't confirm")]);
+    await rename("web", "app");
+    expect(notices()).toEqual([expect.stringContaining("Couldn't confirm")]);
+  });
+
+  it("keeps what a partial rename did when its Retry can't run, with the reason under it", async () => {
+    partial();
+    renderSidebar([ws("a", { group_path: "team" }), ws("b", { group_path: "team", profile: "work" })]);
+    await rename("team", "crew");
+    const [said] = notices();
+    const answer = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation(async (url, init) =>
+      String(url) === "/api/sessions?state=all" ? new Response(null, { status: 500 }) : answer(url, init),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Retry in the work profile" }));
+    expect((await screen.findByTestId("sidebar-rename-notice-refusal")).textContent).toBe("Couldn't reach the Daemon.");
+    expect(notices()).toEqual([said]);
+  });
+
+  it("leaves a right-click in the rename field to the browser", () => {
+    renderSidebar([ws("a", { group_path: "team" })]);
+    const field = openRename("team");
+    expect(fireEvent.contextMenu(field)).toBe(true);
+    expect(screen.queryByTestId("sidebar-group-context-menu-rename")).toBeNull();
   });
 
   it("retries a partial rename from its notice when no header for the old Group is left", async () => {
@@ -795,11 +833,14 @@ describe("Rename group", () => {
     await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("sidebar-filter-menu")));
   });
 
-  it("refuses a name an empty Group has in a later profile's fresh listing, before sending anything", async () => {
-    const workspaces = [ws("a", { group_path: "web" }), ws("b", { group_path: "web", profile: "work" })];
+  it.each([
+    ["as listed", "web", ["web", "app"]],
+    ["under another spelling", "/web", ["/web", "/app"]],
+  ])("refuses a name an empty Group has, %s, in a later profile's fresh listing", async (_n, at, work) => {
+    const workspaces = [ws("a", { group_path: "web" }), ws("b", { group_path: at, profile: "work" })];
     const answer = fetchSpy.getMockImplementation()!;
     // Made by another client since the sidebar's last list: only the rename's own read knows it.
-    const stored = { constructor: ["other"], default: ["web"], work: ["web", "app"] };
+    const stored = { constructor: ["other"], default: ["web"], work };
     fetchSpy.mockImplementation(async (url, init) =>
       String(url) === "/api/sessions?state=all"
         ? Response.json({ sessions: listed, workspace_ordering: [], group_order: stored }, { headers: LISTED })
@@ -809,7 +850,7 @@ describe("Rename group", () => {
     const field = openRename("web");
     fireEvent.change(field, { target: { value: "app" } });
     fireEvent.keyDown(field, { key: "Enter" });
-    expect((await screen.findByRole("alert")).textContent).toBe(TAKEN);
+    expect((await screen.findByRole("alert")).textContent).toBe("The work profile already has a group named app.");
     expect(renames()).toEqual([]);
   });
 
@@ -827,8 +868,8 @@ describe("Rename group", () => {
     expect(screen.queryByTestId("sidebar-group-context-menu-rename")).toBeNull();
   });
 
-  it("focuses the renamed Group's header when another profile already had one", async () => {
-    const before = [ws("a", { group_path: "team/web" }), ws("b", { group_path: "team/app", profile: "work" })];
+  it("focuses the renamed Group's header when another profile gained one during the rename", async () => {
+    const before = [ws("a", { group_path: "team/web" })];
     const { rerender } = render(sidebar(before, sidebarProps(before)));
     const field = openRename("web");
     fireEvent.change(field, { target: { value: "app" } });
@@ -865,7 +906,20 @@ describe("Rename group", () => {
 
   it.each<[string, Workspace[], string, number, string]>([
     // The sidebar already shows the name in this profile, so nothing is sent.
-    ["a name in use", [ws("a", { group_path: "web" }), ws("b", { group_path: "app" })], "app", 0, TAKEN],
+    [
+      "a name in use",
+      [ws("a", { group_path: "web" }), ws("b", { group_path: "app" })],
+      "app",
+      0,
+      "The default profile already has a group named app.",
+    ],
+    [
+      "a name only another profile has",
+      [ws("a", { group_path: "web" }), ws("b", { group_path: "app", profile: "work" })],
+      "app",
+      0,
+      "The work profile already has a group named app.",
+    ],
     [
       "a slash in the name",
       [ws("a", { group_path: "web" })],

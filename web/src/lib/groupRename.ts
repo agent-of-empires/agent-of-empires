@@ -10,7 +10,6 @@ import {
 import { normalizeGroupPath } from "./sidebarGroups";
 import type { SessionResponse } from "./types";
 
-export const NAME_TAKEN = "Another group already has that name.";
 // The Daemon's 409s for a rename carry no error code, so the client can't tell a taken name from a busy Session.
 const REFUSED = "The Daemon refused the rename without saying why.";
 
@@ -53,7 +52,7 @@ export interface GroupFlagMove {
 }
 
 /** Whether a profile has the Group `path` among these Sessions' Groups, its stored Groups (the Daemon's `group_order`,
- *  empty and hidden ones too), and their parents. */
+ *  empty and hidden ones too), and their parents, in any spelling. */
 export function groupPathTaken(
   sessions: readonly SessionResponse[],
   stored: ReadonlyMap<string, readonly string[]> = new Map(),
@@ -64,7 +63,7 @@ export function groupPathTaken(
     for (let i = 1; i <= parts.length; i++) taken.add(`${profile}\n${parts.slice(0, i).join("/")}`);
   };
   for (const s of sessions) add(s.profile, normalizeGroupPath(s.group_path));
-  for (const [profile, paths] of stored) for (const path of paths) add(profile, path);
+  for (const [profile, paths] of stored) for (const path of paths) add(profile, normalizeGroupPath(path));
   return (profile, path) => taken.has(`${profile}\n${path}`);
 }
 
@@ -98,6 +97,8 @@ function storedGroups(all: SessionsEnvelope): Map<string, string[]> {
 const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 export const inProfiles = (names: readonly string[]) =>
   `the ${names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)} profiles` : `${names[0]} profile`}`;
+const nameTaken = (profile: string, to: string) =>
+  `${capitalize(inProfiles([profile]))} already has a group named ${to}.`;
 
 /** Whether a profile's write moved exactly its Sessions, read back from the Daemon in every state, as the captured
  *  Sessions can include trashed ones: each listed in this profile at its moved path, and no other there, since nothing
@@ -165,8 +166,8 @@ function whereNow(all: SessionsEnvelope, left: RenameLeft, from: string, to: str
 /**
  * Renames `from` to `to` in each profile with a Session in it or under it, in turn, or, retrying, the Sessions a
  * notice's `retry` recorded. The Sessions and stored Groups come from one read of every state, so the trash being
- * loaded or not changes nothing. A name a profile to be written already has is refused before anything is sent, so
- * the Group isn't left split. Each write is read back by its Sessions' ids.
+ * loaded or not changes nothing. A name any profile already has is refused before anything is sent, so the Group
+ * isn't left split or merged with another. Each write is read back by its Sessions' ids.
  */
 export async function renameGroupInProfiles(
   from: string,
@@ -178,8 +179,15 @@ export async function renameGroupInProfiles(
   const records = retry ?? inventory(all, from, to);
   if (typeof records === "string") return outcome(records);
   const state = new Map(records.map((r) => [r.profile, retry ? whereNow(all, r, from, to) : "intact"]));
-  const taken = groupPathTaken(all.sessions, storedGroups(all));
-  if (records.some((r) => state.get(r.profile) === "intact" && taken(r.profile, to))) return outcome(NAME_TAKEN);
+  const stored = storedGroups(all);
+  const taken = groupPathTaken(all.sessions, stored);
+  // The sidebar shows one header for a path in every profile, so a first run refuses a name any profile has. A retry,
+  // after the rename gave the name to some profiles, checks the profiles it writes.
+  const checked = retry
+    ? records.filter((r) => state.get(r.profile) === "intact").map((r) => r.profile)
+    : [...new Set([...all.sessions.map((s) => s.profile), ...stored.keys()])].sort();
+  const holder = checked.find((profile) => taken(profile, to));
+  if (holder) return outcome(nameTaken(holder, to));
   const done: string[] = [];
   const changed = records.filter((r) => state.get(r.profile) === "changed");
   const writes = records.filter((r) => state.get(r.profile) !== "changed");
