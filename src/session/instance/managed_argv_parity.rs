@@ -44,8 +44,7 @@ mod legacy {
 
     fn managed_argument_policy(agent: &AgentDef<'_>) -> ManagedArgumentPolicy {
         use crate::agents::SessionCaptureBackend::{
-            Claude, Codex, ExtensionSidecar, Gemini, Hermes, HookSidecar, Kimi, Omp, OpenCode, Pi,
-            PrimeAgent,
+            Claude, Codex, ExtensionSidecar, Gemini, Hermes, HookSidecar, Kimi, Omp, Pi, PrimeAgent,
         };
         let backend = agent
             .session_support
@@ -56,7 +55,6 @@ mod legacy {
             Some(Pi) => Some(ManagedArgumentPolicy::Pi),
             Some(PrimeAgent) => Some(ManagedArgumentPolicy::Prime),
             Some(Codex) => Some(ManagedArgumentPolicy::Codex),
-            Some(OpenCode) => Some(ManagedArgumentPolicy::OpenCode),
             Some(Claude) => Some(ManagedArgumentPolicy::Claude),
             Some(Gemini | HookSidecar | Hermes | Kimi) => Some(ManagedArgumentPolicy::Generic),
             // A plugin-declared agent has no core argv table; the tool-name fallback

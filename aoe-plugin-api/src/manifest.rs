@@ -2252,6 +2252,7 @@ fn validate_agent_sandbox_mounts(
 fn validate_agent_declaration(
     i: usize,
     integration: &crate::agent_integration::AgentIntegrationContribution,
+    api_version: u32,
     status_integration: bool,
     worker_runtime: bool,
     check: &mut impl FnMut(bool, String),
@@ -2331,8 +2332,17 @@ fn validate_agent_declaration(
         for (j, alias) in launch.aliases.iter().enumerate() {
             check(!alias.is_empty() && alias.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_') && alias != &integration.tool && !launch.aliases[..j].contains(alias), format!("agent_integrations[{i}].launch.aliases[{j}] must be a unique lowercase agent id"));
         }
+        if let Some(flag) = &launch.oneshot_flag {
+            // Some CLIs spell one-shot mode as a subcommand, such as `opencode run`.
+            check(
+                declaration_flag_ok(flag)
+                    || (declaration_word_ok(flag) && !flag.starts_with('-')),
+                format!(
+                    "agent_integrations[{i}].launch.oneshot_flag must be one shell-safe flag or subcommand"
+                ),
+            );
+        }
         for (field, flag) in [
-            ("oneshot_flag", &launch.oneshot_flag),
             ("model_flag", &launch.model_flag),
             ("session_name_flag", &launch.session_name_flag),
         ] {
@@ -2357,17 +2367,33 @@ fn validate_agent_declaration(
                     .all(declaration_word_ok);
             check(valid, format!("agent_integrations[{i}].launch.instruction_flag must contain one whole shell-safe placeholder"));
         }
-        if let Some(yolo) = &launch.yolo {
-            let valid = match yolo {
+        fn yolo_valid(yolo: &AgentYoloDeclaration, nested: bool) -> bool {
+            match yolo {
                 AgentYoloDeclaration::Flag { flag } => declaration_flag_ok(flag),
                 AgentYoloDeclaration::Always => true,
                 AgentYoloDeclaration::Env { key, value } => {
                     declaration_env_name_ok(key) && declaration_value_ok(value)
                 }
-            };
+                AgentYoloDeclaration::EitherGeneration { legacy, current } => {
+                    !nested
+                        && !matches!(**legacy, AgentYoloDeclaration::EitherGeneration { .. })
+                        && !matches!(**current, AgentYoloDeclaration::EitherGeneration { .. })
+                        && yolo_valid(legacy, true)
+                        && yolo_valid(current, true)
+                }
+            }
+        }
+        if let Some(yolo) = &launch.yolo {
             check(
-                valid,
+                yolo_valid(yolo, false),
                 format!("agent_integrations[{i}].launch.yolo is invalid"),
+            );
+            check(
+                api_version >= 75
+                    || !matches!(yolo, AgentYoloDeclaration::EitherGeneration { .. }),
+                format!(
+                    "agent_integrations[{i}].launch.yolo either_generation requires api_version >= 75"
+                ),
             );
         }
         for (key, value) in &launch.container_env {
@@ -3019,6 +3045,7 @@ impl PluginManifest {
             validate_agent_declaration(
                 i,
                 integration,
+                self.api_version,
                 status_integration,
                 worker_runtime,
                 &mut check,

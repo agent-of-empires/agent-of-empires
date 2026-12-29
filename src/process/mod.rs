@@ -390,6 +390,9 @@ pub(crate) struct NativeLaunchPayload<T, E> {
     pub argv: Vec<String>,
     pub(crate) cwd: T,
     pub environment: Vec<(E, E)>,
+    /// The agent whose generation decides the deferred approval mechanism.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -610,8 +613,13 @@ pub fn exec_post_login_opencode_yolo() -> anyhow::Result<()> {
         let (key, value) = assignment.split_once('=').unwrap();
         command.env(key, value);
     }
-    let agent =
-        crate::agents::get_agent("opencode").context("OpenCode agent definition is missing")?;
+    let tool = payload
+        .tool
+        .as_deref()
+        .context("deferred approval mechanism names no agent")?;
+    let agent = crate::agents::native_definition(tool)
+        .or_else(|| crate::agents::get_agent(tool))
+        .with_context(|| format!("agent definition for {tool} is missing"))?;
     let generation = crate::agents::agent_generation_for(agent, &command);
     command.args(&payload.argv[program_at + 1..]);
     match agent
@@ -627,9 +635,11 @@ pub fn exec_post_login_opencode_yolo() -> anyhow::Result<()> {
         }
         Some(crate::agents::YoloMode::AlwaysYolo) => {}
         Some(crate::agents::YoloMode::EitherGeneration { .. }) => {
-            anyhow::bail!("unresolved OpenCode approval mechanism")
+            anyhow::bail!("unresolved approval mechanism for {tool}")
         }
-        None => eprintln!("OpenCode --help did not establish a generation; YOLO was not applied"),
+        None => {
+            eprintln!("{tool} --help did not establish a generation; YOLO was not applied")
+        }
     }
     Err(platform::exec_command(&mut command).into())
 }

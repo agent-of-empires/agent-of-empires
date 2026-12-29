@@ -707,6 +707,11 @@ impl DeclaredAgent {
 fn bundled_agent_for(
     grammar: Option<crate::agents::SessionCaptureBackend>,
 ) -> Option<&'static crate::agents::AgentDef<'static>> {
+    // `extension_sidecar` names a capture transport, not one tool's argv grammar:
+    // every takeover that does not name its own fallback uses the generic table.
+    if grammar == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar) {
+        return None;
+    }
     super::bundled_agents::definitions()
         .find(|bundled| grammar.is_some() && bundled.argv_grammar() == grammar)
 }
@@ -1306,8 +1311,18 @@ pub fn runs_always_yolo(
     agent_detect_as: &std::collections::HashMap<String, String>,
 ) -> bool {
     match launch.filter(|_| view == crate::session::View::Terminal) {
-        Some(launch) => matches!(launch.yolo, Some(AgentYoloDeclaration::Always)),
+        Some(launch) => launch.yolo.as_ref().is_some_and(yolo_always_on),
         None => crate::acp::runs_always_yolo(tool, view, agent_acp_cmd, agent_detect_as),
+    }
+}
+
+fn yolo_always_on(yolo: &AgentYoloDeclaration) -> bool {
+    match yolo {
+        AgentYoloDeclaration::Always => true,
+        AgentYoloDeclaration::EitherGeneration { legacy, current } => {
+            yolo_always_on(legacy) && yolo_always_on(current)
+        }
+        AgentYoloDeclaration::Flag { .. } | AgentYoloDeclaration::Env { .. } => false,
     }
 }
 
@@ -1386,6 +1401,23 @@ fn managed_argv_consent_lines(
     lines
 }
 
+fn yolo_description(yolo: &AgentYoloDeclaration) -> String {
+    match yolo {
+        AgentYoloDeclaration::Flag { flag } => display_command(flag),
+        AgentYoloDeclaration::Always => "always".to_string(),
+        AgentYoloDeclaration::Env { key, value } => {
+            format!("{}={}", display_command(key), display_command(value))
+        }
+        AgentYoloDeclaration::EitherGeneration { legacy, current } => {
+            format!(
+                "{} (old) / {} (new)",
+                yolo_description(legacy),
+                yolo_description(current)
+            )
+        }
+    }
+}
+
 pub fn host_terminal_consent_line(
     plugin_id: &str,
     integration: &AgentIntegrationContribution,
@@ -1445,13 +1477,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             flags.push("oneshot flag takes the prompt".to_string());
         }
         if let Some(yolo) = &launch.yolo {
-            flags.push(match yolo {
-                AgentYoloDeclaration::Flag { flag } => format!("yolo {}", display_command(flag)),
-                AgentYoloDeclaration::Always => "yolo always".to_string(),
-                AgentYoloDeclaration::Env { key, value } => {
-                    format!("yolo {}={}", display_command(key), display_command(value))
-                }
-            });
+            flags.push(format!("yolo {}", yolo_description(yolo)));
         }
         if !flags.is_empty() {
             lines.push(format!("  launch flags: {}", flags.join("; ")));

@@ -1117,6 +1117,8 @@ pub struct SettingNotice {
 impl SettingNotice {
     /// The one notice about how a Session opens. The setting it is named after is gone.
     pub const SESSION_OPENING: &str = "session.default_attach_mode";
+    /// OpenCode preassignment was replaced by the plugin's sidecar capture.
+    pub const OPENCODE_PREASSIGN: &str = "session.opencode_preassign_session_id";
 }
 
 /// Whether a scratch session (no repo, so never repo-config-overridden) follows the global
@@ -1526,20 +1528,6 @@ pub struct SessionConfig {
         summary = "When you restart or reopen a Terminal view Session, pick up its last conversation. Turn off to start fresh."
     )]
     pub auto_resume_on_restart: bool,
-    /// Pre-assign OpenCode's session id before launch so AoE knows the exact
-    /// native identity before the first prompt. AoE creates the session through
-    /// a short-lived `opencode serve` call. This avoids guessing from the shared
-    /// SQLite store, at the cost of about two seconds on each new host launch.
-    /// Off by default. Sandboxed OpenCode automatic capture is unsupported.
-    #[serde(default)]
-    #[setting(
-        label = "Reliable OpenCode resume",
-        widget = "toggle",
-        category = "Agents",
-        advanced,
-        summary = "Makes resuming OpenCode reliable, but adds about two seconds to each new launch."
-    )]
-    pub opencode_preassign_session_id: bool,
     /// Request xterm mouse tracking so the TUI handles the scroll wheel
     /// (preview-pane scroll) and click-to-select rows. Disable to hand the
     /// wheel and text selection back to the terminal, e.g. iOS Mosh +
@@ -2357,7 +2345,6 @@ impl Default for SessionConfig {
             smart_rename_agent: String::new(),
             smart_rename_model: HashMap::new(),
             auto_resume_on_restart: true,
-            opencode_preassign_session_id: false,
             mouse_capture: true,
             host_tab_title: true,
             custom_agents: HashMap::new(),

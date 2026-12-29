@@ -29,6 +29,16 @@ pub(super) struct DefinitionData<'a> {
     selector_flags: Vec<&'a str>,
     hook_disabling: Vec<&'a str>,
     hook_disabling_unless: Vec<(&'a str, &'a str)>,
+    either_yolo: Option<(YoloMode<'a>, YoloMode<'a>)>,
+}
+
+fn single_yolo_mode(yolo: &AgentYoloDeclaration) -> YoloMode<'_> {
+    match yolo {
+        AgentYoloDeclaration::Flag { flag } => YoloMode::CliFlag(flag),
+        AgentYoloDeclaration::Always => YoloMode::AlwaysYolo,
+        AgentYoloDeclaration::Env { key, value } => YoloMode::EnvVar(key, value),
+        AgentYoloDeclaration::EitherGeneration { .. } => YoloMode::AlwaysYolo,
+    }
 }
 
 fn hook_event(event: &AgentHookEventDeclaration) -> HookEvent<'_> {
@@ -81,6 +91,15 @@ impl<'a> DefinitionData<'a> {
                     .map(|rule| (rule.option.as_str(), rule.contains.as_str()))
                     .collect()
             }),
+            either_yolo: entry
+                .launch
+                .as_ref()
+                .and_then(|launch| match launch.yolo.as_ref() {
+                    Some(AgentYoloDeclaration::EitherGeneration { legacy, current }) => {
+                        Some((single_yolo_mode(legacy), single_yolo_mode(current)))
+                    }
+                    _ => None,
+                }),
             aliases: entry
                 .launch
                 .iter()
@@ -145,11 +164,15 @@ impl<'a> DefinitionData<'a> {
             aoe_plugin_api::agent_integration::AgentLaunchDeclaration,
         > = std::sync::LazyLock::new(Default::default);
         let launch = entry.launch.as_ref().unwrap_or(&DEFAULT_LAUNCH);
-        let yolo = launch.yolo.as_ref().map(|yolo| match yolo {
-            AgentYoloDeclaration::Flag { flag } => YoloMode::CliFlag(flag),
-            AgentYoloDeclaration::Always => YoloMode::AlwaysYolo,
-            AgentYoloDeclaration::Env { key, value } => YoloMode::EnvVar(key, value),
-        });
+        let yolo = match launch.yolo.as_ref() {
+            Some(AgentYoloDeclaration::EitherGeneration { .. }) => self
+                .either_yolo
+                .as_ref()
+                .map(|(legacy, current)| YoloMode::EitherGeneration { legacy, current }),
+            Some(yolo) => Some(single_yolo_mode(yolo)),
+            None => None,
+        };
+        let spans_agent_generations = matches!(yolo, Some(YoloMode::EitherGeneration { .. }));
         let support = launch.resume.as_ref().map(|resume| {
             let resume = match resume {
                 AgentResumeDeclaration::Flag { flag } => ResumeStrategy::Flag(flag),
@@ -195,7 +218,7 @@ impl<'a> DefinitionData<'a> {
             retired_binaries: &[],
             detection: DetectionMethod::Which(binary),
             yolo,
-            spans_agent_generations: false,
+            spans_agent_generations,
             instruction_flag: launch.instruction_flag.as_deref(),
             oneshot_flag: launch.oneshot_flag.as_deref(),
             oneshot_flag_takes_prompt: launch.oneshot_flag_takes_prompt,

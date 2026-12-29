@@ -2724,3 +2724,33 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
         );
     }
 }
+
+#[test]
+fn either_generation_yolo_requires_api_75_and_flat_arms() {
+    let body = "[[agent_integrations]]\ntool = \"opencode\"\ncommand = \"opencode\"\n\
+                [agent_integrations.launch]\noneshot_flag = \"run\"\n\
+                [agent_integrations.launch.yolo]\nkind = \"either_generation\"\n\
+                [agent_integrations.launch.yolo.legacy]\nkind = \"env\"\nkey = \"PERM\"\nvalue = \"1\"\n\
+                [agent_integrations.launch.yolo.current]\nkind = \"flag\"\nflag = \"--auto\"\n";
+    let manifest = parse(75, body);
+    let launch = manifest.agent_integrations[0].launch.as_ref().unwrap();
+    assert!(matches!(
+        launch.yolo,
+        Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::EitherGeneration { .. })
+    ));
+    assert_eq!(launch.oneshot_flag.as_deref(), Some("run"));
+    assert!(invalid(74, body)
+        .iter()
+        .any(|m| m.contains("either_generation requires api_version >= 75")));
+    let nested = body.replace(
+        "kind = \"flag\"\nflag = \"--auto\"",
+        "kind = \"either_generation\"\n[agent_integrations.launch.yolo.current.legacy]\nkind = \"flag\"\nflag = \"-a\"\n[agent_integrations.launch.yolo.current.current]\nkind = \"flag\"\nflag = \"--auto\"",
+    );
+    assert!(invalid(75, &nested)
+        .iter()
+        .any(|m| m.contains("launch.yolo is invalid")));
+    let bad_subcommand = body.replace("oneshot_flag = \"run\"", "oneshot_flag = \"run -x\"");
+    assert!(invalid(75, &bad_subcommand)
+        .iter()
+        .any(|m| m.contains("oneshot_flag")));
+}

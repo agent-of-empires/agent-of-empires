@@ -895,9 +895,20 @@ pub const MANAGED_ARGV_TOKEN_MAX: usize = 64;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentYoloDeclaration {
-    Flag { flag: String },
+    Flag {
+        flag: String,
+    },
     Always,
-    Env { key: String, value: String },
+    Env {
+        key: String,
+        value: String,
+    },
+    /// Requires API 75: two generations of the agent's launch interface, picked
+    /// against the installed binary's `--help`. The arms must not nest.
+    EitherGeneration {
+        legacy: Box<AgentYoloDeclaration>,
+        current: Box<AgentYoloDeclaration>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

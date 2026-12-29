@@ -112,7 +112,6 @@ pub enum ResumeStrategy<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionCaptureBackend {
     Claude,
-    OpenCode,
     Codex,
     Gemini,
     /// The agent's own plugin-installed extension publishes the conversation
@@ -144,13 +143,11 @@ impl SessionCaptureBackend {
 pub enum SessionCaptureContext {
     Unsupported,
     PaneScoped,
-    Preassigned,
     ManagedExclusiveStore,
 }
 
 impl SessionCaptureContext {
     /// Whether an id the agent mints after launch is captured authoritatively.
-    /// `Preassigned` names an id fixed before launch, so it proves nothing here.
     const fn captures_minted_child(self) -> bool {
         matches!(self, Self::PaneScoped | Self::ManagedExclusiveStore)
     }
@@ -780,62 +777,6 @@ pub(crate) const fn agent(
 
 static AGENTS: &[AgentDef<'static>] = &[
     AgentDef {
-        oneshot_flag: Some("run"),
-        aliases: &["open-code"],
-        // 2.x dropped the inlined permission object and the root fork flag, and
-        // serves the fork endpoint under `/api` where 1.x used no prefix, so
-        // both generations are declared and the launch resolves against the one
-        // the installed build speaks.
-        yolo: Some(YoloMode::EitherGeneration {
-            legacy: &YoloMode::EnvVar("OPENCODE_PERMISSION", r#"{"*":"allow"}"#),
-            current: &YoloMode::CliFlag("--auto"),
-        }),
-        set_default_command: true,
-        detect_status: status_detection::detect_opencode_status,
-        pane_detection: PaneDetection::Manifest,
-        session_support: session_support(
-            ResumeStrategy::Flag("--session"),
-            SessionCaptureBackend::OpenCode,
-            SessionCaptureContext::Preassigned,
-            SessionCaptureContext::Unsupported,
-        ),
-        fork_strategy: ForkStrategy::EitherGeneration {
-            legacy: &ForkStrategy::Flag("--fork"),
-            current: &ForkStrategy::ServeFork,
-        },
-        spans_agent_generations: true,
-        ready_markers: &["ask anything"],
-        permission_response: Some(PermissionResponse {
-            allow: &[KeyToken::Named("Enter")],
-            allow_always: Some(&[
-                KeyToken::Named("Right"),
-                KeyToken::Named("Enter"),
-                KeyToken::Named("Enter"),
-            ]),
-            deny: &[
-                KeyToken::Named("Right"),
-                KeyToken::Named("Right"),
-                KeyToken::Named("Enter"),
-            ],
-        }),
-        managed_argv: Some(ManagedArgv {
-            value_options: &["--model", "-m", "--agent", "--prompt"],
-            switches: &[
-                "--auto",
-                "--yolo",
-                "--dangerously-skip-permissions",
-                "--verbose",
-            ],
-            ..ManagedArgv::EMPTY
-        }),
-        display_name: "OpenCode",
-        ..agent(
-            "opencode",
-            "opencode",
-            "curl -fsSL https://opencode.ai/install | bash",
-        )
-    },
-    AgentDef {
         oneshot_flag: Some("-p"),
         aliases: &["mistral-vibe"],
         detection: DetectionMethod::RunWithArg("vibe", "--version"),
@@ -1263,7 +1204,7 @@ impl AgentDef<'_> {
     pub fn oneshot_model_flag(&self) -> Option<&str> {
         self.model_flag.or(match self.name {
             "copilot" | "prime-agent" | "vibe" => Some("--model"),
-            "codex" | "gemini" | "opencode" | "kimi" => Some("-m"),
+            "codex" | "gemini" | "kimi" => Some("-m"),
             _ => None,
         })
     }
@@ -2482,7 +2423,7 @@ mod tests {
     /// A preassigning spec mints in the context in use, and only where that context is pane scoped.
     #[test]
     fn preassign_mints_only_in_a_pane_scoped_context_in_use() {
-        use SessionCaptureContext::{ManagedExclusiveStore, PaneScoped, Preassigned, Unsupported};
+        use SessionCaptureContext::{ManagedExclusiveStore, PaneScoped, Unsupported};
         let spec = |host, sandbox, preassign| SessionCaptureSpec {
             backend: SessionCaptureBackend::ExtensionSidecar,
             host,
@@ -2495,8 +2436,20 @@ mod tests {
             (Unsupported, PaneScoped, true, true, true),
             (Unsupported, PaneScoped, true, false, false),
             (PaneScoped, PaneScoped, true, true, true),
-            (Preassigned, ManagedExclusiveStore, true, false, false),
-            (Preassigned, ManagedExclusiveStore, true, true, false),
+            (
+                ManagedExclusiveStore,
+                ManagedExclusiveStore,
+                true,
+                false,
+                false,
+            ),
+            (
+                ManagedExclusiveStore,
+                ManagedExclusiveStore,
+                true,
+                true,
+                false,
+            ),
             (PaneScoped, PaneScoped, false, false, false),
         ] {
             assert_eq!(

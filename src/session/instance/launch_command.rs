@@ -695,6 +695,7 @@ fn wrap_bound_opencode_command(
         argv,
         cwd,
         environment,
+        tool: None,
     })?;
     wrap_opencode_payload(&payload, working_dir, true)
 }
@@ -703,6 +704,7 @@ fn wrap_unbound_opencode_yolo_command(
     cmd: &str,
     working_dir: &str,
     overrides: &[(String, String)],
+    tool: &str,
 ) -> Result<String> {
     let payload = serde_json::to_string(&crate::process::NativeLaunchPayload {
         argv: shell_words::split(cmd)?,
@@ -711,6 +713,7 @@ fn wrap_unbound_opencode_yolo_command(
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect(),
+        tool: Some(tool.to_owned()),
     })?;
     wrap_opencode_payload(&payload, working_dir, false)
 }
@@ -2154,10 +2157,12 @@ impl Instance {
                                 crate::session::environment::resolve_host_environment_pairs(
                                     &self.resolved_host_environment(),
                                 );
+                            let tool = agent.map_or("", |agent| agent.name);
                             Some(wrap_unbound_opencode_yolo_command(
                                 &command,
                                 &self.project_path,
                                 &overrides,
+                                tool,
                             )?)
                         } else {
                             Some(wrap_command_ignore_suspend(
@@ -2260,10 +2265,12 @@ impl Instance {
                     let overrides = crate::session::environment::resolve_host_environment_pairs(
                         &self.resolved_host_environment(),
                     );
+                    let tool = agent.map_or("", |agent| agent.name);
                     Some(wrap_unbound_opencode_yolo_command(
                         &command,
                         &self.project_path,
                         &overrides,
+                        tool,
                     )?)
                 } else {
                     Some(wrap_command_ignore_suspend(

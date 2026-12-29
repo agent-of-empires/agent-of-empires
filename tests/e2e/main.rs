@@ -45,7 +45,6 @@ mod logs;
 mod mcp_config;
 mod new_session;
 mod omp_fork_e2e;
-mod opencode_preassign_no_runtime_panic;
 mod opencode_store_fork;
 mod permission_response_e2e;
 mod pi_fork_e2e;

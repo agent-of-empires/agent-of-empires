@@ -1,5 +1,5 @@
 {
-  "current_version": 91,
+  "current_version": 92,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -300,7 +300,6 @@
         "name_agent_session": "boolean",
         "narrow_breakpoint": "number",
         "narrow_layout": "string",
-        "opencode_preassign_session_id": "boolean",
         "plugin_staging_sandbox": "boolean",
         "pre_trust_agent_folders": "boolean",
         "prevent_sleep_idle_grace_minutes": "number",

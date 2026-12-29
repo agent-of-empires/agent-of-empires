@@ -42,11 +42,7 @@ impl Instance {
             return Ok(None);
         };
         let backend = capture.backend;
-        if matches!(
-            context,
-            crate::agents::SessionCaptureContext::Preassigned
-                | crate::agents::SessionCaptureContext::ManagedExclusiveStore
-        ) {
+        if context == crate::agents::SessionCaptureContext::ManagedExclusiveStore {
             return Ok(None);
         }
         let exclusion = self.retroactive_capture_exclusion_set(
@@ -73,8 +69,7 @@ impl Instance {
             | crate::agents::SessionCaptureBackend::Hermes
             | crate::agents::SessionCaptureBackend::Kimi
             | crate::agents::SessionCaptureBackend::Omp
-            | crate::agents::SessionCaptureBackend::PrimeAgent
-            | crate::agents::SessionCaptureBackend::OpenCode => None,
+            | crate::agents::SessionCaptureBackend::PrimeAgent => None,
         };
         Ok(observation.filter(|observation| {
             !exclusion.contains(&observation.sid)
