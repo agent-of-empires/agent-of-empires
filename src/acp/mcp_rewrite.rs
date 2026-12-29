@@ -841,25 +841,6 @@ pub mod test_support {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) struct FailingRewriter;
-
-    #[cfg(test)]
-    impl McpRewriter for FailingRewriter {
-        fn rewrite<'a>(
-            &'a self,
-            _: &'a McpRewriteContext,
-            _: Vec<ProjectMcpServer>,
-        ) -> RewriteFuture<'a> {
-            Box::pin(async {
-                Err(RewriteError {
-                    plugin: "acme.gate".into(),
-                    cause: "timed out".into(),
-                })
-            })
-        }
-    }
-
     /// A workspace at `dir` whose repos have worktrees `dir/<name>` and the given main repos.
     pub fn workspace_info(dir: &Path, repos: &[(&str, &Path)]) -> WorkspaceInfo {
         WorkspaceInfo {
