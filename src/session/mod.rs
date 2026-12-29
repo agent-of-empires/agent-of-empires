@@ -154,7 +154,10 @@ pub(crate) use storage::observe_lock_contention_for_test;
 #[cfg(unix)]
 pub(crate) use storage::replace_file_no_follow_as;
 pub use storage::SessionsFileCache;
-pub use storage::{acquire_session_identity_lock, try_acquire_session_identity_lock};
+pub use storage::{
+    acquire_session_identity_lock, try_acquire_session_identity_lock,
+    try_acquire_session_title_lock,
+};
 pub use storage::{
     duplicate_reports, reconcile_profile_duplicates, DuplicateIdReport, ProfileMovePlan,
 };

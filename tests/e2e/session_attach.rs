@@ -3,7 +3,7 @@ use std::{fmt::Write as _, fs, path::Path, time::Duration};
 use serial_test::parallel;
 
 use crate::harness::{
-    require_tmux, session_by_title, wait_until, write_executable, TuiTestHarness,
+    app_dir_in, require_tmux, session_by_title, wait_until, write_executable, TuiTestHarness,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -107,6 +107,47 @@ fn cli_session_attach_refuses_stopped_and_never_falls_back() {
         assert!(error.contains(reason), "{error}");
         assert_eq!(fs::read(h.sessions_path()).unwrap(), running);
         assert!(h.tmux_has_session(&name));
+    }
+}
+
+#[test]
+#[parallel]
+fn cli_session_attach_refuses_each_contended_admission_lock() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_attach_busy");
+    h.stop_daemon_on_drop();
+    let id = stopped_session(&h, "Attach busy");
+    h.run_cli_ok(&["session", "start", &id]);
+    let sessions = h.sessions_path();
+    let profile = sessions.parent().unwrap();
+    let paths = [
+        app_dir_in(h.home_path()).join(format!(".session-title-{id}.lock")),
+        profile.join(format!(".instance-lifecycle-{id}.lock")),
+        profile.join(".storage.lock"),
+    ];
+    let open = |path: &Path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .unwrap()
+    };
+    for (index, path) in paths.iter().enumerate() {
+        let held = open(path);
+        wait_until(TIMEOUT, POLL, || {
+            fs2::FileExt::try_lock_exclusive(&held).map_err(|error| error.to_string())
+        });
+        let error = h.run_cli_err(&["--no-autostart", "session", "attach", &id]);
+        assert!(
+            error.contains("The session is busy. Nothing was attached."),
+            "{path:?}: {error}"
+        );
+        for released in &paths[..index] {
+            fs2::FileExt::try_lock_exclusive(&open(released)).unwrap();
+        }
+        drop(held);
     }
 }
 

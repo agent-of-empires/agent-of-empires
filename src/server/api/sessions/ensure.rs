@@ -320,7 +320,9 @@ pub async fn terminal_attach_target(
         );
     }
 
-    let namespace = state.profile_namespace.clone().read_owned().await;
+    let Ok(namespace) = state.profile_namespace.clone().try_read_owned() else {
+        return attach_target_busy();
+    };
     let selected = {
         let _publication = state.publication.read().await;
         if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
@@ -387,7 +389,9 @@ pub async fn terminal_attach_target(
             }
         }
     };
-    let lock = state.instance_lock(&selected.id).await.lock_owned().await;
+    let Ok(lock) = state.instance_lock(&selected.id).await.try_lock_owned() else {
+        return attach_target_busy();
+    };
     let worker = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _guards = (namespace, lock);
@@ -403,6 +407,7 @@ pub async fn terminal_attach_target(
             Json(target),
         )
             .into_response(),
+        Ok(Err(error)) if error.is::<AttachTargetBusy>() => attach_target_busy(),
         Ok(Err(error)) if error.is::<crate::tmux::InputTargetChanged>() => refuse(
             ApiErrorCode::StaleTarget,
             "The selected pane changed. Attach again to select it anew.",
@@ -426,6 +431,17 @@ fn ambiguous_attach_target() -> axum::response::Response {
     )
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Terminal attach admission is busy")]
+struct AttachTargetBusy;
+
+fn attach_target_busy() -> axum::response::Response {
+    crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::LifecycleLocked,
+        "The session is busy. Nothing was attached. Try again when the other operation finishes.",
+    )
+}
+
 fn attach_target_unavailable() -> axum::response::Response {
     crate::server::api::api_error_with_code_header(
         crate::daemon::ApiErrorCode::MaintenanceUnavailable,
@@ -444,24 +460,30 @@ fn observe_terminal_attach_target(
         &selected.source_profile,
         None,
     )?;
-    let title = selected.title.clone();
-    let tool = selected.tool.clone();
-    let execution = selected.active_execution.clone();
-    let created_at = selected.created_at;
-    let generation = selected.lifecycle_generation;
-    let mut row = selected;
-    // A read-only admission must not settle or stop the canonical capture poller.
-    row.capture_poller = Default::default();
-    let _ownership = row.acquire_auxiliary_locks_in(&store)?;
+    let _title =
+        crate::session::try_acquire_session_title_lock(&selected.id)?.ok_or(AttachTargetBusy)?;
+    let _lifecycle = store
+        .storage()
+        .try_acquire_instance_lifecycle_lock(&selected.id)?
+        .ok_or(AttachTargetBusy)?;
+    let mut matches = store
+        .try_load_for_attach()?
+        .ok_or(AttachTargetBusy)?
+        .into_iter()
+        .filter(|row| row.id == selected.id);
+    let mut row = matches.next().ok_or(crate::session::SessionGone)?;
     anyhow::ensure!(
-        row.created_at == created_at
-            && row.lifecycle_generation == generation
-            && row.title == title
-            && row.tool == tool
-            && row.active_execution == execution
+        matches.next().is_none()
+            && row.created_at == selected.created_at
+            && row.lifecycle_generation == selected.lifecycle_generation
+            && row.title == selected.title
+            && row.tool == selected.tool
+            && row.active_execution == selected.active_execution
             && !row.is_structured(),
         crate::tmux::InputTargetChanged
     );
+    row.source_profile = selected.source_profile;
+    row.check_auxiliary_lifecycle()?;
     anyhow::ensure!(
         row.status != Status::Stopped,
         crate::session::PaneNotRunning

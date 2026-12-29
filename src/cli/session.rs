@@ -1579,6 +1579,10 @@ fn attach_refusal(error: DaemonClientError) -> anyhow::Error {
             ..
         } => "The session is not running. Start it with `aoe session start` before attaching.",
         DaemonClientError::Status {
+            code: Some(ApiErrorCode::LifecycleLocked),
+            ..
+        } => "The session is busy. Nothing was attached. Try again when the other operation finishes.",
+        DaemonClientError::Status {
             code: Some(ApiErrorCode::SurfaceUnavailable),
             ..
         } => "This is a Structured session. Use `aoe acp attach` instead.",
