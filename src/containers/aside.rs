@@ -234,17 +234,26 @@ impl DockerContainer {
         self.restore_aside()
     }
 
-    /// Takes the replaced container back when the session's row still names it (`recorded`): a
-    /// structured agent switch was cut off before it was saved, and the container in its place
-    /// ran only that agent. The caller knows that no worker runs.
-    pub fn undo_unsaved(&self, recorded: Option<&str>) -> Result<()> {
-        if !self.replaced_is(recorded)? {
+    /// Undoes a structured switch that was cut off before it was saved: removes the container
+    /// it created, which ran only its agent, and takes the replaced one back. The session's row
+    /// still names the replaced one (`recorded`), or the switch (`switch`). The caller knows
+    /// that no worker runs.
+    pub fn undo_unsaved(&self, recorded: Option<&str>, switch: Option<&str>) -> Result<()> {
+        if !self.is_unsaved(switch)? && !self.replaced_is(recorded)? {
             return Ok(());
         }
         if self.exists()? {
             self.remove(true).map_err(plainly(NOT_NAMED_BACK))?;
         }
         self.take_back(&Aside::Replaced)
+    }
+
+    /// Whether `switch`, the unsaved switch the session's row holds, created the container. Its
+    /// id does not say so: Apple Container gives a new one the id of the last.
+    pub fn is_unsaved(&self, switch: Option<&str>) -> Result<bool> {
+        Ok(switch.is_some()
+            && self.exists()?
+            && self.runtime.switch(&self.name)?.as_deref() == switch)
     }
 
     /// Whether `recorded`, the container id the session's row holds, is the replaced one.
@@ -261,10 +270,15 @@ impl DockerContainer {
         Ok(self.exists()? && recorded != Some(self.id()?.as_str()))
     }
 
-    /// Leaves the replaced container alone when the row still names it (`recorded`): whoever
-    /// built the one in its place has yet to record that one, so this launch may only use it.
-    pub(crate) fn leave_unsaved(&mut self, recorded: Option<&str>) -> Result<bool> {
-        let unsaved = self.aside && self.replaced_is(recorded)?;
+    /// Leaves the replaced container alone when the row still names it (`recorded`), or the
+    /// switch that built the one in its place (`switch`): that switch has yet to record its
+    /// container, so this launch may only use it.
+    pub(crate) fn leave_unsaved(
+        &mut self,
+        recorded: Option<&str>,
+        switch: Option<&str>,
+    ) -> Result<bool> {
+        let unsaved = self.is_unsaved(switch)? || self.aside && self.replaced_is(recorded)?;
         if unsaved {
             self.aside = false;
         }

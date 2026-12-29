@@ -897,6 +897,14 @@ impl ContainerRuntime {
         self.inspect_container_label(name, key)
     }
 
+    /// The switch that created the container, `None` when none did.
+    pub(super) fn switch(&self, name: &str) -> Result<Option<String>> {
+        if !self.base.supports_labels {
+            return Ok(None);
+        }
+        self.inspect_container_label(name, crate::containers::container_interface::SWITCH_LABEL)
+    }
+
     /// `ContainerConfig::provider_inputs_match` for the container `name`, whose replacement
     /// would be created from `image`. A container without the label predates it: it is
     /// compared on what the bundled agent it was created for declares, if anything.

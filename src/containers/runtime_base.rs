@@ -659,7 +659,7 @@ impl RuntimeBase {
         if self.supports_labels {
             use crate::containers::container_interface::{
                 AGENT_TOOL_LABEL, PROVIDER_INPUTS_LABEL, SHARED_CREDENTIAL_MOUNTS_LABEL,
-                WORKSPACE_ROOT_LABEL,
+                SWITCH_LABEL, WORKSPACE_ROOT_LABEL,
             };
             push(
                 "--label",
@@ -698,6 +698,9 @@ impl RuntimeBase {
                     "--label",
                     format!("{WORKSPACE_ROOT_LABEL}={}:{}", root.dev, root.ino),
                 );
+            }
+            if let Some(switch) = &config.switch {
+                push("--label", format!("{SWITCH_LABEL}={switch}"));
             }
         }
 
