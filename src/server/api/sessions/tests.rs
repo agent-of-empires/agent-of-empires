@@ -5329,6 +5329,31 @@ async fn create_judges_a_cross_profile_fork_by_the_checkout_it_plans() {
     assert_both_fork_routes(&state, &repo, wrapper(serde_json::json!({})), false).await;
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn create_resolves_a_forks_relative_folder_from_the_checkout_it_plans() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let git = |args: &[&str]| crate::git::test_support::run_git(temp.path(), args);
+    git(&["init", "-q", "repo"]);
+    let author = ["-C", "repo", "-c", "user.name=t", "-c", "user.email=t@t"];
+    git(&[&author[..], &["commit", "-q", "--allow-empty", "-m", "c"]].concat());
+    let recorded = temp.path().join("repo-worktrees/shared");
+    save_claude_folder_profile("work", recorded.to_str().unwrap(), serde_json::json!({}));
+    save_claude_folder_profile("beside", "../shared", serde_json::json!({}));
+    save_claude_folder_profile("above", "../../shared", serde_json::json!({}));
+    let state = state_in_work(vec![fork_parent_in_work()]).await;
+    for (profile, allowed) in [("beside", true), ("above", false)] {
+        let extra = serde_json::json!({
+            "profile": profile, "worktree_enabled": true, "create_new_branch": true,
+        });
+        assert_both_fork_routes(&state, &repo, extra, allowed).await;
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]

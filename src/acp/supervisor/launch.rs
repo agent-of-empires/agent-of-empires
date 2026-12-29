@@ -2235,6 +2235,7 @@ pub(crate) fn host_claude_config_dir(
     use crate::session::environment::{
         resolve_host_environment_pairs, resolve_host_environment_value,
     };
+    use std::path::Component;
     if !cfg.host_hooks.before_session.is_empty() {
         return None;
     }
@@ -2259,10 +2260,16 @@ pub(crate) fn host_claude_config_dir(
     )
     .ok()?;
     let identity = crate::session::capture::store::identity;
-    if dir.is_absolute() {
-        return Some(identity(&dir));
+    // `identity` can't step out of a checkout that isn't created yet.
+    let mut base = identity(cwd);
+    let mut rest = dir.components().peekable();
+    while let Some(step) = rest.next_if(|c| matches!(c, Component::CurDir | Component::ParentDir)) {
+        if step == Component::ParentDir {
+            base.pop();
+        }
     }
-    Some(identity(&identity(cwd).join(dir)))
+    base.extend(rest);
+    Some(identity(&base))
 }
 
 /// The `agent_config_dir` entry a launch of `target` under `tool` reads: the tool's own, or the
