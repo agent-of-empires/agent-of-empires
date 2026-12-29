@@ -174,8 +174,10 @@ test("the list counts the sessions that need you, quiet ones left out", () => {
 function page(answer: (path: string) => Promise<Response>) {
   const sent: string[] = [];
   const renamed: string[] = [];
+  const heard: Record<string, () => void> = {};
   const window: Record<string, any> = {
     fetch: answer,
+    addEventListener: (name: string, listener: () => void) => (heard[name] = listener),
     open: () => null,
     dispatchEvent: (event: Event) => renamed.push(`${event.type} ${window.aoeApp.serverName}`),
     ReactNativeWebView: { postMessage: (text: string) => sent.push(text) },
@@ -197,13 +199,12 @@ function page(answer: (path: string) => Promise<Response>) {
   });
   vm.runInContext(bridgeScript("k", HOME.name), context);
   const first = sent.splice(0).map((text) => readMessage(text, "k"));
-  return { sent, first, renamed, app: window.aoeApp, fetch: window.fetch as typeof fetch, context };
+  return { sent, first, renamed, heard, app: window.aoeApp, fetch: window.fetch as typeof fetch, context };
 }
 
 test("the bridge reports the dashboard's own reads and leaves the answer readable", async () => {
-  let status = 200;
   const { sent, fetch } = page(async (path) =>
-    Response.json({ sessions: path.endsWith("=trashed") ? [] : [{ status: "Waiting" }] }, { status }),
+    Response.json({ sessions: path.endsWith("=trashed") ? [] : [{ status: "Waiting" }] }),
   );
   const read = async (path: string, init?: RequestInit) => {
     const res = await fetch(path, init);
@@ -216,12 +217,7 @@ test("the bridge reports the dashboard's own reads and leaves the answer readabl
   await read("/api/sessions?state=trashed");
   await read("/api/sessions?state=untrashed");
   assert.equal(sent.length, 1, "an unchanged list is sent once");
-  status = 401;
-  await read("/api/about");
-  assert.deepEqual(
-    sent.map((text) => readMessage(text, "k")?.kind),
-    ["sessions", "sign-in"],
-  );
+  assert.equal(readMessage(sent[0]!, "k")?.kind, "sessions");
   assert.equal(readMessage(sent[0]!, "other"), null, "a frame without the key is ignored");
 });
 
@@ -246,9 +242,10 @@ test("signing out brings the app's own row back once, also when the server canno
   }
 });
 
-test("an answer from before signing out or in again changes nothing any more", async () => {
+/** A page whose answers come when the test gives them. */
+function slowPage() {
   const waiting: ((res: Response) => void)[] = [];
-  const { sent, fetch } = page(() => new Promise((resolve) => waiting.push(resolve)));
+  const { sent, heard, fetch } = page(() => new Promise((resolve) => waiting.push(resolve)));
   const ask = (path: string) => {
     void fetch(path);
     return waiting.at(-1)!;
@@ -258,9 +255,30 @@ test("an answer from before signing out or in again changes nothing any more", a
     await new Promise((resolve) => setTimeout(resolve));
     return sent.map((text) => readMessage(text, "k")?.kind).join(" ");
   };
+  return { heard, ask, list, kinds };
+}
+
+test("a wrong passphrase is no sign-out, only the dashboard's own word is", async () => {
+  for (const name of ["aoe:login-required", "aoe:token-expired"]) {
+    const { heard, ask, list, kinds } = slowPage();
+    const first = ask("/api/sessions");
+    ask("/api/login/elevate")(Response.json({ error: "unauthorized" }, { status: 401 }));
+    assert.equal(await kinds(), "");
+    first(list());
+    assert.equal(await kinds(), "sessions", "the list that was on its way still counts");
+    const old = ask("/api/sessions");
+    assert.ok(dashboard("lib/fetchInterceptor.ts").includes(`_EVENT = "${name}"`));
+    heard[name]!();
+    old(list());
+    assert.equal(await kinds(), "sessions sign-in", name);
+    ask("/api/sessions")(list());
+    assert.equal(await kinds(), "sessions sign-in sessions", "signed in again");
+  }
+});
+
+test("a list from before signing out changes nothing any more", async () => {
+  const { ask, list, kinds } = slowPage();
   const slow = ask("/api/sessions");
-  const refused = ask("/api/about");
-  const refusedLater = ask("/api/about");
   const body = new TransformStream();
   ask("/api/sessions")(list(body.readable));
   ask("/api/logout")(new Response());
@@ -270,14 +288,6 @@ test("an answer from before signing out or in again changes nothing any more", a
   void writer.write(new TextEncoder().encode('{"sessions":[]}'));
   void writer.close();
   assert.equal(await kinds(), "sign-in", "neither an old list nor one that was still being read");
-
-  const signedIn = ask("/api/sessions");
-  refused(new Response("", { status: 401 }));
-  await kinds();
-  signedIn(list());
-  assert.equal(await kinds(), "sign-in sessions", "an old refusal does not hide the new list");
-  refusedLater(new Response("", { status: 401 }));
-  assert.equal(await kinds(), "sign-in sessions", "nor does it sign out again");
 });
 
 test("the dashboard's own switcher opens the app's list, every time it is tapped", () => {

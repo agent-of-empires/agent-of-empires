@@ -3,8 +3,8 @@ import { countWaiting } from "./sessions.ts";
 import { PAGE_COLORS, readLook, type Look } from "./theme.ts";
 
 /**
- * Runs in the dashboard before its own code and listens to the reads it makes anyway. It sends no request itself, so
- * it needs no credential and cannot count toward the Daemon's sign-in lockout. It also gives the page `window.aoeApp`
+ * Runs in the dashboard before its own code and listens to what it reads and says anyway. It sends no request itself,
+ * so it needs no credential and cannot count toward the Daemon's sign-in lockout. It also gives the page `window.aoeApp`
  * (web/src/lib/phoneApp.ts), through which the dashboard's own switcher opens the app's list.
  *
  * `key` stays inside this closure. Every frame of the page can reach the message handler, plugin pages too, so a
@@ -24,7 +24,7 @@ export function bridgeScript(key: string, serverName: string): string {
     last = text;
     post(message);
   }
-  // Reads are numbered as they start. One from before the newest news, a sign-out above all, says nothing any more.
+  // Lists are numbered as they start. One from before the newest news, a sign-out above all, says nothing any more.
   var started = 0;
   var from = 0;
   function news(read, message) {
@@ -36,6 +36,9 @@ export function bridgeScript(key: string, serverName: string): string {
     from = started + 1;
     send({ kind: "sign-in" });
   }
+  // The dashboard's own word (web/src/lib/fetchInterceptor.ts), since a 401 can also mean a wrong passphrase.
+  window.addEventListener("aoe:login-required", signedOut);
+  window.addEventListener("aoe:token-expired", signedOut);
   window.aoeApp = {
     serverName: ${JSON.stringify(serverName)},
     openServers: function () { post({ kind: "open-servers" }); },
@@ -102,20 +105,17 @@ export function bridgeScript(key: string, serverName: string): string {
     opens = false;
     // Once Trash was open, the dashboard reads it from the same address after every list.
     var list = path === "/api/sessions" && method === "GET" && url.searchParams.get("state") !== "trashed";
-    // The page shows its sign-in after this, whatever the answer, and a 401 may never follow.
+    // The page shows its sign-in after this, whatever the answer, and without a word.
     if (path === "/api/logout") answer.then(signedOut, signedOut);
-    if (path.indexOf("/api/") === 0) {
+    if (list) {
       var read = ++started;
       answer.then(
         function (res) {
-          // A second refusal must not count the list of a new sign-in as old.
-          if (res.status === 401) return read < from || last === '{"kind":"sign-in"}' ? undefined : signedOut();
-          if (!list) return;
           if (!res.ok) return res.status >= 500 ? news(read, { kind: "unreachable" }) : undefined;
           return res.clone().json().then(function (body) { news(read, { kind: "sessions", body: body }); });
         },
         function (err) {
-          if (list && !(err && err.name === "AbortError")) news(read, { kind: "unreachable" });
+          if (!(err && err.name === "AbortError")) news(read, { kind: "unreachable" });
         }
       ).catch(function () {});
     }
