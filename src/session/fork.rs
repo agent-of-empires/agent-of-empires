@@ -1036,7 +1036,6 @@ mod tests {
         let sandbox = serde_json::json!({"enabled": true, "image": "i", "container_name": "c"});
         let unattributed = ConversationBinding::unknown("parent-uuid");
         for (agent, sandboxed, mut parent, parent_agent, refused) in [
-            ("claude", true, bound(Observed), None, true),
             ("codex", true, bound(Observed), None, true),
             ("pi", true, bound(Observed), None, true),
             ("opencode", true, bound(Observed), None, true),
@@ -1067,6 +1066,43 @@ mod tests {
                 assert_eq!(child.resume_binding, None, "{agent}");
             } else {
                 result.expect(agent);
+            }
+        }
+
+        // Only a sandboxed source's Claude conversation can go into a sandbox.
+        for source_sandboxed in [false, true] {
+            let parent = bound(Observed);
+            let seed = terminal_fork_seed(
+                Some(ForkParentRef::Bound(&parent)),
+                "child-uuid".into(),
+                &source("claude", source_sandboxed),
+            );
+            let ForkSeed::Terminal {
+                parent,
+                child_session_id,
+                unattributed_parent_agent,
+                ..
+            } = seed.unwrap()
+            else {
+                unreachable!("a terminal source seeds a terminal fork")
+            };
+            let mut child = crate::session::Instance::new("child", "/work");
+            child.tool = "claude".into();
+            child.sandbox_info = Some(serde_json::from_value(sandbox.clone()).unwrap());
+            let result = apply_terminal_fork_seed(
+                &mut child,
+                &Default::default(),
+                "default",
+                *parent,
+                child_session_id,
+                unattributed_parent_agent.as_deref(),
+            );
+            if source_sandboxed {
+                result.expect("a sandboxed source's conversation can be copied");
+            } else {
+                let error = result.expect_err("a host source").to_string();
+                assert!(error.contains("sandbox"), "{error}");
+                assert_eq!(child.resume_binding, None);
             }
         }
     }
