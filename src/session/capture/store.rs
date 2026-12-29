@@ -124,6 +124,35 @@ pub struct DirId {
 }
 
 impl DirId {
+    /// Where `path` leads, with the identity of the directory there. The identity is zero
+    /// before it exists. A dangling link does not say where it will lead.
+    pub fn leading_to(path: &Path) -> Option<Self> {
+        if path.is_symlink() && !path.exists() {
+            return None;
+        }
+        Self::of(path).or_else(|| {
+            Some(Self {
+                path: super::canonicalize_allowing_missing_leaf(path)?,
+                ..Self::default()
+            })
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether `path` is this directory, however reached: not another one under the same
+    /// name. A reboot may renumber the device, so there the recorded path also counts.
+    pub fn is_at(&self, path: &Path) -> bool {
+        let same_path = || path.canonicalize().is_ok_and(|path| path == self.path);
+        if self.ino == 0 {
+            return same_path();
+        }
+        std::fs::metadata(path)
+            .is_ok_and(|found| found.ino() == self.ino && (found.dev() == self.dev || same_path()))
+    }
+
     fn of(path: &Path) -> Option<Self> {
         let metadata = std::fs::metadata(path)
             .ok()

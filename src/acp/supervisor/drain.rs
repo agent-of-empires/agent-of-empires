@@ -333,9 +333,7 @@ impl<S: BroadcastSink> Drain<S> {
                             spawn_config.stored_acp_session_id = Some(acp_session_id.clone());
                             spawn_config.seed_history_replay = false;
                             // A respawn loads this conversation instead of forking again.
-                            if spawn_config.fork_from.take().is_some()
-                                || spawn_config.fork_child.is_some()
-                            {
+                            if spawn_config.fork_from.take().is_some() {
                                 spawn_config.fork_child = Some(acp_session_id.clone());
                             }
                             if let Some(origin) = origin {

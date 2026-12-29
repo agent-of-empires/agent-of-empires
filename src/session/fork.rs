@@ -6,7 +6,7 @@ use crate::session::ConversationProvenance;
 use aoe_plugin_api::agent_integration::AgentStoreDeclaration;
 use std::path::{Path, PathBuf};
 
-use crate::session::capture::store::TranscriptDirs;
+use crate::session::capture::store::{DirId, TranscriptDirs};
 
 /// The kind of one-shot fork a freshly-created session should perform on its first launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,9 +47,10 @@ pub struct AcpOrigin {
     /// The canonical native store of the launch environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<PathBuf>,
-    /// Where the declared transcript directory of `store` led, so a retargeted link shows.
+    /// The declared transcript directory of `store`, so a retargeted link or a replaced
+    /// folder shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcript_root: Option<PathBuf>,
+    pub transcript_root: Option<DirId>,
     /// On a pending fork, the other folders that rows agreeing with `store` recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_stores: Vec<RecordedStore>,
@@ -63,7 +64,7 @@ pub struct AcpOrigin {
 pub struct RecordedStore {
     pub store: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcript_root: Option<PathBuf>,
+    pub transcript_root: Option<DirId>,
 }
 
 impl AcpOrigin {
@@ -93,7 +94,7 @@ impl AcpOrigin {
             && match (&self.store, &other.store) {
                 (Some(a), Some(b)) => {
                     let roots = [&self.transcript_root, &other.transcript_root]
-                        .map(|root| root.as_deref().filter(|root| root.exists()));
+                        .map(|root| root.as_ref().map(DirId::path).filter(|path| path.exists()));
                     match roots {
                         [Some(a), Some(b)] => a == b,
                         _ => same_store(a, b),
@@ -133,14 +134,24 @@ impl AcpOrigin {
         let others = self
             .other_stores
             .iter()
-            .map(|other| (other.store.as_path(), other.transcript_root.as_deref()));
-        let folders = std::iter::once((recorded, self.transcript_root.as_deref())).chain(others);
+            .map(|other| (other.store.as_path(), other.transcript_root.as_ref()));
+        let folders = std::iter::once((recorded, self.transcript_root.as_ref())).chain(others);
         (!may_hold_conversation(folders, store, root)).then(|| {
             // One path for both: name the transcript directories, which differ.
             let mut store = store;
-            if let Some((saved, root)) = self.transcript_root.as_deref().zip(root) {
+            if let Some((saved, root)) = self.transcript_root.as_ref().zip(root) {
+                if root.canonicalize().is_ok_and(|root| root == saved.path()) {
+                    return format!(
+                        "This fork did not start because the folder {} was replaced since the \
+                         original conversation was stored in it. The original session is \
+                         unchanged. Put the original folder back, then start this session \
+                         again. To keep the new folder, start the original session once, then \
+                         delete this fork and fork it again.",
+                        saved.path().display()
+                    );
+                }
                 if store == Some(recorded) {
-                    (recorded, store) = (saved, Some(root));
+                    (recorded, store) = (saved.path(), Some(root));
                 }
             }
             let used = store.map_or_else(
@@ -168,10 +179,10 @@ impl AcpOrigin {
 }
 
 /// Whether a launch on `store` can reach a conversation recorded in any of `folders`, given as
-/// store and transcript root. A saved root decides while it exists. When every folder is gone
-/// the conversation was moved, so the adapter decides.
+/// store and transcript root. A saved root decides while its path exists. When every folder
+/// is gone the conversation was moved, so the adapter decides.
 fn may_hold_conversation<'a>(
-    folders: impl Iterator<Item = (&'a Path, Option<&'a Path>)> + Clone,
+    folders: impl Iterator<Item = (&'a Path, Option<&'a DirId>)> + Clone,
     store: Option<&Path>,
     root: Option<&Path>,
 ) -> bool {
@@ -180,14 +191,15 @@ fn may_hold_conversation<'a>(
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     };
     folders.clone().any(|(recorded, saved)| {
-        store.is_some_and(|store| match saved.filter(|saved| !gone(saved)).zip(root) {
-            // `saved` is not resolved again: that path may now be another directory.
-            Some((saved, root)) => root.canonicalize().is_ok_and(|root| root == saved),
-            None => same_store(recorded, store),
-        })
+        store.is_some_and(
+            |store| match saved.filter(|saved| !gone(saved.path())).zip(root) {
+                Some((saved, root)) => saved.is_at(root),
+                None => same_store(recorded, store),
+            },
+        )
     }) || folders
         .into_iter()
-        .all(|(recorded, saved)| gone(recorded) && saved.is_none_or(gone))
+        .all(|(recorded, saved)| gone(recorded) && saved.is_none_or(|saved| gone(saved.path())))
 }
 
 /// The same folder however spelled, or two that share their `projects` directory.
@@ -924,7 +936,7 @@ mod tests {
         link("a", "linked/projects");
         link("a", "peer/projects");
         let saved = AcpOrigin {
-            transcript_root: dir("a").canonicalize().ok(),
+            transcript_root: DirId::leading_to(&dir("a")),
             ..record("linked")
         };
         let admitted = |folder: &str| {
@@ -937,9 +949,17 @@ mod tests {
         std::fs::remove_file(dir("linked/projects")).unwrap();
         link("b", "linked/projects");
         assert!(!admitted("linked") && admitted("peer"));
+        // A moved folder with a link left behind is the same directory; a new one in its
+        // place is not.
+        std::fs::rename(dir("a"), dir("moved-a")).unwrap();
+        link("moved-a", "a");
+        assert!(admitted("peer"));
+        std::fs::remove_file(dir("a")).unwrap();
+        std::fs::create_dir(dir("a")).unwrap();
+        assert!(!admitted("peer"));
         // A later report that did not see the conversation keeps the saved root.
         let unseen = AcpOrigin {
-            transcript_root: dir("b").canonicalize().ok(),
+            transcript_root: DirId::leading_to(&dir("b")),
             ..record("linked")
         };
         assert_eq!(

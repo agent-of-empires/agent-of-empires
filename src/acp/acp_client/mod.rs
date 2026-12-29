@@ -105,7 +105,7 @@ use self::runner::spawn_runner_detached;
 #[cfg(debug_assertions)]
 use self::runner::take_injected_fresh_handshake_failure;
 use self::spawn::spawn_subprocess;
-use crate::session::capture::store::{transcript_dirs, transcript_layout, LostProof};
+use crate::session::capture::store::{transcript_dirs, transcript_layout, DirId, LostProof};
 const CONNECTION_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a confirmed mode switch waits for the adapter's answer.
 const MODE_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1191,14 +1191,8 @@ impl AcpClient {
             adapter: self.adapter_name.get().cloned(),
             store: self.conversation_store.clone(),
             other_stores: Vec::new(),
-            transcript_root: stored.and_then(|(store, layout)| {
-                let root = store.join(layout.directory);
-                // A dangling link does not say where it will lead.
-                if root.is_symlink() && !root.exists() {
-                    return None;
-                }
-                crate::session::capture::canonicalize_allowing_missing_leaf(&root)
-            }),
+            transcript_root: stored
+                .and_then(|(store, layout)| DirId::leading_to(&store.join(layout.directory))),
             transcripts: stored
                 .and_then(|(store, layout)| transcript_dirs(layout, store, acp_session_id))
                 .map(Box::new),

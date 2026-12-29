@@ -1232,9 +1232,9 @@ conversation.
 
 A Structured view fork also fails when the agent starts if its adapter differs
 from the one the source session last ran with, or its folder's transcript
-directory (`projects` for Claude) does not lead where that session's led when
-recorded, while that directory still exists; it stays pending, so starting it again after the setup is put back forks
-the conversation. A source with no such record is not checked. For a sandboxed
+directory (`projects` for Claude) is not the one recorded for that session,
+while the recorded path still exists; it stays pending, so starting it again
+after the setup is put back forks the conversation. A source with no such record is not checked. For a sandboxed
 fork, the folder compared is the source sandbox's folder that the conversation is
 copied from, fixed when the fork is made, so a refused one is deleted and forked
 again. A sandbox whose environment sets `HOME` or the agent's config variable, or
@@ -1247,7 +1247,8 @@ several rows can share: the fork takes that row's record. It returns
 rows are not compared when a host row holds the conversation, and when every holder is
 sandboxed only the one with the lowest id that is ready to copy is compared.
 Once forked, a session whose conversation cannot be loaded fails to start instead
-of starting an empty one, unless its transcript is certainly deleted, on the host
+of starting an empty one (this covers the forked conversation, not one that
+replaces it), unless its transcript is certainly deleted, on the host
 or in its sandbox: the folder it last used and every transcript directory it was
 seen in are unchanged, and all of its directories can be searched, have not just
 changed, and stay the same during the search. It then starts a new conversation and says so. A moved,

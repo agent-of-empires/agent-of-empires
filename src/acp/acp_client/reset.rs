@@ -993,7 +993,8 @@ done
                 assert!(message.contains("/other"), "{message}");
             } else {
                 assert_eq!(outcome.as_deref(), Ok("forked"));
-                let transcript_root = used.canonicalize().ok().map(|used| used.join("projects"));
+                let transcript_root =
+                    crate::session::capture::store::DirId::leading_to(&used.join("projects"));
                 assert_eq!(
                     client.origin_of("parent"),
                     crate::session::AcpOrigin {

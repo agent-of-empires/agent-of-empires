@@ -637,6 +637,9 @@ impl Session {
                 // session/new is the irreversible commit; the loop picks the
                 // id back up from the ingress on its next iteration.
                 self.session_from_storage = false;
+                self.shared
+                    .keep_conversation
+                    .store(false, Ordering::Relaxed);
                 self.shared.turns.end(owner);
                 // Before the replay below, which may arm the new conversation.
                 self.shared.forget_windows();

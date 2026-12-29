@@ -2455,9 +2455,6 @@ pub(super) fn apply_acp_session_change(
             if assignment_scoped && inst.fork_pending.take().is_some() {
                 inst.import_pending = None;
                 inst.acp_fork_child = Some(new_id.clone());
-            } else if inst.acp_fork_child.is_some() {
-                // A replacement is the fork's conversation now.
-                inst.acp_fork_child = Some(new_id.clone());
             }
             if !assignment_scoped
                 || !matches!(inst.resume_intent, crate::session::ResumeIntent::Default)
@@ -3450,21 +3447,24 @@ mod tests {
         );
     }
 
+    // An agent cannot load a conversation that never had a prompt, so protecting one would
+    // fail every later start.
     #[test]
-    fn a_fork_replacing_its_lost_conversation_protects_the_new_one() {
+    fn a_conversation_replacing_a_forks_is_not_protected() {
         let mut inst = Instance::new("seed", "/tmp/seed");
         inst.view = crate::session::View::Structured;
-        inst.acp_fork_child = Some("lost".into());
+        inst.acp_session_id = Some("child".into());
+        inst.acp_fork_child = Some("child".into());
 
-        apply_acp_session_change(
-            &mut inst,
-            "sess-1",
-            Some(&AcpSessionChange::Assigned("new".into())),
-            true,
-            true,
-        );
+        for change in [
+            AcpSessionChange::Cleared,
+            AcpSessionChange::Assigned("new".into()),
+        ] {
+            apply_acp_session_change(&mut inst, "sess-1", Some(&change), true, true);
+        }
 
-        assert_eq!(inst.acp_fork_child.as_deref(), Some("new"));
+        assert_eq!(inst.acp_session_id.as_deref(), Some("new"));
+        assert_ne!(inst.acp_fork_child, inst.acp_session_id);
     }
 
     // A SessionContextReset from a plain session/load failure (no fork pending)

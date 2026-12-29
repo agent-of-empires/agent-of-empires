@@ -1382,6 +1382,9 @@ async fn persist_agent_switch(
             instance.agent_name = Some(target.clone());
             instance.acp_session_id = None;
             instance.import_pending = None;
+            // The new agent starts its own conversation, which is no fork.
+            instance.fork_pending = None;
+            instance.acp_fork_child = None;
             instance.acp_effort = None;
             if !instance.yolo_mode {
                 instance.acp_mode_id = None;
@@ -3569,6 +3572,7 @@ mod tests {
             inst.acp_mode_id = Some("plan".to_string());
             inst.yolo_mode = yolo;
             inst.acp_session_id = Some("acp-old".to_string());
+            inst.fork_pending = Some("parent".to_string());
             let id = inst.id.clone();
             crate::server::test_support::seed_instances_on_disk_for_test(
                 profile,
@@ -3598,6 +3602,7 @@ mod tests {
                 "requested {requested:?}: the disk row is what a restart reads"
             );
             assert_eq!(stored.acp_session_id, None);
+            assert_eq!(stored.fork_pending, None);
             assert_eq!(stored.acp_effort, None);
             // yolo keeps the explicit mode, else the new agent's bypass mode wins
             let kept = yolo.then(|| "plan".to_string());

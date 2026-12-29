@@ -850,6 +850,9 @@ impl Session {
         context_reset_reason: Option<String>,
     ) -> Result<SessionId, agent_client_protocol::Error> {
         let label = self.shared.session_label.clone();
+        self.shared
+            .keep_conversation
+            .store(false, Ordering::Relaxed);
         info!(target: "acp.protocol", session = %label, "creating fresh session via session/new");
         let req = NewSessionRequest::new(self.agent_cwd.clone()).mcp_servers(mcp_servers);
         let new_session = self

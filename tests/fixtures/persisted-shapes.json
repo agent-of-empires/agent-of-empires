@@ -447,12 +447,20 @@
         "other_stores": [
           {
             "store": "string",
-            "transcript_root": "string"
+            "transcript_root": {
+              "dev": "number",
+              "ino": "number",
+              "path": "string"
+            }
           }
         ],
         "session_id": "string",
         "store": "string",
-        "transcript_root": "string",
+        "transcript_root": {
+          "dev": "number",
+          "ino": "number",
+          "path": "string"
+        },
         "transcripts": {
           "folders": [
             [
