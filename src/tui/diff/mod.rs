@@ -559,7 +559,8 @@ impl DiffView {
             }
             Err(
                 crate::tui::session_feed::CommandFailure::Rejected(message)
-                | crate::tui::session_feed::CommandFailure::CreateHookFailed(message),
+                | crate::tui::session_feed::CommandFailure::CreateHookFailed(message)
+                | crate::tui::session_feed::CommandFailure::PluginsChanged(message),
             ) => self.base_not_saved(&message),
             Err(crate::tui::session_feed::CommandFailure::Unknown(message)) => {
                 self.base_not_saved(&format!("Outcome unknown: {message}"))

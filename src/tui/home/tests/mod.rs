@@ -750,6 +750,7 @@ fn setup_creation_test_env() -> CreationTestEnv {
 /// title/group and worktree fields per scenario.
 fn creation_data(project_dir: &std::path::Path, title: &str, group: &str) -> NewSessionData {
     NewSessionData {
+        plugin_revision: None,
         profile: "default".to_string(),
         title: title.to_string(),
         title_typed: false,

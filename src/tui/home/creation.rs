@@ -69,6 +69,10 @@ impl HomeView {
             }
             return Err(Box::new(request));
         }
+        // Kept with the request, so a retry is judged against what was first accepted.
+        if data.plugin_revision.is_none() {
+            data.plugin_revision.clone_from(&self.plugin_revision);
+        }
         // The daemon owns the creation, so a disconnected runtime must refuse
         // before a placeholder claims a row that nothing will ever commit.
         if !self.session_feed.mutations_available() {
@@ -166,7 +170,8 @@ impl HomeView {
             self.cursor = pos;
             self.update_selected();
         }
-        if let Some(dialog) = self.new_dialog.take() {
+        let form = self.new_dialog.take();
+        if let Some(dialog) = &form {
             dialog.remember_choices();
         }
 
@@ -188,6 +193,7 @@ impl HomeView {
         }
         self.pending_creation = Some(PendingCreation {
             request,
+            form,
             daemon_id: None,
             request_key: stub_id,
             origin_epoch,
@@ -433,6 +439,22 @@ impl HomeView {
                     }
                     return None;
                 }
+                Err(CommandFailure::PluginsChanged(message)) => {
+                    if let Some(pending) = self.settle_refused_creation(&stub_id) {
+                        self.plugin_ui.recheck_registry();
+                        match pending.form.filter(|_| self.new_dialog.is_none()) {
+                            Some(mut form) => {
+                                form.interrupt_submit();
+                                self.new_dialog = Some(form);
+                            }
+                            None => {
+                                self.info_dialog =
+                                    Some(InfoDialog::sized_to_fit("Creation Failed", &message))
+                            }
+                        }
+                    }
+                    return None;
+                }
                 Err(CommandFailure::Rejected(message)) => {
                     if self.settle_refused_creation(&stub_id).is_some() {
                         self.info_dialog =
@@ -640,7 +662,8 @@ impl HomeView {
             Ok(_) => {}
             Err(
                 crate::tui::session_feed::CommandFailure::Rejected(error)
-                | crate::tui::session_feed::CommandFailure::CreateHookFailed(error),
+                | crate::tui::session_feed::CommandFailure::CreateHookFailed(error)
+                | crate::tui::session_feed::CommandFailure::PluginsChanged(error),
             ) => {
                 tracing::warn!(target: "tui.home", %error, "creation cancellation at quit was refused");
             }
@@ -805,6 +828,7 @@ pub(super) fn wizard_create_body(
         retry_origin: None,
         parent_session_id: None,
         mcp_access: Some(data.mcp_access).filter(|level| !level.is_inherit()),
+        plugin_revision: data.plugin_revision.clone(),
         cli: None,
     }
 }

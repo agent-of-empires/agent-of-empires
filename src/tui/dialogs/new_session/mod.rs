@@ -134,6 +134,8 @@ pub struct PromptOrigin {
 #[derive(Clone)]
 #[cfg_attr(test, derive(Default))]
 pub struct NewSessionData {
+    /// The Daemon's plugin revision this was accepted under, stamped at the first send.
+    pub plugin_revision: Option<String>,
     pub profile: String,
     pub title: String,
     pub path: String,
@@ -3599,6 +3601,7 @@ impl NewSessionDialog {
                 None
             };
         DialogResult::Submit(NewSessionData {
+            plugin_revision: None,
             profile: self.selected_profile().to_string(),
             title: final_title,
             title_typed,

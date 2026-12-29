@@ -997,6 +997,12 @@ comes from that published snapshot. The session and its group hierarchy are
 committed before the receipt. A native client must apply a snapshot from the
 same epoch at or beyond that revision before acting on the new row.
 
+A Client that showed launch choices from the installed plugins passes
+`plugin_revision`, read from `GET /api/plugins/ui-state`. If the Daemon restarted
+or its plugins changed since, it creates nothing and returns `409` with
+`aoe-error-code: plugins_changed`. Refresh the choices and ask again. A request
+without `plugin_revision` is not checked.
+
 An omitted `profile` targets the served profile reported by `GET /api/about`, not
 the machine-default profile. Load project registries and launch defaults for that
 same profile until an explicit profile is selected.

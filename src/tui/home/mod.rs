@@ -227,6 +227,8 @@ pub(super) struct CreationRequest {
 /// A display-only creation placeholder and its retained completion proof.
 pub(super) struct PendingCreation {
     pub(super) request: CreationRequest,
+    /// The form that sent it, reopened when the Daemon's plugins changed under it.
+    pub(super) form: Option<NewSessionDialog>,
     /// The daemon's session id, known once a reservation or progress entry
     /// names this creation.
     pub(super) daemon_id: Option<String>,
@@ -573,6 +575,8 @@ pub struct HomeView {
 
     pub(super) available_tools: AvailableTools,
     pub(super) plugin_ui: crate::tui::plugin_ui_poller::PluginUiState,
+    /// The Daemon's plugin revision this process last reloaded its plugins for.
+    pub(in crate::tui) plugin_revision: Option<String>,
     pub(super) command_palette_target_session: Option<String>,
     /// Daemon-resolved provider display names for sessions started from a suggestion.
     pub(super) suggestion_provider_names: HashMap<String, String>,

@@ -17143,3 +17143,23 @@ async fn hiding_a_session_or_a_group_is_stored_and_published() -> anyhow::Result
     }
     Ok(())
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_create_under_replaced_plugins_is_refused() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    let state = crate::server::test_support::build_test_app_state(Vec::new());
+    let body = serde_json::json!({
+        "path": "", "tool": "zzunknown", "scratch": true,
+        "plugin_revision": crate::server::api::plugins::plugin_revision(&state),
+    });
+    // The current revision passes on to the next refusal, so nothing is provisioned.
+    let (status, current) = post_create(&state, body.clone()).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{current}");
+
+    crate::plugin::reload_registry();
+    let (status, code, replaced) = post_create_raw(&state, body).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{replaced}");
+    assert_eq!(code.as_deref(), Some("plugins_changed"), "{replaced}");
+}

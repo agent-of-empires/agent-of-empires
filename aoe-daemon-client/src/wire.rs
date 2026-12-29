@@ -395,6 +395,10 @@ pub struct CreateSessionBody {
     /// whether it ran, so it refuses rather than run it, and its hooks, again.
     #[serde(default)]
     pub retry_origin: Option<String>,
+    /// The `plugin_revision` of `GET /api/plugins/ui-state` the choices were shown under. The
+    /// Daemon refuses another one with `plugins_changed`; omission skips the check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_revision: Option<String>,
     /// CLI selection and deferred-launch policy; omission retains API launch behavior.
     #[serde(default)]
     pub cli: Option<CliCreationOptions>,

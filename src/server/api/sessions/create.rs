@@ -1834,6 +1834,13 @@ pub(crate) async fn create_session_with(
     } else {
         None
     };
+    let shown = body.plugin_revision.as_deref();
+    if shown.is_some_and(|shown| shown != crate::server::api::plugins::plugin_revision(&state)) {
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::PluginsChanged,
+            "The agent setup changed, so no session was created. Check your choices and create it again.",
+        );
+    }
     if !level_elevated && body.mcp_access.is_some_and(|level| !level.is_inherit()) {
         return crate::server::api::api_error_with_code_header(
             crate::daemon::ApiErrorCode::ElevationRequired,

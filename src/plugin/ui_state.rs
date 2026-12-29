@@ -319,7 +319,7 @@ pub struct UiSnapshot {
     pub terminal_pages: Vec<TerminalPage>,
     /// Set by the daemon response.
     #[serde(default, skip_serializing)]
-    pub registry_revision: u64,
+    pub plugin_revision: String,
 }
 
 /// A page with a terminal view, which the TUI lists in a row of its own.
@@ -664,7 +664,7 @@ impl UiStore {
                 .insert(scope.clone(), *rev);
         }
         UiSnapshot {
-            registry_revision: 0,
+            plugin_revision: String::new(),
             entries,
             notifications: inner.notifications.iter().cloned().collect(),
             revisions,

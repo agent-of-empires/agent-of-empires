@@ -98,6 +98,8 @@ pub enum ApiErrorCode {
     PurgeFailed,
     NoRevive,
     CreationTrustChanged,
+    /// The plugins changed after the Client showed the launch it asks for.
+    PluginsChanged,
     CreationCancelled,
     CreationNotPending,
     CreateHookFailed,
@@ -296,6 +298,7 @@ impl ApiErrorCode {
             Self::BeforeStartHookFailed => "before_start_hook_failed",
             Self::NoRevive => "no_revive",
             Self::CreationTrustChanged => "creation_trust_changed",
+            Self::PluginsChanged => "plugins_changed",
             Self::CreationCancelled => "creation_cancelled",
             Self::CreationNotPending => "creation_not_pending",
             Self::CreateHookFailed => "create_hook_failed",
@@ -429,6 +432,7 @@ impl ApiErrorCode {
             | Self::PurgeFailed
             | Self::NoRevive
             | Self::CreationTrustChanged
+            | Self::PluginsChanged
             | Self::CreationCancelled
             | Self::CreationNotPending
             | Self::CreateOutcomeUnknown
@@ -665,6 +669,7 @@ impl ApiErrorCode {
             b"managed_resume_refused" => Self::ManagedResumeRefused(managed_resume_cause(headers)),
             b"no_revive" => Self::NoRevive,
             b"creation_trust_changed" => Self::CreationTrustChanged,
+            b"plugins_changed" => Self::PluginsChanged,
             b"creation_cancelled" => Self::CreationCancelled,
             b"start_failed" => Self::StartFailed,
             b"sandbox_login_required" => Self::SandboxLoginRequired,
@@ -1230,6 +1235,7 @@ mod tests {
             RestoredShellCollision,
             NoRevive,
             CreationTrustChanged,
+            PluginsChanged,
             CreationCancelled,
             CreationNotPending,
             CreateHookFailed,

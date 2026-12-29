@@ -287,8 +287,8 @@ pub(crate) struct PluginUiState {
     pending: bool,
     stopped: bool,
     last_refresh: Instant,
-    /// The Daemon's last seen plugin registry revision.
-    registry_revision: Option<u64>,
+    /// The Daemon's last seen plugin revision.
+    registry_revision: Option<String>,
     registry_moved: bool,
     pub(crate) pending_invoke: Option<Worker<(), Result<(), HttpError>>>,
     #[cfg(test)]
@@ -302,9 +302,9 @@ impl PluginUiState {
     }
 
     #[cfg(test)]
-    pub(crate) fn seed_registry_revision(&mut self, registry_revision: u64) {
+    pub(crate) fn seed_registry_revision(&mut self, plugin_revision: &str) {
         let snapshot = UiSnapshot {
-            registry_revision,
+            plugin_revision: plugin_revision.to_owned(),
             ..UiSnapshot::default()
         };
         self.poller = Some(PluginUiPoller {
@@ -357,8 +357,7 @@ impl PluginUiState {
                             || self.snapshot.terminal_pages != snapshot.terminal_pages
                             || commands_changed;
                         // The first one seen counts too: an install may precede this poll.
-                        // `!=`, since a restarted Daemon counts from zero again.
-                        let revision = Some(snapshot.registry_revision);
+                        let revision = Some(std::mem::take(&mut snapshot.plugin_revision));
                         self.registry_moved |= self.registry_revision != revision;
                         self.registry_revision = revision;
                         self.snapshot = snapshot;

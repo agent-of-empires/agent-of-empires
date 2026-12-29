@@ -4,7 +4,7 @@
 //! that do not touch a session stay live.
 
 use super::*;
-use crate::tui::dialogs::ContextMenuAction;
+use crate::tui::dialogs::{ContextMenuAction, NewSessionDialog};
 use crate::tui::home::CreationConfirmation;
 
 #[test]
@@ -670,6 +670,48 @@ fn a_hook_failure_offers_retry_create_without_setup_or_cancel() {
         assert_eq!(same(&second), same(&first), "{case}: the same request");
         assert_eq!(second.trust_hooks, Some(true), "{case}: trust is kept");
     }
+}
+
+/// The Daemon's refusal of a changed plugin set reopens the form that sent the request; a
+/// retry, which has no form, sends what was first accepted and only reports the refusal.
+#[test]
+#[serial]
+fn changed_plugins_reopen_the_form_and_a_retry_keeps_the_accepted_revision() {
+    use crate::tui::session_feed::CommandFailure;
+    let CreationTestEnv {
+        mut view,
+        project_dir,
+        _guard,
+        _temp,
+    } = setup_creation_test_env();
+    let mut fail = view.session_feed.creation_failure_driver_for_test();
+    view.session_feed
+        .publish_for_test(creation_snapshot(vec![], "test", 1));
+    view.apply_session_feed();
+    view.new_dialog = Some(NewSessionDialog::new(
+        AvailableTools::with_tools(&["claude"]),
+        Vec::new(),
+        "test",
+        vec!["test".to_string()],
+    ));
+    let changed = || CommandFailure::PluginsChanged("changed".into());
+
+    view.plugin_revision = Some("boot:1".into());
+    view.request_creation(creation_data(&project_dir, "A", "test"), None, None, false);
+    assert_eq!(fail(changed()).plugin_revision.as_deref(), Some("boot:1"));
+    view.apply_creation_results();
+    assert!(view.new_dialog.is_some() && view.info_dialog.is_none());
+    assert!(view.creating_stub_id.is_none());
+
+    view.new_dialog = None;
+    view.request_creation(creation_data(&project_dir, "B", "test"), None, None, false);
+    fail(CommandFailure::CreateHookFailed("exit 3".into()));
+    view.apply_creation_results();
+    view.plugin_revision = Some("boot:2".into());
+    view.handle_key(key(KeyCode::Enter), None);
+    assert_eq!(fail(changed()).plugin_revision.as_deref(), Some("boot:1"));
+    view.apply_creation_results();
+    assert!(view.new_dialog.is_none() && view.info_dialog.is_some());
 }
 
 /// A resubmit refused before it is sent reopens the recovery dialog with the same request,

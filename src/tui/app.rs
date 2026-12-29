@@ -217,6 +217,8 @@ pub struct App {
 #[derive(Debug)]
 struct DetectedTools {
     tools: AvailableTools,
+    /// The Daemon's plugin revision the registry was reloaded for.
+    plugin_revision: Option<String>,
 }
 
 struct ToolDetection {
@@ -536,17 +538,21 @@ impl App {
         self.available_tools_rx = Some(rx);
         let cancel = tokio_util::sync::CancellationToken::new();
         let worker_cancel = cancel.clone();
+        // Read before the reload, so it is never newer than what was loaded.
+        let seen = self.home.plugin_ui.plugin_revision();
         match std::thread::Builder::new()
             .name("aoe-tool-detection".into())
             .spawn(move || {
                 // A plugin installed outside the TUI is not in the cached registry.
+                let mut plugin_revision = None;
                 if force {
-                    if let Err(error) = crate::plugin::reload_registry_if_config_reads() {
-                        tracing::warn!(target: "tui.startup", %error, "could not reload plugins before agent re-check");
+                    match crate::plugin::reload_registry_if_config_reads() {
+                        Ok(_) => plugin_revision = seen,
+                        Err(error) => tracing::warn!(target: "tui.startup", %error, "could not reload plugins before agent re-check"),
                     }
                 }
                 let tools = AvailableTools::detect_cancellable(&worker_cancel, force);
-                let _ = tx.send(DetectedTools { tools });
+                let _ = tx.send(DetectedTools { tools, plugin_revision });
             }) {
             Ok(thread) => {
                 self.tool_detection = Some(ToolDetection {
@@ -573,7 +579,13 @@ impl App {
     fn poll_tool_detection(&mut self) -> bool {
         if let Some(rx) = self.available_tools_rx.as_mut() {
             match rx.try_recv() {
-                Ok(DetectedTools { tools }) => {
+                Ok(DetectedTools {
+                    tools,
+                    plugin_revision,
+                }) => {
+                    if plugin_revision.is_some() {
+                        self.home.plugin_revision = plugin_revision;
+                    }
                     if let Some(dialog) = self.home.no_agents_dialog.as_mut() {
                         if tools.any_in_profiles() {
                             self.home.no_agents_dialog = None;
@@ -6130,6 +6142,7 @@ mod tests {
             }
             tx.send(DetectedTools {
                 tools: AvailableTools::with_tools(&["claude"]),
+                plugin_revision: None,
             })
             .unwrap();
             assert!(app.poll_tool_detection());
@@ -6260,6 +6273,7 @@ mod tests {
             app.available_tools_rx = Some(rx);
             tx.send(DetectedTools {
                 tools: AvailableTools::with_tools(tools),
+                plugin_revision: None,
             })
             .unwrap();
             assert!(app.poll_tool_detection());
@@ -6312,6 +6326,7 @@ mod tests {
             app.available_tools_rx = Some(rx);
             tx.send(DetectedTools {
                 tools: AvailableTools::with_tools(&["claude"]),
+                plugin_revision: None,
             })
             .unwrap();
             assert!(app.poll_tool_detection());
@@ -6381,7 +6396,7 @@ mod tests {
             assert!(draw_at(&mut app, 100).contains("gh:acme/zz"));
 
             // The first revision seen counts: the install may precede the first poll.
-            app.home.plugin_ui.seed_registry_revision(1);
+            app.home.plugin_ui.seed_registry_revision("boot:1");
             app.poll_plugin_ui();
             assert!(app.available_tools_rx.is_some());
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -6390,12 +6405,13 @@ mod tests {
                 std::thread::yield_now();
             }
 
+            assert_eq!(app.home.plugin_revision.as_deref(), Some("boot:1"));
             assert_eq!(app.home.no_agents_dialog.is_none(), on_path);
             assert!(!draw_at(&mut app, 100).contains("gh:acme/zz"), "{on_path}");
             let dialog = app.home.new_dialog.as_mut().unwrap();
             dialog.set_tool("zzmissing");
             assert_eq!(dialog.selected_tool() == "zzmissing", on_path);
-            app.home.plugin_ui.seed_registry_revision(1);
+            app.home.plugin_ui.seed_registry_revision("boot:1");
             app.poll_plugin_ui();
             assert!(app.available_tools_rx.is_none(), "same revision");
         }
@@ -6419,7 +6435,11 @@ mod tests {
         app.available_tools_rx = Some(rx);
         app.pending_forced_tool_detection = true;
         let tools = AvailableTools::with_tools(&["claude"]);
-        tx.send(DetectedTools { tools }).unwrap();
+        tx.send(DetectedTools {
+            tools,
+            plugin_revision: None,
+        })
+        .unwrap();
         app.poll_tool_detection();
         assert!(!app.startup_dialogs_pending, "a re-check is queued");
 
@@ -6454,6 +6474,7 @@ mod tests {
         app.available_tools_rx = Some(rx);
         tx.send(DetectedTools {
             tools: AvailableTools::with_tools(&["claude"]),
+            plugin_revision: None,
         })
         .unwrap();
         assert!(app.poll_tool_detection());
@@ -6582,6 +6603,7 @@ mod tests {
                 trust_review: None,
                 skip_on_create: false,
             },
+            form: None,
             daemon_id: None,
             request_key: "other-creation".into(),
             origin_epoch: "test".into(),
