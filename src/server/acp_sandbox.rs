@@ -885,7 +885,13 @@ case "$1" in
             printf '[{"Id":"%s","State":{"Running":true},"Mounts":%s}]\n' "$id" "$mounts"
         else
             case "$4" in
-                '{{.Id}}') printf '%s\n' "$id" ;;
+                '{{.Id}}')
+                    if [ -e "$resource/id-misses" ]; then
+                        rm "$resource/id-misses"
+                        echo "Error: No such container: $target" >&2
+                        exit 1
+                    fi
+                    printf '%s\n' "$id" ;;
                 '{{.State.Running}}')
                     cat "$resource/running"
                     # `stops` and `vanishes` count the probes still answered before that happens.
@@ -3364,6 +3370,7 @@ mod tests {
             "gone-aside",
             "gone-id",
             "gone-label",
+            "name-taken",
             "replaced",
             "stop",
             "hook-exit",
@@ -3400,6 +3407,8 @@ mod tests {
                 "gone-id" => std::fs::write(resource.join("vanishes"), "3").unwrap(),
                 // Gone before the label read, which fails as an inspect error.
                 "gone-label" => std::fs::write(resource.join("vanishes"), "0").unwrap(),
+                // The ID read finds nothing, and the name is held again right after.
+                "name-taken" => std::fs::write(resource.join("id-misses"), "").unwrap(),
                 "replaced" => std::fs::write(resource.join("replaced"), "").unwrap(),
                 "exit-aside" | "gone-aside" => {
                     let name = &instance.sandbox_info.as_ref().unwrap().container_name;
@@ -3500,7 +3509,8 @@ mod tests {
                     let refused = error.is::<crate::session::ContainerNotAttachable>();
                     assert!(refused, "{change}: {error:#}");
                     assert_eq!(generation(), entry, "{change}");
-                    if !["gone-aside", "gone-id", "gone-label", "replaced"].contains(&change) {
+                    let kept_running = ["gone-id", "gone-label", "name-taken", "replaced"];
+                    if change != "gone-aside" && !kept_running.contains(&change) {
                         let running = std::fs::read_to_string(resource.join("running")).unwrap();
                         assert_eq!(running, "false", "{change}: not restarted");
                     }

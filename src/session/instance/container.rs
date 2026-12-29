@@ -186,10 +186,18 @@ pub struct ContainerNotAttachable;
 
 /// Refuses an attach whose container went away outside AoE, between two probes of it.
 pub(super) fn refuse_if_gone<T>(container: &DockerContainer, attach: Result<T>) -> Result<T> {
-    // Asked again: a label or inspect probe does not say that the container is missing.
-    attach.map_err(|error| match container.exists() {
-        Ok(false) => error.context(ContainerNotAttachable),
-        _ => error,
+    attach.map_err(|error| {
+        // A not-found answer stands even if another container has taken the name since.
+        // A label or inspect probe does not say that, so the name is asked again.
+        let gone = matches!(
+            error.downcast_ref(),
+            Some(containers::error::DockerError::ContainerNotFound(_))
+        ) || matches!(container.exists(), Ok(false));
+        if gone {
+            error.context(ContainerNotAttachable)
+        } else {
+            error
+        }
     })
 }
 
