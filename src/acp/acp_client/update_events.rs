@@ -1608,18 +1608,27 @@ mod tests {
             }]
         ));
 
-        // (frame kind, status, redacted, content)
-        for (kind, status, redacted, content) in [
-            ("tool_call_update", "completed", true, ""),
-            ("tool_call", "completed", true, ""),
-            ("tool_call_update", "failed", false, "text"),
+        for (kind, status, marked, redacted, content, blocks) in [
+            ("tool_call_update", "completed", true, true, "", 0),
+            ("tool_call", "completed", true, true, "", 0),
+            ("tool_call_update", "completed", false, false, "text", 2),
+            ("tool_call_update", "failed", true, false, "text", 0),
         ] {
-            let update = serde_json::from_value(serde_json::json!({
+            let mut frame = serde_json::json!({
                 "sessionUpdate": kind, "toolCallId": "t", "title": "T", "status": status,
                 "content": [{"type": "content", "content": {"type": "text", "text": "text"}}],
-                "_meta": {"aoe": {"v": 5, "key": "k", "output_redacted": true}},
-            }))
-            .unwrap();
+            });
+            if marked {
+                frame["_meta"] =
+                    serde_json::json!({"aoe": {"v": 5, "key": "k", "output_redacted": true}});
+            }
+            // Text alone lives in `content`; media makes the mapper retain both blocks.
+            if status == "completed" {
+                frame["content"].as_array_mut().unwrap().push(serde_json::json!({
+                    "type": "content", "content": {"type": "image", "mimeType": "image/png", "data": "AQ=="}
+                }));
+            }
+            let update = serde_json::from_value(frame).unwrap();
             let Some(Event::ToolCallCompleted {
                 content: got,
                 output,
@@ -1630,9 +1639,9 @@ mod tests {
                 panic!("{kind} {status}: no completion");
             };
             assert_eq!(
-                (output_redacted, got.as_str(), output.is_empty()),
-                (redacted, content, redacted),
-                "{kind} {status}"
+                (output_redacted, got.as_str(), output.len()),
+                (redacted, content, blocks),
+                "{kind} {status} marked={marked}"
             );
         }
 
