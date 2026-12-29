@@ -1625,6 +1625,12 @@ pub(crate) fn lifecycle_rejection(
             error.to_string(),
         ));
     }
+    if let Some(refused) = error.downcast_ref::<crate::server::pane::ShellDuringSwitch>() {
+        return Some(crate::server::api::api_error_with_code_header(
+            ApiErrorCode::LifecycleLocked,
+            refused.to_string(),
+        ));
+    }
     let (code, operation, message) = match error
         .downcast_ref::<crate::session::LifecycleReservationError>()
     {
