@@ -281,6 +281,7 @@ pub(crate) fn instance() -> Value {
             "pi_session_path": "/pi",
             "acp_session_id": "acp",
             "agent_name": "codex",
+            "terminal_rebind_pending": true,
         }},
         "resume_probe_failed_sid": "sid",
         "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},

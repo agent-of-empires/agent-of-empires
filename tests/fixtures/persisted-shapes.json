@@ -1059,7 +1059,8 @@
             "transcript_path": "string"
           },
           "agent_session_id": "string",
-          "pi_session_path": "string"
+          "pi_session_path": "string",
+          "terminal_rebind_pending": "boolean"
         }
       },
       "project_path": "string",

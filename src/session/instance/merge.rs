@@ -348,14 +348,17 @@ impl Instance {
         if new_tool == self.tool {
             return;
         }
-        let mut owner = None;
+        let (mut owner, mut rebind_pending) = (None, false);
         if !matches!(self.resume_intent, ResumeIntent::Fork { .. }) {
+            // Before the outgoing park, so the row's own ids win over the link's.
+            self.park_agent_switch_link();
             let outgoing = PriorToolSession {
                 agent_session_id: self.agent_session_id.take(),
                 agent_session_binding: self.agent_session_binding.take(),
                 pi_session_path: self.pi_session_path.take(),
                 acp_session_id: self.acp_session_id.take(),
                 agent_name: self.agent_name.take().filter(|name| *name != self.tool),
+                terminal_rebind_pending: self.terminal_rebind_pending,
             };
             if !outgoing.is_empty() {
                 self.prior_tool_session_ids
@@ -371,7 +374,7 @@ impl Instance {
                 restored.pi_session_path,
             );
             self.acp_session_id = restored.acp_session_id;
-            owner = restored.agent_name;
+            (owner, rebind_pending) = (restored.agent_name, restored.terminal_rebind_pending);
             self.resume_intent = ResumeIntent::Default;
             self.resume_binding = None;
         }
@@ -391,12 +394,7 @@ impl Instance {
         self.import_pending = None;
         self.fork_pending = None;
 
-        // As after an agent switch, another CLI's owner needs the Terminal rebind. An alias
-        // or an account name must not block Terminal view.
-        self.terminal_rebind_pending = owner
-            .as_deref()
-            .and_then(crate::agents::terminal_tool_for_acp_agent)
-            .is_some_and(|tool| tool != self.tool);
+        self.terminal_rebind_pending = rebind_pending;
         self.agent_name = owner;
     }
 
@@ -447,7 +445,7 @@ impl Instance {
     }
 
     /// Drop the agent switch link, parking any ids it holds under the current tool: after an
-    /// unfinished switch it is their only copy. The row's own parked ids win.
+    /// unfinished switch it is their only copy. They replace an older parked entry.
     pub fn park_agent_switch_link(&mut self) {
         let Some(link) = self.agent_switch_undo.take() else {
             return;
@@ -459,15 +457,16 @@ impl Instance {
         {
             return;
         }
+        let parked = PriorToolSession {
+            agent_session_id: link.agent_session_id,
+            agent_session_binding: link.agent_session_binding,
+            pi_session_path: link.pi_session_path,
+            acp_session_id: link.acp_session_id,
+            agent_name: link.agent_name.filter(|name| *name != self.tool),
+            terminal_rebind_pending: link.terminal_rebind_pending,
+        };
         self.prior_tool_session_ids
-            .entry(self.tool.clone())
-            .or_insert(PriorToolSession {
-                agent_session_id: link.agent_session_id,
-                agent_session_binding: link.agent_session_binding,
-                pi_session_path: link.pi_session_path,
-                acp_session_id: link.acp_session_id,
-                agent_name: link.agent_name.filter(|name| *name != self.tool),
-            });
+            .insert(self.tool.clone(), parked);
     }
 
     /// Take on `new_tool`'s identity: the name plus the `agent_detect_as`
@@ -1339,34 +1338,46 @@ mod tests {
         assert!(!inst.prior_tool_session_ids.contains_key("claude"));
     }
 
-    /// Parked ids keep the agent that owns them, on both park paths.
+    /// Parked ids keep their agent and rebind flag, on both park paths, over a stale entry.
     #[test]
     fn swap_tool_restores_the_agent_that_owns_the_parked_ids() {
-        for switch_link in [false, true] {
+        for (switch_link, owner, pending) in [
+            (false, "codex", true),
+            (true, "codex", true),
+            (false, "claude-code", false),
+        ] {
+            let case = format!("switch_link={switch_link} owner={owner}");
             let mut inst = tool_instance("claude", "/home/user/project");
+            let stale = PriorToolSession {
+                acp_session_id: Some("stale".into()),
+                ..Default::default()
+            };
+            inst.prior_tool_session_ids.insert("claude".into(), stale);
             if switch_link {
                 inst.agent_switch_undo =
                     Some(Box::new(crate::session::instance::AgentSwitchUndo {
-                        agent_name: Some("codex".into()),
-                        acp_session_id: Some("codex-acp".into()),
+                        agent_name: Some(owner.into()),
+                        acp_session_id: Some("owned".into()),
+                        terminal_rebind_pending: pending,
                         ..Default::default()
                     }));
             } else {
-                inst.agent_name = Some("codex".into());
-                inst.acp_session_id = Some("codex-acp".into());
+                inst.agent_name = Some(owner.into());
+                inst.acp_session_id = Some("owned".into());
+                inst.terminal_rebind_pending = pending;
             }
 
             inst.swap_tool("pi");
-            assert_eq!(inst.agent_name, None, "switch_link={switch_link}");
-            assert!(!inst.terminal_rebind_pending);
+            assert_eq!(inst.agent_name, None, "{case}");
+            assert!(!inst.terminal_rebind_pending, "{case}");
             inst.swap_tool("claude");
 
             assert_eq!(
                 (inst.agent_name.as_deref(), inst.acp_session_id.as_deref()),
-                (Some("codex"), Some("codex-acp")),
-                "switch_link={switch_link}"
+                (Some(owner), Some("owned")),
+                "{case}"
             );
-            assert!(inst.terminal_rebind_pending);
+            assert_eq!(inst.terminal_rebind_pending, pending, "{case}");
         }
     }
 
@@ -1439,6 +1450,7 @@ mod tests {
                 agent_session_binding: None,
                 pi_session_path: None,
                 agent_name: None,
+                terminal_rebind_pending: false,
             },
         );
 
@@ -1479,6 +1491,7 @@ mod tests {
                 agent_session_binding: None,
                 pi_session_path: None,
                 agent_name: None,
+                terminal_rebind_pending: false,
             },
         );
         inst.swap_account("claude-2");

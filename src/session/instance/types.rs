@@ -215,6 +215,8 @@ pub struct PriorToolSession {
     /// The `agent_name` these ids belong to; absent means the tool's own agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) terminal_rebind_pending: bool,
 }
 
 impl PriorToolSession {

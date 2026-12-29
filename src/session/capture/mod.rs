@@ -409,6 +409,7 @@ mod tests {
                 pi_session_path: None,
                 acp_session_id: None,
                 agent_name: None,
+                terminal_rebind_pending: false,
             },
         );
         let storage = crate::session::Storage::new_unwatched(PROFILE).unwrap();
