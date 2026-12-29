@@ -1,5 +1,5 @@
 import { uuid } from "expo";
-import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
+import { use, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { Alert, AppState, Linking, Pressable, StyleSheet, Text, View } from "react-native";
 import { WebView } from "react-native-webview";
 import {
@@ -14,8 +14,12 @@ import {
   writingScript,
 } from "./bridge.ts";
 import type { KeyboardState } from "./keyboard.ts";
-import { linkTarget, windowTarget } from "./links.ts";
+import { leadsTo, linkTarget, windowTarget } from "./links.ts";
+import { onMac } from "./mac.ts";
+import { macScript } from "./macPage.ts";
+import type { Shell } from "./opening.ts";
 import type { Server } from "./servers.ts";
+import { SizeContext } from "./Sized";
 import type { ServerState } from "./sessions.ts";
 import { useStyles, type Colors, type Look } from "./theme.ts";
 import { loadAgain } from "./unsaved.ts";
@@ -64,8 +68,7 @@ export function ServerPage(props: {
   /** Has this page made anew. */
   onAgain: (origin: string) => void;
   onState: (origin: string, state: ServerState) => void;
-  /** Whether the page has its own button for the list of servers. */
-  onSwitcher: (origin: string, shown: boolean) => void;
+  onShell: (origin: string, shell: Shell) => void;
   /** Whether the page shows something else than the dashboard it came from. */
   onAway: (origin: string, away: boolean) => void;
   onLook: (origin: string, look: Look) => void;
@@ -77,6 +80,7 @@ export function ServerPage(props: {
   const { link, onState, keyboard, inFront } = props;
   const { origin, name } = props.server;
   const styles = useStyles(makeStyles);
+  const sizes = use(SizeContext);
   const web = useRef<WebView<object>>(null);
   // From the system's own source of random numbers, so that no frame can guess it.
   const [key] = useState(() => uuid.v4());
@@ -87,16 +91,22 @@ export function ServerPage(props: {
   const failed = useRef(false);
   // A proxy or tunnel answers for a server that is off, which the web view does not count as an error.
   const [refused, setRefused] = useState(false);
+  /** Nothing of the page is there yet. */
+  const arriving = useRef(true);
+  const [ledTo, setLedTo] = useState<string | null>(null);
   const fail = () => {
     failed.current = true;
     loaded.current = false;
     onState(origin, { kind: "unreachable" });
-    props.onSwitcher(origin, false);
+    props.onShell(origin, "other");
     watch.fails();
   };
   const reload = () => {
     onState(origin, { kind: "connecting" });
-    if (link) props.onAgain(origin);
+    props.onShell(origin, "loading");
+    arriving.current = true;
+    // A page that never came has nothing to load again.
+    if (link || ledTo) props.onAgain(origin);
     else web.current?.reload();
   };
   const retry = () => {
@@ -121,15 +131,18 @@ export function ServerPage(props: {
   const [watch] = useState(() =>
     wayBack((back, failed) => {
       props.onAway(origin, back);
-      if (back && !failed) onState(origin, { kind: "connecting" });
+      if (!back) return;
+      if (!failed) onState(origin, { kind: "connecting" });
+      props.onShell(origin, "other");
     }),
   );
   useEffect(() => watch.begins(), [watch]);
-  const answer = useRef<((unsaved: boolean) => void) | null>(null);
+
+  const asked = useRef<((unsaved: boolean) => void) | null>(null);
   const unsaved = async () =>
     loaded.current &&
     new Promise<boolean>((resolve) => {
-      answer.current = resolve;
+      asked.current = resolve;
       setTimeout(() => resolve(true), ANSWER_LIMIT_MS);
       web.current?.injectJavaScript(unsavedScript);
     });
@@ -142,6 +155,13 @@ export function ServerPage(props: {
   }));
 
   const follow = (url: string, isTopFrame: boolean) => {
+    const elsewhere = isTopFrame && arriving.current ? leadsTo(url, origin) : null;
+    if (elsewhere) {
+      // The web view reports no failure for a page that the app stops.
+      setLedTo(elsewhere);
+      fail();
+      return false;
+    }
     const target = linkTarget(url, origin, isTopFrame, props.servers, inFront);
     leaveTo(target, url);
     return target === "page";
@@ -167,7 +187,7 @@ export function ServerPage(props: {
         style={styles.page}
         originWhitelist={["*"]}
         injectedJavaScriptBeforeContentLoaded={
-          (link ? signInScript(link) : "") + hideInstallCardScript + bridgeScript(key, name)
+          (link ? signInScript(link) : "") + hideInstallCardScript + bridgeScript(key, name) + macScript(onMac, key)
         }
         // The answer of a proxy may try again by itself.
         onLoadStart={() => {
@@ -179,21 +199,34 @@ export function ServerPage(props: {
           watch.loaded(event.nativeEvent.canGoBack);
           setRefused(false);
           loaded.current = true;
+          arriving.current = false;
+          setLedTo(null);
           if (link) props.onLoaded(origin);
         }}
         onMessage={(event) => {
           const message = readMessage(event.nativeEvent.data, key);
           if (!message) return;
           watch.says(message.kind, event.nativeEvent.canGoBack);
-          if (message.kind === "sessions") onState(origin, { kind: "ready", waiting: message.waiting });
-          else if (message.kind === "open-servers") {
+          if (message.kind === "sessions") {
+            // The page before a failed one can live on behind it.
+            if (!failed.current) onState(origin, { kind: "ready", waiting: message.waiting });
+          } else if (message.kind === "open-servers") {
             if (inFront) props.onOpenServers();
-          } else if (message.kind === "switcher") props.onSwitcher(origin, message.shown);
-          else if (message.kind === "other") return;
-          else if (message.kind === "unsaved") answer.current?.(message.unsaved);
+          } else if (message.kind === "switcher" || message.kind === "other") props.onShell(origin, message.kind);
+          else if (message.kind === "size") {
+            if (inFront) sizes?.change(message.by, "page");
+          } else if (message.kind === "unsaved") asked.current?.(message.unsaved);
           else if (message.kind === "look") props.onLook(origin, message.look);
-          // The answer of a proxy is a document too, and starts after `onHttpError`.
-          else if (message.kind !== "connecting" || !failed.current) onState(origin, message);
+          else if (message.kind !== "connecting") onState(origin, message);
+          else {
+            arriving.current = false;
+            setLedTo(null);
+            // The answer of a proxy is a document too, and starts after `onHttpError`.
+            if (!failed.current) {
+              onState(origin, message);
+              props.onShell(origin, "started");
+            }
+          }
         }}
         onError={fail}
         onHttpError={(event) => {
@@ -220,8 +253,8 @@ export function ServerPage(props: {
         onContentProcessDidTerminate={reload}
         // The dashboard looks for it (web/src/lib/phoneApp.ts).
         applicationNameForUserAgent="AoEApp/1"
-        // Only the page in front may record. modules/page-top reads it too, for the dialogs of a page.
-        mediaCapturePermissionGrantType={inFront ? "grantIfSameHostElsePrompt" : "deny"}
+        // Only the page in front may record. modules/page-top reads it for its own question, and for the dialogs of a page.
+        mediaCapturePermissionGrantType={inFront ? "prompt" : "deny"}
         // iOS lays its bar over the page without telling it, which hides the dashboard's Send button.
         hideKeyboardAccessoryView
         allowsInlineMediaPlayback
@@ -230,6 +263,13 @@ export function ServerPage(props: {
         webviewDebuggingEnabled={__DEV__}
       />
       {refused && cannotReach}
+      {ledTo && (
+        <Failed
+          title={`${name} can't open here`}
+          text={`Its address leads on to ${ledTo}, where the app can't sign in. Open this server in a browser, or give the app an address that goes straight to aoe.`}
+          onPress={retry}
+        />
+      )}
     </>
   );
 }

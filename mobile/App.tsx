@@ -18,7 +18,12 @@ import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { ScanScreen, type Found } from "./src/ScanScreen";
 import { askToLoad, Failed, ServerPage, type ServerPageHandle } from "./src/ServerPage";
 import { AddServer, Initial, ServerSheet, type Panel } from "./src/ServerSheet";
+import { Sized, SizeProvider } from "./src/Sized";
 import { keyboardState, type KeyboardState } from "./src/keyboard.ts";
+import { coverPages, onMac, setWindowTitle } from "./src/mac.ts";
+import { appEdges } from "./src/macPage.ts";
+import { Opening } from "./src/OpeningCover";
+import { COVER_LIMIT_MS, openingView, readStoredOrigins, type Shell } from "./src/opening.ts";
 import { parseServer, serverList, type Server } from "./src/servers.ts";
 import type { ServerState } from "./src/sessions.ts";
 import { ColorsContext, DEFAULT_LOOK, readStoredLooks, type Colors, type Look } from "./src/theme.ts";
@@ -27,11 +32,16 @@ import { loadAgain } from "./src/unsaved.ts";
 const SERVERS_KEY = "servers";
 const LAST_KEY = "last-server";
 const LOOKS_KEY = "looks";
+const SWITCHERS_KEY = "switchers";
 
 export default function App() {
   return (
     <SafeAreaProvider>
-      <Home />
+      <SizeProvider>
+        <Sized>
+          <Home />
+        </Sized>
+      </SizeProvider>
     </SafeAreaProvider>
   );
 }
@@ -54,12 +64,16 @@ function Home() {
   const keyboard = useKeyboard();
   const [servers, setServers] = useState<Server[] | null>(null);
   const [states, setStates] = useState<Record<string, ServerState>>({});
-  const [switchers, setSwitchers] = useState<Record<string, boolean>>({});
+  const [shells, setShells] = useState<Record<string, Shell>>({});
   const [away, setAway] = useState<Record<string, boolean>>({});
+  // Servers whose dashboard has its own button for the list. Kept for the next start.
+  const [switchers, setSwitchers] = useState<string[]>([]);
+  const [late, setLate] = useState(false);
   // Kept for the next start, or the app would be dark until a light page has loaded.
   const [looks, setLooks] = useState<Record<string, Look>>({});
   const [last, setLast] = useState<string | null>(null);
   const [panel, setPanel] = useState<Panel | null>(null);
+  useEffect(() => coverPages(panel !== null), [panel]);
   const [scanning, setScanning] = useState(false);
   // Part of a page's key: the dashboard reads a code only while it loads.
   const [scans, setScans] = useState<Record<string, number>>({});
@@ -75,12 +89,15 @@ function Home() {
     ),
   );
   const [unread, setUnread] = useState<"failed" | "damaged" | null>(null);
+  // All or nothing: what could not be read would be taken for empty, and then written over.
   const read = () => {
     setUnread(null);
-    void Promise.all([SERVERS_KEY, LAST_KEY, LOOKS_KEY].map((key) => AsyncStorage.getItem(key))).then(
-      ([stored, used, looked]) => {
+    const keys = [SERVERS_KEY, LAST_KEY, LOOKS_KEY, SWITCHERS_KEY];
+    void Promise.all(keys.map((key) => AsyncStorage.getItem(key))).then(
+      ([stored, used, looked, buttons]) => {
         if (!list.read(stored ?? null)) return setUnread("damaged");
         setLooks(readStoredLooks(looked ?? null));
+        setSwitchers(readStoredOrigins(buttons ?? null));
         setLast(used ?? null);
       },
       () => setUnread("failed"),
@@ -92,16 +109,26 @@ function Home() {
     (origin: string, state: ServerState) => setStates((all) => ({ ...all, [origin]: state })),
     [],
   );
-  const onSwitcher = useCallback(
-    (origin: string, shown: boolean) => setSwitchers((all) => ({ ...all, [origin]: shown })),
+  const hadSwitcher = useCallback(
+    (origin: string, had: boolean) =>
+      setSwitchers((all) =>
+        all.includes(origin) === had ? all : had ? [...all, origin] : all.filter((o) => o !== origin),
+      ),
     [],
   );
+  const onShell = useCallback((origin: string, shell: Shell) => {
+    setShells((all) => ({ ...all, [origin]: shell }));
+    if (shell === "switcher") hadSwitcher(origin, true);
+  }, []);
   const onAway = useCallback((origin: string, is: boolean) => setAway((all) => ({ ...all, [origin]: is })), []);
   const onLook = useCallback((origin: string, look: Look) => setLooks((all) => ({ ...all, [origin]: look })), []);
   // Neither before the stored ones are read.
   useEffect(() => {
     if (servers) void AsyncStorage.setItem(LOOKS_KEY, JSON.stringify(looks)).catch(() => {});
   }, [looks]);
+  useEffect(() => {
+    if (servers) void AsyncStorage.setItem(SWITCHERS_KEY, JSON.stringify(switchers)).catch(() => {});
+  }, [switchers]);
   useEffect(() => {
     if (!servers) return;
     void (last === null ? AsyncStorage.removeItem(LAST_KEY) : AsyncStorage.setItem(LAST_KEY, last)).catch(() => {});
@@ -117,27 +144,26 @@ function Home() {
 
   const remove = async (server: Server) => {
     const unsaved = (await pages.current[server.origin]?.unsaved()) ? "Something there may not be saved yet. " : "";
-    Alert.alert(
-      `Remove ${server.name}?`,
-      `${unsaved}This phone keeps the sign-in and drafts of its page. To end the sign-in, sign out in its dashboard first.`,
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Remove",
-          style: "destructive",
-          onPress: () => {
-            list.change((all) => all.filter((s) => s.origin !== server.origin));
-            setStates(({ [server.origin]: _, ...rest }) => rest);
-            setSwitchers(({ [server.origin]: _, ...rest }) => rest);
-            setAway(({ [server.origin]: _, ...rest }) => rest);
-            setLooks(({ [server.origin]: _, ...rest }) => rest);
-            dropLink(server.origin);
-            setLast((used) => (used === server.origin ? null : used));
-            if (list.now().length === 0) setPanel(null);
-          },
+    const kept =
+      "This phone keeps the sign-in and drafts of its page. To end the sign-in, sign out in its dashboard first.";
+    Alert.alert(`Remove ${server.name}?`, `${unsaved}${kept}`, [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Remove",
+        style: "destructive",
+        onPress: () => {
+          list.change((all) => all.filter((s) => s.origin !== server.origin));
+          setStates(({ [server.origin]: _, ...rest }) => rest);
+          setShells(({ [server.origin]: _, ...rest }) => rest);
+          setAway(({ [server.origin]: _, ...rest }) => rest);
+          hadSwitcher(server.origin, false);
+          setLooks(({ [server.origin]: _, ...rest }) => rest);
+          dropLink(server.origin);
+          setLast((used) => (used === server.origin ? null : used));
+          if (list.now().length === 0) setPanel(null);
         },
-      ],
-    );
+      },
+    ]);
   };
 
   const add = (address: string, name: string): string | null => {
@@ -175,10 +201,28 @@ function Home() {
   };
 
   const current = servers?.find((s) => s.origin === last) ?? servers?.[0];
+  // The name from the list, never one that the page gives itself.
+  useEffect(() => setWindowTitle(current?.name ?? "aoe"), [current?.name]);
   const look = (current && looks[current.origin]) ?? DEFAULT_LOOK;
   const styles = useMemo(() => makeStyles(look.colors), [look]);
   // iOS colors the keyboard and its own dialogs by this, also in the page.
   useEffect(() => Appearance.setColorScheme(look.light ? "light" : "dark"), [look.light]);
+
+  const shell = current && shells[current.origin];
+  const state = current && states[current.origin]?.kind;
+  const { opening, row, cover } = openingView(shell, state, !!current && switchers.includes(current.origin), late);
+  useEffect(() => {
+    if (!current || !opening) return;
+    const timer = setTimeout(() => setLate(true), COVER_LIMIT_MS);
+    return () => {
+      clearTimeout(timer);
+      setLate(false);
+    };
+  }, [opening, current?.origin]);
+  // An older dashboard was put back.
+  useEffect(() => {
+    if (current && opening && late && state === "ready") hadSwitcher(current.origin, false);
+  }, [late, state]);
 
   if (unread === "failed") {
     const text = "The app could not read what it stored on this phone. Nothing was changed.";
@@ -186,21 +230,19 @@ function Home() {
   }
   if (unread === "damaged") {
     const text = "The list on this phone is damaged. Add your servers again. Their sign-ins are still on this phone.";
-    const empty = () => {
-      list.read(null);
-      setUnread(null);
-    };
+    const empty = () =>
+      void AsyncStorage.removeItem(SERVERS_KEY)
+        .catch(() => {})
+        .then(read);
     return <Failed title="Can't read your servers" text={text} button="Start with an empty list" onPress={empty} />;
   }
   if (!servers) return <View style={styles.screen} />;
-  // The sign-in page has no sidebar, and so no switcher. A page that has one keeps clear of the clock itself, as it does
-  // when installed from Safari.
-  const left = !!current && !!away[current.origin];
-  const switcher = !!current && !!switchers[current.origin] && states[current.origin]?.kind !== "sign-in" && !left;
-  const underClock = switcher && !scanning;
+  const hasBar = !!current && row && !scanning && keyboard !== "cramped";
+  // A page with its own button keeps clear of the clock itself, as it does when installed from Safari.
+  const underClock = !!current && !row && !scanning;
 
   const page = (
-    <SafeAreaView style={styles.screen} edges={underClock ? ["left", "right"] : ["top", "left", "right"]}>
+    <SafeAreaView style={styles.screen} edges={appEdges(onMac, underClock)}>
       <StatusBar style={look.light ? "dark" : "light"} />
       {current && keyboard === "cramped" && (
         // Behind the page, so it takes the taps on the empty edges beside it.
@@ -210,9 +252,9 @@ function Home() {
           onPress={() => pages.current[current.origin]?.closeKeyboard()}
         />
       )}
-      {current && !switcher && !scanning && keyboard !== "cramped" && (
+      {hasBar && (
         <View style={styles.top}>
-          {left && (
+          {away[current.origin] && (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`Back to ${current.name}`}
@@ -226,7 +268,7 @@ function Home() {
             accessibilityRole="button"
             accessibilityLabel={`${current.name}, switch server`}
             hitSlop={{ top: 4 }}
-            style={styles.bar}
+            style={[styles.bar, away[current.origin] && styles.besideBack]}
             onPress={() => {
               pages.current[current.origin]?.closeKeyboard();
               openServers();
@@ -252,7 +294,7 @@ function Home() {
           <View
             key={server.origin}
             style={[StyleSheet.absoluteFill, { zIndex: server === current ? 2 : 0 }]}
-            aria-hidden={server !== current}
+            aria-hidden={server !== current || cover}
           >
             <ServerPage
               key={scans[server.origin] ?? 0}
@@ -266,7 +308,7 @@ function Home() {
               onLoaded={dropLink}
               onAgain={mountAgain}
               onState={onState}
-              onSwitcher={onSwitcher}
+              onShell={onShell}
               onAway={onAway}
               onLook={onLook}
               onOpenServers={openServers}
@@ -275,6 +317,7 @@ function Home() {
             />
           </View>
         ))}
+        {current && cover && !scanning && <Opening key={current.origin} name={current.name} />}
         {!current && !scanning && (
           <KeyboardAvoidingView behavior="padding" style={[StyleSheet.absoluteFill, styles.cover]}>
             <ScrollView contentContainerStyle={styles.welcome} keyboardShouldPersistTaps="handled">
@@ -322,7 +365,16 @@ const makeStyles = (colors: Colors) =>
   StyleSheet.create({
     screen: { flex: 1, backgroundColor: colors.surface },
     body: { flex: 1 },
-    bar: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, minHeight: 40 },
+    bar: {
+      flex: 1,
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 8,
+      minHeight: 40,
+      paddingHorizontal: 16,
+    },
+    besideBack: { paddingLeft: 0 },
     barText: { flexShrink: 1 },
     barName: { color: colors.text, fontSize: 16, fontWeight: "500" },
     barAddress: { color: colors.dim, fontSize: 12 },

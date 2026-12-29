@@ -1,5 +1,6 @@
 import type { KeyboardState } from "./keyboard.ts";
 import { countWaiting } from "./sessions.ts";
+import type { SizeStep } from "./size.ts";
 import { PAGE_COLORS, readLook, type Look } from "./theme.ts";
 
 /**
@@ -69,30 +70,27 @@ export function bridgeScript(key: string, serverName: string): string {
   window.aoeApp = {
     serverName: ${JSON.stringify(serverName)},
     openServers: function () { post({ kind: "open-servers" }); },
-    hasSwitcher: function () { switcher = true; post({ kind: "switcher", shown: true }); },
+    hasSwitcher: function () { switcher = true; post({ kind: "switcher" }); },
     pageIs: pageIs
   };
   // For unsavedScript.
   window.aoeAppUnsaved = function (unsaved) { post({ kind: "unsaved", unsaved: unsaved }); };
   // A page that loads again is neither signed in nor signed out, and has no switcher, until it says so.
+  post({ kind: "connecting" });
   var switcher = false;
   var other = false;
-  function begin() {
-    post({ kind: "connecting" });
-    post({ kind: "switcher", shown: switcher });
-    if (other) post({ kind: "other" });
-  }
-  begin();
-  // Only the dashboard has this script.
-  document.addEventListener("DOMContentLoaded", function () {
-    other = !document.querySelector('script[src="/theme-bootstrap.js"]');
-    if (other) post({ kind: "other" });
-  });
   // Back from another document the page can go on where it was, without running this again.
   window.addEventListener("pageshow", function (event) {
     if (!event.persisted) return;
-    begin();
+    post({ kind: "connecting" });
+    if (switcher) post({ kind: "switcher" });
+    if (other) post({ kind: "other" });
     if (last) post(JSON.parse(last));
+  });
+  // A proxy's sign-in never says anything, and must not wait for it. Only the dashboard has this script.
+  document.addEventListener("DOMContentLoaded", function () {
+    other = !document.querySelector('script[src="/theme-bootstrap.js"]');
+    if (other) post({ kind: "other" });
   });
   // The document, since its root element may not be there yet.
   new MutationObserver(function () {
@@ -175,6 +173,10 @@ export function bridgeScript(key: string, serverName: string): string {
 true;`;
 }
 
+/** Counts the dashboard's "Get notifications on this device" card as dismissed: its steps are for a page in Safari. */
+export const hideInstallCardScript =
+  'try { localStorage.setItem("aoe-install-banner-dismissed", "1"); } catch (e) {}\n';
+
 export const renameScript = (serverName: string) =>
   `if (window.aoeApp) {
   window.aoeApp.serverName = ${JSON.stringify(serverName)};
@@ -199,10 +201,6 @@ export const saveScript = (url: string) => `(function () {
   link.click();
 })();
 true;`;
-
-/** Counts the dashboard's "Get notifications on this device" card as dismissed: its steps are for a page in Safari. */
-export const hideInstallCardScript =
-  'try { localStorage.setItem("aoe-install-banner-dismissed", "1"); } catch (e) {}\n';
 
 const VIEW = '[data-testid="structured-view-root"]';
 /** Holds the message box, but not the field that edits a queued message. */
@@ -339,23 +337,18 @@ export type BridgeMessage =
   | { kind: "unreachable" }
   | { kind: "sessions"; waiting: number }
   | { kind: "open-servers" }
-  /** The document is no dashboard. */
+  /** Cmd + or Cmd - on a Mac (size.ts). */
+  | { kind: "size"; by: SizeStep }
+  /** The page has its own button for the list of servers. */
+  | { kind: "switcher" }
+  /** The page is no dashboard. */
   | { kind: "other" }
-  /** Whether the page has its own button for the list of servers. */
-  | { kind: "switcher"; shown: boolean }
   | { kind: "look"; look: Look }
   /** The answer to `unsavedScript`. */
   | { kind: "unsaved"; unsaved: boolean };
 
 export function readMessage(data: string, key: string): BridgeMessage | null {
-  let message: {
-    key?: unknown;
-    kind?: unknown;
-    body?: unknown;
-    shown?: unknown;
-    unsaved?: unknown;
-    path?: unknown;
-  } | null;
+  let message: Record<string, unknown> | null;
   try {
     message = JSON.parse(data);
   } catch {
@@ -367,12 +360,13 @@ export function readMessage(data: string, key: string): BridgeMessage | null {
     case "sign-in":
     case "unreachable":
     case "open-servers":
+    case "switcher":
     case "other":
       return { kind: message.kind };
     case "unsaved":
       return { kind: "unsaved", unsaved: message.unsaved === true };
-    case "switcher":
-      return { kind: "switcher", shown: message.shown === true };
+    case "size":
+      return message.by === 1 || message.by === 0 || message.by === -1 ? { kind: "size", by: message.by } : null;
     case "look": {
       const look = readLook(message);
       return look && { kind: "look", look };

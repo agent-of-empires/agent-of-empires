@@ -1,8 +1,8 @@
 # aoe on the iPhone
 
 A thin phone app: your servers in one list, and each server's own dashboard inside. It is an experiment. You build it
-yourself, it sends no notifications, and it is not part of a release. Android has never been tried and is switched off
-in `app.json`.
+yourself, it sends no notifications, and it is not part of a release. It also runs on a Mac with Apple silicon. Android
+has never been tried and is switched off in `app.json`.
 
 ## Build it
 
@@ -27,8 +27,11 @@ npm run iphone   # builds, installs and starts it on the connected iPhone
 If iOS doesn't open it, trust your account under Settings, General, VPN & Device Management. With a free Apple Account
 the app stops opening after 7 days. Run the last line again; your servers stay.
 
-**After an update:** `npm ci`, then `npm run iphone` again. When `package.json` or `app.json` changed, run the prebuild
-line between the two and set the same team and id again. With another id, iOS installs a second, empty app.
+**On a Mac:** the same, with "My Mac (Designed for iPhone)" picked in Xcode.
+
+**After an update:** `npm ci`, then `npm run iphone` again. When `package.json`, `app.json` or a native part changed,
+run the prebuild line between the two and set the same team and id again. With another id, iOS installs a second, empty
+app.
 
 ## Work on it
 
@@ -40,15 +43,22 @@ npm test
 - A server is added by its address, which must be https, or by scanning the code of Add a device or
   `aoe serve --remote`.
 - A server signs in on its own page, in the app's web view. The app never sees a passphrase, and drops a scanned code or
-  token once its page has loaded. It stores the servers' names, addresses and colors, and which one was used last.
+  token once its page has loaded. It stores the servers' names, addresses and colors, which one was used last, and its
+  own settings.
 - The page itself keeps its sign-in and drafts, as in a browser, and the token when it was added with one. They stay
   when the server is removed from the list; clearing them is still to do. Sign out in the dashboard first, or delete the
   app.
 - Every server's page stays loaded. Only the one in front may record, save a file, show a dialog, open a link outside or
   open the list. A dialog names its server (`modules/page-top`).
+- A server asks once before it uses the microphone. No page gets the camera.
 - Switching servers ends a dictation. The words so far stay in the box.
 - A file that a page saves or opens goes to iOS's share sheet, which has Save to Files (`modules/page-top`).
 - The app opens the server used last. Its one list of servers opens from the dashboard's own switcher
   (`web/src/lib/phoneApp.ts`), or from a row at the top while the page has none: signing in, an older server, no answer.
+  A page is covered until that is known. After 4 seconds that row shows in any case (`src/opening.ts`).
+- The app takes its colors from the dashboard in front (`src/theme.ts`).
+- On a Mac, macOS shows the app at about 77 percent. There the app draws everything larger by as much (`src/Sized.tsx`),
+  and Cmd +, Cmd - and Cmd 0 change the size, as does View in the menu bar from macOS 26 on. A page gets no microphone
+  from its web view there, so the app records for it (`modules/page-top/ios/PageSound.m`).
 - While the keyboard is open, `src/bridge.ts` makes room around the message box. It finds the box by names in the
   dashboard's code, and `src/app.test.ts` fails when one of them is gone from `web/src`.
