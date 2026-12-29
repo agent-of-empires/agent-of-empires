@@ -1172,6 +1172,15 @@ fn test_scratch_round_trip_does_not_count_an_unreadable_registry_as_resolved() {
     );
 
     fs::write(&registry, &valid).expect("repair registry");
+    // A project picked with Enter is recorded like a clicked one.
+    let mut picker = single_tool_dialog();
+    picker.docker_available = true;
+    picker
+        .recent_picker
+        .activate(vec![repo.path().display().to_string()]);
+    picker.handle_key(key(KeyCode::Enter));
+    assert!(picker.sandbox_enabled && picker.wanted[0]);
+
     // Structured is preselected by default, and its adapter check is not under test.
     dialog.structured_enabled = false;
     let data = submitted(dialog.handle_key(key(KeyCode::Enter)));

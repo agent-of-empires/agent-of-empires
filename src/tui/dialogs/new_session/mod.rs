@@ -2456,7 +2456,7 @@ impl NewSessionDialog {
         let (asked, before) = (self.asking(), self.protections());
         let result = self.key_press(key);
         // What a submit reseeds is not the user's, so a question's keys record nothing.
-        if !asked && !self.asking() && key.code != KeyCode::Enter {
+        if !asked && !self.asking() {
             self.note_input(before);
         }
         result
