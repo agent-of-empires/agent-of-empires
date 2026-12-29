@@ -69,7 +69,7 @@ function holdsOnlyCopy(sessionId: string, { savedAt, state }: PersistedEntry): b
     return (
       // A replay reads only the latest events, which may no longer hold the rejection.
       rejectedPrompts.length > 0 ||
-      queuedPrompts.some((q) => q.pending && !isDurable(sessionId, q.id)) ||
+      queuedPrompts.some((q) => q.pending && !isDurable(sessionId, q)) ||
       // An older dashboard didn't renew these, so they can expire before the transcript.
       dismissedLabels.some((l) => (storedAt(labelledKey(sessionId, l)) ?? 0) < savedAt)
     );
@@ -116,7 +116,7 @@ export function storeWithEviction(key: string, value: string): boolean {
 
 // Optimistic rows and in-flight ids are ephemeral, and attachment bytes would blow the quota
 // (text alone would drain a degraded prompt on reload), so none of them are persisted.
-function toPersistedState(state: AcpState, durable: (id: string) => boolean): AcpState {
+function toPersistedState(state: AcpState, durable: (row: QueuedPrompt) => boolean): AcpState {
   const base: AcpState =
     state.optimisticRows.length > 0 ||
     state.inflightPromptIds.length > 0 ||
@@ -139,7 +139,7 @@ function toPersistedState(state: AcpState, durable: (id: string) => boolean): Ac
         }
       : state;
   // A pending row leaves the transcript only once its own entry (or its terminal mark) is durable.
-  const dropped = (q: QueuedPrompt) => !!q.attachments?.length || (q.pending === true && durable(q.id));
+  const dropped = (q: QueuedPrompt) => !!q.attachments?.length || (q.pending === true && durable(q));
   if (!base.queuedPrompts.some(dropped)) return base;
   return { ...base, queuedPrompts: base.queuedPrompts.filter((q) => !dropped(q)) };
 }
@@ -226,10 +226,13 @@ function hasStored(key: string): boolean {
   }
 }
 
-/** Whether a load takes this row from its own entry or mark. Past its age a load ignores the entry. */
-const isDurable = (sessionId: string, id: string) =>
-  Date.now() - (storedAt(pendingPrefix(sessionId) + id) ?? -Infinity) <= STATE_TTL_MS ||
-  hasStored(donePrefix(sessionId) + id);
+/** Whether a row's own entry or mark decides what a load shows. A load ignores an entry past its age, so that one counts
+ *  only when it says something else than the row: an edit or a removal by another tab. */
+function isDurable(sessionId: string, { id, text }: QueuedPrompt): boolean {
+  if (hasStored(donePrefix(sessionId) + id)) return true;
+  const entry = parseEntry<PendingEntry>(safeGetItem(pendingPrefix(sessionId) + id));
+  return entry !== null && (Date.now() - entry.savedAt <= STATE_TTL_MS || entry.row?.text !== text);
+}
 
 function readPendingRows(sessionId: string): QueuedPrompt[] {
   const rows: QueuedPrompt[] = [];
@@ -330,15 +333,15 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
       if (stored === row.text) continue;
       // An edit must not recreate a row another tab already confirmed or removed.
       const key = pendingPrefix(sessionId) + row.id;
-      if (stored === null ? isDurable(sessionId, row.id) : stored !== undefined && !hasStored(key)) continue;
+      if (stored === null ? isDurable(sessionId, row) : stored !== undefined && !hasStored(key)) continue;
       // A row sent and then queued again under its id is unfinished again.
       if (stored === undefined) window.localStorage.removeItem(donePrefix(sessionId) + row.id);
       if (writePendingRow(sessionId, row) || stored === undefined) continue;
       // Rather no copy of an edited row than its old text, which a reload would send. The next sync tries again.
-      // Another tab's newer text stays.
-      if (parseEntry<PendingEntry>(window.localStorage.getItem(key))?.row?.text !== stored) continue;
-      window.localStorage.removeItem(key);
-      written?.set(row.id, null);
+      // Another tab's newer text stays, and only a further edit here replaces it.
+      const outdated = parseEntry<PendingEntry>(window.localStorage.getItem(key))?.row?.text === stored;
+      if (outdated) window.localStorage.removeItem(key);
+      written?.set(row.id, outdated ? null : row.text);
     }
   } catch {
     // Storage unavailable.
@@ -554,7 +557,7 @@ function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
 
 export function persistState(sessionId: string, state: AcpState, savedAt = Date.now()): void {
   const key = storageKey(sessionId);
-  const persisted = toPersistedState(state, (id) => isDurable(sessionId, id));
+  const persisted = toPersistedState(state, (row) => isDurable(sessionId, row));
   const body = JSON.stringify({ savedAt, state: persisted } satisfies PersistedEntry);
   // As reading does, so that a dismissal outlasts this transcript even when that is evicted.
   for (const label of state.dismissedLabels) storeDismissal(labelledKey(sessionId, label));

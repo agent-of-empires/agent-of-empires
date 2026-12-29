@@ -401,19 +401,26 @@ describe("pending queued rows", () => {
     const loaded = otherTab.loadPersistedState("pr-tabs")!;
     otherTab.cacheSet("pr-tabs", { ...loaded, queuedPrompts: [row("a", { text: "wait" })] });
     leaveRoom(0);
-    cacheSet("pr-tabs", withRows(row("a", { text: "deploy to staging" })));
+    const refused = withRows(row("a", { text: "deploy to staging" }));
+    cacheSet("pr-tabs", refused);
+    vi.restoreAllMocks();
+    cacheSet("pr-tabs", { ...refused, lastSeq: 2 });
     expect(loadedPending("pr-tabs")).toEqual([{ id: "a", text: "wait" }]);
+    cacheSet("pr-tabs", withRows(row("a", { text: "stop" })));
+    expect(loadedPending("pr-tabs")).toEqual([{ id: "a", text: "stop" }]);
   });
 
   it("keeps a waiting row in its transcript once the row's own entry is too old to load", async () => {
-    cacheSet("pr-week", withRows(row("a")));
+    cacheSet("pr-week", withRows(row("a"), row("b")));
+    // Another tab edited this one, so its text here is outdated.
+    writeRow("pr-week", row("b", { text: "edited" }));
     vi.setSystemTime(T + 8 * DAY_MS);
-    persistState("pr-week", withRows(row("a")));
-    expect(pendingKeys("pr-week")).toEqual(["a"]);
+    persistState("pr-week", withRows(row("a"), row("b")));
+    expect(pendingKeys("pr-week")).toEqual(["a", "b"]);
     expect(evictOldestPersistedAcpState("")).toBe(false);
     vi.resetModules();
     const reloaded = await import("./stateCache");
-    expect(reloaded.loadPersistedState("pr-week")?.queuedPrompts).toMatchObject([{ id: "a" }]);
+    expect(reloaded.loadPersistedState("pr-week")?.queuedPrompts.map((q) => q.id)).toEqual(["a"]);
   });
 
   it("migrates pending rows from an older transcript before a flush strips them", () => {
