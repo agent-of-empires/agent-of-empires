@@ -54,12 +54,15 @@ import { SidebarNav } from "./sidebar/SidebarNav";
 import { PluginPageDrawerRows } from "./plugin/PluginPageButtons";
 import { NewGroupDialog } from "./sidebar/NewGroupDialog";
 import {
+  continuation,
   inProfiles,
   profilesUnder,
   renameGroupInProfiles,
   type GroupFlagMove,
   type RenameLeft,
+  type RenameRecord,
 } from "../lib/groupRename";
+import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import { TrashMenu } from "./sidebar/TrashMenu";
 import { UnusedLine } from "./sidebar/UnusedLine";
 import { useFacetFilter } from "./sidebar/useFacetFilter";
@@ -164,15 +167,29 @@ interface Props {
   };
 }
 
-/** A rename that ended part-way: its Retry button runs it again for `left`, what it didn't confirm. */
-interface RenameNotice {
+/** A rename that ended part-way: its Retry button runs it again for `left`, what it didn't confirm. Dismissed, it stays
+ *  as a record, so renaming from the field can still finish or undo it. */
+interface RenameNotice extends RenameRecord {
   id: number;
   text: string;
-  from: string;
-  to: string;
   left: RenameLeft[];
   /** Why the last Retry didn't run, shown under the text, which keeps what the rename did. */
   refusal?: string;
+  dismissed?: boolean;
+}
+
+// Kept per browser, like a draft: they are renames this browser started, and a reload must not lose them.
+const RENAMES_KEY = "aoe-sidebar-partial-renames";
+const KEPT_RENAMES = 20;
+
+function loadRenames(): RenameNotice[] {
+  try {
+    const kept = JSON.parse(safeGetItem(RENAMES_KEY) ?? "[]") as RenameNotice[];
+    const ids = (l: RenameLeft) => ({ ...l, ids: new Map(l.ids as unknown as [string, string][]) });
+    return kept.map((n) => ({ ...n, left: n.left.map(ids), renamed: n.renamed.map(ids) }));
+  } catch {
+    return [];
+  }
 }
 
 export function WorkspaceSidebar(props: Props) {
@@ -291,30 +308,44 @@ export function WorkspaceSidebar(props: Props) {
   }, [everySession, panelRef]);
   // Each partial rename's result, kept here because the header that started it can go with the refresh. Only that
   // rename finishing, or Dismiss, removes it.
-  const [renameNotices, setRenameNotices] = useState<RenameNotice[]>([]);
-  const noticeSeq = useRef(0);
+  const [renameNotices, setRenameNotices] = useState(loadRenames);
+  const noticeSeq = useRef(Math.max(0, ...renameNotices.map((n) => n.id)));
+  useEffect(() => {
+    safeSetItem(
+      RENAMES_KEY,
+      JSON.stringify(renameNotices, (_k, v: unknown) => (v instanceof Map ? [...v] : v)),
+    );
+  }, [renameNotices]);
+  const shownNotices = renameNotices.filter((n) => !n.dismissed);
   // With the header gone and nothing focused, focus goes to the notice rather than the page.
   const noticeDismissRef = useCallback((button: HTMLButtonElement | null) => {
     if (button && (!document.activeElement || document.activeElement === document.body)) button.focus();
   }, []);
-  // `retry` is the notice whose remaining profiles this run finishes; it takes the run's result.
+  // `retry` is the notice whose remaining profiles this run finishes; it takes the run's result. A rename from the
+  // field with a recorded partial rename's names, either way round, continues that one.
   const runRename = useCallback(
     async (from: string, to: string, retry?: RenameNotice) => {
       const clearNew = profilesUnder(everySession, to).length === 0;
-      const { refusal, notice, left, moved } = await renameGroupInProfiles(from, to, retry?.left);
+      const record = retry ? undefined : renameNotices.find((n) => continuation(n, from, to));
+      const plan = record && continuation(record, from, to);
+      const out = await renameGroupInProfiles(from, to, retry?.left ?? plan?.records, plan?.prior);
+      const { refusal, notice, left, moved } = out;
       if (moved) onGroupRenamed?.(from, to, { keepOld: notice !== null, clearNew });
-      setRenameNotices((was) => {
+      const base = retry ?? (out.stale ? undefined : record);
+      const renamed = [...(retry?.renamed ?? (base ? plan!.prior : [])), ...out.renamed];
+      setRenameNotices((all) => {
+        const was = out.stale ? all.filter((n) => n.id !== record!.id) : all;
         if (notice) {
-          const next = { id: retry?.id ?? ++noticeSeq.current, text: notice, from, to, left };
-          return retry ? was.map((n) => (n.id === retry.id ? next : n)) : [next, ...was];
+          const next = { id: base?.id ?? ++noticeSeq.current, text: notice, from, to, left, renamed };
+          return base ? was.map((n) => (n.id === base.id ? next : n)) : [next, ...was].slice(0, KEPT_RENAMES);
         }
         if (refusal) return retry ? was.map((n) => (n.id === retry.id ? { ...n, refusal } : n)) : was;
-        return retry ? was.filter((n) => n.id !== retry.id) : was;
+        return base ? was.filter((n) => n.id !== base.id) : was;
       });
       onRefresh?.();
       return refusal;
     },
-    [everySession, onRefresh, onGroupRenamed],
+    [everySession, renameNotices, onRefresh, onGroupRenamed],
   );
   const onRenameGroup = useCallback((from: string, to: string) => runRename(from, to), [runRename]);
   const [finishing, setFinishing] = useState<number | null>(null);
@@ -646,7 +677,7 @@ export function WorkspaceSidebar(props: Props) {
             )}
           </div>
           <div className={`pt-1 ${compact ? "px-[4px]" : "px-2"}`}>
-            {renameNotices.map((n) => (
+            {shownNotices.map((n) => (
               <div
                 key={n.id}
                 role="alert"
@@ -674,7 +705,9 @@ export function WorkspaceSidebar(props: Props) {
                 <button
                   ref={noticeDismissRef}
                   type="button"
-                  onClick={() => setRenameNotices((was) => was.filter((m) => m.id !== n.id))}
+                  onClick={() =>
+                    setRenameNotices((was) => was.map((m) => (m.id === n.id ? { ...m, dismissed: true } : m)))
+                  }
                   aria-label="Dismiss"
                   className="-my-1 size-7 max-md:size-11 shrink-0 inline-flex items-center justify-center rounded-md text-base leading-none text-text-subtle hover:text-text-primary cursor-pointer"
                 >

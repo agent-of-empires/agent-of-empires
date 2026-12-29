@@ -625,6 +625,25 @@ describe("Rename group", () => {
     expect(notices()).toEqual([said]);
   });
 
+  it("leaves a later profile that gained a group at the new name while an earlier one was renamed", async () => {
+    const answer = fetchSpy.getMockImplementation()!;
+    let written = false;
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (init?.method === "PATCH") written = true;
+      if (String(url) !== "/api/sessions?state=all" || !written) return answer(url, init);
+      // Another client made an empty /app in the work profile while the default profile's write ran.
+      const groups = { group_order: { work: ["/app"] } };
+      return Response.json({ sessions: listed, workspace_ordering: [], ...groups }, { headers: LISTED });
+    });
+    renderSidebar(["default", "work"].map((profile) => ws(profile, { group_path: "web", profile })));
+    await rename("web", "app");
+    const said =
+      "Renamed web to app in the default profile. The work profile has a group named app now, so it wasn't renamed.";
+    expect(notices()).toEqual([said]);
+    expect(renames().map((r) => r.source.profile)).toEqual(["default"]);
+    expect(screen.getByRole("button", { name: "Retry in the work profile" })).toBeTruthy();
+  });
+
   it("leaves a later profile whose Group changed while an earlier one was renamed", async () => {
     const answer = fetchSpy.getMockImplementation()!;
     fetchSpy.mockImplementation(async (url, init) => {
@@ -659,22 +678,38 @@ describe("Rename group", () => {
     expect(notices()).toEqual([expect.stringMatching(/^Renamed team/)]);
   });
 
-  it("keeps an unconfirmed rename's notice when the same rename then goes through", async () => {
-    const answer = fetchSpy.getMockImplementation()!;
-    let patches = 0;
-    fetchSpy.mockImplementation(async (url, init) => {
-      if (init?.method === "PATCH") return new Response(null, { status: patches++ ? 204 : 500 });
-      if (!String(url).startsWith("/api/sessions?")) return answer(url, init);
-      // Only the second write lands; the list after the first still shows the old path.
-      const sessions = [ws("a", { group_path: patches > 1 ? "app" : "web" })].flatMap((w) => w.sessions);
-      const headers = { "aoe-runtime-epoch": "boot", "aoe-runtime-revision": String(patches + 1) };
-      return Response.json({ sessions, workspace_ordering: [] }, { headers });
-    });
-    renderSidebar([ws("a", { group_path: "web" })]);
+  // Each profile's Group as now listed, for a sidebar mounted again as after a reload.
+  const reloaded = () =>
+    ["default", "work"].map((p) => ws(p, { profile: p, group_path: listed.find((s) => s.profile === p)!.group_path }));
+  it.each([
+    ["web to app finishes it", "web", "app", "work"],
+    ["app to web undoes it", "app", "web", "default"],
+  ])("lets the field continue a partial rename dismissed before a reload: %s", async (_n, name, to, profile) => {
+    partial();
+    renderSidebar(["default", "work"].map((p) => ws(p, { group_path: "web", profile: p })));
     await rename("web", "app");
-    expect(notices()).toEqual([expect.stringContaining("Couldn't confirm")]);
+    fireEvent.click(within(screen.getByTestId("sidebar-rename-notice")).getByRole("button", { name: "Dismiss" }));
+    cleanup();
+    renderSidebar(reloaded());
+    await rename(name, to);
+    expect(notices()).toEqual([]);
+    expect(renames().map((r) => r.source.profile)).toEqual(["default", "work", profile]);
+    expect(new Set(listed.map((s) => s.group_path))).toEqual(new Set([to]));
+  });
+
+  it("keeps a partial rename's notice over a reload, and won't continue it once another Session joined", async () => {
+    partial();
+    renderSidebar(["default", "work"].map((p) => ws(p, { group_path: "web", profile: p })));
     await rename("web", "app");
-    expect(notices()).toEqual([expect.stringContaining("Couldn't confirm")]);
+    const said = notices();
+    cleanup();
+    renderSidebar([...reloaded(), ws("x", { group_path: "app" })]);
+    expect(notices()).toEqual(said);
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(await screen.findByText("The default profile already has a group named app.")).toBeTruthy();
+    expect(renames()).toHaveLength(2);
   });
 
   it("keeps what a partial rename did when its Retry can't run, with the reason under it", async () => {
