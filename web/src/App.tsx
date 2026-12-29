@@ -44,7 +44,7 @@ import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
 import { lazyView, withOpener } from "./lib/lazyView";
 import { CloseOnEscape } from "./components/diff/comments/CloseOnEscape";
 import { useSessions } from "./hooks/useSessions";
-import { useNeedsYouCount } from "./hooks/useNeedsYouCount";
+import { useNeedsYouCount, usePhoneNeedsYou } from "./hooks/useNeedsYouCount";
 import { useStatusSounds } from "./hooks/useStatusSounds";
 import { shownModals } from "./hooks/useFocusTrap";
 import { onSoundBlocked } from "./lib/soundPlayer";
@@ -191,6 +191,7 @@ import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/syst
 import { toastBus, reportError, reportInfo } from "./lib/toastBus";
 import { writeClipboard } from "./lib/clipboard";
 import { startPendingCreates } from "./lib/pendingCreates";
+import { usePhoneAppPageState } from "./lib/phoneApp";
 import { isAbsolutePath, resolveToRepoRelative, type FileRef } from "./lib/fileRef";
 import {
   NAVIGATE_EVENT,
@@ -501,6 +502,7 @@ export default function App() {
   }, [refreshAppSettings]);
 
   const signedOut = tokenExpired || (loginRequired && !loginAuthenticated);
+  usePhoneAppPageState(!!signedOut);
   // A browser that is signed in has no use for a scanned code, also not after it signs out. `loginRequired` is true
   // only when the Daemon said so, not after a failed request.
   if (deviceSignIn && loginRequired && !signedOut) setDeviceSignIn(null);
@@ -794,6 +796,7 @@ function AppContent({
   // What this window notices: a focus-mode window ignores every other session's attention and sounds.
   const windowSessions = useMemo(() => noticedSessions(sessions, focusSessionId), [sessions, focusSessionId]);
   const needsYouCount = useNeedsYouCount(windowSessions, focusSessionId !== null);
+  const phoneNeedsYou = usePhoneNeedsYou(windowSessions);
   const { onSoundDue, cancelCue } = useStatusSounds(windowSessions, activeSessionId);
   const onPushedStatus = useCallback(
     (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => {
@@ -3668,7 +3671,7 @@ function AppContent({
   // On /, also hold it until setup status answers, so first run's form opens over a settled dashboard. Deep links
   // render without it, so a stalled /api/setup can't blank them.
   if (!serverAboutLoaded || (setup.status === undefined && location.pathname === "/")) {
-    return <div className="h-(--app-height) bg-surface-900 safe-area-inset" />;
+    return <AppShellSkeleton />;
   }
 
   // A phone shows one page at a time, the landing page or a Session, with the session list in a drawer that pushes
@@ -3738,6 +3741,7 @@ function AppContent({
           : undefined
       }
       needsYouCount={needsYouCount}
+      phoneNeedsYou={phoneNeedsYou}
       isDevBuild={isDebugBuild(serverAbout)}
       onGoDashboard={handleGoDashboard}
       onExitFocusMode={focusMode ? exitFocusMode : undefined}

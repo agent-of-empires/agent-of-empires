@@ -4008,6 +4008,8 @@ struct StructuredRestartLaunch {
     /// A limit rejecting this launch is the target account's: it comes back on the error and
     /// parks nothing.
     defers_rate_limit: bool,
+    /// A restart the user asked for may begin a new conversation.
+    user_requested: bool,
 }
 
 /// Without auto-resume a terminal launch starts a fresh conversation and still reports success,
@@ -4076,6 +4078,7 @@ async fn finish_structured_restart(
             admission,
             reason: _,
             defers_rate_limit,
+            user_requested,
         } = launch;
         // Read before the spawn: the new worker's session assignment retires the park.
         let resumes_rate_limit = if account_swap {
@@ -4204,6 +4207,9 @@ async fn finish_structured_restart(
         drop(guard);
         drop(submission);
         drop(namespace);
+        if user_requested {
+            crate::acp::mcp_stamp::McpStamp::release_reload(id);
+        }
         let spawned = state
             .acp_supervisor
             .spawn_inner(request, reservation)
@@ -5710,6 +5716,7 @@ async fn prepare_agent_session_inner(
                     admission: carry.3,
                     reason,
                     defers_rate_limit: failover_claim.is_some(),
+                    user_requested: matches!(restart_origin, RestartOrigin::Explicit),
                 },
             )
             .await;

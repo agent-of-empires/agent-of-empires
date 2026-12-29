@@ -23,7 +23,7 @@ import { PageDictation } from "./PageDictation";
 import { usePageSpeech } from "./usePageSpeech";
 import { pageBackRef } from "../../lib/pageBackFocus";
 import { isDeepLinkValue } from "../../lib/pluginHref";
-import { usePluginPages } from "../../lib/pluginUiContext";
+import { usePluginPages, usePluginUiRead } from "../../lib/pluginUiContext";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 import { openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
@@ -223,6 +223,7 @@ export function PluginPageView({
   banner,
 }: Props) {
   const pages = usePluginPages();
+  const readUiState = usePluginUiRead();
   const page = pages?.find((p) => p.plugin_id === pluginId && p.id === pageId);
   const opensLinks = page?.capabilities.includes("browser_open") ?? false;
   const link = page?.deep_link && isDeepLinkValue(rawLink) ? rawLink : null;
@@ -491,6 +492,7 @@ export function PluginPageView({
       // A call that outlives its frame must not open a menu over the next one.
       const live: PageHost = {
         workerRequests: host.workerRequests,
+        readUiState,
         openSession: host.openSession,
         openMenu: (r) =>
           port.current === channel ? host.openMenu({ ...r, source: page.title }) : Promise.resolve(null),
@@ -558,7 +560,21 @@ export function PluginPageView({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, webLinks, webImages, speech, speechCalls]);
+  }, [
+    page,
+    pluginId,
+    pageId,
+    readOnly,
+    cityhall,
+    pageUpdated,
+    theme,
+    host,
+    webLinks,
+    webImages,
+    speech,
+    speechCalls,
+    readUiState,
+  ]);
 
   useEffect(
     () =>

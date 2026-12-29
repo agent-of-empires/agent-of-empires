@@ -62,6 +62,8 @@ pub use groups::{collapse_group, create_group, delete_group, hide_group, move_gr
 pub use home_terminal::{close_home_terminal, list_home_terminals, open_home_terminal};
 pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
+#[cfg(test)]
+pub(crate) use mcp::run_write;
 pub use mcp::{
     create_mcp_server, delete_mcp_server, drop_mcp_server, edit_mcp_server, get_mcp_servers,
     get_mcp_toggles, keep_mcp_server, put_mcp_toggle, resolve_mcp_conflict,
@@ -111,11 +113,11 @@ pub use sessions::{
     send_message, serve_session_artifact, session_account_targets, session_diff_file,
     session_diff_file_raw, session_diff_files, session_file, session_file_raw, session_surfaces,
     set_resume_target, set_session_diff_base, set_worktree_name, start_session, stop_auxiliary,
-    stop_session, stop_terminal_session, summarize_session, touch_session_access, trash_session,
-    update_session_archive, update_session_diff_base, update_session_group, update_session_hidden,
-    update_session_ignored, update_session_mcp_access, update_session_notifications,
-    update_session_pin, update_session_snooze, update_session_unread, update_sidebar_view,
-    update_workspace_ordering, OutputQuery, SendMessageRequest,
+    stop_session, stop_terminal_session, summarize_session, terminal_attach_target,
+    touch_session_access, trash_session, update_session_archive, update_session_diff_base,
+    update_session_group, update_session_hidden, update_session_ignored, update_session_mcp_access,
+    update_session_notifications, update_session_pin, update_session_snooze, update_session_unread,
+    update_sidebar_view, update_workspace_ordering, OutputQuery, SendMessageRequest,
 };
 pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,

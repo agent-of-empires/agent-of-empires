@@ -171,11 +171,13 @@ impl Instance {
             }
             Err(error) => return Err(error),
         }
-        // Under the lock archive and trash contend on, so the refusal below
-        // answers with its own code rather than as a busy or superseded
-        // lifecycle (#4116). A launch keeps a fresh reservation for as long as
-        // it owns the row, which is what keeps a peer from shelving it.
         self.ensure_startable()?;
+        self.check_auxiliary_lifecycle()?;
+        Ok((title, lifecycle))
+    }
+
+    /// Refuse a transition while holding the current row's title and lifecycle locks.
+    pub fn check_auxiliary_lifecycle(&self) -> Result<()> {
         anyhow::ensure!(
             !matches!(self.status, Status::Creating | Status::Deleting),
             LifecycleReservationError::Superseded
@@ -189,7 +191,7 @@ impl Instance {
             )
             .into());
         }
-        Ok((title, lifecycle))
+        Ok(())
     }
 
     pub fn start_tool_with_size_in(
