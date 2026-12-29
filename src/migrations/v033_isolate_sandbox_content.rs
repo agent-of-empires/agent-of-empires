@@ -1079,9 +1079,20 @@ fn recorded_agent(
         .map(|ran| (ran.name, paths)))
 }
 
+/// The agent `command` runs by its own binary, whatever the settings say. A wrapper,
+/// an environment prefix or shell syntax proves none.
+fn direct_agent(tool: &str, command: &str) -> Option<&'static str> {
+    let unset = crate::session::config::SessionConfig::default();
+    crate::session::Instance::execution_agent_for(tool, command, &unset)
+        .ok()
+        .filter(|agent| command.split_whitespace().next() == Some(&agent.binary))
+        .map(|agent| agent.name)
+}
+
 /// The agent that ran `receipt`'s tool, when its plan names several. Only history
-/// tells: the conversation in the store, or a built-in tool, which runs itself. No
-/// setting does, as a custom agent may have run another agent then.
+/// tells: the conversation in the store, the command saved in the plan, or a
+/// built-in tool's own name. No setting of today does, as a custom agent may have
+/// run another agent then.
 fn receipt_agent(
     row: &Value,
     receipt: &Receipt,
@@ -1090,13 +1101,22 @@ fn receipt_agent(
     if let Some((ran, _)) = recorded_agent(row, &receipt.tool, launched)? {
         return Ok(Some(ran));
     }
-    // The row's detection is that of its current tool, not of a parked one.
+    // The plan's command and detection are those of its current tool, not of a
+    // parked one.
     let planned = &receipt.retired_identity;
-    let text = |key: &str| planned.get(key).and_then(Value::as_str);
-    let detected = text("detect_as").filter(|_| text("tool") == Some(&receipt.tool));
+    let text = |key: &str| {
+        let own = planned.get("tool").and_then(Value::as_str) == Some(&receipt.tool);
+        let value = planned.get(key).and_then(Value::as_str);
+        value.filter(|value| own && !value.is_empty())
+    };
     let native = crate::agents::native_definition(&receipt.tool).map(|agent| agent.name);
-    Ok(native
-        .filter(|name| detected.is_none_or(|detected| detected.is_empty() || detected == *name)))
+    let Some(command) = text("command") else {
+        return Ok(native);
+    };
+    // v1.31.0 asked the detection only about a command that names no agent.
+    Ok(direct_agent(&receipt.tool, command).or_else(|| {
+        native.filter(|name| text("detect_as").is_none_or(|detected| detected == *name))
+    }))
 }
 
 /// Refuse `launched`, the roots of one agent, when the session `row` already
@@ -5896,12 +5916,31 @@ mod tests {
         archive_receipt(&path, &receipt).unwrap();
     }
 
+    #[test]
+    fn only_a_direct_command_names_the_agent_it_ran() {
+        for (tool, command, agent) in [
+            ("work", "claude", Some("claude")),
+            ("work", "codex --model x", Some("codex")),
+            ("claude", "claude", Some("claude")),
+            ("claude", "codex", None),
+            ("work", "wrap claude", None),
+            ("work", "env claude", None),
+            ("work", "FOO=1 claude", None),
+            ("work", "/opt/claude", None),
+            ("work", "claude; codex", None),
+            ("work", "claude 'x", None),
+        ] {
+            assert_eq!(direct_agent(tool, command), agent, "{tool}: {command}");
+        }
+    }
+
     /// Each session has its own store in a shared config directory, so only a
     /// session that ran another agent there is refused, even one that left no
     /// conversation. `+` starts another session, `-` gives the tool its own
     /// directory, `=` the shared one again, `~` has the custom agents run Codex,
     /// `*` launches as v1.31.0 did, `!` marks a refusal. `&` has v1.31.0
-    /// set up a parked agent while the current one is detected as Codex. Only
+    /// set up a parked agent while the current one is detected as Codex, and
+    /// `^` has it move a session that saved a Claude command and that detection. Only
     /// `work` has a recorded conversation.
     #[test]
     #[serial_test::serial]
@@ -5917,6 +5956,8 @@ mod tests {
             "*view view! ~view! claude! -view",
             "~*work *claude work claude!",
             "-view &claude claude",
+            "^claude claude codex!",
+            "^view view claude codex!",
         ] {
             let temporary = tempfile::tempdir().unwrap();
             let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
@@ -5950,7 +5991,7 @@ mod tests {
             let new = || crate::session::Instance::new("s", project.to_str().unwrap());
             let mut instance = new();
             for launch in launches.split(' ') {
-                let tool = launch.trim_matches(['+', '-', '=', '~', '*', '&', '!']);
+                let tool = launch.trim_matches(['+', '-', '=', '~', '*', '&', '^', '!']);
                 if launch.starts_with('+') {
                     instance = new();
                 } else if launch.starts_with('-') {
@@ -5967,8 +6008,21 @@ mod tests {
                     admit_as_v1_31(&next, tool, &config);
                     continue;
                 }
+                if next.tool != tool {
+                    next.command.clear();
+                }
                 next.swap_tool(tool);
-                let selection = container_config::ContainerAgentSelection::new(tool, None);
+                if launch.starts_with('^') {
+                    next.command = "claude --model x".into();
+                    next.detect_as = "codex".into();
+                    admit_as_v1_31(&next, tool, &config);
+                    instance = next;
+                    continue;
+                }
+                let selection = container_config::ContainerAgentSelection::new(
+                    tool,
+                    (!next.command.is_empty()).then_some(next.command.as_str()),
+                );
                 let admitted = if launch.contains('*') {
                     admit_as_v1_31(&next, tool, &config);
                     Ok(())
