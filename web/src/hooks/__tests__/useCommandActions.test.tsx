@@ -115,14 +115,20 @@ describe("buildConversationActions", () => {
     ({ id: "s1", title: "My Session", status: "idle", created_at: "2026-01-01T00:00:00Z", ...over }) as SessionResponse;
 
   it("maps a hit to Conversations row data carrying its session id", () => {
-    const actions = buildConversationActions([hit()], [session()], null);
+    const actions = buildConversationActions(
+      [hit({ match_count: 2 })],
+      [session({ archived_at: "2026-01-02T00:00:00Z" })],
+      null,
+    );
     expect(actions).toHaveLength(1);
     expect(actions[0]).toMatchObject({
       id: "conversation:s1",
       sessionId: "s1",
       title: "My Session",
       group: "Conversations",
-      subtitle: "matched text",
+      detail: "matched text",
+      meta: "2 matches",
+      state: { text: "Archived" },
     });
   });
 });

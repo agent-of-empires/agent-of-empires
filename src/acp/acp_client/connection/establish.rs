@@ -578,7 +578,7 @@ impl Session {
             // Never falls through to session/new, which would hand the user
             // an empty session they believe is a fork.
             let parent = fork_from.unwrap_or_default();
-            info!(target: "acp.protocol", session = %label, parent_acp_id = %parent, "structured fork via session/fork");
+            info!(target: "acp.protocol", session = %label, parent_acp_id = ?parent, "structured fork via session/fork");
             let req = ForkSessionRequest::new(parent.clone(), self.agent_cwd.clone())
                 .mcp_servers(mcp_servers);
             return match self
@@ -593,7 +593,7 @@ impl Session {
                     info!(
                         target: "acp.protocol",
                         session = %label,
-                        parent_acp_id = %parent,
+                        parent_acp_id = ?parent,
                         new_id = %new_id.0,
                         "session/fork succeeded, captured forked acp_session_id"
                     );
@@ -611,7 +611,7 @@ impl Session {
                     warn!(
                         target: "acp.protocol",
                         session = %label,
-                        parent_acp_id = %parent,
+                        parent_acp_id = ?parent,
                         "session/fork failed; failing spawn (no session/new fallback): {e}"
                     );
                     // No reset event: it would clear the pending fork, and the next

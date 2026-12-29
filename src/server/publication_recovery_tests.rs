@@ -1,6 +1,5 @@
 //! A daemon that starts after a plugin publication was cut short recovers it before it is ready.
 
-use std::io;
 use std::path::Path;
 
 use aoe_plugin_api::PluginManifest;
@@ -63,21 +62,13 @@ async fn publication_restart_child() {
     .unwrap();
 }
 
-#[test]
+#[tokio::test]
 #[serial]
-fn default_remote_publication_reconciles_after_crash() {
+async fn default_remote_publication_reconciles_after_crash() {
     use crate::git::test_support::run_git;
-    use std::io::Read as _;
-    use std::os::unix::net::{UnixDatagram, UnixListener};
-    use std::time::{Duration, Instant};
-
-    struct Daemon(std::process::Child);
-    impl Drop for Daemon {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::{UnixDatagram, UnixListener};
+    use tokio::process::Command;
 
     let fixture = tempfile::tempdir_in("/tmp").unwrap();
     let repo = fixture.path().join("repo");
@@ -110,52 +101,37 @@ fn default_remote_publication_reconciles_after_crash() {
         let marker = app.join(MARKER);
         let socket = home.join("control");
         let listener = UnixListener::bind(&socket).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let mut daemon = Daemon(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "server::publication_recovery_tests::publication_crash_child",
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .env("AOE_PUBLICATION_CRASH_HOME", &home)
-                .env("AOE_PUBLICATION_CRASH_PHASE", phase)
-                .env("AOE_PUBLICATION_CRASH_REPO", &repo)
-                .env("AOE_PUBLICATION_CRASH_CONTROL", &socket)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_TEMPLATE_DIR", "")
-                .env_remove("GIT_CONFIG")
-                .env_remove("GIT_CONFIG_COUNT")
-                .env_remove("GIT_CONFIG_PARAMETERS")
-                .env_remove("GIT_ALLOW_PROTOCOL")
-                .env_remove("GIT_PROTOCOL_FROM_USER")
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let mut control = loop {
-            match listener.accept() {
-                Ok((control, _)) => break control,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    assert!(
-                        daemon.0.try_wait().unwrap().is_none(),
-                        "{case} exited before gate"
-                    );
-                    assert!(Instant::now() < deadline, "{case} did not reach gate");
-                    std::thread::yield_now();
-                }
-                Err(error) => panic!("{case}: {error}"),
-            }
-        };
-        control.set_nonblocking(false).unwrap();
-        control
-            .set_read_timeout(Some(Duration::from_secs(5)))
+        let mut daemon = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server::publication_recovery_tests::publication_crash_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("AOE_PUBLICATION_CRASH_HOME", &home)
+            .env("AOE_PUBLICATION_CRASH_PHASE", phase)
+            .env("AOE_PUBLICATION_CRASH_REPO", &repo)
+            .env("AOE_PUBLICATION_CRASH_CONTROL", &socket)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TEMPLATE_DIR", "")
+            .env_remove("GIT_CONFIG")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_ALLOW_PROTOCOL")
+            .env_remove("GIT_PROTOCOL_FROM_USER")
+            .kill_on_drop(true)
+            .spawn()
             .unwrap();
+        let (mut control, _) = tokio::select! {
+            accepted = listener.accept() => {
+                accepted.unwrap_or_else(|error| panic!("{case}: {error}"))
+            }
+            status = daemon.wait() => panic!("{case} exited before gate: {status:?}"),
+        };
         let mut ready = [0];
-        control.read_exact(&mut ready).unwrap();
+        control.read_exact(&mut ready).await.unwrap();
         assert_eq!(ready, *b"R");
         let mut evidence = std::fs::read(&marker).unwrap();
         assert!(recover_stale_publication().is_err(), "{case}: live owner");
@@ -168,8 +144,8 @@ fn default_remote_publication_reconciles_after_crash() {
         if phase.starts_with("update") {
             assert_eq!(std::fs::read(backup.join("payload")).unwrap(), b"old");
         }
-        daemon.0.kill().unwrap();
-        assert!(!daemon.0.wait().unwrap().success());
+        daemon.kill().await.unwrap();
+        assert!(!daemon.wait().await.unwrap().success());
 
         if case == "replaced-tree" {
             std::fs::rename(&installed, installed.with_file_name("held")).unwrap();
@@ -213,44 +189,31 @@ fn default_remote_publication_reconciles_after_crash() {
 
         let notify_path = home.join("notify");
         let notify = UnixDatagram::bind(&notify_path).unwrap();
-        notify
-            .set_read_timeout(Some(Duration::from_millis(100)))
+        let mut restarted = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server::publication_recovery_tests::publication_restart_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("AOE_PUBLICATION_CRASH_HOME", &home)
+            .env("AOE_TMUX_SOCKET", home.join("tmux.sock"))
+            .env("NOTIFY_SOCKET", &notify_path)
+            .kill_on_drop(true)
+            .spawn()
             .unwrap();
-        let mut restarted = Daemon(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "server::publication_recovery_tests::publication_restart_child",
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .env("AOE_PUBLICATION_CRASH_HOME", &home)
-                .env("AOE_TMUX_SOCKET", home.join("tmux.sock"))
-                .env("NOTIFY_SOCKET", &notify_path)
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(15);
         let mut message = [0; 256];
         loop {
-            match notify.recv(&mut message) {
-                Ok(len) if message[..len].starts_with(b"READY=1\n") => break,
-                Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) => {}
-                Err(error) => panic!("{case}: receiving daemon readiness: {error}"),
+            tokio::select! {
+                received = notify.recv(&mut message) => match received {
+                    Ok(len) if message[..len].starts_with(b"READY=1\n") => break,
+                    Ok(_) => {}
+                    Err(error) => panic!("{case}: receiving daemon readiness: {error}"),
+                },
+                status = restarted.wait() => {
+                    panic!("{case}: restarted daemon exited before readiness: {status:?}")
+                }
             }
-            assert!(
-                restarted.0.try_wait().unwrap().is_none(),
-                "{case}: restarted daemon exited before readiness"
-            );
-            assert!(
-                Instant::now() < deadline,
-                "{case}: daemon startup timed out"
-            );
         }
         // Check durable state before any plugin operation can recover it.
         assert!(!marker.exists());
@@ -287,7 +250,7 @@ fn default_remote_publication_reconciles_after_crash() {
                 assert_eq!(config.grant.is_some(), case == "install-committed");
             }
         }
-        drop(restarted);
+        restarted.kill().await.unwrap();
         assert!(check_recovery_evidence().is_ok());
         assert!(begin_operation().is_ok());
     }

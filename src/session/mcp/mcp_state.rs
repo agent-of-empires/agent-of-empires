@@ -222,6 +222,13 @@ pub fn reconcile_agent(agent: &str, read: &NativeRead) -> Result<McpReconcile> {
     })
 }
 
+/// Whether `read`, a store's current native config, has `name` again, as a
+/// server or as a malformed entry the read skipped.
+pub fn is_added_back(read: &NativeRead, name: &str) -> bool {
+    read.servers.iter().any(|server| server.name == name)
+        || read.skipped.iter().any(|skipped| skipped == name)
+}
+
 /// Keep a server that was removed from a native config (feature D): promote its
 /// last-seen definition (held in the snapshot) into the global `mcp.json` so it
 /// keeps forwarding as `global`, then forget the snapshot entry so it stops
