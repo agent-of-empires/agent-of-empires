@@ -1,7 +1,7 @@
 //! Pure fork-eligibility logic for terminal sessions, plus the one-shot fork seed a new session
 //! carries.
 
-use crate::agents::{native_definition, ForkStrategy};
+use crate::agents::{native_definition, AgentDef, ForkStrategy};
 use crate::session::ConversationProvenance;
 use aoe_plugin_api::agent_integration::AgentStoreDeclaration;
 
@@ -45,18 +45,44 @@ pub fn sandbox_fork_refusal(store: Option<&AgentStoreDeclaration>) -> Option<&'s
         .then_some("This agent doesn't say which file holds its conversation, so a sandboxed session of it can't be forked. Nothing was created. Start a new session instead.")
 }
 
+const REPLACED_ADAPTER_SANDBOXED_FORK: &str = "A plugin changes how this agent runs, so AoE can't tell where its conversation is kept and can't fork it from a sandbox. Nothing was created. Start a new session instead.";
+
+const UNMOUNTED_SANDBOXED_FORK: &str = "This session's sandbox has no folder for this agent's conversations, so it can't be forked. Nothing was created. Start a new session instead.";
+
 /// [`sandbox_fork_refusal`] for the store of the agent a structured fork of
 /// `tool`/`agent_name` runs, which the sandbox only has when `tool` is that agent.
 pub fn sandbox_fork_refusal_for(
+    registry: &crate::acp::AgentRegistry,
     tool: &str,
     agent_name: Option<&str>,
     session: &crate::session::config::SessionConfig,
 ) -> Option<&'static str> {
-    let agent = structured_fork_native_agent(tool, agent_name, session);
+    let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
+    // Only the bundled adapter or the user's own wrapper says which store a fork reads.
+    if !session.agent_acp_cmd.contains_key(resolved) {
+        if adapter_native_tool(registry, resolved, session).is_none() {
+            return sandbox_fork_refusal(None);
+        }
+        if registry
+            .launched_row(resolved, session)
+            .is_some_and(|row| !row.runs_bundled_adapter())
+        {
+            return Some(REPLACED_ADAPTER_SANDBOXED_FORK);
+        }
+    }
+    let agent = structured_fork_native_agent(registry, tool, agent_name, session);
     let mounted =
         crate::session::config::container_config::resolve_active_agent(tool, None, session);
     if agent.map(|agent| agent.name) != mounted.map(|agent| agent.name) {
-        return Some(SWITCHED_AGENT_SANDBOXED_FORK);
+        // An agent paired to `tool` is its own, so nothing was switched.
+        let own = registry
+            .resolved(resolved)
+            .is_some_and(|row| row.paired_tool.as_deref() == Some(tool));
+        return Some(if own {
+            UNMOUNTED_SANDBOXED_FORK
+        } else {
+            SWITCHED_AGENT_SANDBOXED_FORK
+        });
     }
     sandbox_fork_refusal(agent.and_then(|agent| agent.native_store))
 }
@@ -69,6 +95,7 @@ pub fn sandbox_fork_refusal_in(
     agent_name: Option<&str>,
 ) -> Option<&'static str> {
     sandbox_fork_refusal_for(
+        &crate::acp::AgentRegistry::with_defaults(),
         tool,
         agent_name,
         &crate::session::config::repo_config::resolve_config_with_repo_or_warn(
@@ -87,6 +114,8 @@ pub enum ForkDenied {
     /// The agent mints the fork's child id, and AoE cannot capture it where the
     /// parent runs (or cannot tell where that is).
     ChildNotCapturable { agent: String },
+    /// As `ChildNotCapturable` on the host, where a sandboxed parent could fork.
+    ForksOnlyInSandbox { agent: String },
     /// The agent forks only on the host, and the parent runs in a sandbox.
     SandboxedParent { agent: String },
     /// The parent names no single conversation to fork: no row carries the id,
@@ -124,6 +153,9 @@ impl ForkDenied {
                 "Nothing to fork: session '{title}' runs agent '{agent}', which has no native fork capability."
             ),
             Self::ChildNotCapturable { agent } => format!(
+                "Nothing to fork: session '{title}' runs agent '{agent}', which mints the forked conversation id, and AoE can't capture that id where the fork would run."
+            ),
+            Self::ForksOnlyInSandbox { agent } => format!(
                 "Nothing to fork: session '{title}' runs agent '{agent}', which mints the forked conversation id, and that id can only be captured for sandboxed sessions."
             ),
             Self::SandboxedParent { agent } => format!(
@@ -206,6 +238,17 @@ impl<'a> ForkParentRef<'a> {
         }
     }
 
+    /// The native agent the conversation belongs to, when a record names it.
+    fn agent(self) -> Option<&'a str> {
+        match self {
+            Self::Unattributed { agent, .. } => Some(agent),
+            _ => self
+                .binding()
+                .and_then(|binding| binding.execution.as_ref())
+                .map(|execution| execution.agent.as_str()),
+        }
+    }
+
     /// Whether the binding is strong enough to fork on.
     pub fn is_known(self) -> bool {
         self.binding()
@@ -233,63 +276,92 @@ pub(crate) fn builtin_acp_registry() -> &'static crate::acp::AgentRegistry {
     REG.get_or_init(crate::acp::AgentRegistry::with_defaults)
 }
 
-/// True when `tool`/`agent_name` can run the structured ACP `session/fork` handshake: it maps to a
-/// built-in ACP adapter AND that adapter is verified to implement ACP `session/fork`. A custom
-/// agent needs its config, so [`custom_structured_fork_capable`] answers for it.
-///
-/// The strategy is read from the native identity, not the listing, so a plugin
-/// taking the agent over does not hide the retained native adapter's fork.
-///
-/// Whether an agent can fork does not depend on which generation is installed,
-/// so these two predicates read the descriptor directly instead of probing the
-/// binary. They answer per row while a menu or a dashboard renders, and a probe
-/// there would spawn a subprocess on the render thread.
-pub fn structured_fork_capable(tool: &str, agent_name: Option<&str>) -> bool {
+/// True when the `registry` row that `tool`/`agent_name` launches has an adapter that supports
+/// ACP `session/fork`. User config can replace any row but a built-in one, so for the others
+/// [`configured_structured_fork_capable`] answers.
+pub fn structured_fork_capable(
+    registry: &crate::acp::AgentRegistry,
+    tool: &str,
+    agent_name: Option<&str>,
+) -> bool {
     let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
-    builtin_acp_registry().get(resolved).is_some()
-        && crate::agents::terminal_tool_for_acp_agent(resolved)
-            .and_then(native_definition)
-            .is_some_and(|agent| match agent.fork_strategy {
-                ForkStrategy::EitherGeneration { legacy, current } => {
-                    matches!(legacy, ForkStrategy::ClaudeFork)
-                        && matches!(current, ForkStrategy::ClaudeFork)
-                }
-                strategy => matches!(strategy, ForkStrategy::ClaudeFork),
-            })
+    registry
+        .resolved(resolved)
+        .is_some_and(|row| row.structured_fork)
+}
+
+/// Whether the native agent behind `agent` has a built-in ACP adapter that forks.
+fn native_structured_fork(agent: &str) -> bool {
+    crate::agents::terminal_tool_for_acp_agent(agent)
+        .and_then(native_definition)
+        .is_some_and(|def| def.structured_fork)
+}
+
+/// The built-in tool behind adapter `name`: its own, or the one the registry row it launches
+/// takes over under another id.
+fn adapter_native_tool(
+    registry: &crate::acp::AgentRegistry,
+    name: &str,
+    session: &crate::session::config::SessionConfig,
+) -> Option<&'static str> {
+    use crate::agents::terminal_tool_for_acp_agent;
+    terminal_tool_for_acp_agent(name).or_else(|| {
+        // `agent_detect_as` proves nothing about what a custom agent runs.
+        if registry
+            .inherited_base(name, &session.agent_detect_as)
+            .is_some()
+        {
+            return None;
+        }
+        let row = registry.launched_row(name, session)?;
+        terminal_tool_for_acp_agent(row.paired_tool.as_deref()?)
+    })
 }
 
 /// The native agent whose store a structured fork of `tool`/`agent_name` uses: the built-in
-/// behind the adapter, or the one a custom agent declares it executes as.
+/// behind the adapter, or the one a custom agent or the user's own wrapper declares it executes
+/// as. A plugin's own adapter borrows none.
 pub fn structured_fork_native_agent(
+    registry: &crate::acp::AgentRegistry,
     tool: &str,
     agent_name: Option<&str>,
     session: &crate::session::config::SessionConfig,
 ) -> Option<&'static crate::agents::AgentDef<'static>> {
     let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
-    let base = if builtin_acp_registry().get(resolved).is_some() {
-        resolved
+    let native = if crate::agents::terminal_tool_for_acp_agent(resolved).is_some()
+        || (registry.get(resolved).is_some() && !session.agent_acp_cmd.contains_key(resolved))
+    {
+        adapter_native_tool(registry, resolved, session)
     } else {
-        session.agent_execution_as.get(resolved)?
+        crate::agents::terminal_tool_for_acp_agent(session.agent_execution_as.get(resolved)?)
     };
-    crate::agents::terminal_tool_for_acp_agent(base).and_then(native_definition)
+    native.and_then(native_definition)
 }
 
-/// True when a custom agent's own `agent_acp_cmd` can run `session/fork`: the
-/// wrapper declares the `agent_execution_as` and `agent_config_dir` contract for
-/// a native agent whose adapter forks. `agent_detect_as` proves nothing about
-/// what the command runs, and a registry name never launches its
-/// `agent_acp_cmd`, so neither qualifies.
-pub fn custom_structured_fork_capable(
+/// The structured fork capability of an agent with no built-in row, under the config its
+/// session runs with. A plugin's row answers only while no `agent_acp_cmd` or
+/// `agent_detect_as` entry replaces its adapter. The user's own `agent_acp_cmd` forks
+/// when the wrapper declares the `agent_execution_as` and `agent_config_dir` contract for a
+/// native agent whose adapter forks. `agent_detect_as` proves nothing about what the command
+/// runs, so it does not qualify.
+pub fn configured_structured_fork_capable(
+    registry: &crate::acp::AgentRegistry,
     tool: &str,
     agent_name: Option<&str>,
     session: &crate::session::config::SessionConfig,
 ) -> bool {
     let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
-    builtin_acp_registry().get(resolved).is_none()
-        && session
-            .agent_acp_cmd
-            .get(resolved)
-            .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(resolved, cmd).is_ok())
+    if !session.agent_acp_cmd.contains_key(resolved)
+        && registry
+            .inherited_base(resolved, &session.agent_detect_as)
+            .is_none()
+    {
+        return structured_fork_capable(registry, tool, agent_name);
+    }
+    session
+        .agent_acp_cmd
+        .get(resolved)
+        .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(resolved, cmd).is_ok())
         && session
             .agent_config_dir
             .get(resolved)
@@ -297,12 +369,12 @@ pub fn custom_structured_fork_capable(
         && session
             .agent_execution_as
             .get(resolved)
-            .is_some_and(|base| structured_fork_capable(base, None))
+            .is_some_and(|base| native_structured_fork(base))
 }
 
 /// Whether a structured fork of a parent running `tool`/`agent_name` in
 /// `parent_profile` may run in `profile`. A built-in launches the same adapter
-/// everywhere, but a custom agent launches what its profile declares, and a
+/// everywhere, but any other agent launches what its profile configures, and a
 /// repository cannot override those keys, so the profile fixes its command and
 /// store.
 pub fn structured_fork_profile_compatible(
@@ -311,22 +383,37 @@ pub fn structured_fork_profile_compatible(
     parent_profile: &str,
     profile: &str,
 ) -> bool {
-    structured_fork_capable(tool, agent_name)
+    native_structured_fork(agent_name.filter(|s| !s.is_empty()).unwrap_or(tool))
         || crate::session::config::effective_profile(parent_profile)
             == crate::session::config::effective_profile(profile)
 }
 
+/// [`configured_structured_fork_capable`], except that config cannot replace a built-in row.
+fn row_structured_fork_capable(
+    registry: &crate::acp::AgentRegistry,
+    tool: &str,
+    agent_name: Option<&str>,
+    session: &crate::session::config::SessionConfig,
+) -> bool {
+    let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
+    if registry.builtin_row(resolved).is_some() {
+        structured_fork_capable(registry, tool, agent_name)
+    } else {
+        configured_structured_fork_capable(registry, tool, agent_name, session)
+    }
+}
+
 /// Whether Fork is offered on the Structured `instance`, on the terms the create guard sets.
 pub fn offers_structured_fork(
+    registry: &crate::acp::AgentRegistry,
     instance: &crate::session::Instance,
     session: &crate::session::config::SessionConfig,
 ) -> bool {
     let (tool, agent_name) = (instance.tool.as_str(), instance.agent_name.as_deref());
     instance.is_structured()
-        && (structured_fork_capable(tool, agent_name)
-            || custom_structured_fork_capable(tool, agent_name, session))
+        && row_structured_fork_capable(registry, tool, agent_name, session)
         && (!instance.is_sandboxed()
-            || sandbox_fork_refusal_for(tool, agent_name, session).is_none())
+            || sandbox_fork_refusal_for(registry, tool, agent_name, session).is_none())
 }
 
 /// Whether the agent can run a structured fork for `profile` and the project at
@@ -337,39 +424,105 @@ pub fn structured_fork_capable_in(
     tool: &str,
     agent_name: Option<&str>,
 ) -> bool {
-    structured_fork_capable(tool, agent_name)
-        || custom_structured_fork_capable(
-            tool,
-            agent_name,
-            &crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-                profile,
-                project_path,
-            )
-            .session,
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
+    if registry.builtin_row(resolved).is_some() {
+        return structured_fork_capable(&registry, tool, agent_name);
+    }
+    configured_structured_fork_capable(
+        &registry,
+        tool,
+        agent_name,
+        &crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            profile,
+            project_path,
         )
+        .session,
+    )
 }
 
-/// Whether a canonical native agent supports terminal forking. An agent that
-/// declares two generations is forkable when either arm is, since the installed
-/// binary sits on one side or the other and refusing on the strength of the arm
-/// that does not apply would hide a capability the user has.
-pub fn terminal_agent_can_fork(agent: &str) -> bool {
-    native_definition(agent).is_some_and(|def| match def.fork_strategy {
+/// Whether a fork can launch in a sandbox: each sandbox has its own store, and only Prime's
+/// conversation is handed off into it.
+fn forks_into_sandbox(def: &AgentDef<'_>) -> bool {
+    def.session_support
+        .and_then(|support| support.capture)
+        .is_some_and(|capture| capture.backend == crate::agents::SessionCaptureBackend::PrimeAgent)
+}
+
+/// Whether a child of `source` can fork a conversation `agent` recorded, judged on the
+/// definition the launch picks: the declaration that answers for `source`, unless its
+/// conversation keeps the bundled agent's route, else the native definition of `agent`.
+fn check_fork(
+    source: &crate::session::Instance,
+    binding: Option<&crate::session::ConversationBinding>,
+    agent: &str,
+) -> Result<(), ForkDenied> {
+    use crate::agents::SessionCaptureBackend::Omp;
+    let check = |def: &AgentDef<'_>| {
+        let agent = agent.to_owned();
+        if !forks(def) {
+            Err(ForkDenied::AgentCannotFork { agent })
+        } else if source.is_sandboxed() && def.fork_host_only {
+            Err(ForkDenied::SandboxedParent { agent })
+        } else if !def.can_fork_in(source.is_sandboxed() && forks_into_sandbox(def)) {
+            let sandbox_would_fork = !source.is_sandboxed()
+                && forks_into_sandbox(def)
+                && !def.fork_host_only
+                && def.can_fork_in(true);
+            Err(if sandbox_would_fork {
+                ForkDenied::ForksOnlyInSandbox { agent }
+            } else {
+                ForkDenied::ChildNotCapturable { agent }
+            })
+        } else {
+            Ok(())
+        }
+    };
+    let retained = source.retains_bundled_execution(binding);
+    source
+        .declared_agent()
+        .filter(|_| source.tool == agent)
+        .and_then(|declared| {
+            declared.with_definition(|def| {
+                let capture = def.session_support.and_then(|support| support.capture);
+                let records_a_store = def.native_store.is_some()
+                    || capture.is_some_and(|capture| capture.backend == Omp);
+                (records_a_store || !retained).then(|| check(def))
+            })
+        })
+        .flatten()
+        .or_else(|| native_definition(agent).map(check))
+        .unwrap_or_else(|| {
+            Err(ForkDenied::AgentCannotFork {
+                agent: agent.to_owned(),
+            })
+        })
+}
+
+/// Whether an agent supports terminal forking. An agent that declares two generations is
+/// forkable when either arm is, since the installed binary sits on one side or the other and
+/// refusing on the strength of the arm that does not apply would hide a capability the user has.
+fn forks(def: &AgentDef<'_>) -> bool {
+    match def.fork_strategy {
         ForkStrategy::EitherGeneration { legacy, current } => {
             !matches!(legacy, ForkStrategy::Unsupported)
                 || !matches!(current, ForkStrategy::Unsupported)
         }
         strategy => !matches!(strategy, ForkStrategy::Unsupported),
-    })
+    }
 }
 
-/// Whether `agent` can fork from a parent running `sandboxed` or not: it forks
-/// at all, and when it mints the child id, that id can be captured there.
-/// `sandboxed` is the parent row's runtime context, not its store's filesystem:
-/// a sandbox whose store is mounted from the host records `host` there.
-pub fn terminal_agent_can_fork_in(agent: &str, sandboxed: bool) -> bool {
-    terminal_agent_can_fork(agent)
-        && native_definition(agent).is_some_and(|def| def.can_fork_in(sandboxed))
+/// Whether the terminal session `source` can fork the conversation it records.
+pub fn terminal_session_can_fork(source: &crate::session::Instance) -> bool {
+    source
+        .fork_parent_ref()
+        .ok()
+        .flatten()
+        .is_some_and(|parent| {
+            parent
+                .agent()
+                .is_some_and(|agent| check_fork(source, parent.binding(), agent).is_ok())
+        })
 }
 
 /// The child of an unattributed parent would launch another agent than the parent's.
@@ -431,14 +584,10 @@ pub(crate) fn apply_terminal_fork_seed(
             .execution
             .as_ref()
             .map(|execution| execution.agent.as_str());
-        // Each sandbox has its own store, and only Prime's conversation is handed off into it.
-        let handed_off = recorded
+        if !recorded
             .and_then(native_definition)
-            .and_then(|def| def.session_support?.capture)
-            .is_some_and(|capture| {
-                capture.backend == crate::agents::SessionCaptureBackend::PrimeAgent
-            });
-        if !handed_off {
+            .is_some_and(forks_into_sandbox)
+        {
             let agent = unattributed_parent_agent.or(recorded).unwrap_or("unknown");
             return Err(ForkIntoSandboxUnsupported {
                 agent: agent.to_owned(),
@@ -466,12 +615,11 @@ pub(crate) fn apply_terminal_fork_seed(
     crate::session::conversation_carry::carry_fork_parent(instance)
 }
 
-/// Decide whether a terminal session can be forked, and produce its one-shot seed.
-/// `sandboxed` is whether the parent row runs in a sandbox.
+/// Decide whether the terminal session `source` can be forked, and produce its one-shot seed.
 pub fn terminal_fork_seed(
     parent: Option<ForkParentRef<'_>>,
     child_session_id: String,
-    sandboxed: bool,
+    source: &crate::session::Instance,
 ) -> Result<ForkSeed, ForkDenied> {
     // One refusal for every id nothing qualifies: only a binding can prove the
     // id was reserved and never published, and a row with no binding proves
@@ -510,21 +658,7 @@ pub fn terminal_fork_seed(
     let Some(agent) = agent else {
         return Err(unqualified(Some(parent), &parent.session_id));
     };
-    if !terminal_agent_can_fork(agent) {
-        return Err(ForkDenied::AgentCannotFork {
-            agent: agent.to_owned(),
-        });
-    }
-    if sandboxed && native_definition(agent).is_some_and(|def| def.fork_host_only) {
-        return Err(ForkDenied::SandboxedParent {
-            agent: agent.to_owned(),
-        });
-    }
-    if !terminal_agent_can_fork_in(agent, sandboxed) {
-        return Err(ForkDenied::ChildNotCapturable {
-            agent: agent.to_owned(),
-        });
-    }
+    check_fork(source, Some(parent), agent)?;
     Ok(ForkSeed::Terminal {
         parent: Box::new(parent.clone()),
         child_session_id,
@@ -554,6 +688,18 @@ mod tests {
         }
     }
 
+    fn source(tool: &str, sandboxed: bool) -> crate::session::Instance {
+        let mut source = crate::session::Instance::new("source", "/work");
+        source.tool = tool.into();
+        source.sandbox_info = sandboxed.then(|| {
+            serde_json::from_value(
+                serde_json::json!({"enabled": true, "image": "i", "container_name": "c"}),
+            )
+            .unwrap()
+        });
+        source
+    }
+
     /// A recorded id is refused as unqualified whatever the evidence behind it,
     /// and only a preallocated one is told to send a message, while a fork whose
     /// launch has not happened is refused as itself.
@@ -568,7 +714,7 @@ mod tests {
                 terminal_fork_seed(
                     Some(ForkParentRef::Bound(&parent)),
                     "child-uuid".into(),
-                    false
+                    &source("claude", false)
                 ),
                 Err(ForkDenied::UnqualifiedParent {
                     preallocated,
@@ -583,7 +729,7 @@ mod tests {
             terminal_fork_seed(
                 Some(ForkParentRef::Recorded("legacy-uuid")),
                 "child-uuid".into(),
-                false
+                &source("claude", false)
             ),
             Err(ForkDenied::UnqualifiedParent {
                 preallocated: false,
@@ -591,11 +737,15 @@ mod tests {
             })
         );
         assert_eq!(
-            terminal_fork_seed(Some(ForkParentRef::Unlaunched), "child-uuid".into(), false),
+            terminal_fork_seed(
+                Some(ForkParentRef::Unlaunched),
+                "child-uuid".into(),
+                &source("claude", false)
+            ),
             Err(ForkDenied::UnlaunchedFork)
         );
         assert_eq!(
-            terminal_fork_seed(None, "child-uuid".into(), false),
+            terminal_fork_seed(None, "child-uuid".into(), &source("claude", false)),
             Err(ForkDenied::NoParentSession)
         );
     }
@@ -607,7 +757,7 @@ mod tests {
             terminal_fork_seed(
                 Some(ForkParentRef::Bound(&parent)),
                 "child-uuid".into(),
-                false
+                &source("claude", false)
             ),
             Ok(ForkSeed::Terminal { .. })
         ));
@@ -616,7 +766,7 @@ mod tests {
             terminal_fork_seed(
                 Some(ForkParentRef::Bound(&parent)),
                 "child-uuid".into(),
-                false
+                &source("claude", false)
             ),
             Err(ForkDenied::AgentCannotFork {
                 agent: "gemini".into()
@@ -626,6 +776,12 @@ mod tests {
 
     #[test]
     fn a_store_that_names_no_conversation_file_refuses_a_sandboxed_fork() {
+        let mut session = crate::session::config::SessionConfig::default();
+        session
+            .agent_execution_as
+            .insert("from-plugin".into(), "claude".into());
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        assert!(sandbox_fork_refusal_for(&registry, "from-plugin", None, &session).is_some());
         let silent = serde_json::json!({"config_dir_env": "X_HOME", "default_dir": ".x"});
         let silent: AgentStoreDeclaration = serde_json::from_value(silent).unwrap();
         let claude = crate::session::capture::store::declared_store("claude");
@@ -633,6 +789,107 @@ mod tests {
             let reason = sandbox_fork_refusal(store);
             assert_eq!(reason.is_some(), refused, "{store:?}: {reason:?}");
             assert!(reason.is_none_or(|reason| reason.contains("conversation")));
+        }
+    }
+
+    #[test]
+    fn a_sandboxed_fork_needs_the_bundled_adapter_or_the_users_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("proxy"), "").unwrap();
+        let registry = |tool: &str, extra: &str| {
+            let namespace = if tool == "claude" { "aoe" } else { "acme" };
+            let manifest = format!(
+                "id = \"{namespace}.{tool}\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 75\n\
+                 capabilities = [\"acp.agent.provide\"]\n[[agent_integrations]]\ntool = \"{tool}\"\n\
+                 [agent_integrations.acp]\nid = \"{tool}\"\ndisplay_name = \"P\"\n\
+                 failure_policy = \"refuse\"\nstructured_fork = true\n{extra}\
+                 [agent_integrations.acp.proxy]\ncommand = \"proxy\"\n\
+                 protocol_version = 2\nprimitive_schema_version = 4\n"
+            );
+            let plugin = crate::plugin::LoadedPlugin {
+                manifest: toml::from_str(&manifest).unwrap(),
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: Some(dir.path().into()),
+                manifest_hash: String::new(),
+                granted: true,
+            };
+            crate::acp::AgentRegistry::with_snapshot(
+                &crate::plugin::PluginRegistry::from_test_plugins(vec![plugin]),
+            )
+        };
+        let adapter = "[agent_integrations.acp.adapter]\nupstream_package = \"other-acp\"\n\
+            upstream_pin = \"1.0.0\"\npackage_dir = \"adapter\"\n";
+        let plain = Default::default();
+        let mut wrapped = crate::session::config::SessionConfig::default();
+        let mut lent = crate::session::config::SessionConfig::default();
+        for name in ["claude", "zzzeta"] {
+            wrapped.agent_acp_cmd.insert(name.into(), "wrapper".into());
+        }
+        for session in [&mut wrapped, &mut lent] {
+            for name in ["claude", "zzzeta"] {
+                session
+                    .agent_execution_as
+                    .insert(name.into(), "claude".into());
+                session
+                    .agent_config_dir
+                    .insert(name.into(), "~/.claude-zeta".into());
+            }
+        }
+        let zeta = registry("zzzeta", "");
+        for (session, native) in [(&lent, None), (&wrapped, Some("claude"))] {
+            let agent = structured_fork_native_agent(&zeta, "zzzeta", None, session);
+            assert_eq!(agent.map(|agent| agent.name), native);
+        }
+        for (tool, extra, session, forks) in [
+            ("claude", "", &plain, true),
+            ("claude", "adapter_args = [\"--x\"]\n", &plain, false),
+            ("claude", adapter, &plain, false),
+            ("claude", adapter, &wrapped, true),
+            ("zzzeta", "", &plain, false),
+            ("zzzeta", "", &lent, false),
+            ("zzzeta", "", &wrapped, true),
+        ] {
+            let reason = sandbox_fork_refusal_for(&registry(tool, extra), tool, None, session);
+            assert_eq!(reason.is_none(), forks, "{tool} {extra}: {reason:?}");
+        }
+        // An id that differs from its tool: the sandbox is mounted for the tool.
+        let rename = |registry: crate::acp::AgentRegistry, from: &str, to: &str| {
+            let agents = registry.agents.into_values().map(|mut row| {
+                if row.id == from {
+                    row.id = to.into();
+                }
+                (row.id.clone(), row)
+            });
+            crate::acp::AgentRegistry {
+                agents: agents.collect(),
+            }
+        };
+        for (tool, extra, forks) in [
+            ("claude", "", true),
+            ("claude", adapter, false),
+            ("codex", "", false),
+        ] {
+            let aliased = rename(registry("claude", extra), "claude", "claude-acp");
+            let reason = sandbox_fork_refusal_for(&aliased, tool, Some("claude-acp"), &plain);
+            assert_eq!(reason.is_none(), forks, "{tool} {extra}: {reason:?}");
+        }
+        let renamed = rename(registry("zzzeta", ""), "zzzeta", "zeta-acp");
+        let mut by_id = crate::session::config::SessionConfig::default();
+        by_id
+            .agent_acp_cmd
+            .insert("zeta-acp".into(), "wrapper".into());
+        by_id
+            .agent_execution_as
+            .insert("zeta-acp".into(), "claude".into());
+        for (tool, reason) in [
+            ("zzzeta", UNMOUNTED_SANDBOXED_FORK),
+            ("codex", SWITCHED_AGENT_SANDBOXED_FORK),
+        ] {
+            let got = sandbox_fork_refusal_for(&renamed, tool, Some("zeta-acp"), &by_id);
+            assert_eq!(got, Some(reason), "{tool}");
         }
     }
 
@@ -682,7 +939,7 @@ mod tests {
             terminal_fork_seed(
                 Some(ForkParentRef::Bound(&parent)),
                 "child-uuid".into(),
-                sandboxed,
+                &source("omp", sandboxed),
             )
         };
 
@@ -692,8 +949,80 @@ mod tests {
                 agent: "omp".into()
             })
         );
-        assert!(!terminal_agent_can_fork_in("omp", true));
         assert!(matches!(seed(false), Ok(ForkSeed::Terminal { .. })));
+    }
+
+    /// A fork is judged on the declaration its child launches. A wrapper, and a declaration
+    /// without a store over a conversation the bundled agent recorded, keep the bundled fork.
+    #[test]
+    #[serial_test::serial]
+    fn a_fork_is_judged_by_the_declaration_its_child_launches() {
+        let declared_fork =
+            "[agent_integrations.launch.fork]\nargs = \"--branch {parent} --as {child}\"\n\
+            [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--branch\"\n\
+            [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+            host = \"pane_scoped\"\nsandbox = \"pane_scoped\"\n";
+        let sandbox_capture = "[agent_integrations.launch.fork]\nargs = \"--from {parent}\"\n\
+            [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--from\"\n\
+            [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+            host = \"unsupported\"\nsandbox = \"pane_scoped\"\n";
+        let _home = crate::session::test_support::isolate_app_dir();
+        let plugins = [
+            ("claude", declared_fork),
+            ("omp", "[agent_integrations.launch]\n"),
+            ("zeta", sandbox_capture),
+        ]
+        .map(|(tool, launch)| crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(&format!(
+                "id = \"aoe.{tool}\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 75\n\
+                 [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}\"\n{launch}"
+            ))
+            .unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        });
+        let _registry = crate::plugin::install_test_registry(plugins.into());
+        let refused_with = |tool, agent: &str, sandboxed, stored: bool| {
+            let mut parent = bound(ConversationProvenance::Observed);
+            let execution = parent.execution.as_mut().unwrap();
+            execution.agent = agent.into();
+            if !stored {
+                execution.stores.clear();
+            }
+            let parent = Some(ForkParentRef::Bound(&parent));
+            terminal_fork_seed(parent, "child-uuid".into(), &source(tool, sandboxed)).err()
+        };
+        let refused = |tool, agent, sandboxed| refused_with(tool, agent, sandboxed, true);
+        assert_eq!(refused("claude", "claude", false), None);
+        // Another tool's parent keeps the bundled route, sandbox included.
+        assert_eq!(refused("claude-acct", "claude", true), None);
+        assert_eq!(refused("omp", "omp", false), None);
+        assert_eq!(refused("prime-agent", "prime-agent", true), None);
+        let agent = String::from("claude");
+        // A claude takeover keeps claude's store, so a recorded one does not skip its fork.
+        for stored in [true, false] {
+            assert_eq!(
+                refused_with("claude", "claude", true, stored),
+                Some(ForkDenied::SandboxedParent {
+                    agent: agent.clone()
+                })
+            );
+        }
+        let agent = "zeta".into();
+        assert_eq!(
+            refused("zeta", "zeta", true),
+            Some(ForkDenied::SandboxedParent { agent })
+        );
+        let agent = "prime-agent".into();
+        assert_eq!(
+            refused("prime-agent", "prime-agent", false),
+            Some(ForkDenied::ForksOnlyInSandbox { agent })
+        );
     }
 
     #[cfg(unix)]

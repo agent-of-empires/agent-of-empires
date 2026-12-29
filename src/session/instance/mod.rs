@@ -110,8 +110,8 @@ pub use resume::{
 };
 pub use resume::{LaunchIndeterminateCause, ManagedResumeCause};
 pub use sid_persist::{
-    persist_session_to_storage, persist_session_with_storage, CaptureCommit, SidPersistOutcome,
-    SidWrite,
+    persist_session_guarded, persist_session_to_storage, persist_session_with_storage,
+    CaptureCommit, SidPersistOutcome, SidWrite,
 };
 pub use start::{LaunchSidOutcome, StartOutcome};
 pub use status::PassiveStatusPatch;

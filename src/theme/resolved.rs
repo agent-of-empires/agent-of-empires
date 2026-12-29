@@ -313,11 +313,12 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         "--color-text-on-status-error".into(),
         hex(readable_on(theme.error)),
     );
-    for (key, hue, row_fills, count_tint) in [
-        ("--color-status-error-text", theme.error, 0, Some(0.1)),
-        ("--color-status-warning-text", theme.waiting, 0, None),
-        ("--color-status-unread-text", theme.unread, 1, Some(0.1)),
-        ("--color-status-waiting-text", waiting, 2, Some(0.15)),
+    let backdrops = group_header_backdrops(bg, deeper, elevated_2);
+    for (role, hue, row_fills, count_tint) in [
+        ("error", theme.error, 0, Some(10)),
+        ("warning", theme.waiting, 0, None),
+        ("unread", theme.unread, 1, Some(10)),
+        ("waiting", waiting, 2, Some(15)),
     ] {
         let mut surfaces = status_text_surfaces(hue, bg, elevated_1, deeper).to_vec();
         surfaces.extend(
@@ -325,15 +326,21 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
                 .into_iter()
                 .take(row_fills),
         );
-        if let Some(alpha) = count_tint {
-            surfaces.extend(
-                group_header_backdrops(bg, deeper, elevated_2).map(|b| composite(hue, b, alpha)),
-            );
+        if role == "error" {
+            surfaces.extend(top_bar_surfaces(bg, deeper, theme.border, elevated_2));
         }
-        css.insert(
-            key.into(),
-            hex(lift_until(hue, bg, &surfaces, TEXT_CONTRAST_RATIO)),
-        );
+        let text = lift_until(hue, bg, &surfaces, TEXT_CONTRAST_RATIO);
+        css.insert(format!("--color-status-{role}-text"), hex(text));
+        if let Some(percent) = count_tint {
+            let (fill, count_text) = count_pill(hue, text, percent, backdrops);
+            css.insert(format!("--color-status-{role}-count"), fill);
+            css.insert(format!("--color-status-{role}-count-text"), hex(count_text));
+        }
+        // The top bar's sidebar toggle counts on the page colour alone (`TopBar.tsx`).
+        if role == "unread" {
+            let badge = first_readable(text, &[bg]).unwrap_or_else(|| readable_on(bg));
+            css.insert("--color-status-unread-badge-text".into(), hex(badge));
+        }
     }
     css.insert(
         "--color-status-starting".into(),
@@ -530,6 +537,19 @@ fn group_header_backdrops(bg: Color, deeper: Color, elevated_2: Color) -> [Color
     ]
 }
 
+/// What the top bar's error count sits on (`ErrorBar.tsx`): the canvas's top on a wide screen, each also under the
+/// count's hover fill, and on a phone its own surface-800 (`float-control`), which a tap replaces or keeps.
+fn top_bar_surfaces(bg: Color, deeper: Color, border: Color, elevated_2: Color) -> [Color; 5] {
+    let top = mix(bg, deeper, 0.45);
+    [
+        top,
+        bg,
+        composite(border, top, 0.5),
+        composite(border, bg, 0.5),
+        elevated_2,
+    ]
+}
+
 /// The fills under a sidebar row's title (`web/src/lib/sessionRowChrome.ts`): the hovered waiting tint, under an
 /// unread or waiting title while any Session in its workspace waits, then the open row's fill, under a waiting title
 /// only, since an open row shows no unread mark.
@@ -588,9 +608,8 @@ fn oklab(c: Color) -> [f32; 3] {
 /// `floor` against every surface. When no step does (surfaces on both sides of
 /// mid-grey), it returns the step whose worst surface reads best.
 fn lift_until(color: Color, bg: Color, surfaces: &[Color], floor: f32) -> Color {
-    let pole = readable_on(bg);
     let worst = |c: Color| worst_contrast(c, surfaces);
-    let steps: [Color; 51] = std::array::from_fn(|step| mix(color, pole, step as f32 / 50.0));
+    let steps = toward(color, readable_on(bg));
     steps
         .into_iter()
         .find(|c| worst(*c) >= floor)
@@ -600,6 +619,32 @@ fn lift_until(color: Color, bg: Color, surfaces: &[Color], floor: f32) -> Color 
                 .max_by(|a, b| worst(*a).total_cmp(&worst(*b)))
                 .expect("fifty-one steps")
         })
+}
+
+/// `color` mixed toward `pole` in fifty steps, `color` first.
+fn toward(color: Color, pole: Color) -> [Color; 51] {
+    std::array::from_fn(|step| mix(color, pole, step as f32 / 50.0))
+}
+
+/// A group header's count (`SidebarGroupHeader.tsx`): its fill, `hue` at `percent` over the header's backdrops, and
+/// its text, from `first_readable`, since a mid-grey theme's sidebar can want the pole its page does not. Where no step
+/// reads, the count is the hue opaque.
+fn count_pill(hue: Color, text: Color, percent: u8, backdrops: [Color; 4]) -> (String, Color) {
+    // The fill's alpha as a byte, so the model composites what the browser paints.
+    let byte = (f32::from(percent) * 2.55).round() as u8;
+    let pills = backdrops.map(|b| composite(hue, b, f32::from(byte) / 255.0));
+    first_readable(text, &pills)
+        .map(|c| (format!("{}{byte:02x}", hex(hue)), c))
+        .unwrap_or_else(|| (hex(hue), readable_on(hue)))
+}
+
+/// `text` stepped toward black and white in turn, the first step that reads at 4.5:1 on every one of `surfaces`.
+fn first_readable(text: Color, surfaces: &[Color]) -> Option<Color> {
+    let [dark, light] = [BLACK, WHITE].map(|pole| toward(text, pole));
+    dark.into_iter()
+        .zip(light)
+        .flat_map(|(d, l)| [d, l])
+        .find(|c| worst_contrast(*c, surfaces) >= TEXT_CONTRAST_RATIO)
 }
 
 /// `c`'s lowest contrast against any of `surfaces`.
@@ -665,14 +710,20 @@ mod tests {
                     );
                     continue;
                 }
+                // A group header count's fill carries its tint as an alpha byte, unless the count is opaque.
+                let lens: &[usize] = if key.ends_with("-count") {
+                    &[7, 9]
+                } else {
+                    &[7]
+                };
                 assert!(
-                    value.len() == 7
+                    lens.contains(&value.len())
                         && value.starts_with('#')
                         && value
                             .chars()
                             .skip(1)
                             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-                    "{name}: var {key} = {value} not a lowercase #rrggbb"
+                    "{name}: var {key} = {value} not lowercase #rrggbb"
                 );
             }
         }
@@ -819,8 +870,8 @@ mod tests {
                 "{name}: --color-text-primary on --color-surface-950 is {segment:.2}, below body-text AA"
             );
             // Status text on the page, cards and sidebar, and on its own hue's /10 and /15 tints over the page
-            // and the sidebar (notices and the sidebar's count pills); unread and waiting titles also on a row's
-            // hovered waiting tint, and waiting titles on the open row's fill; the count pills on a group header.
+            // and the sidebar (notices and other tinted labels); unread and waiting titles also on a row's
+            // hovered waiting tint, and waiting titles on the open row's fill. Group header counts have their own pair.
             let (page, sidebar) = (var("--color-surface-900"), var("--color-surface-950"));
             for role in ["error", "warning", "unread", "waiting"] {
                 let (hue, text) = (
@@ -854,18 +905,6 @@ mod tests {
                         "waiting" => 2,
                         _ => 0,
                     }),
-                )
-                .chain(
-                    group_header_backdrops(page, sidebar, var("--color-surface-800"))
-                        .into_iter()
-                        .filter_map(|b| {
-                            let alpha = match role {
-                                "error" | "unread" => 0.1,
-                                "waiting" => 0.15,
-                                _ => return None,
-                            };
-                            Some((composite(hue, b, alpha), "a group header's count pill"))
-                        }),
                 ) {
                     let ratio = contrast_ratio(text, surface);
                     assert!(
@@ -874,6 +913,12 @@ mod tests {
                     );
                 }
             }
+            let top_bar = top_bar_error_contrast(&theme.web.css_vars);
+            assert!(
+                top_bar >= TEXT_CONTRAST_RATIO,
+                "{name}: status-error-text on the top bar is {top_bar:.2}, below body-text AA"
+            );
+            assert_counts_readable(name, &theme.web.css_vars, |_| Some(true));
             // The notices strip's body text.
             for fg in ["--color-text-primary", "--color-text-subtle"] {
                 for surface in ["--color-surface-900", "--color-surface-850"] {
@@ -987,27 +1032,108 @@ mod tests {
     /// OKLab distance kept between the four role colours: the accent, waiting, unread and running.
     const ROLE_GAP: f32 = 0.05;
 
-    #[test]
-    fn a_user_themes_error_count_stays_readable_on_a_hovered_group_header() {
-        // A dark user theme whose error count read 4.4:1 on a hovered header near the top of the sidebar.
-        let theme = Theme {
-            background: Color::Rgb(0x10, 0x10, 0x10),
-            error: Color::Rgb(0xc3, 0x41, 0x41),
-            ..Theme::default()
-        };
-        let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
+    /// The sidebar toggle's count on the page, and each group header count's text on its fill over every header
+    /// backdrop, the fill's alpha as the browser reads it, and, where `tinted` names it, whether a count kept its tint.
+    fn assert_counts_readable(
+        name: &str,
+        vars: &BTreeMap<String, String>,
+        tinted: impl Fn(&str) -> Option<bool>,
+    ) {
         let var = |k: &str| color_from_hex(&vars[k]);
         let [page, sidebar, hover] =
             ["900", "950", "800"].map(|s| var(&format!("--color-surface-{s}")));
-        for backdrop in group_header_backdrops(page, sidebar, hover) {
-            let pill = composite(var("--color-status-error"), backdrop, 0.1);
-            let ratio = contrast_ratio(var("--color-status-error-text"), pill);
+        let badge = contrast_ratio(var("--color-status-unread-badge-text"), page);
+        assert!(
+            badge >= TEXT_CONTRAST_RATIO,
+            "{name}: the sidebar toggle's count on surface-900 is {badge:.2}"
+        );
+        for role in ["error", "unread", "waiting"] {
+            let fill = &vars[&format!("--color-status-{role}-count")];
+            let alpha = fill.get(7..9).map_or(1.0, |a| {
+                f32::from(u8::from_str_radix(a, 16).unwrap()) / 255.0
+            });
+            if let Some(tinted) = tinted(role) {
+                assert_eq!(
+                    fill.len() == 9,
+                    tinted,
+                    "{name}: the {role} count's fill is {fill}"
+                );
+            }
+            let text = var(&format!("--color-status-{role}-count-text"));
+            for backdrop in group_header_backdrops(page, sidebar, hover) {
+                let ratio = contrast_ratio(text, composite(color_from_hex(fill), backdrop, alpha));
+                assert!(
+                    ratio >= TEXT_CONTRAST_RATIO,
+                    "{name}: the {role} count on {} is {ratio:.2}",
+                    hex(backdrop)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn user_themes_group_counts_stay_readable() {
+        // Dark user themes whose counts fell short: the error count by 0.1 hovered near the top of the sidebar; at 2:1
+        // at rest on mid grey, where the sidebar wants the pole the page does not; on a lighter grey with a white
+        // error, where no text reads on the tint and the count turns opaque; and the toggle's white unread count at
+        // 4.17:1 on a grey page with a darker sidebar.
+        for (palette, tinted) in [
+            ("#101010/#c34141/", Some(true)),
+            ("#808080/#000000/", Some(true)),
+            ("#8a8a8a/#ffffff/", Some(false)),
+            ("#7c7c7c/#000000/#ffffff", None),
+        ] {
+            let mut parts = palette.split('/');
+            let [background, error, unread] = [(); 3].map(|_| parts.next().unwrap());
+            let mut theme = Theme {
+                background: color_from_hex(background),
+                error: color_from_hex(error),
+                ..Theme::default()
+            };
+            if !unread.is_empty() {
+                theme.unread = color_from_hex(unread);
+            }
+            let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
+            assert_counts_readable(palette, &vars, |role| tinted.filter(|_| role == "error"));
+        }
+        // The top bar's error count on dark user themes: the first read 4.39:1 hovered, the second 4.27:1 on a phone.
+        for (background, error, border) in [
+            (
+                Color::Rgb(0x10, 0x10, 0x10),
+                Color::Rgb(0xc3, 0x41, 0x41),
+                Color::Rgb(0x30, 0x30, 0x30),
+            ),
+            (
+                Color::Rgb(0x16, 0x16, 0x16),
+                Color::Rgb(0xc3, 0x5f, 0x5f),
+                Color::Rgb(0x20, 0x20, 0x20),
+            ),
+        ] {
+            let theme = Theme {
+                background,
+                error,
+                border,
+                ..Theme::default()
+            };
+            let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
+            let ratio = top_bar_error_contrast(&vars);
             assert!(
                 ratio >= TEXT_CONTRAST_RATIO,
-                "error count on {} is {ratio:.2}",
-                hex(backdrop)
+                "the top bar's error count is {ratio:.2} with {}",
+                vars["--color-surface-900"]
             );
         }
+    }
+
+    /// The shared error text's lowest contrast on the top bar, at rest, hovered, and on a phone's surface-800,
+    /// which is read here, not through `top_bar_surfaces`.
+    fn top_bar_error_contrast(vars: &BTreeMap<String, String>) -> f32 {
+        let var = |k: &str| color_from_hex(&vars[k]);
+        let [page, sidebar, border, phone] =
+            ["900", "950", "700", "800"].map(|s| var(&format!("--color-surface-{s}")));
+        let text = var("--color-status-error-text");
+        worst_contrast(text, &top_bar_surfaces(page, sidebar, border, phone))
+            .min(contrast_ratio(text, phone))
     }
 
     #[test]
