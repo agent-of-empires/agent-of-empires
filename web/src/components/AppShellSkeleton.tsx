@@ -23,10 +23,11 @@ function SidebarSkeleton() {
 }
 
 /** Main content placeholder: a heading block over a few ragged lines. Fills the
- *  main pane while the session list (or a session's view) loads. */
-export function MainPaneSkeleton({ className = "animate-fade-in" }: { className?: string }) {
+ *  main pane while the session list (or a session's view) loads. A start draws it
+ *  anew at several steps, so it has no fade, which would blink each time. */
+export function MainPaneSkeleton() {
   return (
-    <div className={`flex h-full flex-1 flex-col gap-3 p-4 ${className}`}>
+    <div className="flex h-full flex-1 flex-col gap-3 p-4">
       <div className={`${BLOCK} h-7 w-40`} />
       <div className="flex flex-col gap-2">
         {ROW_WIDTHS.slice(0, 5).map((w) => (
@@ -37,8 +38,7 @@ export function MainPaneSkeleton({ className = "animate-fade-in" }: { className?
   );
 }
 
-/** Full-frame skeleton: TopBar strip + sidebar (md+) + main-pane placeholder. Two gates show it one after the other, so
- *  it does not fade in, which would blink between them. */
+/** Full-frame skeleton: TopBar strip + sidebar (md+) + main-pane placeholder. */
 export function AppShellSkeleton() {
   return (
     <div className="h-(--app-height) flex flex-col bg-surface-900 text-text-primary overflow-hidden safe-area-inset">
@@ -49,7 +49,7 @@ export function AppShellSkeleton() {
       <div className="flex flex-1 min-h-0">
         <SidebarSkeleton />
         <div className="flex-1 flex flex-col min-h-0 min-w-0">
-          <MainPaneSkeleton className="" />
+          <MainPaneSkeleton />
         </div>
       </div>
     </div>
