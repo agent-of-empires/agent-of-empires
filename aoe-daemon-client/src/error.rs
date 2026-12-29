@@ -62,6 +62,8 @@ pub enum ApiErrorCode {
     SwitchInProgress,
     /// A conditional mutation no longer identifies its selected target.
     StaleTarget,
+    /// A Group move's Sessions are not the ones the client named, or changed before it committed.
+    GroupMembershipChanged,
     /// An exact ACP stop committed but the Worker retirement is not yet proven.
     AcpWorkerRetirementPending,
     /// The caller selected its target under a profile the Daemon does not serve.
@@ -272,6 +274,7 @@ impl ApiErrorCode {
             Self::LifecycleSuperseded => "lifecycle_superseded",
             Self::SwitchInProgress => "switch_in_progress",
             Self::StaleTarget => "stale_target",
+            Self::GroupMembershipChanged => "group_membership_changed",
             Self::AcpWorkerRetirementPending => "acp_worker_retirement_pending",
             Self::ProfileMismatch => "profile_mismatch",
             Self::PendingTargetGone => "pending_target_gone",
@@ -421,6 +424,7 @@ impl ApiErrorCode {
             | Self::LifecycleSuperseded
             | Self::SwitchInProgress
             | Self::StaleTarget
+            | Self::GroupMembershipChanged
             | Self::AcpWorkerRetirementPending
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
@@ -641,6 +645,7 @@ impl ApiErrorCode {
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
             b"switch_in_progress" => Self::SwitchInProgress,
             b"stale_target" => Self::StaleTarget,
+            b"group_membership_changed" => Self::GroupMembershipChanged,
             b"acp_worker_retirement_pending" => Self::AcpWorkerRetirementPending,
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
@@ -1212,6 +1217,7 @@ mod tests {
             LifecycleSuperseded,
             SwitchInProgress,
             StaleTarget,
+            GroupMembershipChanged,
             ProfileMismatch,
             PendingTargetGone,
             ApprovalRefused,
