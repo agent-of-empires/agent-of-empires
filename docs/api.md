@@ -2134,6 +2134,9 @@ drop them when rewriting that store. See [Downgrading](upgrading.md#downgrading)
 current `AoE-Runtime-Epoch` header. The Daemon resolves the selector and
 returns an epoch-bound target for an existing, running Terminal pane. It
 does not start a Session, run launch hooks or attach a tmux client.
+`409 attach_selection_busy` means no Session has been selected yet. The
+CLI briefly retries only that refusal, on the same Daemon and epoch.
+It does not retry `409 lifecycle_locked`, which can follow selection.
 
 The Daemon checks the profile and runtime epoch at admission. The CLI asks
 tmux to check the server PID and the session and pane IDs on the admitted

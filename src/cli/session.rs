@@ -1579,14 +1579,14 @@ async fn admit_terminal_attach(
 
     let request = || daemon.terminal_attach_target(query, epoch);
     let busy = match request().await {
-        Err(busy) if attach_admission_busy(&busy) => busy,
+        Err(busy) if attach_selection_busy(&busy) => busy,
         response => return response,
     };
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
             match request().await {
-                Err(error) if attach_admission_busy(&error) => continue,
+                Err(error) if attach_selection_busy(&error) => continue,
                 response => break response,
             }
         }
@@ -1595,11 +1595,11 @@ async fn admit_terminal_attach(
     .unwrap_or(Err(busy))
 }
 
-fn attach_admission_busy(error: &DaemonClientError) -> bool {
+fn attach_selection_busy(error: &DaemonClientError) -> bool {
     matches!(
         error,
         DaemonClientError::Status {
-            code: Some(ApiErrorCode::LifecycleLocked),
+            code: Some(ApiErrorCode::AttachSelectionBusy),
             ..
         }
     )
@@ -1634,7 +1634,7 @@ fn attach_refusal(error: DaemonClientError, identifier: &str) -> anyhow::Error {
             "This Daemon is read-only. Nothing was attached.",
         (Some(ApiErrorCode::AccessPolicyDenied), _) =>
             "Terminal attach requires the local Daemon.",
-        (Some(ApiErrorCode::LifecycleLocked), _) =>
+        (Some(ApiErrorCode::AttachSelectionBusy | ApiErrorCode::LifecycleLocked), _) =>
             "The session is busy. Nothing was attached. Try again when the other operation finishes.",
         (Some(ApiErrorCode::AmbiguousSession), _) =>
             "More than one session matches. Specify its full ID.",
@@ -2702,7 +2702,7 @@ mod daemon_route_tests {
     }
 
     #[tokio::test]
-    async fn attach_retries_contention_but_not_a_changed_epoch() {
+    async fn attach_only_retries_contention_before_selection() {
         use crate::daemon::{
             ApiErrorCode, DaemonClient, DaemonClientError, TerminalAttachQuery,
             RUNTIME_EPOCH_HEADER,
@@ -2720,10 +2720,11 @@ mod daemon_route_tests {
                 let count = requests.fetch_add(1, Ordering::Relaxed);
                 async move {
                     assert_eq!(headers[RUNTIME_EPOCH_HEADER], "original");
-                    let code = if count == 0 {
-                        ApiErrorCode::LifecycleLocked
-                    } else {
-                        ApiErrorCode::RuntimeEpochMismatch
+                    let code = match count {
+                        0 => ApiErrorCode::AttachSelectionBusy,
+                        1 => ApiErrorCode::RuntimeEpochMismatch,
+                        2 => ApiErrorCode::LifecycleLocked,
+                        _ => panic!("a selected Session must never be looked up again"),
                     };
                     (code.status(), code.header(), ())
                 }
@@ -2747,6 +2748,16 @@ mod daemon_route_tests {
             })
         ));
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
+
+        let result = admit_terminal_attach(&client, &query, "original").await;
+        assert!(matches!(
+            result,
+            Err(DaemonClientError::Status {
+                code: Some(ApiErrorCode::LifecycleLocked),
+                ..
+            })
+        ));
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
         server.abort();
     }
 

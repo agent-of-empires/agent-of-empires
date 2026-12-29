@@ -46,6 +46,8 @@ pub enum ApiErrorCode {
     AgentExtensionRefused,
     /// Another plugin operation holds the operation lock.
     AgentExtensionBusy,
+    /// Terminal attach could not read canonical state before selecting a Session.
+    AttachSelectionBusy,
     LifecycleLocked,
     TrashIncomplete,
     LifecycleSuperseded,
@@ -248,6 +250,7 @@ impl ApiErrorCode {
             Self::LocalOwnerRequired => "local_owner_required",
             Self::AgentExtensionRefused => "agent_extension_refused",
             Self::AgentExtensionBusy => "agent_extension_busy",
+            Self::AttachSelectionBusy => "attach_selection_busy",
             Self::LifecycleLocked => "lifecycle_locked",
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
@@ -395,7 +398,8 @@ impl ApiErrorCode {
             | Self::LocalOwnerRequired
             | Self::CityhallMode
             | Self::PullDisabled => StatusCode::FORBIDDEN,
-            Self::LifecycleLocked
+            Self::AttachSelectionBusy
+            | Self::LifecycleLocked
             | Self::TrashIncomplete
             | Self::LifecycleSuperseded
             | Self::StaleTarget
@@ -601,6 +605,7 @@ impl ApiErrorCode {
             b"local_owner_required" => Self::LocalOwnerRequired,
             b"agent_extension_refused" => Self::AgentExtensionRefused,
             b"agent_extension_busy" => Self::AgentExtensionBusy,
+            b"attach_selection_busy" => Self::AttachSelectionBusy,
             b"lifecycle_locked" => Self::LifecycleLocked,
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
@@ -1163,6 +1168,7 @@ mod tests {
             LocalOwnerRequired,
             AgentExtensionRefused,
             AgentExtensionBusy,
+            AttachSelectionBusy,
             LifecycleLocked,
             TrashIncomplete,
             LifecycleSuperseded,

@@ -320,21 +320,22 @@ pub async fn terminal_attach_target(
         );
     }
 
+    let selection_busy = || attach_busy(ApiErrorCode::AttachSelectionBusy);
     let Ok(namespace) = state.profile_namespace.clone().try_read_owned() else {
-        return attach_target_busy();
+        return selection_busy();
     };
     let selected = {
         let Ok(_publication) = state.publication.try_read() else {
-            return attach_target_busy();
+            return selection_busy();
         };
         let Ok(health) = state.canonical_health.try_read() else {
-            return attach_target_busy();
+            return selection_busy();
         };
         if *health != crate::daemon::RuntimeHealth::Healthy {
             return attach_target_unavailable();
         }
         let Ok(metadata) = state.canonical_metadata.try_read() else {
-            return attach_target_busy();
+            return selection_busy();
         };
         let profile = if query.profile.is_empty() {
             &metadata.default_profile
@@ -348,7 +349,7 @@ pub async fn terminal_attach_target(
             );
         }
         let Ok(rows) = state.instances.try_read() else {
-            return attach_target_busy();
+            return selection_busy();
         };
         let scoped = rows
             .iter()
@@ -402,7 +403,7 @@ pub async fn terminal_attach_target(
         }
     };
     let Ok(lock) = state.instance_lock(&selected.id).await.try_lock_owned() else {
-        return attach_target_busy();
+        return attach_busy(ApiErrorCode::LifecycleLocked);
     };
     let response = tokio::task::spawn_blocking(move || {
         let _guards = (namespace, lock);
@@ -434,7 +435,7 @@ fn attach_target_rejection(
     use crate::server::api::api_error_with_code_header as refuse;
 
     if error.is::<AttachTargetBusy>() {
-        return attach_target_busy();
+        return attach_busy(ApiErrorCode::LifecycleLocked);
     }
     if error.is::<crate::tmux::InputTargetChanged>() {
         return refuse(
@@ -494,9 +495,9 @@ fn ambiguous_attach_target() -> axum::response::Response {
 #[error("Terminal attach admission is busy")]
 struct AttachTargetBusy;
 
-fn attach_target_busy() -> axum::response::Response {
+fn attach_busy(code: crate::daemon::ApiErrorCode) -> axum::response::Response {
     crate::server::api::api_error_with_code_header(
-        crate::daemon::ApiErrorCode::LifecycleLocked,
+        code,
         "The session is busy. Nothing was attached. Try again when the other operation finishes.",
     )
 }
@@ -1242,39 +1243,47 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(hook_base)]
-    async fn terminal_attach_refuses_while_publication_is_excluded() {
+    async fn terminal_attach_distinguishes_contention_before_and_after_selection() {
+        use crate::daemon::{
+            ApiErrorCode, TerminalAttachQuery, ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER,
+        };
         let _home = crate::session::test_support::isolate_app_dir();
-        let row = Instance::new("Attach while publishing", "/tmp");
+        let mut row = Instance::new("Attach while publishing", "/tmp");
+        row.source_profile = "test".into();
         let identifier = row.id.clone();
+        let query = || TerminalAttachQuery {
+            identifier: identifier.clone(),
+            profile: "test".into(),
+        };
         let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let _storage = crate::session::Storage::new("test", state.file_watch.clone()).unwrap();
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         let mut headers = axum::http::HeaderMap::new();
-        headers.insert(
-            crate::daemon::RUNTIME_EPOCH_HEADER,
-            state.runtime.epoch().parse().unwrap(),
-        );
+        headers.insert(RUNTIME_EPOCH_HEADER, state.runtime.epoch().parse().unwrap());
+        let admit = async |expected: ApiErrorCode| {
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                terminal_attach_target(
+                    State(state.clone()),
+                    Some(axum::Extension(
+                        crate::server::principal::Principal::LocalPeer { uid: 1000 },
+                    )),
+                    headers.clone(),
+                    axum::extract::Query(query()),
+                ),
+            )
+            .await
+            .expect("admission must not wait for an exclusion");
+            assert_eq!(response.headers()[ERROR_CODE_HEADER], expected.as_str());
+            assert!(state.profile_namespace.try_write().is_ok());
+        };
+
         let publication = state.publication.write().await;
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            terminal_attach_target(
-                State(state.clone()),
-                Some(axum::Extension(
-                    crate::server::principal::Principal::LocalPeer { uid: 1000 },
-                )),
-                headers,
-                axum::extract::Query(crate::daemon::TerminalAttachQuery {
-                    identifier,
-                    profile: String::new(),
-                }),
-            ),
-        )
-        .await
-        .expect("admission must return before the writer releases publication");
-        assert_eq!(
-            response.headers()[crate::daemon::ERROR_CODE_HEADER],
-            crate::daemon::ApiErrorCode::LifecycleLocked.as_str(),
-        );
-        assert!(state.profile_namespace.try_write().is_ok());
+        admit(ApiErrorCode::AttachSelectionBusy).await;
         drop(publication);
+
+        let _instance = state.instance_lock(&identifier).await.lock_owned().await;
+        admit(ApiErrorCode::LifecycleLocked).await;
     }
 
     #[tokio::test]
