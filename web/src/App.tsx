@@ -74,7 +74,7 @@ import { SCRATCH_GROUP_ID } from "./hooks/useRepoGroups";
 import { useSendFailures } from "./hooks/app/useSendFailures";
 import { useSidebarModel } from "./hooks/app/useSidebarModel";
 import { PluginUiProvider, usePluginPages, usePluginUiEntries } from "./lib/pluginUiContext";
-import { openPluginLink } from "./lib/pluginCommands";
+import { pluginLinkProps } from "./components/plugin/slotPayload";
 import { recordLinkLabel, sessionRecordLinks } from "./lib/pluginUi";
 import { buildPluginPageActions, pluginPagePath } from "./lib/pluginPages";
 import type { SidebarGroup } from "./lib/sidebarGroups";
@@ -2850,12 +2850,7 @@ function AppContent({
     }
     // The links the row menu lists for this Session, which a phone would otherwise reach only from its title.
     for (const link of sessionRecordLinks(pluginUiEntries, s.id)) {
-      items.push({
-        id: link.key,
-        label: recordLinkLabel(link),
-        icon: ExternalLink,
-        onClick: () => openPluginLink(link.url),
-      });
+      items.push({ id: link.key, label: recordLinkLabel(link), icon: ExternalLink, ...pluginLinkProps(link.url) });
     }
     if (sessionActionEligible("switchView", s) || (deviceSurface.canChoose && !s.structured_view_off)) {
       // A pane (terminal runtime) waits for the surfaces read before offering, so a pending read
