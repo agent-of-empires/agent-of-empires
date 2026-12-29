@@ -195,19 +195,25 @@ pub(crate) fn parse_memory_bytes(s: &str) -> Option<u64> {
 }
 
 /// The `.service` unit a process runs in, from `/proc/<pid>/cgroup` contents.
-/// Uses the cgroup v2 line; the deepest unit component wins, so a sub-cgroup
-/// of a service still resolves to that service.
+/// systemd places units in the cgroup v2 line, or in `name=systemd` on the
+/// legacy hierarchy. The deepest unit component wins, so a sub-cgroup of a
+/// service still resolves to that service.
 pub(crate) fn unit_from_cgroup(contents: &str) -> Option<String> {
-    let path = contents.lines().find_map(|l| l.strip_prefix("0::"))?;
-    let path = path.trim_end().trim_end_matches(" (deleted)");
-    let unit = path.split('/').rev().find(|c| {
-        [".service", ".scope", ".slice"]
-            .iter()
-            .any(|s| c.ends_with(s))
-    })?;
-    // systemd puts one `_` before a name that the kernel could take for its own file.
-    let name = unit.strip_prefix('_').unwrap_or(unit);
-    unit.ends_with(".service").then(|| name.to_string())
+    contents.lines().find_map(|line| {
+        let path = match line.strip_prefix("0::") {
+            Some(path) => path,
+            None => line.split_once(":name=systemd:")?.1,
+        };
+        let path = path.trim_end().trim_end_matches(" (deleted)");
+        let unit = path.split('/').rev().find(|c| {
+            [".service", ".scope", ".slice"]
+                .iter()
+                .any(|s| c.ends_with(s))
+        })?;
+        // systemd puts one `_` before a name that the kernel could take for its own file.
+        let name = unit.strip_prefix('_').unwrap_or(unit);
+        unit.ends_with(".service").then(|| name.to_string())
+    })
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1266,5 +1272,16 @@ esac
         );
         let scope = || Some("0::/user.slice/user-1000.slice/session-2.scope\n".to_string());
         assert_eq!(part_of(true, false, scope), None);
+        // A legacy boot, where the cgroup v2 line appears only once something mounts cgroup2.
+        let legacy = || {
+            Some(
+                "11:pids:/system.slice/aoe.service\n\
+                 2:cpu,cpuacct:/\n\
+                 1:name=systemd:/system.slice/aoe.service\n\
+                 0::/\n"
+                    .to_string(),
+            )
+        };
+        assert_eq!(part_of(true, false, legacy).as_deref(), Some("aoe.service"));
     }
 }
