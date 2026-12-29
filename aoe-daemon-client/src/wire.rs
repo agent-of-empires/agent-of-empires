@@ -1615,6 +1615,23 @@ pub struct TerminalTarget {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalAttachQuery {
+    pub identifier: String,
+    /// Empty selects the Daemon's default profile.
+    pub profile: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TerminalAttachTarget {
+    pub id: String,
+    pub profile: String,
+    pub lifecycle_generation: u64,
+    pub pane: crate::LegacyToolObservation,
+    pub pane_birth: crate::ProcessBirthIdentity,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct UpdateArchiveBody {
     pub archived: bool,
     /// False preserves tmux panes, not structured workers. Ignored on unarchive.
