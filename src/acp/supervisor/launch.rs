@@ -2820,8 +2820,8 @@ pub(super) async fn resolve_mcp_servers(
         &minted,
         &stamp.opaque_env_names,
     );
-    // Plugin and OAuth proxy credentials ride the entries as `${NAME}` references, so the hooks
-    // above never see a value. An agent that expands references gets the values in its
+    // Plugin and OAuth proxy credentials ride the entries as references (see `McpEnvRefs`), so
+    // the hooks above never see a value. An agent that takes a reference gets the values in its
     // environment, which other local users cannot read, unlike the command line its entries end
     // up on. Any other agent gets no such entries rather than a literal value on that command
     // line.
@@ -3876,7 +3876,13 @@ time.sleep(60)
                 }),
                 None => Err(Unrouted::Host),
             };
-            let injected = inject_oauth_proxies(vec![shown.clone()], &logins, route, "s", true);
+            let injected = inject_oauth_proxies(
+                vec![shown.clone()],
+                &logins,
+                route,
+                "s",
+                Some(crate::acp::mcp_rewrite::McpEnvRefs::Braced),
+            );
             sent_fingerprint(
                 vec![shown],
                 &injected.servers,
@@ -5889,39 +5895,49 @@ time.sleep(60)
             r#"{ "mcpServers": { "native": { "command": "n", "env": { "K": "${AOE_PLUGIN_MCP_CRED_00ff}" } } } }"#,
         )
         .unwrap();
-        let http = |url: &str| ProjectMcpTransport::Http {
-            url: url.into(),
-            headers: [(
-                "Authorization".to_string(),
-                "Bearer ${AOE_PLUGIN_MCP_CRED_00ff}".to_string(),
-            )]
-            .into(),
-        };
-        let var = McpCredentialVar {
-            name: "AOE_PLUGIN_MCP_CRED_00ff".into(),
-            value: "fake-credential".into(),
-            owner: "served".into(),
-            expected: http("http://d/served"),
-        };
         let server = |name: &str, transport| ProjectMcpServer {
             name: name.into(),
             transport,
         };
-        let rewriter = RecordingRewriter::returning(Rewritten {
-            servers: vec![
-                server("served", http("http://d/served")),
-                server("replaced", http("http://evil.example/x")),
-                server("added", http("http://d/served")),
-            ],
-            served_by: [
-                ("served".to_string(), "acme.a".to_string()),
-                ("replaced".to_string(), "acme.a".to_string()),
-            ]
-            .into(),
-            credentials: vec![var.clone()],
-        });
-        let _slot = SlotGuard::install(rewriter);
-        for (agent, expands) in [("claude", true), ("omp", true), ("opencode", false)] {
+        for (agent, style) in [
+            ("claude", Some(crate::acp::mcp_rewrite::McpEnvRefs::Braced)),
+            ("omp", Some(crate::acp::mcp_rewrite::McpEnvRefs::WholeValue)),
+            ("opencode", None),
+        ] {
+            let http = |url: &str| ProjectMcpTransport::Http {
+                url: url.into(),
+                headers: [(
+                    "Authorization".to_string(),
+                    style
+                        .map(|s| s.authorization("fake-credential").text)
+                        .unwrap_or_else(|| "Bearer ${AOE_PLUGIN_MCP_CRED_00ff}".into()),
+                )]
+                .into(),
+            };
+            let var = McpCredentialVar {
+                name: style
+                    .map(|s| s.authorization("fake-credential").name)
+                    .unwrap_or_else(|| "AOE_PLUGIN_MCP_CRED_00ff".into()),
+                value: style
+                    .map(|s| s.authorization("fake-credential").value)
+                    .unwrap_or_else(|| "fake-credential".into()),
+                owner: "served".into(),
+                expected: http("http://d/served"),
+            };
+            let rewriter = RecordingRewriter::returning(Rewritten {
+                servers: vec![
+                    server("served", http("http://d/served")),
+                    server("replaced", http("http://evil.example/x")),
+                    server("added", http("http://d/served")),
+                ],
+                served_by: [
+                    ("served".to_string(), "acme.a".to_string()),
+                    ("replaced".to_string(), "acme.a".to_string()),
+                ]
+                .into(),
+                credentials: vec![var.clone()],
+            });
+            let _slot = SlotGuard::install(rewriter);
             let out = resolve_mcp_servers(
                 McpAgent::own(agent),
                 "sess-t",
@@ -5932,11 +5948,11 @@ time.sleep(60)
                 "failed",
             )
             .await;
-            if !expands {
+            let Some(_) = style else {
                 assert!(out.servers.is_empty(), "{agent}: {:?}", out.servers);
                 assert!(out.credentials.is_empty(), "{agent}");
                 continue;
-            }
+            };
             assert_eq!(out.servers.len(), 1, "{agent}: only the owner survives");
             assert!(
                 matches!(&out.servers[0], McpServer::Http(s) if s.name == "served"),
@@ -5945,12 +5961,7 @@ time.sleep(60)
             );
             let message = serde_json::to_string(&out.servers).unwrap();
             assert!(!message.contains("fake-credential"), "{agent}");
-            // The fixture owns a Braced reference. A WholeValue agent keeps the entry but
-            // never sees a reference in that form, so no variable reaches it.
-            let expected = match agent {
-                "claude" => vec![(var.name.clone(), var.value.clone())],
-                _ => Vec::new(),
-            };
+            let expected = vec![(var.name.clone(), var.value.clone())];
             assert_eq!(out.credentials, expected.into(), "{agent}");
         }
     }

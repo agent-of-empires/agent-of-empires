@@ -120,9 +120,10 @@ pub fn drop_daemon_servers(
         .collect()
 }
 
-/// What happens to the `${NAME}` credential references aoe minted. A reference belongs to the
-/// one entry aoe minted it for, with its transport unchanged; it is never honoured anywhere
-/// else, and an entry that mentions the credential namespace without owning it is dropped.
+/// What happens to the credential references aoe minted (see `McpEnvRefs`). A reference
+/// belongs to the one entry aoe minted it for, with its transport unchanged; it is never
+/// honoured anywhere else, and an entry that mentions the credential namespace without owning
+/// it is dropped.
 #[derive(Clone, Copy)]
 pub enum PluginCredentials<'a> {
     /// The agent expands references from its own environment: an owner's references pass
