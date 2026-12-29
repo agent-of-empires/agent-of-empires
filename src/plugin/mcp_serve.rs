@@ -1132,7 +1132,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let secret = McpSessionSecret::load_or_generate(&dir.path().join("secret")).unwrap();
         let docs = ServedServer::new("acme.a", "docs".into(), false);
-        let out = plugin_entries(&secret, PluginRoute::Socket, "sess-1", &[docs]);
+        let out = plugin_entries(
+            &secret,
+            McpEnvRefs::Braced,
+            PluginRoute::Socket,
+            "sess-1",
+            &[docs],
+        );
         let value = secret.plugin_server_credential_for("acme.a", "docs", "sess-1");
         let var = credential_var_name(&value);
         let transport = ProjectMcpTransport::Stdio {
@@ -1258,6 +1264,53 @@ mod tests {
 
     /// `omp acp` replaces a value that is exactly an environment variable name with its value,
     /// so its entries carry the bare name and the variable carries the header's value.
+    #[test]
+    fn whole_value_references_keep_the_credential_out_of_the_entry() {
+        use crate::session::mcp::plugin_socket::{SESSION_ENV, TOKEN_ENV};
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret = McpSessionSecret::load_or_generate(&dir.path().join("secret")).unwrap();
+        let value = secret.plugin_server_credential_for("acme.a", "docs", "sess-1");
+        let web = plugin_entries(
+            &secret,
+            McpEnvRefs::WholeValue,
+            PluginRoute::Http("http://127.0.0.1:4321"),
+            "sess-1",
+            &[served("acme.a", "docs")],
+        )
+        .remove(0);
+        let ProjectMcpTransport::Http { headers, .. } = &web.server.transport else {
+            panic!("http entry");
+        };
+        let auth = &headers["Authorization"];
+        assert_eq!(auth, &web.credential.name, "{headers:?}");
+        assert_eq!(web.credential.value, format!("Bearer {value}"));
+        assert!(web.credential.owns(&web.server.name, &web.server.transport));
+
+        let sock = plugin_entries(
+            &secret,
+            McpEnvRefs::WholeValue,
+            PluginRoute::Socket,
+            "sess-1",
+            &[served("acme.a", "docs")],
+        )
+        .remove(0);
+        let ProjectMcpTransport::Stdio { env, .. } = &sock.server.transport else {
+            panic!("forwarder entry");
+        };
+        assert_eq!(env[TOKEN_ENV], sock.credential.name);
+        assert_eq!(env[SESSION_ENV], "sess-1");
+        assert_eq!(
+            sock.credential.value, value,
+            "the forwarder gets the bare token"
+        );
+        assert_ne!(
+            sock.credential.name, web.credential.name,
+            "one variable cannot hold both the bare token and the bearer"
+        );
+        assert!(!format!("{:?}", (web.server, sock.server)).contains(&value));
+    }
+
     #[test]
     fn credential_var_names_are_valid_unique_stable_and_unguessable() {
         use sha2::{Digest, Sha256};

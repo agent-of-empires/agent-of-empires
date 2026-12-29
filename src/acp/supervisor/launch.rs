@@ -5026,6 +5026,24 @@ time.sleep(60)
         );
         assert_eq!(out.credentials, vec![(var.clone(), scoped.clone())].into());
 
+        let out = resolve("omp").await;
+        let message = serde_json::to_string(&out.servers).unwrap();
+        assert!(message.contains("http://127.0.0.1:4321/mcp\""), "{message}");
+        let minted = crate::acp::mcp_rewrite::McpEnvRefs::WholeValue.authorization(&scoped);
+        assert!(
+            message.contains(&format!("\"value\":\"{}\"", minted.text)),
+            "{message}"
+        );
+        assert!(
+            !message.contains(&format!("${{{}}}", minted.name)),
+            "a whole-value entry carries the bare name: {message}"
+        );
+        assert!(
+            !message.contains(&scoped),
+            "the value never rides the entry"
+        );
+        assert_eq!(out.credentials, vec![(minted.name, minted.value)].into());
+
         let out = resolve("opencode").await;
         let message = serde_json::to_string(&out.servers).unwrap();
         assert!(!message.contains("/mcp\""), "{message}");
@@ -5036,11 +5054,22 @@ time.sleep(60)
             r#"{ "mcpServers": { "aoe": { "command": "mine" } } }"#,
         )
         .unwrap();
-        let out = resolve("claude").await;
-        let message = serde_json::to_string(&out.servers).unwrap();
-        assert!(message.contains("\"command\":\"mine\""), "{message}");
-        assert!(!message.contains("http://127.0.0.1:4321/mcp"), "{message}");
-        assert!(out.credentials.is_empty(), "a user's own aoe entry wins");
+        for agent in ["claude", "omp"] {
+            let out = resolve(agent).await;
+            let message = serde_json::to_string(&out.servers).unwrap();
+            assert!(
+                message.contains("\"command\":\"mine\""),
+                "{agent}: {message}"
+            );
+            assert!(
+                !message.contains("http://127.0.0.1:4321/mcp"),
+                "{agent}: {message}"
+            );
+            assert!(
+                out.credentials.is_empty(),
+                "{agent}: a user's own aoe entry wins"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5244,6 +5273,9 @@ time.sleep(60)
             };
             let message = serde_json::to_string(&out.servers).unwrap();
             if expands {
+                let style = crate::acp::agent_profiles::resolve(agent)
+                    .mcp_env_refs
+                    .unwrap();
                 let want: Vec<(String, String)> = {
                     let mut pairs: Vec<_> = credentials
                         .iter()

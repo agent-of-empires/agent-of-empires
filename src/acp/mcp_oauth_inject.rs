@@ -544,7 +544,13 @@ mod tests {
                 route,
                 secret: &fixture.secret,
             });
-            inject_oauth_proxies(vec![entry()], &logins, route, SESSION, true)
+            inject_oauth_proxies(
+                vec![entry()],
+                &logins,
+                route,
+                SESSION,
+                Some(McpEnvRefs::Braced),
+            )
         };
 
         let out = inject(PluginRoute::Http(BASE));
@@ -730,7 +736,13 @@ mod tests {
 
         for config in [&main, &worktree] {
             let logins = fixture.logins(config);
-            let out = inject_oauth_proxies(vec![entry()], &logins, fixture.route(), SESSION, true);
+            let out = inject_oauth_proxies(
+                vec![entry()],
+                &logins,
+                fixture.route(),
+                SESSION,
+                Some(McpEnvRefs::Braced),
+            );
             assert!(
                 proxied_id(&out.servers[0]).is_some(),
                 "{}",
@@ -738,11 +750,23 @@ mod tests {
             );
         }
         let logins = fixture.logins(&other);
-        let out = inject_oauth_proxies(vec![entry()], &logins, fixture.route(), SESSION, true);
+        let out = inject_oauth_proxies(
+            vec![entry()],
+            &logins,
+            fixture.route(),
+            SESSION,
+            Some(McpEnvRefs::Braced),
+        );
         assert_eq!(proxied_id(&out.servers[0]), None, "another project");
         let global = resolved(McpProvenance::Global, http("docs", URL, &[]));
         let logins = fixture.logins(&main);
-        let out = inject_oauth_proxies(vec![global], &logins, fixture.route(), SESSION, true);
+        let out = inject_oauth_proxies(
+            vec![global],
+            &logins,
+            fixture.route(),
+            SESSION,
+            Some(McpEnvRefs::Braced),
+        );
         assert_eq!(proxied_id(&out.servers[0]), None, "the global entry");
     }
 
