@@ -2338,8 +2338,9 @@ export interface SwitchAgentResponse {
  *  server's reason; if the old agent cannot be restored the session stays
  *  on `target`. Once the target starts, switching back starts a fresh
  *  conversation; after a failed restore, or a Daemon exit during the launch,
- *  it restores the saved one. `reason` is recorded on the event
- *  and shown in the transcript divider: "rate_limited" for the
+ *  it restores the saved one, but only until the new agent reports a session
+ *  id (the Daemon normally starts it at boot). `reason` is recorded on the
+ *  event and shown in the transcript divider: "rate_limited" for the
  *  recovery flow, "manual" for an explicit user switch. See #1282. */
 export async function switchAcpAgent(
   sessionId: string,

@@ -81,7 +81,7 @@ Prime 0.10.0 does not advertise ACP `session/load`: reattachment preserves a liv
 
 ### Switching agent
 
-`aoe acp switch-agent <session> <target>`, or **Switch agent** in the web session menu, moves a session to another agent and keeps the transcript ([how](structured-view/troubleshooting.md#switching-agents-manually)). The target is saved before it launches, and a failed launch puts the old agent back. Once the target starts, switching back starts a fresh conversation. If the old agent could not be put back, or the Daemon stopped during the launch, switching back restores its saved conversation.
+`aoe acp switch-agent <session> <target>`, or **Switch agent** in the web session menu, moves a session to another agent and keeps the transcript ([how](structured-view/troubleshooting.md#switching-agents-manually)). The target is saved before it launches, and a failed launch puts the old agent back. Once the target starts, switching back starts a fresh conversation. If the old agent could not be put back, or the Daemon stopped during the launch, switching back restores its saved conversation, but only until the new agent reports a session id. The Daemon normally starts the new agent at boot.
 
 ### Switching provider
 

@@ -220,7 +220,9 @@ pub enum AcpCommands {
     /// launch puts the old agent back. Once the target starts, switching
     /// back starts a fresh conversation. If the old agent could not be
     /// put back, or the Daemon stopped during the launch, switching back
-    /// restores its saved conversation.
+    /// restores its saved conversation, but only until the new agent
+    /// reports a session id. The Daemon normally starts the new agent at
+    /// boot.
     SwitchAgent {
         /// Acp session id.
         session: String,

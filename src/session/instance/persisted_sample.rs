@@ -313,6 +313,7 @@ pub(crate) fn instance() -> Value {
             "agent_name": "claude",
             "acp_session_id": "acp",
             "import_pending": true,
+            "fork_pending": "parent",
             "acp_effort": "high",
             "acp_mode_id": "plan",
             "acp_model_config": {"k": "v"},

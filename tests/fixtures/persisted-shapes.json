@@ -541,6 +541,7 @@
         "agent": "string",
         "agent_model": "string",
         "agent_name": "string",
+        "fork_pending": "string",
         "import_pending": "boolean",
         "terminal_rebind_pending": "boolean"
       },

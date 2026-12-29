@@ -693,6 +693,8 @@ pub struct AgentSwitchUndo {
     pub agent_name: Option<String>,
     pub acp_session_id: Option<String>,
     pub import_pending: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_pending: Option<String>,
     pub acp_effort: Option<String>,
     pub acp_mode_id: Option<String>,
     #[serde(default)]
@@ -709,6 +711,7 @@ impl AgentSwitchUndo {
             agent_name: row.agent_name.clone(),
             acp_session_id: row.acp_session_id.clone(),
             import_pending: row.import_pending,
+            fork_pending: row.fork_pending.clone(),
             acp_effort: row.acp_effort.clone(),
             acp_mode_id: row.acp_mode_id.clone(),
             acp_model_config: row.acp_model_config.clone(),
@@ -721,6 +724,7 @@ impl AgentSwitchUndo {
         row.agent_name = self.agent_name.clone();
         row.acp_session_id = self.acp_session_id.clone();
         row.import_pending = self.import_pending;
+        row.fork_pending = self.fork_pending.clone();
         row.acp_effort = self.acp_effort.clone();
         row.acp_mode_id = self.acp_mode_id.clone();
         row.acp_model_config = self.acp_model_config.clone();

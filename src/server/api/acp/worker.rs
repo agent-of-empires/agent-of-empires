@@ -1361,6 +1361,7 @@ async fn persist_agent_switch(
                 instance.agent_name = Some(target.clone());
                 instance.acp_session_id = None;
                 instance.import_pending = None;
+                instance.fork_pending = None;
                 instance.acp_effort = None;
                 instance.acp_model_config.clear();
                 instance.agent_model = model.clone();
@@ -1371,7 +1372,8 @@ async fn persist_agent_switch(
                 instance.terminal_rebind_pending = true;
             }
             // A blank row has nothing to resume, so it must not replace a saved link.
-            instance.agent_switch_undo = if previous.acp_session_id.is_some() {
+            let resumable = previous.acp_session_id.is_some() || previous.fork_pending.is_some();
+            instance.agent_switch_undo = if resumable {
                 Some(Box::new(previous.clone()))
             } else {
                 older.clone()
@@ -4130,6 +4132,36 @@ mod tests {
                 ("profile rename", refused)
             ]
         );
+    }
+
+    /// A Daemon death mid-launch must not fork the old agent's session on the target.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pending_fork_stays_off_the_switch_target() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, entered, release) = held_launcher();
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let mut rows = state.instances.read().await.clone();
+        rows[0].acp_session_id = None;
+        rows[0].fork_pending = Some("parent".into());
+        state.instances.write().await.clone_from(&rows);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let stored =
+            || crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+
+        let switch = tokio::spawn(switch_to_codex(state.clone(), id));
+        within("target launch starts", entered.notified()).await;
+        let row = stored();
+        assert_eq!(row.fork_pending, None);
+        let link = row.agent_switch_undo.as_ref().expect("saved link");
+        assert_eq!(link.fork_pending.as_deref(), Some("parent"));
+        let boot = super::super::spawn_request_for(&row, "codex".into(), None);
+        assert_eq!(boot.fork_from, None);
+        release.notify_one();
+        within("switch returns", switch).await.unwrap();
+
+        assert_eq!(stored().fork_pending.as_deref(), Some("parent"));
     }
 
     /// A stop advances the lifecycle generation, which must not block the restore.
