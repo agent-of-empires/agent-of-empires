@@ -27,6 +27,7 @@ beforeEach(() => {
   vi.spyOn(api, "listSessionDir").mockImplementation(async (_id, path) =>
     path === ""
       ? listing([
+          { name: "docs", kind: "dir" },
           { name: "src", kind: "dir" },
           { name: ".env", kind: "file" },
         ])
@@ -188,6 +189,19 @@ describe("FilesPane", () => {
     await screen.findByRole("button", { name: "main.rs" });
     fireEvent.change(filter, { target: { value: "old" } });
     expect(screen.getByText("No matching files")).toBeTruthy();
+  });
+
+  it("drops an index match that a folder listed while the index was still loading no longer has", async () => {
+    indexed = ["src/old.rs"];
+    let release!: () => void;
+    vi.mocked(globalThis.fetch).mockImplementation(() => new Promise((r) => (release = () => r(indexResponse()))));
+    render(<FilesPane sessionId="s21" onOpenFile={vi.fn()} />);
+    // The agent deleted it after the index was asked for: `src` lists without it before the old index lands.
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    await screen.findByRole("button", { name: "main.rs" });
+    await act(async () => release());
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "old" } });
+    expect(await screen.findByText("No matching files")).toBeTruthy();
   });
 
   it("never changes a file found only through the project index", async () => {

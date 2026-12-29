@@ -28,7 +28,7 @@ export function useFilesIndex(sessionId: string): {
   files: string[];
   /** The Daemon listed only the first files. */
   truncated: boolean;
-  /** When the last list arrived. */
+  /** When the request for the last list started, comparable with a folder listing's own request start. */
   at: number;
   loading: boolean;
   /** The last fetch failed, as opposed to an empty list. */
@@ -52,6 +52,7 @@ export function useFilesIndex(sessionId: string): {
   }
   useEffect(() => {
     let cancelled = false;
+    const started = Date.now();
     fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/files`)
       .then((r) => {
         if (!r.ok) throw new Error(`files list failed: ${r.status}`);
@@ -61,7 +62,7 @@ export function useFilesIndex(sessionId: string): {
         if (cancelled) return;
         setFiles(data.files ?? []);
         setTruncated(!!data.truncated);
-        setAt(Date.now());
+        setAt(started);
         setError(false);
       })
       .catch(() => {
