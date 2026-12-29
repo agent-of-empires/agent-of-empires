@@ -3678,6 +3678,12 @@ impl Instance {
             supports_resume,
             "agent does not support exact native resume"
         );
+        // The Structured view worker resumes without the declaration's launch.
+        let terminal_launch = !self.is_structured() || self.terminal_handoff.is_some();
+        anyhow::ensure!(
+            !terminal_launch || self.declaration_resumes(),
+            "The plugin that launches this agent doesn't support resuming in Terminal view, so nothing was linked. To start fresh, run `aoe session set-session-id <session> \"\"`."
+        );
         let mut transcript_path = None;
         if matches!(
             capture_backend,
@@ -4546,6 +4552,48 @@ preassign = true
                 "{pin:?} {}",
                 reported.filesystem
             );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn set_session_id_requires_a_takeover_that_can_resume_on_restart() {
+        use super::super::test_helpers::{
+            reserved_claude_instance, write_reserved_claude_transcript,
+        };
+        use crate::plugin::agent_integration::tests::take_over_claude_with_its_store;
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let root = home.path().canonicalize().unwrap();
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            &root,
+            "claude",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let original = reserved_claude_instance(&root, sid);
+        write_reserved_claude_transcript(&original, sid);
+        let store = root.join("claude-store");
+        let resume = "[agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--resume\"\n\
+                      [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+                      host = \"pane_scoped\"\nsandbox = \"unsupported\"\n";
+        for (launch, resumes) in [(resume, true), ("", false)] {
+            let _plugin = take_over_claude_with_its_store(launch);
+            // An explicit store resolves anew. Otherwise the row retains its previous execution.
+            for target in [Some(store.as_path()), None] {
+                let mut row = original.clone();
+                let result = row.asserted_resume_binding(sid, target);
+                if let Ok(binding) = &result {
+                    row.resume_binding = Some(binding.clone());
+                    row.resume_intent = ResumeIntent::Use(sid.into());
+                    row.preflight_resume_launch().unwrap();
+                    let prepared = row
+                        .prepare_launch_command(row.conversation_state())
+                        .unwrap();
+                    assert!(prepared.is_existing);
+                }
+                assert_eq!(result.is_ok(), resumes, "{launch:?} {target:?}: {result:?}");
+            }
         }
     }
 
