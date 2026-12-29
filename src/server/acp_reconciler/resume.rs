@@ -775,12 +775,19 @@ pub(crate) async fn trigger_resume_observing(
     };
     // As in `admit`.
     let admission = service.instance_lock(id).await.lock_owned().await;
-    let has_stored_id = service
-        .instances
-        .read()
-        .await
-        .iter()
-        .any(|i| i.id == id && i.acp_session_id.is_some());
+    let (has_stored_id, held) = {
+        let instances = service.instances.read().await;
+        let row = instances.iter().find(|row| row.id == id);
+        (
+            row.is_some_and(|row| row.acp_session_id.is_some()),
+            row.is_some_and(|row| !row.launch_is_finalized()),
+        )
+    };
+    // A terminal in its hook gives the lock up and keeps its reservation: the caller's wait
+    // for a worker then answers "not ready", not "no such session".
+    if held {
+        return Ok(ResumeTrigger::AlreadyResuming);
+    }
     let reservation = match service
         .acp_supervisor
         .begin_resume_observing(
@@ -1282,6 +1289,17 @@ mod tests {
     async fn prompt_wake_defers_while_the_open_turn_is_unknown() {
         let id = "sess-wake-unknown";
         let (_home, state, _project) = test_state(id);
+        let status = state.instances.read().await[0].status;
+        state.instances.write().await[0].status = crate::session::Status::Creating;
+        let held = trigger_resume_background(
+            &state.session_service,
+            id,
+            crate::process::worker_registry::ResumeAuthority::Explicit,
+            LaunchOrigin::Interactive,
+        )
+        .await;
+        assert!(matches!(held, Ok(ResumeTrigger::AlreadyResuming)));
+        state.instances.write().await[0].status = status;
         let chunk = crate::acp::Event::AgentMessageChunk {
             text: "woken".into(),
             message_id: None,
