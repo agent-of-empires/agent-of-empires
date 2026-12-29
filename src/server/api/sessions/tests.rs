@@ -13667,6 +13667,55 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
     Ok(())
 }
 
+/// With a left container set aside next to the session's, Recreate container refuses before it
+/// reserves the launch, so nothing of a running session is stopped or removed.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn recreate_next_to_a_set_aside_container_stops_nothing() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|config| {
+        config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+    })?;
+    let root = tempfile::tempdir()?;
+    let (_path, containers) =
+        crate::session::test_support::container_files_runtime(root.path(), ":");
+    for structured in [false, true] {
+        let mut row = Instance::new("two", root.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.tool = "codex".into();
+        row.status = Status::Running;
+        if structured {
+            row.view = crate::session::View::Structured;
+            row.agent_name = Some("codex".into());
+        }
+        let name = crate::containers::DockerContainer::from_session_id(&row.id).name;
+        let aside = format!("old-{name}");
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "i", "container_name": name,
+        }))?);
+        let (left, _) = crate::session::test_support::fake_sandbox_pin(root.path(), &aside, 0, "");
+        row.left_sandbox_pins = vec![left];
+        std::fs::write(containers.join(&name), "true")?;
+        std::fs::write(containers.join(&aside), "false")?;
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let response = recreate_container(State(state), Path(row.id.clone())).await;
+        let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains("two sandbox containers"),
+            "{structured}: {body}"
+        );
+        let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert_eq!(stored.lifecycle_generation, row.lifecycle_generation);
+        assert!(containers.join(&name).exists() && containers.join(&aside).exists());
+    }
+    Ok(())
+}
+
 /// A switch that fails before the new agent runs leaves the session on its agent and keeps its
 /// container, in both views, and tells the user so without the runtime's own output.
 #[cfg(unix)]

@@ -1981,13 +1981,32 @@ mod tests {
         // whether a start left it on the address the session is back on).
         // `own`: built for the tool the session switches to, after a switch away from it failed.
         let rows = [
-            ("docker", switch(Some("fish")), "own", Some("")),
-            ("container", switch(Some("fish")), "own", Some("")),
-            ("docker", switch(Some("fish")), "another-tool", Some("old-")),
-            ("docker", switch(None), "", Some("moved-")),
-            ("docker", OldContainer::Discard, "another-tool", None),
-            ("container", switch(Some("fish")), "another-tool", Some("")),
-            ("container", OldContainer::Discard, "another-tool", None),
+            ("docker", switch(Some("fish")), "own", Some(""), false),
+            ("container", switch(Some("fish")), "own", Some(""), false),
+            (
+                "docker",
+                switch(Some("fish")),
+                "another-tool",
+                Some("old-"),
+                false,
+            ),
+            ("docker", switch(None), "", Some("moved-"), false),
+            ("docker", switch(None), "", Some("moved-"), true),
+            ("docker", OldContainer::Discard, "another-tool", None, false),
+            (
+                "container",
+                switch(Some("fish")),
+                "another-tool",
+                Some(""),
+                false,
+            ),
+            (
+                "container",
+                OldContainer::Discard,
+                "another-tool",
+                None,
+                false,
+            ),
         ];
         for row in rows {
             let case = format!("{row:?}");
