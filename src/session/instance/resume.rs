@@ -2843,6 +2843,7 @@ command = "prime-agent"
                 .unwrap()
                 .unwrap();
             let prior = row.conversation_state();
+            let older = crate::session::test_support::sandbox_launch_record(root.path(), "older");
             let mut launched = prior.clone();
             launched.session_id = Some("recovered-id".into());
             let declaration = crate::session::LaunchDeclaration {
@@ -2856,6 +2857,7 @@ command = "prime-agent"
                         stored.adopt_conversation_state(launched.clone());
                     }
                     stored.unproven_native_birth_generation = Some(generation);
+                    stored.sandbox_launch = Some(older.clone());
                     stored.native_birth_checkpoint = matching_receipt.map(|_| {
                         Box::new(NativeBirthCheckpoint {
                             generation,
@@ -2901,6 +2903,7 @@ command = "prime-agent"
                 }
             );
             assert_eq!(stored.launch_declaration, matches.then_some(declaration));
+            assert_eq!(stored.sandbox_launch, (!matches).then_some(older));
             let current = row.capture_revival_target().unwrap().unwrap();
             assert_eq!(current.pane.identity, receipt.identity);
         }

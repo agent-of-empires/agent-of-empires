@@ -709,6 +709,8 @@ impl Instance {
             self.maybe_start_poller_since_in(CaptureStorage::Scoped(storage))?;
         }
         if self.lifecycle_reservation_is_owned(LifecycleOperation::Launch, key.generation) {
+            // The row still names the launch before this one.
+            self.sandbox_launch = None;
             self.commit_lifecycle_launch(storage, key.generation, false, None)?;
         }
         Ok(())
@@ -1209,6 +1211,8 @@ impl Instance {
         }
         self.capture_started_at = checkpoint.capture_started_at;
         self.launch_executable = checkpoint.launch_executable;
+        // The row still names the launch before this one.
+        self.sandbox_launch = None;
         self.record_launch_declaration(checkpoint.launch_declaration);
         if !checkpoint.launched.matches(self) {
             self.adopt_conversation_state(checkpoint.launched);
