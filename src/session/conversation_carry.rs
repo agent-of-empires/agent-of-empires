@@ -1438,11 +1438,61 @@ fn fork_store(instance: &Instance) -> Option<(&'static AgentDef<'static>, PathBu
     Some((agent, store))
 }
 
+const FORK_SOURCE_UNCHECKED: &str = "This fork wasn't created, because AoE couldn't check the source session's sandbox. The Daemon's log says why.";
+const FORK_SOURCE_RESETTING: &str = "This fork wasn't created, because the source session's conversation is waiting to be reset. Start the source session once, then fork it again.";
+
+fn ensure_fork_source_moved(source: &Instance) -> Result<(), &'static str> {
+    const NOT_MOVED: &str = "This fork wasn't created, because the source session's sandbox hasn't moved to its own folder yet. Stop the other sandboxed sessions of this agent, stop the Daemon (`aoe serve --stop`, or systemd or launchd if they run it), run `aoe migrate`, start the Daemon again, then fork again.";
+    let ready = crate::migrations::v033_isolate_sandbox_content::instance_ready(source)
+        .map_err(|error| {
+            tracing::warn!(target: "session.store", session = %source.id, error = %format_args!("{error:#}"), "could not check the fork source's store");
+            FORK_SOURCE_UNCHECKED
+        })?;
+    if ready {
+        Ok(())
+    } else {
+        Err(NOT_MOVED)
+    }
+}
+
+/// Why the sandboxed `source` can't get a sandboxed Terminal view fork that runs `tool` in
+/// `path`, or in a `new_folder` such as a worktree, in the user's words.
+pub fn terminal_fork_source_refusal(
+    source: &Instance,
+    tool: &str,
+    path: &Path,
+    new_folder: bool,
+) -> Result<(), &'static str> {
+    if source.tool != tool {
+        return Err("This fork wasn't created, because a fork of a sandboxed session runs that session's agent, and another one was picked. Pick the source session's agent and fork again.");
+    }
+    ensure_fork_source_moved(source)?;
+    let execution =
+        crate::session::fork::named_conversation_execution(source).ok_or(FORK_SOURCE_UNCHECKED)?;
+    if crate::migrations::v033_isolate_sandbox_content::terminal_reset_pending(
+        source,
+        &execution.agent,
+    ) {
+        return Err(FORK_SOURCE_RESETTING);
+    }
+    if execution.filesystem != "host" || execution.stores.len() != 1 {
+        return Err("This fork wasn't created, because the source session's conversation isn't stored on this machine, so AoE can't copy it. Start a new session instead.");
+    }
+    if new_folder {
+        return Err("This fork wasn't created, because the conversation belongs to the source session's folder, so this fork can't use a worktree or a scratch folder. Turn that off and fork again.");
+    }
+    match (
+        std::fs::canonicalize(path),
+        std::fs::canonicalize(&source.project_path),
+    ) {
+        (Ok(fork), Ok(parent)) if fork == parent => Ok(()),
+        _ => Err("This fork wasn't created, because the conversation belongs to the source session's folder, and this fork would start in another one. Fork it in the source session's folder."),
+    }
+}
+
 /// The store a structured fork of the sandboxed `source` copies from, or why it can't be forked,
 /// in the user's words.
 pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
-    const NOT_MOVED: &str = "This fork wasn't created, because the source session's sandbox hasn't moved to its own folder yet. Stop the other sandboxed sessions of this agent, stop the Daemon (`aoe serve --stop`, or systemd or launchd if they run it), run `aoe migrate`, start the Daemon again, then fork again.";
-    const UNCHECKED: &str = "This fork wasn't created, because AoE couldn't check the source session's sandbox. The Daemon's log says why.";
     let profile = source.effective_profile();
     let agent_name = source.agent_name.as_deref();
     let path = source.repo_config_path();
@@ -1454,18 +1504,11 @@ pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
     {
         return Err(reason);
     }
-    let ready = crate::migrations::v033_isolate_sandbox_content::instance_ready(source)
-        .map_err(|error| {
-            tracing::warn!(target: "session.store", session = %source.id, error = %format_args!("{error:#}"), "could not check the fork source's store");
-            UNCHECKED
-        })?;
-    if !ready {
-        return Err(NOT_MOVED);
-    }
-    let (agent, store) = fork_store(source).ok_or(UNCHECKED)?;
+    ensure_fork_source_moved(source)?;
+    let (agent, store) = fork_store(source).ok_or(FORK_SOURCE_UNCHECKED)?;
     if crate::migrations::v033_isolate_sandbox_content::structured_reset_pending(source, agent.name)
     {
-        return Err("This fork wasn't created, because the source session's conversation is waiting to be reset. Start the source session once, then fork it again.");
+        return Err(FORK_SOURCE_RESETTING);
     }
     Ok(store)
 }

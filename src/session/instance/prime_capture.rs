@@ -529,7 +529,7 @@ impl Instance {
         let kind = match &execution.capture {
             Some(CaptureContext::Prime { plan, .. }) => ForkStore::Prime(plan),
             _ => match crate::session::capture::store::transcript_layout(&execution.binding.agent)
-                .filter(|_| self.is_sandboxed())
+                .filter(|_| self.is_sandboxed() && execution.binding.filesystem == "host")
             {
                 Some(layout) => ForkStore::Transcripts(layout),
                 None => return Ok(None),

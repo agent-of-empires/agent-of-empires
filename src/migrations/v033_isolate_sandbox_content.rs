@@ -211,6 +211,13 @@ pub(crate) fn structured_reset_pending(instance: &crate::session::Instance, agen
     })
 }
 
+pub(crate) fn terminal_reset_pending(instance: &crate::session::Instance, agent: &str) -> bool {
+    instance
+        .sandbox_content_resets
+        .iter()
+        .any(|reset| reset.tool == instance.tool && reset.agent == agent && reset.terminal.pending)
+}
+
 pub(crate) struct AcpLaunchContext {
     pub(crate) profile: String,
     pub(crate) stored_session_id: Option<String>,
@@ -317,11 +324,7 @@ pub(crate) fn prepare_terminal_launch_context(
     instance: &mut crate::session::Instance,
     agent: &str,
 ) -> Result<Option<(String, Vec<String>)>> {
-    if !instance.is_sandboxed()
-        || !instance.sandbox_content_resets.iter().any(|reset| {
-            reset.tool == instance.tool && reset.agent == agent && reset.terminal.pending
-        })
-    {
+    if !instance.is_sandboxed() || !terminal_reset_pending(instance, agent) {
         return Ok(None);
     }
     let generation = instance.lifecycle_generation;

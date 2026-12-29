@@ -209,6 +209,7 @@ fn a_sandboxed_terminal_session_forks_sandboxed_unless_turned_off() {
     let (_runtime, _) = crate::session::test_support::probing_container_runtime(dir.path());
     crate::session::config::update_config(|c| {
         c.sandbox.enabled_by_default = false;
+        c.worktree.enabled = true;
         c.sandbox.environment = vec!["OWN=1".into()];
     })
     .unwrap();
@@ -235,6 +236,7 @@ fn a_sandboxed_terminal_session_forks_sandboxed_unless_turned_off() {
         kept["sandbox"] == true && kept["sandbox_image"].is_null(),
         "{kept}"
     );
+    assert_eq!(kept["worktree_enabled"], false, "{kept}");
     for field in ["extra_env", "hook_env"] {
         assert!(kept[field].as_array().is_none_or(Vec::is_empty), "{kept}");
     }

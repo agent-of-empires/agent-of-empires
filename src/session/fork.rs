@@ -458,6 +458,23 @@ fn names_conversation_file(def: &AgentDef<'_>) -> bool {
         .is_some()
 }
 
+/// What `source` records for the conversation it would fork, when its agent names that
+/// conversation's file, so it can be copied into a sandboxed fork.
+pub fn named_conversation_execution(
+    source: &crate::session::Instance,
+) -> Option<&crate::session::ExecutionBinding> {
+    let execution = source
+        .fork_parent_ref()
+        .ok()
+        .flatten()?
+        .binding()?
+        .execution
+        .as_ref()?;
+    native_definition(&execution.agent)
+        .is_some_and(names_conversation_file)
+        .then_some(execution)
+}
+
 /// Whether a child of `source` can fork a conversation `agent` recorded, judged on the
 /// definition the launch picks: the declaration that answers for `source`, unless its
 /// conversation keeps the bundled agent's route, else the native definition of `agent`.
