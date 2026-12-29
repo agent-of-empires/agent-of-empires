@@ -492,14 +492,30 @@ pub fn aoe_entry(
 /// Prefix of the environment variables that carry minted plugin credentials.
 pub(crate) const CREDENTIAL_VAR_PREFIX: &str = "AOE_PLUGIN_MCP_CRED_";
 
+/// Prefix for an agent that takes the whole value as the reference. `AUTH` makes omp treat the
+/// variable as an inherited credential when it decides which stdio servers it may share
+/// between sessions, so a process started by one session never serves another.
+pub(crate) const WHOLE_VALUE_VAR_PREFIX: &str = "AOE_PLUGIN_MCP_CRED_AUTH_";
+
 /// The variable holding one minted credential. Derived from the credential, a 256-bit
 /// secret, so the name cannot be computed from public data such as plugin and server names;
 /// it is unique per (plugin, server, session) and the same on every launch.
 pub(crate) fn credential_var_name(credential: &str) -> String {
+    var_name(CREDENTIAL_VAR_PREFIX, credential)
+}
+
+/// The variable holding one minted credential for an agent that takes a whole value as the
+/// reference. Derived from the variable's value, so the HTTP header and the bare socket token
+/// of one credential get different names.
+pub(crate) fn whole_value_var_name(value: &str) -> String {
+    var_name(WHOLE_VALUE_VAR_PREFIX, value)
+}
+
+fn var_name(prefix: &str, credential: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(credential.as_bytes());
     let tag: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{CREDENTIAL_VAR_PREFIX}{tag}")
+    format!("{prefix}{tag}")
 }
 
 /// A key several plugins produce goes to a prefixed entry over an unprefixed one, so no

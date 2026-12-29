@@ -114,7 +114,7 @@ holds that key. It carries a second credential, derived from the same secret but
 distinct from the one above:
 `hex(HMAC-SHA256(secret, "aoe-scoped-mcp-v1" ‖ len(session_id) ‖ session_id))`,
 sent with `X-AoE-Session`, by reference (`Authorization: Bearer ${AOE_PLUGIN_MCP_CRED_<id>}`
-for Claude Code, the bare `AOE_PLUGIN_MCP_CRED_<id>` for OMP), so the value lives in
+for Claude Code, the bare `AOE_PLUGIN_MCP_CRED_AUTH_<id>` for OMP), so the value lives in
 the agent's environment and not on its command line. Like the one above it works
 only while the session is neither archived nor trashed.
 Unlike it, this one passes the passphrase login, from any source, on exactly

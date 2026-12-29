@@ -5228,8 +5228,8 @@ time.sleep(60)
         );
     }
 
-    /// An agent that expands `${VAR}` gets references in `session/new` and the values as
-    /// environment pairs; any other agent gets no plugin-served entries and no credential.
+    /// An agent that takes a credential by reference gets it in `session/new` and the values
+    /// as environment pairs; any other agent gets no plugin-served entries and no credential.
     #[tokio::test]
     #[serial_test::serial]
     async fn plugin_credentials_reach_the_agent_by_reference_only_where_it_expands() {

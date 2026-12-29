@@ -82,7 +82,7 @@ impl McpEnvRefs {
                 } else {
                     credential.to_string()
                 };
-                let name = crate::plugin::mcp_serve::credential_var_name(&value);
+                let name = crate::plugin::mcp_serve::whole_value_var_name(&value);
                 McpCredentialRef {
                     text: name.clone(),
                     name,
