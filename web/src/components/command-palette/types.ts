@@ -19,5 +19,7 @@ export interface CommandAction {
   icon?: ReactNode;
   status?: SessionStatus;
   statusCreatedAt?: string | null;
+  idleEnteredAt?: string | null;
+  dormant?: boolean;
   perform: () => void;
 }

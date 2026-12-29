@@ -6,7 +6,7 @@ import type { Surface } from "../lib/sessionSurface";
 import type { ConversationSearchHit } from "../lib/api";
 import type { CommandAction } from "../components/command-palette/types";
 import { useLivePanes } from "../lib/liveControl";
-import { sessionState } from "../lib/statusLegend";
+import { sessionStateText } from "../lib/statusLegend";
 
 export type ConversationActionData = Omit<CommandAction, "perform"> & { sessionId: string };
 
@@ -25,10 +25,12 @@ export function buildConversationActions(
         title: session.title || session.branch || "(untitled)",
         detail: hit.snippet,
         meta: hit.match_count > 1 ? `${hit.match_count} matches` : undefined,
-        state: sessionState(session),
+        state: sessionStateText(session),
         group: "Conversations" as const,
         status: session.status,
         statusCreatedAt: session.created_at,
+        idleEnteredAt: session.idle_entered_at,
+        dormant: session.dormant,
       },
     ];
   });
@@ -276,7 +278,9 @@ export function useCommandActions({
         keywords: [s.tool, s.status, s.branch ?? "", repo, s.group_path].filter(Boolean) as string[],
         status: s.status,
         statusCreatedAt: s.created_at,
-        state: sessionState(s),
+        idleEnteredAt: s.idle_entered_at,
+        dormant: s.dormant,
+        state: sessionStateText(s),
         perform: () => onSelectSession(s.id),
       });
     }

@@ -70,6 +70,15 @@ describe("CommandPalette", () => {
     expect(row.textContent).toBe("Cafè (v2) indexIdle · 3done café per profile2 matches");
   });
 
+  it("marks a Greek word by either s, and no half of a Korean syllable", () => {
+    open([action({ id: "conversation:s2", title: "ΟΔΟΣ 가낙", group: "Conversations" })]);
+    const marks = () => [...screen.getByRole("option").querySelectorAll("mark")].map((mark) => mark.textContent);
+    type("οδος 가나");
+    expect(marks()).toEqual(["ΟΔΟΣ"]);
+    type("ΟΔΟΣ 가낙");
+    expect(marks()).toEqual(["ΟΔΟΣ", "가낙"]);
+  });
+
   describe("category tabs", () => {
     it("scopes the list and footer count to the clicked tab, with no tab for empty groups", () => {
       open([...mixed, action({ id: "s2", title: "Other setting", group: "Settings" })]);

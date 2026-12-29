@@ -7,6 +7,7 @@ import type { CommandAction, CommandActionGroup } from "./types";
 import { Marked } from "./Marked";
 import { matchCheat, type CheatEffect } from "../../lib/cheats";
 import { shortAge } from "../../lib/shortAge";
+import { wordPattern } from "../../lib/wordMarks";
 import { reportInfo } from "../../lib/toastBus";
 import { reportFeatureUse } from "../../lib/featureUse";
 import { BACKDROP, DIALOG } from "../../lib/surfaces";
@@ -39,18 +40,18 @@ function matches(a: CommandAction, search: string): boolean {
 
 /** The title with the row's state at its end, and the lines under it. A phone puts the subtitle and the facts on lines
  *  of their own. */
-function RowText({ action, query }: { action: CommandAction; query: string }) {
+function RowText({ action, words }: { action: CommandAction; words: RegExp | null }) {
   const { title, subtitle, detail, meta, state, shortcut } = action;
   const age = state?.at ? shortAge(state.at) : "";
   return (
     <span className="min-w-0 flex-1">
       <span className="flex min-w-0 items-baseline gap-x-2 max-md:flex-wrap">
         <span className="truncate max-md:flex-1">
-          <Marked text={title} query={query} />
+          <Marked text={title} words={words} />
         </span>
         {subtitle && (
-          <span className="min-w-0 flex-1 truncate text-meta text-text-secondary max-md:order-last max-md:basis-full">
-            <Marked text={subtitle} query={query} />
+          <span className="min-w-0 flex-auto truncate text-meta text-text-secondary max-md:order-last max-md:basis-full">
+            <Marked text={subtitle} words={words} />
           </span>
         )}
         {state && (
@@ -63,7 +64,7 @@ function RowText({ action, query }: { action: CommandAction; query: string }) {
       {(detail || meta) && (
         <span className="mt-0.5 flex min-w-0 items-baseline gap-x-3 text-meta text-text-secondary max-md:block">
           <span className="min-w-0 flex-1 truncate max-md:line-clamp-2 max-md:whitespace-normal">
-            {detail && <Marked text={detail} query={query} />}
+            {detail && <Marked text={detail} words={words} />}
           </span>
           {meta && <span className="shrink-0 text-text-muted max-md:block max-md:truncate">{meta}</span>}
         </span>
@@ -164,6 +165,7 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
   const visibleGroups = activeTab === "All" ? GROUP_ORDER : [activeTab];
   const visibleCount = visibleGroups.reduce((n, g) => n + (grouped.get(g)?.length ?? 0), 0);
 
+  const words = useMemo(() => wordPattern(search), [search]);
   const nothing = visibleCount === 0 && !searching;
 
   if (!open) return null;
@@ -223,7 +225,7 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
             value={search}
             onValueChange={handleSearchChange}
             placeholder="Search actions, sessions, settings…"
-            className="flex-1 min-w-0 bg-transparent outline-none! text-[16px] md:text-[15px] text-text-primary placeholder:text-text-dim"
+            className="flex-1 min-w-0 bg-transparent outline-hidden! text-[16px] md:text-[15px] text-text-primary placeholder:text-text-dim"
           />
           <kbd className={`${KBD} max-md:hidden`}>esc</kbd>
         </div>
@@ -257,8 +259,7 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
 
         <Command.List className="max-h-[50vh] max-md:max-h-[50dvh] overflow-y-auto p-1">
           <Command.Empty className="px-4 py-8 text-center text-sm text-text-muted">
-            <p className="font-medium text-text-primary">Nothing matches “{search.trim()}”</p>
-            <p className="mt-1">Looked in actions, sessions, conversations, pages and settings.</p>
+            Nothing matches “{search.trim()}”
           </Command.Empty>
 
           {visibleGroups.map((groupName) => {
@@ -291,13 +292,18 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
                   >
                     {action.status && (
                       <span className="font-mono text-text-muted w-4 shrink-0 text-center leading-5 max-md:leading-6">
-                        <StatusGlyph status={action.status} createdAt={action.statusCreatedAt ?? null} />
+                        <StatusGlyph
+                          status={action.status}
+                          createdAt={action.statusCreatedAt ?? null}
+                          idleEnteredAt={action.idleEnteredAt}
+                          dormant={action.dormant}
+                        />
                       </span>
                     )}
                     {action.icon && (
                       <span className="flex h-5 max-md:h-6 shrink-0 items-center text-text-muted">{action.icon}</span>
                     )}
-                    <RowText action={action} query={search} />
+                    <RowText action={action} words={words} />
                   </Command.Item>
                 ))}
               </Command.Group>

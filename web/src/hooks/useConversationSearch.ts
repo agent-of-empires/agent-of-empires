@@ -7,16 +7,16 @@ const MIN_CHARS = 2;
 interface SearchState {
   query: string;
   results: ConversationSearchHit[];
-  loading: boolean;
 }
 
 interface SearchResult {
   results: ConversationSearchHit[];
+  /** From the first key on, so the pause before the request counts too. */
   loading: boolean;
 }
 
 export function useConversationSearch(query: string): SearchResult {
-  const [state, setState] = useState<SearchState>({ query: "", results: [], loading: false });
+  const [state, setState] = useState<SearchState>({ query: "", results: [] });
   const normalized = query.trim();
   const enabled = normalized.length >= MIN_CHARS;
 
@@ -24,10 +24,9 @@ export function useConversationSearch(query: string): SearchResult {
     if (!enabled) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      setState({ query: normalized, results: [], loading: true });
       void searchConversations(normalized, controller.signal).then((results) => {
         if (controller.signal.aborted) return;
-        setState({ query: normalized, results, loading: false });
+        setState({ query: normalized, results });
       });
     }, DEBOUNCE_MS);
 
@@ -38,7 +37,6 @@ export function useConversationSearch(query: string): SearchResult {
   }, [normalized, enabled]);
 
   if (!enabled) return { results: [], loading: false };
-  return state.query === normalized
-    ? { results: state.results, loading: state.loading }
-    : { results: [], loading: state.loading };
+  const answered = state.query === normalized;
+  return { results: answered ? state.results : [], loading: !answered };
 }

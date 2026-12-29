@@ -1,36 +1,12 @@
-/** One character without its case and accents. It can become none or several, so positions need `fold`'s map. */
-const plain = (char: string) => char.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+import { fold } from "../../lib/wordMarks";
 
-/** `text` folded, and for each position in it the position in `text` it came from. */
-function fold(text: string): { folded: string; from: number[] } {
-  let folded = "";
-  const from: number[] = [];
-  let at = 0;
-  for (const char of text) {
-    const part = plain(char);
-    for (let i = 0; i < part.length; i++) from.push(at);
-    folded += part;
-    at += char.length;
-  }
-  from.push(text.length);
-  return { folded, from };
-}
-
-/** `text` with every typed word of two letters or more marked, whatever its case and accents. */
-export function Marked({ text, query }: { text: string; query: string }) {
-  const words = plain(query)
-    .split(/\s+/)
-    .filter((word) => word.length > 1);
-  if (words.length === 0) return text;
-  // The longest first, so "caches" is not marked as "cache" alone.
-  const pattern = words
-    .sort((a, b) => b.length - a.length)
-    .map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-    .join("|");
+/** `text` with the words of `wordPattern` marked, whatever their case and accents. */
+export function Marked({ text, words }: { text: string; words: RegExp | null }) {
+  if (!words) return text;
   const { folded, from } = fold(text);
   const parts = [];
   let done = 0;
-  for (const match of folded.matchAll(new RegExp(pattern, "g"))) {
+  for (const match of folded.matchAll(words)) {
     const start = from[match.index]!;
     const end = from[match.index + match[0].length]!;
     parts.push(
