@@ -141,27 +141,6 @@ pub(super) fn http_base(uri: &tokio_tungstenite::tungstenite::http::Uri) -> Opti
     Some(format!("{scheme}://{}{path}", uri.authority()?))
 }
 
-/// Where a passphrase login for this read goes, which also keys its cached session.
-/// A loopback read logs in at the address it connected to, whatever name reached it:
-/// never a second lookup, and a passphrase goes over HTTP to loopback only.
-pub(super) fn login_base(
-    uri: &tokio_tungstenite::tungstenite::http::Uri,
-    peer: std::net::SocketAddr,
-) -> Option<String> {
-    if uri.scheme_str() == Some("wss") || !peer.ip().is_loopback() {
-        return http_base(uri);
-    }
-    let path = uri.path().strip_suffix("/api/runtime/read/ws")?;
-    Some(format!("http://{peer}{path}"))
-}
-
-pub(super) fn bearer(
-    request: &tokio_tungstenite::tungstenite::handshake::client::Request,
-) -> Option<String> {
-    let value = request.headers().get("Authorization")?.to_str().ok()?;
-    value.strip_prefix("Bearer ").map(str::to_string)
-}
-
 /// An explicit flag wins even when empty. Empty inputs select the default; whitespace remains a name.
 pub(crate) fn selected_profile_source(source: &ReadRequestSource) -> ProfileSource<'_> {
     if let Some(value) = source.explicit_profile.as_deref() {

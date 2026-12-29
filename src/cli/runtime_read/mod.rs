@@ -9,7 +9,6 @@ mod pack_tests;
 mod render;
 pub(crate) mod validation;
 
-use crate::acp::client::passphrase_session::PassphraseSessionCache;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -235,17 +234,15 @@ pub fn read_request_source(cli: &Cli) -> ReadRequestSource {
 
 /// Read an already published endpoint without acquiring or starting a Daemon.
 pub async fn attempt(command: ScopedCommand<'_>, source: &ReadRequestSource) -> ReadOutcome {
-    let mut peer = None;
-    let session = PassphraseSessionCache::default();
-    let result = execute_inner(command, source, &mut peer, &session).await;
-    finish(result, source, peer, session).await
+    let mut route = None;
+    let result = execute_inner(command, source, &mut route).await;
+    finish(result, source, route).await
 }
 
 /// Acquire a local Daemon only after definitive absence, then read it once.
 pub async fn run(command: ScopedCommand<'_>, source: &ReadRequestSource) -> ReadOutcome {
-    let mut peer = None;
-    let session = PassphraseSessionCache::default();
-    let result = execute_inner(command, source, &mut peer, &session).await;
+    let mut route = None;
+    let result = execute_inner(command, source, &mut route).await;
     let result = match result {
         Err(error)
             if error.boundary == DiscoveryBoundary::LocalAbsent
@@ -256,7 +253,7 @@ pub async fn run(command: ScopedCommand<'_>, source: &ReadRequestSource) -> Read
         }
         result => result,
     };
-    finish(result, source, peer, session).await
+    finish(result, source, route).await
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -272,14 +269,7 @@ async fn acquire_local_read(
                 format!("daemon read: unavailable\n{error}\n"),
             )
         })?;
-    // A local read is over a Unix socket: no peer address, no passphrase login.
-    execute_inner(
-        command,
-        source,
-        &mut None,
-        &PassphraseSessionCache::default(),
-    )
-    .await
+    execute_inner(command, source, &mut None).await
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -304,57 +294,51 @@ async fn bounded_notice(
     tokio::time::timeout(budget, notice).await.ok().flatten()
 }
 
-/// The plugin notice of the Daemon this command read, not of this machine's files.
-/// A URL target reuses the read's normalized endpoint, login session and, like it,
-/// no proxy. `peer` is the address the read connected to.
-async fn plugin_notice(
-    source: &ReadRequestSource,
-    peer: Option<std::net::SocketAddr>,
-    session: PassphraseSessionCache,
-) -> Option<String> {
-    use crate::acp::client::HttpClient;
+/// The connection a URL read was served over.
+struct ReadRoute {
+    uri: tokio_tungstenite::tungstenite::http::Uri,
+    peer: std::net::SocketAddr,
+    /// The accepted handshake's authority and credential.
+    headers: tokio_tungstenite::tungstenite::http::HeaderMap,
+}
 
-    let (client, how) = match endpoint::select_endpoint(source).ok()? {
-        SelectedEndpoint::Local => (
-            HttpClient::new(crate::acp::client::locate_daemon().await.ok()?),
-            "run: aoe plugin outdated",
-        ),
-        SelectedEndpoint::Http { request } => {
-            // A passphrase session lives at the login base. Without one, keep the
-            // name, which the Daemon's host check may require.
-            let base = if std::env::var_os("AOE_DAEMON_PASSPHRASE").is_some() {
-                endpoint::login_base(request.uri(), peer?)?
-            } else {
-                endpoint::http_base(request.uri())?
-            };
-            let endpoint = crate::daemon::DaemonEndpoint::new(
-                base,
-                endpoint::bearer(&request),
-                crate::daemon::Source::Env,
-            );
-            // `aoe plugin outdated` checks this machine, so it is not named here.
+/// The plugin notice of the Daemon this command read, not of this machine's files.
+/// Without a route the read used the local socket.
+async fn plugin_notice(route: Option<ReadRoute>) -> Option<String> {
+    use crate::acp::client::{http, HttpClient};
+
+    let (pending, how) = match route {
+        None => {
+            let endpoint = crate::acp::client::locate_daemon().await.ok()?;
+            let client = HttpClient::new(endpoint).ok()?;
             (
-                HttpClient::direct(endpoint, session),
+                client.pending_plugin_updates().await,
+                "run: aoe plugin outdated",
+            )
+        }
+        // `aoe plugin outdated` checks this machine, so it is not named here.
+        Some(route) => {
+            let base = endpoint::http_base(&route.uri)?;
+            (
+                http::pending_plugin_updates_via(&base, route.peer, route.headers).await,
                 "review in that Daemon's dashboard",
             )
         }
     };
-    let pending = client.ok()?.pending_plugin_updates().await.ok()?;
-    crate::plugin::update_check::notice(&pending, how)
+    crate::plugin::update_check::notice(&pending.ok()?, how)
 }
 
 async fn finish(
     result: Result<render::Projection, ReadFailure>,
     source: &ReadRequestSource,
-    peer: Option<std::net::SocketAddr>,
-    session: PassphraseSessionCache,
+    route: Option<ReadRoute>,
 ) -> ReadOutcome {
     match result {
         Ok(projection) => {
             let notice = if projection.session_table {
                 let (core, plugins) = tokio::join!(
                     bounded_notice(UPDATE_NOTICE_BUDGET, crate::update::update_notice()),
-                    bounded_notice(UPDATE_NOTICE_BUDGET, plugin_notice(source, peer, session)),
+                    bounded_notice(UPDATE_NOTICE_BUDGET, plugin_notice(route)),
                 );
                 (core.is_some() || plugins.is_some())
                     .then(|| core.into_iter().chain(plugins).collect::<String>())
@@ -401,8 +385,7 @@ async fn finish(
 async fn execute_inner(
     command: ScopedCommand<'_>,
     source: &ReadRequestSource,
-    peer: &mut Option<std::net::SocketAddr>,
-    session: &PassphraseSessionCache,
+    route: &mut Option<ReadRoute>,
 ) -> Result<render::Projection, ReadFailure> {
     let endpoint = endpoint::select_endpoint(source)?;
     let establishment_deadline = Instant::now() + CONNECTION_BUDGET;
@@ -433,9 +416,9 @@ async fn execute_inner(
                 .await
                 .map_err(|_| ReadFailure::pre("establishment_timeout"))?
                 .map_err(|_| ReadFailure::post("publisher_absent"))?;
-            *peer = stream.peer_addr().ok();
-            let stream =
-                upgrade_http(*request, stream, source, establishment_deadline, session).await?;
+            let (stream, served) =
+                upgrade_http(*request, stream, source, establishment_deadline).await?;
+            *route = Some(served);
             exchange_stream(
                 stream,
                 establishment_deadline,
@@ -506,27 +489,50 @@ async fn upgrade_http(
     mut stream: tokio::net::TcpStream,
     source: &ReadRequestSource,
     deadline: Instant,
-    session: &PassphraseSessionCache,
 ) -> Result<
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        ReadRoute,
+    ),
     ReadFailure,
 > {
     use crate::acp::client::discovery::resolved_passphrase;
-    use crate::acp::client::passphrase_session;
+    use crate::acp::client::passphrase_session::{self, PassphraseSessionCache};
     use crate::daemon::{DaemonEndpoint, Source};
+    use tokio_tungstenite::tungstenite::http::{HeaderMap, HeaderName};
 
     let peer = stream
         .peer_addr()
         .map_err(|_| ReadFailure::post("unavailable"))?;
     let had_bearer = request.headers().contains_key("Authorization");
     let auth = if std::env::var_os("AOE_DAEMON_PASSPHRASE").is_some() {
-        let base = endpoint::login_base(request.uri(), peer)
+        let uri = request.uri();
+        let path = uri
+            .path()
+            .strip_suffix("/api/runtime/read/ws")
             .ok_or_else(|| ReadFailure::pre("invalid_endpoint"))?;
-        let bearer = endpoint::bearer(&request);
+        let base = if uri.scheme_str() == Some("wss") {
+            format!(
+                "https://{}{path}",
+                uri.authority()
+                    .ok_or_else(|| ReadFailure::pre("invalid_endpoint"))?
+            )
+        } else {
+            // Login uses the connected loopback address, never a second localhost lookup.
+            format!("http://{peer}{path}")
+        };
+        let bearer = request
+            .headers()
+            .get("Authorization")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(str::to_string);
         let endpoint = DaemonEndpoint::new(base, bearer, Source::Env);
         resolved_passphrase(&endpoint)
             .is_some()
-            .then(|| (endpoint, session.clone()))
+            .then(|| (endpoint, PassphraseSessionCache::default()))
     } else {
         None
     };
@@ -568,6 +574,14 @@ async fn upgrade_http(
                 );
             }
         }
+        let uri = request.uri().clone();
+        let headers: HeaderMap = ["host", "authorization", "cookie", "x-aoe-device-binding"]
+            .into_iter()
+            .filter_map(|name| {
+                let value = request.headers().get(name)?.clone();
+                Some((HeaderName::from_static(name), value))
+            })
+            .collect();
         let result = tokio::time::timeout_at(
             deadline,
             tokio_tungstenite::client_async_tls_with_config(
@@ -580,7 +594,7 @@ async fn upgrade_http(
         .await
         .map_err(|_| ReadFailure::post("unavailable"))?;
         match result {
-            Ok((stream, _)) => return Ok(stream),
+            Ok((stream, _)) => return Ok((stream, ReadRoute { uri, peer, headers })),
             Err(WsError::Http(response))
                 if response.status().as_u16() == 401
                     && auth.is_some()
@@ -1187,12 +1201,28 @@ mod plugin_notice_tests {
         }
     }
 
-    async fn serve(app: axum::Router) -> (ReadRequestSource, Option<std::net::SocketAddr>) {
+    async fn serve(app: axum::Router) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (url_source(format!("http://{address}")), Some(address))
+        address
+    }
+
+    fn route(authority: &str, peer: std::net::SocketAddr, cookie: Option<&str>) -> ReadRoute {
+        use tokio_tungstenite::tungstenite::http::header;
+        let mut headers = tokio_tungstenite::tungstenite::http::HeaderMap::new();
+        headers.insert(header::HOST, authority.parse().unwrap());
+        if let Some(cookie) = cookie {
+            headers.insert(header::COOKIE, cookie.parse().unwrap());
+        }
+        ReadRoute {
+            uri: format!("ws://{authority}/api/runtime/read/ws")
+                .parse()
+                .unwrap(),
+            peer,
+            headers,
+        }
     }
 
     #[tokio::test]
@@ -1245,7 +1275,7 @@ mod plugin_notice_tests {
                 },
             ),
         );
-        let (source, _) = serve(app).await;
+        let source = url_source(format!("http://{}", serve(app).await));
 
         let cli = <crate::cli::Cli as clap::Parser>::parse_from(["aoe", "list"]);
         let outcome = attempt(
@@ -1285,46 +1315,50 @@ mod plugin_notice_tests {
         );
     }
 
-    #[test]
-    fn a_passphrase_login_goes_to_the_loopback_address_behind_any_name() {
-        let request = "ws://myhost:8080/api/runtime/read/ws"
-            .into_client_request()
-            .unwrap();
-        let peer = "127.0.1.1:8080".parse().unwrap();
-        assert_eq!(
-            endpoint::login_base(request.uri(), peer).as_deref(),
-            Some("http://127.0.1.1:8080")
-        );
-    }
-
-    /// The read never uses an environment proxy, so neither does its notice.
+    /// Same authority, peer and credential as the read: no second lookup, login or proxy.
     #[tokio::test]
     #[serial_test::serial]
-    async fn the_plugin_notice_skips_an_environment_proxy() {
+    async fn the_plugin_notice_follows_the_reads_connection() {
         let _home = crate::session::test_support::isolate_app_dir();
         let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         proxy.set_nonblocking(true).unwrap();
-        let address = format!("http://{}", proxy.local_addr().unwrap());
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
         let _env = crate::session::test_support::EnvGuard::set(&[
-            ("HTTP_PROXY", address.as_str()),
-            ("http_proxy", address.as_str()),
+            ("AOE_DAEMON_PASSPHRASE", "phrase"),
+            ("HTTP_PROXY", proxy_url.as_str()),
+            ("http_proxy", proxy_url.as_str()),
             ("NO_PROXY", ""),
             ("no_proxy", ""),
         ]);
-        let source = ReadRequestSource {
-            explicit_url: Some("http://daemon.invalid".into()),
-            env_url: None,
-            token: None,
-            explicit_profile: None,
-            env_profile: None,
-        };
+        // Echoes the authority and cookie it was sent, as the pending plugin's id.
+        let cached = axum::routing::get(|headers: axum::http::HeaderMap| async move {
+            let header = |name: &str| {
+                headers
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let id = format!("{} {}", header("host"), header("cookie"));
+            axum::Json(serde_json::json!({
+                "pending": [{"id": id, "source": "gh:acme/kit", "version": "2.0.0"}]
+            }))
+        });
+        let peer = serve(axum::Router::new().route("/api/plugins/updates/cached", cached)).await;
+        let port = peer.port();
 
-        let budget = std::time::Duration::from_secs(1);
-        let peer = Some("192.0.2.1:80".parse().unwrap());
-        assert_eq!(
-            bounded_notice(budget, plugin_notice(&source, peer, Default::default())).await,
-            None
-        );
+        for (authority, cookie) in [
+            (format!("daemon.invalid:{port}"), None),
+            (format!("localhost:{port}"), Some("aoe_session=read")),
+        ] {
+            let seen = format!("{authority} {}", cookie.unwrap_or_default());
+            assert_eq!(
+                plugin_notice(Some(route(&authority, peer, cookie))).await,
+                Some(format!(
+                    "\n💡 Plugin updates: {seen} (review in that Daemon's dashboard)\n"
+                ))
+            );
+        }
         assert_eq!(
             proxy.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock,
@@ -1334,27 +1368,12 @@ mod plugin_notice_tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn the_plugin_notice_comes_from_the_selected_daemon() {
+    async fn a_cityhall_refusal_prints_no_plugin_notice() {
         let _home = crate::session::test_support::isolate_app_dir();
-        let cached = axum::routing::get(|| async {
-            axum::Json(serde_json::json!({
-                "pending": [{"id": "acme.kit", "source": "gh:acme/kit", "version": "2.0.0"}]
-            }))
-        });
-        let (remote, peer) =
-            serve(axum::Router::new().route("/api/plugins/updates/cached", cached)).await;
-        assert_eq!(
-            plugin_notice(&remote, peer, Default::default())
-                .await
-                .as_deref(),
-            Some("\n💡 Plugin updates: acme.kit (review in that Daemon's dashboard)\n")
-        );
-
         let state = crate::server::test_support::build_test_app_state_cityhall(Vec::new());
-        let (cityhall, peer) =
-            serve(crate::server::test_support::build_router_for_test(state)).await;
+        let peer = serve(crate::server::test_support::build_router_for_test(state)).await;
         assert_eq!(
-            plugin_notice(&cityhall, peer, Default::default()).await,
+            plugin_notice(Some(route(&peer.to_string(), peer, None))).await,
             None
         );
     }

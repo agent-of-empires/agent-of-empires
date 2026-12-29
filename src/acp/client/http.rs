@@ -297,30 +297,10 @@ impl From<reqwest::Error> for HttpError {
 
 impl HttpClient {
     pub fn new(endpoint: DaemonEndpoint) -> Result<Self, HttpError> {
-        Self::build(endpoint, false)
-    }
-
-    /// [`Self::new`] that never goes through an environment proxy and starts from
-    /// the login session its caller already holds, saved to disk or not.
-    pub fn direct(
-        endpoint: DaemonEndpoint,
-        passphrase_session: PassphraseSessionCache,
-    ) -> Result<Self, HttpError> {
-        Ok(Self {
-            passphrase_session,
-            ..Self::build(endpoint, true)?
-        })
-    }
-
-    fn build(endpoint: DaemonEndpoint, direct: bool) -> Result<Self, HttpError> {
         let url = crate::daemon::sessions_url(&endpoint.base_url)?;
         let token = endpoint.bearer_token();
         crate::daemon::authorization_header(token)?;
-        let mut builder = crate::daemon::native_http_client_builder(&url, token.is_some())?;
-        if direct {
-            builder = builder.no_proxy();
-        }
-        let http = builder.build().map_err(|_| HttpError::Transport)?;
+        let http = crate::daemon::native_http_client(&url, token.is_some())?;
         Ok(Self {
             http,
             endpoint,
@@ -1589,14 +1569,8 @@ impl HttpClient {
     pub async fn pending_plugin_updates(
         &self,
     ) -> Result<Vec<crate::plugin::update_check::PendingUpdate>, HttpError> {
-        #[derive(serde::Deserialize)]
-        struct Body {
-            pending: Vec<crate::plugin::update_check::PendingUpdate>,
-        }
         let url = format!("{}/api/plugins/updates/cached", self.endpoint.base_url);
-        let res = self.execute(self.http.get(&url)).await?;
-        let res = check_global_status(res)?;
-        Ok(crate::daemon::decode_json::<Body>(res).await?.pending)
+        decode_pending(self.execute(self.http.get(&url)).await?).await
     }
 
     pub async fn dismiss_plugin_updates(
@@ -1964,6 +1938,39 @@ fn sanitize_cause(text: &str) -> String {
                 )
         })
         .collect()
+}
+
+/// [`HttpClient::pending_plugin_updates`] for a caller that already has a connection to
+/// the Daemon: it connects to that `peer` under the same authority and sends only the
+/// given `headers`, with no login or proxy of its own.
+pub async fn pending_plugin_updates_via(
+    base_url: &str,
+    peer: std::net::SocketAddr,
+    headers: header::HeaderMap,
+) -> Result<Vec<crate::plugin::update_check::PendingUpdate>, HttpError> {
+    let url = reqwest::Url::parse(&format!("{base_url}/api/plugins/updates/cached"))
+        .map_err(|_| HttpError::Transport)?;
+    let authenticated =
+        headers.contains_key(header::AUTHORIZATION) || headers.contains_key(header::COOKIE);
+    let host = url.host_str().ok_or(HttpError::Transport)?;
+    let http = crate::daemon::native_http_client_builder(&url, authenticated)?
+        .no_proxy()
+        .resolve_to_addrs(host, &[peer])
+        .build()
+        .map_err(|_| HttpError::Transport)?;
+    let request = http.get(url).headers(headers).build()?;
+    decode_pending(crate::daemon::transport::execute(&http, request).await?).await
+}
+
+async fn decode_pending(
+    res: reqwest::Response,
+) -> Result<Vec<crate::plugin::update_check::PendingUpdate>, HttpError> {
+    #[derive(serde::Deserialize)]
+    struct Body {
+        pending: Vec<crate::plugin::update_check::PendingUpdate>,
+    }
+    let res = check_global_status(res)?;
+    Ok(crate::daemon::decode_json::<Body>(res).await?.pending)
 }
 
 fn check_global_status(res: reqwest::Response) -> Result<reqwest::Response, HttpError> {
