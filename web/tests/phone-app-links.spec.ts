@@ -37,6 +37,7 @@ test("a tapped notification opens its session in the same page, and an unsaved f
 
   // On a tablet the pane with the editor is a sheet over the session. Cancel leaves it open, and is asked once.
   await page.setViewportSize({ width: 820, height: 1180 });
+  await expect(page.getByTestId("right-dock-sheet")).toBeVisible();
   let questions = 0;
   page.on("dialog", () => questions++);
   const asked = page.waitForEvent("dialog");
