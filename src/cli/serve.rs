@@ -1684,7 +1684,7 @@ async fn fetch_cityhall_bundle(url: &str, token: &str) -> Result<String> {
 }
 
 /// Whether global configuration disables the registered Web plugin.
-pub(crate) fn web_disabled(config: &crate::session::Config) -> bool {
+fn web_disabled(config: &crate::session::Config) -> bool {
     config
         .plugins
         .get("aoe.web")
@@ -1692,22 +1692,24 @@ pub(crate) fn web_disabled(config: &crate::session::Config) -> bool {
         && crate::plugin::registry().get("aoe.web").is_some()
 }
 
-/// Reject fresh web starts when `aoe.web` is disabled, not core recovery.
-pub fn serve_start_blocked(cli: &crate::cli::Cli, web_disabled: bool) -> bool {
+/// Reject a fresh Web start without loading plugin config for other commands.
+pub fn serve_start_blocked(cli: &crate::cli::Cli) -> bool {
+    requests_web_start(cli) && web_disabled(&crate::session::Config::load_or_warn())
+}
+
+fn requests_web_start(cli: &crate::cli::Cli) -> bool {
     let Some(crate::cli::Commands::Serve(args)) = &cli.command else {
         return false;
     };
-    web_disabled && !(args.core_only || args.stop || args.status || args.restart || args.rollback)
+    !(args.core_only || args.stop || args.status || args.restart || args.rollback)
 }
 
 #[cfg(test)]
 #[test]
-fn serve_start_blocked_only_when_web_off_and_not_lifecycle() {
+fn web_start_guard_skips_core_and_lifecycle_commands() {
     use clap::Parser;
     let parse = |args: &[&str]| crate::cli::Cli::try_parse_from(args).unwrap();
-    let start = parse(&["aoe", "serve"]);
-    assert!(serve_start_blocked(&start, true));
-    assert!(!serve_start_blocked(&start, false));
+    assert!(requests_web_start(&parse(&["aoe", "serve"])));
     for flag in [
         "--core-only",
         "--stop",
@@ -1716,11 +1718,11 @@ fn serve_start_blocked_only_when_web_off_and_not_lifecycle() {
         "--rollback",
     ] {
         assert!(
-            !serve_start_blocked(&parse(&["aoe", "serve", flag]), true),
+            !requests_web_start(&parse(&["aoe", "serve", flag])),
             "{flag}"
         );
     }
-    assert!(!serve_start_blocked(&parse(&["aoe", "agents"]), true));
+    assert!(!requests_web_start(&parse(&["aoe", "agents"])));
 }
 
 #[derive(Debug, thiserror::Error)]

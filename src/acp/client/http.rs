@@ -1331,7 +1331,42 @@ impl HttpClient {
     pub async fn single_attempt_daemon_client(
         &self,
     ) -> Result<crate::daemon::DaemonClient, HttpError> {
-        self.daemon_client_with(true).await
+        if !passphrase_session::can_login(&self.endpoint) {
+            return Ok(self.endpoint.daemon_client()?);
+        }
+        let endpoint = self.endpoint.clone();
+        let cache = self.passphrase_session.clone();
+        let cached = tokio::task::spawn_blocking(move || cache.get(&endpoint))
+            .await
+            .map_err(|_| HttpError::Transport)?;
+        let session = match cached {
+            Some(session) => session,
+            None => match passphrase_session::login(&self.endpoint, &self.passphrase_session).await
+            {
+                Ok(session) => session,
+                Err(HttpError::Server {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) if self.endpoint.has_token() => {
+                    return Ok(self.endpoint.daemon_client()?);
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        Ok(crate::daemon::DaemonClient::with_session(
+            &self.endpoint.base_url,
+            &session.cookie,
+            &session.binding_secret,
+        )?)
+    }
+
+    /// A later invocation may log in again. Do not replay the refused request.
+    pub async fn forget_passphrase_session(&self) {
+        if passphrase_session::can_login(&self.endpoint) {
+            let endpoint = self.endpoint.clone();
+            let cache = self.passphrase_session.clone();
+            let _ = tokio::task::spawn_blocking(move || cache.invalidate(&endpoint)).await;
+        }
     }
 
     pub async fn runtime_mutation_client(

@@ -2850,6 +2850,12 @@ impl PluginManifest {
             }
             if c.cli.is_some() {
                 check(
+                    !c.id.starts_with('-') && !c.id.contains('\0'),
+                    format!(
+                        "commands[{i}].id cannot start with '-' or contain NUL when cli is set"
+                    ),
+                );
+                check(
                     self.api_version >= COMMAND_CLI_API_VERSION,
                     format!("commands[{i}].cli requires api_version >= {COMMAND_CLI_API_VERSION}"),
                 );
@@ -4791,6 +4797,11 @@ mod tests {
                 "CLI before API 75",
                 format!("{HEAD}74\n{commands}"),
                 "cli requires api_version >= 75",
+            ),
+            (
+                "CLI identity that cannot be passed before --",
+                format!("{HEAD}75\n{}", commands.replace("repo.status", "--status")),
+                "id cannot start with '-'",
             ),
             (
                 "CLI with an action",

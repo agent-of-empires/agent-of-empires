@@ -139,7 +139,8 @@ async fn plugin_cli_uses_one_remote_catalog_for_help_parsing_and_dispatch() {
                     plugin_catalog_entry("acme.z", "tools", None, "daemon"),
                     plugin_catalog_entry("acme.a", "flat.status", None, "daemon"),
                     plugin_catalog_entry("acme.a", "rm", None, "daemon"),
-                    plugin_catalog_entry("acme.a", "help", None, "daemon")
+                    plugin_catalog_entry("acme.a", "help", None, "daemon"),
+                    plugin_catalog_entry("acme.a", "__vt-pipe", None, "daemon")
                 ]}))
             }
         }))
@@ -151,7 +152,11 @@ async fn plugin_cli_uses_one_remote_catalog_for_help_parsing_and_dispatch() {
                 Json(json!({"stdout":"out\n","stderr":"note","exit_code":124}))
             }
         }));
-    let (url, server) = plugin_http_fixture(app).await;
+    let (url, server) = plugin_http_fixture(app.route(
+        "/api/login",
+        post(|| async { axum::http::StatusCode::NOT_FOUND }),
+    ))
+    .await;
     let run = |args: &[&str]| {
         let mut cmd = fixture.command(args);
         cmd.env("AOE_DAEMON_TOKEN", "test-token");
@@ -208,7 +213,25 @@ async fn plugin_cli_uses_one_remote_catalog_for_help_parsing_and_dispatch() {
             assert_eq!(output.stderr, b"note");
         }
     }
-    assert_eq!(catalog_calls.load(std::sync::atomic::Ordering::SeqCst), 5);
+    let bad = run(&["tools", "refresh", "--daemon-url", &url, "--session"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(125), "{bad:?}");
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("--session"));
+    let list = run(&["plugin", "commands", "--daemon-url", &url])
+        .env("AOE_DAEMON_PASSPHRASE", "configured-but-not-required")
+        .output()
+        .await
+        .unwrap();
+    assert!(list.status.success(), "{list:?}");
+    let listing = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        listing.contains("aoe plugin run acme.a __vt-pipe"),
+        "{listing}"
+    );
+    assert!(!listing.contains("aoe __vt-pipe"), "{listing}");
+    assert_eq!(catalog_calls.load(std::sync::atomic::Ordering::SeqCst), 7);
     assert_eq!(
         calls.lock().unwrap().as_slice(),
         [
@@ -348,6 +371,7 @@ fn only_a_valid_explicit_local_plugin_run_can_start_the_daemon() {
         vec!["no-plugin-with-this-verb", "--help"],
         vec!["plugin", "commands"],
         vec!["plugin", "run", "acme.missing"],
+        vec!["--daemon-url=", "plugin", "run", "acme.missing", "status"],
         vec!["--no-autostart", "plugin", "run", "acme.missing", "status"],
     ] {
         let answer = fixture.run(&args);
@@ -395,7 +419,7 @@ async fn plugin_catalog_deadline_covers_receipt_of_the_response_body() {
     );
     use futures_util::StreamExt;
     let (url, server) = plugin_http_fixture(app).await;
-    let command = fixture.command(&["mis-typed-command", "--daemon-url", &url]);
+    let command = fixture.command(&["mis-typed-command", "--json", "--daemon-url", &url]);
     let output = tokio::time::timeout(
         Duration::from_secs(8),
         tokio::process::Command::from(command)

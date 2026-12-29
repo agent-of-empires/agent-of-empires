@@ -1267,7 +1267,7 @@ async fn invoke_cli_command(
     };
     use crate::plugin::worker_requests::{WorkerRef, WorkerRequestError};
     use aoe_plugin_api::CommandCliContext;
-    use tokio::time::{timeout_at, Instant};
+    use tokio::time::Instant;
 
     let deadline = Instant::now() + PLUGIN_CLI_DEADLINE;
     let refuse = api_error_with_code_header;
@@ -1314,24 +1314,8 @@ async fn invoke_cli_command(
                 "This plugin command is not available from the CLI.",
             );
         }
-        (Some(CommandCliContext::Daemon), false, None) => {}
-        (Some(CommandCliContext::Session), false, Some(id)) => {
-            match timeout_at(deadline, state.instances.read()).await {
-                Ok(instances) if instances.iter().any(|session| session.id == id) => {}
-                Ok(_) => {
-                    return refuse(
-                        Code::UnknownSession,
-                        "That Session does not exist on this Daemon.",
-                    )
-                }
-                Err(_) => {
-                    return refuse(
-                        Code::PluginCliTimeout,
-                        "The Daemon timed out checking the Session.",
-                    )
-                }
-            }
-        }
+        (Some(CommandCliContext::Daemon), false, None)
+        | (Some(CommandCliContext::Session), false, Some(_)) => {}
         (_, false, _) => {
             return refuse(
                 Code::PluginCliContext,
@@ -1350,12 +1334,23 @@ async fn invoke_cli_command(
         plugin_id: plugin.id(),
         manifest_hash: &plugin.manifest_hash,
     };
+    let session_id = request.session_id.as_deref();
     let mut params = json!({ "command_id": request.command_id, "argv": request.argv });
-    if let Some(session_id) = request.session_id {
-        params["session_id"] = session_id.into();
+    if let Some(id) = session_id {
+        params["session_id"] = id.into();
     }
+    let context = async {
+        let Some(id) = session_id else {
+            return Ok(None);
+        };
+        let instances = state.instances.read().await;
+        if !instances.iter().any(|session| session.id == id) {
+            return Err(WorkerRequestError::ContextGone);
+        }
+        Ok(Some(instances))
+    };
     let reply = host
-        .request_active_worker(worker, "plugin.command.run", params, deadline)
+        .request_active_worker(worker, "plugin.command.run", params, deadline, context)
         .await;
     let reply = match reply {
         Ok(reply) => reply,
@@ -1375,6 +1370,18 @@ async fn invoke_cli_command(
             return refuse(
                 Code::PluginCliUnsupported,
                 "The plugin worker does not support CLI commands.",
+            );
+        }
+        Err(WorkerRequestError::ContextGone) => {
+            return refuse(
+                Code::UnknownSession,
+                "That Session does not exist on this Daemon.",
+            );
+        }
+        Err(WorkerRequestError::AdmissionTimeout) => {
+            return refuse(
+                Code::PluginCliAdmissionTimeout,
+                "The Daemon timed out before sending the command.",
             );
         }
         Err(WorkerRequestError::Timeout) => {

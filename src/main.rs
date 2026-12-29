@@ -53,11 +53,7 @@ fn is_serve_daemon_child(cli: &Cli) -> bool {
 
 /// Reject disabled Web starts while keeping lifecycle controls available.
 fn serve_unavailable_error(cli: &Cli) -> Option<clap::Error> {
-    if !cli::serve::serve_start_blocked(cli, true) {
-        return None;
-    }
-    let config = agent_of_empires::session::Config::load_or_warn();
-    cli::serve::serve_start_blocked(cli, cli::serve::web_disabled(&config)).then(|| {
+    cli::serve::serve_start_blocked(cli).then(|| {
         Cli::command().error(
             clap::error::ErrorKind::InvalidSubcommand,
             "unrecognized subcommand 'serve'",

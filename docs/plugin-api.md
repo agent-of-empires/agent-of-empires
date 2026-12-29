@@ -515,7 +515,7 @@ description = "Show the status summary."
 
 | Key | Type | Required | Notes |
 |---|---|---|---|
-| `id` | string | yes | Command id. Empty is unaddressable. |
+| `id` | string | yes | Nonempty command id. With `cli`, it must not start with `-` or contain NUL. |
 | `title` | string | no | Display name. |
 | `description` | string | no | Help text. |
 | `action` | table | no | A client-executed action. Requires `api_version >= 6` and the `browser_open` capability. |

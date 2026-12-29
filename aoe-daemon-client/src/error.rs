@@ -41,6 +41,7 @@ pub enum ApiErrorCode {
     PluginCliArguments,
     PluginCliReply,
     PluginCliTimeout,
+    PluginCliAdmissionTimeout,
     PluginCliWorkerGone,
     /// The target session does not exist.
     UnknownSession,
@@ -253,6 +254,7 @@ impl ApiErrorCode {
             Self::PluginCliArguments => "plugin_cli_arguments",
             Self::PluginCliReply => "plugin_cli_reply",
             Self::PluginCliTimeout => "plugin_cli_timeout",
+            Self::PluginCliAdmissionTimeout => "plugin_cli_admission_timeout",
             Self::PluginCliWorkerGone => "plugin_cli_worker_gone",
             Self::UnknownSession => "unknown_session",
             Self::NoHost => "no_host",
@@ -483,7 +485,9 @@ impl ApiErrorCode {
             Self::ProviderNoWorker | Self::ProviderQueueFull | Self::NoHost => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
-            Self::ProviderTimeout | Self::PluginCliTimeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::ProviderTimeout | Self::PluginCliTimeout | Self::PluginCliAdmissionTimeout => {
+                StatusCode::GATEWAY_TIMEOUT
+            }
             Self::PluginCliUnsupported | Self::PluginCliContext => StatusCode::BAD_REQUEST,
             Self::PluginCliArguments => StatusCode::PAYLOAD_TOO_LARGE,
             Self::PluginCliReply | Self::PluginCliWorkerGone => StatusCode::BAD_GATEWAY,
@@ -613,6 +617,7 @@ impl ApiErrorCode {
             b"plugin_cli_arguments" => Self::PluginCliArguments,
             b"plugin_cli_reply" => Self::PluginCliReply,
             b"plugin_cli_timeout" => Self::PluginCliTimeout,
+            b"plugin_cli_admission_timeout" => Self::PluginCliAdmissionTimeout,
             b"plugin_cli_worker_gone" => Self::PluginCliWorkerGone,
             b"unknown_session" => Self::UnknownSession,
             b"no_host" => Self::NoHost,
@@ -1180,6 +1185,7 @@ mod tests {
             PluginCliArguments,
             PluginCliReply,
             PluginCliTimeout,
+            PluginCliAdmissionTimeout,
             PluginCliWorkerGone,
             UnknownSession,
             NoHost,

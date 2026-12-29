@@ -2,12 +2,12 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io::{self, Write};
 use std::time::Duration;
 
-use clap::{Arg, ArgAction, ArgMatches, Args, Command, CommandFactory, Subcommand};
+use clap::{Arg, Args, Command, CommandFactory, Subcommand};
 use reqwest::StatusCode;
 use tokio::time::{timeout_at, Instant};
 
@@ -80,6 +80,7 @@ fn aliases<'a>(core: &Command, catalog: &'a PluginCommandCatalog) -> Aliases<'a>
                 !verb.is_empty()
                     && verb != "help"
                     && !verb.starts_with('-')
+                    && !verb.starts_with("__")
                     && !verb.chars().any(|c| c.is_whitespace() || c.is_control())
             };
             (valid(&cli.verb) && cli.group.as_ref().is_none_or(|group| valid(&group.verb)))
@@ -166,15 +167,16 @@ pub fn handle_parse_error(args: &[OsString], error: clap::Error) -> i32 {
         .clone()
         .allow_external_subcommands(true)
         .try_get_matches_from(args);
-    let external = parsed
-        .as_ref()
-        .ok()
-        .and_then(ArgMatches::subcommand)
-        .map(|(verb, _)| verb)
-        .filter(|verb| *verb != "help" && core.find_subcommand(verb).is_none());
-    let Some(verb) = external else {
+    let external = parsed.as_ref().ok().and_then(|root| {
+        let (verb, tail) = root.subcommand()?;
+        (verb != "help" && core.find_subcommand(verb).is_none()).then_some((root, verb, tail))
+    });
+    let Some((root, verb, tail)) = external else {
         // Partial matches select the failure exit only. Never dispatch a partial parse.
         let run = core
+            .mut_arg("daemon_url", |arg| {
+                arg.value_parser(clap::value_parser!(OsString))
+            })
             .ignore_errors(true)
             .try_get_matches_from(args)
             .ok()
@@ -186,33 +188,12 @@ pub fn handle_parse_error(args: &[OsString], error: clap::Error) -> i32 {
             .unwrap_or(false);
         return print_parse_error(&error, if run { FAILED } else { error.exit_code() });
     };
-    // Recover global flags after an unknown verb without treating argv after `--` as options.
-    let end = args
-        .iter()
-        .position(|arg| arg == "--")
-        .unwrap_or(args.len());
-    let probe = core
-        .clone()
-        .subcommand(
-            Command::new(verb.to_owned())
-                .disable_help_flag(true)
-                .arg(
-                    Arg::new("plugin_help")
-                        .long("help")
-                        .short('h')
-                        .action(ArgAction::SetTrue),
-                )
-                .arg(session_arg())
-                .arg(Arg::new("words").num_args(0..)),
-        )
-        .try_get_matches_from(&args[..end]);
-    let Ok(probe) = probe else {
-        return print_parse_error(&error, FAILED);
+    let url = root.get_one::<String>("daemon_url").map(String::as_str);
+    let tail = tail.try_get_raw("").ok().flatten().into_iter().flatten();
+    let (url, explicit_help) = match alias_selection(url, tail) {
+        Ok(selection) => selection,
+        Err(message) => return failure(message, false),
     };
-    let explicit_help = probe
-        .subcommand_matches(verb)
-        .is_some_and(|sub| sub.get_flag("plugin_help"));
-    let url = probe.get_one::<String>("daemon_url").map(String::as_str);
     let submitted = &Cell::new(false);
     run_cli(interruptible(submitted, async move {
         let (client, catalog) = match catalog(url, false).await {
@@ -252,6 +233,39 @@ pub fn handle_parse_error(args: &[OsString], error: clap::Error) -> i32 {
             .collect();
         invoke(&client, entry, session, argv, submitted).await
     }))
+}
+
+fn alias_selection<'a>(
+    mut url: Option<&'a str>,
+    mut tail: impl Iterator<Item = &'a OsStr>,
+) -> Result<(Option<&'a str>, bool), &'static str> {
+    let mut help = false;
+    while let Some(arg) = tail.next() {
+        let bytes = arg.as_encoded_bytes();
+        let value = match bytes {
+            b"--" => break,
+            b"--help" | b"-h" => {
+                help = true;
+                continue;
+            }
+            b"--daemon-url" => tail
+                .next()
+                .map(OsStr::as_encoded_bytes)
+                .filter(|value| !value.starts_with(b"-")),
+            _ => match bytes.strip_prefix(b"--daemon-url=") {
+                Some(value) => Some(value),
+                None => continue,
+            },
+        };
+        let value = value
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .filter(|value| !value.trim().is_empty())
+            .ok_or("Supply a valid URL to --daemon-url.")?;
+        if url.replace(value).is_some() {
+            return Err("Supply --daemon-url only once.");
+        }
+    }
+    Ok((url, help))
 }
 
 pub async fn run_explicit(command: CliCommands, url: Option<&str>, no_autostart: bool) -> i32 {
@@ -406,23 +420,29 @@ async fn catalog(
         result => result?,
     };
     timeout_at(deadline, async move {
-        let client = HttpClient::new(endpoint)?
-            .single_attempt_daemon_client()
-            .await?;
-        let catalog = client
-            .plugin_command_catalog()
-            .await
-            .map_err(|error| match error {
-                DaemonClientError::Status {
-                    status: StatusCode::NOT_FOUND,
-                    code: None,
-                    ..
-                } => CatalogError::Client(
-                    "this Daemon does not provide a plugin command catalog; upgrade the Daemon",
-                ),
-                DaemonClientError::Timeout => CatalogError::Timeout,
-                other => CatalogError::Client(client_error(&other).0),
-            })?;
+        let auth = HttpClient::new(endpoint)?;
+        let client = auth.single_attempt_daemon_client().await?;
+        let catalog = client.plugin_command_catalog().await;
+        if matches!(
+            &catalog,
+            Err(DaemonClientError::Status {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            })
+        ) {
+            auth.forget_passphrase_session().await;
+        }
+        let catalog = catalog.map_err(|error| match error {
+            DaemonClientError::Status {
+                status: StatusCode::NOT_FOUND,
+                code: None,
+                ..
+            } => CatalogError::Client(
+                "this Daemon does not provide a plugin command catalog; upgrade the Daemon",
+            ),
+            DaemonClientError::Timeout => CatalogError::Timeout,
+            other => CatalogError::Client(client_error(&other).0),
+        })?;
         Ok((client, catalog))
     })
     .await
@@ -466,22 +486,27 @@ async fn invoke(
     submitted.set(true);
     match client.invoke_plugin_cli(&request).await {
         Ok(result) if result.valid() => {
-            let mut out = io::stdout().lock();
-            let stdout = out
-                .write_all(result.stdout.as_bytes())
-                .and_then(|()| out.flush());
-            let mut err = io::stderr().lock();
-            let stderr = err
-                .write_all(result.stderr.as_bytes())
-                .and_then(|()| err.flush());
-            drop((out, err));
-            if stdout.is_err() || stderr.is_err() {
-                return failure(
+            submitted.set(false);
+            match tokio::task::spawn_blocking(move || {
+                let mut out = io::stdout().lock();
+                let stdout = out
+                    .write_all(result.stdout.as_bytes())
+                    .and_then(|()| out.flush());
+                drop(out);
+                let mut err = io::stderr().lock();
+                let stderr = err
+                    .write_all(result.stderr.as_bytes())
+                    .and_then(|()| err.flush());
+                stdout.and(stderr).map(|()| result.exit_code)
+            })
+            .await
+            {
+                Ok(Ok(code)) => code,
+                _ => failure(
                     "The command finished, but its output could not be written.",
                     false,
-                );
+                ),
             }
-            result.exit_code
         }
         Ok(_) => failure("The plugin returned an invalid command result.", true),
         Err(error) => {
@@ -531,6 +556,9 @@ fn client_error(error: &DaemonClientError) -> (&'static str, bool) {
             ),
             Code::PluginCliReply => ("The plugin returned an invalid command result.", true),
             Code::PluginCliTimeout => ("The plugin command timed out.", true),
+            Code::PluginCliAdmissionTimeout => {
+                ("The Daemon timed out before sending the command.", false)
+            }
             Code::PluginCliWorkerGone => ("The plugin worker stopped before answering.", true),
             _ => ("The selected Daemon refused the request.", true),
         },
