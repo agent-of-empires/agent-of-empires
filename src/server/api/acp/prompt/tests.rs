@@ -2846,7 +2846,8 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
     set_mode(0o700);
     assert_eq!(send("read this").await, StatusCode::ACCEPTED);
     assert_eq!(std::fs::read(files.join("1/cells.zip")).unwrap(), b"cells");
-    let root = AttachmentRoot::new(project.path()).unwrap();
+    let mut root = AttachmentRoot::new(project.path()).unwrap();
+    root.numbers = [1].into();
     assert_eq!(recorded(), [root]);
 
     // An agent that is gone gets no prompt, and sending it again saves the file again.

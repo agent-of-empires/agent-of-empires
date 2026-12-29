@@ -6012,6 +6012,8 @@ mod tests {
             instance.sandbox_info = None;
             instance.attachment_roots = vec![AttachmentRoot::new(&worktree).unwrap()];
             save_in(&worktree, &instance.id, Some("notes.txt"));
+            let moved = save_in(&worktree, &instance.id, Some("moved.txt"));
+            std::fs::remove_file(moved).unwrap();
             let edited = save_in(&worktree, &instance.id, Some("q3.xlsx"));
             std::fs::write(&edited, "filled in").unwrap();
 
@@ -6020,13 +6022,15 @@ mod tests {
             let result = perform_deletion(&request);
             let errors = result.errors.join("; ");
             assert!(errors.contains("q3.xlsx"), "{errors}");
-            assert!(!errors.contains("notes.txt"), "only what changed: {errors}");
+            assert!(errors.contains("(1;"), "only what changed: {errors}");
             assert_eq!(std::fs::read(&edited).unwrap(), b"filled in");
 
-            std::fs::remove_file(&edited).unwrap();
+            // The refusal changed nothing, so the file is known again once the edit is undone.
+            std::fs::write(&edited, "cells").unwrap();
+            request.delete_worktree = false;
             let result = perform_deletion(&request);
             assert!(result.success, "{:?}", result.errors);
-            assert!(!worktree.exists());
+            assert!(worktree.exists() && !edited.exists());
         }
 
         /// Regression for the silent-data-destruction bug introduced by

@@ -2288,20 +2288,40 @@ impl SessionService {
     ) -> anyhow::Result<SavedFiles> {
         let project = instance.project_path.clone();
         let root = move || AttachmentRoot::new(project.as_ref());
-        let root = tokio::task::spawn_blocking(root).await??;
-        if !instance.attachment_roots.contains(&root) {
+        let mut root = tokio::task::spawn_blocking(root).await??;
+        let id = instance.id.clone();
+        let mut known = instance.attachment_roots.iter();
+        if !known.any(|known| known.same_folder(&root)) {
             // Before the first file is there, so that deleting the Session always finds it.
-            let record = move |row: &mut Instance, _: &mut PendingTurnClear| {
-                row.attachment_roots.push(root);
-                let undo: Undo = Box::new(|row| drop(row.attachment_roots.pop()));
-                ((), Some(undo))
-            };
-            let stored = self.mutate_instance_persisted_with(&instance.id, record);
-            let stored = matches!(stored.await, Some(((), Ok(()))));
-            anyhow::ensure!(stored, "the Session's record could not be written");
+            self.record_attached(&id, root.clone()).await?;
         }
         let save = move || crate::server::api::save_attachments(&instance, &files);
-        tokio::task::spawn_blocking(save).await?
+        let saved = tokio::task::spawn_blocking(save).await??;
+        root.numbers = saved.numbers();
+        self.record_attached(&id, root).await?;
+        Ok(saved)
+    }
+
+    /// Adds `root`, or its numbers where the Session has the folder already.
+    async fn record_attached(
+        self: &Arc<Self>,
+        id: &str,
+        root: AttachmentRoot,
+    ) -> anyhow::Result<()> {
+        let record = move |row: &mut Instance, _: &mut PendingTurnClear| {
+            let before = row.attachment_roots.clone();
+            let mut known = row.attachment_roots.iter_mut();
+            match known.find(|known| known.same_folder(&root)) {
+                Some(known) => known.numbers.extend(root.numbers),
+                None => row.attachment_roots.push(root),
+            }
+            let undo: Undo = Box::new(|row| row.attachment_roots = before);
+            ((), Some(undo))
+        };
+        let stored = self.mutate_instance_persisted_with(id, record).await;
+        let stored = matches!(stored, Some(((), Ok(()))));
+        anyhow::ensure!(stored, "the Session's record could not be written");
+        Ok(())
     }
 
     /// `text` with the configured default instructions prepended when it is the

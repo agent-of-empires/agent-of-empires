@@ -210,9 +210,6 @@ pub fn may_have_uncommitted_changes(worktree_path: &Path) -> bool {
 
 fn dirty_files(worktree_path: &Path) -> Result<Vec<String>, git2::Error> {
     let repo = open_repo_at(worktree_path)?;
-    // Else git would hide an attached file that the agent has edited.
-    let shown = attached_files::show_changed(worktree_path);
-
     let mut opts = git2::StatusOptions::new();
     opts.include_untracked(true)
         .recurse_untracked_dirs(true)
@@ -228,9 +225,16 @@ fn dirty_files(worktree_path: &Path) -> Result<Vec<String>, git2::Error> {
         let label = describe_status(entry.status());
         out.push(format!("{} {}", label, path));
     }
-    if let Err(error) = shown {
-        tracing::warn!(target: "git.worktree", "attached files not checked: {error:#}");
-        out.push(format!("unreadable {}", attached_files::DIR));
+    // Git hides an attached file, also once the agent has edited it.
+    match attached_files::changed(worktree_path) {
+        Ok(files) => {
+            let files = files.iter().map(|file| file.display());
+            out.extend(files.map(|file| format!("modified {file}")));
+        }
+        Err(error) => {
+            tracing::warn!(target: "git.worktree", "attached files not checked: {error:#}");
+            out.push(format!("unreadable {}", attached_files::DIR));
+        }
     }
     Ok(out)
 }

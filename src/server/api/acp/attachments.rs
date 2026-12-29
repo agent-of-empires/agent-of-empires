@@ -1,13 +1,18 @@
 //! Prompt attachment validation, and the files an agent cannot take inline.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
+use anyhow::Context;
 use axum::http::StatusCode;
 
 use crate::acp::event_store::AttachmentBlob;
 use crate::acp::protocol::PromptAttachmentUpload;
+use crate::containers::DockerContainer;
 use crate::daemon::PromptAttachmentKind;
-use crate::server::api::sessions::inspect_sandbox;
+use crate::process::run_with_timeout;
 use crate::server::AppState;
 use crate::session::attached_files::{self, SavedFiles};
 use crate::session::{AnchoredDir, Instance};
@@ -54,30 +59,46 @@ pub(crate) fn save_attachments(
     instance: &Instance,
     files: &[AttachmentBlob],
 ) -> anyhow::Result<SavedFiles> {
+    save_and_read(instance, files, read_in_sandbox)
+}
+
+fn save_and_read(
+    instance: &Instance,
+    files: &[AttachmentBlob],
+    read: impl FnOnce(&str, &[String]) -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<SavedFiles> {
     let project = Path::new(&instance.project_path);
     let worktree = AnchoredDir::open_traversal(&project.canonicalize()?)?;
     if !instance.is_sandboxed() {
         return attached_files::save(worktree, project.into(), &instance.id, files);
     }
-    let sandbox = inspect_sandbox(instance, false).map_err(anyhow::Error::msg)?;
-    let info = instance.sandbox_info.as_ref();
-    if let Some(mounted) = info.and_then(|info| info.workspace_root_identity) {
-        // The container keeps the folder it was made with, whatever is at that path now.
-        let same = worktree.directory_identity()? == mounted;
-        anyhow::ensure!(same, "the Sandbox has another folder than this one");
-    }
     let agent_root = instance.container_workdir().into();
     let saved = attached_files::save(worktree, agent_root, &instance.id, files)?;
-    for (_, host, agent) in saved.places() {
-        let shared = sandbox.host_path(&agent, false);
-        let shared = shared.and_then(|path| path.canonicalize().ok());
-        let path = agent.display();
-        anyhow::ensure!(
-            shared == Some(host),
-            "the Sandbox has something else at {path}"
-        );
-    }
+    // The container can have another folder there, or an agent user who may not open the files.
+    let mut paths: HashMap<_, _> = saved.places().map(|(id, _, path)| (id, path)).collect();
+    let paths = files
+        .iter()
+        .filter_map(|file| paths.remove(file.id.as_str()));
+    let paths: Vec<_> = paths.map(|path| path.display().to_string()).collect();
+    let seen = read(&instance.id, &paths)?;
+    let same = files.iter().flat_map(|file| &file.data).eq(&seen);
+    anyhow::ensure!(same, "the Sandbox has something else at {paths:?}");
     Ok(saved)
+}
+
+/// What the agent's user reads at `paths`: like the agent, `exec` runs as the container's user.
+fn read_in_sandbox(session_id: &str, paths: &[String]) -> anyhow::Result<Vec<u8>> {
+    let container = DockerContainer::from_session_id(session_id);
+    let cat = [&["cat".to_string()][..], paths].concat();
+    let argv = container.build_exec_argv("", &cat);
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]).stdin(Stdio::null());
+    let output = run_with_timeout(&mut command, Duration::from_secs(30))?;
+    let output = output.context("the Sandbox did not answer")?;
+    let error = String::from_utf8_lossy(&output.stderr);
+    let read = output.status.success();
+    anyhow::ensure!(read, "not readable in the Sandbox: {error}");
+    Ok(output.stdout)
 }
 
 /// `mime` if a browser may show it under the dashboard's origin. Everything else is a download.
@@ -210,10 +231,9 @@ mod tests {
         }
     }
 
+    /// A container keeps the folder it was made with, and its user may not open the daemon's files.
     #[test]
     fn a_sandboxed_agent_gets_a_path_it_can_read() {
-        use crate::containers::container_interface::{InspectedContainer, VolumeMount};
-        use crate::server::api::sessions::INSPECT_HOOK;
         let (repo, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let mut instance = Instance::new("s", repo.path().to_str().unwrap());
         let sandbox = serde_json::json!({
@@ -221,41 +241,31 @@ mod tests {
             "container_workdir": "/workspace/repo",
         });
         instance.sandbox_info = serde_json::from_value(sandbox).unwrap();
-        let mount = |host: &tempfile::TempDir, container: &str| VolumeMount {
-            host_path: host.path().to_string_lossy().into_owned(),
-            container_path: container.into(),
-            read_only: false,
+        let mut files = ["application/zip"; 2].map(file);
+        files[1].id = "second".into();
+        files[1].data = b"more".to_vec();
+        let save = |mounted: &Path| {
+            let read = |_: &str, paths: &[String]| {
+                let inside = |path: &String| path.replace("/workspace/repo/", "");
+                let host = paths.iter().map(|path| mounted.join(inside(path)));
+                let read = host.map(std::fs::read);
+                Ok(read.collect::<Result<Vec<_>, _>>()?.concat())
+            };
+            let saved = save_and_read(&instance, &files, read).ok()?;
+            let path = saved.places().find(|(id, ..)| *id == "second");
+            path.map(|(_, _, path)| path)
         };
-        let mut container = InspectedContainer {
-            id: "box".into(),
-            running: true,
-            runtime_handler: None,
-            bind_mounts: vec![mount(&repo, "/workspace/repo")],
-            ordinary_mounts: vec![],
-            opaque_mounts: vec![],
-        };
-        let save = |instance: &Instance, container: &InspectedContainer| {
-            let container = container.clone();
-            INSPECT_HOOK.set(Some(Box::new(move |_| Some(container.clone()))));
-            let saved = save_attachments(instance, &[file("application/zip")]);
-            INSPECT_HOOK.take();
-            Some(saved.ok()?.places().next()?.2)
-        };
-        let mut made_with = |folder: &tempfile::TempDir| {
-            let folder = AnchoredDir::open(&folder.path().canonicalize().unwrap()).unwrap();
-            let info = instance.sandbox_info.as_mut().unwrap();
-            info.workspace_root_identity = Some(folder.directory_identity().unwrap());
-            instance.clone()
-        };
-        let (instance, replaced) = (made_with(&repo), made_with(&other));
-        let path = "/workspace/repo/.aoe-attachments/1/a.zip";
-        assert_eq!(save(&instance, &container), Some(path.into()));
-        assert_eq!(save(&replaced, &container), None);
-        // A second mount of the checkout is not where the agent works.
-        let hiding = mount(&other, "/workspace/repo/.aoe-attachments");
-        let mirror = mount(&repo, "/mirror");
-        container.bind_mounts.extend([hiding, mirror]);
-        assert_eq!(save(&instance, &container), None);
+        let path = "/workspace/repo/.aoe-attachments/2/a.zip";
+        assert_eq!(save(repo.path()), Some(path.into()));
+        assert_eq!(save(other.path()), None);
+        // An older file at that path is not the one that was sent.
+        for number in ["1", "2"] {
+            let dir = other.path().join(".aoe-attachments").join(number);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.zip"), "old").unwrap();
+        }
+        assert_eq!(save(other.path()), None);
+        assert!(!repo.path().join(".aoe-attachments").exists());
     }
 
     #[test]

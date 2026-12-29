@@ -537,6 +537,9 @@
         {
           "admin": "string",
           "checkout": "string",
+          "numbers": [
+            "number"
+          ],
           "path": "string"
         }
       ],

@@ -1,7 +1,7 @@
 //! Files sent with a prompt that the agent cannot take inline. They lie in the Session's worktree,
 //! which a sandbox mounts too, until the Session is deleted.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,12 @@ impl SavedFiles {
         })
     }
 
+    /// The numbers of the files' directories.
+    pub fn numbers(&self) -> BTreeSet<u32> {
+        let dirs = self.paths.values().filter_map(|path| path.parent());
+        dirs.filter_map(number).collect()
+    }
+
     /// Keeps the files until the Session is deleted.
     pub fn keep(mut self) {
         self.paths.clear();
@@ -72,6 +78,9 @@ pub struct AttachmentRoot {
     /// The linked worktree's directory in the repository, which says where the worktree is now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admin: Option<PathBuf>,
+    /// The Session's numbered directories, to know them when their markers can't be read.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub numbers: BTreeSet<u32>,
 }
 
 /// What failed, with the path that it is about.
@@ -95,27 +104,21 @@ impl AttachmentRoot {
             checkout,
             path,
             admin,
+            numbers: BTreeSet::new(),
         })
     }
 
-    /// Removes the files that the Session saved here, and nothing else that was put there.
+    pub fn same_folder(&self, other: &Self) -> bool {
+        (&self.checkout, &self.path, &self.admin) == (&other.checkout, &other.path, &other.admin)
+    }
+
+    /// Removes the files that the Session saved here, and nothing else that was put there. What
+    /// fails stays as it was, for the next try.
     pub(crate) fn remove(&self, session_id: &str) -> Result<(), Failure> {
         // The worktree moves when another Session in it gets a project.
         let now = self.admin.as_deref().and_then(GitWorktree::worktree_of);
-        let mut found = false;
-        let mut failed = None;
-        for checkout in now.iter().chain([&self.checkout]) {
-            let folder = checkout.join(&self.path);
-            match remove_from(&folder, session_id) {
-                Ok(here) => found |= here,
-                Err(error) => failed = Some((folder.join(DIR), error)),
-            }
-        }
-        // The files are in one of the two places only.
-        match failed {
-            Some(failure) if !found => Err(failure),
-            _ => Ok(()),
-        }
+        let folder = now.as_ref().unwrap_or(&self.checkout).join(&self.path);
+        remove_from(&folder, session_id, &self.numbers).map_err(|error| (folder.join(DIR), error))
     }
 }
 
@@ -256,19 +259,18 @@ pub fn missing_note(files: &[AttachmentBlob]) -> String {
     )
 }
 
-/// Removes the files that the Session saved in `folder`. Returns whether there were any.
-fn remove_from(folder: &Path, session_id: &str) -> Result<bool> {
+/// Removes the files that the Session saved in `folder`. `numbers` are its directories there.
+fn remove_from(folder: &Path, session_id: &str, numbers: &BTreeSet<u32>) -> Result<()> {
     let Some(worktree) = AnchoredDir::find(folder)? else {
-        return Ok(false);
+        return Ok(());
     };
-    let mut found = Ok(false);
+    let mut result = Ok(());
     for dir in numbered(&worktree)? {
         let marker = match worktree.read_regular(&dir.join(MARKER), 1024) {
             Ok(marker) => marker.unwrap_or_default(),
             Err(error) => {
-                // The Session's own only when none of its files turns up.
-                if !matches!(found, Ok(true)) {
-                    found = Err(error);
+                if number(&dir).is_some_and(|number| numbers.contains(&number)) {
+                    result = Err(error);
                 }
                 continue;
             }
@@ -276,50 +278,61 @@ fn remove_from(folder: &Path, session_id: &str) -> Result<bool> {
         let Some(name) = marked_file(&marker, session_id) else {
             continue;
         };
-        if is_unchanged(&worktree, &dir, session_id, &name, &marker) {
-            discard(&worktree, &dir.join(name))?;
-        } else {
+        let file = dir.join(name);
+        let removed = match is_unchanged(&worktree, &file, session_id, &marker) {
+            Ok(true) => discard(&worktree, &file),
             // Without its marker, git shows the changed file.
-            discard(&worktree, &dir.join(MARKER))?;
-        }
-        found = Ok(true);
+            Ok(false) => discard(&worktree, &dir.join(MARKER)),
+            Err(error) => Err(error),
+        };
+        result = removed.and(result);
     }
-    found
+    result
 }
 
-/// Whether the file is still the one that was saved. One that can't be read was replaced.
+/// Whether the file is still the one that was saved.
 fn is_unchanged(
     worktree: &AnchoredDir,
-    dir: &Path,
+    file: &Path,
     session_id: &str,
-    name: &str,
     marker: &[u8],
-) -> bool {
-    let data = worktree.read_regular(&dir.join(name), MAX_BYTES);
-    let text = data.map(|data| data.map(|data| marker_text(session_id, name, &data)));
-    matches!(text, Ok(Some(text)) if text.as_bytes() == marker)
+) -> Result<bool> {
+    let name = file.file_name().and_then(|name| name.to_str());
+    let data = worktree.read_regular(file, MAX_BYTES)?;
+    let text = data.map(|data| marker_text(session_id, name.unwrap_or_default(), &data));
+    Ok(text.is_some_and(|text| text.as_bytes() == marker))
 }
 
-/// Takes the marker from every file in `folder` that was changed, whichever Session saved it, so
-/// that git shows it as work that isn't committed.
-pub(crate) fn show_changed(folder: &Path) -> Result<()> {
+/// The files in `folder` that were changed, whichever Session saved them. Git hides them.
+pub(crate) fn changed(folder: &Path) -> Result<Vec<PathBuf>> {
+    let mut changed = Vec::new();
     let Some(worktree) = AnchoredDir::find(folder)? else {
-        return Ok(());
+        return Ok(changed);
     };
     let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     for dir in numbered(&worktree)? {
-        let marker = worktree.read_regular(&dir.join(MARKER), 1024);
-        let marker = marker?.unwrap_or_default();
+        let marker = worktree.read_regular(&dir.join(MARKER), 1024)?;
+        let marker = marker.unwrap_or_default();
         let Some(session_id) = marked_session(&marker) else {
             continue;
         };
-        let changed = marked_file(&marker, session_id)
-            .is_some_and(|name| !is_unchanged(&worktree, &dir, session_id, &name, &marker));
-        if changed {
-            discard(&worktree, &dir.join(MARKER))?;
+        let Some(name) = marked_file(&marker, session_id) else {
+            continue;
+        };
+        let file = dir.join(name);
+        // One that is gone is nothing to lose.
+        if worktree.regular_lookup(&file)?.is_some()
+            && !is_unchanged(&worktree, &file, session_id, &marker)?
+        {
+            changed.push(file);
         }
     }
-    Ok(())
+    Ok(changed)
+}
+
+/// The number of a directory, unless it has another name.
+fn number(dir: &Path) -> Option<u32> {
+    dir.file_name()?.to_str()?.parse().ok()
 }
 
 /// The directories in `worktree` that can hold a saved file, also another Session's or one that
@@ -330,9 +343,8 @@ fn numbered(worktree: &AnchoredDir) -> Result<Vec<PathBuf>> {
         return Ok(dirs);
     }
     for name in worktree.read_dir_complete(Path::new(DIR), usize::MAX)? {
-        let number = name.to_str().and_then(|name| name.parse::<u32>().ok());
         let dir = Path::new(DIR).join(name);
-        if number.is_some() && !matches!(worktree.directory_modified(&dir), Ok(None)) {
+        if number(&dir).is_some() && !matches!(worktree.directory_modified(&dir), Ok(None)) {
             dirs.push(dir);
         }
     }
@@ -424,17 +436,24 @@ pub(crate) mod tests {
         // One from a sandbox can be closed to AoE.
         let closed = files.join("5");
         std::fs::create_dir(&closed).unwrap();
-        let set_mode = |mode| std::fs::set_permissions(&closed, PermissionsExt::from_mode(mode));
-        set_mode(0).unwrap();
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+        };
+        set_mode(&closed, 0);
 
-        let root = AttachmentRoot::new(repo.path()).unwrap();
-        save_in(repo.path(), "session", name);
-        let removed = root.remove("session");
-        // With none of its files left, the closed one may be the Session's own.
-        let unsure = root.remove("session");
-        set_mode(0o700).unwrap();
-        removed.unwrap();
-        assert!(unsure.is_err() || nix::unistd::geteuid().is_root());
+        let mut root = AttachmentRoot::new(repo.path()).unwrap();
+        root.numbers = [2, 4, 6, 7].into();
+        // Neither says that the file was changed, so the Session stays for another try.
+        for whole_folder in [false, true] {
+            let file = save_in(repo.path(), "session", name);
+            let path = if whole_folder { file.parent().unwrap() } else { &file };
+            set_mode(path, 0);
+            let removed = root.remove("session");
+            set_mode(path, 0o700);
+            assert!(removed.is_err() || nix::unistd::geteuid().is_root());
+        }
+        root.remove("session").unwrap();
+        set_mode(&closed, 0o700);
         for (path, expected) in [
             ("1/a.csv", Some("agent")),
             ("2/a.csv", None),
@@ -446,7 +465,7 @@ pub(crate) mod tests {
             let left = std::fs::read_to_string(files.join(path)).ok();
             assert_eq!(left.as_deref(), expected, "{path}");
         }
-        assert!(!files.join("6").exists());
+        assert!(!files.join("6").exists() && !files.join("7").exists());
     }
 
     #[test]
