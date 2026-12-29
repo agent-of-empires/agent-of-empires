@@ -1253,6 +1253,8 @@ run this command? (y/n)
                 "loading ⠹",
                 "┃\n◎ Working esc cancel    MAI-Code-1-Flash",
                 "\u{276f}\n────────\n ◉ Running bash · 19s · 22.3 KiB ctrl+c interrupt",
+                "   > quoted line\n\u{276f}\n────────\n ◎ Working ctrl+c interrupt",
+                "/ commands · ? help · tab next tab\n\u{276f}\n────────\n ◎ Working ctrl+c interrupt",
             ],
         );
         assert_all(
