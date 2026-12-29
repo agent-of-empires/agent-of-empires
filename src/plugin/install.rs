@@ -3730,6 +3730,7 @@ mod tests {
                 panic!("{error:#}");
             }
         };
+        let (anchored, original) = assert_then_reap_staging_child(&mut daemon, |_daemon| {
         assert!(
             recover_stale_staging().is_err(),
             "live operation exclusion must hold"
