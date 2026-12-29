@@ -5526,7 +5526,6 @@ async fn a_terminal_fork_follows_the_sources_sandbox() {
             and("worktree_branch", "forked".into()),
             Refused("worktree"),
         ),
-        // Last: its failed launch can leave a row that a later snapshot would also match.
         ("fork_from", &boxed, serde_json::json!({}), Host),
     ];
     let mut problems = Vec::new();
@@ -5544,23 +5543,27 @@ async fn a_terminal_fork_follows_the_sources_sandbox() {
             _ => parent.as_str().into(),
         };
         let _ = std::fs::remove_file(&at_launch);
-        let before = storage.load().unwrap().len();
+        let before: Vec<String> = storage
+            .load()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
         let (status, _, body) = post_create_raw(&state, request).await;
         let launched: Vec<Instance> = std::fs::read(&at_launch)
             .map(|rows| serde_json::from_slice(&rows).unwrap())
             .unwrap_or_default();
-        let fork = launched.iter().find(|row| {
-            row.resume_intent
-                == crate::session::ResumeIntent::Fork {
-                    from: parent.clone(),
-                }
-        });
+        let from = parent.clone();
+        let intent = crate::session::ResumeIntent::Fork { from };
+        let fork = launched
+            .iter()
+            .find(|row| !before.contains(&row.id) && row.resume_intent == intent);
         let ok = match (want, fork) {
             (Refused(says), None) => {
                 status == StatusCode::BAD_REQUEST
                     && body["error"] == "fork_unsupported"
                     && body["message"].as_str().is_some_and(|m| m.contains(says))
-                    && storage.load().unwrap().len() == before
+                    && storage.load().unwrap().len() == before.len()
             }
             (Host, Some(fork)) => !fork.is_sandboxed(),
             (Boxed, Some(fork)) => fork.sandbox_info.as_ref().is_some_and(|sandbox| {
