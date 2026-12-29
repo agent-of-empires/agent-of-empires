@@ -52,6 +52,10 @@ pub struct PluginPageView {
     pub deep_link: bool,
     /// The page's plugin answers the command palette's search.
     pub search: bool,
+    /// The worker that answers it now, which another start names differently. Set by the Daemon's
+    /// response; missing while none can.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_worker: Option<String>,
     /// `"header"` or `"sidebar"`: where the desktop dashboard lists the page.
     pub placement: &'static str,
     /// The page opted in to showing the session it opens in a split pane.
@@ -144,6 +148,7 @@ impl LoadedPlugin {
                 capabilities: self.capability_ids(),
                 deep_link: u.deep_link,
                 search: u.search.is_some(),
+                search_worker: None,
                 placement: u.placement.unwrap_or_default().as_str(),
                 split_view: u.split_view,
                 // The page is served with them only while its file matches the revision.

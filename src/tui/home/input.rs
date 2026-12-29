@@ -5116,7 +5116,7 @@ impl HomeView {
     }
 
     /// Tell the palette which pages can be searched now. True when that changed.
-    fn update_palette_pages(&mut self) -> bool {
+    pub(super) fn update_palette_pages(&mut self) -> bool {
         let Some(palette) = &mut self.command_palette else {
             return false;
         };
@@ -5127,15 +5127,15 @@ impl HomeView {
                 plugin_id: page.plugin_id.clone(),
                 id: page.id.clone(),
                 title: page.title.clone(),
+                worker: page.search_worker.clone(),
             })
             .collect();
-        palette.set_search_pages(pages, snapshot.registry_revision)
+        palette.set_search_pages(pages)
     }
 
     /// Ask the plugins once the typing pauses, and show what they answered. True when the palette
     /// changed.
     pub fn tick_palette_search(&mut self, now: std::time::Instant) -> bool {
-        let pages_changed = self.update_palette_pages();
         let Some(palette) = &mut self.command_palette else {
             return false;
         };
@@ -5143,7 +5143,7 @@ impl HomeView {
             let answers = (self.session_feed).search_plugin_pages(palette.search_pages(), &query);
             palette.await_answers(answers);
         }
-        palette.apply_answers() || pages_changed
+        palette.apply_answers()
     }
 
     /// Apply a palette pick: `Key` re-enters the action dispatch with the synthesized

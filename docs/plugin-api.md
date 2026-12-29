@@ -1584,6 +1584,8 @@ An empty `results` list means that nothing fits. Without a list, or with an erro
 
 `total` is how many there are in all. The palette shows the first three results and, on request, the others of the same answer, so never more than `limit`; it doesn't ask for more, but says how many there are. The heading of the results has the page's title and the plugin's id. Commands and sessions that fit well stand above them and looser matches below; several plugins stand in the order of their ids. Don't rely on the order, it can change.
 
+When the worker starts again, as after an update, the palette opens none of its results any more and asks the new one for the same text.
+
 Choosing a result opens the page with its `link`. In the terminal app, a page with a [terminal view](#terminal-view) opens there and [gets the link from its worker](#links-to-a-terminal-view). A page without a terminal view opens in the browser.
 
 ### Phone notifications

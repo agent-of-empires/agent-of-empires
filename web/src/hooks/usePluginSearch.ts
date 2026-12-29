@@ -9,33 +9,34 @@ export interface PluginSearchAnswer {
   page: PluginPage;
   /** Null when the page's plugin gave no answer. */
   found: PluginSearchResults | null;
-  /** The answer is to an earlier text. */
+  /** The answer is to an earlier text or of an earlier worker. */
   stale: boolean;
 }
 
-/** What the plugins of pages with a `search` find for `query`. Results stay, as stale, until the page's next answer, but
- *  go when `revision` changes: the Daemon's plugins are then others, also when a page kept its address. */
+/** What the plugins of pages with a `search` find for `query`. Results stay, as stale, until the page's next answer. A
+ *  new worker is asked again. */
 export function usePluginSearch(
   query: string,
   pages: PluginPage[] | null,
-  revision: string,
 ): { answers: PluginSearchAnswer[]; loading: boolean } {
-  const [byPage, setByPage] = useState<Record<string, { query: string; found: PluginSearchResults | null }>>({});
+  const [byPage, setByPage] = useState<Record<string, { asked: string; found: PluginSearchResults | null }>>({});
   const asked = useMemo(() => listedPluginPages(pages).filter((page) => page.search), [pages]);
-  const keyOf = (page: PluginPage) => `${page.url} ${revision}`;
+  const targetOf = (page: PluginPage) => `${page.url} ${page.search_worker ?? ""}`;
   // A poll replaces the page objects, which must not ask again.
-  const keys = asked.map(keyOf).join("\n");
+  const targets = asked.map(targetOf).join("\n");
   const normalized = query.trim();
-  const enabled = normalized.length >= MIN_CHARS && keys !== "";
+  const enabled = normalized.length >= MIN_CHARS && targets !== "";
   if (!enabled && Object.keys(byPage).length > 0) setByPage({});
 
   useEffect(() => {
     if (!enabled) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      for (const key of keys.split("\n")) {
-        void searchPluginPage(key.split(" ")[0]!, normalized, controller.signal).then((found) => {
-          if (!controller.signal.aborted) setByPage((prev) => ({ ...prev, [key]: { query: normalized, found } }));
+      for (const target of targets.split("\n")) {
+        const url = target.split(" ")[0]!;
+        void searchPluginPage(url, normalized, controller.signal).then((found) => {
+          if (controller.signal.aborted) return;
+          setByPage((prev) => ({ ...prev, [url]: { asked: `${target} ${normalized}`, found } }));
         });
       }
     }, DEBOUNCE_MS);
@@ -43,16 +44,16 @@ export function usePluginSearch(
       clearTimeout(timer);
       controller.abort();
     };
-  }, [normalized, enabled, keys]);
+  }, [normalized, enabled, targets]);
 
   if (!enabled) return { answers: [], loading: false };
+  const isStale = (page: PluginPage) => byPage[page.url]?.asked !== `${targetOf(page)} ${normalized}`;
   return {
     answers: asked.flatMap((page) => {
-      const answer = byPage[keyOf(page)];
-      if (!answer) return [];
-      const stale = answer.query !== normalized;
-      return stale && !answer.found ? [] : [{ page, found: answer.found, stale }];
+      const answer = byPage[page.url];
+      const stale = isStale(page);
+      return !answer || (stale && !answer.found) ? [] : [{ page, found: answer.found, stale }];
     }),
-    loading: asked.some((page) => byPage[keyOf(page)]?.query !== normalized),
+    loading: asked.some(isStale),
   };
 }

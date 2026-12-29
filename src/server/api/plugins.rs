@@ -720,8 +720,13 @@ pub async fn plugin_ui_state(
         .active()
         .flat_map(|p| p.pages(&config, &registry))
         .collect();
-    // Without a host no worker runs, so nobody answers a search.
-    if state.plugin_host.is_none() {
+    if let Some(host) = &state.plugin_host {
+        let workers = host.worker_names(&registry).await;
+        for page in pages.iter_mut().filter(|page| page.search) {
+            page.search_worker = workers.get(&page.plugin_id).cloned();
+        }
+    } else {
+        // No worker runs, so nobody answers a search.
         pages.iter_mut().for_each(|page| page.search = false);
     }
     // Only the terminal app lists these. A dashboard must not wait for tmux, and its plugin pages
@@ -1690,23 +1695,25 @@ pub async fn open_plugin_page_terminal(
     let opened = tokio::task::spawn_blocking(move || {
         open(&id, &page_id, size, body.restart, body.only_if_running)
     });
-    let (tmux_session, created, input_pane) = match opened.await {
+    let opened = match opened.await {
         Ok(Ok(opened)) => opened,
         Ok(Err(error)) => return page_terminal_error(&plugin, error),
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
     };
     // Only now, and only for a program that runs: the plugin keeps the link for its view, and the next
-    // open, which can be without a link, would show it.
+    // open, which can be without a link, would show it. An update in between can have opened the view
+    // of another manifest than the one the link was checked against.
     let link_refused = match link {
-        Some((manifest_hash, params)) if input_pane.is_some() => {
-            !hand_over_link(&state, &plugin, &manifest_hash, params).await
+        Some((checked, params)) if opened.input_pane.is_some() => {
+            opened.manifest_hash != checked
+                || !hand_over_link(&state, &plugin, &checked, params).await
         }
         _ => false,
     };
     Json(PluginPageTerminal {
-        tmux_session,
-        input_pane,
-        status: if created {
+        tmux_session: opened.tmux_session,
+        input_pane: opened.input_pane,
+        status: if opened.created {
             crate::daemon::TerminalTargetStatus::Created
         } else {
             crate::daemon::TerminalTargetStatus::Exists
@@ -2597,13 +2604,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// The active plugin `acme.notes`, whose worker writes what it gets to `sent`, and its running host.
-    async fn notes_plugin(
-        sent: &std::path::Path,
-    ) -> (
-        std::sync::Arc<AppState>,
-        std::sync::Arc<plugin::host::PluginHost>,
-    ) {
+    /// Installs `acme.notes`, whose worker writes what it gets to `sent` and whose page `view` runs `terminal`.
+    fn install_notes(sent: &std::path::Path, terminal: &str) {
         let script = r##"while IFS= read -r line; do
             printf '%s\n' "$line" >> "$1"
             id=${line#*\"id\":\"}; id=${id%%\"*}
@@ -2635,9 +2637,20 @@ mod tests {
                  [[settings]]\nkey = \"more\"\ntype = \"bool\"\ndefault = true\n{}{}{}",
                 page("notes", ""),
                 page("off", "visible_when = \"more\"\n"),
-                page("view", "terminal = [\"bin/view\"]\n"),
+                page("view", &format!("terminal = {terminal}\n")),
             ),
         );
+    }
+
+    #[cfg(unix)]
+    /// The active plugin of [`install_notes`], and its running host.
+    async fn notes_plugin(
+        sent: &std::path::Path,
+    ) -> (
+        std::sync::Arc<AppState>,
+        std::sync::Arc<plugin::host::PluginHost>,
+    ) {
+        install_notes(sent, "[\"bin/view\"]");
         let registry = plugin::reload_registry();
         let state =
             crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
@@ -2749,6 +2762,55 @@ mod tests {
             decode(open("view", json!({ "link": "n.refused" })).await).await;
         host.shutdown().await;
         assert!(opened.link_refused);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_updated_plugin_gets_no_link_of_before_and_its_new_worker_another_name() {
+        crate::tmux::test_helpers::require_tmux!();
+        let _reload = plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let sent = tempfile::NamedTempFile::new().unwrap();
+        let (state, host) = notes_plugin(sent.path()).await;
+        let named = async || {
+            let headers = axum::http::HeaderMap::new();
+            let answer = plugin_ui_state(State(state.clone()), None, headers).await;
+            let body: serde_json::Value = decode(answer).await;
+            let mut pages = body["pages"].as_array().unwrap().iter();
+            let page = pages
+                .find(|page| page["plugin_id"] == "acme.notes")
+                .unwrap();
+            page["search_worker"].as_str().map(str::to_owned)
+        };
+        let old = named().await;
+        assert!(old.is_some());
+
+        // The update is on disk, and the Daemon has not read it yet.
+        install_notes(sent.path(), "[\"bin/view\", \"new\"]");
+        let owner = Some(axum::Extension(Principal::LocalPeer { uid: 1000 }));
+        let page = Path(("acme.notes".to_string(), "view".to_string()));
+        let body = Json(serde_json::from_value(json!({ "link": "n.1" })).unwrap());
+        let answer = open_plugin_page_terminal(State(state.clone()), owner, page, body).await;
+        let opened: PluginPageTerminal = decode(answer).await;
+        let _view = crate::tmux::test_helpers::TmuxTestSession::from_name(&opened.tmux_session);
+        assert!(opened.link_refused);
+        assert_eq!(std::fs::read_to_string(sent.path()).unwrap(), "");
+
+        // Until the old worker is replaced, nobody can answer for the new version.
+        let registry = plugin::reload_registry();
+        assert_eq!(named().await, None);
+        host.restart_worker("acme.notes", &registry).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let new = loop {
+            let name = named().await;
+            if name.is_some() || tokio::time::Instant::now() > deadline {
+                break name;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        host.shutdown().await;
+        assert!(new.is_some());
+        assert_ne!(new, old);
     }
 
     #[cfg(unix)]

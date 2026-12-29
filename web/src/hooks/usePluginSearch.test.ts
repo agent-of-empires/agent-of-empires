@@ -17,7 +17,12 @@ afterEach(() => {
 
 const page = (id: string, over: Partial<api.PluginPage> = {}) =>
   ({ plugin_id: "acme", id, title: id, url: `/pages/${id}`, search: true, ...over }) as api.PluginPage;
-const pages = [page("notes"), page("wiki"), page("off", { hidden: true }), page("plain", { search: false })];
+const pages = [
+  page("notes", { search_worker: "1" }),
+  page("wiki"),
+  page("off", { hidden: true }),
+  page("plain", { search: false }),
+];
 const found: api.PluginSearchResults = { total: 1, results: [{ title: "Cache", link: "n.1" }] };
 const pause = () => act(() => vi.advanceTimersByTimeAsync(200));
 
@@ -27,8 +32,7 @@ function search(query: string) {
     .spyOn(api, "searchPluginPage")
     .mockImplementation((url) => Promise.resolve(url === "/pages/notes" ? found : null));
   const { result, rerender } = renderHook(
-    ({ query, pages, revision = "1" }: { query: string; pages: api.PluginPage[]; revision?: string }) =>
-      usePluginSearch(query, pages, revision),
+    ({ query, pages }: { query: string; pages: api.PluginPage[] }) => usePluginSearch(query, pages),
     { initialProps: { query, pages } },
   );
   const answers = () => result.current.answers.map(({ page, found, stale }) => [page.id, found, stale]);
@@ -61,17 +65,24 @@ it("asks each listed page with a search, and tells an answer to an earlier text 
   expect(result.current).toEqual({ answers: [], loading: true });
 });
 
-it("drops the results and asks again when the plugins change, but not when a poll repeats the pages", async () => {
+it("takes no result of a worker that is gone and asks the next one the same text, but not when a poll repeats the pages", async () => {
   const { spy, result, rerender, answers } = search("cache");
   await pause();
   rerender({ query: "cache", pages: pages.map((page) => ({ ...page })) });
   await pause();
   expect(spy).toHaveBeenCalledTimes(2);
 
-  rerender({ query: "cache", pages, revision: "2" });
-  expect(result.current).toEqual({ answers: [], loading: true });
-  await pause();
-  expect(answers()[0]).toEqual(["notes", found, false]);
-  rerender({ query: "cache", pages: [page("wiki")], revision: "2" });
+  // The worker goes, and then the next one is ready.
+  for (const search_worker of [undefined, "2"]) {
+    rerender({ query: "cache", pages: [page("notes", { search_worker }), page("wiki")] });
+    expect(answers()).toEqual([
+      ["notes", found, true],
+      ["wiki", null, false],
+    ]);
+    expect(result.current.loading).toBe(true);
+    await pause();
+    expect(answers()[0]).toEqual(["notes", found, false]);
+  }
+  rerender({ query: "cache", pages: [page("wiki")] });
   expect(answers()).toEqual([["wiki", null, false]]);
 });

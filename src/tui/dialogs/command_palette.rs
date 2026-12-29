@@ -176,6 +176,8 @@ pub struct SearchPage {
     pub plugin_id: String,
     pub id: String,
     pub title: String,
+    /// The worker that answers now; another start has another name.
+    pub worker: Option<String>,
 }
 
 /// What the palette knows of a page's answer.
@@ -229,8 +231,6 @@ pub struct CommandPaletteDialog {
     input: Input,
     entries: Vec<PaletteCommand>,
     pages: Vec<SearchPage>,
-    /// Of the Daemon's plugins that `pages` are from.
-    pages_revision: u64,
     /// One for each of `pages`.
     answers: Vec<Answer>,
     /// One for each of `pages`: its answer is to an earlier text. The results stay in the list, so
@@ -261,7 +261,6 @@ impl CommandPaletteDialog {
             input: Input::default(),
             entries,
             pages: Vec::new(),
-            pages_revision: 0,
             answers: Vec::new(),
             stale: Vec::new(),
             listed: None,
@@ -278,16 +277,15 @@ impl CommandPaletteDialog {
         dialog
     }
 
-    /// Ask `pages` too, once two characters are typed. When they or the plugins changed, what the old
+    /// Ask `pages` too, once two characters are typed. When they or their workers changed, what the old
     /// ones found goes and the new ones are asked. True then.
-    pub fn set_search_pages(&mut self, pages: Vec<SearchPage>, revision: u64) -> bool {
-        if (&self.pages, self.pages_revision) == (&pages, revision) {
+    pub fn set_search_pages(&mut self, pages: Vec<SearchPage>) -> bool {
+        if self.pages == pages {
             return false;
         }
         self.answers = pages.iter().map(|_| Answer::None).collect();
         self.stale = vec![false; pages.len()];
         self.pages = pages;
-        self.pages_revision = revision;
         self.query_changed();
         self.recompute_and_keep_selection();
         true
@@ -982,7 +980,7 @@ mod tests {
 
     fn searching(titles: &[&str]) -> CommandPaletteDialog {
         let mut dialog = make_dialog();
-        dialog.set_search_pages(titles.iter().map(|title| page(title)).collect(), 1);
+        dialog.set_search_pages(titles.iter().map(|title| page(title)).collect());
         dialog
     }
 
@@ -991,6 +989,7 @@ mod tests {
             plugin_id: "acme.notes".into(),
             id: title.to_lowercase(),
             title: title.into(),
+            worker: Some("1".into()),
         }
     }
 
@@ -1093,23 +1092,26 @@ mod tests {
     }
 
     #[test]
-    fn results_go_when_the_plugins_change_and_the_pages_are_asked_again() {
-        for (titles, revision) in [(&["Notes"][..], 2), (&[][..], 1)] {
-            let mut dialog = searching(&["Notes"]);
-            type_query(&mut dialog, "stg");
+    fn results_go_with_their_worker_and_the_next_one_is_asked_the_same_text() {
+        let mut dialog = searching(&["Notes"]);
+        type_query(&mut dialog, "stg");
+        for worker in [None, Some("2")] {
             dialog.take_due_search(Instant::now() + SEARCH_PAUSE);
             answer(&mut dialog, 0, "n.90", 1, 1);
-            let pages: Vec<_> = titles.iter().map(|title| page(title)).collect();
-            assert!(!dialog.set_search_pages(vec![page("Notes")], 1));
+            assert!(!dialog.set_search_pages(dialog.pages.clone()));
             assert_eq!(dialog.matches[dialog.selected], Row::Hit(0, 0));
 
-            assert!(dialog.set_search_pages(pages, revision));
+            let replaced = SearchPage {
+                worker: worker.map(str::to_owned),
+                ..page("Notes")
+            };
+            assert!(dialog.set_search_pages(vec![replaced]));
             assert!(matches!(dialog.matches[0], Row::Entry(_)));
             // Not the command that is on top now.
             let enter = dialog.handle_key(key(KeyCode::Enter));
             assert!(matches!(enter, DialogResult::Continue));
             let asked = dialog.take_due_search(Instant::now() + SEARCH_PAUSE);
-            assert_eq!(asked.is_some(), !titles.is_empty());
+            assert_eq!(asked.as_deref(), Some("stg"));
         }
     }
 

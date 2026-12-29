@@ -88,6 +88,7 @@ fn a_row_opens_in_the_browser_or_leads_to_the_approval() {
         plugin_id: "acme.notes".into(),
         id: "notes".into(),
         title: "Notes".into(),
+        worker: None,
     };
     let opened = recorded_opens(|| env.view.open_page_link(&page, "n.1"));
     let url = "http://127.0.0.1:8080/plugins/acme.notes/notes?token=secret&link=n.1";
@@ -246,6 +247,27 @@ fn a_click_into_the_view_keeps_the_message_that_its_plugin_did_not_take_the_link
         assert!(env.view.take_plugin_page().is_some());
         let said = env.view.info_dialog.as_ref().map(|dialog| dialog.title());
         assert_eq!(said, Some("Result not confirmed"));
+    }
+}
+
+/// A key can come right after the news, so no tick may be needed.
+#[test]
+#[serial]
+fn the_palette_hears_of_a_new_worker_with_the_news_of_it() {
+    let mut env = create_test_env_with_sessions(1);
+    let open = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    env.view.handle_key(open, None);
+    for worker in ["1", "2"] {
+        env.view.plugin_ui.snapshot = serde_json::from_value(serde_json::json!({
+            "entries": [],
+            "notifications": [],
+            "pages": [{ "plugin_id": "acme.notes", "id": "notes", "title": "Notes",
+                        "search": true, "search_worker": worker }]
+        }))
+        .unwrap();
+        assert!(env.view.apply_plugin_ui_updates());
+        let palette = env.view.command_palette.as_ref().unwrap();
+        assert_eq!(palette.search_pages()[0].worker.as_deref(), Some(worker));
     }
 }
 
@@ -484,6 +506,7 @@ async fn restart_and_a_click_ask_for_no_more_than_they_may() {
         plugin_id: "acme.desks".into(),
         id: "desks".into(),
         title: "Desks".into(),
+        worker: None,
     };
     env.view.open_page_link(&page, "a.1");
     let linked = tokio::time::timeout(wait, requests.recv()).await;

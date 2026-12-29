@@ -1493,6 +1493,8 @@ export interface PluginPage {
   deep_link?: boolean;
   /** The page's plugin answers the command palette's search. Absent on older daemons. */
   search?: boolean;
+  /** The worker that answers it now, which another start names differently. Absent while none can. */
+  search_worker?: string;
   /** Where a wide screen lists the page. Absent on older daemons, which list every page in the header. */
   placement?: "header" | "sidebar";
   /** The page's `openSession` opens a split view with that session. Absent on older daemons. */

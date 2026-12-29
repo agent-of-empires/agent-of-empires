@@ -4950,10 +4950,11 @@ mod tests {
         install(&input, true, false).await.unwrap();
         let refused = open(id, "board", None, false, true);
         assert!(matches!(refused, Err(OpenError::NotRunning(_))));
-        let (name, created, _) = open(id, "board", None, false, false).unwrap();
-        assert!(created, "the refusal started nothing");
+        let opened = open(id, "board", None, false, false).unwrap();
+        let name = opened.tmux_session;
+        assert!(opened.created, "the refusal started nothing");
         let _session = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
-        assert!(!open(id, "board", None, false, true).unwrap().1);
+        assert!(!open(id, "board", None, false, true).unwrap().created);
 
         write_manifest("2.0.0");
         let fingerprint = match preview_update(id, true).await.unwrap() {
