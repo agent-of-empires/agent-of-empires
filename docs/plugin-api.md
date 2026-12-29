@@ -509,7 +509,7 @@ A capability this host version does not recognize is rejected, not granted.
 
 ## Commands
 
-Palette entries, namespaced by the host as `plugin.<id>.<command-id>`. A command with no `action` is delivered to the worker as a `plugin.command.invoke` notification. The CLI lists them in `aoe --help` but cannot run them yet. A command whose name a core subcommand or an earlier plugin already uses is not listed. A command that names a `group` appears as `aoe <group> <id>` instead of a flat top-level verb.
+Palette entries, namespaced by the host as `plugin.<id>.<command-id>`. Invoking a command with no `action` from a UI Client sends the worker a `plugin.command.invoke` notification. To offer result-bearing calls from the CLI as well, opt in with `cli`.
 
 ```toml
 [[commands]]
@@ -520,11 +520,12 @@ description = "Show the status summary."
 
 | Key | Type | Required | Notes |
 |---|---|---|---|
-| `id` | string | yes | Command id. Empty is unaddressable. |
+| `id` | string | yes | Nonempty command id. With `cli`, it must not start with `-` or contain NUL. |
 | `title` | string | no | Display name. |
 | `description` | string | no | Help text. |
 | `action` | table | no | A client-executed action. Requires `api_version >= 6` and the `browser_open` capability. |
 | `group` | string | no | Id of a declared `[[command_groups]]` entry. Requires `api_version >= 27`. See [Command groups](#command-groups-api_version--27). |
+| `cli` | `"daemon"` or `"session"` | no | Enable result-bearing invocation on the selected Daemon. Requires `api_version >= 75`; cannot be combined with `action`. |
 
 A command `action` is a client-executed action instead of a worker call. The only `kind` is `open-ui-link`, which opens the `href` from the plugin's own `(slot, id)` UI-state entry in the browser, with no worker round-trip; that pair must match a declared `[[ui]]` entry on a per-session slot.
 
@@ -541,6 +542,37 @@ Relative hrefs must start with exactly one `/`; `//host`, backslashes, and
 embedded tab/CR/LF are rejected because a browser would resolve them onto a
 different origin. See [Link targets](#link-targets).
 
+### CLI invocation (`api_version >= 75`)
+
+Use `aoe plugin commands` to list aliases from the selected Daemon and
+`aoe plugin commands <verb> [<leaf>]` or `<alias> --help` for help. Core help and
+shell completions work offline. Listing and alias lookup never start a Daemon.
+Use `aoe plugin run <plugin-id> <command-id>` for scripts or to allow startup
+of a stopped local Daemon. `--no-autostart` disables startup; a remote endpoint
+never starts a local Daemon.
+
+A command with `cli = "session"` requires `--session <id>` before `--`; with
+`cli = "daemon"` it does not accept a Session. After `--`, pass up to 128
+arguments totaling 16 KiB. AoE forwards the tokens unchanged, not as a shell
+command. The worker receives no Client working directory, environment, or
+credentials.
+
+The worker receives a JSON-RPC `plugin.command.run` request with `command_id`,
+`argv`, and `session_id` only for a session-context command. Reply using the same
+request ID, with a result such as `{"stdout":"up to date\n","stderr":"","exit_code":0}`.
+The streams may total up to 64 KiB of UTF-8 bytes; the exit code must be 0 to 124.
+The Daemon waits up to 30 seconds, including queueing. The CLI writes each stream
+unchanged and exits with the returned code. CLI, API and transport failures exit
+125 for `aoe plugin run` and for recognized aliases. Ctrl-C exits 130. If the CLI
+cannot check whether an unknown verb is an alias, it keeps the core diagnostic
+and exit code 2. Explicit plugin listing and help report catalog failures
+directly and exit 125. A timeout or disconnect may leave the outcome unknown.
+AoE does not retry or stop the shared worker.
+
+Treat argv as untrusted. Return only output suitable for an authenticated Client.
+A CLI opt-in does not grant capabilities. It also does not change the separate
+[provider call](#provider-calls-api_version--30) or UI notification protocols.
+
 ### Command groups (`api_version >= 27`)
 
 A group gives the plugin a short CLI verb instead of a name-prefixed one.
@@ -555,6 +587,7 @@ about = "Linear issue commands"
 id = "refresh"
 title = "Refresh Linear issues"
 group = "linear"
+cli = "daemon"
 ```
 
 That grafts `aoe linear refresh`. A `[[commands]]` entry with no `group` keeps
@@ -566,11 +599,9 @@ help subcommand. Nesting changes only the CLI path: the command id, the
 `plugin.<id>.<command-id>` name the host sends in `plugin.command.invoke`
 params, `action` targets, and `[[keybinds]]` stay as they are.
 
-Core keeps the top level. A group whose id matches a core subcommand is not
-grafted, and neither are its commands; a group id goes to the first active
-plugin that declares it, and within a group the first plugin to claim a leaf
-name wins. A flat command whose name an accepted group verb already takes is not
-grafted.
+Core names, aliases and `help` win. Groups win over flat aliases. For other
+collisions, the first plugin ID in lexicographic order supplies the group help
+or wins the alias. Use `aoe plugin run` to address a shadowed command by ID.
 
 ## Keybinds
 

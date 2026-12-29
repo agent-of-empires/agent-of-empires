@@ -99,6 +99,17 @@ pub struct CommandContribution {
     /// Ungrouped commands keep their flat top-level name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<CommandCliContext>,
+}
+
+const COMMAND_CLI_API_VERSION: u32 = 75;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandCliContext {
+    Daemon,
+    Session,
 }
 
 /// A CLI verb that nests the commands naming it as `aoe <id> <command-id>`.
@@ -2854,6 +2865,22 @@ impl PluginManifest {
                     ),
                 );
             }
+            if c.cli.is_some() {
+                check(
+                    !c.id.starts_with('-') && !c.id.contains('\0'),
+                    format!(
+                        "commands[{i}].id cannot start with '-' or contain NUL when cli is set"
+                    ),
+                );
+                check(
+                    self.api_version >= COMMAND_CLI_API_VERSION,
+                    format!("commands[{i}].cli requires api_version >= {COMMAND_CLI_API_VERSION}"),
+                );
+                check(
+                    c.action.is_none(),
+                    format!("commands[{i}].cli cannot be used with a client action"),
+                );
+            }
             if let Some(ClientAction::OpenUiLink { slot, id }) = &c.action {
                 check(
                     self.api_version >= 6,
@@ -4845,6 +4872,40 @@ mod tests {
                 "exactly one ui slot",
             ),
         ]);
+    }
+
+    #[test]
+    fn cli_command_opt_in_requires_its_api_version_and_no_client_action() {
+        let commands = "[[commands]]\nid = \"repo.status\"\ncli = \"daemon\"\n";
+        let action = open_ui_link_toml(75, "\"browser_open\"", "row-badge", "row-badge");
+        rejects(&[
+            (
+                "CLI before API 75",
+                format!("{HEAD}74\n{commands}"),
+                "cli requires api_version >= 75",
+            ),
+            (
+                "CLI identity that cannot be passed before --",
+                format!("{HEAD}75\n{}", commands.replace("repo.status", "--status")),
+                "id cannot start with '-'",
+            ),
+            (
+                "CLI with an action",
+                action.replace("[commands.action]", "cli = \"session\"\n[commands.action]"),
+                "cli cannot be used with a client action",
+            ),
+        ]);
+        for (text, context) in [
+            ("daemon", CommandCliContext::Daemon),
+            ("session", CommandCliContext::Session),
+        ] {
+            let manifest = PluginManifest::from_toml_str(&format!(
+                "{HEAD}75\n{}",
+                commands.replace("daemon", text)
+            ))
+            .unwrap();
+            assert_eq!(manifest.commands[0].cli, Some(context));
+        }
     }
 
     fn grouped_commands_toml(api_version: u32, groups: &str, commands: &str) -> String {

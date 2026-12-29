@@ -36,6 +36,13 @@ pub enum ApiErrorCode {
     NoWorker,
     /// No active plugin command matches the requested id.
     UnknownCommand,
+    PluginCliUnsupported,
+    PluginCliContext,
+    PluginCliArguments,
+    PluginCliReply,
+    PluginCliTimeout,
+    PluginCliAdmissionTimeout,
+    PluginCliWorkerGone,
     /// The target session does not exist.
     UnknownSession,
     /// The plugin host is not running.
@@ -242,6 +249,13 @@ impl ApiErrorCode {
             Self::PluginTerminalFailed => "terminal_failed",
             Self::NoWorker => "no_worker",
             Self::UnknownCommand => "unknown_command",
+            Self::PluginCliUnsupported => "plugin_cli_unsupported",
+            Self::PluginCliContext => "plugin_cli_context",
+            Self::PluginCliArguments => "plugin_cli_arguments",
+            Self::PluginCliReply => "plugin_cli_reply",
+            Self::PluginCliTimeout => "plugin_cli_timeout",
+            Self::PluginCliAdmissionTimeout => "plugin_cli_admission_timeout",
+            Self::PluginCliWorkerGone => "plugin_cli_worker_gone",
             Self::UnknownSession => "unknown_session",
             Self::NoHost => "no_host",
             Self::LocalOwnerRequired => "local_owner_required",
@@ -471,7 +485,12 @@ impl ApiErrorCode {
             Self::ProviderNoWorker | Self::ProviderQueueFull | Self::NoHost => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
-            Self::ProviderTimeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::ProviderTimeout | Self::PluginCliTimeout | Self::PluginCliAdmissionTimeout => {
+                StatusCode::GATEWAY_TIMEOUT
+            }
+            Self::PluginCliUnsupported | Self::PluginCliContext => StatusCode::BAD_REQUEST,
+            Self::PluginCliArguments => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::PluginCliReply | Self::PluginCliWorkerGone => StatusCode::BAD_GATEWAY,
             Self::ProviderSuperseded => StatusCode::CONFLICT,
             Self::TlsRequired | Self::ProtocolMismatch => StatusCode::UPGRADE_REQUIRED,
             Self::CreateHookFailed
@@ -593,6 +612,13 @@ impl ApiErrorCode {
             b"terminal_failed" => Self::PluginTerminalFailed,
             b"no_worker" => Self::NoWorker,
             b"unknown_command" => Self::UnknownCommand,
+            b"plugin_cli_unsupported" => Self::PluginCliUnsupported,
+            b"plugin_cli_context" => Self::PluginCliContext,
+            b"plugin_cli_arguments" => Self::PluginCliArguments,
+            b"plugin_cli_reply" => Self::PluginCliReply,
+            b"plugin_cli_timeout" => Self::PluginCliTimeout,
+            b"plugin_cli_admission_timeout" => Self::PluginCliAdmissionTimeout,
+            b"plugin_cli_worker_gone" => Self::PluginCliWorkerGone,
             b"unknown_session" => Self::UnknownSession,
             b"no_host" => Self::NoHost,
             b"local_owner_required" => Self::LocalOwnerRequired,
@@ -1154,6 +1180,13 @@ mod tests {
             PluginTerminalFailed,
             NoWorker,
             UnknownCommand,
+            PluginCliUnsupported,
+            PluginCliContext,
+            PluginCliArguments,
+            PluginCliReply,
+            PluginCliTimeout,
+            PluginCliAdmissionTimeout,
+            PluginCliWorkerGone,
             UnknownSession,
             NoHost,
             LocalOwnerRequired,
