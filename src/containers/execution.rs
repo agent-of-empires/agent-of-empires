@@ -460,6 +460,17 @@ impl RuntimeExecutionSnapshot {
         if !release {
             return Ok(false);
         }
+        // The pinned one can be set aside: it goes after the other ones too.
+        if !present && asides.len() > 1 {
+            for index in 0..asides.len() {
+                let name = &asides[index];
+                if runtime.inspect_container_id_with_command(name, &mut self.command(&[]))? == id {
+                    let pinned = asides.remove(index);
+                    asides.push(pinned);
+                    break;
+                }
+            }
+        }
         // By id: another container can have taken the name since the check.
         let current = present.then_some(id);
         // A removal is not a question: it gets the full limit.
@@ -1018,6 +1029,26 @@ mod tests {
     use super::*;
     use crate::session::ContainerRuntimeName;
     use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_pinned_sidecar_is_removed_after_the_other_ones() {
+        use crate::session::test_support::{
+            container_file_names, container_files_runtime, fake_sandbox_pin,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let refusal = "case $target in tool-*) exit 1;; esac";
+        let (_path, containers) = container_files_runtime(root.path(), refusal);
+        for name in ["old-c1", "tool-a-c1"] {
+            std::fs::write(containers.join(name), "false").unwrap();
+        }
+        let (mut pin, _) = fake_sandbox_pin(root.path(), "old-c1", 0, "");
+        pin.runtime.program = root.path().join("runtime-bin/docker");
+        let released = pin.runtime.release_stopped_slot("c1", "old-c1", true, true);
+        assert!(released.is_err());
+        assert_eq!(container_file_names(&containers), ["old-c1", "tool-a-c1"]);
+    }
 
     #[test]
     fn release_stopped_slot_accepts_deleted_apple_container() -> anyhow::Result<()> {
