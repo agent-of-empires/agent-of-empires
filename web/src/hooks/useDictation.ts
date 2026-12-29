@@ -109,6 +109,13 @@ export function useDictation(
     void fetchSpeech().then(learn);
     return drop;
   }, [enabled]);
+  // Speech may have been set up elsewhere meanwhile: in another tab, or in the phone app's own settings.
+  useEffect(() => {
+    if (!enabled || configured) return;
+    const again = () => void fetchSpeech().then(learn);
+    window.addEventListener("focus", again);
+    return () => window.removeEventListener("focus", again);
+  }, [enabled, configured]);
   // `scope` names the text being written into; another one drops the recording.
   useEffect(() => drop, [scope]);
 

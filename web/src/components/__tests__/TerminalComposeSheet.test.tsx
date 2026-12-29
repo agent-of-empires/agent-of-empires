@@ -276,6 +276,20 @@ describe("TerminalComposeSheet", () => {
     expect(sent).toHaveLength(1);
   });
 
+  it("dictates at the first tap once speech was set up elsewhere while the page was open", async () => {
+    let connection: object | null = null;
+    const asked = vi.spyOn(window, "fetch").mockImplementation(async () => Response.json({ connection }));
+    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => null, cancel: () => {} });
+    renderSheet("set-up-elsewhere");
+    await act(async () => {});
+    const before = asked.mock.calls.length;
+    connection = { provider: "own" };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(asked.mock.calls.length).toBe(before + 1);
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    await screen.findByRole("button", { name: "Stop dictating" });
+  });
+
   it("says so when another Session hides the sheet between the arrow and the final text", async () => {
     const error = vi.fn();
     toastBus.handler = { error } as unknown as ToastApi;
