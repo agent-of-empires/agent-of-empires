@@ -81,12 +81,13 @@ fn forget_session_budget(
     id: &str,
     attempted: &mut HashSet<String>,
     parked: &mut HashSet<String>,
-    respawn_history: &mut HashMap<String, Vec<Instant>>,
+    respawn_history: &mut RespawnHistory,
     capacity_deferred: &mut HashSet<String>,
 ) {
     attempted.remove(id);
     parked.remove(id);
-    respawn_history.remove(id);
+    respawn_history.recent.remove(id);
+    respawn_history.initialize_retries.remove(id);
     capacity_deferred.remove(id);
 }
 
@@ -152,6 +153,10 @@ const STOP_FENCE_MESSAGE: &str = "Structured view worker was stopped (aoe acp st
 #[derive(Debug, Clone)]
 enum ResumeOutcome {
     Attached,
+    InitializeTimedOut {
+        lifecycle_generation: u64,
+        retry: InitializeRetry,
+    },
     /// Attachment, retirement or launch prep lost a race; retry next tick unless parked.
     Retry,
     /// A purge fenced admission; re-arm without charging the crash-loop budget.
@@ -166,6 +171,25 @@ enum ResumeOutcome {
         source_profile: String,
         lifecycle_generation: u64,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitializeRetry {
+    Owed,
+    Exhausted,
+}
+
+#[derive(Default)]
+pub struct RespawnHistory {
+    recent: HashMap<String, Vec<Instant>>,
+    initialize_retries: HashMap<String, (u64, InitializeRetry)>,
+}
+
+impl RespawnHistory {
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&String) -> bool) {
+        self.recent.retain(|id, _| keep(id));
+        self.initialize_retries.retain(|id, _| keep(id));
+    }
 }
 
 /// When each cadence-gated pass last ran.
@@ -267,7 +291,7 @@ pub async fn reconcile_acp_workers(
     state: &Arc<AppState>,
     attempted: &mut HashSet<String>,
     cadence: &mut ReapCadence,
-    respawn_history: &mut HashMap<String, Vec<Instant>>,
+    respawn_history: &mut RespawnHistory,
     parked: &mut HashSet<String>,
     capacity_deferred: &mut HashSet<String>,
     stop_notified: &mut HashSet<String>,
@@ -310,11 +334,13 @@ pub async fn reconcile_acp_workers(
             continue;
         }
         attempted.remove(&id);
+        respawn_history.initialize_retries.remove(&id);
         restart_requested.insert(id);
     }
     for id in supervisor.take_restart_budget_resets() {
         parked.remove(&id);
-        respawn_history.remove(&id);
+        respawn_history.recent.remove(&id);
+        respawn_history.initialize_retries.remove(&id);
         capacity_deferred.remove(&id);
     }
     // Pre-session startup failures re-arm under the ordinary budget.
@@ -384,7 +410,7 @@ pub async fn reconcile_acp_workers(
     let live: HashSet<&String> = targets.iter().map(|t| &t.id).collect();
     attempted.retain(|id| live.contains(id));
     parked.retain(|id| live.contains(id));
-    respawn_history.retain(|id, _| live.contains(id));
+    respawn_history.retain(|id| live.contains(id));
     capacity_deferred.retain(|id| live.contains(id));
     stop_notified
         .retain(|id| live.contains(id) && crate::process::worker_registry::stop_requested(id));
@@ -448,26 +474,36 @@ pub async fn reconcile_acp_workers(
     let mut tasks = Vec::new();
     for mut target in targets {
         let id = target.id.clone();
-        // A session with a queue and no worker is retried under the normal
-        // budget, whatever its status short of Stopped (a failed spawn leaves
-        // Error): an earlier attempt must not strand the queue (#5200).
-        let retry_for_queue = attempted.contains(&id)
-            && pending_not_stopped.contains(&id)
-            && supervisor.worker_state(&id).await == AcpWorkerState::Absent;
-        if attempted.contains(&id) {
+        let mut initialize_retry = match respawn_history.initialize_retries.get(&id).copied() {
+            Some((generation, retry)) if generation == target.lifecycle_generation => Some(retry),
+            Some(_) => {
+                respawn_history.initialize_retries.remove(&id);
+                attempted.remove(&id);
+                None
+            }
+            None => None,
+        };
+        let worker_state = supervisor.worker_state(&id).await;
+        if attempted.contains(&id) || initialize_retry == Some(InitializeRetry::Exhausted) {
+            // A queued prompt normally re-arms a failed launch (#5200).
+            let retry_for_queue = initialize_retry != Some(InitializeRetry::Exhausted)
+                && pending_not_stopped.contains(&id)
+                && worker_state == AcpWorkerState::Absent;
             // A restart marker can land after the reaper ran: add-project (#3103)
             // writes it only once the moved workspace is durable.
-            let restart_marker = supervisor.worker_state(&id).await != AcpWorkerState::Stopping
-                && supervisor.take_late_restart_marker(&id);
+            let restart_marker =
+                worker_state != AcpWorkerState::Stopping && supervisor.take_late_restart_marker(&id);
             if !retry_for_queue && !restart_marker {
                 continue;
             }
             if restart_marker {
                 forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
+                initialize_retry = None;
                 restart_requested.insert(id.clone());
             }
         }
-        match supervisor.worker_state(&id).await {
+        let initialize_retry_owed = initialize_retry == Some(InitializeRetry::Owed);
+        match worker_state {
             AcpWorkerState::Running | AcpWorkerState::Resuming => {
                 // Already owned; a live worker is also the user's retry, so un-park.
                 forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
@@ -475,7 +511,9 @@ pub async fn reconcile_acp_workers(
                 continue;
             }
             AcpWorkerState::Stopping => {
-                attempted.insert(id);
+                if !initialize_retry_owed {
+                    attempted.insert(id);
+                }
                 continue;
             }
             AcpWorkerState::Absent => {}
@@ -588,7 +626,7 @@ pub async fn reconcile_acp_workers(
             .await
             .flatten()
             .unwrap_or(true);
-        if record_and_check_respawn_budget(respawn_history, &id, Instant::now()) {
+        if record_and_check_respawn_budget(&mut respawn_history.recent, &id, Instant::now()) {
             tracing::warn!(
                 target: "acp.supervisor",
                 session = %id,
@@ -612,7 +650,7 @@ pub async fn reconcile_acp_workers(
             continue;
         }
         attempted.insert(id);
-        tasks.push(target);
+        tasks.push((target, initialize_retry_owed));
     }
     if tasks.is_empty() {
         return;
@@ -623,7 +661,7 @@ pub async fn reconcile_acp_workers(
         .max(1);
     let semaphore = Arc::new(Semaphore::new(resume_limit as usize));
     let mut set: JoinSet<(String, ResumeOutcome)> = JoinSet::new();
-    for target in tasks {
+    for (target, initialize_retry_owed) in tasks {
         let state = Arc::clone(state);
         let sem = Arc::clone(&semaphore);
         set.spawn(async move {
@@ -631,12 +669,26 @@ pub async fn reconcile_acp_workers(
                 return (target.id, ResumeOutcome::SpawnFinished);
             };
             let id = target.id.clone();
-            (id, resume_one(state, target).await)
+            (id, resume_one(state, target, initialize_retry_owed).await)
         });
     }
 
     while let Some(result) = set.join_next().await {
         match result {
+            Ok((
+                id,
+                ResumeOutcome::InitializeTimedOut {
+                    lifecycle_generation,
+                    retry,
+                },
+            )) => {
+                if retry == InitializeRetry::Owed {
+                    attempted.remove(&id);
+                }
+                respawn_history
+                    .initialize_retries
+                    .insert(id, (lifecycle_generation, retry));
+            }
             Ok((id, ResumeOutcome::Retry)) => {
                 if !parked.contains(&id) {
                     attempted.remove(&id);
@@ -646,7 +698,7 @@ pub async fn reconcile_acp_workers(
                 }
             }
             Ok((id, ResumeOutcome::AdmissionDeferred)) => {
-                refund_respawn_attempt(respawn_history, &id);
+                refund_respawn_attempt(&mut respawn_history.recent, &id);
                 attempted.remove(&id);
                 if restart_requested.contains(&id) {
                     supervisor.note_explicit_retry(&id);
@@ -660,7 +712,7 @@ pub async fn reconcile_acp_workers(
                     lifecycle_generation,
                 },
             )) => {
-                refund_respawn_attempt(respawn_history, &id);
+                refund_respawn_attempt(&mut respawn_history.recent, &id);
                 // Never pin: `attempted` would skip the session forever.
                 attempted.remove(&id);
                 // `publish_startup_error` does not dedup, so publish once per transition.
@@ -676,6 +728,7 @@ pub async fn reconcile_acp_workers(
                 }
             }
             Ok((id, ResumeOutcome::Attached | ResumeOutcome::SpawnFinished)) => {
+                respawn_history.initialize_retries.remove(&id);
                 capacity_deferred.remove(&id);
             }
             Err(e) => {
@@ -1047,6 +1100,51 @@ mod tests {
         assert!(!record_and_check_respawn_budget(&mut history, "other", now));
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn initialize_timeout_retries_once_after_teardown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::acp::acp_client::AcpError;
+        use crate::acp::supervisor::Launcher;
+        use crate::server::test_support as fixtures;
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let row = workerless_restart_row(home.path(), crate::session::Status::Idle);
+        let id = row.id.clone();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&launches);
+        let success = fixtures::succeeding_launcher();
+        let launcher: Launcher = Arc::new(move |config, id| {
+            if counted.fetch_add(1, Ordering::Relaxed) == 0 {
+                Box::pin(async {
+                    Err(AcpError::InitializeTimedOut("initialize timed out".into()))
+                })
+            } else {
+                success(config, id)
+            }
+        });
+        let state = fixtures::build_test_app_state_with_launcher(vec![row], launcher);
+        fixtures::seed_native_rows_for_test(&state).await;
+
+        let mut tick = Tick::default();
+        tick.run(&state).await;
+        assert_eq!(launches.load(Ordering::Relaxed), 1);
+        assert_eq!(startup_errors(&state, &id), 0);
+
+        let lease = state.acp_supervisor.test_hold_stopping(&id).unwrap();
+        tick.run(&state).await;
+        assert_eq!(launches.load(Ordering::Relaxed), 1);
+
+        state.acp_supervisor.test_settle_stopping(&lease);
+        tick.run(&state).await;
+        assert_eq!(launches.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            state.acp_supervisor.worker_state(&id).await,
+            AcpWorkerState::Running
+        );
+    }
+
     async fn restart_response(
         state: Arc<AppState>,
         id: &str,
@@ -1128,7 +1226,7 @@ mod tests {
         let state = fixtures::build_test_app_state_with_launcher(vec![row], launcher);
         fixtures::seed_native_rows_for_test(&state).await;
         let mut tick = Tick::default();
-        tick.respawn_history.insert(
+        tick.respawn_history.recent.insert(
             id.clone(),
             vec![Instant::now(); RECONCILER_MAX_RESPAWNS_IN_WINDOW],
         );
@@ -1602,7 +1700,7 @@ mod tests {
             assert_eq!(startup_errors(&state, id), 0);
             assert!(!tick.parked.contains(id));
             assert_eq!(
-                tick.respawn_history.get(id).map_or(0, Vec::len),
+                tick.respawn_history.recent.get(id).map_or(0, Vec::len),
                 usize::from(explicit_stop)
             );
 
@@ -1685,7 +1783,7 @@ mod tests {
             "a failed probe is not an attempt"
         );
         assert!(
-            !tick.respawn_history.contains_key(id),
+            !tick.respawn_history.recent.contains_key(id),
             "and charges no budget"
         );
 
@@ -1702,13 +1800,18 @@ mod tests {
         let mut tick = Tick::default();
         tick.attempted.insert(id.to_string());
         tick.respawn_history
+            .recent
             .insert(id.to_string(), vec![Instant::now()]);
         state.acp_supervisor.note_startup_failure(id);
 
         tick.run(&state).await;
 
         assert_eq!(state.acp_event_store.replay_from(id, 0).len(), 1);
-        assert_eq!(tick.respawn_history[id].len(), 2, "counted, not wiped");
+        assert_eq!(
+            tick.respawn_history.recent[id].len(),
+            2,
+            "counted, not wiped"
+        );
         assert!(state.acp_supervisor.take_startup_failures().is_empty());
     }
 
@@ -1723,6 +1826,7 @@ mod tests {
         let mut tick = Tick::default();
         let now = Instant::now();
         tick.respawn_history
+            .recent
             .insert("s-cap".to_string(), vec![now, now]);
         for _ in 0..3 {
             tick.run(&state).await;
@@ -1730,7 +1834,7 @@ mod tests {
             assert!(tick.capacity_deferred.contains("s-cap"));
             assert!(!tick.parked.contains("s-cap"));
         }
-        assert_eq!(tick.respawn_history.get("s-cap").map(Vec::len), Some(2));
+        assert_eq!(tick.respawn_history.recent.get("s-cap").map(Vec::len), Some(2));
         assert_eq!(capacity_startup_errors(&state, "s-cap"), 1);
     }
 
@@ -2000,7 +2104,7 @@ mod tests {
             let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
             let mut tick = Tick::default();
             let spent = vec![Instant::now(); RECONCILER_MAX_RESPAWNS_IN_WINDOW];
-            tick.respawn_history.insert(id.into(), spent);
+            tick.respawn_history.recent.insert(id.into(), spent);
 
             let (gate, read) = RevertGate::arm(&format!("{id}#park"));
             tokio::join!(tick.run(&state), async {
@@ -2171,7 +2275,7 @@ mod tests {
         tick.run(state).await;
 
         assert!(!state.session_service.sandbox_login.is_held(id));
-        assert_eq!(tick.respawn_history.get(id).map(Vec::len), Some(1));
+        assert_eq!(tick.respawn_history.recent.get(id).map(Vec::len), Some(1));
         let errors: Vec<String> = state
             .acp_event_store
             .replay_from(id, 0)
@@ -2565,7 +2669,7 @@ mod tests {
             tick.run(&state).await;
 
             let attempts = test_fixtures::startup_errors(&state, id) - before;
-            let charged = tick.respawn_history.get(id).map_or(0, Vec::len);
+            let charged = tick.respawn_history.recent.get(id).map_or(0, Vec::len);
             let queued = state.instances.read().await[0].queued_prompts.len();
             if (attempts, charged, queued, tick.parked.contains(id))
                 != (expected_attempts, expected_attempts, 1, false)
@@ -2748,7 +2852,7 @@ mod tests {
                     test_fixtures::calls_beyond_inspection(&calls, &calls_before),
                     startup_errors(&state, id),
                     state.instances.read().await[0].queued_prompts.len(),
-                    tick.respawn_history.get(id).map_or(0, Vec::len),
+                    tick.respawn_history.recent.get(id).map_or(0, Vec::len),
                     tick.parked.contains(id),
                 );
                 if observed != (Vec::new(), 1, usize::from(queued), 0, false) {
@@ -2843,7 +2947,7 @@ mod tests {
             }
             tick.run_with_rate_limit_pass_due(&state).await;
 
-            let charged = tick.respawn_history.get(id).map_or(0, Vec::len);
+            let charged = tick.respawn_history.recent.get(id).map_or(0, Vec::len);
             if charged != 1 {
                 failures.push(format!("{name}: charged {charged} start attempts, want 1"));
             }
@@ -2899,7 +3003,7 @@ mod tests {
                 std::fs::remove_file(file).unwrap();
             }
         }
-        assert!(tick.respawn_history.is_empty(), "and both still wait");
+        assert!(tick.respawn_history.recent.is_empty(), "and both still wait");
     }
 
     /// A launch-prep race (here: memory and disk disagree on the row) must not
@@ -2963,7 +3067,7 @@ mod tests {
             assert_eq!(count_messages(&state, id, STOP_FENCE_MESSAGE), 0);
             assert!(!tick.stop_notified.contains(id));
             assert!(tick.parked.is_empty());
-            assert!(tick.respawn_history.get(id).is_none_or(Vec::is_empty));
+            assert!(tick.respawn_history.recent.get(id).is_none_or(Vec::is_empty));
 
             *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
             for _ in 0..=2 * RECONCILER_MAX_RESPAWNS_IN_WINDOW {
@@ -2971,7 +3075,7 @@ mod tests {
             }
 
             assert!(
-                tick.respawn_history.get(id).is_none_or(Vec::is_empty),
+                tick.respawn_history.recent.get(id).is_none_or(Vec::is_empty),
                 "{status:?}: a fenced session must not charge the budget"
             );
             assert_eq!(
@@ -2996,7 +3100,7 @@ mod tests {
                 "{status:?}: the fence survives the restart"
             );
             assert!(
-                tick.respawn_history.get(id).is_none_or(Vec::is_empty),
+                tick.respawn_history.recent.get(id).is_none_or(Vec::is_empty),
                 "{status:?}: a restart must not charge the budget either"
             );
             assert_eq!(
@@ -3021,14 +3125,14 @@ mod tests {
             .unwrap();
             tick.run(&state).await;
             assert_eq!(
-                tick.respawn_history.get(id).map_or(0, Vec::len),
+                tick.respawn_history.recent.get(id).map_or(0, Vec::len),
                 1,
                 "{status:?}: the explicit start is a real attempt"
             );
             assert_eq!(test_fixtures::startup_errors(&state, id), 3, "{status:?}");
             assert!(!tick.stop_notified.contains(id));
             tick.run(&state).await;
-            assert_eq!(tick.respawn_history.get(id).map_or(0, Vec::len), 2);
+            assert_eq!(tick.respawn_history.recent.get(id).map_or(0, Vec::len), 2);
         }
     }
 

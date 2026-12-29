@@ -8,6 +8,8 @@ use thiserror::Error;
 pub enum AcpError {
     #[error("agent spawn failed: {0}")]
     Spawn(String),
+    #[error("agent spawn failed: {0}")]
+    InitializeTimedOut(String),
     /// The agent refused to start for want of a login.
     #[error("agent spawn failed: {0}")]
     AuthRequired(String),

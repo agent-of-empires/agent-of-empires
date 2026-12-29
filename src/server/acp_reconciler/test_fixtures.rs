@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::{reconcile_acp_workers, ReapCadence};
+use super::{reconcile_acp_workers, ReapCadence, RespawnHistory};
 use crate::acp::state::StartupCause;
 use crate::acp::Event;
 use crate::server::AppState;
@@ -61,7 +61,7 @@ pub(super) fn queued_prompt() -> crate::daemon::QueuedPromptEntry {
 #[derive(Default)]
 pub(super) struct Tick {
     pub(super) attempted: HashSet<String>,
-    pub(super) respawn_history: HashMap<String, Vec<Instant>>,
+    pub(super) respawn_history: RespawnHistory,
     pub(super) parked: HashSet<String>,
     pub(super) capacity_deferred: HashSet<String>,
     pub(super) stop_notified: HashSet<String>,

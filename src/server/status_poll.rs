@@ -178,12 +178,12 @@ pub(super) async fn flush_passive_transition_writes(
 pub(super) fn gc_reconciler_session_maps(
     live_ids: &std::collections::HashSet<&str>,
     attempted: &mut std::collections::HashSet<String>,
-    respawn_history: &mut std::collections::HashMap<String, Vec<std::time::Instant>>,
+    respawn_history: &mut acp_reconciler::RespawnHistory,
     parked: &mut std::collections::HashSet<String>,
     capacity_deferred: &mut std::collections::HashSet<String>,
 ) {
     attempted.retain(|id| live_ids.contains(id.as_str()));
-    respawn_history.retain(|id, _| live_ids.contains(id.as_str()));
+    respawn_history.retain(|id| live_ids.contains(id.as_str()));
     parked.retain(|id| live_ids.contains(id.as_str()));
     capacity_deferred.retain(|id| live_ids.contains(id.as_str()));
 }
@@ -355,8 +355,7 @@ pub(super) async fn maintenance_loop(
     let mut last_session_idle_reap: Option<std::time::Instant> = None;
     let mut sleep_inhibitor: Option<Box<dyn crate::process::SleepInhibit>> = None;
     let mut last_sleep_inhibit_reconcile: Option<std::time::Instant> = None;
-    let mut acp_respawn_history: std::collections::HashMap<String, Vec<std::time::Instant>> =
-        std::collections::HashMap::new();
+    let mut acp_respawn_history = acp_reconciler::RespawnHistory::default();
     let mut acp_parked: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut acp_capacity_deferred: std::collections::HashSet<String> =
         std::collections::HashSet::new();

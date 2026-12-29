@@ -95,7 +95,7 @@ pub(super) async fn wait_for_handshake(
             }
             let install_hint = crate::acp::install_hints::install_hint_for(install_binary)
                 .unwrap_or("install the connector for the configured agent and re-run");
-            Err(AcpError::Spawn(format!(
+            Err(AcpError::InitializeTimedOut(format!(
                 "agent did not finish starting within {}s. \
                  Common causes: its connector is still downloading on first run, \
                  or the configured agent command isn't a real ACP server. \

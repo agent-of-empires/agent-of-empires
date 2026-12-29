@@ -7,7 +7,8 @@ use std::time::Duration;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use super::{is_resumable, query_flushed, AppState, ResumeOutcome};
+use super::{is_resumable, query_flushed, AppState, InitializeRetry, ResumeOutcome};
+use crate::acp::acp_client::AcpError;
 use crate::acp::supervisor::{
     command_override_for_spawn, BroadcastSink, ResumeKind, ResumeReservation,
     ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError,
@@ -168,7 +169,11 @@ fn refused_admission(id: &str, what: &str, error: SupervisorError) -> ResumeOutc
     }
 }
 
-pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> ResumeOutcome {
+pub(super) async fn resume_one(
+    state: Arc<AppState>,
+    target: ResumeTarget,
+    initialize_retry_owed: bool,
+) -> ResumeOutcome {
     let id = target.id.clone();
     let in_flight_turn = target.in_flight_turn;
 
@@ -378,6 +383,18 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
             }
         }
         Err(SupervisorError::TeardownPending(_)) => return ResumeOutcome::Retry,
+        Err(e @ SupervisorError::Acp(AcpError::InitializeTimedOut(_))) => {
+            let retry = if initialize_retry_owed {
+                report_spawn_failure(&state.session_service, &target, &agent, &e).await;
+                InitializeRetry::Exhausted
+            } else {
+                InitializeRetry::Owed
+            };
+            return ResumeOutcome::InitializeTimedOut {
+                lifecycle_generation: target.lifecycle_generation,
+                retry,
+            };
+        }
         // The supervisor already parked the session; a startup error would bury it.
         Err(SupervisorError::Acp(crate::acp::acp_client::AcpError::RateLimited(_))) | Ok(()) => {}
         Err(e) => report_spawn_failure(&state.session_service, &target, &agent, &e).await,
@@ -1175,7 +1192,7 @@ mod tests {
         ));
         state.instances.write().await[0].archive();
 
-        let outcome = resume_one(Arc::clone(&state), target).await;
+        let outcome = resume_one(Arc::clone(&state), target, false).await;
         assert!(matches!(outcome, ResumeOutcome::Retry));
         assert_eq!(
             state.acp_supervisor.worker_state(id).await,

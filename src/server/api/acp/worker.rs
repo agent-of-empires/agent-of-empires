@@ -1878,7 +1878,7 @@ mod tests {
             &state,
             &mut std::collections::HashSet::new(),
             &mut crate::server::acp_reconciler::ReapCadence::default(),
-            &mut std::collections::HashMap::new(),
+            &mut crate::server::acp_reconciler::RespawnHistory::default(),
             &mut std::collections::HashSet::new(),
             &mut std::collections::HashSet::new(),
             &mut std::collections::HashSet::new(),
