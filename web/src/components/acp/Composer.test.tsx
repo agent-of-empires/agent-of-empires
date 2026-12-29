@@ -242,7 +242,7 @@ describe("toolbar and send", () => {
     expect(enqueuePrompt).not.toHaveBeenCalled();
     expect(textarea().value).toBe("with a file");
     expect(screen.getByTestId("composer-reason").textContent).toBe(
-      "You can send this once Sending again has finished.",
+      "An earlier message is being sent again. You can send this one after it.",
     );
 
     rerender(<Harness {...props} resendHeld={false} />);
