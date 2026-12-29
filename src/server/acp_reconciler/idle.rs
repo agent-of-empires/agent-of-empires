@@ -343,6 +343,9 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         {
             continue;
         }
+        if state.acp_supervisor.waits_for_native_save(&lease).await {
+            continue;
+        }
         let receipt = match state.session_service.mark_idle_dormant(&id, scope).await {
             Ok(Some(receipt)) => receipt,
             Ok(None) => continue,
@@ -482,6 +485,87 @@ mod tests {
                         .requests()
                         .iter()
                         .any(|method| method == "session/load"));
+                }
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn automatic_retirement_keeps_a_claude_conversation_until_it_is_saved() {
+        use crate::server::{managed::with_managed, test_support::managed_control_session};
+        with_managed(|scope| {
+            Box::pin(async move {
+                crate::session::config::update_config(|config| config.acp.auto_stop_idle_secs = 60)
+                    .unwrap();
+                crate::server::test_support::refresh_canonical_metadata_for_test(&scope.state)
+                    .await;
+                for reason in ["idle", "mcp"] {
+                    let mut live = managed_control_session(scope, reason, "claude", None).await;
+                    let supervisor = &live.state.acp_supervisor;
+                    let id = live.id().to_owned();
+                    let lease = live.client.lease.clone();
+                    live.make_quota_due();
+                    lease.test_backdate_idle_baseline(
+                        (crate::time::Timestamp::now() - crate::time::Duration::hours(1))
+                            .as_millis(),
+                    );
+                    if reason == "idle" {
+                        reap_idle_workers(&live.state).await;
+                    } else {
+                        let observed = crate::acp::supervisor::Observed {
+                            lease: &lease,
+                            admissions: lease.admissions(),
+                            latest_seq: supervisor.settled_seq(&id),
+                        };
+                        assert!(matches!(
+                            supervisor
+                                .shutdown_for_reload(&id, observed, supervisor.mcp_revision())
+                                .await,
+                            Err(crate::acp::supervisor::SupervisorError::Superseded(_))
+                        ));
+                    }
+                    assert_eq!(supervisor.running_lease(&id), Some(lease.clone()));
+                    assert!(!crate::acp::mcp_stamp::McpStamp::reload_held(&id));
+
+                    let prompt = live.start_prompt("first input").await;
+                    assert_eq!(prompt["params"]["sessionId"], live.sid);
+                    write_managed_claude_save(&live).await;
+                    live.finish_prompt(&prompt, None).await;
+                    live.make_quota_due();
+                    if reason == "idle" {
+                        reap_idle_workers(&live.state).await;
+                    } else {
+                        let supervisor = &live.state.acp_supervisor;
+                        let observed = crate::acp::supervisor::Observed {
+                            lease: &lease,
+                            admissions: lease.admissions(),
+                            latest_seq: supervisor.settled_seq(&id),
+                        };
+                        supervisor
+                            .shutdown_for_reload(&id, observed, supervisor.mcp_revision())
+                            .await
+                            .unwrap();
+                        assert!(crate::acp::mcp_stamp::McpStamp::reload_held(&id));
+                    }
+                    assert_ne!(live.state.acp_supervisor.running_lease(&id), Some(lease));
+                    let requests = live.native.requests();
+                    assert_eq!(
+                        requests
+                            .iter()
+                            .filter(|method| *method == "session/new")
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        requests
+                            .iter()
+                            .filter(|method| *method == "session/prompt")
+                            .count(),
+                        1
+                    );
+                    assert!(!requests.iter().any(|method| method == "session/load"));
                 }
             })
         })
@@ -927,6 +1011,7 @@ mod tests {
             managed_control_session_without_autonomous(scope, label).await
         };
         let request = live.start_prompt("establish a real completed turn").await;
+        write_managed_claude_save(&live).await;
         live.finish_prompt(&request, None).await;
         live.make_quota_due();
         live.client.lease.test_backdate_idle_baseline(
@@ -934,6 +1019,27 @@ mod tests {
         );
         live
     }
+    async fn write_managed_claude_save(live: &crate::server::test_support::ManagedControlSession) {
+        use crate::session::capture::store;
+        let current = live
+            .state
+            .acp_supervisor
+            .current_native_availability(live.id())
+            .await
+            .unwrap();
+        let context = current.client.original_request_context().unwrap();
+        let receipt = context.receipt.unwrap();
+        let execution = receipt.store.as_ref().unwrap();
+        let path = store::transcript_path(
+            store::transcript_layout(&execution.agent).unwrap(),
+            &execution.stores[0],
+            execution.cwd.to_str().unwrap(),
+            &live.sid,
+        );
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"{\"type\":\"user\"}\n").unwrap();
+    }
+
     /// The production #5990 transcript survives a retained reattach and parks.
     /// Only a fresh, admitted load of its exact conversation may receive continue.
     #[tokio::test]

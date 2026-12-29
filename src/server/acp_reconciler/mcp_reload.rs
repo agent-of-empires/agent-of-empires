@@ -156,6 +156,12 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
             return Some(check);
         }
     }
+    if matches!(
+        reload_selection(state, id).await,
+        ReloadSelection::Connecting
+    ) {
+        return Some(check);
+    }
     let fence = supervisor.notice_fence(id);
     // A probe takes time: a replaced worker is compared on its own.
     let replaced = || supervisor.running_lease(id).map(|now| now.epoch()) != Some(lease.epoch());
@@ -174,7 +180,12 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
             Probe::Changed { fingerprint } => fingerprint,
             Probe::Inconclusive => return give_up(state, &fence, id, check),
         };
-        if let Some(refusal) = restart_refusal(state, id).await {
+        let refusal = match reload_selection(state, id).await {
+            ReloadSelection::Connecting => return Some(check),
+            ReloadSelection::Refused(message) => Some(message),
+            ReloadSelection::Saved => launch_context_refusal(id),
+        };
+        if let Some(refusal) = refusal {
             if replaced() {
                 return Some(check);
             }
@@ -237,10 +248,26 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
     if !drained {
         return Some(check);
     }
-    // What allows a restart may have changed since the change was found.
-    if restart_refusal(state, id).await.is_some() {
-        check.changed = false;
+    if supervisor.waits_for_native_save(&lease).await {
+        if !check.announced {
+            check.announced = supervisor.publish_notice(
+                &fence,
+                id,
+                "MCP change pending",
+                "The agent kept its current MCP servers because its new conversation has not been saved yet. The change can apply after the conversation is saved, or you can start a new session to use the changed servers now.",
+            );
+        }
+        check.not_before = Some(Instant::now() + UNANSWERED_RETRY);
         return Some(check);
+    }
+    // What allows a restart may have changed since the change was found.
+    match reload_selection(state, id).await {
+        ReloadSelection::Connecting => return Some(check),
+        ReloadSelection::Saved if launch_context_refusal(id).is_none() => {}
+        _ => {
+            check.changed = false;
+            return Some(check);
+        }
     }
     if !idle_current_worker(state, &lease).await {
         return Some(check);
@@ -260,9 +287,13 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
     }
     // Recheck the usable actor and the saved selection after the slow probe. The shutdown
     // checks the durable selection and fences the final stop against new work and MCP writes.
-    if restart_refusal(state, id).await.is_some() {
-        check.changed = false;
-        return Some(check);
+    match reload_selection(state, id).await {
+        ReloadSelection::Connecting => return Some(check),
+        ReloadSelection::Saved if launch_context_refusal(id).is_none() => {}
+        _ => {
+            check.changed = false;
+            return Some(check);
+        }
     }
     if !idle_current_worker(state, &lease).await {
         return Some(check);
@@ -341,22 +372,33 @@ async fn idle_current_worker(state: &AppState, lease: &Lease) -> bool {
     matches!(current.refresh(id, selected), Ok(true)) && current.ready
 }
 
-/// Why the worker cannot be replaced automatically.
-async fn restart_refusal(state: &AppState, id: &str) -> Option<&'static str> {
-    {
-        let instances = state.instances.read().await;
-        let row = instances.iter().find(|row| row.id == id)?;
-        if row.acp_load_session_capable == Some(false) {
-            return Some("This agent cannot resume its conversation, so it was not restarted. Restart the session to apply the change.");
-        }
-        if !has_saved_load(row) {
-            return Some("This session has no confirmed conversation it can reload, so it was not restarted and keeps its current MCP servers.");
-        }
-        if crate::session::config::enforce_sandbox(row.is_sandboxed()).is_err() {
-            return Some("A sandbox is now required, so this host session was not restarted and keeps its current MCP servers. Start a new sandboxed session to apply the change.");
-        }
+enum ReloadSelection {
+    Connecting,
+    Refused(&'static str),
+    Saved,
+}
+
+async fn reload_selection(state: &AppState, id: &str) -> ReloadSelection {
+    let instances = state.instances.read().await;
+    let Some(row) = instances.iter().find(|row| row.id == id) else {
+        return ReloadSelection::Refused("The session is no longer available.");
+    };
+    if matches!(
+        row.acp_establishment,
+        Some(AcpEstablishment::Pending { .. })
+    ) {
+        return ReloadSelection::Connecting;
     }
-    launch_context_refusal(id)
+    if row.acp_load_session_capable == Some(false) {
+        return ReloadSelection::Refused("This agent cannot resume its conversation, so it kept its current MCP servers. Start a new session to use the changed servers.");
+    }
+    if !has_saved_load(row) {
+        return ReloadSelection::Refused("AoE could not confirm the saved conversation, so the agent kept its current MCP servers. Use Retry in the dashboard if available, or choose Start fresh to use the changed servers without the earlier context.");
+    }
+    if crate::session::config::enforce_sandbox(row.is_sandboxed()).is_err() {
+        return ReloadSelection::Refused("A sandbox is now required, so this host session kept its current MCP servers. Start a new sandboxed session to apply the change.");
+    }
+    ReloadSelection::Saved
 }
 
 /// Extra roots and environment from the launch request are not stored, so only that caller can
@@ -692,13 +734,7 @@ mod tests {
             (true, Work::Idle, false, true, Some("MCP servers changed")),
             (true, Work::Unestablished, true, true, None),
             (true, Work::Unusable, true, false, None),
-            (
-                true,
-                Work::PendingLoad,
-                true,
-                false,
-                Some("MCP servers changed"),
-            ),
+            (true, Work::PendingLoad, true, false, None),
             (
                 true,
                 Work::BlockedLoad,
@@ -720,6 +756,7 @@ mod tests {
             let case = format!("changed={changed} work={work:?} keeps={keeps} prompted={prompted}");
             let (_home, state, project) = reload_test_state();
             let mut row = saved_load_row(&state).await;
+            let applied = (work == Work::PendingLoad).then(|| row.clone());
             if matches!(work, Work::PendingLoad | Work::BlockedLoad) {
                 let storage = crate::session::Storage::open_reference("default").unwrap();
                 let attempt = row.arm_acp_establishment(&storage, None).unwrap();
@@ -759,7 +796,10 @@ mod tests {
                 supervisor.test_bind_native_scope(&lease, &row);
             } else {
                 supervisor
-                    .test_insert_attested_native_worker_cmd_recording(&row, owner)
+                    .test_insert_attested_native_worker_cmd_recording(
+                        applied.as_ref().unwrap_or(&row),
+                        owner,
+                    )
                     .await;
             }
             let inputs = McpStamp {
@@ -904,6 +944,15 @@ mod tests {
                 usize::from(expected == Some(RELOADED)),
                 "{case}"
             );
+            if let Some(applied) = applied {
+                persist_row(&state, &applied).await;
+                restart_changed_sessions(&state).await;
+                assert_eq!(
+                    supervisor.take_respawn_requests(),
+                    ["s-mcp"],
+                    "{case}: the change survives connection without another notification"
+                );
+            }
             let ends_work = match work {
                 Work::Idle
                 | Work::ExpiredMonitor

@@ -66,6 +66,11 @@ impl ReloadHold {
     }
 }
 
+pub(crate) enum ReloadMark {
+    Unbound,
+    Bound(ReloadHold),
+}
+
 #[derive(Serialize, Deserialize)]
 struct ReloadCandidate<T> {
     source: ReloadHold,
@@ -146,8 +151,22 @@ impl McpStamp {
             .context("marking the MCP reload")
     }
 
+    pub(crate) fn read_reload(session_id: &str) -> Result<Option<ReloadMark>> {
+        match std::fs::read(Self::reload_path(session_id)?) {
+            Ok(raw) => Ok(Some(match serde_json::from_slice(&raw) {
+                Ok(hold) => ReloadMark::Bound(hold),
+                Err(_) => ReloadMark::Unbound,
+            })),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context("reading the MCP reload mark"),
+        }
+    }
+
     pub(crate) fn held_reload(session_id: &str) -> Option<ReloadHold> {
-        serde_json::from_slice(&std::fs::read(Self::reload_path(session_id).ok()?).ok()?).ok()
+        match Self::read_reload(session_id).ok().flatten()? {
+            ReloadMark::Unbound => None,
+            ReloadMark::Bound(hold) => Some(hold),
+        }
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -197,15 +216,15 @@ impl McpStamp {
 
     /// Ends the hold without adopting what an unestablished replacement launched with.
     pub fn release_reload(session_id: &str) {
-        if let Err(error) = Self::reload_path(session_id).and_then(remove) {
+        if let Err(error) = Self::discard_reload(session_id) {
             tracing::warn!(target: "acp.mcp", session = %session_id, %error, "keeping an MCP reload mark");
-            return;
         }
-        if let Err(error) = crate::process::worker_registry::mcp_stamp_path(session_id)
-            .and_then(|path| remove(path.with_extension(NEXT)))
-        {
-            tracing::warn!(target: "acp.mcp", session = %session_id, %error, "keeping an outdated MCP stamp");
-        }
+    }
+
+    pub(crate) fn discard_reload(session_id: &str) -> Result<()> {
+        let path = crate::process::worker_registry::mcp_stamp_path(session_id)?;
+        remove(path.with_extension(NEXT))?;
+        remove(path.with_extension("reload"))
     }
 
     fn reload_path(session_id: &str) -> Result<PathBuf> {
@@ -221,7 +240,7 @@ impl McpStamp {
     ) -> Result<()> {
         anyhow::ensure!(
             hold.accepts(attempt),
-            "MCP reload lost its saved conversation"
+            "The agent could not restart with the changed MCP servers. The saved conversation was not replaced. Restart the session to try again."
         );
         let candidate = ReloadCandidate {
             source: hold,
@@ -256,12 +275,15 @@ impl McpStamp {
 }
 
 #[cfg(test)]
-pub(crate) fn test_reload(id: &str) -> (ReloadHold, EstablishmentAttempt) {
+pub(crate) fn test_reload(
+    id: &str,
+) -> (ReloadHold, EstablishmentAttempt, crate::session::Instance) {
     use crate::acp::establishment::{AcpEstablishment, AuthorityPhase};
     let storage = crate::session::Storage::new_unwatched("default").unwrap();
     let mut row = crate::session::Instance::new("stamp", "/tmp");
     row.id = id.to_owned();
     row.view = crate::session::View::Structured;
+    row.status = crate::session::Status::Starting;
     row.acp_session_id = Some("native".into());
     let applied = AuthorityKey {
         id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
@@ -280,7 +302,7 @@ pub(crate) fn test_reload(id: &str) -> (ReloadHold, EstablishmentAttempt) {
         applied,
         native_sid: "native".into(),
     };
-    (hold, attempt)
+    (hold, attempt, row)
 }
 
 const NOTICED: &str = "noticed";
@@ -329,7 +351,7 @@ mod tests {
         };
         let stored = || McpStamp::load("s").unwrap().fingerprint.stdio;
         use crate::acp::establishment::{NativeEstablishmentOutcome, NativeReplayClosure};
-        let (hold, attempt) = test_reload("s");
+        let (hold, attempt, _) = test_reload("s");
         stamp("approved").save("s").unwrap();
         McpStamp::hold_reload("s", &hold).unwrap();
         let mut foreign = attempt.clone();

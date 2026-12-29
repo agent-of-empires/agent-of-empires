@@ -12991,7 +12991,8 @@ async fn a_cancelled_create_does_not_freeze_its_idempotency_key() {
 #[serial_test::serial]
 async fn import_requires_a_listed_id_in_its_cwd_on_a_plain_host_session() {
     use crate::session::test_support::isolate_home;
-    let tmp = tempfile::tempdir().unwrap();
+    // The test home holds ACP control sockets, which must fit macOS's sockaddr_un.
+    let tmp = tempfile::TempDir::new_in("/tmp").unwrap();
     let claude = tmp.path().join("claude");
     let project = tmp.path().join("proj");
     let other = tmp.path().join("other");

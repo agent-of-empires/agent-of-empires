@@ -1277,7 +1277,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let (mut config, context_reset, mcp_notices, mut resolved) =
             match await_resume_to_completion(
                 reservation.cancellation(),
-                self.spawn_config_for_row(req, lease.epoch(), admitted_row.as_ref()),
+                self.spawn_config_for_row(req, lease.epoch(), admitted_row.as_ref(), Some(&lease)),
             )
             .await
             {
@@ -1641,6 +1641,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         req: &SpawnRequest,
         generation: u64,
         row: Option<&crate::session::Instance>,
+        lease: Option<&Lease>,
     ) -> Result<
         (
             SpawnConfig,
@@ -1768,15 +1769,14 @@ impl<S: BroadcastSink> Supervisor<S> {
                 "MCP resolution task failed",
             ))
             .await;
-        commit_mcp_stamp(
+        let (resolved_mcp, require_load) = record_mcp_launch(
             &req.session_id,
-            resolved_mcp.stamp.as_ref(),
+            resolved_mcp,
             unanswered,
-            req.launch_admission
-                .as_ref()
-                .and_then(|admission| admission.establishment.as_deref()),
+            req.launch_admission.clone(),
+            lease.cloned(),
         )
-        .map_err(SupervisorError::Acp)?;
+        .await?;
         let mcp_notices = resolved_mcp.notices();
         let ResolvedMcp {
             servers: mcp_servers,
@@ -1900,7 +1900,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 mcp_servers,
                 mcp_credentials,
                 seed_history_replay,
-                require_load: McpStamp::reload_held(&req.session_id),
+                require_load,
                 prior_conversation: req.prior_conversation,
                 logged_subagents: Default::default(),
                 artifact_dir: crate::session::artifacts::session_artifact_dir(&req.session_id).ok(),
@@ -1940,7 +1940,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         ),
         SupervisorError,
     > {
-        self.spawn_config_for_row(req, generation, None).await
+        self.spawn_config_for_row(req, generation, None, None).await
     }
 
     /// Install a launched client under the reservation's lease, or retire it
@@ -4242,42 +4242,80 @@ pub async fn probe_mcp(
     Some((now, unanswered))
 }
 
-/// Records what a worker being started launches with. A held reload instead refuses a set that
-/// may lack servers of the worker it replaces, and keeps the approved stamp for a retry.
-pub(super) fn commit_mcp_stamp(
+pub(super) async fn record_mcp_launch(
+    session_id: &str,
+    resolved: ResolvedMcp,
+    unanswered: bool,
+    admission: Option<super::LaunchAdmission>,
+    lease: Option<Lease>,
+) -> Result<(ResolvedMcp, bool), SupervisorError> {
+    let id = session_id.to_owned();
+    let attempt = admission.as_ref().and_then(|a| a.establishment.clone());
+    with_durable_launch(admission, id.clone(), move || {
+        let registry = worker_registry::try_registry_lock(&id)
+            .map_err(mcp_launch_error)?
+            .ok_or_else(|| {
+                AcpError::Spawn("The agent is busy. Restart the session to try again.".into())
+            })?;
+        if lease
+            .as_ref()
+            .is_some_and(|lease| lease.cancellation().is_cancelled())
+            || registry.stop().map_err(mcp_launch_error)?.is_some()
+        {
+            return Err(AcpError::Spawn(
+                "The agent was stopped before it could restart.".into(),
+            ));
+        }
+        let held = commit_mcp_stamp(&id, resolved.stamp.as_ref(), unanswered, attempt.as_deref())?;
+        Ok((resolved, held))
+    })
+    .await
+}
+
+fn mcp_launch_error(error: anyhow::Error) -> AcpError {
+    tracing::warn!(target: "acp.mcp", %error, "could not prepare the MCP launch");
+    AcpError::Spawn(
+        "The agent could not prepare its MCP servers. Restart the session to try again.".into(),
+    )
+}
+
+/// A matching reload can stage only a complete replacement for the approved baseline.
+fn commit_mcp_stamp(
     session_id: &str,
     stamp: Option<&McpStamp>,
     unanswered: bool,
     attempt: Option<&crate::acp::establishment::EstablishmentAttempt>,
-) -> Result<(), AcpError> {
-    if McpStamp::reload_held(session_id) {
-        // A newly malformed entry reads as a removed server.
-        let (Some(stamp), Some(approved)) = (stamp, McpStamp::load(session_id)) else {
-            return Err(AcpError::Spawn(
-                "MCP reload lost its verified server list".into(),
-            ));
-        };
-        if unanswered || !stamp.skipped.is_subset(&approved.skipped) {
-            return Err(AcpError::Spawn(
-                "a plugin did not answer or the MCP settings could not be read, so the MCP \
-                 reload cannot apply its changes; restart the session to start without them"
-                    .into(),
-            ));
+) -> Result<bool, AcpError> {
+    use crate::acp::mcp_stamp::ReloadMark;
+    if let Some(mark) = McpStamp::read_reload(session_id).map_err(mcp_launch_error)? {
+        let attempt = attempt.ok_or_else(|| AcpError::Spawn(
+            "The agent could not confirm the saved conversation. Restart the session to try again.".into(),
+        ))?;
+        match mark {
+            ReloadMark::Bound(hold) if hold.accepts(attempt) => {
+                let (Some(stamp), Some(approved)) = (stamp, McpStamp::load(session_id)) else {
+                    return Err(AcpError::Spawn(
+                        "The agent could not verify its previous MCP servers. Restart the session to try again.".into(),
+                    ));
+                };
+                if unanswered || !stamp.skipped.is_subset(&approved.skipped) {
+                    return Err(AcpError::Spawn(
+                        "A plugin did not answer or the MCP settings could not be read. The saved conversation was not replaced. Restart the session to try again.".into(),
+                    ));
+                }
+                stamp
+                    .stage_reload(session_id, hold, attempt)
+                    .map_err(mcp_launch_error)?;
+                return Ok(true);
+            }
+            _ => McpStamp::discard_reload(session_id).map_err(mcp_launch_error)?,
         }
-        let (Some(hold), Some(attempt)) = (McpStamp::held_reload(session_id), attempt) else {
-            return Err(AcpError::Spawn(
-                "MCP reload lost its saved conversation".into(),
-            ));
-        };
-        return stamp
-            .stage_reload(session_id, hold, attempt)
-            .map_err(|error| AcpError::Spawn(format!("{error:#}")));
     }
     match stamp {
         Some(stamp) => stamp.commit(session_id),
         None => McpStamp::discard(session_id),
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(super) async fn resolve_mcp_servers(
@@ -5657,6 +5695,53 @@ time.sleep(60)
         sandbox_info()
     }
 
+    fn reload_request(id: &str) -> (SpawnRequest, crate::acp::mcp_stamp::ReloadHold) {
+        let (hold, attempt, row) = crate::acp::mcp_stamp::test_reload(id);
+        let store = Arc::new(crate::session::Storage::new_unwatched(&row.source_profile).unwrap());
+        let generation = row.lifecycle_generation;
+        store
+            .update(|rows, _| {
+                *rows = vec![row];
+                Ok(())
+            })
+            .unwrap();
+        let mut request = spawn_request(id);
+        request.stored_acp_session_id = Some(hold.native_sid.clone());
+        request.launch_admission = Some(super::super::LaunchAdmission {
+            store,
+            generation,
+            namespace: None,
+            native_scope: None,
+            establishment: Some(Arc::new(attempt)),
+        });
+        (request, hold)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_old_reload_does_not_override_an_admitted_load() {
+        let (_home, _temp) = isolate_home();
+        let supervisor = Supervisor::new(VecSink::new());
+        let id = "reload-legacy";
+        let (request, mut hold) = reload_request(id);
+        let stamp = worker_registry::mcp_stamp_path(id).unwrap();
+        for legacy in [Some(b"keep".as_slice()), Some(b"".as_slice()), None] {
+            McpStamp::default().save(id).unwrap();
+            std::fs::write(stamp.with_extension("next"), b"unapproved").unwrap();
+            if let Some(legacy) = legacy {
+                std::fs::write(stamp.with_extension("reload"), legacy).unwrap();
+            } else {
+                hold.native_sid = "retired-selection".into();
+                McpStamp::hold_reload(id, &hold).unwrap();
+            }
+            let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+            assert!(!config.require_load);
+            assert_eq!(config.stored_acp_session_id.as_deref(), Some("native"));
+            assert!(!McpStamp::reload_held(id));
+            assert!(!stamp.with_extension("next").exists());
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn a_reload_launch_refuses_a_native_entry_that_turned_malformed() {
@@ -5664,18 +5749,7 @@ time.sleep(60)
         let native = dirs::home_dir().unwrap().join(".claude.json");
         std::fs::write(native, r#"{"mcpServers":{"b":{"type":"nope"}}}"#).unwrap();
         let supervisor = Supervisor::new(VecSink::new());
-        let request = spawn_request("reload-malformed");
-        // Without its row the toggles are unreadable, which refuses on its own.
-        let mut row = crate::session::Instance::new("reload-malformed", "/tmp");
-        row.id = "reload-malformed".into();
-        crate::session::Storage::new_unwatched(&row.source_profile)
-            .unwrap()
-            .update(|rows, _| {
-                *rows = vec![row];
-                Ok(())
-            })
-            .unwrap();
-        let (hold, attempt) = crate::acp::mcp_stamp::test_reload("reload-malformed");
+        let (request, hold) = reload_request("reload-malformed");
         McpStamp::hold_reload("reload-malformed", &hold).unwrap();
         let approved = McpStamp::default();
         approved.save("reload-malformed").unwrap();
@@ -5691,7 +5765,8 @@ time.sleep(60)
             ..Default::default()
         };
         skipped.save("reload-malformed").unwrap();
-        commit_mcp_stamp("reload-malformed", Some(&skipped), false, Some(&attempt)).unwrap();
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert!(config.require_load);
     }
 
     #[tokio::test]
@@ -8015,13 +8090,25 @@ time.sleep(60)
         use crate::plugin::mcp_serve::test_support::ServingRewriter;
 
         let (_home, _tmp) = isolate_home();
-        let _slot = SlotGuard::install(ServingRewriter::new(Vec::new(), true));
         let supervisor = Supervisor::new(VecSink::new());
-        let request = spawn_request("reload-rewrite");
-
-        assert!(supervisor.spawn_config(&request, 1).await.is_ok());
-        McpStamp::hold_for_test("reload-rewrite").unwrap();
-        assert!(supervisor.spawn_config(&request, 1).await.is_err());
+        let (request, hold) = reload_request("reload-rewrite");
+        let (ordinary, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert!(!ordinary.require_load);
+        let approved = McpStamp::load("reload-rewrite").unwrap();
+        McpStamp::hold_reload("reload-rewrite", &hold).unwrap();
+        {
+            let _slot = SlotGuard::install(ServingRewriter::new(Vec::new(), true));
+            let Err(SupervisorError::Acp(AcpError::Spawn(message))) =
+                supervisor.spawn_config(&request, 1).await
+            else {
+                panic!("an unanswered plugin must prevent the exact reload");
+            };
+            assert!(message.contains("A plugin did not answer"), "{message}");
+            assert_eq!(McpStamp::load("reload-rewrite"), Some(approved));
+            assert_eq!(McpStamp::held_reload("reload-rewrite"), Some(hold));
+        }
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert!(config.require_load);
     }
 
     #[tokio::test]

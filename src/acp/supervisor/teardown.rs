@@ -13,7 +13,7 @@ use super::{
 };
 use crate::acp::acp_client::{AcpClient, AcpError, DeleteSessionOutcome};
 use crate::acp::establishment::{AcpEstablishment, EstablishmentTarget};
-use crate::acp::mcp_stamp::{McpStamp, ReloadHold};
+use crate::acp::mcp_stamp::{McpStamp, ReloadHold, ReloadMark};
 use crate::acp::runner_lifecycle::{
     Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity, Settlement,
     StopDecision, StopTerminal, WorkerPhase,
@@ -1684,6 +1684,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         .ok_or_else(|| SupervisorError::Superseded(session_id.into()))
     }
 
+    pub(crate) async fn waits_for_native_save(&self, lease: &Lease) -> bool {
+        let client = self
+            .workers
+            .lock()
+            .await
+            .get(lease.session_id())
+            .filter(|handle| &handle.lease == lease)
+            .map(|handle| Arc::clone(&handle.client));
+        client.is_some_and(|client| client.waits_for_native_save())
+    }
+
     /// Retire an observed idle worker for MCP reload without changing its saved Native choice.
     pub async fn shutdown_for_reload(
         &self,
@@ -1717,9 +1728,6 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Recover a reload only from an authenticated ready runner after reattach.
     pub fn recover_unfinished_mcp_reload(&self, session_id: &str) {
-        let Some(hold) = McpStamp::held_reload(session_id) else {
-            return;
-        };
         let Some((lease, Some(owner))) = super::try_lock_recover(&self.lifecycle)
             .and_then(|lifecycle| lifecycle.running(session_id))
         else {
@@ -1734,14 +1742,10 @@ impl<S: BroadcastSink> Supervisor<S> {
         let Some(applied) = scope.choice.as_ref().and_then(|choice| choice.authority) else {
             return;
         };
-        if owner == hold.source && (scope.context != hold.context || applied != hold.applied) {
-            return;
-        }
         let Ok(Some(_native)) = scope.fence.try_lock_observation_matching(|row| {
             row.ensure_startable().is_ok()
                 && row.terminal_handoff.is_none()
                 && matches_saved_reload(&scope, row)
-                && row.acp_session_id.as_deref() == Some(hold.native_sid.as_str())
         }) else {
             return;
         };
@@ -1770,7 +1774,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                 receipt.owner == owner
                     && receipt.attempt.id == applied.id
                     && receipt.attempt.context == scope.context
-                    && receipt.session_id() == Some(hold.native_sid.as_str())
+                    && receipt.session_id()
+                        == scope
+                            .choice
+                            .as_ref()
+                            .and_then(|choice| choice.acp_session_id.as_deref())
             })
         else {
             return;
@@ -1782,15 +1790,21 @@ impl<S: BroadcastSink> Supervisor<S> {
             || !registry
                 .record()
                 .is_ok_and(|record| record.is_some_and(|record| owner.owns_record(&record)))
-            || McpStamp::held_reload(session_id).as_ref() != Some(&hold)
         {
             return;
         }
-        if owner == hold.source {
-            McpStamp::release_reload(session_id);
-            self.note_mcp_changed();
-        } else {
-            McpStamp::establish_reload(session_id, &receipt);
+        match McpStamp::read_reload(session_id) {
+            Ok(Some(ReloadMark::Bound(hold)))
+                if owner != hold.source && hold.accepts(&receipt.attempt) =>
+            {
+                McpStamp::establish_reload(session_id, &receipt);
+            }
+            Ok(Some(_)) => {
+                if McpStamp::discard_reload(session_id).is_ok() {
+                    self.note_mcp_changed();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2339,6 +2353,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                         && row.terminal_handoff.is_none()
                         && !row.is_snoozed()
                         && row.launch_is_finalized()
+                        && scope
+                            .choice
+                            .as_ref()
+                            .is_none_or(|choice| choice.matches(row))
                         && (!reloading || matches_saved_reload(&scope, row))
                 })
                 .map_err(|_| SupervisorError::Superseded(session_id.into()))?
@@ -2403,6 +2421,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             if current.as_ref().map(|(lease, _)| lease) != Some(observed)
                 || activity_changed
                 || fence.admissions != Some(observed.admissions())
+                || ((reloading || fence.dormancy_stamp.is_some())
+                    && workers
+                        .get(session_id)
+                        .is_some_and(|handle| handle.client.waits_for_native_save()))
                 || (reloading
                     && (observed.has_unsettled_admission()
                         || !workers.get(session_id).is_some_and(|handle| {

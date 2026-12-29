@@ -2980,17 +2980,21 @@ impl<S: BroadcastSink> Drain<S> {
         );
         let (resolved_mcp, unanswered) =
             crate::acp::mcp_rewrite::noting_unanswered(resolution).await;
-        let establishment = config
-            .launch_lease
-            .as_ref()
-            .and_then(Lease::admission)
-            .and_then(|admission| admission.establishment);
-        super::launch::commit_mcp_stamp(
+        let lease = config.launch_lease.clone();
+        let admission = lease.as_ref().and_then(Lease::admission);
+        let (resolved_mcp, require_load) = super::launch::record_mcp_launch(
             session_id,
-            resolved_mcp.stamp.as_ref(),
+            resolved_mcp,
             unanswered,
-            establishment.as_deref(),
-        )?;
+            admission,
+            lease,
+        )
+        .await
+        .map_err(|error| match error {
+            SupervisorError::Acp(error) => error,
+            error => AcpError::Spawn(error.to_string()),
+        })?;
+        config.require_load = require_load;
         let notices = resolved_mcp.notices();
         config.mcp_servers = resolved_mcp.servers;
         config.mcp_credentials = resolved_mcp.credentials;

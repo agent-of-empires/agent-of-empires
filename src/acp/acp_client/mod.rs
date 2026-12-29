@@ -1143,7 +1143,7 @@ impl AcpClient {
                 .is_some_and(|hold| hold.accepts(&establishment))
         {
             return Err(AcpError::Spawn(
-                "Reloading MCP servers requires loading the existing conversation.".into(),
+                "The agent could not restart with the changed MCP servers. The saved conversation was not replaced. Restart the session to try again.".into(),
             ));
         }
         let projection = Arc::new(crate::acp::event_sender::ProjectionState::new(Some(
@@ -1599,6 +1599,51 @@ impl AcpClient {
         )
         .with_original_evidence(receipt)
         .ok()
+    }
+
+    pub(crate) fn waits_for_native_save(&self) -> bool {
+        use crate::acp::establishment::EstablishmentTarget;
+        use crate::session::capture::store;
+        let agent = agent_profiles::resolve(&self.agent_key)
+            .native_config_agent
+            .unwrap_or(&self.agent_key);
+        if agent != "claude" {
+            return false;
+        }
+        let Some(projection) = self.establishment_projection() else {
+            return false;
+        };
+        let Some(receipt) = projection.receipt_snapshot().filter(|receipt| {
+            Some(receipt.owner) == self.connected_runner
+                && receipt.attempt.target == EstablishmentTarget::New
+                && projection
+                    .applied()
+                    .is_some_and(|applied| applied.attempt_id == receipt.attempt.id)
+        }) else {
+            return false;
+        };
+        let saved = || -> Option<bool> {
+            let sid = receipt.session_id()?;
+            let execution = receipt.store.as_ref()?;
+            let [root] = execution.stores.as_slice() else {
+                return None;
+            };
+            if execution.agent != agent
+                || execution.filesystem != "host"
+                || execution.cwd_filesystem != "host"
+            {
+                return None;
+            }
+            let layout = store::transcript_layout(agent)?;
+            let leaf = store::transcript_name(layout, sid).ok()?;
+            let relative = std::path::Path::new(layout.directory)
+                .join(store::encode_claude_project_path(execution.cwd.to_str()?))
+                .join(leaf);
+            let dir = crate::session::AnchoredDir::open_reference(root).ok()?;
+            let file = dir.open_file(&relative, false).ok()?;
+            Some(file.metadata().ok()?.len() > 0)
+        };
+        saved() != Some(true)
     }
 
     pub fn connection_ready(&self) -> bool {
