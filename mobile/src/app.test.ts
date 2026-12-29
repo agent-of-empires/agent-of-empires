@@ -246,6 +246,40 @@ test("signing out brings the app's own row back once, also when the server canno
   }
 });
 
+test("an answer from before signing out or in again changes nothing any more", async () => {
+  const waiting: ((res: Response) => void)[] = [];
+  const { sent, fetch } = page(() => new Promise((resolve) => waiting.push(resolve)));
+  const ask = (path: string) => {
+    void fetch(path);
+    return waiting.at(-1)!;
+  };
+  const list = (body: BodyInit = '{"sessions":[]}') => new Response(body);
+  const kinds = async () => {
+    await new Promise((resolve) => setTimeout(resolve));
+    return sent.map((text) => readMessage(text, "k")?.kind).join(" ");
+  };
+  const slow = ask("/api/sessions");
+  const refused = ask("/api/about");
+  const refusedLater = ask("/api/about");
+  const body = new TransformStream();
+  ask("/api/sessions")(list(body.readable));
+  ask("/api/logout")(new Response());
+  assert.equal(await kinds(), "sign-in");
+  slow(list());
+  const writer = body.writable.getWriter();
+  void writer.write(new TextEncoder().encode('{"sessions":[]}'));
+  void writer.close();
+  assert.equal(await kinds(), "sign-in", "neither an old list nor one that was still being read");
+
+  const signedIn = ask("/api/sessions");
+  refused(new Response("", { status: 401 }));
+  await kinds();
+  signedIn(list());
+  assert.equal(await kinds(), "sign-in sessions", "an old refusal does not hide the new list");
+  refusedLater(new Response("", { status: 401 }));
+  assert.equal(await kinds(), "sign-in sessions", "nor does it sign out again");
+});
+
 test("the dashboard's own switcher opens the app's list, every time it is tapped", () => {
   const { sent, first, renamed, app, context } = page(async () => new Response());
   assert.deepEqual(first, [

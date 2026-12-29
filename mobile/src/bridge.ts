@@ -24,7 +24,18 @@ export function bridgeScript(key: string, serverName: string): string {
     last = text;
     post(message);
   }
-  function signedOut() { send({ kind: "sign-in" }); }
+  // Reads are numbered as they start. One from before the newest news, a sign-out above all, says nothing any more.
+  var started = 0;
+  var from = 0;
+  function news(read, message) {
+    if (read < from) return;
+    from = read;
+    send(message);
+  }
+  function signedOut() {
+    from = started + 1;
+    send({ kind: "sign-in" });
+  }
   window.aoeApp = {
     serverName: ${JSON.stringify(serverName)},
     openServers: function () { post({ kind: "open-servers" }); },
@@ -94,15 +105,17 @@ export function bridgeScript(key: string, serverName: string): string {
     // The page shows its sign-in after this, whatever the answer, and a 401 may never follow.
     if (path === "/api/logout") answer.then(signedOut, signedOut);
     if (path.indexOf("/api/") === 0) {
+      var read = ++started;
       answer.then(
         function (res) {
-          if (res.status === 401) return send({ kind: "sign-in" });
+          // A second refusal must not count the list of a new sign-in as old.
+          if (res.status === 401) return read < from || last === '{"kind":"sign-in"}' ? undefined : signedOut();
           if (!list) return;
-          if (!res.ok) return res.status >= 500 ? send({ kind: "unreachable" }) : undefined;
-          return res.clone().json().then(function (body) { send({ kind: "sessions", body: body }); });
+          if (!res.ok) return res.status >= 500 ? news(read, { kind: "unreachable" }) : undefined;
+          return res.clone().json().then(function (body) { news(read, { kind: "sessions", body: body }); });
         },
         function (err) {
-          if (list && !(err && err.name === "AbortError")) send({ kind: "unreachable" });
+          if (list && !(err && err.name === "AbortError")) news(read, { kind: "unreachable" });
         }
       ).catch(function () {});
     }
