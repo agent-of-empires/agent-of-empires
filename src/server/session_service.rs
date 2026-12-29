@@ -4727,6 +4727,37 @@ impl SessionService {
         self.project_control_state(id, reduced).await
     }
 
+    /// Like the control fold, but queue display never waits indefinitely for Native custody.
+    /// The caller shares one settling deadline across all rows in a publication.
+    pub(crate) async fn fold_queue_control_state(
+        &self,
+        id: &str,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<Option<crate::acp::state::AcpState>> {
+        let (mut reduced, observation) = self.fold_control_observation(id).await?;
+        let Some((projection, _)) = self
+            .requalify_native_control_observation(id, observation, Some(deadline))
+            .await
+        else {
+            return Ok(None);
+        };
+        // Queue reasons do not depend on Original callbacks. Projecting them
+        // separately would wait for registry custody again.
+        reduced.apply_native_availability(projection);
+        Ok(Some(reduced))
+    }
+
+    async fn fold_control_observation(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<(crate::acp::state::AcpState, NativeControlObservation)> {
+        let reduced = self.fold_control_state_raw(id).await?;
+        let observation = self
+            .native_control_observation(id, reduced.native_availability, reduced.native_control_seq)
+            .await;
+        Ok((reduced, observation))
+    }
+
     async fn fold_control_state_raw(
         &self,
         id: &str,
@@ -4773,11 +4804,20 @@ impl SessionService {
     async fn project_control_state(
         &self,
         id: &str,
-        mut reduced: crate::acp::state::AcpState,
+        reduced: crate::acp::state::AcpState,
     ) -> anyhow::Result<crate::acp::state::AcpState> {
         let projection = self
             .native_control_projection(id, reduced.native_availability, reduced.native_control_seq)
             .await;
+        self.complete_control_state(id, reduced, projection).await
+    }
+
+    async fn complete_control_state(
+        &self,
+        id: &str,
+        mut reduced: crate::acp::state::AcpState,
+        projection: crate::acp::state::NativeAvailabilityProjection,
+    ) -> anyhow::Result<crate::acp::state::AcpState> {
         reduced.apply_native_availability(projection);
         let frontier = reduced.last_seq;
         self.acp_control_cache
@@ -4858,15 +4898,33 @@ impl SessionService {
     pub(crate) async fn settle_native_control_observation(
         &self,
         id: &str,
-        mut observation: NativeControlObservation,
+        observation: NativeControlObservation,
     ) -> (
         crate::acp::state::NativeAvailabilityProjection,
         Option<crate::acp::establishment::EstablishmentRevision>,
     ) {
+        self.requalify_native_control_observation(id, observation, None)
+            .await
+            .unwrap_or_default()
+    }
+
+    async fn requalify_native_control_observation(
+        &self,
+        id: &str,
+        mut observation: NativeControlObservation,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<(
+        crate::acp::state::NativeAvailabilityProjection,
+        Option<crate::acp::establishment::EstablishmentRevision>,
+    )> {
         let mut context = observation.wait.as_ref().map(|wait| wait.context);
         while let Some(wait) = observation.wait.take() {
-            if !wait.settle().await {
-                return Default::default();
+            let settled = match deadline {
+                Some(deadline) => wait.settle_before(deadline).await,
+                None => wait.settle().await,
+            };
+            if !settled {
+                return None;
             }
             let next = self
                 .native_control_observation(id, observation.historical, observation.control_seq)
@@ -4882,14 +4940,14 @@ impl SessionService {
                 .map(|wait| wait.context)
                 .or_else(|| next.projection.context());
             if observation.identity != next.identity || !same_actor || context != next_context {
-                return Default::default();
+                return None;
             }
             observation.projection = next.projection;
             observation.establishment_revision = next.establishment_revision;
             observation.wait = next.wait;
             context = next_context;
         }
-        (observation.projection, observation.establishment_revision)
+        Some((observation.projection, observation.establishment_revision))
     }
 
     /// Existing WorkerDown/startup prompt-intent admission, not native health.
@@ -5347,6 +5405,7 @@ impl SessionService {
     pub(crate) async fn wake_dormant_for_queue_drain(self: &Arc<Self>, id: &str) {
         if !self.instances.read().await.iter().any(|row| {
             row.id == id
+                && row.is_idle_dormant()
                 && row.ensure_startable().is_ok()
                 && row.require_resolved_acp_selection().is_ok()
         }) {
@@ -5355,16 +5414,23 @@ impl SessionService {
         if self.host_launch_refusal(id).await.is_some() {
             return;
         }
-        let Ok(control) = self.fold_control_state(id).await else {
+        let Ok((reduced, observation)) = self.fold_control_observation(id).await else {
             return;
         };
-        if control.connection_unavailable.is_some()
-            || matches!(
-                control.sidebar_phase,
-                crate::acp::state::SidebarPhase::Error
-                    | crate::acp::state::SidebarPhase::PromptFailed
-            )
-        {
+        let Some((projection, _)) = self
+            .requalify_native_control_observation(id, observation, None)
+            .await
+        else {
+            return;
+        };
+        // Missing or refused Native custody cannot authorize an automatic wake.
+        if !projection.prompt_wake_eligible {
+            return;
+        }
+        let Ok(control) = self.complete_control_state(id, reduced, projection).await else {
+            return;
+        };
+        if !control.accepts_dormant_queue_wake() {
             return;
         }
         self.mutate_instance_persisted(id, |inst| {

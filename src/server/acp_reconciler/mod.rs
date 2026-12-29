@@ -1262,13 +1262,12 @@ async fn drain_scheduled_prompts(state: &Arc<AppState>) {
             continue;
         }
         let service = Arc::clone(&state.session_service);
-        if !matches!(service.fold_control_state(&id).await, Ok(control) if control.accepts_queue_drain())
-        {
+        let Ok(control) = service.fold_control_state(&id).await else {
             continue;
-        }
+        };
         match state.acp_supervisor.worker_state(&id).await {
-            AcpWorkerState::Running => {}
-            AcpWorkerState::Absent if dormant => {}
+            AcpWorkerState::Running if control.accepts_queue_drain() => {}
+            AcpWorkerState::Absent if dormant && control.accepts_dormant_queue_wake() => {}
             _ => continue,
         }
         state
@@ -3353,8 +3352,19 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn drain_queued_prompts_wakes_a_dormant_session_with_a_queue() {
+        dormant_queue_wakes_and_loads_retained_session(false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn due_schedule_loads_a_dormant_session_after_a_failed_prompt() {
+        dormant_queue_wakes_and_loads_retained_session(true).await;
+    }
+
+    async fn dormant_queue_wakes_and_loads_retained_session(scheduled: bool) {
         use crate::acp::Event;
         use crate::server::managed::with_managed;
+        use crate::server::session_service::ScheduledPromptAction;
         use crate::server::test_support;
 
         with_managed(|scope| {
@@ -3374,10 +3384,10 @@ mod tests {
                 let id = original.id().to_owned();
                 let state = original.state.clone();
                 let sid = original.sid.clone();
-                let old_turn = original
-                    .start_prompt("completed work must not replay")
+                let old_turn = original.start_prompt("old work must not replay").await;
+                original
+                    .finish_prompt(&old_turn, scheduled.then_some("prompt_failed"))
                     .await;
-                original.finish_prompt(&old_turn, None).await;
                 original.save_claude_transcript();
                 original.make_quota_due();
                 original.client.lease.test_backdate_idle_baseline(
@@ -3410,20 +3420,45 @@ mod tests {
                     assert_eq!(row.acp_session_id.as_deref(), Some(sid.as_str()));
                 }
                 original.client.shutdown().await.unwrap();
-                let submission = state.session_service.prompt_submission(&id).await;
-                let queued = state
-                    .session_service
-                    .enqueue_prompt(
-                        &id,
-                        "queue-after-native-idle".into(),
-                        "new explicit queued input".into(),
-                        Vec::new(),
-                        None,
-                        crate::server::session_service::QueueSender::default(),
+                let text = "new explicit queued input";
+                let queued = if scheduled {
+                    let control = state.session_service.fold_control_state(&id).await.unwrap();
+                    assert_eq!(
+                        control.sidebar_phase,
+                        crate::acp::state::SidebarPhase::PromptFailed
+                    );
+                    assert!(!control.connection_ready && control.connection_unavailable.is_none());
+                    state
+                        .session_service
+                        .update_scheduled_prompt(
+                            &id,
+                            ScheduledPromptAction::Create {
+                                id: "schedule-after-failed-prompt".into(),
+                                text: text.into(),
+                                due_at: Some(crate::time::Timestamp::now()),
+                                retry: false,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    None
+                } else {
+                    let _submission = state.session_service.prompt_submission(&id).await;
+                    Some(
+                        state
+                            .session_service
+                            .enqueue_prompt(
+                                &id,
+                                "queue-after-native-idle".into(),
+                                text.into(),
+                                Vec::new(),
+                                None,
+                                crate::server::session_service::QueueSender::default(),
+                            )
+                            .await
+                            .unwrap(),
                     )
-                    .await
-                    .unwrap();
-                drop(submission);
+                };
                 let row = state
                     .instances
                     .read()
@@ -3432,7 +3467,16 @@ mod tests {
                     .find(|row| row.id == id)
                     .unwrap()
                     .clone();
-                assert!(row.is_idle_dormant(), "enqueue does not perform the wake");
+                assert!(
+                    row.is_idle_dormant(),
+                    "saving intent does not wake the worker"
+                );
+                if let Some(queued) = queued {
+                    assert_eq!(row.queued_prompts, vec![queued]);
+                } else {
+                    assert_eq!(row.scheduled_prompts.len(), 1);
+                    assert!(!row.scheduled_prompts[0].delivery_started);
+                }
                 let expected_sid = sid.clone();
                 let (sent, mut prompts) = tokio::sync::mpsc::unbounded_channel();
                 let (config, native) = scope.native_peer(
@@ -3461,46 +3505,56 @@ mod tests {
                     },
                 );
                 let events = scope.bind_external_launch(&id, config);
-                drain_queued_prompts(&state).await;
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while state
-                        .instances
-                        .read()
-                        .await
-                        .iter()
-                        .find(|row| row.id == id)
-                        .unwrap()
-                        .is_idle_dormant()
-                    {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("qualified dormant Native wakes for new queued input");
+                if scheduled {
+                    drain_scheduled_prompts(&state).await;
+                    test_support::drain_runtime_work_for_test(&state).await;
+                } else {
+                    drain_queued_prompts(&state).await;
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while state
+                            .instances
+                            .read()
+                            .await
+                            .iter()
+                            .find(|row| row.id == id)
+                            .unwrap()
+                            .is_idle_dormant()
+                        {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("qualified dormant Native wakes for new queued input");
+                }
+                let woken = storage
+                    .load()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .unwrap();
+                assert!(!woken.is_idle_dormant(), "wake is durable before resume");
+                assert_eq!(woken.queued_prompts, row.queued_prompts);
+                assert_eq!(woken.scheduled_prompts, row.scheduled_prompts);
                 assert_eq!(
-                    storage
-                        .load()
-                        .unwrap()
-                        .into_iter()
-                        .find(|row| row.id == id)
-                        .unwrap()
-                        .queued_prompts,
-                    vec![queued]
+                    state.acp_supervisor.worker_state(&id).await,
+                    AcpWorkerState::Absent,
+                    "wake leaves the exact load to the resume pass"
                 );
                 let mut tick = test_fixtures::Tick::default();
                 tick.run(&state).await;
                 let mut resumed = scope.observe_external_resume(id.clone(), events).await;
                 resumed.ready().await;
-                drain_queued_prompts(&state).await;
+                if scheduled {
+                    drain_scheduled_prompts(&state).await;
+                } else {
+                    drain_queued_prompts(&state).await;
+                }
                 let request = tokio::time::timeout(Duration::from_secs(5), prompts.recv())
                     .await
                     .expect("queued input reaches the actual resumed Native")
                     .unwrap();
                 assert_eq!(request["params"]["sessionId"], sid);
-                assert_eq!(
-                    request["params"]["prompt"][0]["text"],
-                    "new explicit queued input"
-                );
+                assert_eq!(request["params"]["prompt"][0]["text"], text);
                 native
                     .send(serde_json::json!({
                         "jsonrpc":"2.0","id":request["id"],"result":{"stopReason":"end_turn"}
@@ -3515,19 +3569,24 @@ mod tests {
                             break;
                         }
                     }
-                    while !state
-                        .session_service
-                        .queued_prompts_snapshot(&id)
-                        .await
-                        .is_empty()
-                    {
+                    loop {
+                        let rows = state.instances.read().await;
+                        let row = rows.iter().find(|row| row.id == id).unwrap();
+                        if row.queued_prompts.is_empty() && row.scheduled_prompts.is_empty() {
+                            break;
+                        }
+                        drop(rows);
                         tokio::task::yield_now().await;
                     }
                 })
                 .await
                 .expect("actual completion and queue retirement settle");
                 tick.run(&state).await;
-                state.session_service.drain_queued_prompts_once(&id).await;
+                if scheduled {
+                    state.session_service.drain_scheduled_prompt(&id).await;
+                } else {
+                    state.session_service.drain_queued_prompts_once(&id).await;
+                }
                 let methods = native.requests();
                 for method in ["initialize", "session/load", "session/prompt"] {
                     assert_eq!(
@@ -3545,17 +3604,17 @@ mod tests {
                         .filter(|method| *method == "session/prompt")
                         .count(),
                     1,
-                    "the completed original turn is not replayed"
+                    "the prior original turn is not replayed"
                 );
                 assert!(!tick.parked.contains(&id));
-                assert!(storage
+                let settled = storage
                     .load()
                     .unwrap()
                     .into_iter()
                     .find(|row| row.id == id)
-                    .unwrap()
-                    .queued_prompts
-                    .is_empty());
+                    .unwrap();
+                assert!(settled.queued_prompts.is_empty());
+                assert!(settled.scheduled_prompts.is_empty());
             })
         })
         .await;

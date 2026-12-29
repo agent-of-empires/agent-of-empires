@@ -1387,6 +1387,54 @@ impl NativeRequestContext {
         self.scope.effect_guard(receipt)
     }
 
+    /// The new command still needs current permission at its wire boundary.
+    /// Match it to the admitted turn without requiring its older row generation.
+    pub(crate) fn continues_turn(&self, original: &Self) -> bool {
+        let (
+            NativeRequestScope::Operation {
+                permission: command,
+            },
+            NativeRequestScope::Operation { permission: turn },
+            Some(command_receipt),
+            Some(turn_receipt),
+        ) = (
+            &self.scope,
+            &original.scope,
+            &self.receipt,
+            &original.receipt,
+        )
+        else {
+            return false;
+        };
+        let command = &command.session;
+        let turn = &turn.session;
+        command.generation >= turn.generation
+            && command.owner == turn.owner
+            && command.profile_identity == turn.profile_identity
+            && command.postimage.attempt_id == turn.postimage.attempt_id
+            && command.postimage.choice == turn.postimage.choice
+            && command_receipt.attempt.same_source(&turn_receipt.attempt)
+            && command_receipt.same_store(turn_receipt.store.as_ref())
+    }
+
+    /// Check custody of the same selected turn after an accepted stop write.
+    /// This does not authorize issuing an operation at a stale generation.
+    pub(crate) fn try_turn_continuation_guard(
+        &self,
+    ) -> anyhow::Result<(
+        crate::session::StorageFlock,
+        crate::process::worker_registry::RegistryGuard<'_>,
+    )> {
+        let NativeRequestScope::Operation { permission } = &self.scope else {
+            anyhow::bail!(EstablishmentRefusal::Unconfirmed);
+        };
+        let receipt = self
+            .receipt
+            .as_deref()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        permission.session.lock_effect_guard(receipt, true, true)
+    }
+
     pub fn try_effect_guard(
         &self,
     ) -> anyhow::Result<(
@@ -2158,9 +2206,32 @@ impl NativeSessionPermission {
         storage: &Storage,
     ) -> anyhow::Result<bool> {
         Self::admit_row(row)?;
-        Ok(self.generation == row.lifecycle_generation
-            && self.profile_identity == storage.bound_profile_identity()?
-            && self.postimage == receipt.current_applied_postimage(row, storage, &self.owner)?)
+        self.matches_generation(receipt, row, storage, false)
+    }
+
+    fn matches_generation(
+        &self,
+        receipt: &NativeEstablishmentReceipt,
+        row: &Instance,
+        storage: &Storage,
+        continue_turn: bool,
+    ) -> anyhow::Result<bool> {
+        if self.profile_identity != storage.bound_profile_identity()?
+            || !(self.generation == row.lifecycle_generation
+                || continue_turn && self.generation < row.lifecycle_generation)
+        {
+            return Ok(false);
+        }
+        let mut current = receipt.current_applied_postimage(row, storage, &self.owner)?;
+        if self.generation < row.lifecycle_generation {
+            current.context = NativeEventContext::capture_identity(
+                &row.id,
+                row.created_at,
+                self.generation,
+                storage,
+            )?;
+        }
+        Ok(self.postimage == current)
     }
 
     /// Build the physical route from this permission's frozen generation and
@@ -2188,7 +2259,7 @@ impl NativeSessionPermission {
         crate::session::StorageFlock,
         crate::process::worker_registry::RegistryGuard<'a>,
     )> {
-        self.lock_effect_guard(receipt, false)
+        self.lock_effect_guard(receipt, false, false)
     }
 
     pub fn try_effect_guard<'a>(
@@ -2198,13 +2269,14 @@ impl NativeSessionPermission {
         crate::session::StorageFlock,
         crate::process::worker_registry::RegistryGuard<'a>,
     )> {
-        self.lock_effect_guard(receipt, true)
+        self.lock_effect_guard(receipt, true, false)
     }
 
     fn lock_effect_guard<'a>(
         &self,
         receipt: &'a NativeEstablishmentReceipt,
         nonblocking: bool,
+        continue_turn: bool,
     ) -> anyhow::Result<(
         crate::session::StorageFlock,
         crate::process::worker_registry::RegistryGuard<'a>,
@@ -2222,8 +2294,9 @@ impl NativeSessionPermission {
             .into_iter()
             .find(|row| row.id == receipt.attempt.session_id)
             .ok_or(crate::session::SessionGone)?;
+        Self::admit_row(&row)?;
         anyhow::ensure!(
-            self.matches(receipt, &row, &storage)?,
+            self.matches_generation(receipt, &row, &storage, continue_turn)?,
             EstablishmentRefusal::Superseded
         );
         let registry =

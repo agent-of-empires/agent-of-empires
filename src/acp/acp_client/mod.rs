@@ -49,6 +49,7 @@ pub(crate) use update_events::native_compaction_cue;
 mod watchdog;
 
 pub use close::CloseSessionOutcome;
+pub(crate) use commands::ForceStopOutcome;
 pub use commands::PromptInput;
 pub use commands::{InitialPromptCancellation, PreparedInitialPrompt};
 pub use connection::CANCEL_ESCALATION_GRACE;
@@ -1021,7 +1022,10 @@ impl AcpClient {
                     "cancel"
                 }
                 ClientCmd::CancelChild { .. } => "cancel_child",
-                ClientCmd::ForceStop => "force_stop",
+                ClientCmd::ForceStop { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(ForceStopOutcome::Idle));
+                    "force_stop"
+                }
                 ClientCmd::SetMode { mode_id, confirmed } => {
                     if let Some(confirmed) = confirmed {
                         let _ = confirmed.send(if mode_id == "refused" {
@@ -2251,13 +2255,19 @@ impl AcpClient {
         sent.await.map_err(|_| AcpError::AgentExited)
     }
 
-    /// Skip the cancel-escalation grace: an in-flight turn ends as
-    /// `user_forced`, which kills and respawns the worker (#1727).
-    pub async fn force_cancel(&self) -> Result<(), AcpError> {
-        let owner = self.turns.current();
-        self.send_cmd(ClientCmd::ForceStop, None).await?;
-        self.turns.end(owner);
-        Ok(())
+    /// Skip the cancel-escalation grace on the captured turn after successful transport submission.
+    pub(crate) async fn force_cancel(
+        &self,
+        expect: Option<TurnIdentity>,
+    ) -> Result<ForceStopOutcome, AcpError> {
+        let (respond_to, outcome) = oneshot::channel();
+        self.send_cmd(ClientCmd::ForceStop { expect, respond_to }, None)
+            .await?;
+        let outcome = outcome.await.map_err(|_| AcpError::AgentExited)??;
+        if matches!(outcome, ForceStopOutcome::Idle) {
+            self.turns.end(expect);
+        }
+        Ok(outcome)
     }
 
     /// Config-option mode wins over legacy `session/set_mode` when both exist.

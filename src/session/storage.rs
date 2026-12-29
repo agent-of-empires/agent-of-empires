@@ -1586,6 +1586,10 @@ impl NativeInputStore {
 pub type SessionMutation<'a> = dyn FnMut(&mut Vec<Instance>, &mut Vec<Group>) -> Result<()> + 'a;
 
 #[derive(Debug, thiserror::Error)]
+#[error("session mutation would make the profile unreadable")]
+pub(crate) struct InvalidSessionMutation;
+
+#[derive(Debug, thiserror::Error)]
 #[error("runtime state is unavailable")]
 pub struct NativeStoreUnavailable;
 
@@ -2739,6 +2743,12 @@ impl Storage {
         Ok(())
     }
 
+    fn validate_stored_acp_establishment(&self, instance: &Instance) -> Result<()> {
+        instance
+            .validate_acp_establishment(self)
+            .with_context(|| format!("invalid ACP establishment for session {}", instance.id))
+    }
+
     fn load_instances(&self, policy: ReadPolicy<'_>) -> Result<Vec<Instance>> {
         let mut instances: Vec<Instance> = self.load_rows(
             &self.sessions_path,
@@ -2751,10 +2761,7 @@ impl Storage {
                         format!("invalid terminal handoff for session {}", instance.id)
                     })?;
                 }
-                instance.validate_acp_establishment(self).with_context(|| {
-                    format!("invalid ACP establishment for session {}", instance.id)
-                })?;
-                Ok(())
+                self.validate_stored_acp_establishment(instance)
             },
             Self::on_corrupt_session,
         )?;
@@ -3269,6 +3276,10 @@ impl Storage {
             (profile, before)
         });
         let result = f(&mut instances, &mut groups)?;
+        for instance in &instances {
+            self.validate_stored_acp_establishment(instance)
+                .context(InvalidSessionMutation)?;
+        }
 
         // Serialization failure must leave both files untouched.
         let instances_buf = serde_json::to_vec_pretty(&instances)?;
@@ -5951,6 +5962,60 @@ mod tests {
         assert_eq!(preserved, corrupt);
         assert!(storage.load_instances_complete().is_err());
         assert_eq!(fs::read(path)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn update_rejects_an_invalid_acp_postimage_before_either_file_is_written() -> Result<()> {
+        use crate::acp::establishment::{
+            EstablishmentBlockReason, EstablishmentExpected, EstablishmentRecoveryAction,
+            EstablishmentRecoveryRequest,
+        };
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default")?;
+        let mut row = Instance::new("blocked", "/tmp/original");
+        row.view = crate::session::View::Structured;
+        row.acp_session_id = Some("retained".into());
+        let attempt = row.arm_acp_establishment(&storage, None)?;
+        row.block_acp_establishment(&storage, &attempt, EstablishmentBlockReason::Rejected)?;
+        storage.update(|rows, groups| {
+            rows.push(row);
+            groups.push(Group::new("before", "before"));
+            Ok(())
+        })?;
+        let sessions_path = storage.sessions_path();
+        let groups_path = sessions_path.with_file_name("groups.json");
+        let sessions_before = fs::read(sessions_path)?;
+        let groups_before = fs::read(&groups_path)?;
+        let (rows, _) = storage.load_complete_with_groups()?;
+        let retry = EstablishmentRecoveryRequest {
+            revision: EstablishmentExpected::capture(&rows[0], &storage)?.revision()?,
+            action: EstablishmentRecoveryAction::Same,
+        };
+
+        let error = storage
+            .update(|rows, groups| {
+                rows[0].project_path = "/tmp/replacement".into();
+                groups.push(Group::new("rejected", "rejected"));
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.is::<InvalidSessionMutation>());
+        assert_eq!(fs::read(sessions_path)?, sessions_before);
+        assert_eq!(fs::read(groups_path)?, groups_before);
+
+        let next = storage.update_complete(|rows, _| {
+            let row = &mut rows[0];
+            let recovery = retry.resolve(row, &storage)?;
+            row.arm_acp_establishment(&storage, Some(&recovery))
+        })?;
+        let row = storage.load_instances_complete()?.remove(0);
+        assert_eq!(row.project_path, "/tmp/original");
+        assert_ne!(next.id, attempt.id);
+        assert_eq!(next.target, attempt.target);
+        assert!(next.matches_pending(&row, &storage)?);
         Ok(())
     }
 

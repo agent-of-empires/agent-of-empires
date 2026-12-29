@@ -909,7 +909,14 @@ impl ControlStateCache {
             .map_or(scope, |current| current.scope.clone());
         let (
             _native_guard,
-            (selected, establishment_revision, prepared_retry, retry_same, blocked),
+            (
+                selected,
+                establishment_revision,
+                prepared_retry,
+                retry_same,
+                blocked,
+                admitted_first_start,
+            ),
         ) = match scope.fence.lock_observation_project(
             |row, storage| {
                 use crate::acp::establishment::AcpEstablishment;
@@ -937,11 +944,33 @@ impl ControlStateCache {
                 } else {
                     false
                 };
+                let admitted_first_start = prepared_retry
+                    && selected
+                    && row.ensure_startable().is_ok()
+                    && row.terminal_handoff.is_none()
+                    && !row.is_idle_dormant()
+                    && row.pending_acp_first_start().is_some_and(|attempt| {
+                        current.as_ref().is_some_and(|current| {
+                            !current.lease.cancellation().is_cancelled()
+                                && attempt.producer == Some(current.lease.producer_id())
+                                && current.lease.admission().is_some_and(|admission| {
+                                    admission.generation == attempt.generation
+                                        && admission.establishment.as_deref() == Some(attempt)
+                                })
+                        })
+                    });
                 let retry_same = expected.is_some()
                     && !stale
                     && self.retry_same_load(row, storage, current.as_ref());
                 let blocked = matches!(authority, Some(AcpEstablishment::Blocked { .. }));
-                Ok((selected, expected, prepared_retry, retry_same, blocked))
+                Ok((
+                    selected,
+                    expected,
+                    prepared_retry,
+                    retry_same,
+                    blocked,
+                    admitted_first_start,
+                ))
             },
             true,
         ) {
@@ -1008,11 +1037,15 @@ impl ControlStateCache {
         );
         projection.prepared_retry = prepared_retry;
         projection.retry_same = retry_same;
-        // A cached wake hint can outlive the admitted start. The fenced row
-        // decides whether Send may resume it or explicit recovery is required.
+        // A recoverable unissued attempt can still belong to a live first
+        // start. Only its qualified actor can override the retry-only gate;
+        // the cached wake hint alone can outlive that actor.
         let wake_eligible = !blocked
-            && !prepared_retry
-            && (projection.prompt_wake_eligible || known_prompt_wake_eligible);
+            && if prepared_retry {
+                admitted_first_start && projection.prompt_wake_eligible
+            } else {
+                projection.prompt_wake_eligible || known_prompt_wake_eligible
+            };
         projection = projection.with_prompt_wake_eligibility(wake_eligible);
         projection.control_failure = failed_control
             .filter(|(seq, subject)| {
@@ -1299,6 +1332,103 @@ mod tests {
 
     fn seed() -> AcpState {
         AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn live_first_start_admits_prompt_intent_for_its_unissued_attempt() {
+        use crate::acp::acp_client::SdkTestOptions;
+        use crate::acp::establishment::{AcpEstablishment, EstablishmentDispatch};
+        use crate::server::managed::with_managed;
+        use crate::session::Storage;
+        use std::time::Duration;
+
+        with_managed(|scope| {
+            Box::pin(async move {
+                let project = scope.tempdir();
+                let (config, peer) = scope.native_peer(
+                    project.path().to_path_buf(),
+                    "gemini",
+                    "gemini",
+                    |request| {
+                        let id = request.get("id")?;
+                        let result = match request["method"].as_str()? {
+                            "initialize" => serde_json::json!({
+                                "protocolVersion": 1, "agentCapabilities": {}
+                            }),
+                            "session/new" => serde_json::json!({"sessionId": "first-native"}),
+                            method => panic!("unexpected Native request: {method}"),
+                        };
+                        Some(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                    },
+                );
+                let (fence, release, entered) = scope.gate();
+                scope.configure_sdk(SdkTestOptions {
+                    bootstrap_fence: Some(fence),
+                    ..Default::default()
+                });
+                let live = scope.spawn(config, "first-start-composer").await.unwrap();
+                tokio::time::timeout(Duration::from_secs(10), entered)
+                    .await
+                    .unwrap()
+                    .unwrap();
+
+                let row = Storage::open_unwatched("test")
+                    .unwrap()
+                    .load_instances_complete()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.id == live.id)
+                    .unwrap();
+                assert!(matches!(
+                    row.acp_establishment.as_ref(),
+                    Some(AcpEstablishment::Pending {
+                        attempt,
+                        dispatch: Some(EstablishmentDispatch::Unissued),
+                    }) if attempt.producer == Some(live.lease.producer_id())
+                ));
+
+                let service = &scope.state.session_service;
+                let active = service.native_control_observation(&live.id, None, 0).await;
+                let (active, revision) = service
+                    .settle_native_control_observation(&live.id, active)
+                    .await;
+                assert!(revision.is_some());
+                assert!(active.prompt_wake_eligible && !active.ready);
+                assert!(active.unavailable.is_none() && active.host_prompt_intent.is_none());
+                assert!(!active.retry_same);
+
+                let route = (row.source_profile, row.created_at, row.lifecycle_generation);
+                let (unobserved, unobserved_revision) =
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        loop {
+                            match service.acp_control_cache.native_projection(
+                                &live.id,
+                                None,
+                                0,
+                                Some(route.clone()),
+                                None,
+                                true,
+                            ) {
+                                Ok(result) => break result,
+                                Err(wait) => assert!(wait.settle().await),
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(unobserved_revision, revision);
+                assert!(unobserved.prepared_retry);
+                assert!(!unobserved.ready && !unobserved.prompt_wake_eligible);
+                assert_eq!(peer.requests(), ["initialize"]);
+
+                release.release();
+                live.ready().await;
+                assert_eq!(peer.requests(), ["initialize", "session/new"]);
+                live.stop_and_forget().await;
+            })
+        })
+        .await;
     }
 
     #[test]

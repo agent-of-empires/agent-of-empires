@@ -156,6 +156,7 @@ pub use move_journal::{record as record_move_journal, MoveJournalEntry, MOVE_JOU
 pub use storage::observe_lock_contention_for_test;
 #[cfg(unix)]
 pub(crate) use storage::replace_file_no_follow_as;
+pub(crate) use storage::InvalidSessionMutation;
 pub use storage::SessionsFileCache;
 pub use storage::{
     acquire_session_identity_lock, try_acquire_session_identity_lock,

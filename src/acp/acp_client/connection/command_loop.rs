@@ -21,7 +21,7 @@ use crate::acp::acp_client::between_prompt::{
     between_prompt_stop_reason, BETWEEN_PROMPT_IDLE_CHECK_INTERVAL,
 };
 use crate::acp::acp_client::commands::{
-    ClientCmd, ModeConfirmation, QueuedClientCmd, QueuedPrompt,
+    ClientCmd, ForceStopOutcome, ModeConfirmation, QueuedClientCmd, QueuedPrompt,
 };
 use crate::acp::acp_client::config_options::{
     config_option_failure_event, config_options_event, dispatch_set_config_option,
@@ -236,10 +236,9 @@ pub(super) fn require_operation(
     }
     Ok(())
 }
-/// A named cancel whose control write failed: the turn is still live, so the
-/// caller is told the worker is not ready, never that the turn is gone.
+/// A rejected cancel submission doesn't end the admitted turn.
 pub(super) fn control_write_failed(error: &agent_client_protocol::Error) -> AcpError {
-    warn!(target: "acp.protocol", %error, "named session/cancel was not written to the runner");
+    warn!(target: "acp.protocol", %error, "session/cancel was not submitted to the runner");
     AcpError::NotRunning
 }
 
@@ -472,6 +471,9 @@ impl Session {
                 let _ = respond_to.send(false);
             }
             ClientCmd::Cancel { respond_to, .. } => {
+                let _ = respond_to.send(Err(AcpError::NotRunning));
+            }
+            ClientCmd::ForceStop { respond_to, .. } => {
                 let _ = respond_to.send(Err(AcpError::NotRunning));
             }
             ClientCmd::Prompt(_)
@@ -874,23 +876,23 @@ impl Session {
                     }
                     let _ = respond_to.send(Ok(CancelOutcome::CancelledIdle));
                 }
-                ClientCmd::ForceStop => {
-                    if require_operation(&scope, correlation, self.control.is_some()).is_err()
-                        || current_effect_wait(
-                            scope.as_ref(),
-                            self.control.is_some(),
-                            &self.shared.connection_state,
-                            || (),
-                        )
-                        .await
-                        .is_err()
+                ClientCmd::ForceStop { expect, respond_to } => {
+                    if shared.turns.current() != expect {
+                        let _ = respond_to.send(Err(AcpError::NotRunning));
+                        continue;
+                    }
+                    if let Err(error) =
+                        require_operation(&scope, correlation, self.control.is_some())
                     {
+                        let _ = respond_to.send(Err(control_write_failed(&error)));
+                        continue;
+                    }
+                    if let Err(error) = self.send_cancel(scope.clone()).await {
+                        let _ = respond_to.send(Err(control_write_failed(&error)));
                         continue;
                     }
                     self.stand_down_idle_completion(&scope);
-                    if let Err(error) = self.send_cancel(scope).await {
-                        debug!(target: "acp.protocol", %error, "cancel notification failed");
-                    }
+                    let _ = respond_to.send(Ok(ForceStopOutcome::Idle));
                 }
                 ClientCmd::SetMode { mode_id, confirmed } => {
                     self.dispatch_mode(mode_id, false, scope, confirmed);

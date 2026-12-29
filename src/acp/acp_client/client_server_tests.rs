@@ -2835,11 +2835,13 @@ done
         .collect::<Vec<_>>();
     let terminals_before = native_terminals();
     assert_eq!(terminals_before.len(), 1, "the actual first prompt owns one Native terminal");
-    client.actual().test_command_sender().send(ClientCmd::ForceStop).await.unwrap();
+    assert!(matches!(
+        client.actual().force_cancel(None).await.unwrap(),
+        crate::acp::acp_client::ForceStopOutcome::Idle
+    ));
     client.cancel_prompt(None).await.unwrap();
-    // ForceStop reserves terminal ownership for the supervisor's user_forced
-    // publication. A later Cancel must still reach native transport, but
-    // cannot invent a second private terminal. Flush commands, not events.
+    // Force stop and a later Cancel must reach Native transport without
+    // inventing a second private terminal. Flush commands, not events.
     let (done, flushed) = tokio::sync::oneshot::channel();
     client.actual().test_command_sender().send(ClientCmd::FlushForTest(done)).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), flushed)

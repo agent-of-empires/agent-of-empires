@@ -39,21 +39,46 @@ pub async fn get_recent_projects() -> Json<RecentProjectsResponse> {
 
 pub(crate) async fn queue_control_states(
     state: &Arc<AppState>,
-) -> anyhow::Result<HashMap<String, crate::acp::state::AcpState>> {
+) -> HashMap<String, crate::acp::state::AcpState> {
     let ids: Vec<String> = state
         .instances
         .read()
         .await
         .iter()
-        .filter(|row| row.is_structured() && !row.queued_prompts.is_empty())
+        .filter(|row| {
+            row.is_structured()
+                && !row.is_archived()
+                && !row.is_trashed()
+                && !row.queued_prompts.is_empty()
+        })
         .map(|row| row.id.clone())
         .collect();
+    // Publication shares one lane across sessions. A backlog of contended rows
+    // must not consume a fresh lock-wait budget for each row.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
     let mut controls = HashMap::with_capacity(ids.len());
     for id in ids {
-        let control = state.session_service.fold_control_state(&id).await?;
+        let control = match state
+            .session_service
+            .fold_queue_control_state(&id, deadline)
+            .await
+        {
+            Ok(control) => control,
+            Err(error) => {
+                tracing::warn!(target: "http.api.sessions", session = %id, %error,
+                    "could not read session queue control state");
+                None
+            }
+        };
+        let control = control.unwrap_or_else(|| {
+            // Unknown queue state must not look idle. This fallback is only for display.
+            let mut held = crate::acp::state::AcpState::default();
+            held.turn_active = true;
+            held
+        });
         controls.insert(id, control);
     }
-    Ok(controls)
+    controls
 }
 
 /// Project from the caller's worker snapshot and queue state sampled before publication exclusion.
@@ -1302,6 +1327,118 @@ async fn commit_sidebar_view(
 }
 
 #[cfg(test)]
+mod queue_projection_tests {
+    use super::*;
+    use crate::acp::dispatch::QueueReason;
+    use crate::server::runtime::PublishedSnapshot;
+    use crate::server::test_support;
+
+    async fn two_dormant_queues(project: &std::path::Path) -> Arc<AppState> {
+        let rows = ["affected", "healthy"]
+            .map(|id| {
+                let mut row = Instance::new(id, project.to_str().unwrap());
+                row.id = id.into();
+                row.view = crate::session::View::Structured;
+                row.status = crate::session::Status::Idle;
+                row.mark_idle_dormant();
+                test_support::seed_applied_acp_selection_for_test(&mut row);
+                row.queued_prompts.push(crate::daemon::QueuedPromptEntry {
+                    id: format!("{id}-queued"),
+                    seq: 1,
+                    text: "waiting to run".into(),
+                    attachments: Vec::new(),
+                    created_at: crate::time::Timestamp::now().to_rfc3339(),
+                    origin_device: None,
+                    origin_plugin: None,
+                    origin_session: None,
+                    origin: crate::daemon::PromptOrigin::Unknown,
+                });
+                row
+            })
+            .into();
+        test_support::build_native_test_app_state(rows).await
+    }
+
+    fn queue_reason(snapshot: &PublishedSnapshot, id: &str) -> Option<QueueReason> {
+        let row = snapshot
+            .value
+            .contents
+            .sessions
+            .iter()
+            .find(|row| row.id == id)
+            .expect("queued session is included in the published snapshot");
+        assert_eq!(row.queued_count, 1);
+        row.queue_reason
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn publication_projects_healthy_queue_while_another_native_lock_is_held() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let state = two_dormant_queues(project.path()).await;
+        let storage = crate::session::Storage::open_reference("default").unwrap();
+        let held = storage.acquire_instance_lifecycle_lock("affected").unwrap();
+        // The lock cannot settle before publish returns. The timeout is only a
+        // failure bound, not a way to sequence acquisition and publication.
+        let published = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            state.runtime.publish(&state),
+        )
+        .await;
+        drop(held);
+        let published = published
+            .expect("session lifecycle lock must not block publication")
+            .unwrap();
+        assert_eq!(
+            queue_reason(&published, "affected"),
+            Some(QueueReason::TurnActive)
+        );
+        assert_eq!(queue_reason(&published, "healthy"), None);
+
+        let released = state.runtime.publish(&state).await.unwrap();
+        assert_eq!(queue_reason(&released, "affected"), None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn first_publication_holds_only_the_queue_with_an_unreadable_log() {
+        use crate::acp::event_sender::EventMetadata;
+        use crate::acp::state::test_support::prompt;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let state = two_dormant_queues(project.path()).await;
+        let event = prompt("historical work with unreadable qualification");
+        state
+            .acp_event_store
+            .record("affected", 1, &event, &EventMetadata::host(&event))
+            .unwrap();
+        state
+            .acp_event_store
+            .test_conn()
+            .execute(
+                "UPDATE acp_events SET qualification_json = '{' WHERE session_id = ?1",
+                ["affected"],
+            )
+            .unwrap();
+        assert!(state
+            .session_service
+            .fold_control_state("affected")
+            .await
+            .is_err());
+
+        // The first publish is also the startup path; it has no prior snapshot to reuse.
+        let published = state.runtime.publish(&state).await.unwrap();
+        assert_eq!(
+            queue_reason(&published, "affected"),
+            Some(QueueReason::TurnActive)
+        );
+        assert_eq!(queue_reason(&published, "healthy"), None);
+    }
+}
+
+#[cfg(test)]
 mod sidebar_view_tests {
     use super::*;
     use crate::daemon::SidebarViewPatch;
@@ -1818,7 +1955,7 @@ mod workspace_ordering_tests {
                     .unwrap(),
                 Known(false)
             );
-            let controls = queue_control_states(&state).await.unwrap();
+            let controls = queue_control_states(&state).await;
             let projected = project_sessions(&state, &workers, &controls)
                 .await
                 .expect("canonical projection");
@@ -1846,7 +1983,7 @@ mod workspace_ordering_tests {
                     )
                     .unwrap();
                 state.acp_event_store.control_cache().forget(&row.id);
-                let controls = queue_control_states(&state).await.unwrap();
+                let controls = queue_control_states(&state).await;
                 let unknown = project_sessions(&state, &workers, &controls).await.unwrap();
                 assert_eq!(
                     serde_json::to_value(&unknown[0]).unwrap()["rate_limit_known"],

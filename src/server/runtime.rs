@@ -261,7 +261,7 @@ impl NativeRuntime {
         state: &Arc<AppState>,
     ) -> anyhow::Result<Arc<PublishedSnapshot>> {
         let _lane = self.publish_lane.lock().await;
-        let queue_controls = super::api::sessions::queue_control_states(state).await?;
+        let queue_controls = super::api::sessions::queue_control_states(state).await;
         let _publication = state.publication.read().await;
         let boot_seeded = std::mem::take(
             &mut *self

@@ -11,7 +11,7 @@ use super::{
     lock_recover, BroadcastSink, Supervisor, SupervisorError, WorkerKind, WORKER_READY_TIMEOUT,
 };
 use crate::acp::acp_client::{
-    AcpClient, AcpError, CancelClaim, CancelOutcome, CarriedPrompts, PromptInput,
+    AcpClient, AcpError, CancelClaim, CancelOutcome, CarriedPrompts, ForceStopOutcome, PromptInput,
     ResetSessionOutcome, StopClaim,
 };
 use crate::acp::approvals::{ApprovalDecision, Nonce};
@@ -19,6 +19,13 @@ use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::event_store::AttachmentBlob;
 use crate::acp::runner_lifecycle::{Lease, StopTerminal, WorkerPhase};
 use crate::acp::state::{Event, TurnIdentity};
+
+#[derive(Clone, Copy)]
+enum ClientEffect {
+    Observation,
+    Input,
+    TurnControl,
+}
 
 impl<S: BroadcastSink> Supervisor<S> {
     /// Wait until the session's worker is installed; false once no resume is
@@ -69,20 +76,33 @@ impl<S: BroadcastSink> Supervisor<S> {
         &self,
         session_id: &str,
     ) -> Result<Arc<AcpClient>, SupervisorError> {
-        self.client_for_effect(session_id, false).await
+        self.client_for_effect(session_id, ClientEffect::Observation)
+            .await
     }
 
     async fn client_for_effect(
         &self,
         session_id: &str,
-        user_input: bool,
+        effect: ClientEffect,
     ) -> Result<Arc<AcpClient>, SupervisorError> {
+        let user_input = !matches!(effect, ClientEffect::Observation);
+        let turn_control = matches!(effect, ClientEffect::TurnControl);
+        let mut waiting_on = None;
         loop {
             let wait = {
                 let workers = self.workers.lock().await;
-                let handle = workers
-                    .get(session_id)
-                    .ok_or_else(|| SupervisorError::UnknownSession(session_id.into()))?;
+                let handle = workers.get(session_id).ok_or_else(|| {
+                    if waiting_on.is_some() {
+                        SupervisorError::Superseded(session_id.into())
+                    } else {
+                        SupervisorError::UnknownSession(session_id.into())
+                    }
+                })?;
+                if waiting_on.as_ref().is_some_and(|(lease, client)| {
+                    handle.lease != *lease || !Arc::ptr_eq(&handle.client, client)
+                }) {
+                    return Err(SupervisorError::Superseded(session_id.into()));
+                }
                 let lifecycle = lock_recover(&self.lifecycle);
                 if lifecycle.current_lease(session_id).as_ref() != Some(&handle.lease)
                     || lifecycle.phase(session_id) != WorkerPhase::Running
@@ -96,31 +116,44 @@ impl<S: BroadcastSink> Supervisor<S> {
                 match scope {
                     Some(scope) => {
                         let unresolved = std::cell::Cell::new(false);
-                        match scope
-                            .fence
-                            .try_lock_observation_matching(|row| {
-                                let established = matches!(
-                                    row.acp_establishment,
-                                    Some(
-                                        crate::acp::establishment::AcpEstablishment::Applied { .. }
-                                    )
-                                );
-                                unresolved.set(user_input && !established);
-                                (!user_input || established)
-                                    && scope
-                                        .choice
-                                        .as_ref()
-                                        .is_some_and(|choice| choice.matches(row))
-                            })
-                            .map_err(|_| {
-                                if unresolved.get() {
-                                    SupervisorError::Establishment(
-                                        crate::acp::establishment::EstablishmentRefusal::Unresolved,
-                                    )
-                                } else {
-                                    SupervisorError::SpawnCancelled(session_id.into())
-                                }
-                            })? {
+                        let matches_choice = |row: &crate::session::Instance| {
+                            let established = matches!(
+                                row.acp_establishment,
+                                Some(crate::acp::establishment::AcpEstablishment::Applied { .. })
+                            );
+                            unresolved.set(user_input && !established);
+                            (!user_input || established)
+                                && scope
+                                    .choice
+                                    .as_ref()
+                                    .is_some_and(|choice| choice.matches(row))
+                        };
+                        let guard = if turn_control {
+                            // A pane close changes the route generation but not
+                            // the runner or selected conversation. The client
+                            // still captures current permission before enqueue.
+                            scope
+                                .fence
+                                .try_lock_original_history_project(|row, _| {
+                                    anyhow::ensure!(
+                                        matches_choice(row),
+                                        crate::acp::establishment::EstablishmentRefusal::Superseded
+                                    );
+                                    Ok(())
+                                })
+                                .map(|guard| guard.map(|(guard, ())| guard))
+                        } else {
+                            scope.fence.try_lock_observation_matching(matches_choice)
+                        };
+                        match guard.map_err(|_| {
+                            if unresolved.get() {
+                                SupervisorError::Establishment(
+                                    crate::acp::establishment::EstablishmentRefusal::Unresolved,
+                                )
+                            } else {
+                                SupervisorError::SpawnCancelled(session_id.into())
+                            }
+                        })? {
                             Some(_native) => {
                                 if user_input {
                                     handle.client.ensure_established()?;
@@ -129,7 +162,13 @@ impl<S: BroadcastSink> Supervisor<S> {
                                 }
                                 return Ok(Arc::clone(&handle.client));
                             }
-                            None => Arc::clone(&scope.fence),
+                            None => {
+                                if turn_control && waiting_on.is_none() {
+                                    waiting_on =
+                                        Some((handle.lease.clone(), Arc::clone(&handle.client)));
+                                }
+                                Arc::clone(&scope.fence)
+                            }
                         }
                     }
                     None => {
@@ -145,10 +184,16 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }
                 }
             };
-            tokio::task::spawn_blocking(move || wait.lock_observation().map(drop))
-                .await
-                .map_err(|_| SupervisorError::NativeStoreUnavailable)?
-                .map_err(|_| SupervisorError::SpawnCancelled(session_id.into()))?;
+            tokio::task::spawn_blocking(move || {
+                if turn_control {
+                    wait.lock_original_history().map(drop)
+                } else {
+                    wait.lock_observation().map(drop)
+                }
+            })
+            .await
+            .map_err(|_| SupervisorError::NativeStoreUnavailable)?
+            .map_err(|_| SupervisorError::SpawnCancelled(session_id.into()))?;
             // Reacquire and recheck the actual current actor after contention.
         }
     }
@@ -277,6 +322,15 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// The session's client, after waiting out a mid-resume worker.
     async fn ready_client(&self, session_id: &str) -> Result<Arc<AcpClient>, SupervisorError> {
+        self.ready_client_for_effect(session_id, ClientEffect::Input)
+            .await
+    }
+
+    async fn ready_client_for_effect(
+        &self,
+        session_id: &str,
+        effect: ClientEffect,
+    ) -> Result<Arc<AcpClient>, SupervisorError> {
         self.wait_for_worker(session_id, WORKER_READY_TIMEOUT).await;
         if lock_recover(&self.pending_context_resets).contains(session_id) {
             return Err(AcpError::Spawn(
@@ -284,7 +338,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             )
             .into());
         }
-        let client = self.client_for_effect(session_id, true).await?;
+        let client = self.client_for_effect(session_id, effect).await?;
         if crate::process::worker_registry::stop_requested(session_id) {
             return Err(SupervisorError::spawn_cancelled(session_id));
         }
@@ -559,7 +613,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                 | InitialPromptCancellation::Issued => Ok(CancelOutcome::Requested),
             };
         }
-        let client = match self.ready_client(session_id).await {
+        let client = match self
+            .ready_client_for_effect(session_id, ClientEffect::TurnControl)
+            .await
+        {
             Err(SupervisorError::Acp(AcpError::AgentExited | AcpError::NotRunning)) => {
                 return Ok(if expect.is_some() {
                     CancelOutcome::Stale
@@ -762,16 +819,57 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// User-initiated "Force stop".
     pub async fn force_end_turn(&self, session_id: &str) {
         debug!(target: "acp.supervisor", session = %session_id, "force stop requested");
-        let _ = self.drop_carried_prompts(session_id, None, false, |_| {});
-        let delivered = match self.client_for_session(session_id).await {
-            Ok(client) => {
-                client.discard_unassigned_prompts();
-                client.force_cancel().await.map_err(SupervisorError::Acp)
-            }
-            Err(error) => Err(error),
+        let (lease, captured) = {
+            let workers = self.workers.lock().await;
+            let lease = lock_recover(&self.lifecycle).current_lease(session_id);
+            let captured = workers.get(session_id).map(|handle| {
+                (
+                    handle.lease.clone(),
+                    Arc::clone(&handle.client),
+                    handle.client.turns().current(),
+                )
+            });
+            (lease, captured)
         };
-        if let Err(error) = delivered {
-            warn!(target: "acp.supervisor", session = %session_id, %error, "force stop: cancel not delivered");
+        if let Some((original_lease, original_client, expect)) = captured {
+            if lease.as_ref() != Some(&original_lease) {
+                return;
+            }
+            let submitted = match self
+                .client_for_effect(session_id, ClientEffect::TurnControl)
+                .await
+            {
+                Ok(client) if Arc::ptr_eq(&client, &original_client) => client
+                    .force_cancel(expect)
+                    .await
+                    .map_err(SupervisorError::Acp),
+                Ok(_) => Err(SupervisorError::Superseded(session_id.into())),
+                Err(error) => Err(error),
+            };
+            match submitted {
+                Ok(outcome) => {
+                    original_client.discard_unassigned_prompts();
+                    let _ = self.drop_carried_prompts(session_id, lease.as_ref(), false, |_| {});
+                    if matches!(outcome, ForceStopOutcome::Active)
+                        || lock_recover(&self.lifecycle).current_lease(session_id) != lease
+                        || original_client.turns().current().is_some()
+                    {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    warn!(target: "acp.supervisor", session = %session_id, %error, "force stop: cancel not submitted");
+                    return;
+                }
+            }
+        } else {
+            // No live turn was addressed. Only prompts actually abandoned
+            // from the restart handoff can justify a host terminal here.
+            let (abandoned, _) =
+                self.drop_carried_prompts(session_id, lease.as_ref(), false, |_| {});
+            if !abandoned {
+                return;
+            }
         }
         self.publish_next(
             session_id,

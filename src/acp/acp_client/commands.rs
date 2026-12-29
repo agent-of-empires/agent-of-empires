@@ -251,6 +251,14 @@ impl ModeFailure {
 /// Answered `Ok` once the adapter accepts a mode, else with why it was not confirmed.
 pub type ModeConfirmation = oneshot::Sender<Result<(), ModeFailure>>;
 
+/// Local disposition after submitting Force stop to the transport.
+pub enum ForceStopOutcome {
+    /// The active prompt loop owns terminal publication.
+    Active,
+    /// No local prompt loop owns the terminal.
+    Idle,
+}
+
 /// Commands sent from `AcpClient` methods to the background connection task.
 pub enum ClientCmd {
     Prompt(PromptInput),
@@ -271,9 +279,11 @@ pub enum ClientCmd {
         session_id: String,
         respond_to: oneshot::Sender<bool>,
     },
-    /// Force-stop now: end the in-flight turn with `user_forced` and let
-    /// the drain task kill the worker process group + respawn. See #1727.
-    ForceStop,
+    /// Force-stop the captured turn after successful transport submission.
+    ForceStop {
+        expect: Option<TurnIdentity>,
+        respond_to: oneshot::Sender<Result<ForceStopOutcome, AcpError>>,
+    },
     SetMode {
         mode_id: String,
         confirmed: Option<ModeConfirmation>,

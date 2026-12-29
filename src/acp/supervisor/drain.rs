@@ -12,11 +12,11 @@ use tracing::{debug, info, warn};
 use super::agents::{launch_keys, log_wrapper_substitution};
 
 use super::launch::{
-    admit_stored_row, apply_claude_store_pin, apply_declared_config_dir,
+    admit_durable_launch, admit_stored_row, apply_claude_store_pin, apply_declared_config_dir,
     await_resume_to_completion, before_session_env, discovery_key, fall_back_after_failure,
-    overlay_env, proxy_degraded_notice, publish_rejection, refresh_spawn_model_effort,
-    resolve_mcp_servers, set_up_current, AdapterSetup, McpAgent, McpHostEnv, McpPaths,
-    McpSandboxScope, Readmission,
+    overlay_env, prepare_crash_reload, proxy_degraded_notice, publish_rejection,
+    refresh_spawn_model_effort, resolve_mcp_servers, set_up_current, AdapterSetup, McpAgent,
+    McpHostEnv, McpPaths, McpSandboxScope, Readmission,
 };
 use super::teardown::{
     settle_sweeping_if_owed, tear_down_runner, wait_for_exit, OrphanStop, OrphanStops,
@@ -2215,7 +2215,7 @@ impl<S: BroadcastSink> Drain<S> {
                     severity: "error".into(),
                     title: "The agent keeps stopping".into(),
                     description: Some(
-                        "The agent connection kept closing, so automatic restart is paused. Restart the session to try again."
+                        "Automatic restart is paused. Use the dashboard's conversation recovery controls if shown. Otherwise run aoe acp restart <session-id> to try again."
                             .into(),
                     ),
                 });
@@ -2413,6 +2413,7 @@ impl<S: BroadcastSink> Drain<S> {
             }
             return None;
         }
+        let predecessor = previous;
         let retire_prime = original_prime != PrimeOwnership::NotPrime;
         if retire_prime {
             if previous.is_some() {
@@ -2453,6 +2454,19 @@ impl<S: BroadcastSink> Drain<S> {
             }
             previous = None;
         }
+        let crashed = if lease.admission().is_some() {
+            let Some(owner) = predecessor.filter(|owner| {
+                owner.birth_fingerprint.is_some()
+                    && (retire_prime || !self.process_control.is_alive(*owner))
+            }) else {
+                self.settle_refused_respawn(lease, &respawn_lease, previous, retire_prime)
+                    .await;
+                return None;
+            };
+            Some(owner)
+        } else {
+            None
+        };
         respawn_lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
         // Keep the environment and its durable MCP commit out of the cancellation future.
         let refreshed = await_resume_to_completion(
@@ -2523,8 +2537,33 @@ impl<S: BroadcastSink> Drain<S> {
                 return None;
             }
         }
-        // Like spawn_inner, keep the cooperative handshake result so a
-        // concurrent permanent stop can retire its adapter-side session.
+        let reload = if let Some(owner) = crashed {
+            match prepare_crash_reload(&respawn_lease, owner).await {
+                Ok((admission, retained)) => {
+                    config.stored_acp_session_id = Some(retained);
+                    config.fork_from = None;
+                    config.seed_history_replay = false;
+                    Some(admission)
+                }
+                Err(SupervisorError::RegistryBusy) => {
+                    self.settle_refused_respawn(lease, &respawn_lease, previous, retire_prime)
+                        .await;
+                    return None;
+                }
+                Err(error) => {
+                    if matches!(error, SupervisorError::StopSuperseded(_)) {
+                        lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped", false);
+                    }
+                    self.refuse_if_dismissed(&config).await;
+                    self.fail_launch(&respawn_lease, previous, &config, acp_error(error))
+                        .await;
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        // Keep the handshake result so Stop can retire the adapter-side session.
         respawn_lease.retirement().prepare_proxy_retry(&config);
         let mut launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
         let mut redefined = false;
@@ -2580,6 +2619,13 @@ impl<S: BroadcastSink> Drain<S> {
                 Ok(booted) => booted,
                 Err(refused) => Err(refused),
             };
+        }
+        if launched.is_err() && respawn_lease.spawned_runner().is_none() {
+            if let Some(admission) = reload {
+                admission
+                    .release_unissued_selection(respawn_lease.producer_id())
+                    .await;
+            }
         }
         let mut client = match launched {
             Ok(client) => client,
@@ -3019,21 +3065,24 @@ impl<S: BroadcastSink> Drain<S> {
     /// Route an archived, trashed or purged row through the stop path, so the cancellation retires
     /// the replacement and the runner it replaces.
     async fn refuse_if_dismissed(&self, config: &SpawnConfig) {
-        let refusal =
-            match admit_stored_row(config.source_profile.as_deref(), &self.session_id).await {
-                Ok(()) => return,
-                Err(SupervisorError::Blocked(blocked)) => blocked.code(),
-                Err(SupervisorError::SessionGone(_)) => "session_gone",
-                Err(error) => {
-                    warn!(
-                        target: "acp.supervisor",
-                        session = %self.session_id,
-                        error = %error,
-                        "durable admission check failed on respawn; continuing without it"
-                    );
-                    return;
-                }
-            };
+        let admitted = match config.launch_lease.as_ref().and_then(Lease::admission) {
+            Some(admission) => admit_durable_launch(Some(&admission), &self.session_id).await,
+            None => admit_stored_row(config.source_profile.as_deref(), &self.session_id).await,
+        };
+        let refusal = match admitted {
+            Ok(()) => return,
+            Err(SupervisorError::Blocked(blocked)) => blocked.code(),
+            Err(SupervisorError::SessionGone(_)) => "session_gone",
+            Err(error) => {
+                warn!(
+                    target: "acp.supervisor",
+                    session = %self.session_id,
+                    error = %error,
+                    "durable admission check failed on respawn"
+                );
+                return;
+            }
+        };
         lock_recover(&self.lifecycle).begin_stop(&self.session_id, refusal, false);
     }
 

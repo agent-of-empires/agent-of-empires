@@ -238,6 +238,8 @@ impl SessionService {
     }
 
     pub(crate) async fn drain_scheduled_prompt(self: &Arc<Self>, id: &str) {
+        use crate::daemon::AcpWorkerState;
+
         let Some(_claim) = self.claim_pending_drain(id) else {
             return;
         };
@@ -277,12 +279,9 @@ impl SessionService {
         let Ok(control) = self.fold_control_state(id).await else {
             return;
         };
-        if !control.accepts_queue_drain() {
-            return;
-        }
         match self.acp_supervisor.worker_state(id).await {
-            crate::daemon::AcpWorkerState::Running => {}
-            crate::daemon::AcpWorkerState::Absent if dormant => {
+            AcpWorkerState::Running if control.accepts_queue_drain() => {}
+            AcpWorkerState::Absent if dormant && control.accepts_dormant_queue_wake() => {
                 self.wake_dormant_for_queue_drain(id).await;
                 return;
             }

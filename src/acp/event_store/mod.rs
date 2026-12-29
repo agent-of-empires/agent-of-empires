@@ -482,7 +482,15 @@ impl EventStore {
         // Prefix "acp" maps to the existing acp_events / acp_attachments tables.
         let schema = events::Schema::new("acp")?;
         let mut conn = events::connect(db_path)?;
-        match Self::event_table_shape(&conn)? {
+        let recovery = || {
+            format!(
+                "Unsupported ACP event database at {db_path:?}. Preserve this file and its \
+                 SQLite sidecars. Restore a consistent AoE application backup with matching \
+                 ACP history and session data before restarting. Do not delete the database \
+                 or reset the schema version"
+            )
+        };
+        match Self::event_table_shape(&conn).with_context(recovery)? {
             EventTableShape::Absent => {
                 let tx = conn.transaction()?;
                 Self::create_scoped_event_table(&tx)?;
@@ -495,14 +503,16 @@ impl EventStore {
                 tx.commit()?;
             }
             EventTableShape::Scoped => {
-                Self::validate_auxiliary_tables(&conn)?;
-                Self::validate_prompt_commit_schema(&conn)?;
-                Self::validate_autonomous_commit_schema(&conn)?;
-                Self::validate_budget_knowledge(&conn)?;
+                Self::validate_auxiliary_tables(&conn)
+                    .and_then(|()| Self::validate_prompt_commit_schema(&conn))
+                    .and_then(|()| Self::validate_autonomous_commit_schema(&conn))
+                    .and_then(|()| Self::validate_budget_knowledge(&conn))
+                    .with_context(recovery)?;
                 events::initialize_schema(&conn, &schema)?;
             }
             EventTableShape::Legacy { .. } => {
-                anyhow::bail!("ACP event database requires a scoped event migration before opening")
+                return Err(anyhow::anyhow!("ACP event database predates scoped events"))
+                    .with_context(recovery);
             }
         }
         conn.pragma_update(None, "journal_size_limit", WAL_REUSE_BYTES)
@@ -1740,6 +1750,37 @@ pub mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    #[test]
+    fn restored_legacy_database_requires_matching_application_backup() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("acp_events.db");
+        let schema = events::Schema::new("acp")?;
+        let conn = events::open(&path, &schema)?;
+        let json = r#"{"UserPromptSent":{"text":"retained history"}}"#;
+        events::insert_event(&conn, &schema, "retained", 1, json, 0)?;
+
+        let error = EventStore::open(&path, 0, Default::default())
+            .err()
+            .context("legacy history was admitted without its authority")?;
+        let message = error.to_string();
+        assert!(message.contains("acp_events.db"), "{error:#}");
+        assert!(
+            message.contains("consistent AoE application backup"),
+            "{error:#}"
+        );
+        let retained: String = conn.query_row(
+            "SELECT event_json FROM acp_events WHERE session_id='retained' AND seq=1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(retained, json);
+        assert!(matches!(
+            EventStore::event_table_shape(&conn)?,
+            EventTableShape::Legacy { .. }
+        ));
+        Ok(())
+    }
 
     #[test]
     fn non_substantive_events_are_pinned_except_prompt_handoff_failures() {

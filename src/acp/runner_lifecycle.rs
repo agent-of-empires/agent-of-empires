@@ -992,7 +992,34 @@ impl Lease {
         expected: &crate::acp::supervisor::LaunchAdmission,
         prepared: crate::acp::supervisor::LaunchAdmission,
     ) -> bool {
-        use crate::acp::establishment::{AuthorityPhase, EstablishmentOrigin, EstablishmentTarget};
+        use crate::acp::establishment::{EstablishmentOrigin, EstablishmentTarget};
+        self.replace_applied_admission(expected, prepared, |attempt| {
+            attempt.origin == EstablishmentOrigin::LiveFresh
+                && attempt.target == EstablishmentTarget::New
+        })
+    }
+
+    pub(crate) fn bind_crash_reload_admission(
+        &self,
+        expected: &crate::acp::supervisor::LaunchAdmission,
+        prepared: crate::acp::supervisor::LaunchAdmission,
+    ) -> bool {
+        use crate::acp::establishment::{EstablishmentOrigin, EstablishmentTarget};
+        self.replace_applied_admission(expected, prepared, |attempt| {
+            attempt.origin == EstablishmentOrigin::Selection
+                && attempt.preimage.same_selection(&attempt.destination)
+                && matches!(&attempt.target, EstablishmentTarget::Load { session_id, import: false }
+                    if attempt.preimage.acp_session_id.as_ref() == Some(session_id))
+        })
+    }
+
+    fn replace_applied_admission(
+        &self,
+        expected: &crate::acp::supervisor::LaunchAdmission,
+        prepared: crate::acp::supervisor::LaunchAdmission,
+        accepts: impl FnOnce(&crate::acp::establishment::EstablishmentAttempt) -> bool,
+    ) -> bool {
+        use crate::acp::establishment::AuthorityPhase;
         let mut slot = self
             .construction
             .admission
@@ -1034,8 +1061,7 @@ impl Lease {
             || source.context != expected_scope.context
             || source.choice != expected_scope.choice
             || new.id == old_authority.id
-            || new.origin != EstablishmentOrigin::LiveFresh
-            || new.target != EstablishmentTarget::New
+            || !accepts(new)
             || new.producer != Some(self.producer_id())
             || new.profile != current.store.storage().profile()
             || new.session_id != self.session_id()

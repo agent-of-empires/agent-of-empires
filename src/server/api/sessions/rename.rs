@@ -5,6 +5,7 @@ use std::path::{Path as FsPath, PathBuf};
 use std::time::Duration;
 use tokio::time::{timeout_at, Instant};
 
+use crate::acp::establishment::EstablishmentRefusal;
 use crate::daemon::{
     ApiErrorCode, AttachProjectBody, AttachProjectOutcome, AttachedProject, AttachedWorkerOutcome,
     CliRenameOutcome, RenameOutcome, RenameSessionBody, SetWorktreeNameBody, WorktreeEditOutcome,
@@ -122,6 +123,14 @@ fn edit_identity_matches(row: &Instance, expected: &Instance) -> bool {
         && row.lifecycle_generation == expected.lifecycle_generation
         && row.lifecycle_reservation.is_none()
         && row.worktree_info == expected.worktree_info
+}
+
+fn ensure_acp_move_allowed(row: &Instance, changes_context: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !changes_context || !row.has_unresolved_acp_establishment(),
+        EstablishmentRefusal::Unresolved
+    );
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -796,21 +805,18 @@ async fn edit_session(
                 .worktree_info
                 .as_ref()
                 .ok_or(crate::session::worktree_edit::WorktreeEditError::NotManaged)?;
-            after.project_path =
-                crate::session::worktree_edit::target_worktree_path(current_path, name)
-                    .ok_or_else(|| {
-                        crate::session::worktree_edit::WorktreeEditError::NoParent(
-                            before.project_path.clone().into(),
-                        )
-                    })?
-                    .to_string_lossy()
-                    .into_owned();
+            let target_path = worktree_edit::target_worktree_path(current_path, name)
+                .ok_or_else(|| WorktreeEditError::NoParent(before.project_path.clone().into()))?;
+            let moves_dir = target_path != current_path;
+            if moves_dir {
+                after.project_path = target_path.to_string_lossy().into_owned();
+            }
             if rename_branch {
                 after.worktree_info.as_mut().expect("checked above").branch =
                     crate::session::builder::git_sanitize_branch_name(name);
             }
             Some(WorktreeChange {
-                moves_dir: FsPath::new(&after.project_path) != current_path,
+                moves_dir,
                 renames_branch: worktree_edit::worktree_branch_rename_required(
                     worktree,
                     name,
@@ -820,6 +826,12 @@ async fn edit_session(
         } else {
             None
         };
+        let moves_directory = change.is_some_and(|change| change.moves_dir);
+        let moves_workspace = moves_directory || after.project_path != before.project_path;
+        ensure_acp_move_allowed(
+            &before,
+            moves_workspace || after.source_profile != before.source_profile,
+        )?;
         if let Some(change) = change {
             if allow_unchanged {
                 if cli_rename
@@ -884,8 +896,6 @@ async fn edit_session(
         // before git/container effects, including for cross-profile duplicates.
         let target_rows = target.as_ref().map(SessionStore::load).transpose()?;
         ensure_unique(target_rows.as_deref().unwrap_or(&rows), &before, &after)?;
-        let moves_directory = FsPath::new(&after.project_path) != current_path;
-        let moves_workspace = moves_directory || after.project_path != before.project_path;
         let explicit_branch = explicit_branch
             .map(|branch| {
                 let info = before
@@ -1150,6 +1160,7 @@ async fn edit_session(
                     edit_identity_matches(row, before),
                     crate::session::LifecycleReservationError::Superseded
                 );
+                ensure_acp_move_allowed(row, moves_workspace)?;
                 ensure_unique(rows, before, after)?;
                 effect(after)?;
                 let row = rows
@@ -1287,6 +1298,14 @@ fn session_edit_error(
     }
     if error.is::<crate::session::SessionGone>() {
         return session_not_found();
+    }
+    if error.downcast_ref::<EstablishmentRefusal>() == Some(&EstablishmentRefusal::Unresolved) {
+        let message = "Resolve the conversation before moving this session to another worktree directory or profile";
+        return if typed_worktree_errors {
+            api_error_with_code_header(ApiErrorCode::WorktreeEditConflict, message)
+        } else {
+            api_error(StatusCode::CONFLICT, "worktree_edit_failed", message)
+        };
     }
     if error.is::<crate::session::NativeStoreUnavailable>()
         || error.is::<crate::session::SessionCommitApplied>()

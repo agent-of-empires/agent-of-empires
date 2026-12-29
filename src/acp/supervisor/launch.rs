@@ -1110,13 +1110,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         let preparation = async {
             capture_admission_scope(admission, lease.session_id(), namespace).await?;
-            prepare_establishment(
-                admission,
-                lease.session_id(),
-                Some(lease.producer_id()),
-                namespace,
-            )
-            .await
+            prepare_establishment(admission, &lease, namespace, None).await
         };
         let row = match await_resume_to_completion(reservation.cancellation(), preparation).await {
             Ok(Ok(row)) => row,
@@ -3604,17 +3598,56 @@ async fn capture_admission_scope(
     Ok(())
 }
 
+/// Prepare a new producer for the same, already established conversation.
+pub(super) async fn prepare_crash_reload(
+    lease: &Lease,
+    owner: RunnerIdentity,
+) -> Result<(super::LaunchAdmission, String), SupervisorError> {
+    use crate::acp::establishment::EstablishmentRefusal;
+
+    let previous = lease.admission().ok_or(EstablishmentRefusal::Unconfirmed)?;
+    let mut admission = previous.clone();
+    admission.establishment = None;
+    let id = lease.session_id();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let row = loop {
+        match prepare_establishment(&mut admission, lease, None, Some(owner)).await {
+            Err(SupervisorError::RegistryBusy) => {
+                let wait = worker_registry::registry_lock_until(id, deadline);
+                let result = await_resume(lease.cancellation(), wait)
+                    .await
+                    .map_err(|()| SupervisorError::spawn_cancelled(id.to_owned()))?;
+                drop(result.map_err(registry_error)?);
+            }
+            result => break result?,
+        }
+    };
+    if !lease.bind_crash_reload_admission(&previous, admission.clone()) {
+        admission
+            .release_unissued_selection(lease.producer_id())
+            .await;
+        return Err(EstablishmentRefusal::Superseded.into());
+    }
+    Ok((
+        admission,
+        row.acp_session_id
+            .expect("verified retained Load selection"),
+    ))
+}
+
 async fn prepare_establishment(
     admission: &mut super::LaunchAdmission,
-    session_id: &str,
-    producer: Option<uuid::Uuid>,
+    lease: &Lease,
     namespace_held: Option<&tokio::sync::OwnedRwLockReadGuard<()>>,
+    crashed: Option<RunnerIdentity>,
 ) -> Result<crate::session::Instance, SupervisorError> {
     let store = admission.store.clone();
     let generation = admission.generation;
     let expected = admission.establishment.clone();
     let original_scope = admission.native_scope.clone();
-    let id = session_id.to_owned();
+    let id = lease.session_id().to_owned();
+    let producer = lease.producer_id();
+    let crashed = crashed.map(|owner| (owner, lease.cancellation().clone()));
     let namespace = match (namespace_held, admission.namespace.as_ref()) {
         (None, Some(namespace)) => Some(namespace.clone().read_owned().await),
         _ => None,
@@ -3625,6 +3658,27 @@ async fn prepare_establishment(
             .storage()
             .acquire_instance_lifecycle_lock(&id)
             .map_err(|error| admission_error(error, &id))?;
+        use crate::acp::establishment::{AcpEstablishment, EstablishmentRefusal, EstablishmentTarget};
+
+        // Same lock order as runner registration; the guard spans the Pending commit.
+        let _registry = if let Some((owner, _)) = crashed.as_ref() {
+            let registry = worker_registry::try_registry_lock(&id)
+                .map_err(registry_error)?
+                .ok_or(SupervisorError::RegistryBusy)?;
+            registry
+                .verify_resume(worker_registry::ResumeAuthority::Automatic, &None)
+                .map_err(|error| resume_registry_error(error, &id))?;
+            if !registry
+                .record()
+                .map_err(registry_error)?
+                .is_none_or(|record| owner.owns_record(&record))
+            {
+                return Err(EstablishmentRefusal::Superseded.into());
+            }
+            Some(registry)
+        } else {
+            None
+        };
         let mut prepared = None;
         let mut mutation = |rows: &mut Vec<crate::session::Instance>,
                             _: &mut Vec<crate::session::Group>|
@@ -3633,6 +3687,17 @@ async fn prepare_establishment(
                 .iter_mut()
                 .find(|row| row.id == id)
                 .ok_or(crate::session::SessionGone)?;
+            if let Some((_, cancellation)) = crashed.as_ref() {
+                anyhow::ensure!(
+                    !cancellation.is_cancelled(),
+                    crate::session::LifecycleReservationError::Superseded
+                );
+                anyhow::ensure!(
+                    original_scope.is_some()
+                        && matches!(row.acp_establishment, Some(AcpEstablishment::Applied { .. })),
+                    EstablishmentRefusal::Superseded
+                );
+            }
             anyhow::ensure!(
                 row.lifecycle_generation == generation,
                 crate::session::LifecycleReservationError::Superseded
@@ -3662,12 +3727,15 @@ async fn prepare_establishment(
                 }
                 None => row.arm_acp_establishment(store.storage(), None)?,
             };
-            let attempt = match producer {
-                Some(producer) => {
-                    row.bind_acp_launch_producer(store.storage(), &attempt, producer)?
-                }
-                None => attempt,
-            };
+            if crashed.is_some() {
+                anyhow::ensure!(
+                    matches!(&attempt.target, EstablishmentTarget::Load { session_id, import: false }
+                        if attempt.preimage.acp_session_id.as_ref() == Some(session_id))
+                        && attempt.preimage.same_selection(&attempt.destination),
+                    EstablishmentRefusal::Superseded
+                );
+            }
+            let attempt = row.bind_acp_launch_producer(store.storage(), &attempt, producer)?;
             let scope = crate::acp::state::NativeObservationScope::capture(row, store.storage())?;
             prepared = Some((attempt, scope, row.clone()));
             Ok(())
@@ -3777,7 +3845,7 @@ async fn capture_attach_store(
 }
 
 /// Check the same authority and generation before hooks, after hooks and after handshake.
-async fn admit_durable_launch(
+pub(super) async fn admit_durable_launch(
     admission: Option<&super::LaunchAdmission>,
     session_id: &str,
 ) -> Result<(), SupervisorError> {

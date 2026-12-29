@@ -1198,6 +1198,28 @@ enum NativeObservationLock {
     Registry(String),
 }
 
+impl NativeObservationLock {
+    /// `Ok(false)` is contention; an error is terminal.
+    fn try_settle(&self) -> Result<bool, ()> {
+        match self {
+            Self::Native(fence) => fence
+                .try_lock_observation_matching(|_| true)
+                .map(|guard| guard.is_some())
+                .map_err(|_| ()),
+            Self::Lifecycle(lifecycle) => match lifecycle.try_lock() {
+                Ok(_) => Ok(true),
+                Err(std::sync::TryLockError::WouldBlock) => Ok(false),
+                Err(std::sync::TryLockError::Poisoned(_)) => Err(()),
+            },
+            Self::Registry(session_id) => {
+                crate::process::worker_registry::try_registry_lock(session_id)
+                    .map(|guard| guard.is_some())
+                    .map_err(|_| ())
+            }
+        }
+    }
+}
+
 impl NativeObservationWait {
     pub fn native(scope: &NativeObservationScope) -> Self {
         Self {
@@ -1220,10 +1242,40 @@ impl NativeObservationWait {
     }
 
     pub async fn settle_before(self, deadline: tokio::time::Instant) -> bool {
-        tokio::time::Instant::now() < deadline
-            && tokio::time::timeout_at(deadline, self.settle())
-                .await
-                .unwrap_or(false)
+        use std::time::Duration;
+        use tokio::time::{sleep_until, timeout_at, Instant};
+
+        let mut lock = self.lock;
+        while Instant::now() < deadline {
+            let settled = if matches!(&lock, NativeObservationLock::Lifecycle(_)) {
+                lock.try_settle()
+            } else {
+                // Keep filesystem reads off the executor, but never park a
+                // blocking task on a lock or use it for the retry delay.
+                let mut probe = tokio::task::spawn_blocking(move || {
+                    let settled = if Instant::now() < deadline {
+                        lock.try_settle()
+                    } else {
+                        Err(())
+                    };
+                    (lock, settled)
+                });
+                let Ok(Ok((next_lock, settled))) = timeout_at(deadline, &mut probe).await else {
+                    probe.abort();
+                    return false;
+                };
+                lock = next_lock;
+                settled
+            };
+            match settled {
+                Ok(true) => return Instant::now() < deadline,
+                Err(()) => return false,
+                Ok(false) => {
+                    sleep_until(deadline.min(Instant::now() + Duration::from_millis(2))).await;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -2520,14 +2572,27 @@ impl AcpState {
     }
     /// Queue delivery ignores background work, but never overlaps a foreground turn.
     pub fn accepts_queue_drain(&self) -> bool {
+        (self.sidebar_phase == SidebarPhase::Idle
+            || (matches!(
+                self.sidebar_phase,
+                SidebarPhase::Error | SidebarPhase::PromptFailed
+            ) && self.connection_ready))
+            && self.queue_control_idle()
+    }
+
+    /// An idle-dormant session can wake after a prompt failure without a live
+    /// channel. This does not authorize delivery or establish a conversation.
+    pub(crate) fn accepts_dormant_queue_wake(&self) -> bool {
+        matches!(
+            self.sidebar_phase,
+            SidebarPhase::Idle | SidebarPhase::PromptFailed
+        ) && self.queue_control_idle()
+    }
+
+    fn queue_control_idle(&self) -> bool {
         !self.turn_active
             && !self.native_autonomous_active
             && self.connection_unavailable.is_none()
-            && (self.sidebar_phase == SidebarPhase::Idle
-                || (matches!(
-                    self.sidebar_phase,
-                    SidebarPhase::Error | SidebarPhase::PromptFailed
-                ) && self.connection_ready))
             && !self.cancelling
             && !self.has_pending_request()
             && !self.compacting
@@ -4624,6 +4689,27 @@ mod tests {
                 .unwrap();
             assert_eq!(state.sidebar_status(), Status::Running);
         }
+    }
+
+    #[test]
+    fn idle_stop_after_prompt_failure_allows_wake_but_not_delivery() {
+        let mut state = applied_current_session([
+            prompt("first"),
+            stopped("prompt_failed"),
+            stopped("idle_auto_stop"),
+        ]);
+        assert_eq!(state.sidebar_phase, SidebarPhase::PromptFailed);
+        assert!(state.accepts_dormant_queue_wake());
+        assert!(!state.accepts_queue_drain());
+
+        let loss = Event::IntegrationLost {
+            reason: IntegrationLostReason::ProxyExited,
+        };
+        state
+            .apply_scoped_event(state.last_seq + 1, &loss, &current_session_metadata())
+            .unwrap();
+        assert_eq!(state.sidebar_phase, SidebarPhase::PromptFailedDisconnected);
+        assert!(!state.accepts_dormant_queue_wake());
     }
 
     /// The sidebar projection over event sequences, including the ones the old

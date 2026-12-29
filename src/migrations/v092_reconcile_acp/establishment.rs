@@ -3,10 +3,21 @@ use serde_json::Value;
 use std::path::Path;
 
 pub(super) fn validate_session_authority(app: &Path) -> Result<()> {
-    for path in super::super::sessions_file::session_files(app)? {
-        validate_file(&path)?;
+    let profiles = app.join("profiles");
+    match std::fs::read_dir(&profiles) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                // Authority is validated at its physical profile, not through an alias.
+                if entry.file_type()?.is_dir() {
+                    validate_file(&entry.path().join("sessions.json"))?;
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("reading {}", profiles.display())),
     }
-    Ok(())
+    validate_file(&app.join("sessions.json"))
 }
 
 fn validate_file(path: &Path) -> Result<()> {
@@ -126,6 +137,54 @@ mod tests {
                 assert!(crate::session::migration_backups(&healthy)?.is_empty());
             }
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn validates_physical_profile_without_following_directory_aliases() -> Result<()> {
+        use std::{fs, os::unix::fs::symlink};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = crate::session::Storage::new_unwatched("default")?;
+        let app = crate::session::get_app_dir()?;
+        let outside = tempfile::tempdir()?;
+        let profiles = app.join("profiles");
+        symlink("default", profiles.join("account"))?;
+        symlink(outside.path(), profiles.join("external"))?;
+        fs::write(
+            outside.path().join("sessions.json"),
+            br#"[{"acp_establishment":{"state":"unknown"}}]"#,
+        )?;
+
+        let mut row = crate::session::Instance::new("pending", "/tmp");
+        row.view = crate::session::View::Structured;
+        row.acp_session_id = Some("migration-native".into());
+        row.arm_acp_establishment(&storage, None)?;
+        let mut row = serde_json::to_value(row)?;
+        let sessions = storage.sessions_path();
+        let valid = serde_json::to_vec(&[&row])?;
+        fs::write(sessions, &valid)?;
+        validate_session_authority(&app)?;
+        assert_eq!(fs::read(sessions)?, valid);
+        assert!(!outside
+            .path()
+            .join(crate::session::STORAGE_LOCK_FILENAME)
+            .exists());
+
+        row["acp_establishment"]["attempt"]["profile"] = serde_json::json!("account");
+        let invalid = serde_json::to_vec(&[row])?;
+        fs::write(sessions, &invalid)?;
+        let error = validate_session_authority(&app).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "invalid ACP establishment at row 0 in {}",
+                sessions.display()
+            )),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(sessions)?, invalid);
         Ok(())
     }
 

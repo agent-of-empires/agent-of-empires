@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::time::{Instant, Sleep};
-use tracing::{debug, info, trace, warn};
+use tracing::{info, trace, warn};
 
 use super::command_loop::control_write_failed;
 use super::command_loop::{
@@ -18,7 +18,9 @@ use super::command_loop::{
 };
 use super::notifications::now_ms;
 use super::CANCEL_ESCALATION_GRACE;
-use crate::acp::acp_client::commands::{ClientCmd, QueuedClientCmd, QueuedPrompt};
+use crate::acp::acp_client::commands::{
+    ClientCmd, ForceStopOutcome, QueuedClientCmd, QueuedPrompt,
+};
 use crate::acp::acp_client::control::{prompt_outcome_to_response, ControlPromptResult};
 use crate::acp::acp_client::delete::handle_delete_session_cmd;
 use crate::acp::acp_client::errors::{acp_internal_error, prompt_runtime_error, AcpError};
@@ -127,9 +129,17 @@ enum ShutdownAuthority {
     Refused,
 }
 
-fn shutdown_authority(scope: &Option<NativeRequestContext>, native: bool) -> ShutdownAuthority {
+fn shutdown_authority(
+    scope: Option<&NativeRequestContext>,
+    native: bool,
+    continue_turn: bool,
+) -> ShutdownAuthority {
     match scope {
-        Some(scope) => match scope.try_effect_guard() {
+        Some(scope) => match if continue_turn {
+            scope.try_turn_continuation_guard()
+        } else {
+            scope.try_effect_guard()
+        } {
             Ok(_) => ShutdownAuthority::Current,
             Err(error) if error.is::<crate::process::worker_registry::RegistryBusy>() => {
                 ShutdownAuthority::Busy
@@ -171,6 +181,7 @@ struct Turn {
     terminal_epoch: u64,
     scope: Option<NativeRequestContext>,
     correlation: Option<NativeOperationCorrelation>,
+    stop_scope: Option<NativeRequestContext>,
     sender: EventSender,
     result_current: bool,
     native_output_uncertain: bool,
@@ -202,6 +213,26 @@ impl Turn {
     fn start_cancel_grace(&mut self, deadline: Instant) {
         self.flags.cancelling = true;
         self.cancel_grace.as_mut().reset(deadline);
+    }
+
+    fn require_stop_operation(
+        &self,
+        scope: &Option<NativeRequestContext>,
+        correlation: Option<NativeOperationCorrelation>,
+        native: bool,
+    ) -> AcpResult<()> {
+        require_operation(scope, correlation, native)?;
+        if native
+            && !scope
+                .as_ref()
+                .zip(self.scope.as_ref())
+                .is_some_and(|(command, original)| command.continues_turn(original))
+        {
+            return Err(acp_internal_error(
+                "NotIssued: stop belongs to a different Native turn owner or choice".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -475,6 +506,7 @@ impl Session {
             terminal_epoch,
             scope: scope.clone(),
             correlation,
+            stop_scope: None,
             sender,
             result_current: true,
             native_output_uncertain: false,
@@ -578,7 +610,11 @@ impl Session {
                     if turn.flags.cancelling
                         && shared.connection_state.loss().is_none() =>
                 {
-                    match shutdown_authority(&turn.scope, native) {
+                    match shutdown_authority(
+                        turn.stop_scope.as_ref().or(turn.scope.as_ref()),
+                        native,
+                        turn.stop_scope.is_some(),
+                    ) {
                         ShutdownAuthority::Current => {
                             turn.flags.agent_unresponsive = true;
                             turn.flags.shutdown = true;
@@ -1033,6 +1069,8 @@ impl Session {
         let native = self.control.is_some();
 
         if let ClientCmd::CancelInitialPrompt { id, expected } = &command {
+            // An initial-intent cancellation still names the original
+            // admission, not a new stop command against the live turn.
             if turn.correlation != Some(*expected)
                 || !self
                     .shared
@@ -1060,7 +1098,7 @@ impl Session {
                     ClientCmd::Cancel { expect, respond_to } => (expect, Some(respond_to)),
                     _ => (None, None),
                 };
-                if let Err(error) = require_operation(&scope, correlation, native) {
+                if let Err(error) = turn.require_stop_operation(&scope, correlation, native) {
                     if let Some(reply) = respond_to {
                         let _ = reply.send(Err(control_write_failed(&error)));
                     }
@@ -1072,60 +1110,52 @@ impl Session {
                     }
                     return Ok(Flow::Continue);
                 }
-                if current_effect_wait(
-                    turn.scope.as_ref(),
-                    native,
-                    &self.shared.connection_state,
-                    || (),
-                )
-                .await
-                .is_err()
-                {
-                    return Ok(Flow::Continue);
-                }
-                let named_send = if expect.is_some() {
-                    self.send_cancel(scope.clone()).await
-                } else {
-                    Ok(())
-                };
-                if let Err(error) = named_send {
-                    self.shared.turns.release_cancel(expect);
-                    if let Some(reply) = respond_to {
-                        let _ = reply.send(Err(control_write_failed(&error)));
+                if expect.is_some() {
+                    if let Err(error) = self.send_cancel(scope.clone()).await {
+                        self.shared.turns.release_cancel(expect);
+                        if let Some(reply) = respond_to {
+                            let _ = reply.send(Err(control_write_failed(&error)));
+                        }
+                        return Ok(Flow::Continue);
                     }
-                    return Ok(Flow::Continue);
                 }
                 let (deadline, newly_armed) =
                     match self.request_cancel(&scope, turn.terminal_epoch).await {
                         Ok(armed) => armed,
-                        Err(_) => return Ok(Flow::Continue),
+                        Err(error) => {
+                            if !turn.flags.cancelling {
+                                self.shared.turns.release_cancel(Some(turn.identity));
+                            }
+                            if let Some(reply) = respond_to {
+                                let outcome = if expect.is_some() {
+                                    Ok(CancelOutcome::Requested)
+                                } else {
+                                    Err(control_write_failed(&error))
+                                };
+                                let _ = reply.send(outcome);
+                            }
+                            return Ok(Flow::Continue);
+                        }
                     };
+                if expect.is_none() {
+                    if let Err(error) = self.send_cancel(scope.clone()).await {
+                        // Do not escalate a Cancel that never entered the transport.
+                        if newly_armed {
+                            self.shared.terminal_claim.with_current_epoch(
+                                turn.terminal_epoch,
+                                || {
+                                    *self.shared.cancel_deadline.lock().unwrap() = None;
+                                },
+                            );
+                            self.shared.turns.release_cancel(Some(turn.identity));
+                        }
+                        if let Some(reply) = respond_to {
+                            let _ = reply.send(Err(control_write_failed(&error)));
+                        }
+                        return Ok(Flow::Continue);
+                    }
+                }
                 turn.start_cancel_grace(deadline);
-                let unconditional_send = if expect.is_none() {
-                    self.send_cancel(scope.clone()).await
-                } else {
-                    Ok(())
-                };
-                if let Err(error) = unconditional_send {
-                    // A stale/refused Cancel must not drop the admitted prompt
-                    // future or leave its original SDK slot unsettled.
-                    warn!(target: "acp.protocol", %error, "cancel not issued");
-                    return Ok(Flow::Continue);
-                }
-                if current_effect_wait(scope.as_ref(), native, &self.shared.connection_state, || ())
-                    .await
-                    .is_err()
-                    || current_effect_wait(
-                        turn.scope.as_ref(),
-                        native,
-                        &self.shared.connection_state,
-                        || (),
-                    )
-                    .await
-                    .is_err()
-                {
-                    return Ok(Flow::Continue);
-                }
                 if newly_armed {
                     let escalates_at = crate::time::Timestamp::now()
                         + crate::time::Duration::try_from(
@@ -1143,36 +1173,30 @@ impl Session {
                     )
                     .await;
                 }
+                if turn.stop_scope.is_none() {
+                    turn.stop_scope = scope;
+                }
                 if let Some(reply) = respond_to {
                     let _ = reply.send(Ok(CancelOutcome::Requested));
                 }
             }
-            ClientCmd::ForceStop => {
-                if require_operation(&scope, correlation, native).is_err()
-                    || current_effect_wait(
-                        scope.as_ref(),
-                        native,
-                        &self.shared.connection_state,
-                        || (),
-                    )
-                    .await
-                    .is_err()
-                    || current_effect_wait(
-                        turn.scope.as_ref(),
-                        native,
-                        &self.shared.connection_state,
-                        || (),
-                    )
-                    .await
-                    .is_err()
-                {
+            ClientCmd::ForceStop { expect, respond_to } => {
+                if expect != Some(turn.identity) || self.shared.turns.current() != expect {
+                    let _ = respond_to.send(Err(AcpError::NotRunning));
                     return Ok(Flow::Continue);
                 }
-                if let Err(error) = self.send_cancel(scope).await {
-                    debug!(target: "acp.protocol", %error, "cancel notification failed");
+                if let Err(error) = turn.require_stop_operation(&scope, correlation, native) {
+                    let _ = respond_to.send(Err(control_write_failed(&error)));
+                    return Ok(Flow::Continue);
                 }
+                if let Err(error) = self.send_cancel(scope.clone()).await {
+                    let _ = respond_to.send(Err(control_write_failed(&error)));
+                    return Ok(Flow::Continue);
+                }
+                turn.stop_scope = scope;
                 turn.flags.force_stopped = true;
                 turn.flags.shutdown = true;
+                let _ = respond_to.send(Ok(ForceStopOutcome::Active));
                 return Ok(Flow::Break);
             }
             ClientCmd::SetConfigOption {
@@ -1384,7 +1408,7 @@ impl Session {
             // Permission may have expired during the await. That is not evidence
             // that the native agent ignored a cancellation.
             if let ShutdownAuthority::Refused =
-                shutdown_authority(&turn.scope, self.control.is_some())
+                shutdown_authority(turn.scope.as_ref(), self.control.is_some(), false)
             {
                 turn.flags.prompt_orphaned = false;
                 return Flow::Continue;
@@ -1554,11 +1578,32 @@ impl Session {
                 });
             }
 
+            // A host stop is not a Native prompt response. Project it with the
+            // submitted stop operation, not the prompt's older generation.
+            let (sender, scope) = match &turn.stop_scope {
+                Some(scope) if flags.force_stopped || flags.agent_unresponsive => {
+                    let scope = Some(scope.clone());
+                    let mut sender = scoped_sender(&shared, native, &scope);
+                    if let Some(window_id) = shared
+                        .connection_state
+                        .native_prompt_window
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .filter(|window| window.epoch == turn.epoch)
+                        .and_then(|window| window.id)
+                    {
+                        sender.set_native_stop_window(window_id);
+                    }
+                    (sender, scope)
+                }
+                _ => (turn.sender, turn.scope.clone()),
+            };
             if !shared
                 .publish_terminal(
                     turn.terminal_epoch,
-                    turn.sender,
-                    turn.scope.clone(),
+                    sender,
+                    scope,
                     reason.into(),
                     std::mem::take(&mut turn.preceding),
                     turn.flags.result_observed,
@@ -1589,8 +1634,11 @@ impl Session {
         if !turn.flags.shutdown {
             return false;
         }
+        let stopped = (turn.flags.force_stopped || turn.flags.agent_unresponsive)
+            .then_some(turn.stop_scope.as_ref())
+            .flatten();
         loop {
-            match shutdown_authority(&turn.scope, native) {
+            match shutdown_authority(stopped.or(turn.scope.as_ref()), native, stopped.is_some()) {
                 ShutdownAuthority::Current => return true,
                 ShutdownAuthority::Refused => return false,
                 ShutdownAuthority::Busy => {

@@ -6983,6 +6983,78 @@ async fn set_worktree_name_refuses_busy_pane_despite_idle_cache() -> anyhow::Res
 
 #[tokio::test]
 #[serial_test::serial]
+async fn tied_rename_preserves_a_blocked_conversation_and_its_checkout() -> anyhow::Result<()> {
+    use crate::acp::establishment::EstablishmentBlockReason;
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(true);
+    let (main, repo) = crate::git::test_support::init_repo();
+    let root = tempfile::tempdir()?;
+    let checkout = root.path().join("same-leaf");
+    crate::git::GitWorktree::new(main.path().to_path_buf())?
+        .create_worktree("feature", &checkout, true, None)?;
+
+    let storage = Storage::new_unwatched("default")?;
+    let mut row = Instance::new("Before", &format!("{}/", checkout.display()));
+    row.source_profile = "default".into();
+    row.view = crate::session::View::Structured;
+    row.status = Status::Stopped;
+    row.acp_session_id = Some("retained".into());
+    row.worktree_info = Some(worktree("feature", main.path().to_string_lossy(), None));
+    let attempt = row.arm_acp_establishment(&storage, None)?;
+    row.block_acp_establishment(&storage, &attempt, EstablishmentBlockReason::Rejected)?;
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let before = storage.load_instances_complete()?.remove(0);
+    let bytes = std::fs::read(storage.sessions_path())?;
+    state.acp_supervisor.test_insert_worker(&before.id).await;
+
+    let rename = |title: &str, rename_branch| {
+        rename_session(
+            State(state.clone()),
+            Path(before.id.clone()),
+            cli_rename_test_headers(),
+            Ok(Json(RenameSessionBody {
+                title: Some(title.into()),
+                group: None,
+                profile: None,
+                rename_branch,
+                cli: Some(crate::daemon::CliRenameOptions {
+                    expected_profile: "default".into(),
+                    branch: None,
+                }),
+            })),
+        )
+    };
+    let declined = rename("Moved Worktree", true).await.into_response();
+    let refused = assert_response_status(declined, StatusCode::CONFLICT, "unsafe move").await;
+    assert_eq!(
+        refused.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::WorktreeEditConflict.as_str()
+    );
+    assert_eq!(std::fs::read(storage.sessions_path())?, bytes);
+    assert!(state.acp_supervisor.is_running(&before.id).await);
+    assert!(checkout.is_dir());
+    assert!(!root.path().join("moved-worktree").exists());
+    assert!(repo
+        .find_branch("moved-worktree", git2::BranchType::Local)
+        .is_err());
+    let retained = storage.load_instances_complete()?.remove(0);
+    assert_eq!(retained.acp_establishment, before.acp_establishment);
+
+    let renamed = rename("Same Leaf!", false).await.into_response();
+    assert_response_status(renamed, StatusCode::OK, "title-only rename").await;
+    assert!(state.acp_supervisor.is_running(&before.id).await);
+    let after = storage.load_instances_complete()?.remove(0);
+    assert_eq!(after.title, "Same Leaf!");
+    assert_eq!(after.project_path, before.project_path);
+    assert_eq!(after.acp_establishment, before.acp_establishment);
+    assert_eq!(after.acp_session_id, before.acp_session_id);
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
     {
         // Invariant #2260: a live structured worker is pinned to its cwd, so a
@@ -10778,26 +10850,18 @@ async fn list_sessions_projects_pending_approvals_only_for_running_workers() {
 
     // Pure snapshot DATA only. Neither map installs a worker nor grants approval I/O.
     let mut workers = std::collections::HashMap::new();
-    let response = project_sessions(
-        &state,
-        &workers,
-        &queue_control_states(&state).await.unwrap(),
-    )
-    .await
-    .expect("project canonical sessions");
+    let response = project_sessions(&state, &workers, &queue_control_states(&state).await)
+        .await
+        .expect("project canonical sessions");
     assert!(
         response[0].pending_approvals.is_empty(),
         "a pending approval on a non-running worker must not be projected"
     );
 
     workers.insert(id.clone(), (crate::daemon::AcpWorkerState::Running, None));
-    let response = project_sessions(
-        &state,
-        &workers,
-        &queue_control_states(&state).await.unwrap(),
-    )
-    .await
-    .expect("project canonical sessions");
+    let response = project_sessions(&state, &workers, &queue_control_states(&state).await)
+        .await
+        .expect("project canonical sessions");
     assert_eq!(
         response[0].pending_approvals,
         vec![PendingApproval {
@@ -16141,6 +16205,7 @@ async fn another_operation_completes(
                 row.lifecycle_reservation = None;
                 row.lifecycle_generation += 1;
                 edit(row);
+                row.rebase_acp_generation(native.storage())?;
                 Ok(())
             })
             .unwrap();
@@ -16161,6 +16226,7 @@ async fn a_failover_swap_refuses_once_the_park_moved_on() {
             another_operation_completes(state, &fixture.row, |row| {
                 row.agent_session_id = None;
                 row.acp_session_id = None;
+                row.acp_establishment = None;
                 row.agent_session_binding = None;
                 row.resume_binding = None;
                 row.status = Status::Idle;
@@ -17361,7 +17427,7 @@ async fn check_restart_onto_the_pool_from_another_account_starts_on_its_first_fr
 }
 async fn project_current(state: &Arc<AppState>) -> anyhow::Result<Vec<SessionResponse>> {
     let workers = state.acp_supervisor.worker_states_snapshot().await;
-    project_sessions(state, &workers, &queue_control_states(state).await?).await
+    project_sessions(state, &workers, &queue_control_states(state).await).await
 }
 
 #[tokio::test]
@@ -17468,7 +17534,7 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
                 ids[6].clone(),
                 (crate::daemon::AcpWorkerState::Resuming, None),
             );
-            let controls = queue_control_states(&state).await.unwrap();
+            let controls = queue_control_states(&state).await;
             let projected = project_sessions(&state, &workers, &controls).await.unwrap();
             let response: Vec<_> = ids
                 .iter()

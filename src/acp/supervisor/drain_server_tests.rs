@@ -6,6 +6,198 @@ use crate::daemon::AcpWorkerState;
 use crate::process::worker_registry;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dead_runner_replacement_commits_its_own_retained_load_receipt() {
+    use crate::acp::establishment::{AcpEstablishment, EstablishmentTarget};
+    use crate::process::{process_birth_fingerprint, process_birth_identity, CapturedProcess};
+    use serde_json::json;
+
+    crate::server::managed::with_managed(|scope| {
+        Box::pin(async move {
+            const SID: &str = "retained-unprompted-native";
+            let directory = scope.tempdir();
+            let (config, original_peer) =
+                scope.native_peer(directory.path().into(), "gemini", "gemini", |request| {
+                    let result = match request["method"].as_str()? {
+                        "initialize" => {
+                            json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}})
+                        }
+                        "session/new" => json!({"sessionId":SID}),
+                        method => panic!("unexpected original Native request: {method}"),
+                    };
+                    Some(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+                });
+            let mut original = scope.spawn(config, "cold-retained-load").await.unwrap();
+            original.ready().await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (mut assigned, mut capabilities) = (false, false);
+                while !assigned || !capabilities {
+                    match original.recv().await.unwrap() {
+                        Event::AcpSessionAssigned {
+                            acp_session_id,
+                            connection_ready: true,
+                            ..
+                        } if acp_session_id == SID => assigned = true,
+                        Event::PromptCapabilities { .. } => capabilities = true,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let id = original.id.clone();
+            let supervisor = scope.state.acp_supervisor.clone();
+            let store = scope.state.acp_event_store.clone();
+            let prefix = store.highest_seq(&id).unwrap();
+            let storage = crate::session::Storage::open_unwatched("test").unwrap();
+            let row = || {
+                storage
+                    .load_instances_complete()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .unwrap()
+            };
+            let Some(AcpEstablishment::Applied {
+                attempt_id: old_attempt,
+            }) = row().acp_establishment
+            else {
+                panic!("original did not establish the retained conversation")
+            };
+            let old_owner = original.actual().connected_runner().unwrap();
+            let native = scope.original_native_proof(&original.lease);
+            let native = CapturedProcess::capture(native.pid, &native.birth)
+                .unwrap()
+                .unwrap();
+            let birth = process_birth_identity(old_owner.pid).unwrap().unwrap();
+            assert_eq!(
+                Some(process_birth_fingerprint(&birth)),
+                old_owner.birth_fingerprint
+            );
+            let runner = CapturedProcess::capture(old_owner.pid, &birth)
+                .unwrap()
+                .unwrap();
+
+            let (report_load, loaded) = tokio::sync::oneshot::channel();
+            let mut report_load = Some(report_load);
+            let (config, replacement_peer) = scope.native_peer(
+                directory.path().into(),
+                "gemini",
+                "gemini",
+                move |request| match request["method"].as_str()? {
+                    "initialize" => Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "protocolVersion":1,"agentCapabilities":{"loadSession":true}}})),
+                    "session/load" => {
+                        assert_eq!(request["params"]["sessionId"], SID);
+                        report_load
+                            .take()
+                            .unwrap()
+                            .send(request["id"].clone())
+                            .unwrap();
+                        None
+                    }
+                    method => panic!("unexpected replacement Native request: {method}"),
+                },
+            );
+            let mut frames = scope.bind_external_launch(&id, config);
+            runner.signal(libc::SIGKILL).unwrap();
+            native.signal(libc::SIGKILL).unwrap();
+            let request_id = tokio::time::timeout(Duration::from_secs(15), loaded)
+                .await
+                .expect("the production replacement issues Native Load")
+                .unwrap();
+            assert!(!supervisor.process_control.is_alive(old_owner));
+            let lease = supervisor.current_lease(&id).unwrap();
+            assert_ne!(lease, original.lease);
+            let Some(AcpEstablishment::Pending { attempt, .. }) = row().acp_establishment else {
+                panic!("the actual Load must own a durable Pending attempt")
+            };
+            assert_ne!(attempt.id, old_attempt);
+            assert_eq!(attempt.producer, Some(lease.producer_id()));
+            assert_eq!(
+                attempt.target,
+                EstablishmentTarget::Load {
+                    session_id: SID.into(),
+                    import: false
+                }
+            );
+            let replacement_owner = lease.spawned_runner().unwrap();
+            assert_ne!(replacement_owner, old_owner);
+            let registry = worker_registry::registry_lock_until(
+                &id,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert!(replacement_owner.owns_record(&registry.record().unwrap().unwrap()));
+            drop(registry);
+
+            replacement_peer
+                .send(json!({"jsonrpc":"2.0","method":"session/update","params":{
+                    "sessionId":SID,"update":{"sessionUpdate":"agent_message_chunk",
+                        "content":{"type":"text","text":"old history from Native Load"}}}
+                }))
+                .await;
+            replacement_peer
+                .send(json!({"jsonrpc":"2.0","id":request_id,"result":{}}))
+                .await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (mut assigned, mut capabilities) = (false, false);
+                while !assigned || !capabilities {
+                    let frame = frames.recv().await.unwrap();
+                    if frame.session_id != id || frame.worker_generation != Some(lease.epoch()) {
+                        continue;
+                    }
+                    match frame.event.as_ref() {
+                        Event::AcpSessionAssigned {
+                            acp_session_id,
+                            connection_ready: true,
+                            ..
+                        } if acp_session_id == SID => assigned = true,
+                        Event::PromptCapabilities { .. } => capabilities = true,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("replacement applies its receipt and publishes capabilities");
+            let replacement = scope.observe_external_resume(id.clone(), frames).await;
+            replacement.ready().await;
+            let receipt = replacement
+                .actual()
+                .establishment_projection()
+                .unwrap()
+                .receipt_snapshot()
+                .unwrap();
+            assert_eq!(receipt.owner, replacement_owner);
+            assert_eq!(receipt.attempt.as_ref(), attempt.as_ref());
+            assert_eq!(receipt.session_id(), Some(SID));
+            store
+                .establishment_seal(&receipt)
+                .expect("durable seal for the replacement's exact receipt");
+            assert_eq!(
+                row().acp_establishment,
+                Some(AcpEstablishment::Applied {
+                    attempt_id: attempt.id
+                })
+            );
+            assert_eq!(row().acp_session_id.as_deref(), Some(SID));
+            let history = store.replay_from(&id, 0).unwrap();
+            assert!(history.iter().any(|stored| stored.seq <= prefix
+                && matches!(stored.event.as_ref(),
+                Event::AcpSessionAssigned { acp_session_id, .. } if acp_session_id == SID)));
+            assert!(!history.iter().any(|stored| matches!(stored.event.as_ref(),
+                Event::AgentMessageChunk { text, .. } if text == "old history from Native Load")));
+            assert_eq!(original_peer.requests(), ["initialize", "session/new"]);
+            assert_eq!(replacement_peer.requests(), ["initialize", "session/load"]);
+            replacement.shutdown().await.unwrap();
+        })
+    })
+    .await;
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn registry_contention_at_channel_close_eventually_settles_the_dead_original() {

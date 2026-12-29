@@ -897,16 +897,30 @@ impl ControlChannel {
     }
 
     pub(super) fn make_room(&mut self, kind: QueuedKind, incoming_bytes: usize) -> bool {
-        let management = matches!(kind, QueuedKind::Handshake | QueuedKind::SessionReplayed);
+        let is_management =
+            |kind| matches!(kind, QueuedKind::Handshake | QueuedKind::SessionReplayed);
+        let management = is_management(kind);
+        let bootstrap_slots = control_protocol::CONTROL_BOOTSTRAP_RESERVED_FRAMES;
         let frame_limit = control_protocol::MAX_CONTROL_QUEUE_FRAMES
-            + if management {
-                control_protocol::CONTROL_BOOTSTRAP_RESERVED_FRAMES
-            } else {
-                0
-            };
+            + if management { bootstrap_slots } else { 0 };
+        // Account for the next attachment's replay even while detached. Replay
+        // copies already prepended to the queue occupy their slots there.
+        let unqueued_turn_frames = if self.kept_turn_signals.is_empty() {
+            0
+        } else {
+            let retained =
+                self.kept_turn_signals.len() + usize::from(self.last_prompt_completion.is_some());
+            let enqueued = self
+                .queue
+                .iter()
+                .take_while(|frame| frame.kind == QueuedKind::TurnReplay)
+                .count();
+            retained.saturating_sub(enqueued)
+        };
+        let mut management_slots_full = None;
         let mut scan_from = 0;
         loop {
-            let frames_full = self.queue.len() >= frame_limit;
+            let frames_full = self.queue.len() + unqueued_turn_frames >= frame_limit;
             let bytes_full = self
                 .queued_bytes
                 .saturating_add(incoming_bytes)
@@ -927,16 +941,37 @@ impl ControlChannel {
             if self.active_attachment.is_some() && self.session_announced {
                 return false;
             }
-            if management && frames_full && !bytes_full {
+            // A bootstrap reply cannot wait behind persistent notifications
+            // gated on that reply. But do not shed those notifications to make
+            // more bootstrap slots when queued management can already drain.
+            if management
+                && frames_full
+                && *management_slots_full.get_or_insert_with(|| {
+                    self.queue
+                        .iter()
+                        .filter(|frame| is_management(frame.kind))
+                        .nth(bootstrap_slots - 1)
+                        .is_some()
+                })
+            {
                 return false;
             }
-            let Some(relative) = self.queue.iter().skip(scan_from).position(|frame| {
+            let sheddable = |frame: &QueuedControl| {
                 frame.kind == QueuedKind::Notify && self.in_flight != Some(frame.id)
-            }) else {
+            };
+            let Some((index, _)) =
+                self.queue
+                    .iter()
+                    .enumerate()
+                    .skip(scan_from)
+                    .find(|&(index, frame)| {
+                        sheddable(frame)
+                            && (bytes_full || self.shedding_reclaims_slot(index, frame, sheddable))
+                    })
+            else {
                 return false;
             };
-            let index = scan_from + relative;
-            scan_from = index;
+            scan_from = index.saturating_sub(1);
             let removed = self.remove_at(index);
             if let Some(frame) = removed.replay {
                 if let Some(replay) = self
@@ -954,20 +989,39 @@ impl ControlChannel {
         }
     }
 
+    fn shed_marker_matches(&self, index: usize, scope: DeliveryScope) -> bool {
+        self.queue.get(index).is_some_and(|frame| {
+            frame.kind == QueuedKind::AdapterFramesShed
+                && frame.scope == scope
+                && self.in_flight != Some(frame.id)
+        })
+    }
+
+    fn shedding_reclaims_slot(
+        &self,
+        index: usize,
+        frame: &QueuedControl,
+        sheddable: impl Fn(&QueuedControl) -> bool,
+    ) -> bool {
+        // Replacing an isolated adapter notification with a marker does not
+        // free a slot; only shed it for bytes or if the count can be merged.
+        frame.adapter_frames == 0
+            || index
+                .checked_sub(1)
+                .is_some_and(|i| self.shed_marker_matches(i, frame.scope))
+            || self.shed_marker_matches(index + 1, frame.scope)
+            || self.queue.get(index + 1).is_some_and(|next| {
+                next.adapter_frames != 0 && next.scope == frame.scope && sheddable(next)
+            })
+    }
+
     /// Credit shed adapter frames to a marker at `index`, where they sat, so
     /// the daemon counts them in order.
     fn record_shed(&mut self, index: usize, scope: DeliveryScope, count: u64) {
-        let mergeable = |this: &Self, i: usize| {
-            this.queue.get(i).is_some_and(|f| {
-                f.kind == QueuedKind::AdapterFramesShed
-                    && f.scope == scope
-                    && this.in_flight != Some(f.id)
-            })
-        };
         let Some(target) = index
             .checked_sub(1)
-            .filter(|&i| mergeable(self, i))
-            .or_else(|| mergeable(self, index).then_some(index))
+            .filter(|&i| self.shed_marker_matches(i, scope))
+            .or_else(|| self.shed_marker_matches(index, scope).then_some(index))
         else {
             let id = self.next_entry_id;
             self.next_entry_id = self.next_entry_id.wrapping_add(1);
@@ -5459,6 +5513,201 @@ mod tests {
             })
             .collect();
         assert_eq!(times, [1000, 3000]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn full_detached_backlog_preserves_reattach_with_kept_turn_signals() {
+        use super::super::connection::handle_control_connection;
+        use super::super::test_support::OwnedNativeFixture;
+        use crate::acp::establishment::NativeRequestScope;
+        use crate::acp::protocol::{AcpPromptObservation, AcpPromptWindowId};
+        use serde_json::json;
+
+        let mut fixture = OwnedNativeFixture::load("s");
+        let shared = Arc::clone(&fixture.shared);
+        let initialized = json!({"protocolVersion": 1});
+        shared.handshake.lock().await.initialized = Some(initialized.clone());
+        fixture.begin().await;
+        let load = fixture.read_request().await;
+        assert_eq!(load["method"], "session/load");
+        fixture
+            .deliver(&json!({"jsonrpc": "2.0", "id": load["id"], "result": {}}))
+            .await;
+
+        let original = shared.control.lock().await.active_attachment.unwrap();
+        let (id, wire) = shared.next_outbound(original).await.unwrap();
+        let ControlBody::SessionReady { receipt, .. } = serde_json::from_slice(&wire[4..]).unwrap()
+        else {
+            panic!("expected the original establishment receipt");
+        };
+        shared.commit_outbound(original, id).await;
+        assert_eq!(replayed_adapter_frames(&shared, original).await, (0, true));
+
+        let window_id = AcpPromptWindowId::new();
+        let prompt_req_id = 17;
+        shared.control.lock().await.prompt_head = Some(control_protocol::NativePromptHead {
+            prompt_req_id,
+            scope: NativeRequestScope::Observation,
+            window_id,
+        });
+        let evidence = control_protocol::NativeNotifyEvidence {
+            physical_source: crate::acp::state::NativePhysicalSource::from_receipt(&receipt),
+            prompt_observation: Some(AcpPromptObservation::Written { window_id }),
+            ..Default::default()
+        };
+        let scope = DeliveryScope::Persistent;
+        let windows = ["5h", "7d"];
+        for window in windows {
+            assert!(
+                shared
+                    .enqueue_native(
+                        scope,
+                        QueuedKind::Notify,
+                        ControlBody::Notify {
+                            method: "session/update".into(),
+                            params: json!({"sessionId": "s", "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": "already delivered"},
+                                "_meta": {"aoe": {"v": 4, "rate_limit": {
+                                    "status": "rejected", "window": window
+                                }}}
+                            }}),
+                            replay: None,
+                            evidence,
+                        },
+                        NativePublication::Dispatch,
+                    )
+                    .await
+            );
+            let (id, _) = shared.next_outbound(original).await.unwrap();
+            shared.commit_outbound(original, id).await;
+        }
+        let completion = ControlBody::PromptCompleted {
+            prompt_req_id,
+            outcome: PromptOutcome::Aborted,
+            evidence: None,
+        };
+        assert!(
+            shared
+                .enqueue(
+                    scope,
+                    QueuedKind::PromptCompleted(prompt_req_id),
+                    completion.clone(),
+                )
+                .await
+        );
+        let (id, _) = shared.next_outbound(original).await.unwrap();
+        shared.commit_outbound(original, id).await;
+        shared
+            .disconnect_control(original, &fixture.stdin, "s")
+            .await;
+
+        let cap = control_protocol::MAX_CONTROL_QUEUE_FRAMES;
+        enqueue_adapter_frames(&shared, cap).await;
+        let (queued_frames, _) = shared.control_queue_depth().await;
+        let (socket, mut daemon) = tokio::net::UnixStream::pair().unwrap();
+        let runner = tokio::spawn(handle_control_connection(
+            socket,
+            Arc::clone(&shared),
+            Arc::clone(&fixture.stdin),
+            "s".into(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            use control_protocol::{read_frame, write_frame};
+            assert!(matches!(
+                read_frame(&mut daemon).await.unwrap().unwrap(),
+                ControlBody::Hello { prompt_head: Some(head), .. } if head.window_id == window_id
+            ));
+            write_frame(
+                &mut daemon,
+                &ControlBody::Attach {
+                    control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(&mut daemon, &ControlBody::Initialize { request: json!({}) })
+                .await
+                .unwrap();
+            assert_eq!(
+                read_frame(&mut daemon).await.unwrap().unwrap(),
+                ControlBody::Initialized {
+                    result: initialized
+                }
+            );
+            write_frame(&mut daemon, &ControlBody::ResumeSession)
+                .await
+                .unwrap();
+            let ready = read_frame(&mut daemon).await.unwrap().unwrap();
+            let ControlBody::SessionReady {
+                receipt: resumed,
+                delivery,
+                turn_signals_kept: true,
+                adapter_frames: 0,
+                original_delivery: false,
+                ..
+            } = ready
+            else {
+                panic!("expected the cached session before buffered output, got {ready:?}");
+            };
+            assert_eq!(resumed, receipt);
+            assert!(delivery.matches(receipt.replay) && !delivery.lost);
+
+            for window in windows {
+                let frame = read_frame(&mut daemon).await.unwrap().unwrap();
+                let ControlBody::Notify {
+                    method,
+                    params,
+                    replay: None,
+                    evidence: retained,
+                } = frame
+                else {
+                    panic!("expected retained turn metadata, got {frame:?}");
+                };
+                assert_eq!(method, "session/update");
+                assert_eq!(retained, evidence);
+                assert_eq!(params["update"]["content"]["text"], "");
+                assert_eq!(
+                    params["update"]["_meta"]["aoe"]["rate_limit"]["window"],
+                    window
+                );
+            }
+            assert_eq!(read_frame(&mut daemon).await.unwrap().unwrap(), completion);
+
+            let mut updates = 0;
+            let mut shed = 0;
+            loop {
+                match read_frame(&mut daemon).await.unwrap().unwrap() {
+                    ControlBody::AdapterFramesShed { count } => shed += count,
+                    ControlBody::Notify {
+                        method,
+                        params,
+                        replay: None,
+                        ..
+                    } if SessionReplayed::matches_method(&method) => {
+                        let marker: SessionReplayed = serde_json::from_value(params).unwrap();
+                        assert_eq!(marker.attempt_id, receipt.attempt.id);
+                        assert_eq!(marker.closure, receipt.replay);
+                        assert_eq!(marker.delivery, delivery);
+                        break;
+                    }
+                    frame => {
+                        assert_eq!(frame, adapter_frame());
+                        updates += 1;
+                    }
+                }
+            }
+            assert_eq!(queued_frames + windows.len() + 1, cap);
+            assert!(shed > 0 && updates > 0);
+            assert_eq!(updates + shed, cap as u64);
+            drop(daemon);
+            assert!(!runner.await.unwrap());
+        })
+        .await
+        .expect("full replay must not block reattach");
+        fixture.assert_no_requests_before_fence().await;
     }
 
     #[tokio::test]

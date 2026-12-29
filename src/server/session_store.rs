@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use crate::session::{Instance, NativeStoreUnavailable, SessionMutation, SessionStore, Storage};
+use crate::session::{
+    Instance, InvalidSessionMutation, NativeStoreUnavailable, SessionMutation, SessionStore,
+    Storage,
+};
 
 use super::state::AppState;
 #[cfg(test)]
@@ -538,6 +541,7 @@ impl NativeSessionStore {
             Err(error) => {
                 // A proven attachment rollback must still be able to restore the agent.
                 if !(rejected || scope == CommitScope::Attachment && staged)
+                    && !error.is::<InvalidSessionMutation>()
                     && !error.is::<StopHistoryAdvanced>()
                     && !error.is::<NativeStoreUnavailable>()
                 {
@@ -647,7 +651,9 @@ impl NativeSessionStore {
         let ((), rows, groups) = match committed {
             Ok(committed) => committed,
             Err(error) => {
-                mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
+                if !error.is::<InvalidSessionMutation>() {
+                    mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
+                }
                 return Err(error);
             }
         };
