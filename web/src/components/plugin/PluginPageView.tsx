@@ -257,7 +257,7 @@ export function PluginPageView({
   const port = useRef<MessagePort | null>(null);
   // The modes the page last heard in `context`, so a re-render with the same ones sends nothing.
   const pushedModes = useRef<string | null>(null);
-  // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity.
+  // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity unless the page hands it the nonce.
   const nonce = useRef<string | null>(null);
   // Sent over the open port alone, so a speech call through the window with it comes from the document that has the port, or from one that document gave it to.
   const tapNonce = useRef<string | null>(null);

@@ -28,6 +28,7 @@ mod new_session;
 mod no_agents;
 mod option_picker;
 mod permission_response;
+mod plugin_link_picker;
 mod plugin_manager;
 mod profile_picker;
 mod project_session_picker;
@@ -70,6 +71,7 @@ pub use new_session::{remember_launch, NewSessionData, NewSessionDialog, PromptO
 pub use no_agents::{NoAgentsAction, NoAgentsDialog};
 pub use option_picker::{GroupPickerDialog, Pick, SortPickerDialog};
 pub use permission_response::{PermissionResponseChoice, PermissionResponseDialog};
+pub use plugin_link_picker::{PluginLinkOption, PluginLinkPickerDialog};
 pub use plugin_manager::PluginManagerDialog;
 pub use profile_picker::{ProfileEntry, ProfilePickerAction, ProfilePickerDialog};
 pub use project_session_picker::ProjectSessionPickerDialog;
