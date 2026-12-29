@@ -450,7 +450,7 @@ async fn plugin_cli_interruption_and_connection_loss_do_not_replay() {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(8), entered.notified())
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified())
             .await
             .unwrap();
         if interrupt {
@@ -552,8 +552,9 @@ async fn plugin_catalog_deadline_covers_receipt_of_the_response_body() {
     use futures_util::StreamExt;
     let (url, server) = plugin_http_fixture(app).await;
     let command = fixture.command(&["mis-typed-command", "--json", "--daemon-url", &url]);
+    // On macOS the first start of a new build takes seconds, on top of the five waited out here.
     let output = tokio::time::timeout(
-        Duration::from_secs(8),
+        Duration::from_secs(30),
         tokio::process::Command::from(command)
             .kill_on_drop(true)
             .output(),
