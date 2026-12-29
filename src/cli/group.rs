@@ -278,8 +278,13 @@ mod tests {
             }),
         );
         // Serve the mock over a Unix socket, as the CLI reaches the real Daemon.
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("daemon.sock");
+        // Use /tmp: sockaddr_un.sun_path holds 104 bytes, so a long TMPDIR
+        // would make the socket path fail to bind.
+        let dir = tempfile::Builder::new()
+            .prefix("aoe-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = dir.path().join("d.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         fn accept_peer(
