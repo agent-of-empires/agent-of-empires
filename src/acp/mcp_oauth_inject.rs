@@ -713,6 +713,30 @@ mod tests {
         };
         assert_eq!(headers["Authorization"], var.name);
         assert!(out.skipped.is_empty());
+
+        let route = Ok(ProxyRoute {
+            route: PluginRoute::Socket,
+            secret: &fixture.secret,
+        });
+        let out = inject_oauth_proxies(
+            vec![resolved(McpProvenance::Global, http("docs", URL, &[]))],
+            &logins,
+            route,
+            SESSION,
+            Some(McpEnvRefs::WholeValue),
+        );
+        let [var] = out.credentials.as_slice() else {
+            panic!("one credential: {:?}", out.credentials);
+        };
+        let ProjectMcpTransport::Stdio { env, .. } = &out.servers[0].def.transport else {
+            panic!("forwarder entry");
+        };
+        let token_env = crate::session::mcp::plugin_socket::TOKEN_ENV;
+        assert_eq!(env[token_env], var.name);
+        assert_eq!(
+            var.value, credential,
+            "the forwarder gets the bare token, not the bearer"
+        );
     }
 
     #[test]
