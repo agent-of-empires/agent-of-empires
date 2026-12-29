@@ -3702,23 +3702,32 @@ mod tests {
             .unwrap();
         // `id` returns nothing once the child is reaped.
         let daemon_pid = daemon.id().unwrap();
-        // Held to the end: closing it releases the child from its phase gate.
-        let _control = tokio::select! {
+        let gate = tokio::select! {
             biased;
             status = daemon.wait() => {
-                panic!("staging daemon exited before its {phase} phase gate: {status:?}")
+                Err(anyhow!("staging daemon exited before its {phase} phase gate: {status:?}"))
             }
             readiness = tokio::time::timeout(Duration::from_secs(120), async {
                 let (mut control, _) = listener.accept().await?;
                 let mut ready = [0];
                 control.read_exact(&mut ready).await?;
-                Ok::<_, std::io::Error>((control, ready))
-            }) => {
-                let (control, ready) = readiness
-                    .unwrap_or_else(|_| panic!("staging daemon did not reach its {phase} phase gate"))
-                    .unwrap_or_else(|err| panic!("staging daemon {phase} phase gate: {err}"));
-                assert_eq!(ready, *b"R", "staging daemon {phase} phase gate");
-                control
+                if ready != *b"R" {
+                    bail!("unexpected readiness byte: {ready:?}");
+                }
+                Ok(control)
+            }) => match readiness {
+                Ok(result) => result.with_context(|| format!("staging daemon {phase} phase gate")),
+                Err(_) => Err(anyhow!("staging daemon did not reach its {phase} phase gate")),
+            },
+        };
+        // Keep the connection open until the intentional crash.
+        let _control = match gate {
+            Ok(control) => control,
+            Err(error) => {
+                if let Err(cleanup) = daemon.kill().await {
+                    panic!("{error:#}; could not kill and reap staging daemon: {cleanup}");
+                }
+                panic!("{error:#}");
             }
         };
         assert!(
