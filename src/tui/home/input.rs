@@ -5111,7 +5111,17 @@ impl HomeView {
             });
         }
 
-        let mut pages: Vec<SearchPage> = (self.plugin_ui.snapshot.pages.iter())
+        self.command_palette = Some(CommandPaletteDialog::new(entries));
+        self.update_palette_pages();
+    }
+
+    /// Tell the palette which pages can be searched now. True when that changed.
+    fn update_palette_pages(&mut self) -> bool {
+        let Some(palette) = &mut self.command_palette else {
+            return false;
+        };
+        let snapshot = &self.plugin_ui.snapshot;
+        let pages = (snapshot.pages.iter())
             .filter(|page| page.search && !page.hidden)
             .map(|page| SearchPage {
                 plugin_id: page.plugin_id.clone(),
@@ -5119,13 +5129,13 @@ impl HomeView {
                 title: page.title.clone(),
             })
             .collect();
-        pages.sort_by_cached_key(|page| (page.title.to_lowercase(), page.plugin_id.clone()));
-        self.command_palette = Some(CommandPaletteDialog::new(entries).searching(pages));
+        palette.set_search_pages(pages, snapshot.registry_revision)
     }
 
     /// Ask the plugins once the typing pauses, and show what they answered. True when the palette
     /// changed.
     pub fn tick_palette_search(&mut self, now: std::time::Instant) -> bool {
+        let pages_changed = self.update_palette_pages();
         let Some(palette) = &mut self.command_palette else {
             return false;
         };
@@ -5133,7 +5143,7 @@ impl HomeView {
             let answers = (self.session_feed).search_plugin_pages(palette.search_pages(), &query);
             palette.await_answers(answers);
         }
-        palette.apply_answers()
+        palette.apply_answers() || pages_changed
     }
 
     /// Apply a palette pick: `Key` re-enters the action dispatch with the synthesized

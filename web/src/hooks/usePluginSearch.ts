@@ -5,9 +5,6 @@ import { listedPluginPages } from "../lib/pluginPages";
 const DEBOUNCE_MS = 200;
 const MIN_CHARS = 2;
 
-/** An update can put another page at the same address, which the old answers don't fit. */
-const keyOf = (page: PluginPage) => `${page.url} ${page.revision ?? ""}`;
-
 export interface PluginSearchAnswer {
   page: PluginPage;
   /** Null when the page's plugin gave no answer. */
@@ -16,13 +13,16 @@ export interface PluginSearchAnswer {
   stale: boolean;
 }
 
-/** What the plugins of pages with a `search` find for `query`. Results stay, as stale, until the page's next answer. */
+/** What the plugins of pages with a `search` find for `query`. Results stay, as stale, until the page's next answer, but
+ *  go when `revision` changes: the Daemon's plugins are then others, also when a page kept its address. */
 export function usePluginSearch(
   query: string,
   pages: PluginPage[] | null,
+  revision: string,
 ): { answers: PluginSearchAnswer[]; loading: boolean } {
   const [byPage, setByPage] = useState<Record<string, { query: string; found: PluginSearchResults | null }>>({});
   const asked = useMemo(() => listedPluginPages(pages).filter((page) => page.search), [pages]);
+  const keyOf = (page: PluginPage) => `${page.url} ${revision}`;
   // A poll replaces the page objects, which must not ask again.
   const keys = asked.map(keyOf).join("\n");
   const normalized = query.trim();

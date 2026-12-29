@@ -52,7 +52,8 @@ pub use agent_question::AgentQuestionDialog;
 pub use attach_project::AttachProjectDialog;
 pub use changelog::ChangelogDialog;
 pub use command_palette::{
-    builtin_commands, CommandPaletteDialog, PaletteAction, PaletteCommand, PaletteGroup, SearchPage,
+    builtin_commands, CommandPaletteDialog, PaletteAction, PaletteCommand, PaletteGroup,
+    PendingAnswers, SearchPage,
 };
 pub use confirm::ConfirmDialog;
 pub use connections::{ConnectionsView, DaemonAttention, SkewRemedy, WebState};

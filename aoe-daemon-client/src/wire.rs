@@ -1542,7 +1542,7 @@ pub struct PluginPageTerminalBody {
     /// See [`StartSessionBody::only_if_running`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub only_if_running: bool,
-    /// The page's deep-link value, which the plugin's worker is told before the view opens.
+    /// The page's deep-link value, which the plugin's worker gets once the view is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
 }
@@ -1563,8 +1563,6 @@ pub enum Tone {
 pub struct PluginSearchResults {
     /// How many the plugin has, which can be more than `results`.
     pub total: usize,
-    /// The first result is what was typed, so its group comes first.
-    pub direct: bool,
     pub results: Vec<PluginSearchResult>,
 }
 
@@ -1637,6 +1635,9 @@ pub struct PluginPageTerminal {
     /// The pane to type into; input is refused once another one replaced it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_pane: Option<crate::LegacyToolObservation>,
+    /// The view is open, but the plugin didn't take the link in time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link_refused: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -72,7 +72,13 @@ import { useSplitPaneSession } from "./lib/splitPaneSession";
 import { SCRATCH_GROUP_ID } from "./hooks/useRepoGroups";
 import { useSendFailures } from "./hooks/app/useSendFailures";
 import { useSidebarModel } from "./hooks/app/useSidebarModel";
-import { PluginUiProvider, usePluginPages, usePluginUiEntries } from "./lib/pluginUiContext";
+import {
+  PluginUiProvider,
+  usePluginPages,
+  usePluginUiEntries,
+  usePluginUiGeneration,
+  usePluginUiRegistryRevision,
+} from "./lib/pluginUiContext";
 import { buildPluginPageActions, buildPluginSearchGroups, pluginPagePath } from "./lib/pluginPages";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
@@ -2957,9 +2963,12 @@ function AppContent({
   // declared above (near showPalette) so the keyboard handlers can clear it
   // on close/toggle; consumed here.
   const { results: conversationHits, loading: conversationSearching } = useConversationSearch(paletteQuery);
+  // The registry's count starts again with the Daemon.
+  const pluginsRevision = `${usePluginUiGeneration()}.${usePluginUiRegistryRevision()}`;
   const { answers: pluginAnswers, loading: pluginsSearching } = usePluginSearch(
     paletteQuery,
     focusMode ? null : pluginPages,
+    pluginsRevision,
   );
   const pluginSearchGroups = useMemo(() => buildPluginSearchGroups(pluginAnswers), [pluginAnswers]);
   const conversationActions = useMemo(

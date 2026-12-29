@@ -446,27 +446,6 @@ impl PluginHost {
     /// worker is the trust boundary: it acts only on methods it implements and
     /// ignores the rest (the honest-plugin model, D8).
     pub async fn notify_worker(&self, plugin_id: &str, method: &str, params: Value) -> bool {
-        self.notify(plugin_id, None, method, params).await
-    }
-
-    /// [`Self::notify_worker`], but only to a worker launched from `worker.manifest_hash`.
-    pub async fn notify_worker_of(
-        &self,
-        worker: WorkerRef<'_>,
-        method: &str,
-        params: Value,
-    ) -> bool {
-        self.notify(worker.plugin_id, Some(worker.manifest_hash), method, params)
-            .await
-    }
-
-    async fn notify(
-        &self,
-        plugin_id: &str,
-        manifest_hash: Option<&str>,
-        method: &str,
-        params: Value,
-    ) -> bool {
         let line = serde_json::json!({ "jsonrpc": "2.0", "method": method, "params": params })
             .to_string()
             + "\n";
@@ -474,7 +453,6 @@ impl PluginHost {
         match table
             .running
             .get(plugin_id)
-            .filter(|w| manifest_hash.is_none_or(|hash| hash == w.manifest_hash))
             .and_then(|w| w.inbound.as_ref())
         {
             Some(tx) => tx.send(WorkerInput::Reliable(line)).is_ok(),
@@ -3049,8 +3027,6 @@ rl.on('line', (line) => {
             .await
             .unwrap_err();
         assert!(matches!(err, WorkerRequestError::Superseded), "{err}");
-        let other = worker_ref("acme.hook", "sha256:v2");
-        assert!(!host.notify_worker_of(other, "page.open", json!({})).await);
         assert!(
             stdin.try_recv().is_err(),
             "the superseded worker must receive nothing"

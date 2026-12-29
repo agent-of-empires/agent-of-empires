@@ -405,6 +405,8 @@ pub(crate) struct PreparedTerminal {
     pub tmux_name: String,
     pub recovery: Option<RecoveryPane>,
     pub input_pane: Option<crate::session::LegacyToolObservation>,
+    /// A plugin page's view is open, but its plugin didn't take the link to show.
+    pub link_refused: bool,
 }
 
 pub(crate) struct RecoveryPane {
@@ -2197,21 +2199,20 @@ impl SessionFeed {
         Ok(NativePreparation { lease, result })
     }
 
-    /// Asks the Daemon what each of `pages` finds for `query`. Every page sends its index in
-    /// `pages` and its answer, or `None` when it gave none.
+    /// Asks the Daemon what each of `pages` finds for `query`.
     pub(crate) fn search_plugin_pages(
         &self,
         pages: &[crate::tui::dialogs::SearchPage],
         query: &str,
-    ) -> std::sync::mpsc::Receiver<(usize, Option<crate::daemon::PluginSearchResults>)> {
+    ) -> crate::tui::dialogs::PendingAnswers {
         let (sender, answers) = std::sync::mpsc::channel();
+        let mut requests = tokio::task::JoinSet::new();
         let control = self.quit_control.borrow();
-        let Some(client) = control.as_ref().map(|control| control.client.clone()) else {
-            return answers;
-        };
+        let client = control.as_ref().map(|control| control.client.clone());
         for (index, page) in pages.iter().cloned().enumerate() {
-            let (client, sender, query) = (client.clone(), sender.clone(), query.to_owned());
-            tokio::spawn(crate::task_util::supervise(
+            let Some(client) = client.clone() else { break };
+            let (sender, query) = (sender.clone(), query.to_owned());
+            requests.spawn(crate::task_util::supervise(
                 "tui.plugin_search",
                 crate::task_util::PanicPolicy::Log,
                 async move {
@@ -2225,7 +2226,7 @@ impl SessionFeed {
                 },
             ));
         }
-        answers
+        crate::tui::dialogs::PendingAnswers::new(answers, requests)
     }
 
     /// Start the program of a plugin page or the home terminal, or find the running one. It
@@ -2268,7 +2269,7 @@ impl SessionFeed {
                         only_if_running,
                     };
                     let shell = client.open_home_terminal(&body).await;
-                    shell.map(|shell| (shell.tmux_session, shell.input_pane))
+                    shell.map(|shell| (shell.tmux_session, shell.input_pane, false))
                 } else {
                     let body = crate::daemon::PluginPageTerminalBody {
                         size,
@@ -2279,13 +2280,14 @@ impl SessionFeed {
                     let view = client
                         .open_plugin_page_terminal(&page.plugin_id, &page.id, &body)
                         .await;
-                    view.map(|view| (view.tmux_session, view.input_pane))
+                    view.map(|view| (view.tmux_session, view.input_pane, view.link_refused))
                 };
                 let opened = opened
-                    .map(|(tmux_name, input_pane)| PreparedTerminal {
+                    .map(|(tmux_name, input_pane, link_refused)| PreparedTerminal {
                         tmux_name,
                         recovery: None,
                         input_pane,
+                        link_refused,
                     })
                     .map_err(|error| error.to_string());
                 let _ = ready.send(opened);
@@ -2626,6 +2628,7 @@ impl SessionFeed {
                                     tmux_name: outcome.tmux_session,
                                     recovery,
                                     input_pane: outcome.input_pane,
+                                    link_refused: false,
                                 })
                             });
                             let _ = terminal.send(ready.map_err(str::to_owned));

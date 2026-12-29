@@ -68,8 +68,8 @@ export function buildPluginSearchGroups(answers: PluginSearchAnswer[]): PluginSe
     return {
       id,
       title: page.title,
+      pluginId: page.plugin_id,
       total: found?.total ?? 0,
-      direct: !stale && !!found?.direct,
       failed: !found,
       stale,
       actions: (found?.results ?? []).map(({ title, link, detail, meta, status, at }) => {

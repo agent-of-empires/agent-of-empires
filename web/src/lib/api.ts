@@ -1509,8 +1509,6 @@ export interface PluginPage {
 export interface PluginSearchResults {
   /** How many the plugin has, which can be more than `results`. */
   total: number;
-  /** The first result is what was typed. */
-  direct: boolean;
   results: {
     title: string;
     /** The page's `?link=` value. */

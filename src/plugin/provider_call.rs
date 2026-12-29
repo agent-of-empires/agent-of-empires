@@ -17,6 +17,8 @@ pub enum ProviderCallError {
     Undeclared,
     RequestTooLarge,
     ResponseTooLarge,
+    /// The reply to a search has no `results` list.
+    MissingResults,
     Worker(WorkerRequestError),
 }
 
@@ -27,6 +29,7 @@ impl std::fmt::Display for ProviderCallError {
             Self::Undeclared => f.write_str("plugin does not declare this provider call"),
             Self::RequestTooLarge => f.write_str("request params exceed the call's max_bytes"),
             Self::ResponseTooLarge => f.write_str("worker reply exceeds the call's max_bytes"),
+            Self::MissingResults => f.write_str("worker reply has no results list"),
             Self::Worker(e) => e.fmt(f),
         }
     }
@@ -50,7 +53,9 @@ impl ProviderCallError {
             Self::Worker(WorkerRequestError::MethodNotFound) => {
                 ApiErrorCode::ProviderMethodNotFound
             }
-            Self::Worker(WorkerRequestError::Rejected) => ApiErrorCode::ProviderRejected,
+            Self::MissingResults | Self::Worker(WorkerRequestError::Rejected) => {
+                ApiErrorCode::ProviderRejected
+            }
             Self::Worker(WorkerRequestError::QueueFull) => ApiErrorCode::ProviderQueueFull,
         }
     }

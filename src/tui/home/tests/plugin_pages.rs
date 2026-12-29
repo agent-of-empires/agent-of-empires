@@ -208,6 +208,7 @@ fn open_row(env: &mut TestEnv, title: &str, intent: PageIntent, pane: &TmuxTestS
         tmux_name: pane.name().to_owned(),
         recovery: None,
         input_pane: crate::plugin::page_terminal::input_pane(pane.name()),
+        link_refused: false,
     };
     assert!(answer.send(Ok(view)).is_ok());
     env.view.pending_plugin_page = Some(PendingPluginPage {
@@ -491,6 +492,7 @@ async fn what_was_typed_after_a_click_reaches_only_the_program_that_ran_then() {
                 tmux_name: pane.name().to_owned(),
                 recovery: None,
                 input_pane: Some(input_pane),
+                link_refused: false,
             });
             assert!(answer.send(opened.ok_or("ended".to_owned())).is_ok());
             view.pending_plugin_page

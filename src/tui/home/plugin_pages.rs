@@ -301,6 +301,7 @@ impl HomeView {
         let PreparedTerminal {
             tmux_name,
             input_pane,
+            link_refused,
             ..
         } = match opened {
             Ok(view) => view,
@@ -317,6 +318,16 @@ impl HomeView {
         let attach = pending.intent == PageIntent::Attach && known;
         let running = attach || input_pane.is_some();
         self.note_view(&pending.key, running.then_some(&*tmux_name));
+        if link_refused {
+            self.info_dialog = Some(InfoDialog::sized_to_fit(
+                "Could not show this result",
+                &format!(
+                    "{} is open, but its plugin didn't take the result to show. Choose it again in a moment.",
+                    pending.title
+                ),
+            ));
+            return Some(PageOpened::Redraw);
+        }
         if attach {
             return Some(PageOpened::Attach {
                 tmux_name,

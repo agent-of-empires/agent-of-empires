@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
+use tokio::task::JoinSet;
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 use unicode_width::UnicodeWidthStr;
@@ -197,6 +198,22 @@ impl Answer {
 
 type Answers = Receiver<(usize, Option<PluginSearchResults>)>;
 
+/// Answers on their way: each page's index and what it found, or `None` when it gave no answer.
+/// Dropping this stops the requests that are still out.
+pub struct PendingAnswers {
+    answers: Answers,
+    _requests: JoinSet<()>,
+}
+
+impl PendingAnswers {
+    pub fn new(answers: Answers, requests: JoinSet<()>) -> Self {
+        Self {
+            answers,
+            _requests: requests,
+        }
+    }
+}
+
 /// A row that can be selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
@@ -212,6 +229,8 @@ pub struct CommandPaletteDialog {
     input: Input,
     entries: Vec<PaletteCommand>,
     pages: Vec<SearchPage>,
+    /// Of the Daemon's plugins that `pages` are from.
+    pages_revision: u64,
     /// One for each of `pages`.
     answers: Vec<Answer>,
     /// One for each of `pages`: its answer is to an earlier text. The results stay in the list, so
@@ -221,12 +240,12 @@ pub struct CommandPaletteDialog {
     listed: Option<usize>,
     search_at: Option<Instant>,
     /// Open while an answer is outstanding.
-    pending: Option<Answers>,
+    pending: Option<PendingAnswers>,
     clock: MessageClock,
     matches: Vec<Row>,
     /// Index into `matches`, or its length when no row is selected.
     selected: usize,
-    /// The user has moved the selection; until then it is on the top row.
+    /// The selection keeps its row; until then it is on the top one.
     moved: bool,
     /// Screen row and `matches` index per visible item, captured by `render`
     /// so click and hover need no scroll math.
@@ -242,6 +261,7 @@ impl CommandPaletteDialog {
             input: Input::default(),
             entries,
             pages: Vec::new(),
+            pages_revision: 0,
             answers: Vec::new(),
             stale: Vec::new(),
             listed: None,
@@ -258,12 +278,19 @@ impl CommandPaletteDialog {
         dialog
     }
 
-    /// Ask `pages` too, once two characters are typed.
-    pub fn searching(mut self, pages: Vec<SearchPage>) -> Self {
+    /// Ask `pages` too, once two characters are typed. When they or the plugins changed, what the old
+    /// ones found goes and the new ones are asked. True then.
+    pub fn set_search_pages(&mut self, pages: Vec<SearchPage>, revision: u64) -> bool {
+        if (&self.pages, self.pages_revision) == (&pages, revision) {
+            return false;
+        }
         self.answers = pages.iter().map(|_| Answer::None).collect();
         self.stale = vec![false; pages.len()];
         self.pages = pages;
-        self
+        self.pages_revision = revision;
+        self.query_changed();
+        self.recompute_and_keep_selection();
+        true
     }
 
     pub fn search_pages(&self) -> &[SearchPage] {
@@ -276,8 +303,8 @@ impl CommandPaletteDialog {
         Some(self.query().to_owned())
     }
 
-    /// Answers still on their way to an earlier question are dropped.
-    pub fn await_answers(&mut self, answers: Answers) {
+    /// The requests of an earlier question are stopped.
+    pub fn await_answers(&mut self, answers: PendingAnswers) {
         self.pending = Some(answers);
     }
 
@@ -285,28 +312,44 @@ impl CommandPaletteDialog {
     pub fn apply_answers(&mut self) -> bool {
         let mut changed = false;
         while let Some(pending) = &self.pending {
-            match pending.try_recv() {
+            match pending.answers.try_recv() {
                 Ok((page, found)) => {
                     self.answers[page] = found.map_or(Answer::Failed, Answer::Found);
                     self.stale[page] = false;
                 }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => self.pending = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    // Nobody will answer for these any more.
+                    for (answer, stale) in self.answers.iter_mut().zip(&mut self.stale) {
+                        if *stale || matches!(answer, Answer::None) {
+                            (*answer, *stale) = (Answer::Failed, false);
+                        }
+                    }
+                }
             }
             changed = true;
         }
         if changed {
-            // A row the user moved to stays selected.
-            let kept = self.matches.get(self.selected).copied();
-            let kept = kept.filter(|_| self.moved);
-            self.recompute_matches();
-            let at = kept.and_then(|row| self.matches.iter().position(|other| *other == row));
-            if let Some(at) = at {
-                self.selected = at;
-                self.moved = true;
-            }
+            self.recompute_and_keep_selection();
         }
         changed
+    }
+
+    /// A row the user moved to stays selected, and so does a result they may be about to open. When that
+    /// is gone, nothing is selected, so that Enter doesn't run a command in its place.
+    fn recompute_and_keep_selection(&mut self) {
+        let kept = self.matches.get(self.selected).copied();
+        let is_result = matches!(kept, Some(Row::Hit(..) | Row::All(_)));
+        let kept = kept.filter(|_| self.moved || is_result);
+        self.recompute_matches();
+        let at = kept.and_then(|row| self.matches.iter().position(|other| *other == row));
+        if let Some(at) = at {
+            self.selected = at;
+            self.moved = true;
+        } else if is_result {
+            self.selected = self.matches.len();
+        }
     }
 
     fn query(&self) -> &str {
@@ -495,23 +538,19 @@ impl CommandPaletteDialog {
         }
         let (stale, fresh): (Vec<usize>, Vec<usize>) =
             (0..self.pages.len()).partition(|page| self.stale[*page]);
-        let is_direct = |page: &usize| self.answers[*page].found().is_some_and(|f| f.direct);
-        let (direct, others): (Vec<usize>, Vec<usize>) = fresh.into_iter().partition(is_direct);
         // Hits come before commands that have the typed letters only scattered.
         let query = self.query().to_lowercase();
         let any_hits = self.answers.iter().any(|answer| answer.found().is_some());
         let named = |entry: &usize| {
-            !any_hits
-                || haystack(&self.entries[*entry])
-                    .to_lowercase()
-                    .contains(&query)
+            let text = haystack(&self.entries[*entry]).to_lowercase();
+            !any_hits || query.split_whitespace().all(|word| text.contains(word))
         };
         let (named, loose): (Vec<usize>, Vec<usize>) =
             self.matching_entries().into_iter().partition(named);
         let rows = |pages: Vec<usize>| pages.into_iter().flat_map(|page| self.hits(page));
-        rows(direct)
-            .chain(named.into_iter().map(Row::Entry))
-            .chain(rows(others))
+        let named = named.into_iter().map(Row::Entry);
+        named
+            .chain(rows(fresh))
             .chain(rows(stale))
             .chain(loose.into_iter().map(Row::Entry))
             .collect()
@@ -618,7 +657,19 @@ impl CommandPaletteDialog {
                         lines.push(heading("Commands"));
                     }
                 }
-                Row::Hit(page, 0) => lines.push(heading(&self.pages[page].title)),
+                Row::Hit(page, 0) => {
+                    // Names the plugin, whatever the length of the title, and a long id leaves some of it.
+                    let SearchPage {
+                        title, plugin_id, ..
+                    } = &self.pages[page];
+                    let from = format!(" · {plugin_id}");
+                    let room = width.saturating_sub(from.width()).max(width / 4);
+                    let title = truncate_with_ellipsis(title, room);
+                    let from = truncate_with_ellipsis(&from, width.saturating_sub(title.width()));
+                    let (mut line, _) = heading(&title);
+                    line.push_span(Span::styled(from, Style::default().fg(theme.dimmed)));
+                    lines.push((line, None));
+                }
                 Row::Hit(..) | Row::All(_) => {}
             }
             last = Some(row);
@@ -658,7 +709,10 @@ impl CommandPaletteDialog {
         }
         for (page, answer) in self.pages.iter().zip(&self.answers) {
             if matches!(answer, Answer::Failed) {
-                notes.push(note(format!("{} didn't answer.", page.title)));
+                let title = truncate_with_ellipsis(&page.title, 24);
+                let text = format!("No answer from {title}. Change the text to ask again.");
+                let rows = super::info::wrap_to_width(&text, width.saturating_sub(2));
+                notes.extend(rows.into_iter().map(note));
             }
         }
         if self.matches.is_empty() {
@@ -927,14 +981,42 @@ mod tests {
         }
     }
 
+    fn searching(titles: &[&str]) -> CommandPaletteDialog {
+        let mut dialog = make_dialog();
+        dialog.set_search_pages(titles.iter().map(|title| page(title)).collect(), 1);
+        dialog
+    }
+
+    fn page(title: &str) -> SearchPage {
+        SearchPage {
+            plugin_id: "acme.notes".into(),
+            id: title.to_lowercase(),
+            title: title.into(),
+        }
+    }
+
+    /// Lets `page` answer with `count` of `total` results whose links are `link`.0 and so on.
+    fn answer(
+        dialog: &mut CommandPaletteDialog,
+        page: usize,
+        link: &str,
+        count: usize,
+        total: usize,
+    ) {
+        let results: Vec<_> = (0..count)
+            .map(|n| serde_json::json!({ "title": format!("Note {n}."), "link": format!("{link}.{n}"), "detail": "x" }))
+            .collect();
+        let found = serde_json::json!({ "total": total, "results": results });
+        let (sender, answers) = std::sync::mpsc::channel();
+        let found = serde_json::from_value(found).unwrap();
+        sender.send((page, found)).unwrap();
+        dialog.await_answers(PendingAnswers::new(answers, JoinSet::new()));
+        assert!(dialog.apply_answers());
+    }
+
     #[test]
     fn a_pages_results_join_the_commands_and_open_its_link() {
-        let page = SearchPage {
-            plugin_id: "acme.notes".into(),
-            id: "notes".into(),
-            title: "Notes".into(),
-        };
-        let mut dialog = make_dialog().searching(vec![page.clone()]);
+        let mut dialog = searching(&["Notes", "Tasks"]);
         type_query(&mut dialog, "s");
         assert_eq!(dialog.take_due_search(Instant::now() + SEARCH_PAUSE), None);
         type_query(&mut dialog, "ettings");
@@ -943,39 +1025,47 @@ mod tests {
         assert_eq!(dialog.take_due_search(due).as_deref(), Some("settings"));
         assert_eq!(dialog.take_due_search(due), None);
 
-        let answer = |direct: bool| {
-            let results: Vec<_> = (0..4)
-                .map(|n| serde_json::json!({ "title": format!("Note {n}"), "link": format!("n.{n}"), "detail": "The Séttings text" }))
-                .collect();
-            let found = serde_json::json!({ "total": 9, "direct": direct, "results": results });
-            let (sender, answers) = std::sync::mpsc::channel();
-            let found = serde_json::from_value(found).unwrap();
-            sender.send((0, Some(found))).unwrap();
-            answers
-        };
-        dialog.await_answers(answer(false));
-        assert!(dialog.apply_answers());
+        answer(&mut dialog, 1, "t", 4, 9);
         assert!(matches!(dialog.matches[0], Row::Entry(_)));
-        // A row the user moved to stays selected when another answer reorders the list.
-        while dialog.matches[dialog.selected] != Row::Hit(0, 2) {
+        // A row the user moved to stays selected when another answer comes in above it.
+        while dialog.matches[dialog.selected] != Row::Hit(1, 2) {
             dialog.handle_key(key(KeyCode::Down));
         }
-        dialog.await_answers(answer(true));
-        assert!(dialog.apply_answers());
-        assert_eq!(dialog.matches[0], Row::Hit(0, 0));
-        assert_eq!(dialog.matches[dialog.selected], Row::Hit(0, 2));
+        let before = dialog.selected;
+        answer(&mut dialog, 0, "n", 1, 1);
+        assert_eq!(dialog.selected, before + 1);
+        assert_eq!(dialog.matches[dialog.selected], Row::Hit(1, 2));
 
         dialog.handle_key(key(KeyCode::Down));
-        assert_eq!(dialog.matches[dialog.selected], Row::All(0));
+        assert_eq!(dialog.matches[dialog.selected], Row::All(1));
         dialog.handle_key(key(KeyCode::Enter));
         assert_eq!(dialog.matches.len(), 4);
         dialog.selected = 3;
         match dialog.handle_key(key(KeyCode::Enter)) {
             DialogResult::Submit(PaletteAction::OpenPageLink { page: opened, link }) => {
-                assert_eq!((opened, &*link), (page, "n.3"));
+                assert_eq!((opened, &*link), (page("Tasks"), "t.3"));
             }
             _ => panic!("expected OpenPageLink"),
         }
+    }
+
+    #[test]
+    fn results_stand_above_commands_that_lack_a_typed_word() {
+        for (typed, is_named) in [("stg", false), ("live keys", true)] {
+            let mut dialog = searching(&["Notes"]);
+            type_query(&mut dialog, typed);
+            // The first row counts as chosen once the user has gone back to it.
+            dialog.handle_key(key(KeyCode::Down));
+            dialog.handle_key(key(KeyCode::Up));
+            let chosen = dialog.matches[dialog.selected];
+            answer(&mut dialog, 0, "n", 1, 1);
+            assert_eq!(dialog.matches[0] == chosen, is_named, "{typed}");
+            assert_eq!(dialog.matches[dialog.selected], chosen, "{typed}");
+        }
+    }
+
+    #[test]
+    fn typed_words_are_marked_whatever_their_case_and_accents() {
         let marked = marked("Caf\u{e9}, CACHE", "cafe cache", Style::default());
         let marked: Vec<&str> = marked.iter().map(|span| &*span.content).collect();
         assert_eq!(marked, ["Caf\u{e9}", ", ", "CACHE"]);
@@ -985,79 +1075,66 @@ mod tests {
     fn the_notes_stay_in_sight_below_a_full_list() {
         use crate::tui::dialogs::test_render::{draw, text};
 
-        let page = |title: &str| SearchPage {
-            plugin_id: "acme.notes".into(),
-            id: title.into(),
-            title: title.into(),
-        };
-        let mut dialog = make_dialog().searching(vec![page("Notes"), page("Tasks")]);
+        let mut dialog = searching(&["Notes", "Tasks"]);
         type_query(&mut dialog, "note");
-        let results: Vec<_> = (1..=50)
-            .map(|n| serde_json::json!({ "title": format!("Note {n}."), "link": "n", "detail": "x" }))
-            .collect();
-        let found = serde_json::json!({ "total": 60, "direct": true, "results": results });
-        let (sender, answers) = std::sync::mpsc::channel();
-        let found = serde_json::from_value(found).unwrap();
-        sender.send((0, Some(found))).unwrap();
-        sender.send((1, None)).unwrap();
-        dialog.await_answers(answers);
-        dialog.apply_answers();
+        answer(&mut dialog, 0, "n", 50, 60);
+        // Nobody is left to answer for Tasks.
+        assert!(dialog.apply_answers());
         dialog.listed = Some(0);
         dialog.recompute_matches();
-        for (row, shown) in [(0, "Note 1."), (49, "Note 50.")] {
+        for (row, shown) in [(0, "Notes · acme.notes"), (49, "Note 49.")] {
             dialog.selected = row;
             let screen = text(&draw(80, 24, |frame, theme| {
                 dialog.render(frame, frame.area(), theme)
             }));
             assert!(screen.contains(shown), "{screen}");
             assert!(screen.contains("The first 50 of 60"), "{screen}");
-            assert!(screen.contains("Tasks didn't answer."), "{screen}");
+            assert!(screen.contains("No answer from Tasks."), "{screen}");
+        }
+    }
+
+    #[test]
+    fn results_go_when_the_plugins_change_and_the_pages_are_asked_again() {
+        for (titles, revision) in [(&["Notes"][..], 2), (&[][..], 1)] {
+            let mut dialog = searching(&["Notes"]);
+            type_query(&mut dialog, "stg");
+            dialog.take_due_search(Instant::now() + SEARCH_PAUSE);
+            answer(&mut dialog, 0, "n.90", 1, 1);
+            let pages: Vec<_> = titles.iter().map(|title| page(title)).collect();
+            assert!(!dialog.set_search_pages(vec![page("Notes")], 1));
+            assert_eq!(dialog.matches[dialog.selected], Row::Hit(0, 0));
+
+            assert!(dialog.set_search_pages(pages, revision));
+            assert!(matches!(dialog.matches[0], Row::Entry(_)));
+            // Not the command that is on top now.
+            let enter = dialog.handle_key(key(KeyCode::Enter));
+            assert!(matches!(enter, DialogResult::Continue));
+            let asked = dialog.take_due_search(Instant::now() + SEARCH_PAUSE);
+            assert_eq!(asked.is_some(), !titles.is_empty());
         }
     }
 
     #[test]
     fn a_result_of_an_earlier_text_cannot_be_opened() {
-        let page = SearchPage {
-            plugin_id: "acme.notes".into(),
-            id: "notes".into(),
-            title: "Notes".into(),
-        };
-        let mut dialog = make_dialog().searching(vec![page]);
-        let answer = |dialog: &mut CommandPaletteDialog, link: &str| {
-            let results = [serde_json::json!({ "title": "Card", "link": link })];
-            let found = serde_json::json!({ "total": 1, "direct": true, "results": results });
-            let (sender, answers) = std::sync::mpsc::channel();
-            let found = serde_json::from_value(found).unwrap();
-            sender.send((0, Some(found))).unwrap();
-            dialog.await_answers(answers);
-            assert!(dialog.apply_answers());
-        };
-        type_query(&mut dialog, "setting");
-        answer(&mut dialog, "n.1");
-        assert_eq!(dialog.matches[dialog.selected], Row::Hit(0, 0));
+        let mut dialog = searching(&["Notes", "Tasks"]);
+        type_query(&mut dialog, "90");
+        answer(&mut dialog, 1, "t.90", 1, 1);
+        assert_eq!(dialog.matches, [Row::Hit(1, 0)]);
+        // An answer that comes in above a result doesn't take its place under the user's Enter.
+        answer(&mut dialog, 0, "n.90", 1, 1);
+        assert_eq!(dialog.matches, [Row::Hit(0, 0), Row::Hit(1, 0)]);
+        assert_eq!(dialog.selected, 1);
 
-        // What fits now stands above the old result, which stays in sight.
-        type_query(&mut dialog, "s");
-        assert!(matches!(dialog.matches[0], Row::Entry(_)));
-        assert!(dialog.matches.contains(&Row::Hit(0, 0)));
-        // The first row counts as chosen once the user has gone back to it.
-        dialog.handle_key(key(KeyCode::Down));
-        dialog.handle_key(key(KeyCode::Up));
-        let chosen = dialog.matches[dialog.selected];
-        answer(&mut dialog, "n.2");
-        assert_eq!(dialog.matches[0], Row::Hit(0, 0));
-        assert_eq!(dialog.matches[dialog.selected], chosen);
-
-        type_query(&mut dialog, " 901");
-        assert_eq!(dialog.matches, [Row::Hit(0, 0)]);
+        type_query(&mut dialog, "1");
+        assert_eq!(dialog.matches.len(), 2);
         for code in [KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
             let done = dialog.handle_key(key(code));
             assert!(matches!(done, DialogResult::Continue));
         }
-        answer(&mut dialog, "n.901");
+        answer(&mut dialog, 0, "n.901", 1, 1);
         match dialog.handle_key(key(KeyCode::Enter)) {
             DialogResult::Submit(PaletteAction::OpenPageLink { link, .. }) => {
-                assert_eq!(link, "n.901");
+                assert_eq!(link, "n.901.0");
             }
             _ => panic!("expected OpenPageLink"),
         }

@@ -15,18 +15,28 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it("asks each listed page with a search, and tells an answer to an earlier text apart", async () => {
-  const page = (id: string, over: Partial<api.PluginPage> = {}) =>
-    ({ plugin_id: "acme", id, title: id, url: `/pages/${id}`, search: true, ...over }) as api.PluginPage;
-  const pages = [page("notes"), page("wiki"), page("off", { hidden: true }), page("plain", { search: false })];
-  const found: api.PluginSearchResults = { total: 1, direct: false, results: [{ title: "Cache", link: "n.1" }] };
+const page = (id: string, over: Partial<api.PluginPage> = {}) =>
+  ({ plugin_id: "acme", id, title: id, url: `/pages/${id}`, search: true, ...over }) as api.PluginPage;
+const pages = [page("notes"), page("wiki"), page("off", { hidden: true }), page("plain", { search: false })];
+const found: api.PluginSearchResults = { total: 1, results: [{ title: "Cache", link: "n.1" }] };
+const pause = () => act(() => vi.advanceTimersByTimeAsync(200));
+
+/** The search for `query`, which only the notes answer. */
+function search(query: string) {
   const spy = vi
     .spyOn(api, "searchPluginPage")
     .mockImplementation((url) => Promise.resolve(url === "/pages/notes" ? found : null));
-  const { result, rerender } = renderHook(({ query, pages }) => usePluginSearch(query, pages), {
-    initialProps: { query: "c", pages },
-  });
-  const pause = () => act(() => vi.advanceTimersByTimeAsync(200));
+  const { result, rerender } = renderHook(
+    ({ query, pages, revision = "1" }: { query: string; pages: api.PluginPage[]; revision?: string }) =>
+      usePluginSearch(query, pages, revision),
+    { initialProps: { query, pages } },
+  );
+  const answers = () => result.current.answers.map(({ page, found, stale }) => [page.id, found, stale]);
+  return { spy, result, rerender, answers };
+}
+
+it("asks each listed page with a search, and tells an answer to an earlier text apart", async () => {
+  const { spy, result, rerender, answers } = search("c");
   await pause();
   expect(spy).not.toHaveBeenCalled();
 
@@ -38,25 +48,10 @@ it("asks each listed page with a search, and tells an answer to an earlier text 
     ["/pages/wiki", "cache"],
   ]);
   expect(result.current.loading).toBe(false);
-  const answers = () => result.current.answers.map(({ page, found, stale }) => [page.id, found, stale]);
   expect(answers()).toEqual([
     ["notes", found, false],
     ["wiki", null, false],
   ]);
-
-  // A poll replaces the pages; that asks nothing again.
-  rerender({ query: "cache", pages: pages.map((page) => ({ ...page })) });
-  await pause();
-  expect(spy).toHaveBeenCalledTimes(2);
-
-  // An update replaces a page at its address; the old page's answer goes.
-  const updated = pages.map((p) => (p.id === "notes" ? { ...p, revision: "2" } : p));
-  rerender({ query: "cache", pages: updated });
-  expect(answers()).toEqual([["wiki", null, false]]);
-  expect(result.current.loading).toBe(true);
-  await pause();
-  expect(answers()[0]).toEqual(["notes", found, false]);
-  rerender({ query: "cache", pages });
 
   rerender({ query: "zebra", pages });
   expect(answers()).toEqual([["notes", found, true]]);
@@ -64,4 +59,19 @@ it("asks each listed page with a search, and tells an answer to an earlier text 
   rerender({ query: "", pages });
   rerender({ query: "zebra", pages });
   expect(result.current).toEqual({ answers: [], loading: true });
+});
+
+it("drops the results and asks again when the plugins change, but not when a poll repeats the pages", async () => {
+  const { spy, result, rerender, answers } = search("cache");
+  await pause();
+  rerender({ query: "cache", pages: pages.map((page) => ({ ...page })) });
+  await pause();
+  expect(spy).toHaveBeenCalledTimes(2);
+
+  rerender({ query: "cache", pages, revision: "2" });
+  expect(result.current).toEqual({ answers: [], loading: true });
+  await pause();
+  expect(answers()[0]).toEqual(["notes", found, false]);
+  rerender({ query: "cache", pages: [page("wiki")], revision: "2" });
+  expect(answers()).toEqual([["wiki", null, false]]);
 });

@@ -107,15 +107,17 @@ interface Section {
 
 const NO_PLUGINS: PluginSearchGroup[] = [];
 
-/** With results of a plugin, what only has the typed letters scattered goes below them, and a named page above. */
+/** With results of a plugin, what lacks a typed word and only has the letters scattered goes below them. */
 function rankSections(sections: Section[], search: string): Section[] {
   if (!sections.some(({ plugin, items }) => plugin && items.length > 0)) return sections;
-  const typed = search.trim().toLowerCase();
+  const typed = search.trim().toLowerCase().split(/\s+/);
+  const isNamed = (text: string) => typed.every((word) => text.toLowerCase().includes(word));
   const rank = ({ id, items, plugin }: Section) => {
-    if (plugin) return plugin.stale ? 4 : plugin.direct ? 0 : 2;
-    if (id === "Conversations") return 3;
-    if (!items.some((action) => actionText(action).toLowerCase().includes(typed))) return 5;
-    return id === "Settings" ? 3 : 1;
+    if (plugin) return plugin.stale ? 3 : 1;
+    if (id === "Conversations") return 2;
+    if (!items.some((action) => isNamed(actionText(action)))) return 4;
+    // Settings have many keywords, so only a title puts them on top.
+    return id !== "Settings" || items.some((action) => isNamed(action.title)) ? 0 : 2;
   };
   return [...sections].sort((a, b) => rank(a) - rank(b));
 }
@@ -135,7 +137,7 @@ export function CommandPalette({
   const [search, setSearch] = useState("");
   const [activeTab, setActiveTab] = useState<PaletteTab>("All");
   const [selected, setSelected] = useState("");
-  // The user has moved the highlight; until then it is on the top row.
+  // The user has moved the highlight; until then it goes to the top row.
   const [moved, setMoved] = useState(false);
   const [lastTop, setLastTop] = useState<string | null>(null);
   // cmdk also highlights rows by itself; only what it does while handling a key or the pointer is the user's.
@@ -218,11 +220,18 @@ export function CommandPalette({
     ];
   }, [actions, plugins, search]);
 
+  /** A tab names the plugin too when another group could be meant. */
+  const tabTitle = ({ title, plugin }: Pick<Section, "title" | "plugin">) => {
+    const titles = [...GROUPS_BEFORE_PLUGINS, ...GROUPS_AFTER_PLUGINS, "All", ...plugins.map((other) => other.title)];
+    const same = titles.filter((other) => other.toLowerCase() === title.toLowerCase());
+    return plugin && same.length > 1 ? `${title} · ${plugin.pluginId}` : title;
+  };
+
   const ranked = useMemo(() => rankSections(sections, search), [sections, search]);
   // Conversations stays reachable while its content search is in flight.
   const tabs = useMemo(
     () => [
-      { id: "All" as PaletteTab, title: "All" },
+      { id: "All" as PaletteTab, title: "All", plugin: undefined },
       ...sections.filter(({ id, items }) => items.length > 0 || (id === "Conversations" && !!searching)),
     ],
     [sections, searching],
@@ -234,9 +243,12 @@ export function CommandPalette({
   // An old result on top leaves nothing highlighted, so Enter waits for the answer.
   const topSection = visibleSections.find(({ items }) => items.length > 0);
   const top = topSection && !topSection.plugin?.stale ? topSection.items[0]!.id : "";
+  // A result the user may be about to open keeps the highlight when another plugin answers above it.
+  const keepsHit =
+    !!lastTop && visibleSections.some(({ plugin, items }) => plugin && !plugin.stale && items[0]?.id === selected);
   if (top !== lastTop) {
     setLastTop(top);
-    if (!moved) setSelected(top);
+    if (!moved && !keepsHit) setSelected(top);
   }
   const visibleCount = visibleSections.reduce((n, { items, plugin }) => n + (plugin?.total ?? items.length), 0);
   const failed = visibleSections.some((section) => section.plugin?.failed);
@@ -340,7 +352,7 @@ export function CommandPalette({
                     : "text-text-muted hover:text-text-primary hover:bg-surface-700/50"
                 }`}
               >
-                {tab.title}
+                {tabTitle(tab)}
               </button>
             ))}
             <span className="flex-1" />
@@ -366,7 +378,18 @@ export function CommandPalette({
             return (
               <Command.Group
                 key={id}
-                heading={title}
+                heading={
+                  plugin ? (
+                    <span className="flex">
+                      <span className="min-w-[5ch] shrink-[999] truncate">{title}</span>
+                      <span className="overflow-hidden text-ellipsis whitespace-pre font-normal normal-case tracking-normal">
+                        {` · ${plugin.pluginId}`}
+                      </span>
+                    </span>
+                  ) : (
+                    title
+                  )
+                }
                 // MENU_HEADING, applied to cmdk's own heading element.
                 className="mb-1 [&_[cmdk-group-heading]]:px-3 [&_[cmdk-group-heading]]:pt-2 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:text-[11px] md:[&_[cmdk-group-heading]]:text-meta [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[0.06em] [&_[cmdk-group-heading]]:text-text-dim"
               >
@@ -424,7 +447,7 @@ export function CommandPalette({
                 )}
                 {plugin?.failed && (
                   <Command.Item value={`${id}:failed`} disabled className={`${ITEM} items-center text-text-muted`}>
-                    {title} didn’t answer.
+                    No answer from {title}. Change the text to ask again.
                   </Command.Item>
                 )}
               </Command.Group>

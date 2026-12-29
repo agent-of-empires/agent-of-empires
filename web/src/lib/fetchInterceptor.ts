@@ -61,6 +61,9 @@ const SELF_REPORTED = new Set([
   "/api/speech/suggestions",
 ]);
 
+/** The palette says itself that a plugin's page gave no answer. The address also holds what was typed. */
+const PAGE_SEARCH = /^\/api\/plugins\/[^/]+\/pages\/[^/]+\/search$/;
+
 /** Actions whose every caller says itself what failed, so the general message would be a second one. A restart
  *  that stops the Daemon fails its own request, and the banner shows a refusal. */
 const SELF_REPORTED_ACTIONS =
@@ -84,8 +87,10 @@ export function installFetchErrorToasts(): void {
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     const login = signIns;
-    const toastFailures =
-      isApi && !(method === "GET" ? SELF_REPORTED.has(path.split("?")[0]!) : SELF_REPORTED_ACTIONS.test(path));
+    const route = path.split("?")[0]!;
+    const isSelfReported =
+      method === "GET" ? SELF_REPORTED.has(route) || PAGE_SEARCH.test(route) : SELF_REPORTED_ACTIONS.test(path);
+    const toastFailures = isApi && !isSelfReported;
 
     // `init.headers` replaces a Request's own headers, as in fetch.
     const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);

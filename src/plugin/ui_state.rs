@@ -312,6 +312,9 @@ pub struct UiSnapshot {
     /// Set by the daemon response.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<PageSummary>,
+    /// Set by the daemon response.
+    #[serde(default)]
+    pub registry_revision: u64,
 }
 
 /// What the TUI reads of a dashboard page.
@@ -674,6 +677,7 @@ impl UiStore {
             revisions,
             terminal_pages: Vec::new(),
             pages: Vec::new(),
+            registry_revision: 0,
         }
     }
 
@@ -910,6 +914,7 @@ mod tests {
             revisions: BTreeMap::new(),
             terminal_pages: Vec::new(),
             pages: Vec::new(),
+            registry_revision: 0,
         };
         assert_eq!(
             snap.links_for("acme.gh", UiSlot::DetailBadge, "pr", "s1"),
@@ -926,6 +931,7 @@ mod tests {
             revisions: BTreeMap::new(),
             terminal_pages: Vec::new(),
             pages: Vec::new(),
+            registry_revision: 0,
         };
         assert_eq!(
             snap.links_for("acme.gh", UiSlot::DetailBadge, "pr", "s1"),
@@ -944,6 +950,7 @@ mod tests {
             revisions: BTreeMap::new(),
             terminal_pages: Vec::new(),
             pages: Vec::new(),
+            registry_revision: 0,
         };
         assert!(snap
             .links_for("acme.gh", UiSlot::DetailBadge, "pr", "s1")

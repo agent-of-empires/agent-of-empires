@@ -8,10 +8,9 @@ export type CommandActionGroup = "Actions" | "Sessions" | "Conversations" | "Pag
 export interface PluginSearchGroup {
   id: PluginGroupId;
   title: string;
+  pluginId: string;
   /** How many the plugin has, which can be more than `actions`. */
   total: number;
-  /** The first result is what was typed, so the group comes first. */
-  direct: boolean;
   failed: boolean;
   /** The results are for an earlier text: shown so that the list keeps its place, but not to be chosen. */
   stale: boolean;

@@ -1317,6 +1317,12 @@ The program runs on the host as the user, without a sandbox, in its own tmux ses
 
 The terminal app lists such a page in a row of its own above the sessions, marked ⊞, with the page's `title` and, as in the dashboard, the `aoe.count` it pushed. `visible_when` hides the row too. Enter or a click opens the view in the preview and sends it the keys, Tab attaches to it full-screen, and the row's menu also opens the page in the browser or restarts the program. Selecting the row starts nothing. A plugin that needs approval keeps a dim row, and the row says "stopped" once the program ended or the worker used up its restarts.
 
+#### Links to a terminal view
+
+When the user opens a [search result](#search-in-the-command-palette) in the terminal view of a page with `deep_link = true`, the host opens the view and then sends the worker the request `plugin.page.terminal_link` (from `api_version` 75 on) with `{ "page_id", "link" }`. An open that fails sends nothing. Answer `{}` within 2 seconds; the start of a worker counts too. Without an answer, or with an error, the view stays open and the user is asked to choose the result again. Later versions can read fields of the answer and add params, so ignore params you don't know.
+
+The program does not get the link itself. It asks the worker for it, for example with a [provider call](#provider-calls-api_version--30) of the plugin's own, through `aoe plugin call`. Let it ask when it starts and again while it runs: it can start before the link is there, and does not start again for the next one. In the worker, keep the newest link until a program has it, and at most for a minute, so that a later open without a link doesn't show it.
+
 ### Pages
 
 ```toml
@@ -1559,9 +1565,11 @@ deep_link = true
 search = "notes.find"
 ```
 
-From two characters on, and 200 ms after the last key, the host calls `provider.notes.find` with `{ "page_id", "query", "limit" }`. `query` is trimmed and 2 to 200 characters long, `limit` is 1 to 50. The host waits at most 2 seconds and reads at most 64 KiB, or less where the call declares less. A second question can come before the first is answered. A question must change nothing, and neither side should log its text. Nothing is asked while `visible_when` hides the page, in CityHall mode, or with `--read-only`, which runs no plugin workers.
+From two characters on, and 200 ms after the last key, the host calls `provider.notes.find` with `{ "page_id", "query", "limit" }`. `query` is trimmed and 2 to 200 characters long, `limit` is 1 to 50. Ignore params you don't know: later versions can add some. The host waits at most 2 seconds and reads at most 128 KiB, or less where the call declares less; it drops a longer answer as a whole. A question must change nothing, and neither side should log its text. Nothing is asked while `visible_when` hides the page, in a dashboard window that shows one session only, in CityHall mode, or with `--read-only`, which runs no plugin workers.
 
-The worker answers `{ "results", "total"?, "direct"? }`, best result first:
+A second question can come before the first is answered. When the user types on, the host drops the answer to the older text and doesn't tell the worker. A question can also come from another window, so a newer one alone doesn't make the older one useless.
+
+The worker answers `{ "results", "total"? }`, best result first:
 
 | Field of a result | Rule |
 | --- | --- |
@@ -1572,9 +1580,11 @@ The worker answers `{ "results", "total"?, "direct"? }`, best result first:
 | `status` | `{ "text", "tone"?, "icon"? }`: 24 characters, one of `neutral`, `info`, `success`, `warn`, `danger`, and a lucide icon name. Without a known icon the tone gets a sign of its own. |
 | `at` | An RFC 3339 time. The palette shows the age after the status. |
 
-`total` is how many there are in all. The palette shows the first three results and, on request, the others of the same answer, so never more than `limit`; it doesn't ask for more, but says how many there are. `direct: true` says that the first result is what was typed, such as its number, and puts the page's group first; it doesn't count when the host leaves that result out. All text is plain. The host cuts what is too long, leaves out a result without a title or a valid link, and marks the typed words itself, whatever their case and accents.
+An empty `results` list means that nothing fits. Without a list, or with an error, a late answer or one that is too long, the user sees that the page gave no answer. The host ignores fields it doesn't know. All text is plain. The host cuts what is too long, leaves out a result without a title or a valid link, and marks the typed words itself, whatever their case and accents.
 
-Choosing a result opens the page with its `link`. In the terminal app, a page with a [terminal view](#terminal-view) opens there: the host first sends the worker the notification `plugin.page.open` with `{ "page_id", "link" }`, then opens the view. The view can run already, or ask its worker before the worker has read the notification, so keep the link in the worker for about a minute and let the view ask for it regularly. A page without a terminal view opens in the browser.
+`total` is how many there are in all. The palette shows the first three results and, on request, the others of the same answer, so never more than `limit`; it doesn't ask for more, but says how many there are. The heading of the results has the page's title and the plugin's id. Commands and sessions that fit well stand above them and looser matches below; several plugins stand in the order of their ids. Don't rely on the order, it can change.
+
+Choosing a result opens the page with its `link`. In the terminal app, a page with a [terminal view](#terminal-view) opens there and [gets the link from its worker](#links-to-a-terminal-view). A page without a terminal view opens in the browser.
 
 ### Phone notifications
 
