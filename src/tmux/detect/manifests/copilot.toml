@@ -29,11 +29,21 @@ region = "whole_recent"
 visible = true
 line_regex = ['(?i)^[\s\x{2502}]*(?:[\x{276F}\x{203A}>]\s*)?\d\.\s+(?:yes, and approve\b.*\bfor the rest of the running session|no, and tell copilot what to do differently)']
 
+# A question's footer. A narrow pane wraps it, which can split `enter accept` or
+# push it above the last three lines.
+[[rules]]
+id = "question_footer"
+state = "waiting"
+priority = 950
+region = "bottom_non_empty_lines(3)"
+visible = true
+regex = ['(?i)\b(?:enter\s+accept|ctrl\+d\s+decline)\b']
+
 # The parked footer (`/ commands · ? help · tab next tab`), or the input prompt
 # itself.
 [[rules]]
 id = "ready_footer"
-state = "waiting"
+state = "idle"
 priority = 940
 region = "whole_recent"
 visible = true
@@ -42,6 +52,7 @@ contains = ["/ commands", "? help", "tab next tab"]
 [[rules]]
 extends = "input_prompt"
 id = "input_prompt"
+state = "idle"
 priority = 940
 any = [
   { line_regex = ['(?i)^\s*copilot>\s*$'] },
@@ -69,5 +80,16 @@ contains_any = [
   "working",
   "esc to interrupt",
   "ctrl+c to interrupt",
+  "ctrl+c interrupt",
   "esc cancel",
 ]
+
+# The empty input box, for a pane too narrow to show the ready footer. It stays up
+# during a turn, so it ranks below the running rules.
+[[rules]]
+id = "empty_prompt_box"
+state = "idle"
+priority = 910
+region = "bottom_non_empty_lines(3)"
+visible = true
+line_regex = ['^\x{276F}\s*$']

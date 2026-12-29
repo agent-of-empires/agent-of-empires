@@ -1252,6 +1252,7 @@ run this command? (y/n)
                 "working ⠋",
                 "loading ⠹",
                 "┃\n◎ Working esc cancel    MAI-Code-1-Flash",
+                "\u{276f}\n────────\n ◉ Running bash · 19s · 22.3 KiB ctrl+c interrupt",
             ],
         );
         assert_all(
@@ -1264,6 +1265,17 @@ run this command? (y/n)
                     2. Yes, and approve `ls` for the rest of the running session\n  \
                     3. No, and tell Copilot what to do differently (Esc)",
                 "pick an option\nenter to select",
+                "\u{276f} red\n  green\n \
+                    ↑/↓ select · enter accept · ctrl+d decline · esc cancel\n────────",
+                " ↑/↓ select · space toggle · enter\n \
+                    accept · tab next · shift+tab prev ·\n \
+                    ctrl+d decline · esc cancel\n────────",
+            ],
+        );
+        assert_all(
+            detect_copilot_status,
+            Status::Idle,
+            &[
                 "done\n>",
                 "done\ncopilot>",
                 "answer text\n┃\n/ commands · ? help · tab next tab",
@@ -1280,12 +1292,6 @@ run this command? (y/n)
                            It covers setup and usage.\n\
                            More detail follows here.\n\
                            >",
-            ],
-        );
-        assert_all(
-            detect_copilot_status,
-            Status::Idle,
-            &[
                 "file saved",
                 "random output text",
                 "need more? help is available; use tab next tab to switch",
