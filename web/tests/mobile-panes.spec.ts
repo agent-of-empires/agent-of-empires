@@ -104,6 +104,22 @@ test.describe("Mobile session view tabs (#1452)", () => {
     await expect(drawer).toBeHidden();
   });
 
+  test("the header's ⋯ lists the Session's plugin links, and one opens inside the dashboard", async ({ page }) => {
+    const link = {
+      plugin_id: "acme.board",
+      plugin_name: "Board",
+      slot: "row-badge",
+      id: "page",
+      session_id: "pinch-test",
+      payload: { items: [{ text: "", tooltip: "project page", href: "/plugins/acme.board/projects" }] },
+    };
+    await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: [link], notifications: [] } }));
+    await openLiveTerminal(page, { mobile: true, settings: null });
+    await page.locator("header").getByRole("button", { name: "More options" }).click();
+    await page.getByRole("menuitem", { name: "Open project page in Board" }).click();
+    await expect(page).toHaveURL(/\/plugins\/acme\.board\/projects$/);
+  });
+
   test("adjusting selected chat text neither raises More nor opens the drawer", async ({ page }) => {
     await openLiveTerminal(page, { mobile: true, settings: null });
     const content = liveContent(page).first();
