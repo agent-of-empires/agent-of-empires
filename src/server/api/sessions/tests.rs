@@ -5200,6 +5200,9 @@ async fn fork_into_profile(
     });
     let (status, _, body) = post_create_raw(state, request).await;
     assert_eq!(status, want, "{profile}: {body}");
+    if want != StatusCode::CREATED {
+        assert_eq!(body["error"], "fork_unsupported", "{profile}: {body}");
+    }
     let rows = state.instances.read().await;
     rows.iter().find(|row| body["id"] == *row.id).cloned()
 }
@@ -5292,8 +5295,7 @@ async fn create_judges_a_cross_profile_fork_by_the_checkout_it_plans() {
     let [repo, admin, unmapped] = ["repo", "admin", "unmapped"].map(|name| temp.path().join(name));
     let git = |args: &[&str]| crate::git::test_support::run_git(temp.path(), args);
     git(&["init", "-q", "--separate-git-dir", "admin", "repo"]);
-    let author = ["-C", "repo", "-c", "user.name=t", "-c", "user.email=t@t"];
-    git(&[&author[..], &["commit", "-q", "--allow-empty", "-m", "c"]].concat());
+    git(&["-C", "repo", "commit", "-q", "--allow-empty", "-m", "c"]);
     git(&["-C", "repo", "worktree", "add", "-q", "../linked"]);
     let mut in_workspace = parent.clone();
     in_workspace.workspace_info = Some(crate::acp::mcp_rewrite::test_support::workspace_info(
@@ -5339,8 +5341,7 @@ async fn create_resolves_a_forks_relative_folder_from_the_checkout_it_plans() {
     let repo = temp.path().join("repo");
     let git = |args: &[&str]| crate::git::test_support::run_git(temp.path(), args);
     git(&["init", "-q", "repo"]);
-    let author = ["-C", "repo", "-c", "user.name=t", "-c", "user.email=t@t"];
-    git(&[&author[..], &["commit", "-q", "--allow-empty", "-m", "c"]].concat());
+    git(&["-C", "repo", "commit", "-q", "--allow-empty", "-m", "c"]);
     let recorded = temp.path().join("repo-worktrees/shared");
     save_claude_folder_profile("work", recorded.to_str().unwrap(), serde_json::json!({}));
     save_claude_folder_profile("beside", "../shared", serde_json::json!({}));
