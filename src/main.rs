@@ -402,7 +402,10 @@ async fn run(
                 ThemeCommands::Dir => cli::theme::run_dir(),
             });
         }
-        Some(Commands::Settings { command }) => return exit_zero(cli::settings::run(command)),
+        Some(Commands::Settings { command }) => {
+            let profile = cli.profile.as_deref().unwrap_or_default();
+            return exit_zero(cli::settings::run(profile, command));
+        }
         Some(Commands::Mcp { command }) => {
             let profile = cli.profile.clone().unwrap_or_default();
             let explicit = read_source.explicit_profile.is_some();
