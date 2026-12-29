@@ -1652,12 +1652,28 @@ mod tests {
         let _diag = crate::test_diag::on_panic("a purge that meets a waiting resume", || {
             format!("events: {:?}", state.acp_event_store.replay_from(id, 0))
         });
-        let _guard = state.instance_lock(id).await.lock_owned().await;
+        let lock = state.instance_lock(id).await;
+        let held = lock.clone().lock_owned().await;
+        let unwaited = Arc::strong_count(&lock);
         let tick = tokio::spawn({
             let state = Arc::clone(&state);
             async move { Tick::default().run(&state).await }
         });
         let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&lock) == unwaited {
+            assert!(Instant::now() < deadline, "the resume never asked");
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            state.acp_supervisor.worker_state(id).await,
+            AcpWorkerState::Absent,
+            "admitted while another holds the session"
+        );
+        // Queued behind the admission, so the guard is ours before the resume prepares.
+        let mut next = std::pin::pin!(lock.clone().lock_owned());
+        assert!(futures_util::FutureExt::now_or_never(next.as_mut()).is_none());
+        drop(held);
+        let _guard = next.await;
         while state.acp_supervisor.worker_state(id).await != AcpWorkerState::Resuming {
             assert!(Instant::now() < deadline, "the resume was never admitted");
             tokio::task::yield_now().await;

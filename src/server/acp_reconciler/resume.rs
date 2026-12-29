@@ -136,11 +136,15 @@ pub(super) async fn requeue_interrupted_monitor(state: &AppState, session_id: &s
     tracing::debug!(target: "acp.supervisor", session = %session_id, "queued monitor re-arm reminder");
 }
 
+/// A container terminal holds `session` while it advances the launch generation, which
+/// would abandon a launch admitted on the old one.
 async fn admit(
     state: &AppState,
     id: &str,
     kind: ResumeKind,
+    session: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<Option<crate::acp::supervisor::ResumeReservation>, SupervisorError> {
+    let _session = session;
     match state
         .acp_supervisor
         .begin_resume(
@@ -179,6 +183,8 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
     let id = target.id.clone();
     let in_flight_turn = target.in_flight_turn;
 
+    // Taken before the record is read, which its holder may change.
+    let session = state.instance_lock(&id).await.lock_owned().await;
     // Take the lease before any preparation so a stop landing from here on is honored.
     let record = worker_registry::load(&id).unwrap_or_else(|error| {
         tracing::warn!(target: "acp.supervisor", session = %id, %error, "resume: worker record unreadable, treating as absent");
@@ -207,7 +213,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
         AdoptDecision::Attach | AdoptDecision::AdoptStaleForDrain => ResumeKind::Attach,
         _ => target.spawn_kind(),
     };
-    let mut reservation = match admit(&state, &id, kind).await {
+    let mut reservation = match admit(&state, &id, kind, session).await {
         Ok(Some(reservation)) => reservation,
         Ok(None) => return ResumeOutcome::SpawnFinished,
         Err(error @ SupervisorError::CapacityFull { .. }) => {
@@ -305,7 +311,8 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                     }
                 }
                 // The failed attach released its lease; the spawn needs one that counts toward capacity.
-                reservation = match admit(&state, &id, target.spawn_kind()).await {
+                let session = state.instance_lock(&id).await.lock_owned().await;
+                reservation = match admit(&state, &id, target.spawn_kind(), session).await {
                     Ok(Some(reservation)) => reservation,
                     Ok(None) => return ResumeOutcome::SpawnFinished,
                     Err(error @ SupervisorError::CapacityFull { .. }) => {
@@ -724,8 +731,8 @@ pub(crate) enum ResumeTrigger {
 /// Reserves a resume slot for `id`, then spawns the worker in a detached task
 /// that survives the originating request (#1748).
 ///
-/// Nothing may hold `instance_lock` while awaiting worker readiness: the
-/// detached spawn takes it in `build_spawn_request` (#3172, #3621).
+/// Callers must not hold `instance_lock`: the admission takes it, and so does the
+/// detached spawn in `build_spawn_request` (#3172, #3621).
 pub(crate) async fn trigger_resume_background(
     service: &Arc<SessionService>,
     id: &str,
@@ -766,6 +773,8 @@ pub(crate) async fn trigger_resume_observing(
     .flatten() else {
         return Err(SupervisorError::EventStoreUnavailable(id.to_string()));
     };
+    // As in `admit`.
+    let admission = service.instance_lock(id).await.lock_owned().await;
     let has_stored_id = service
         .instances
         .read()
@@ -788,6 +797,7 @@ pub(crate) async fn trigger_resume_observing(
     let Some(target) = resume_target_for_session(service, id).await else {
         return Ok(ResumeTrigger::NotFound);
     };
+    drop(admission);
     let service = Arc::clone(service);
     crate::task_util::spawn_supervised(
         "acp.prompt_wake_resume",

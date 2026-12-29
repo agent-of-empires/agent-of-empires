@@ -3438,6 +3438,75 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
+    async fn a_wake_during_a_container_terminal_bring_up_keeps_its_launch() {
+        use crate::server::acp_reconciler::{trigger_resume_background, ResumeTrigger};
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let instance = construction_instance(&project);
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let rows = vec![instance.clone()];
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_test_app_state_with_launcher(
+            rows,
+            crate::server::test_support::succeeding_launcher(),
+        );
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        // Held by the web terminal while it opens.
+        let lock = state.instance_lock(&instance.id).await;
+        let held = lock.clone().lock_owned().await;
+        let unwaited = Arc::strong_count(&lock);
+        let handle = tokio::runtime::Handle::current();
+        let (mut terminal, app) = (instance.clone(), state.clone());
+        let wake = tokio::task::spawn_blocking(move || {
+            let native =
+                NativeSessionStore::open(app.clone(), &terminal.source_profile, None).unwrap();
+            let mut wake = None;
+            let admit = |row: &Instance, _| {
+                let (service, id) = (app.session_service.clone(), row.id.clone());
+                let task = handle.spawn(async move {
+                    trigger_resume_background(
+                        &service,
+                        &id,
+                        crate::process::worker_registry::ResumeAuthority::Explicit,
+                        crate::server::sandbox_login::LaunchOrigin::Interactive,
+                    )
+                    .await
+                });
+                // Until it is admitted, or waits for the terminal.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !task.is_finished() && Arc::strong_count(&lock) == unwaited {
+                    assert!(std::time::Instant::now() < deadline, "the wake stalled");
+                    std::thread::yield_now();
+                }
+                wake = Some(task);
+                Ok(())
+            };
+            let hook = Instance::mint_before_start_env;
+            terminal
+                .start_container_terminal_with_hook_in(0, None, &native, false, admit, hook)
+                .unwrap();
+            terminal.kill_container_terminal().unwrap();
+            wake.unwrap()
+        })
+        .await
+        .unwrap();
+        drop(held);
+        assert!(matches!(wake.await.unwrap(), Ok(ResumeTrigger::Started)));
+        let ready = state.acp_supervisor.wait_until_ready(&instance.id).await;
+        ready.expect("the wake's worker comes up");
+        state.acp_supervisor.detach_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     async fn a_reservation_free_terminal_refuses_what_changed_under_it() {
         // The container exits after the first probe, or exits or vanishes after the attachment's
         // own with another one set aside; a Stop settles or the container exits during the hook.
