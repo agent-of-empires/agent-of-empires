@@ -273,12 +273,21 @@ fn cli_session_attach_refuses_an_ambiguous_linked_caller_pane() {
 
 #[test]
 #[parallel]
-fn cli_session_attach_switches_its_client_to_an_archived_running_pane() {
+fn cli_session_attach_switches_its_client_to_an_archived_shell_pane() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("cli_attach_nested_archived");
     h.stop_daemon_on_drop();
+    let tool = h.install_path_command("fake-agent").join("fake-agent");
+    write_executable(&tool, "#!/bin/sh\nexec sleep 600\n");
     let title = "Attach archived";
-    let id = stopped_session(&h, title);
+    let id = h.add_session(&[
+        h.project_path().to_str().unwrap(),
+        "-t",
+        title,
+        "--tool",
+        "fake-agent",
+        "--terminal-view",
+    ]);
     h.run_cli_ok(&["session", "start", &id]);
     h.run_cli_ok(&["session", "archive", &id, "--no-kill"]);
     let archived_at = session_by_title(&h.read_sessions(), title)["archived_at"].clone();
@@ -286,6 +295,17 @@ fn cli_session_attach_switches_its_client_to_an_archived_running_pane() {
     let name = agent_of_empires::tmux::Session::generate_name(&id, title);
     let target = format!("={name}");
     let window = format!("{target}:");
+    let pane = tmux(&h, &["display-message", "-pt", &window, "#{pane_id}"]);
+    tmux(&h, &["respawn-pane", "-k", "-t", &pane, "exec /bin/sh -i"]);
+    wait_until(TIMEOUT, POLL, || {
+        let foreground = tmux(
+            &h,
+            &["display-message", "-pt", &pane, "#{pane_current_command}"],
+        );
+        matches!(foreground.as_str(), "sh" | "dash" | "bash")
+            .then_some(())
+            .ok_or_else(|| format!("waiting for the shell, saw {foreground}"))
+    });
     let admitted = tmux(
         &h,
         &["display-message", "-pt", &window, "#{pane_id}|#{pane_pid}"],

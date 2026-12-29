@@ -512,20 +512,17 @@ fn observe_terminal_attach_target(
         );
     }
 
-    let (pane, foreground_command) = agent_pane_in(&row, None, false, |name, pane, _| {
-        let receipt = crate::tmux::Session::from_name(name).observe_input_pane(&pane.pane_id)?;
-        anyhow::ensure!(
-            receipt.identity.session_id == pane.session_id
-                && receipt.identity.pane_pid == pane.pane_pid,
-            crate::tmux::InputTargetChanged
-        );
-        let foreground_command = pane
-            .pane_current_command
-            .clone()
-            .ok_or(crate::tmux::InputTargetChanged)?;
-        anyhow::Ok((receipt, foreground_command))
-    })?
-    .ok_or(crate::session::PaneNotRunning)??;
+    let (name, observed) = observe_agent_pane(&row, None)?.ok_or(crate::session::PaneNotRunning)?;
+    anyhow::ensure!(row.pane_is_live(&observed)?, crate::session::PaneNotRunning);
+    let pane = crate::tmux::Session::from_name(&name).observe_input_pane(&observed.pane_id)?;
+    anyhow::ensure!(
+        pane.identity.session_id == observed.session_id
+            && pane.identity.pane_pid == observed.pane_pid,
+        crate::tmux::InputTargetChanged
+    );
+    let foreground_command = observed
+        .pane_current_command
+        .ok_or(crate::tmux::InputTargetChanged)?;
     anyhow::ensure!(
         state.runtime.tmux_socket() == Some(pane.server.socket.as_str()),
         crate::tmux::InputTargetChanged
@@ -584,6 +581,26 @@ fn agent_pane_in<T>(
     trust_hook_status: bool,
     ready: impl FnOnce(&str, &crate::tmux::PaneMetadata, bool) -> T,
 ) -> anyhow::Result<Option<T>> {
+    let Some((name, pane)) = observe_agent_pane(instance, expected)? else {
+        return Ok(None);
+    };
+    if !instance.pane_is_ready(&pane, trust_hook_status)? {
+        return Ok(None);
+    }
+    let agent_process_confirmed = !instance.expects_shell()
+        && pane.pane_current_command.as_deref().is_some_and(|command| {
+            !crate::tmux::utils::is_pane_running_shell_command(
+                command,
+                pane.pane_start_command_is_protected,
+            )
+        });
+    Ok(Some(ready(&name, &pane, agent_process_confirmed)))
+}
+
+fn observe_agent_pane(
+    instance: &Instance,
+    expected: Option<&crate::daemon::LegacyToolObservation>,
+) -> anyhow::Result<Option<(String, crate::tmux::PaneMetadata)>> {
     anyhow::ensure!(
         instance.terminal_handoff.is_none(),
         crate::session::LaunchIndeterminateCause::OwnershipUnproven
@@ -608,18 +625,10 @@ fn agent_pane_in<T>(
                 || pane.pane_id != target.identity.pane_id
                 || pane.pane_pid != target.identity.pane_pid
         })
-        || !instance.pane_is_ready(&pane, trust_hook_status)?
     {
         return Ok(None);
     }
-    let agent_process_confirmed = !instance.expects_shell()
-        && pane.pane_current_command.as_deref().is_some_and(|command| {
-            !crate::tmux::utils::is_pane_running_shell_command(
-                command,
-                pane.pane_start_command_is_protected,
-            )
-        });
-    Ok(Some(ready(&name, &pane, agent_process_confirmed)))
+    Ok(Some((name, pane)))
 }
 
 #[derive(Debug, thiserror::Error)]
