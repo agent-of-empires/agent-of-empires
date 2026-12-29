@@ -85,15 +85,16 @@ contains_any = [
   "esc cancel",
 ]
 
-# A longer tool run (`◉ Running bash · 19s · 22.3 KiB ctrl+c interrupt`). The symbol
-# in front keeps a draft from matching. An open sidebar puts its border before it.
+# A longer tool run (`◉ Running bash · 19s · 22.3 KiB ctrl+c interrupt`). The label
+# varies, but the symbol in front is always one of these four, which keeps a draft or a
+# list item from matching. An open sidebar puts its border before it.
 [[rules]]
 id = "footer_tool_run"
 state = "running"
 priority = 920
 region = "bottom_non_empty_lines(3)"
 visible = true
-line_regex = ['(?i)(?:^|\x{2502})\s*[^\w\s\x{2502}\x{276F}]\s.*ctrl\+c interrupt']
+line_regex = ['(?i)(?:^|\x{2502})\s*[\x{25CB}\x{25CE}\x{25C9}\x{25CF}]\s.*ctrl\+c interrupt']
 
 # The empty input box, for a pane too narrow to show the ready footer. It stays up
 # during a turn, so it ranks below the running rules.
