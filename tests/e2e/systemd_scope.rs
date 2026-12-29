@@ -41,9 +41,9 @@ fn configure_scopes(h: &mut TuiTestHarness, enabled: bool) -> String {
     template.replace("{profile}", PROFILE)
 }
 
-/// `degraded` still runs scopes; only an unreachable manager skips.
-fn user_manager_reachable() -> bool {
-    Command::new("systemctl")
+/// `degraded` still runs scopes.
+fn require_user_manager() -> bool {
+    let reachable = Command::new("systemctl")
         .args(["--user", "is-system-running"])
         .output()
         .is_ok_and(|o| {
@@ -51,7 +51,17 @@ fn user_manager_reachable() -> bool {
                 String::from_utf8_lossy(&o.stdout).trim(),
                 "running" | "degraded"
             )
-        })
+        });
+    if !reachable {
+        let reason = "systemd user manager not reachable";
+        assert_ne!(
+            std::env::var("AOE_REQUIRE_SCOPED_TESTS").as_deref(),
+            Ok("1"),
+            "{reason} (AOE_REQUIRE_SCOPED_TESTS=1 forbids skipping)"
+        );
+        agent_of_empires::test_require::skip_or_fail(reason);
+    }
+    reachable
 }
 
 /// Loaded units matching `glob`, in any state.
@@ -196,8 +206,7 @@ fn systemd_unit_in_list(h: &TuiTestHarness, id: &str) -> Value {
 #[parallel]
 fn tmux_session_runs_in_its_own_scope_until_removed() {
     require_tmux!();
-    if !user_manager_reachable() {
-        eprintln!("Skipping test: systemd user manager not reachable");
+    if !require_user_manager() {
         return;
     }
     let mut h = TuiTestHarness::new("systemd_scope");
@@ -335,8 +344,7 @@ fn wait_for_release(glob: &str, escapee: u32) {
 #[parallel]
 fn rm_releases_an_existing_scope_after_scopes_are_disabled() {
     require_tmux!();
-    if !user_manager_reachable() {
-        eprintln!("Skipping test: systemd user manager not reachable");
+    if !require_user_manager() {
         return;
     }
     let mut h = TuiTestHarness::new("systemd_scope_disabled_later");
