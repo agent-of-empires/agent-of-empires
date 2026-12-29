@@ -17,6 +17,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::time::Instant as RequestInstant;
 
 use crate::plugin::host_api::{dispatch, HostApiState, PluginRpcContext, CAP_SESSION_READ};
 use crate::plugin::launch::{resolve_launch, OsLaunchResolver};
@@ -65,6 +66,11 @@ impl Drop for LaneProbe {
 }
 /// Worker requests served at once per worker; the rest queue without pausing reads.
 const MAX_INFLIGHT_WORKER_RPCS: usize = 32;
+
+enum RequestAdmission {
+    WaitUntil(RequestInstant),
+    ActiveNow,
+}
 type WorkerCall<'a> = Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
 const RESPAWN_WINDOW: Duration = Duration::from_secs(60);
 /// Tests reap `sleep` workers that ignore SIGTERM, so they don't wait out the grace.
@@ -473,10 +479,47 @@ impl PluginHost {
         start_wait: Duration,
         timeout: Duration,
     ) -> Result<Value, WorkerRequestError> {
+        let now = RequestInstant::now();
+        self.request_worker_until(
+            ticket,
+            worker,
+            method,
+            params,
+            RequestAdmission::WaitUntil(now + start_wait.min(timeout)),
+            now + timeout,
+        )
+        .await
+    }
+
+    /// Call an already reachable worker, fencing enqueue against registry publication.
+    pub async fn request_active_worker(
+        &self,
+        worker: WorkerRef<'_>,
+        method: &str,
+        params: Value,
+        deadline: RequestInstant,
+    ) -> Result<Value, WorkerRequestError> {
+        let ticket = CallTicket::new(self.pending.next_id());
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => Err(WorkerRequestError::Timeout),
+            result = self.request_worker_until(
+                &ticket, worker, method, params, RequestAdmission::ActiveNow, deadline,
+            ) => result,
+        }
+    }
+
+    async fn request_worker_until(
+        &self,
+        ticket: &CallTicket,
+        worker: WorkerRef<'_>,
+        method: &str,
+        params: Value,
+        admission: RequestAdmission,
+        deadline: RequestInstant,
+    ) -> Result<Value, WorkerRequestError> {
         let id = ticket.id();
         let plugin_id = worker.plugin_id;
-        let deadline = Instant::now() + timeout;
-        let start_deadline = Instant::now() + start_wait.min(timeout);
         let (generation, inbound, permits) = loop {
             let found = {
                 let table = self.state.lock().await;
@@ -491,12 +534,19 @@ impl PluginHost {
                     })
                 })
             };
-            let remaining = start_deadline.saturating_duration_since(Instant::now());
             match found {
                 Some((false, ..)) => return Err(WorkerRequestError::Superseded),
                 Some((true, generation, inbound, permits)) => break (generation, inbound, permits),
-                None if remaining.is_zero() => return Err(WorkerRequestError::NoWorker),
-                None => tokio::time::sleep(remaining.min(Duration::from_millis(50))).await,
+                None => {
+                    let RequestAdmission::WaitUntil(start_deadline) = admission else {
+                        return Err(WorkerRequestError::NoWorker);
+                    };
+                    let remaining = start_deadline.saturating_duration_since(RequestInstant::now());
+                    if remaining.is_zero() {
+                        return Err(WorkerRequestError::NoWorker);
+                    }
+                    tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
+                }
             }
         };
         let permit = permits
@@ -516,9 +566,30 @@ impl PluginHost {
             id: id.to_string(),
             line,
             permit,
+            deadline,
         };
         let queued = {
             let table = self.state.lock().await;
+            let _registry = if matches!(admission, RequestAdmission::ActiveNow) {
+                let registry = super::REGISTRY
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner());
+                if !registry
+                    .as_ref()
+                    .and_then(|registry| registry.get(plugin_id))
+                    .is_some_and(|plugin| {
+                        plugin.active() && plugin.manifest_hash == worker.manifest_hash
+                    })
+                {
+                    return Err(WorkerRequestError::Superseded);
+                }
+                Some(registry)
+            } else {
+                None
+            };
+            if RequestInstant::now() >= deadline {
+                return Err(WorkerRequestError::Timeout);
+            }
             table.running.get(plugin_id).is_some_and(|w| {
                 w.inbound.as_ref().is_some_and(|tx| {
                     tx.same_channel(&inbound)
@@ -532,7 +603,7 @@ impl PluginHost {
             return Err(WorkerRequestError::WorkerGone);
         }
         ticket.set_queued_to(inbound);
-        match tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(e))) => Err(e),
             Ok(Err(_)) => Err(WorkerRequestError::WorkerGone),
@@ -1341,9 +1412,9 @@ async fn write_stdin(
             biased;
             Some(input) = inbound_rx.recv() => match input {
                 WorkerInput::Reliable(line) => line,
-                WorkerInput::Request { id, line, permit } => {
+                WorkerInput::Request { id, line, permit, deadline } => {
                     drop(permit);
-                    if !pending.is_registered(&id) {
+                    if RequestInstant::now() >= deadline || !pending.is_registered(&id) {
                         continue;
                     }
                     line

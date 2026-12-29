@@ -35,6 +35,7 @@ pub enum WorkerInput {
         id: String,
         line: String,
         permit: tokio::sync::OwnedSemaphorePermit,
+        deadline: tokio::time::Instant,
     },
 }
 

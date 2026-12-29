@@ -1327,6 +1327,13 @@ impl HttpClient {
         self.daemon_client_with(false).await
     }
 
+    /// Pick the passphrase session up front when configured; the caller will not replay a request.
+    pub async fn single_attempt_daemon_client(
+        &self,
+    ) -> Result<crate::daemon::DaemonClient, HttpError> {
+        self.daemon_client_with(true).await
+    }
+
     pub async fn runtime_mutation_client(
         &self,
     ) -> Result<

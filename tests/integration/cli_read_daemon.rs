@@ -91,6 +91,409 @@ impl Drop for Fixture {
     }
 }
 
+fn plugin_catalog_entry(
+    plugin: &str,
+    id: &str,
+    group: Option<&str>,
+    context: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "fqid":format!("plugin.{plugin}.{id}"), "plugin_id":plugin, "id":id,
+        "title":format!("{plugin} title"), "description":"",
+        "cli":{"version":1,"context":context,"verb":id,
+            "group":group.map(|verb| serde_json::json!({"verb":verb,"about":"Group help"}))}
+    })
+}
+
+async fn plugin_http_fixture(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (
+        url,
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
+    )
+}
+
+#[tokio::test]
+#[parallel]
+async fn plugin_cli_uses_one_remote_catalog_for_help_parsing_and_dispatch() {
+    use axum::{
+        extract::Path,
+        http::HeaderMap,
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+    let fixture = Fixture::new();
+    let catalog_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/api/plugins/commands", get({
+            let count = catalog_calls.clone();
+            move || async move {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Json(json!({"commands":[
+                    plugin_catalog_entry("acme.z", "refresh", Some("tools"), "daemon"),
+                    plugin_catalog_entry("acme.a", "refresh", Some("tools"), "session"),
+                    plugin_catalog_entry("acme.z", "tools", None, "daemon"),
+                    plugin_catalog_entry("acme.a", "flat.status", None, "daemon"),
+                    plugin_catalog_entry("acme.a", "rm", None, "daemon"),
+                    plugin_catalog_entry("acme.a", "help", None, "daemon")
+                ]}))
+            }
+        }))
+        .route("/api/plugins/commands/{fqid}/invoke", post({
+            let calls = calls.clone();
+            move |Path(fqid): Path<String>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["authorization"], "Bearer test-token");
+                calls.lock().unwrap().push((fqid, body));
+                Json(json!({"stdout":"out\n","stderr":"note","exit_code":124}))
+            }
+        }));
+    let (url, server) = plugin_http_fixture(app).await;
+    let run = |args: &[&str]| {
+        let mut cmd = fixture.command(args);
+        cmd.env("AOE_DAEMON_TOKEN", "test-token");
+        tokio::process::Command::from(cmd)
+    };
+
+    for (args, exit) in [
+        (vec!["--daemon-url", &url, "--help"], 0),
+        (vec!["completion", "bash", "--daemon-url", &url], 0),
+        (vec!["rm", "--daemon-url", &url, "--not-a-core-option"], 2),
+    ] {
+        let output = run(&args).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+    }
+    assert_eq!(catalog_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    for args in [
+        vec!["tools", "refresh", "--daemon-url", &url, "--help"],
+        vec![
+            "plugin",
+            "commands",
+            "tools",
+            "refresh",
+            "--daemon-url",
+            &url,
+        ],
+    ] {
+        let output = run(&args).output().await.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("acme.a refresh"));
+    }
+    for args in [
+        vec![
+            "tools",
+            "refresh",
+            "--session",
+            "remote-id",
+            "--daemon-url",
+            &url,
+            "--",
+            "a b",
+            "",
+            "é",
+            "--session",
+            "--daemon-url",
+        ],
+        vec!["flat.status", "--daemon-url", &url],
+        vec!["plugin", "run", "acme.a", "tools", "--daemon-url", &url],
+    ] {
+        let output = run(&args).output().await.unwrap();
+        let wanted = if args[0] == "plugin" { 125 } else { 124 };
+        assert_eq!(output.status.code(), Some(wanted), "{output:?}");
+        if wanted == 124 {
+            assert_eq!(output.stdout, b"out\n");
+            assert_eq!(output.stderr, b"note");
+        }
+    }
+    assert_eq!(catalog_calls.load(std::sync::atomic::Ordering::SeqCst), 5);
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        [
+            (
+                "plugin.acme.a.refresh".into(),
+                json!({"cli":{
+                    "version":1,"plugin_id":"acme.a","command_id":"refresh","session_id":"remote-id",
+                    "argv":["a b","","é","--session","--daemon-url"]
+                }})
+            ),
+            (
+                "plugin.acme.a.flat.status".into(),
+                json!({"cli":{
+                    "version":1,"plugin_id":"acme.a","command_id":"flat.status","argv":[]
+                }})
+            ),
+        ]
+    );
+    fixture.assert_not_started();
+    server.abort();
+}
+
+#[tokio::test]
+#[parallel]
+async fn plugin_cli_never_posts_to_a_missing_legacy_or_denied_catalog() {
+    use axum::{
+        http::StatusCode,
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::json;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let fixture = Fixture::new();
+    for (response, expected) in [
+        (StatusCode::NOT_FOUND.into_response(), "does not provide a plugin command catalog"),
+        (Json(json!({"commands":[]})).into_response(), "no active plugin command"),
+        (Json(json!({"commands":[{
+            "fqid":"plugin.acme.legacy.status","plugin_id":"acme.legacy","id":"status","title":"Status","description":""
+        }]})).into_response(), "does not advertise CLI invocation"),
+        (StatusCode::UNAUTHORIZED.into_response(), "refused authentication"),
+    ] {
+        let response = Arc::new(std::sync::Mutex::new(Some(response)));
+        let posts = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/api/plugins/commands", get(move || async move { response.lock().unwrap().take().expect("one GET") }))
+            .route("/api/plugins/commands/{fqid}/invoke", post({
+                let posts = posts.clone();
+                move || async move {
+                    posts.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::ACCEPTED
+                }
+            }));
+        let (url, server) = plugin_http_fixture(app).await;
+        let command = fixture.command(&["plugin", "run", "acme.legacy", "status", "--daemon-url", &url]);
+        let output = tokio::process::Command::from(command).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
+        assert_refused(&output, expected);
+        assert_eq!(posts.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+    fixture.assert_not_started();
+}
+
+#[tokio::test]
+#[parallel]
+async fn plugin_cli_interruption_and_connection_loss_do_not_replay() {
+    use axum::{
+        body::Body,
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::json;
+    use std::process::Stdio;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let fixture = Fixture::new();
+    for interrupt in [false, true] {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let posts = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/api/plugins/commands", get(|| async { Json(json!({"commands":[plugin_catalog_entry("acme.test", "plugin-status", None, "daemon")]})) }))
+            .route("/api/plugins/commands/{fqid}/invoke", post({
+                let (entered, posts) = (entered.clone(), posts.clone());
+                move |Json(_): Json<serde_json::Value>| async move {
+                    posts.fetch_add(1, Ordering::SeqCst);
+                    entered.notify_one();
+                    if interrupt {
+                        std::future::pending::<()>().await;
+                    }
+                    Body::from_stream(futures_util::stream::once(async {
+                        Err::<&'static str, _>(std::io::Error::other("connection dropped"))
+                    }))
+                }
+            }));
+        let (url, server) = plugin_http_fixture(app).await;
+        let command = fixture.command(&["plugin-status", "--daemon-url", &url]);
+        let child = tokio::process::Command::from(command)
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(8), entered.notified())
+            .await
+            .unwrap();
+        if interrupt {
+            let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap());
+            nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+        }
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(5), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if interrupt { 130 } else { 125 }),
+            "{output:?}"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("outcome is unknown"));
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+}
+
+#[test]
+#[parallel]
+fn only_a_valid_explicit_local_plugin_run_can_start_the_daemon() {
+    let fixture = Fixture::new();
+    for args in [
+        vec!["no-plugin-with-this-verb"],
+        vec!["no-plugin-with-this-verb", "--help"],
+        vec!["plugin", "commands"],
+        vec!["plugin", "run", "acme.missing"],
+        vec!["--no-autostart", "plugin", "run", "acme.missing", "status"],
+    ] {
+        let answer = fixture.run(&args);
+        assert_eq!(answer.status.code(), Some(125), "{answer:?}");
+        fixture.assert_not_started();
+    }
+    let output = fixture.run(&["plugin", "run", "acme.missing", "status"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(125), "{output:?}");
+    assert!(stderr.contains("Started aoe daemon (pid "), "{stderr}");
+    assert!(
+        stderr.contains("no active plugin command with that identity"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+#[parallel]
+async fn plugin_catalog_deadline_covers_receipt_of_the_response_body() {
+    use axum::{body::Body, http::header, routing::get, Router};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+    let fixture = Fixture::new();
+    let gets = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/api/plugins/commands",
+        get({
+            let gets = gets.clone();
+            move || async move {
+                gets.fetch_add(1, Ordering::SeqCst);
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    Body::from_stream(
+                        futures_util::stream::once(async {
+                            Ok::<_, std::io::Error>("{\"commands\":[")
+                        })
+                        .chain(futures_util::stream::pending()),
+                    ),
+                )
+            }
+        }),
+    );
+    use futures_util::StreamExt;
+    let (url, server) = plugin_http_fixture(app).await;
+    let command = fixture.command(&["mis-typed-command", "--daemon-url", &url]);
+    let output = tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(125), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unrecognized subcommand 'mis-typed-command'"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("five-second discovery deadline"),
+        "{stderr}"
+    );
+    assert_eq!(gets.load(Ordering::SeqCst), 1);
+    fixture.assert_not_started();
+    server.abort();
+}
+
+#[test]
+#[parallel]
+fn explicit_plugin_run_gets_a_worker_result_over_the_local_unix_socket() {
+    let fixture = Fixture::new();
+    let source = fixture.home.path().join("plugin-source");
+    let ready = fixture.home.path().join("worker.ready");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("aoe-plugin.toml"),
+        r#"
+id = "acme.local-cli"
+name = "Local CLI"
+version = "1.0.0"
+api_version = 75
+capabilities = ["runtime.worker", "session.read"]
+
+[[commands]]
+id = "status"
+cli = "daemon"
+
+[runtime]
+kind = "command"
+system = true
+command = ["python3", "worker.py"]
+"#,
+    )
+    .unwrap();
+    let marker = serde_json::to_string(ready.to_str().unwrap()).unwrap();
+    std::fs::write(
+        source.join("worker.py"),
+        format!(
+            r#"
+import json, sys
+print(json.dumps(dict(jsonrpc="2.0", id=1, method="sessions.list", params={{}})), flush=True)
+for line in sys.stdin:
+    call = json.loads(line)
+    if call.get("id") == 1:
+        open({marker}, "w").close()
+    if call.get("method") == "plugin.command.run":
+        assert call["params"] == dict(command_id="status", argv=["a b", "", "é", "--flag"])
+        result = dict(stdout="local output", stderr="local note", exit_code=17)
+        print(json.dumps(dict(jsonrpc="2.0", id=call["id"], result=result)), flush=True)
+"#
+        ),
+    )
+    .unwrap();
+    let installed = fixture.run(&["plugin", "install", source.to_str().unwrap(), "--yes"]);
+    assert!(installed.status.success(), "{installed:?}");
+    let enabled = fixture.run(&["plugin", "enable", "acme.local-cli"]);
+    assert!(enabled.status.success(), "{enabled:?}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !ready.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "plugin worker did not become ready"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let output = fixture.run(&[
+        "plugin",
+        "run",
+        "acme.local-cli",
+        "status",
+        "--",
+        "a b",
+        "",
+        "é",
+        "--flag",
+    ]);
+    assert_eq!(output.status.code(), Some(17), "{output:?}");
+    assert_eq!(output.stdout, b"local output");
+    assert_eq!(output.stderr, b"local note");
+}
+
 fn assert_refused(output: &Output, code: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "unexpected success: {output:?}");

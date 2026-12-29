@@ -2,6 +2,7 @@
 
 mod endpoint;
 mod error;
+mod plugin_commands;
 mod runtime;
 pub mod runtime_read;
 mod scope;
@@ -17,6 +18,7 @@ pub use error::{
     ApiErrorCode, ManagedResumeCause, TerminalSwitchReason, ERROR_CODE_HEADER,
     MANAGED_RESUME_ARGUMENT_HEADER, MANAGED_RESUME_CAUSE_HEADER,
 };
+pub use plugin_commands::*;
 pub use runtime::*;
 pub use scope::SessionScope;
 pub use selector::{lookup_session, SessionRef};
@@ -1985,7 +1987,8 @@ pub fn native_http_client_builder(
     let mut builder = reqwest::Client::builder()
         .timeout(DEFAULT_TIMEOUT)
         .user_agent(concat!("aoe-daemon-client/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::none());
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
     if is_loopback_url(url) {
         builder = builder.no_proxy();
         if url
