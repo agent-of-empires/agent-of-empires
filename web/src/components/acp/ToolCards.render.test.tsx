@@ -327,6 +327,17 @@ describe("presentation icon", () => {
   });
 });
 
+describe("withheld reply", () => {
+  it.each([
+    [true, true],
+    [undefined, false],
+  ])("outputRedacted %s shows the chip on the collapsed card: %s", (outputRedacted, shown) => {
+    const tool = makeToolCall({ kind: "other", tool_presentation: { label: "Consult" } });
+    const { text } = renderCard(tool, makeCompletion({ text: "the reply", outputRedacted }));
+    expect(text().includes("reply withheld")).toBe(shown);
+  });
+});
+
 describe("ToolCard expanded bodies", () => {
   it.each<[string, ToolCall, ActivityRow | undefined, RenderOpts, string[], string[]]>([
     ["bash output", fixtures.bash, makeCompletion({ text: "hello world\n" }), {}, ["hello world"], []],

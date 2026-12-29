@@ -1380,6 +1380,7 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
                     output: Vec::new(),
                     completed_at: now,
                     async_subagent: false,
+                    output_redacted: false,
                 });
             }
         }

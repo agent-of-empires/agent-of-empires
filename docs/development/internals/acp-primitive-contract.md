@@ -1,6 +1,6 @@
 # ACP primitive contract (`_meta.aoe`)
 
-Core consumes generic `_meta.aoe` primitives plus standard ACP. Anything specific to one agent's own `_meta` is translated into these primitives outside core, usually by a plugin-shipped proxy sitting between the worker and the adapter. The wire shape is published as [`assets/aoe-meta-v4.schema.json`](../../../assets/aoe-meta-v4.schema.json) ([v3](../../../assets/aoe-meta-v3.schema.json)), generated from `src/acp/aoe_meta/`.
+Core consumes generic `_meta.aoe` primitives plus standard ACP. Anything specific to one agent's own `_meta` is translated into these primitives outside core, usually by a plugin-shipped proxy sitting between the worker and the adapter. The wire shape is published as [`assets/aoe-meta-v5.schema.json`](../../../assets/aoe-meta-v5.schema.json) ([v4](../../../assets/aoe-meta-v4.schema.json), [v3](../../../assets/aoe-meta-v3.schema.json)), generated from `src/acp/aoe_meta/`.
 
 ## Three versions
 
@@ -10,9 +10,9 @@ Each moves independently.
 |---|---|---|
 | Manifest `api_version` | plugin manifest | What the plugin may declare. |
 | Proxy protocol version | `_meta.aoe.proxy.protocol_version` | The proxy process and hello contract. Core speaks `2`. |
-| Primitive schema version | `_meta.aoe.v`, `_meta.aoe.proxy.primitive_schema_version` | The shape of the primitives below. Core speaks `4` and still accepts `3`. |
+| Primitive schema version | `_meta.aoe.v`, `_meta.aoe.proxy.primitive_schema_version` | The shape of the primitives below. Core speaks `5` and still accepts `3` and `4`. |
 
-A frame or hello naming a version core does not speak is rejected. Every primitive rejects unknown fields, so adding a primitive or a field to one bumps the primitive schema version. Core speaks the current version and the one before it.
+A frame or hello naming a version core does not speak is rejected. Every primitive rejects unknown fields, so adding a primitive or a field to one bumps the primitive schema version. Core speaks the current version and still accepts older ones down to `3`.
 
 ## Hello
 
@@ -50,6 +50,10 @@ A `session/update` with no `_meta.aoe` is an unanchored adapter frame: it is cou
 `tool_presentation: {icon, label, primary, chips, role}` is the header of the call's card, carried as `ToolCall.tool_presentation`. `icon` is a name, preferably a lucide kebab-case one such as `calendar-plus`; a client draws its default icon for a name it does not know. `role` is `todo_list` or `workflow` and asks for the todo or workflow card. A client draws the header only for a tool call of kind `other`. `workflow` applies only to kind `other`; `todo_list` applies to any kind but needs a `todos` array in the call's input. Limits, in characters: `icon` 32, `label` 64, `primary` 256, at most 6 `chips` of 32 each. A header over a limit is a malformed frame, which for a proxied agent loses the integration. `role` and the limits are new in v4: a v3 frame with `role` is malformed, and a v3 header over a limit is accepted and clamped to it when carried.
 
 Without one, core builds the header from the agent profile's `tool_presentations`, keyed by tool title (plugin API 74), on the `tool_call` and again on the `tool_call_update` that brings the input, titled or not. That header never replaces one the agent sent, and only it carries `omit_args`, the input arguments the card hides.
+
+## Withheld output
+
+`output_redacted: true` says the agent kept this call's output from the client, so the frame's content is only a placeholder. It is new in v5: an older frame that carries it is malformed. Core reads it on the frame that completes the call, a `tool_call_update` or a `tool_call` with status `completed`, and drops that frame's content. Clients show the reply as withheld. It has no effect on any other frame, so a failed call keeps its error text. Annotate the adapter's own completing frame; do not send a second one.
 
 ## Option previews
 

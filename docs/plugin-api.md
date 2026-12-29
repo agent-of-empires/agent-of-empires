@@ -258,7 +258,7 @@ failure_policy = "neutral_boot"
 [agent_integrations.acp.proxy]
 command = "bin/example-proxy"
 protocol_version = 2
-primitive_schema_version = 4
+primitive_schema_version = 5
 
 [agent_integrations.acp.adapter]
 upstream_package = "@example/example-acp"
@@ -293,7 +293,7 @@ approval_class = "interactive"
 ```
 
 - `id` is 1 to 64 lowercase letters, digits, `-` or `_`. `aliases` hold at most 64 further ids, unique and distinct from `id`. `display_name` is 1 to 40 printable characters without surrounding whitespace. The agent is spawned for structured sessions of the entry's `tool`.
-- `proxy.command` is a plugin-relative path without `..`; the host resolves it with symlinks followed and refuses one that leaves the install directory. `protocol_version` must be `2` and `primitive_schema_version` must be `4`, what the host speaks, or `3`, which it still accepts. The proxy's hello also lists the primitives it handles; see the [primitive contract](development/internals/acp-primitive-contract.md#hello).
+- `proxy.command` is a plugin-relative path without `..`; the host resolves it with symlinks followed and refuses one that leaves the install directory. `protocol_version` must be `2` and `primitive_schema_version` must be `5`, what the host speaks, or `3` or `4`, which it still accepts. The proxy's hello also lists the primitives it handles; see the [primitive contract](development/internals/acp-primitive-contract.md#hello).
 - `adapter` is optional. `upstream_package` is a package name (`name` or `@scope/name`). The host installs `upstream_package@upstream_pin` (an exact semver version, not a range) from the `package.json` and `package-lock.json` in `package_dir` (a plugin-relative path), with `npm ci --ignore-scripts`, and launches the package's unscoped binary name behind the proxy. It refuses a lock that does not match the pin, and a change to either file needs re-approval of the plugin before aoe installs it. Without `adapter`, a plugin that takes over a bundled agent keeps that agent's adapter; any other plugin launches a command named like the tool.
 - `adapter.agent_cli` requires `api_version >= 75`: the user-installed CLI the adapter drives. `binary` is a bare command name the host looks up on the session's `PATH`; `env` is the variable that carries the resolved path to the adapter and is refused when it is one the host denies (see `env` below); `display_name` is optional, names the CLI when it is missing, and defaults to the declaration's `display_name`. A session start fails with a message naming the CLI when it is not found. Declaring `agent_cli` installs the adapter with `npm ci --omit=optional`, so platform-native optional dependencies are not installed.
 - `transcript_shared_with_cli` (optional) requires `api_version >= 75`: the ACP adapter's session id is the id the agent's own CLI resumes, so a view switch keeps the conversation. It takes effect only for an agent whose `store` declares `transcript`. When a takeover omits it, the bundled agent's answer applies; otherwise it defaults to `false`. Among bundled agents, only Claude has it, built into the host and not declared in its manifest.

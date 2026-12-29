@@ -597,6 +597,7 @@ mod tests {
             output: Vec::new(),
             completed_at: Timestamp::now(),
             async_subagent: false,
+            output_redacted: false,
         };
         let reported =
             |call: &str, task: &str, timeout_min: Option<i64>| Event::MonitorTaskStarted {

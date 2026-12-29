@@ -467,8 +467,18 @@ fn checklist_events(entries: Vec<PlanEntry>, plan_id: Option<String>) -> Vec<Eve
             output: Vec::new(),
             completed_at: now,
             async_subagent: false,
+            output_redacted: false,
         },
     ]
+}
+
+/// Whether this frame completes its call with an output the client never received. A
+/// failed call keeps its error text.
+fn output_redacted(
+    meta: &Option<agent_client_protocol::v1::schema::Meta>,
+    completed: bool,
+) -> bool {
+    completed && aoe_meta::envelope_of(meta).is_some_and(|e| e.output_redacted == Some(true))
 }
 
 /// Unmapped variants pass through as `RawAgentUpdate`. `profile` gates the
@@ -581,6 +591,7 @@ pub(super) fn map_update_to_events(
                 diffs,
             };
             let mut events = vec![Event::ToolCallStarted { tool_call }];
+            let output_redacted = output_redacted(&tc.meta, tc.status == ToolCallStatus::Completed);
             // History replay reports a final status on the initial call (#5206).
             if matches!(
                 tc.status,
@@ -589,14 +600,23 @@ pub(super) fn map_update_to_events(
                 events.push(Event::ToolCallCompleted {
                     tool_call_id: tc.tool_call_id.0.to_string(),
                     is_error: matches!(tc.status, ToolCallStatus::Failed),
-                    content: extract_tool_content_text(&tc.content),
-                    output: extract_tool_output_blocks(&tc.content),
+                    content: if output_redacted {
+                        String::new()
+                    } else {
+                        extract_tool_content_text(&tc.content)
+                    },
+                    output: if output_redacted {
+                        Vec::new()
+                    } else {
+                        extract_tool_output_blocks(&tc.content)
+                    },
                     completed_at: crate::time::Timestamp::now(),
                     async_subagent: tc.status == ToolCallStatus::Completed
                         && matches!(
                             detect_off_protocol_work_completed(&tc.content),
                             Some(OffProtocolWorkKind::AsyncAgent)
                         ),
+                    output_redacted,
                 });
             }
             if is_destructive(
@@ -637,10 +657,12 @@ pub(super) fn map_update_to_events(
                 Some(ToolCallStatus::InProgress) => (false, false, true),
                 _ => (false, false, false),
             };
+            let output_redacted = output_redacted(&update.meta, completed && !is_error);
             let content_text = update
                 .fields
                 .content
                 .as_ref()
+                .filter(|_| !output_redacted)
                 .map(|blocks| extract_tool_content_text(blocks))
                 .unwrap_or_default();
             // `Some` replaces the card's diffs, so frames without diff blocks
@@ -666,7 +688,7 @@ pub(super) fn map_update_to_events(
                 .as_ref()
                 .filter(|value| !value.is_null())
                 .map(preview_args);
-            let output_blocks = completed
+            let output_blocks = (completed && !output_redacted)
                 .then(|| {
                     update
                         .fields
@@ -714,6 +736,7 @@ pub(super) fn map_update_to_events(
                     output: output_blocks,
                     completed_at: crate::time::Timestamp::now(),
                     async_subagent,
+                    output_redacted,
                 });
             } else if !content_text.is_empty() {
                 events.push(Event::ToolCallContent {
@@ -1584,6 +1607,34 @@ mod tests {
                 ..
             }]
         ));
+
+        // (frame kind, status, redacted, content)
+        for (kind, status, redacted, content) in [
+            ("tool_call_update", "completed", true, ""),
+            ("tool_call", "completed", true, ""),
+            ("tool_call_update", "failed", false, "text"),
+        ] {
+            let update = serde_json::from_value(serde_json::json!({
+                "sessionUpdate": kind, "toolCallId": "t", "title": "T", "status": status,
+                "content": [{"type": "content", "content": {"type": "text", "text": "text"}}],
+                "_meta": {"aoe": {"v": 5, "key": "k", "output_redacted": true}},
+            }))
+            .unwrap();
+            let Some(Event::ToolCallCompleted {
+                content: got,
+                output,
+                output_redacted,
+                ..
+            }) = claude(update).pop()
+            else {
+                panic!("{kind} {status}: no completion");
+            };
+            assert_eq!(
+                (output_redacted, got.as_str(), output.is_empty()),
+                (redacted, content, redacted),
+                "{kind} {status}"
+            );
+        }
 
         // Launch metadata on an update becomes only a background-agent event.
         let mut meta = serde_json::Map::new();
