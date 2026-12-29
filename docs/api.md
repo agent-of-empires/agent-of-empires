@@ -564,8 +564,8 @@ approved, and 500 `terminal_failed`, also when the plugin's worker can't hear of
 and answers `{ total, direct, results }` as in
 [Search in the command palette](plugin-api.md#search-in-the-command-palette). A `q` of
 fewer than two characters finds nothing, and so does a page that its setting hides, or whose setting can't
-be read. Without a running worker the answer is 503, so always with `--read-only`, where no plugin runs. In
-CityHall mode it is 403.
+be read. A search that reaches the plugin answers 503 `provider_no_worker` when its worker isn't running. With
+`--read-only`, where no plugin runs, every search answers 503 `no_host`, and in CityHall mode 403.
 
 ## Plugin lifecycle
 
