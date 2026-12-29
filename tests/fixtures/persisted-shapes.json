@@ -6,7 +6,9 @@
       "diff_file_list_width": "number",
       "dismissed_image_digest": "string",
       "dismissed_plugin_updates": {
-        "acme.demo": "string"
+        "acme.demo": [
+          "string"
+        ]
       },
       "dismissed_update_version": "string",
       "group_by": "string",

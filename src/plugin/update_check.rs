@@ -1,6 +1,6 @@
 //! Update-availability checks for installed external plugins.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -245,7 +245,7 @@ pub fn snapshot() -> Snapshot {
 
 fn announce(
     statuses: Vec<UpdateStatus>,
-    dismissed: &BTreeMap<String, String>,
+    dismissed: &BTreeMap<String, BTreeSet<String>>,
 ) -> Vec<PendingUpdate> {
     statuses
         .into_iter()
@@ -254,13 +254,14 @@ fn announce(
         .filter(|s| !matches!(PluginSource::parse(&s.source), Ok(PluginSource::Local(_))))
         .filter_map(|s| {
             let version = s.available?;
-            (dismissed.get(&s.id) != Some(&dismissal(&s.source, &version))).then_some(
-                PendingUpdate {
-                    id: s.id,
-                    source: s.source,
-                    version,
-                },
-            )
+            let seen = dismissed
+                .get(&s.id)
+                .is_some_and(|all| all.contains(&dismissal(&s.source, &version)));
+            (!seen).then_some(PendingUpdate {
+                id: s.id,
+                source: s.source,
+                version,
+            })
         })
         .collect()
 }
@@ -284,7 +285,8 @@ pub(super) fn notice_version(source: &str, version: &str, commit: Option<&str>) 
     }
 }
 
-/// Stops announcing these versions; a newer one is announced again.
+/// Stops announcing these versions; a newer one is announced again. Only adds,
+/// so a late dismissal of an older version never restores a newer notice.
 pub fn dismiss(updates: &[PendingUpdate]) -> anyhow::Result<()> {
     crate::session::update_app_state(|state| {
         // Read under the lock: a late write for a replaced source must not
@@ -296,10 +298,11 @@ pub fn dismiss(updates: &[PendingUpdate]) -> anyhow::Result<()> {
                 .any(|t| t.id == u.id && t.source == u.source)
         });
         for update in current {
-            state.dismissed_plugin_updates.insert(
-                update.id.clone(),
-                dismissal(&update.source, &update.version),
-            );
+            state
+                .dismissed_plugin_updates
+                .entry(update.id.clone())
+                .or_default()
+                .insert(dismissal(&update.source, &update.version));
         }
     })
 }
@@ -669,8 +672,14 @@ mod tests {
             status("local", "/tmp/plugin", Some("modified")),
         ];
         let dismissed = BTreeMap::from([
-            ("dismissed".to_string(), dismissal("gh:o/a", "1.1.0")),
-            ("newer".to_string(), dismissal("gh:o/b", "1.1.0")),
+            (
+                "dismissed".to_string(),
+                BTreeSet::from([dismissal("gh:o/a", "1.1.0")]),
+            ),
+            (
+                "newer".to_string(),
+                BTreeSet::from([dismissal("gh:o/b", "1.1.0")]),
+            ),
         ]);
         let pending = announce(statuses, &dismissed);
         assert_eq!(
@@ -762,6 +771,13 @@ mod tests {
         let mut stale = snapshot().pending;
         stale[0].source = "gh:other/kit".into();
         dismiss(&stale).unwrap();
-        assert_eq!(snapshot().pending[0].version, "1.2.0");
+        let newer = snapshot().pending;
+        assert_eq!(newer[0].version, "1.2.0");
+        // A tab still showing 1.1.0 submits after 1.2.0 was dismissed.
+        let mut older = newer.clone();
+        older[0].version = "1.1.0".into();
+        dismiss(&newer).unwrap();
+        dismiss(&older).unwrap();
+        assert!(snapshot().pending.is_empty());
     }
 }

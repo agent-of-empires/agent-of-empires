@@ -915,9 +915,10 @@ pub struct AppStateConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismissed_update_version: Option<String>,
 
-    /// Plugin id to the `<source> <version>` whose update notice the user dismissed.
+    /// Plugin id to each `<source> <version>` whose update notice the user dismissed.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub dismissed_plugin_updates: std::collections::BTreeMap<String, String>,
+    pub dismissed_plugin_updates:
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 
     /// Registry digest of the sandbox image the user dismissed the
     /// "image update available" banner for. The banner stays hidden while the
