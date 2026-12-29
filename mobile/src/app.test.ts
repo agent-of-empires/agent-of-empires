@@ -19,6 +19,7 @@ import { readScan } from "./scan.ts";
 import { countWaiting } from "./sessions.ts";
 import { PAGE_COLORS, readStoredLooks, type Look } from "./theme.ts";
 import { loadAgain } from "./unsaved.ts";
+import { wayBack } from "./wayBack.ts";
 
 const HOME = { origin: "https://mini.example.ts.net", name: "mini" };
 const LIGHT = {
@@ -179,10 +180,10 @@ test("the list counts the sessions that need you, quiet ones left out", () => {
 });
 
 /** Runs the script as the page would, with `answer` as the network. */
-function page(answer: (path: string) => Promise<Response>) {
+function page(answer: (path: string) => Promise<Response>, html = dashboard("../index.html")) {
   const sent: string[] = [];
   const renamed: string[] = [];
-  const heard: Record<string, () => void> = {};
+  const heard: Record<string, (event?: object) => void> = {};
   const bodies = new WeakMap<Response, Promise<unknown>>();
   const watched = async (path: string, init?: RequestInit) => {
     const res = await new Promise<Response>((resolve, reject) => {
@@ -222,7 +223,12 @@ function page(answer: (path: string) => Promise<Response>) {
     }
     observe() {}
   }
-  const document = { documentElement: { dataset: { themeAppearance: "light" } } };
+  let parsed = () => {};
+  const document = {
+    documentElement: { dataset: { themeAppearance: "light" } },
+    addEventListener: (_: string, listener: () => void) => (parsed = listener),
+    querySelector: (selector: string) => (html.includes(selector.replace(/^script\[|\]$/g, "")) ? {} : null),
+  };
   // A dashboard from before the newest names of colors.
   const getComputedStyle = () => ({
     getPropertyValue: (name: string) => (/brand-hover|waiting-text/.test(name) ? "" : " #faf9f5"),
@@ -232,6 +238,7 @@ function page(answer: (path: string) => Promise<Response>) {
     location: new URL(HOME.origin),
   });
   vm.runInContext(bridgeScript("k", HOME.name), context);
+  parsed();
   const first = sent.splice(0).map((text) => readMessage(text, "k"));
   return {
     sent,
@@ -453,6 +460,47 @@ test("the dashboard's own switcher opens the app's list, every time it is tapped
   const name = '"; alert(1); "';
   vm.runInContext(renameScript(name), context);
   assert.deepEqual(renamed, [`aoe-app-renamed ${name}`]);
+});
+
+test("a link that leaves the dashboard for another document of the server shows the way back", async () => {
+  const said: boolean[] = [];
+  const web = wayBack((back) => said.push(back));
+  /** What one document says, as the web view hands it on. `null` runs no script. */
+  const opens = (html: string | null, canGoBack = true) => {
+    said.length = 0;
+    web.starts();
+    const words = html === null ? [] : page(async () => new Response(), html).first;
+    words.forEach((word) => word && web.says(word.kind, canGoBack));
+    web.loaded(canGoBack);
+    return said.at(-1);
+  };
+  const home = dashboard("../index.html");
+  assert.equal(opens(home, false), false);
+  assert.equal(opens('{"version":"1.31.0"}'), true, "the server's own answer, such as /api/about");
+  assert.equal(opens(home), false, "back");
+  assert.equal(opens(null), true, "a PDF");
+  assert.equal(opens("<title>Sign in</title>", false), false, "a proxy's sign-in has nothing behind it");
+  // After Cancel the page stays, and so does its card.
+  let asked = 0;
+  opens(home);
+  said.length = 0;
+  await loadAgain({ unsaved: async () => true }, () => asked++, web.starts);
+  assert.deepEqual([asked, said], [1, []]);
+});
+
+test("a page that goes on after Back says again what it is", async () => {
+  const { sent, app, heard, read } = page(async () => Response.json({ sessions: [{ status: "Waiting" }] }));
+  app.hasSwitcher();
+  app.pageIs("connected");
+  await read("/api/sessions");
+  sent.length = 0;
+  heard.pageshow!({ persisted: false });
+  assert.equal(sent.length, 0);
+  heard.pageshow!({ persisted: true });
+  assert.deepEqual(
+    sent.map((text) => readMessage(text, "k")),
+    [{ kind: "connecting" }, { kind: "switcher", shown: true }, { kind: "sessions", waiting: 1 }],
+  );
 });
 
 test("a sign-in link reaches the page's address without being part of the request", () => {

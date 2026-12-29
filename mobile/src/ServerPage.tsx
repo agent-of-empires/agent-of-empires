@@ -19,10 +19,12 @@ import type { Server } from "./servers.ts";
 import type { ServerState } from "./sessions.ts";
 import { useStyles, type Colors, type Look } from "./theme.ts";
 import { loadAgain } from "./unsaved.ts";
+import { wayBack } from "./wayBack.ts";
 
 export interface ServerPageHandle {
   /** Loads the page again when it never loaded, because the server was asleep for example. */
   retry: () => void;
+  goBack: () => void;
   closeKeyboard: () => void;
   /** Whether loading the page again could lose something. A page that loaded but does not answer counts as yes. */
   unsaved: () => Promise<boolean>;
@@ -64,6 +66,8 @@ export function ServerPage(props: {
   onState: (origin: string, state: ServerState) => void;
   /** Whether the page has its own button for the list of servers. */
   onSwitcher: (origin: string, shown: boolean) => void;
+  /** Whether the page shows something else than the dashboard it came from. */
+  onAway: (origin: string, away: boolean) => void;
   onLook: (origin: string, look: Look) => void;
   onOpenServers: () => void;
   onSwitch: (origin: string) => void;
@@ -88,6 +92,7 @@ export function ServerPage(props: {
     loaded.current = false;
     onState(origin, { kind: "unreachable" });
     props.onSwitcher(origin, false);
+    props.onAway(origin, false);
   };
   const reload = () => {
     onState(origin, { kind: "connecting" });
@@ -113,6 +118,12 @@ export function ServerPage(props: {
     web.current?.injectJavaScript(renameScript(name));
   }, [name]);
 
+  const [watch] = useState(() =>
+    wayBack((back) => {
+      props.onAway(origin, back);
+      if (back) onState(origin, { kind: "connecting" });
+    }),
+  );
   const answer = useRef<((unsaved: boolean) => void) | null>(null);
   const unsaved = async () =>
     loaded.current &&
@@ -124,6 +135,7 @@ export function ServerPage(props: {
 
   useImperativeHandle(props.ref, () => ({
     retry,
+    goBack: () => web.current?.goBack(),
     unsaved,
     closeKeyboard: () => web.current?.injectJavaScript(closeKeyboardScript),
   }));
@@ -157,9 +169,13 @@ export function ServerPage(props: {
           (link ? signInScript(link) : "") + hideInstallCardScript + bridgeScript(key, name)
         }
         // The answer of a proxy may try again by itself.
-        onLoadStart={() => (failed.current = false)}
-        onLoad={() => {
+        onLoadStart={() => {
+          failed.current = false;
+          watch.starts();
+        }}
+        onLoad={(event) => {
           if (failed.current) return;
+          watch.loaded(event.nativeEvent.canGoBack);
           setRefused(false);
           loaded.current = true;
           if (link) props.onLoaded(origin);
@@ -167,10 +183,12 @@ export function ServerPage(props: {
         onMessage={(event) => {
           const message = readMessage(event.nativeEvent.data, key);
           if (!message) return;
+          watch.says(message.kind, event.nativeEvent.canGoBack);
           if (message.kind === "sessions") onState(origin, { kind: "ready", waiting: message.waiting });
           else if (message.kind === "open-servers") {
             if (inFront) props.onOpenServers();
           } else if (message.kind === "switcher") props.onSwitcher(origin, message.shown);
+          else if (message.kind === "other") return;
           else if (message.kind === "unsaved") answer.current?.(message.unsaved);
           else if (message.kind === "look") props.onLook(origin, message.look);
           // The answer of a proxy is a document too, and starts after `onHttpError`.
