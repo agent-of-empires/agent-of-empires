@@ -1606,6 +1606,9 @@ pub(super) fn throttle_child(cmd: &mut Command) {
 }
 
 pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
+    if pid == 0 {
+        return Vec::new();
+    }
     let children_map = build_children_map();
     let mut pids = vec![pid];
     super::collect_descendants_from_map(pid, &children_map, &mut pids);
@@ -1623,14 +1626,24 @@ fn try_children_map(deadline: std::time::Instant) -> Option<(HashMap<u32, Vec<u3
         return None;
     };
     let complete = std::time::Instant::now() < deadline;
+    Some((children_map_from(processes), complete))
+}
+
+fn children_map_from(processes: impl IntoIterator<Item = ListedProcess>) -> HashMap<u32, Vec<u32>> {
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
     for process in processes {
+        // Some XNU versions list the kernel task as its own child. Keep real
+        // children of PID 0, but never map PID 0 to itself: the tree walk has
+        // no visited set and would loop.
+        if process.pid == 0 {
+            continue;
+        }
         children_map
             .entry(process.parent)
             .or_default()
             .push(process.pid);
     }
-    Some((children_map, complete))
+    children_map
 }
 
 /// Capture holds audit tokens, not descriptors.
@@ -1649,6 +1662,9 @@ pub(super) fn collect_descendant_pids(
     pid: u32,
     deadline: std::time::Instant,
 ) -> Option<(Vec<u32>, bool)> {
+    if pid == 0 {
+        return None;
+    }
     let (children_map, complete) = try_children_map(deadline)?;
     let mut pids = vec![pid];
     let walked = super::collect_descendants_until(pid, &children_map, Some(deadline), &mut pids);
@@ -3211,6 +3227,24 @@ mod tests {
             assert_eq!(member.executes_in(GROUP), executes, "{state} {flags:#x}");
             assert_eq!(member.survives_in(GROUP), survives, "{state} {flags:#x}");
         }
+    }
+
+    #[test]
+    fn zero_pid_is_not_mapped_and_zero_root_is_rejected() {
+        let process = |pid, parent| ListedProcess {
+            pid,
+            parent,
+            group: 0,
+            zombie: false,
+            exiting: false,
+        };
+        let map = children_map_from([process(0, 0), process(1, 0), process(2, 1)]);
+        assert_eq!(map.get(&0), Some(&vec![1]));
+        assert_eq!(map.get(&1), Some(&vec![2]));
+        assert!(!map.values().flatten().any(|&pid| pid == 0));
+        assert!(collect_pid_tree(0).is_empty());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        assert!(collect_descendant_pids(0, deadline).is_none());
     }
 
     #[test]
