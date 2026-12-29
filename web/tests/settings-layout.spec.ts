@@ -377,6 +377,51 @@ test("0.5 days is valid to the browser and saves 720 minutes", async ({ page }) 
   await expect.poll(() => saves).toEqual([{ session: { trash_retention_minutes: 720 } }]);
 });
 
+for (const [section, field, label, unit, max, value, pick, typed, saved, tab] of [
+  ["session", "snooze_duration_minutes", "Snooze for", "minutes", 43200, 1, "1440", "1", 1440, "idle-and-sleep"],
+  [
+    "web",
+    "notify_wait_for_response_secs",
+    "Wait before notifying",
+    "seconds",
+    600,
+    600,
+    "3600",
+    "0.1",
+    360,
+    "notifications",
+  ],
+] as const) {
+  test(`${label} at ${value}, shown in a larger unit, stays valid to the browser and saves nothing`, async ({
+    page,
+  }) => {
+    const min = section === "session" ? 1 : 0;
+    const schema = [{ ...SCHEMA[2]!, section, field, label, widget: { kind: "number", min, max, unit }, web_tab: tab }];
+    await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
+    await mockSettingsApis(page, { schema, settings: () => ({ [section]: { [field]: value } }) });
+    const saves: unknown[] = [];
+    await page.route(
+      (url) => url.pathname.endsWith("/settings"),
+      (route) => {
+        if (route.request().method() !== "PATCH") return route.fallback();
+        saves.push(route.request().postDataJSON());
+        return route.fulfill({ json: route.request().postDataJSON() });
+      },
+    );
+    await page.goto(`/settings/${tab}`);
+    const r = row(page, `${section}.${field}`);
+    await r.getByLabel(`${label} unit`).selectOption(pick);
+    const amount = r.getByRole("spinbutton");
+    expect(await amount.evaluate((el: HTMLInputElement) => el.validity.valid)).toBe(true);
+    await expect(amount).not.toHaveAttribute("aria-invalid");
+    await amount.blur();
+    // A later save in the larger unit shows the untouched amount sent nothing before it.
+    await amount.fill(typed);
+    await amount.press("Enter");
+    await expect.poll(() => saves).toEqual([{ [section]: { [field]: saved } }]);
+  });
+}
+
 for (const width of [375, 1280]) {
   test(`at ${width}px a unit picker, a zero switch and a plain number end at one edge, the box whole`, async ({
     page,

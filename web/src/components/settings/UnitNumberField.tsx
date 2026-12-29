@@ -179,9 +179,10 @@ export function UnitNumberField({
                 onChange={(e) => setDraft({ amount: e.target.value, factor: edit.factor, base: null })}
                 onKeyDown={onEnter}
                 aria-invalid={!valid || undefined}
-                // Unrounded, with any step, so the browser takes every amount that stores whole (0.5 days).
-                min={min === undefined ? undefined : min / edit.factor}
-                max={max === undefined ? undefined : max / edit.factor}
+                // Bounds only in the stored unit, where they are whole: in a larger one the shown amount is rounded
+                // and could sit past them (1 min is 0.000694444 days), so the field's own check is the only one there.
+                min={edit.factor === 1 ? min : undefined}
+                max={edit.factor === 1 ? max : undefined}
                 step="any"
                 // No spin buttons: on hover they cover the value in a 64px box; arrow keys and unit pickers step it.
                 className={`${unit ? INPUT.replace("px-3", "px-2") : INPUT} aria-invalid:border-status-error aria-invalid:focus:border-status-error text-right tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none`}
