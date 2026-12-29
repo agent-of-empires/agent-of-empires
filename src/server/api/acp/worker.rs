@@ -1354,6 +1354,8 @@ async fn persist_agent_switch(
             let link = older.as_ref().filter(|link| link.agent == target);
             if let Some(link) = link {
                 link.apply(instance);
+                // A history replay clears the journal, which holds every agent since.
+                instance.import_pending = None;
                 // The link may hold none, and the default agent can change.
                 instance.agent_name = Some(target.clone());
                 if model.is_some() {
@@ -3821,7 +3823,7 @@ mod tests {
     }
 
     /// The overwritten conversation outlives a Daemon that dies mid-launch, and a
-    /// switch back to its agent resumes it.
+    /// switch back to its agent resumes it without clearing the journal.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_switch_back_resumes_the_conversation_an_unfinished_switch_overwrote() {
@@ -3837,6 +3839,8 @@ mod tests {
         // A row that never named its agent: the link then holds no `agent_name`.
         let mut rows = rows;
         rows[0].agent_switch_undo.as_mut().unwrap().agent_name = None;
+        // An import that never established: the link still asks for a history replay.
+        rows[0].agent_switch_undo.as_mut().unwrap().import_pending = Some(true);
         crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
 
         // A new Daemon: one failed switch back, which keeps the link, then one that launches.
@@ -3845,7 +3849,9 @@ mod tests {
         let (succeed, senders) = crate::server::test_support::succeeding_launcher_with_senders();
         let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
             let mut seen = seen.lock().unwrap();
-            seen.push(config.stored_acp_session_id.clone());
+            // The saved row is what a boot after a Daemon stop would launch from.
+            let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+            seen.push((config.stored_acp_session_id.clone(), rows[0].import_pending));
             if seen.len() == 1 {
                 Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
             } else {
@@ -3854,13 +3860,21 @@ mod tests {
         });
         let state = crate::server::test_support::build_test_app_state_with_launcher(rows, launcher);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        state.acp_supervisor.publish_agent_switched(
+            &id,
+            "claude".into(),
+            "codex".into(),
+            "earlier-history".into(),
+        );
         for expected in [pick("codex", None), pick("claude", Some("acp-old"))] {
             switch_agent(state.clone(), id.clone(), "claude").await;
             assert_eq!(stored_pick(), expected);
+            let journal = format!("{:?}", state.acp_event_store.replay_from(&id, 0));
+            assert!(journal.contains("earlier-history"), "journal cleared");
         }
         assert_eq!(
             *resumed.lock().unwrap(),
-            vec![Some("acp-old".to_string()); 2]
+            vec![(Some("acp-old".to_string()), None); 2]
         );
         let link = || {
             let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
