@@ -3,6 +3,7 @@
 import { transcribeSpeech, type SpeechText } from "./api";
 // Served as a file, since the page's policy allows no inline script.
 import workletUrl from "./speechWorklet.js?url&no-inline";
+import { isNativeApp, isSecureOrigin } from "./platform";
 import { holdSounds } from "./soundPlayer";
 import { holdScreenWakeLock } from "./wakeLock";
 
@@ -148,6 +149,13 @@ const inTime = <T>(step: Promise<T>, ms: number) => {
   return Promise.race([step, late]).finally(() => clearTimeout(limit));
 };
 
+/** Why the page has no `mediaDevices`. An app's web view can lack it on https too, as the iPhone app on a Mac does. */
+const noMicrophone = () => {
+  if (!isSecureOrigin()) return "The microphone needs https. Open aoe over its https address.";
+  if (isNativeApp()) return "The app can't use the microphone yet. Open aoe in a browser to dictate.";
+  return "This browser gives web pages no microphone. Try another browser.";
+};
+
 let inUse = false;
 /** Whether something in this dashboard records: one microphone serves one text field at a time. */
 export const microphoneInUse = () => inUse;
@@ -170,7 +178,7 @@ export async function startRecorder(
   },
   { onDraft, onSilent, onEnded }: RecorderEvents,
 ): Promise<Recorder> {
-  if (!navigator.mediaDevices) throw new Error("The microphone needs https. Open aoe over its https address.");
+  if (!navigator.mediaDevices) throw new Error(noMicrophone());
   if (inUse) throw new Error("Another recording is still running.");
   inUse = true;
   holdSounds(true);

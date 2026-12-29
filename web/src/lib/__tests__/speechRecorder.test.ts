@@ -168,6 +168,20 @@ describe("a microphone that does not open as it should, as an iPhone's can after
   });
 });
 
+it.each([
+  ["http", false, "Safari", /needs https/],
+  ["an app whose web view has none, on https", true, "AoEApp/1.0", /^The app can't use the microphone yet/],
+  ["a browser without one, on https", true, "Safari", /^This browser gives web pages no microphone/],
+])("blames a missing microphone on what is missing: %s", async (_, isSecureContext, userAgent, why) => {
+  vi.stubGlobal("window", { isSecureContext, location: { hostname: "aoe.example" } });
+  vi.stubGlobal("navigator", { userAgent });
+  const started = startRecorder(
+    { hints: [], policy: async () => CLOUD, signal: new AbortController().signal },
+    { onDraft: () => {}, onEnded: () => {} },
+  );
+  await expect(started).rejects.toThrow(why);
+});
+
 it("closes the microphone at once when cancelled while it opens", async () => {
   const track = { stop: vi.fn() };
   const close = vi.fn(async () => {});
