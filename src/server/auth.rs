@@ -1701,12 +1701,15 @@ mod tests {
     /// A response for a session that was signed out while its handler ran must not set that
     /// session's cookie again: it would replace the cookie of the session signed in since.
     #[tokio::test]
+    #[serial_test::serial]
     async fn no_cookie_refresh_for_a_session_signed_out_during_the_request() {
         use crate::server::login::LoginManager;
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
         use tower::ServiceExt;
 
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
         let binding = [0xAB; 32];
         for token in [None, Some("secret-token")] {
             let login = Arc::new(LoginManager::new(Some("passphrase")));
