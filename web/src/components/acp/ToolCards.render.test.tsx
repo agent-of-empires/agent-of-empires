@@ -318,16 +318,6 @@ describe("ToolCard headers", () => {
   });
 });
 
-describe("presentation icon", () => {
-  it.each([
-    ["clock", "lucide-clock"],
-    ["no-such-icon", "lucide-wrench"],
-  ])("renders %s as %s", (icon, cls) => {
-    const { container } = renderCard(makeToolCall({ kind: "other", tool_presentation: { icon, label: "x" } }));
-    expect(container.querySelector(`svg.${cls}`)).not.toBeNull();
-  });
-});
-
 describe("presented card output", () => {
   it.each<["markdown" | undefined, boolean]>([
     ["markdown", true],
@@ -341,6 +331,16 @@ describe("presented card output", () => {
     const { container, toggle } = renderCard(tool, makeCompletion({ text: "Use a **queue**." }));
     toggle();
     expect(container.querySelector("strong") !== null).toBe(drawn);
+  });
+});
+
+describe("presentation icon", () => {
+  it.each([
+    ["clock", "lucide-clock"],
+    ["no-such-icon", "lucide-wrench"],
+  ])("renders %s as %s", (icon, cls) => {
+    const { container } = renderCard(makeToolCall({ kind: "other", tool_presentation: { icon, label: "x" } }));
+    expect(container.querySelector(`svg.${cls}`)).not.toBeNull();
   });
 });
 
