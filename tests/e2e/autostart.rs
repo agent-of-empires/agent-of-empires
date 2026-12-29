@@ -351,6 +351,10 @@ fn autostart_with_remote_in_config_requires_a_passphrase() {
     );
 }
 
+/// systemd escapes a `-` in an instance name.
+#[cfg(target_os = "linux")]
+const UNIT: &str = r"aoe@my\x2dapp.service";
+
 /// A home whose Daemon runs under a stand-in for systemd: this process, and a `systemctl`
 /// that knows the service while `unit-loaded` exists.
 #[cfg(target_os = "linux")]
@@ -371,7 +375,10 @@ impl Supervised {
         let loaded = h.home_path().join("unit-loaded");
         fs::write(&loaded, "").unwrap();
         let script = format!(
-            "#!/bin/sh\n[ -e '{}' ] && echo loaded || echo not-found\n",
+            "#!/bin/sh\ncase \"$*\" in\n*MainPID*) cat \"$HOME/unit-state\"; exit ;;\n\
+             *' stop '*) printf '%s\\n' \"$*\" > \"$HOME/unit-stopped\"\n\
+             [ ! -e \"$HOME/stop-hangs\" ] || exec sleep 60; exit ;;\nesac\n\
+             [ -e '{}' ] && echo loaded || echo not-found\n",
             loaded.display()
         );
         fs::write(systemctl, script).unwrap();
@@ -385,10 +392,11 @@ impl Supervised {
     }
 
     fn start(&self) -> tokio::process::Child {
-        let command = self
-            .h
-            .cli_command(&["serve", "--foreground", "--core-only"]);
-        tokio::process::Command::from(command)
+        self.start_with(&["serve", "--foreground", "--core-only"])
+    }
+
+    fn start_with(&self, args: &[&str]) -> tokio::process::Child {
+        tokio::process::Command::from(self.h.cli_command(args))
             .env("NOTIFY_SOCKET", &self.notify_path)
             .env("MANAGERPID", std::process::id().to_string())
             .kill_on_drop(true)
@@ -429,13 +437,18 @@ impl Supervised {
         let mut record: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         record["manager"] = "SystemdUser".into();
-        record["name"] = "aoe.service".into();
+        record["name"] = UNIT.into();
         fs::write(path, record.to_string()).unwrap();
+    }
+
+    fn set_unit_state(&self, main_pid: u32, state: &str) {
+        let state = format!("MainPID={main_pid}\nActiveState={state}\n");
+        fs::write(self.h.home_path().join("unit-state"), state).unwrap();
     }
 
     fn wait_for_log(&self, line: &str) {
         let log = app_dir_in(self.h.home_path()).join("client.log");
-        wait_until(Duration::from_secs(20), Duration::from_millis(20), || {
+        wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
             let log = fs::read_to_string(&log).unwrap_or_default();
             log.contains(line).then_some(()).ok_or(log)
         });
@@ -480,7 +493,7 @@ async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
     for args in commands {
         let advice = service.h.run_cli_err(args);
         assert!(
-            advice.contains("`systemctl --user start aoe.service`"),
+            advice.contains(&format!("`systemctl --user start '{UNIT}'`")),
             "{args:?}: {advice}"
         );
         assert!(!advice.contains("aoe serve`"), "{args:?}: {advice}");
@@ -492,7 +505,8 @@ async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
     for args in commands {
         let advice = service.h.run_cli_err(args);
         assert!(
-            advice.contains("aoe.service is not loaded") && advice.contains("run `aoe serve` once"),
+            advice.contains(&format!("{UNIT} is not loaded"))
+                && advice.contains("run `aoe serve` once"),
             "{args:?}: {advice}"
         );
     }
@@ -521,12 +535,12 @@ fn block_start(app: &std::path::Path) -> fs::File {
     identity
 }
 
-/// Waits for the second step, which follows the signal handlers.
+/// Waits for the third step, which follows the PID file and the bundle.
 #[cfg(target_os = "linux")]
 fn wait_for_blocked_start(app: &std::path::Path) {
     wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
         let progress = fs::read_to_string(app.join("daemon/startup.progress")).unwrap_or_default();
-        progress.ends_with(" 2").then_some(()).ok_or(progress)
+        progress.ends_with(" 3").then_some(()).ok_or(progress)
     });
 }
 
@@ -551,7 +565,16 @@ async fn a_signal_or_stop_ends_a_daemon_that_is_still_starting() {
         let mut daemon = service.start();
         wait_for_blocked_start(&app);
         if command {
+            service.name_unit();
+            let home = service.h.home_path();
+            service.set_unit_state(daemon.id().unwrap(), "activating");
             stop_blocked_start(&service.h);
+            // Else systemd starts it again: no exit before READY is a success to it.
+            let stopped = fs::read_to_string(home.join("unit-stopped")).unwrap();
+            assert_eq!(
+                stopped.trim(),
+                format!("--user --no-ask-password --no-block stop -- {UNIT}")
+            );
         } else {
             terminate(&daemon);
         }
@@ -567,7 +590,158 @@ async fn a_signal_or_stop_ends_a_daemon_that_is_still_starting() {
     assert!(!launcher.wait().unwrap().success());
 }
 
-/// The bundle is fetched before the server starts, so this start has only its PID file to be found by.
+/// The documented units start a Daemon that fails again, so a stopped one must not fail.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[parallel]
+async fn a_stop_while_the_tunnel_starts_is_no_failure_to_restart() {
+    let mut service = Supervised::new("autostart_tunnel_stop");
+    service
+        .h
+        .set_env("AOE_SERVE_PASSPHRASE", "fixture-passphrase");
+    let waiting = service.h.home_path().join("tunnel-waiting");
+    let bin = service.h.install_path_command("cloudflared");
+    let script = "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n\
+                  : > \"$HOME/tunnel-waiting\"\nexec sleep 3600\n";
+    fs::write(bin.join("cloudflared"), script).unwrap();
+    let port = crate::harness::pick_free_port().to_string();
+    let args = ["serve", "--foreground", "--remote", "--no-tailscale"];
+    let mut daemon = service.start_with(&[&args[..], &["--port", port.as_str()]].concat());
+    wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+        waiting
+            .exists()
+            .then_some(())
+            .ok_or_else(|| "no tunnel start yet".into())
+    });
+    service.name_unit();
+    let home = service.h.home_path();
+    service.set_unit_state(1, "activating");
+
+    stop_blocked_start(&service.h);
+    let stopped = home.join("unit-stopped");
+    assert!(
+        !stopped.exists(),
+        "stopped a unit that runs another process"
+    );
+    let status = daemon.wait().await.unwrap();
+    assert!(status.success(), "systemd would start it again: {status}");
+}
+
+/// A Daemon whose READY got lost serves Clients, but systemd still takes its exit for a failure.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[parallel]
+async fn a_stop_asks_systemd_while_it_does_not_see_the_daemon_as_ready() {
+    let service = Supervised::new("autostart_lost_ready");
+    let home = service.h.home_path();
+    let app = app_dir_in(home);
+    fs::remove_file(&service.notify_path).unwrap();
+    // The state that systemd reports, whether it answers the stop, and what is expected of aoe.
+    for (state, hangs, asked, noted) in [
+        ("activating", false, true, false),
+        ("activating", true, true, true),
+        ("active", false, false, false),
+        // A start timeout, after which systemd starts it again.
+        ("deactivating\nSubState=stop-sigterm", false, true, false),
+        // `ExecStop`, also in a restart, which a stop request would cancel.
+        ("deactivating\nSubState=stop", false, false, false),
+    ] {
+        let _ = fs::remove_file(app.join("client.log"));
+        let mut daemon = service.start();
+        service.wait_for_log("sd_notify READY failed");
+        service.name_unit();
+        service.set_unit_state(daemon.id().unwrap(), state);
+        if hangs {
+            fs::write(home.join("stop-hangs"), "").unwrap();
+        }
+        let stop = service.h.spawn_cli(&["serve", "--stop"]);
+        let output = stop.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{state}: {stderr}");
+        let note = stderr.contains("systemd did not confirm");
+        assert_eq!(note, noted, "{state}: {stderr}");
+        let stopped = fs::remove_file(home.join("unit-stopped")).is_ok();
+        assert_eq!(stopped, asked, "{state}");
+        let _ = fs::remove_file(home.join("stop-hangs"));
+        assert!(daemon.wait().await.unwrap().success(), "{state}");
+    }
+}
+
+/// The start clears secrets from tmux before the server can watch for a signal.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[parallel]
+async fn a_stop_does_not_wait_for_an_unresponsive_tmux() {
+    let mut service = Supervised::new("autostart_tmux_stop");
+    let pid_file = service.h.home_path().join("tmux-waiting");
+    let bin = service.h.install_path_command("tmux");
+    let script = "#!/bin/sh\ncase \"$*\" in *'set-environment -g -u'*) ;; *) exit 1 ;; esac\n\
+                  echo $$ > \"$HOME/tmux-waiting.new\"\n\
+                  mv \"$HOME/tmux-waiting.new\" \"$HOME/tmux-waiting\"\nexec sleep 60\n";
+    fs::write(bin.join("tmux"), script).unwrap();
+    let mut daemon = service.start();
+    let tmux = wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+        fs::read_to_string(&pid_file).map_err(|error| error.to_string())
+    });
+
+    stop_blocked_start(&service.h);
+    let status = daemon.wait().await.unwrap();
+    assert!(status.success(), "{status}");
+    // aoe kills a tmux command that takes too long, so one that still runs was not waited for.
+    let tmux = nix::unistd::Pid::from_raw(tmux.trim().parse().unwrap());
+    nix::sys::signal::kill(tmux, nix::sys::signal::Signal::SIGKILL)
+        .expect("the stop waited for tmux");
+}
+
+/// Migrations and launch checks hold the lifecycle lock before the start has written its PID file.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[parallel]
+async fn a_stop_ends_a_start_that_still_migrates() {
+    let mut service = Supervised::new("autostart_migration_stop");
+    let home = service.h.home_path().to_path_buf();
+    let app = app_dir_in(&home);
+    let bin = service.h.install_path_command("docker");
+    stop(service.start_ready().await).await;
+    let script = "#!/bin/sh\n: > \"$HOME/docker-waiting\"\nexec sleep 60\n";
+    fs::write(bin.join("docker"), script).unwrap();
+
+    for foreground in [true, false] {
+        // Makes the start retry the import of agent logins from Docker volumes.
+        let attempts = app.join(".v002_volume_import_pending");
+        fs::write(&attempts, "1").unwrap();
+        let _ = fs::remove_file(home.join("docker-waiting"));
+        let args: &[_] = match foreground {
+            true => &["serve", "--foreground", "--core-only"],
+            false => &["daemon", "start"],
+        };
+        let mut daemon = match foreground {
+            true => service.start_with(args),
+            false => tokio::process::Command::from(service.h.cli_command(args))
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap(),
+        };
+        wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+            let waiting = home.join("docker-waiting").exists();
+            waiting.then_some(()).ok_or_else(|| "no migration".into())
+        });
+        assert!(!app.join("serve.pid").exists());
+        if foreground {
+            service.name_unit();
+            service.set_unit_state(daemon.id().unwrap(), "activating");
+        }
+        stop_blocked_start(&service.h);
+        let status = daemon.wait().await.unwrap();
+        assert_eq!(status.success(), foreground, "{status}");
+        let attempts = fs::read_to_string(&attempts).unwrap();
+        assert_eq!(attempts, "1", "the stop waited for the migration");
+        assert_eq!(home.join("unit-stopped").exists(), foreground);
+        let _ = fs::remove_file(home.join("unit-stopped"));
+    }
+}
+
+/// The bundle is fetched before the server starts, so this start is found by its startup report.
 /// It is also the first start of this service, which Clients must know about from then on.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -587,7 +761,8 @@ async fn a_first_start_that_waits_for_its_cityhall_bundle_can_be_stopped() {
         .expect("the held start did not record its service");
 
     stop_blocked_start(&service.h);
-    daemon.wait().await.unwrap();
+    let status = daemon.wait().await.unwrap();
+    assert!(status.success(), "launchd would start it again: {status}");
     assert!(record.exists(), "the stop forgot the service");
 
     fs::remove_file(&record).unwrap();

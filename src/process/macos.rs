@@ -59,7 +59,10 @@ pub(super) fn service_state(_: super::ServiceManager, label: &str) -> super::Ser
             .stdin(std::process::Stdio::null());
         match super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) {
             Ok(Some(output)) if output.status.success() => {
-                return super::ServiceState::Loaded(format!("{sudo}launchctl kickstart {target}"));
+                return super::ServiceState::Loaded(format!(
+                    "{sudo}launchctl kickstart {}",
+                    shell_words::quote(&target)
+                ));
             }
             Ok(Some(output)) if output.status.code() == Some(NO_SUCH_SERVICE) => {}
             // Over SSH, the domain of the graphical login can be missing.
@@ -71,6 +74,11 @@ pub(super) fn service_state(_: super::ServiceManager, label: &str) -> super::Ser
     } else {
         super::ServiceState::Unknown
     }
+}
+
+/// launchd goes by the exit status alone.
+pub(super) fn stop_unready_service(_: &super::Service, _: u32) -> bool {
+    true
 }
 
 /// A fixed-size disk image. The caller owns the recovery marker and must settle
@@ -1699,6 +1707,13 @@ fn children_map_from(processes: impl IntoIterator<Item = ListedProcess>) -> Hash
             .push(process.pid);
     }
     children_map
+}
+
+pub(super) fn connect_systemd_socket(
+    socket: &std::os::unix::net::UnixDatagram,
+    destination: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    socket.connect(destination)
 }
 
 /// Capture holds audit tokens, not descriptors.

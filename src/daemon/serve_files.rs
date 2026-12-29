@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use super::serve_launch::launch_file;
-use crate::process::{is_plain_service_name, Service, ServiceState};
+use crate::process::{is_service_name, Service, ServiceState};
 
 /// Outlives the Daemon, unlike the rest of the serve state, so a Client can tell a restart
 /// by the service manager from a Daemon that nobody runs. The app dir can be synced or copied, so
@@ -33,11 +33,11 @@ pub fn record_service(service: Option<Service>) -> Result<()> {
     }
 }
 
-/// The service that ran the last Daemon here. A name that is not a plain one does not count.
+/// The service that ran the last Daemon here. A name that no unit can have does not count.
 pub fn recorded_service() -> Option<Service> {
     let raw = service_file().ok()?.read().ok()??;
     let mut service: Service = serde_json::from_str(&raw).ok()?;
-    service.name = service.name.filter(|name| is_plain_service_name(name));
+    service.name = service.name.filter(|name| is_service_name(name));
     Some(service)
 }
 

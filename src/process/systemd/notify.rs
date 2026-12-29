@@ -12,10 +12,7 @@ pub(crate) fn requested() -> bool {
 
 fn connect(destination: &std::ffi::OsStr) -> std::io::Result<std::os::unix::net::UnixDatagram> {
     let socket = std::os::unix::net::UnixDatagram::unbound()?;
-    #[cfg(target_os = "linux")]
     crate::process::platform::connect_systemd_socket(&socket, destination)?;
-    #[cfg(not(target_os = "linux"))]
-    socket.connect(destination)?;
     Ok(socket)
 }
 

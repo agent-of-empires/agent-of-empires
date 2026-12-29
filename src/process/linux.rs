@@ -35,24 +35,66 @@ pub(super) fn has_service_manager(manager: super::ServiceManager) -> bool {
     manager != super::ServiceManager::Launchd
 }
 
+fn systemctl(manager: super::ServiceManager) -> Command {
+    let mut command = Command::new("systemctl");
+    if manager == super::ServiceManager::SystemdUser {
+        command.arg("--user");
+    }
+    command.stdin(Stdio::null());
+    command
+}
+
+/// A `Type=notify` unit that exits before READY fails with `protocol`, which `Restart=on-failure`
+/// restarts. Only a stop through systemd prevents that.
+pub(super) fn stop_unready_service(service: &super::Service, pid: u32) -> bool {
+    let Some(unit) = service.name.as_deref() else {
+        return false;
+    };
+    let mut query = systemctl(service.manager);
+    query.args(["show", "-p", "MainPID", "-p", "ActiveState"]);
+    query.args(["-p", "SubState", "--", unit]);
+    let Ok(Some(output)) = super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) else {
+        return false;
+    };
+    let output = String::from_utf8_lossy(&output.stdout);
+    let property = |name: &str| {
+        let mut lines = output.lines();
+        lines.find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+    };
+    let (Some(main_pid), Some(state)) = (property("MainPID"), property("ActiveState")) else {
+        return false;
+    };
+    // A unit that runs another process does not start this one again, and one that is ready takes
+    // its exit for a success. While systemd runs `ExecStop`, which can be this very command, a stop
+    // request would cancel the start that follows in a `systemctl restart`.
+    if main_pid != pid.to_string()
+        || matches!(state, "active" | "reloading")
+        || property("SubState") == Some("stop")
+    {
+        return true;
+    }
+    let mut stop = systemctl(service.manager);
+    // It succeeds once systemd has queued the stop, which also cancels a restart.
+    stop.args(["--no-ask-password", "--no-block", "stop", "--", unit]);
+    super::run_with_timeout(&mut stop, super::SERVICE_QUERY_TIMEOUT)
+        .is_ok_and(|output| output.is_some_and(|output| output.status.success()))
+}
+
 pub(super) fn service_state(manager: super::ServiceManager, unit: &str) -> super::ServiceState {
     let user = manager == super::ServiceManager::SystemdUser;
-    let mut query = Command::new("systemctl");
-    if user {
-        query.arg("--user");
-    }
-    query
-        .args(["show", "-p", "LoadState", "--value", unit])
-        .stdin(Stdio::null());
+    let mut query = systemctl(manager);
+    query.args(["show", "-p", "LoadState", "--value", "--", unit]);
     let output = match super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) {
         Ok(Some(output)) if output.status.success() => output.stdout,
         _ => return super::ServiceState::Unknown,
     };
+    let dashes = if unit.starts_with('-') { "-- " } else { "" };
+    let unit = shell_words::quote(unit);
     match String::from_utf8_lossy(&output).trim() {
         "" => super::ServiceState::Unknown,
         "not-found" => super::ServiceState::NotLoaded,
-        _ if user => super::ServiceState::Loaded(format!("systemctl --user start {unit}")),
-        _ => super::ServiceState::Loaded(format!("sudo systemctl start {unit}")),
+        _ if user => super::ServiceState::Loaded(format!("systemctl --user start {dashes}{unit}")),
+        _ => super::ServiceState::Loaded(format!("sudo systemctl start {dashes}{unit}")),
     }
 }
 

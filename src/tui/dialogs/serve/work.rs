@@ -69,7 +69,7 @@ pub(super) enum JobResult {
         cloudflare: TransportStatus,
         target: TuiControlTarget,
     },
-    Stopped,
+    Stopped(Option<String>),
     Reset {
         port: Option<u16>,
         result: Result<(), String>,
@@ -226,7 +226,7 @@ pub(super) fn run_job(job: Job, control: &Control, runtime: &tokio::runtime::Run
             });
             control.finish_mutation();
             match stopped {
-                Ok(()) => JobResult::Stopped,
+                Ok(note) => JobResult::Stopped(note),
                 Err(error) => {
                     tracing::warn!(target: "tui.dialog", %error, "Serve stop did not complete");
                     JobResult::Failed(format!(
