@@ -471,10 +471,11 @@ fn default_show_spans() -> bool {
 #[setting_section(name = "acp", category = "Acp")]
 pub struct AcpConfig {
     /// Whether the structured view is offered, and which view new sessions
-    /// open in. `off` hides the structured option everywhere: the new-session
-    /// dialog and wizard, and switching a terminal session into it.
-    /// `terminal` and `structured` offer it on every surface and preselect that
-    /// view; the toggle still wins per session. Opening structured sessions and
+    /// open in. `off` hides structured view in the Web wizard and the CLI, and
+    /// hides switching a terminal session into it. `terminal` and `structured`
+    /// preselect that view where a create chooses one; the TUI new-session
+    /// dialog still creates Terminal view sessions (a fork of a Structured view
+    /// conversation keeps Structured view). Opening structured sessions and
     /// switching one back to a terminal are never gated. A structured session
     /// runs the ACP adapter, so it never registers with Claude's Remote Control
     /// app (#3517).
@@ -483,18 +484,19 @@ pub struct AcpConfig {
         label = "New Sessions open in",
         widget = "select",
         options = "auto:Auto,off:Off,terminal:Terminal view,structured:Structured view",
-        summary = "Auto preselects Structured view for new Sessions in the Web dashboard and Terminal view in the terminal app. Off removes Structured view from the new Session dialog and the view switch; you can still switch a Structured view Session to Terminal view."
+        summary = "Auto preselects Structured view for new Sessions in the Web dashboard and Terminal view in the terminal app. The TUI new Session dialog always creates Terminal view Sessions. Off removes Structured view from the new Session wizard and the view switch; you can still switch a Structured view Session to Terminal view."
     )]
     pub structured_view: StructuredView,
     /// Agent names that open a new Session in Structured view whatever
     /// `structured_view` says for the rest, so one Agent can be Structured
     /// while the others keep their own view. `off` still hides Structured view
-    /// everywhere, and an Agent that cannot run it opens terminal.
+    /// everywhere, an Agent that cannot run it opens terminal, and the TUI new
+    /// Session dialog still creates Terminal view Sessions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[setting(
         label = "Agents that open in Structured view",
         widget = "list",
-        summary = "New Sessions for these Agents start in Structured view; every other Agent follows the setting above."
+        summary = "New Sessions for these Agents start in Structured view in the Web dashboard and the CLI; the TUI new Session dialog still creates Terminal view Sessions (a fork of a Structured view conversation keeps Structured view). Every other Agent follows the setting above."
     )]
     pub structured_view_agents: Vec<String>,
     /// Acp agent used when --agent is not specified (e.g. claude-code,
@@ -2615,7 +2617,7 @@ impl SessionConfig {
             }
             if !self.custom_agents.contains_key(name) {
                 tracing::warn!(target: "session.store",
-                    "agent_acp_cmd: '{}' has no matching custom_agents entry; it will not appear in the agent picker",
+                    "agent_acp_cmd: '{}' has no matching custom_agents entry; it will not appear in the Web dashboard's agent picker",
                     name
                 );
             }

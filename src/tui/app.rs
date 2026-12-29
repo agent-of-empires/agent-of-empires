@@ -3659,15 +3659,13 @@ impl App {
                 self.run_background_tool_session(&id, &tool_name);
             }
             // These need the async loop, which drains them after this returns.
-            // The TUI draws only a terminal surface. A worker-runtime Session has
-            // none, so it stays Web-only here and opens in the Web dashboard.
             Action::OpenStructuredView(id) => {
                 if self
                     .home
                     .get_instance(&id)
                     .is_some_and(|inst| inst.is_structured())
                 {
-                    self.set_status("Open it in the Web dashboard. This Session has no terminal.");
+                    self.offer_terminal_for_worker_session(&id);
                 } else {
                     self.pending_structured_view_open = Some(id);
                 }
@@ -3693,10 +3691,19 @@ impl App {
             return Ok(());
         };
         if structured {
-            self.set_status("Open it in the Web dashboard. This Session has no terminal.");
+            self.offer_terminal_for_worker_session(session_id);
             return Ok(());
         }
         self.execute_action(Action::EnterLiveSend(session_id.to_string()), terminal)
+    }
+
+    /// A worker-runtime Session opened in the TUI: it has no terminal surface
+    /// here, so offer the switch to terminal view, and point a Web-only Session
+    /// at the Web dashboard.
+    fn offer_terminal_for_worker_session(&mut self, session_id: &str) {
+        if !self.home.offer_terminal_for_worker_session(session_id) {
+            self.set_status("Open it in the Web dashboard. This Session has no terminal.");
+        }
     }
 
     fn attach_session(
@@ -4150,8 +4157,40 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn entering_a_worker_row_is_refused_and_points_to_the_web_dashboard() {
+    async fn opening_a_worker_row_offers_switch_to_terminal() {
         let (mut app, _guard, id) = app_on_a_structured_row();
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.execute_action(Action::OpenStructuredView(id.clone()), &mut terminal)
+            .unwrap();
+        assert_eq!(
+            app.home.confirm_dialog.as_ref().map(|d| d.action()),
+            Some("switch_view")
+        );
+        assert!(app.update_status.is_none());
+        assert!(app.structured_mount.is_none());
+        assert!(app.home.structured_preview.is_none());
+
+        app.home.confirm_dialog = None;
+        app.dispatch_new_session_attach(&id, &mut terminal).unwrap();
+        assert_eq!(
+            app.home.confirm_dialog.as_ref().map(|d| d.action()),
+            Some("switch_view"),
+            "the attach chord after creation offers the same switch"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn opening_a_web_only_worker_row_points_to_the_web_dashboard() {
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        app.home
+            .mutate_instance(&id, |inst| inst.tool = "worker-only".into());
         let backend =
             crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
         let options = ratatui::TerminalOptions {
@@ -4162,13 +4201,11 @@ mod tests {
         app.execute_action(Action::OpenStructuredView(id), &mut terminal)
             .unwrap();
 
+        assert!(app.home.confirm_dialog.is_none());
         assert_eq!(
             app.update_status.as_ref().map(|s| s.text.as_str()),
             Some("Open it in the Web dashboard. This Session has no terminal.")
         );
-        assert!(app.pending_structured_view_open.is_none());
-        assert!(app.structured_mount.is_none());
-        assert!(app.home.structured_preview.is_none());
     }
 
     /// Two structured rows, with the first selected.

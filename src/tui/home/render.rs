@@ -5158,7 +5158,17 @@ impl HomeView {
                 }
             }
 
-            // A worker row opens in the Web dashboard, so its key says so.
+            // A worker row has no terminal view to open here: Enter offers the
+            // switch to terminal when the Session can run in one, and a Web-only
+            // row only names where it opens.
+            let worker_web_only = matches!(
+                self.flat_items.get(self.cursor),
+                Some(Item::Session { id, .. })
+                    if self.structured_view_selected(id)
+                        && self
+                            .get_instance(id)
+                            .is_none_or(|inst| !inst.terminal_launch_resolves_command())
+            );
             // The Suggested row and a plugin row open with both keys, so they advertise only
             // Enter. Neither is a session: view, tool and group keys do not apply.
             let no_session_keys = self.on_suggested_row() || self.plugin_page_at_cursor().is_some();
@@ -5171,7 +5181,11 @@ impl HomeView {
                 }) => (Some("Collapse"), None),
                 Some(Item::Session { id, .. }) => {
                     if self.structured_view_selected(id) {
-                        (Some("Open Web"), None)
+                        if worker_web_only {
+                            (None, None)
+                        } else {
+                            (Some("Switch"), None)
+                        }
                     } else {
                         (Some("Live"), Some("Attach"))
                     }
@@ -5223,6 +5237,9 @@ impl HomeView {
             }
             if let (Some(tab_action_text), Some(_)) = (tab_action_text, ktab) {
                 groups.push((2, ktab, mk(&tab_label, tab_action_text)));
+            }
+            if worker_web_only {
+                groups.push((0, None, vec![Span::styled("Web only", desc_style)]));
             }
 
             if !no_session_keys {

@@ -171,8 +171,8 @@ fn an_offline_daemon_takes_over_the_home_screen_as_connections() {
     assert!(!screen.contains("Runtime unavailable"), "{screen}");
 }
 
-/// A worker row in Structured view points at the Web dashboard; in Terminal view it
-/// goes live in its terminal.
+/// A worker row in Structured view offers the switch to terminal; a Web-only row
+/// names that it opens only in the Web dashboard; in Terminal view it goes live.
 #[test]
 #[serial]
 fn opening_hints_follow_the_view_on_screen() {
@@ -182,7 +182,7 @@ fn opening_hints_follow_the_view_on_screen() {
         inst.view = crate::session::View::Structured;
     });
     for (mode, label, live) in [
-        (ViewMode::Structured, "Open Web", false),
+        (ViewMode::Structured, "Switch", false),
         (ViewMode::Terminal, "Attach", true),
     ] {
         env.view.view_mode = mode;
@@ -191,4 +191,11 @@ fn opening_hints_follow_the_view_on_screen() {
         assert!(footer.contains(label), "{footer}");
         assert_eq!(footer.contains("Live"), live, "{footer}");
     }
+    env.view
+        .mutate_instance(&id, |inst| inst.tool = "worker-only".into());
+    env.view.view_mode = ViewMode::Structured;
+    let shown = render_home_to_string(&mut env.view, 160, 24);
+    let footer = shown.lines().last().unwrap_or_default();
+    assert!(footer.contains("Web only"), "{footer}");
+    assert!(!footer.contains("Switch"), "{footer}");
 }

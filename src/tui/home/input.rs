@@ -4179,20 +4179,38 @@ impl HomeView {
         .then_some(false)
     }
 
-    /// Confirm before flipping the selected session's view: enabling structured view
-    /// destroys the tmux scrollback, and disabling destroys the ACP transcript unless the
-    /// pairing is CLI-resumable, where the conversation continues via `--resume`
-    /// and the copy says so (#2252). The id is stashed because `ConfirmDialog` carries
-    /// only an action string.
+    /// Confirm before flipping the selected session's view.
     pub(super) fn prompt_switch_view_for_selected(&mut self) {
-        let Some(id) = self.selected_session.clone() else {
-            return;
-        };
-        let Some(to_structured) = self.session_switch_view_target(&id).map(|s| !s) else {
-            return;
+        if let Some(id) = self.selected_session.clone() {
+            self.prompt_switch_view_for_session(&id, false);
+        }
+    }
+
+    /// Opening a worker Session in the TUI: the TUI has no terminal surface for
+    /// it, so offer the Switch to terminal dialog when the Session can run in a
+    /// terminal, naming the Web dashboard as the other way. Returns false for a
+    /// Session that cannot run in a terminal, which stays Web-only.
+    pub(in crate::tui) fn offer_terminal_for_worker_session(&mut self, id: &str) -> bool {
+        if !self
+            .get_instance(id)
+            .is_some_and(|inst| inst.terminal_launch_resolves_command())
+        {
+            return false;
+        }
+        self.prompt_switch_view_for_session(id, true)
+    }
+
+    /// Confirm before flipping `id`'s view: enabling structured view destroys the
+    /// tmux scrollback, and disabling destroys the ACP transcript unless the
+    /// pairing is CLI-resumable, where the conversation continues via `--resume`
+    /// and the copy says so (#2252). The id is stashed because `ConfirmDialog`
+    /// carries only an action string. Returns false when the row cannot switch.
+    fn prompt_switch_view_for_session(&mut self, id: &str, opened_in_tui: bool) -> bool {
+        let Some(to_structured) = self.session_switch_view_target(id).map(|s| !s) else {
+            return false;
         };
         // Mirrors the backend gate (agents::acp_transcript_cli_resumable). See #2252.
-        let keeps_context = self.get_instance(&id).is_some_and(|inst| {
+        let keeps_context = self.get_instance(id).is_some_and(|inst| {
             let registry = crate::acp::AgentRegistry::with_defaults();
             let agent = inst.effective_acp_agent();
             if to_structured {
@@ -4201,39 +4219,53 @@ impl HomeView {
                 inst.terminal_resumes_acp_transcript(&registry, &agent)
             }
         });
+        let web_way = if opened_in_tui {
+            " Or keep Structured view and open this Session in the Web dashboard."
+        } else {
+            ""
+        };
         let (title, body) = if to_structured && keeps_context {
             (
                 "Switch to structured view",
-                "Switch this session to the structured view? The tmux pane and its \
-                 scrollback are cleared, but the conversation continues in structured \
-                 view when it has a saved transcript, otherwise it starts fresh; the \
-                 agent restarts under the aoe serve daemon (a local one is started if \
-                 none is running).",
+                format!(
+                    "Switch this session to the structured view? The tmux pane and its \
+                     scrollback are cleared, but the conversation continues in structured \
+                     view when it has a saved transcript, otherwise it starts fresh; the \
+                     agent restarts under the aoe serve daemon (a local one is started if \
+                     none is running).{web_way}"
+                ),
             )
         } else if to_structured {
             (
                 "Switch to structured view",
-                "Switch this session to the structured view? The tmux pane and its \
-                 scrollback are destroyed; the agent restarts under the aoe serve \
-                 daemon (a local one is started if none is running) with a fresh \
-                 conversation.",
+                format!(
+                    "Switch this session to the structured view? The tmux pane and its \
+                     scrollback are destroyed; the agent restarts under the aoe serve \
+                     daemon (a local one is started if none is running) with a fresh \
+                     conversation.{web_way}"
+                ),
             )
         } else if keeps_context {
             (
                 "Switch to terminal",
-                "Switch this session back to a tmux terminal? The conversation \
-                 continues in the terminal when it can be resumed with `--resume`, \
-                 otherwise the agent starts fresh; the structured view is closed.",
+                format!(
+                    "Switch this session back to a tmux terminal? The conversation \
+                     continues in the terminal when it can be resumed with `--resume`, \
+                     otherwise the agent starts fresh; the structured view is closed.{web_way}"
+                ),
             )
         } else {
             (
                 "Switch to terminal",
-                "Switch this session back to a tmux terminal? The structured \
-                 conversation is closed; the agent restarts in a fresh terminal pane.",
+                format!(
+                    "Switch this session back to a tmux terminal? The structured \
+                     conversation is closed; the agent restarts in a fresh terminal pane.{web_way}"
+                ),
             )
         };
-        self.pending_switch_view_session = Some(id);
-        self.confirm_dialog = Some(ConfirmDialog::new(title, body, "switch_view"));
+        self.pending_switch_view_session = Some(id.to_string());
+        self.confirm_dialog = Some(ConfirmDialog::new(title, &body, "switch_view"));
+        true
     }
 
     /// The selected session's id when it is a previewable structured row: not mid

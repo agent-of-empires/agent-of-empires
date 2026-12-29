@@ -315,7 +315,7 @@ Give the agent an ACP launch command; it must speak the [Agent Client Protocol](
 "oc-superpowers" = "ocp run sp acp"
 ```
 
-The value is split into argv and executed with no shell, so wrap explicitly for shell features (`sh -lc '...'`). A matching `custom_agents` entry is needed only for the agent picker, not for an explicit ACP switch target. Built-in names take precedence. The TUI new-session dialog lists an Agent configured only with `agent_acp_cmd` and refuses to create it, naming the Web dashboard, because it can run only in Structured view.
+The value is split into argv and executed with no shell, so wrap explicitly for shell features (`sh -lc '...'`). A matching `custom_agents` entry is needed only for the agent picker, not for an explicit ACP switch target. Built-in names take precedence. The TUI new-session dialog lists an Agent configured only with `agent_acp_cmd` and refuses to create it, naming the Web dashboard, because it can run only in Structured view. The Web dashboard's agent picker lists such an Agent only when `custom_agents` also has a non-empty entry for it, so the TUI listing does not mean it is available there.
 
 A structured session of such an agent can be forked when the agent also declares `agent_execution_as` and `agent_config_dir` for a built-in whose adapter forks (currently `claude`). The fork runs `session/fork` through the agent's own command and stays in the parent's profile, since another profile can give the same name another command and store. It fails, rather than starting an empty session, when that command's adapter does not advertise `session/fork`. `agent_detect_as` alone does not enable it.
 
