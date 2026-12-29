@@ -6,6 +6,8 @@ import {
   openDiffSession,
   setupDiffSession,
 } from "./helpers/diffMocks";
+import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { installSidebarMocks } from "./helpers/sidebarMocks";
 import { iPhone13 } from "./helpers/viewports";
 import { openWizard } from "./helpers/wizard";
 
@@ -105,6 +107,96 @@ test("Escape closes only the top dialog, whichever one Help is stacked with", as
   await page.keyboard.press("Escape");
   await expect(tips).toBeHidden();
   await expect(help).toBeVisible();
+  // Now on top, Help has the focus, so the arrow keys scroll it.
+  const content = help.getByRole("group", { name: "Help" });
+  await expect(content).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(help).toBeHidden();
+
+  const more = page.getByRole("button", { name: "More options" });
+  await more.click();
+  await page.getByRole("menuitem", { name: "Tips" }).click();
+  await expect(tips).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(tips).toBeHidden();
+  await expect(more).toBeFocused();
+
+  // About gives the focus back to ⋯, behind Help; Help takes it, and returns it there.
+  await more.click();
+  await page.getByRole("menuitem", { name: "About" }).click();
+  await expect(about).toBeVisible();
+  await page.keyboard.press("?");
+  await expect(help).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(about).toBeHidden();
+  await expect(content).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(more).toBeFocused();
+});
+
+test("Escape closes the snooze picker over Help, and Help with the next one", async ({ page }) => {
+  const mock = await mockAcpSession(page, { title: "Garden planner", sessionFields: { acp_agent: "claude" } });
+  await openStructuredSession(page, mock);
+  await page.getByRole("button", { name: "More options" }).click();
+  await page.getByRole("menuitem", { name: "Help" }).click();
+  const help = page.getByRole("dialog", { name: "Help" });
+  await expect(help).toBeVisible();
+  await pressShortcut(page, "ControlOrMeta+k");
+  await page.getByPlaceholder("Search actions, sessions, settings…").fill("snooze");
+  await page.getByRole("option", { name: "Snooze…" }).click();
+  const picker = page.getByTestId("snooze-modal");
+  await expect(picker).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(picker).toBeHidden();
+  await expect(help).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(help).toBeHidden();
+});
+
+for (const { name, opener, key, item } of [
+  { name: "New group", opener: "sidebar-view-toggle", key: "Enter", item: "sidebar-view-new-group" },
+  { name: "Snooze session", opener: "sidebar-session-row", key: "Shift+F10", item: "sidebar-context-menu-snooze" },
+]) {
+  test(`${name} closes over Help with one Escape, and Help takes the focus`, async ({ page }) => {
+    await installSidebarMocks(page, {
+      sessions: [{ id: "s-1", title: "Garden planner", project_path: "/tmp/garden", branch: "feat/beds" }],
+    });
+    await page.goto("/");
+    const control = page.getByTestId(opener);
+    await control.press(key);
+    // The menu takes the focus a moment after it opens.
+    await expect(control).not.toBeFocused();
+    await page.getByTestId(item).press("Enter");
+    const picker = page.getByRole("dialog", { name });
+    await picker.getByRole("button").first().focus();
+    await page.keyboard.press("?");
+    const help = page.getByRole("dialog", { name: "Help" });
+    await expect(help.getByTestId("help-symbols")).toBeVisible();
+
+    await page.keyboard.press("Escape");
+    await expect(picker).toBeHidden();
+    // Soon, since the next poll renders Help and would hide a missed close.
+    await expect(help.getByRole("group", { name: "Help" })).toBeFocused({ timeout: 1000 });
+    await page.keyboard.press("Escape");
+    await expect(help).toBeHidden();
+    await expect(control).toBeFocused();
+  });
+}
+
+test("New group is in front of Help, and the command palette in front of New group", async ({ page }) => {
+  await installSidebarMocks(page, { sessions: [] });
+  await page.goto("/");
+  await page.getByTestId("sidebar-view-toggle").click();
+  await page.getByTestId("sidebar-view-new-group").click();
+  const cancel = page.getByRole("dialog", { name: "New group" }).getByRole("button", { name: "Cancel" });
+  await cancel.focus();
+  await page.keyboard.press("?");
+  await expect(page.getByTestId("help-symbols")).toBeVisible();
+  // A trial click fails while something covers the control.
+  await cancel.click({ trial: true, timeout: 5000 });
+  await pressShortcut(page, "ControlOrMeta+k");
+  await page.getByPlaceholder("Search actions, sessions, settings…").click({ trial: true, timeout: 5000 });
 });
 
 test.describe("on a phone", () => {

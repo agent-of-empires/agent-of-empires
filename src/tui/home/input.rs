@@ -980,15 +980,15 @@ impl HomeView {
                 .is_some()
     }
 
-    /// Click on the usage-count line's `+ share` or `- no`, answering it like the key.
-    pub fn handle_telemetry_ask_click(&mut self, col: u16, row: u16) -> bool {
+    /// Click on one of the question line's answers, the same as its key.
+    pub fn handle_home_ask_click(&mut self, col: u16, row: u16) -> bool {
         if self.has_non_live_send_overlay() {
             return false;
         }
-        let Some(opt_in) = crate::tui::dialogs::hit(&self.telemetry_ask_targets, col, row) else {
+        let Some(yes) = crate::tui::dialogs::hit(&self.home_ask_targets, col, row) else {
             return false;
         };
-        self.answer_telemetry_ask(opt_in);
+        self.answer_home_ask(yes);
         true
     }
 
@@ -1484,6 +1484,20 @@ impl HomeView {
                     self.info_dialog =
                         Some(InfoDialog::new("Could Not Archive Group", &e.to_string()));
                 }
+                None
+            }
+            "archive_unused" => {
+                if let Err(e) = self.archive_unused() {
+                    tracing::warn!(target: "tui.input", "unused sessions not archived: {e:#}");
+                    self.info_dialog = Some(InfoDialog::new(
+                        "Could Not Archive Sessions",
+                        "Nothing was archived, because AoE is reconnecting or still working on another change. Wait a moment, then try again.",
+                    ));
+                }
+                None
+            }
+            "stop_marking_unused" => {
+                self.save_unused_setting(crate::session::config::UnusedSessions::Off);
                 None
             }
             "approve_suggestion_hooks" => {
@@ -3630,14 +3644,13 @@ impl HomeView {
             // After the registry, so a user binding on `+` or `-` still wins. Only a
             // question on screen takes an answer.
             KeyCode::Char(c @ ('+' | '-'))
-                if self.telemetry_ask
-                    && !self.telemetry_ask_targets.is_empty()
+                if !self.home_ask_targets.is_empty()
                     && !self.home_takes_char(c)
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                self.answer_telemetry_ask(c == '+');
+                self.answer_home_ask(c == '+');
             }
             // After the registry, so a user binding on `.` still wins. Only a line on
             // screen takes the key.
@@ -4176,7 +4189,7 @@ impl HomeView {
 
     /// Confirm before flipping the selected session's view: enabling structured view
     /// destroys the tmux scrollback, and disabling destroys the ACP transcript unless the
-    /// pairing is CLI-resumable (claude), where the conversation continues via `--resume`
+    /// pairing is CLI-resumable, where the conversation continues via `--resume`
     /// and the copy says so (#2252). The id is stashed because `ConfirmDialog` carries
     /// only an action string.
     pub(super) fn prompt_switch_view_for_selected(&mut self) {
@@ -4187,9 +4200,15 @@ impl HomeView {
             return;
         };
         // Mirrors the backend gate (agents::acp_transcript_cli_resumable). See #2252.
-        let keeps_context = self
-            .get_instance(&id)
-            .is_some_and(|inst| inst.acp_transcript_cli_resumable(&inst.effective_acp_agent()));
+        let keeps_context = self.get_instance(&id).is_some_and(|inst| {
+            let registry = crate::acp::AgentRegistry::with_defaults();
+            let agent = inst.effective_acp_agent();
+            if to_structured {
+                inst.acp_transcript_cli_resumable(&registry, &agent)
+            } else {
+                inst.terminal_resumes_acp_transcript(&registry, &agent)
+            }
+        });
         let (title, body) = if to_structured && keeps_context {
             (
                 "Switch to structured view",
@@ -4711,22 +4730,13 @@ impl HomeView {
             return;
         }
 
-        match DiffView::new_for_session(
+        self.diff_view = Some(DiffView::new_for_session(
             repo_path,
             Some(session_id_owned),
             profile,
             base_override,
             worktree_base,
-        ) {
-            Ok(view) => self.diff_view = Some(view),
-            Err(e) => {
-                tracing::error!(target: "tui.input", "Failed to open diff view: {}", e);
-                self.info_dialog = Some(InfoDialog::new(
-                    "Error",
-                    &format!("Failed to open diff view: {}", e),
-                ));
-            }
-        }
+        ));
     }
 
     /// Ask the daemon to auto-name the selected canonical session.

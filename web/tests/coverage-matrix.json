@@ -3110,7 +3110,11 @@
       "id": "sidebar.system-health",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/api.test.ts", "src/components/__tests__/SystemHealthStrip.test.tsx"],
+      "specs": [
+        "src/lib/api.test.ts",
+        "src/components/__tests__/SystemHealthStrip.test.tsx",
+        "tests/sidebar-chrome.spec.ts"
+      ],
       "components": [
         "web/src/lib/systemHealth.ts",
         "web/src/lib/sessionFlagGate.ts",
@@ -3556,7 +3560,8 @@
         "web/src/components/sidebar/SidebarGroupHeader.tsx",
         "web/src/components/sidebar/FilterMenu.tsx",
         "web/src/components/sidebar/FilterChips.tsx",
-        "web/src/components/sidebar/useMenuFilters.ts"
+        "web/src/components/sidebar/useMenuFilters.ts",
+        "web/src/components/sidebar/useFitInList.ts"
       ],
       "notes": "The result line, Needs you's global count, the empty state with Clear filters, and Escape kept from the app. The Filter menu (#6451): a Status pick combining with the text, and its chip, which says so and removes it. An open bar comes back with its filters after a reload."
     },
@@ -7007,6 +7012,14 @@
         "web/src/hooks/useSidebarTriage.ts"
       ],
       "notes": "Hidden rows fold into the Hidden section above the footer, which counts them but none that need you; a query opens it and lists matches under their hidden Group's header, while Needs you leaves hidden rows out. Selection ranges walk the section in render order. A shared worktree splits into a row per hiding mark, and Archive all takes only the live Sessions its header lists. A snoozed Session lists in the footer while its hidden sibling stays in the section. Hiding the only Group or row moves focus to the section's toggle; unhiding or pinning a row out of it keeps focus on the row. Hide sends PATCH /hidden; a row hidden by its Group sends PATCH /api/groups/hide for that Group. The daemon side is covered by the Rust hide tests in #7368."
+    },
+    {
+      "id": "triage.unused-sessions",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/__tests__/WorkspaceSidebarView.test.tsx"],
+      "components": ["web/src/components/sidebar/UnusedLine.tsx", "web/src/components/sidebar/rowModel.ts"],
+      "notes": "Rows the Daemon marks as unused say so, and one click archives them all in one request, then offers to do it automatically. Which Sessions are unused, and leaving out one used in the meantime, is covered by the Rust tests in src/session/unused.rs and src/server/unused.rs."
     },
     {
       "id": "triage.api-wire-format",

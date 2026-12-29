@@ -417,10 +417,9 @@ pub struct SwitchProviderResponse {
     /// new provider's default, because model ids are provider-specific.
     pub model_cleared: bool,
     pub status: String,
-    /// Whether the new provider starts over without the session's conversation, known before
-    /// it starts: its adapter reported it cannot load one. `false` does not prove a resume:
-    /// a load the provider refuses after the response also resets the conversation, which
-    /// the transcript then shows as a context reset.
+    /// Whether the agent opened a fresh conversation on the new provider, because its adapter
+    /// cannot load the session's one or the load failed. The transcript shows it as a context
+    /// reset.
     #[serde(default)]
     pub context_reset: bool,
 }

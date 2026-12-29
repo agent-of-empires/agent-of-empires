@@ -496,6 +496,8 @@ Native clients classify errors from the status and one `AoE-Error-Code` response
 
 Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard cannot open the socket while the protocols differ. After a close, it retries up to seven times and then stops retrying automatically. It does not reload itself; the dashboard update banner offers a reload.
 
+A session counts as open, and so as used, while this socket is. A client that only previews it adds `preview=1`: the session can then still become [unused](#post-apisessionsarchive-unused), until the client sends `{"opened":true}` because its user opened it, and again after `{"opened":false}`.
+
 Raw events leave out `PromptHandoffFailed` (a stored prompt whose handoff to the worker failed) unless the client asks for it, because older clients of the same protocol version can't decode it. Add `handoffs=1` to `GET /api/sessions/{id}/acp/replay` for raw frames, or to `/sessions/{id}/acp/ws`, where it also works with `frames=0`. The event names the prompt's `row_id` and, in `failure`, the `outcome` (`refused` or `unknown`), the `reason` and the `attempt`: the `seq` of the `UserPromptSent` that failed. A later `UserPromptSent` with the same id is a new attempt, so ignore a failure whose `attempt` is not the prompt's latest `seq`. Transcript rows need no opt-in: they carry the same data as `prompt_seq` and `handoff_failure`.
 
 The option changes which events are sent, not the cursors. A failure keeps its own `seq`, so it is valid as `since`. Without the option, `seq` can skip values, and `next_cursor` and `highest_seq` still count the events left out: page by `next_cursor`, not by the last frame. Adding the option later sends only failures after `since`, or after `base_seq` when the socket starts there. The rows a reconnect brings start there too, so a client that still shows an earlier prompt labels it from the event, by `row_id` and `attempt`.
@@ -903,6 +905,9 @@ structured, its container isn't running, or the agent has exited to a shell or i
 poll that skips an unchanged screen keeps the previous mode, unless the pane has died or is back at
 a shell. A command-override session keeps its mode at a shell while its pane lives.
 
+A row of an [unused session](guides/web/dashboard.md#unused-sessions) carries `unused_since`, the
+time its unused days count from.
+
 **Example**
 
 ```bash
@@ -956,10 +961,9 @@ the message says what to do. Its response carries
 `provider`, `model_cleared`, `status` and `context_reset`. `model_cleared` is
 `true` when the switch reset a model the session had chosen; the adapter's
 configured default or a model pin can still decide the next one. `context_reset` is `true` when
-the new provider starts a fresh conversation because the session's adapter
-reported it cannot load one; `aoe acp switch-provider` then prints a warning. `false` is not proof of a resume: the provider loads the conversation
-after the response, and a load it refuses also starts a fresh one, which the
-transcript shows as a context reset. A plugin row's `acp_names`
+the agent opened a fresh conversation on the new provider, because its adapter
+cannot load the session's one or the load failed; the transcript then shows a
+context reset, and `aoe acp switch-provider` prints a warning. A plugin row's `acp_names`
 lists the ACP agent id and aliases its structured sessions run under, which
 share its `providers`.
 
@@ -1520,6 +1524,14 @@ admission is skipped.
 A target refused because its lifecycle is busy has a definite failure, not
 an unconfirmed result. A lost receipt is not evidence that no sessions
 restarted. Inspect the same Daemon and profile before issuing another restart.
+
+## POST /api/sessions/archive-unused
+
+Archives the unused sessions in `{"ids": [...]}` and stops what runs in them. The Daemon checks each one
+again right before. Returns `{"archived": [...], "failed": [...], "automatic": false}`. `failed` has those
+that aren't archived, or not known to be; a session that is gone, or no longer unused, is in neither list.
+`automatic` is true when the Daemon archives unused sessions by itself.
+Read-only and CityHall Daemons refuse with `403`.
 
 ## POST /api/sessions/{id}/restart
 

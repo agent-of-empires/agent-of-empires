@@ -231,12 +231,9 @@ impl DockerContainer {
         Ok(())
     }
 
-    /// Undoes a switch to the agent that `identity` names, which set a container aside and whose
-    /// agent never ran: removes the one built for it and takes the replaced one back.
+    /// Undoes a switch to the agent that `identity` names, which found no container for it and
+    /// whose agent never ran: removes the one built for it and takes a replaced one back.
     pub fn undo_switch(&self, identity: &str) -> Result<()> {
-        if self.asides()?.is_empty() {
-            return Ok(());
-        }
         if self.exists()? && self.agent_tool()?.as_deref() == Some(identity) {
             self.remove(true)?;
         }
@@ -262,6 +259,12 @@ impl DockerContainer {
         Ok(recorded.is_some()
             && self.asides()?.contains(&old)
             && recorded == Some(self.runtime.inspect_container_id(&old)?.as_str()))
+    }
+
+    /// Whether the session has a container that its row does not name (`recorded`), as an agent
+    /// or provider switch that was cut off leaves one.
+    pub fn is_unrecorded(&self, recorded: Option<&str>) -> Result<bool> {
+        Ok(self.exists()? && recorded != Some(self.id()?.as_str()))
     }
 
     /// Leaves the replaced container alone when the row still names it (`recorded`): whoever

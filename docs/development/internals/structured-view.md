@@ -439,9 +439,9 @@ failure on either leg abandons the page without advancing its cursor.
 
 The TUI loads the newest page of rows (`before` past the head, 1,000 events) on
 open and after a lag. On open, up to five older pages follow within two seconds
-until one holds a prompt, so that a long answer comes with its own. The TUI pages
-older rows in front of them when the reader scrolls to the top, keeping the row
-at the top of the pane in place. A `transcript_snapshot` whose `base_seq` is
+until one holds a prompt that isn't marked **Not sent**, so that a long answer
+comes with its own. The TUI pages older rows in front of them when the reader
+scrolls to the top, keeping the row at the top of the pane in place. A `transcript_snapshot` whose `base_seq` is
 below the rows held puts its older rows in front of them. One with
 `has_more_history` merges when the rows held
 reach its `base_seq`; otherwise the TUI drops them and loads the tail again.

@@ -494,7 +494,7 @@ async fn listen_to_acp_events(
                 });
         }
 
-        // Retract resolved approvals on every device.
+        // Retract resolved approvals.
         if let crate::acp::state::Event::ApprovalResolved { nonce, decision } = frame.event.as_ref()
         {
             record_approval_decision(&state, *decision);
@@ -1213,7 +1213,8 @@ async fn persist_assigned_observation(
                 if correlated && !unsaved {
                     row.attest_launch_default_store(observed.as_ref());
                     if let AcpSessionChange::Assigned(assigned) = &change {
-                        row.record_observed_acp_store(assigned, observed.as_ref());
+                        let agents = crate::acp::AgentRegistry::with_defaults();
+                        row.record_observed_acp_store(&agents, assigned, observed.as_ref());
                     }
                 }
                 Ok(())
@@ -2503,7 +2504,8 @@ pub(crate) fn adopt_conversation(
     let change = AcpSessionChange::Assigned(conversation.to_owned());
     apply_acp_session_change(row, &id, Some(&change), true, true);
     row.attest_launch_default_store(observed);
-    row.record_observed_acp_store(conversation, observed);
+    let agents = crate::acp::AgentRegistry::with_defaults();
+    row.record_observed_acp_store(&agents, conversation, observed);
 }
 
 /// What an event tells the ACP-session-id listener to do. `None` means

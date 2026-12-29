@@ -725,11 +725,11 @@ Set the resume target for a session; an agent whose exact native resume AoE cann
 ###### **Arguments:**
 
 * `<IDENTIFIER>` — Session ID or title
-* `<SESSION_ID>` — Conversation to resume. An empty string requests a one-shot fresh start, which only a terminal session can take: a structured session keeps its ACP conversation and needs the native ID plus an explicit `--store` and a bound Claude conversation
+* `<SESSION_ID>` — Conversation to resume. An empty string requests a one-shot fresh start, which only a terminal session can take: a structured session keeps its ACP conversation and needs the native ID plus an explicit `--store`, for an agent that supports it (Claude Code does)
 
 ###### **Options:**
 
-* `--store <STORE>` — Assert the native store: the Claude config root (the directory containing `projects/`), or a Pi/OMP transcript file
+* `--store <STORE>` — Where the agent saved the conversation: its settings folder (for Claude, the one that contains `projects/`), or a Pi/OMP transcript file
 
 
 
@@ -2179,7 +2179,7 @@ Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...)
 * `attach` — Open the TUI structured view directly for a known session id. Combine with `AOE_DAEMON_URL` (+ `AOE_DAEMON_TOKEN`, or `AOE_DAEMON_PASSPHRASE` against a `--auth=passphrase` daemon) to attach across machines without going through the home session list
 * `switch-agent` — Switch an agent session to a different ACP agent, keeping the transcript. Valid targets are built-in registry agents and any custom agent configured in `[session.agent_acp_cmd]`. The new agent starts fresh; use `aoe acp agents` to list built-in targets. Handy for returning to claude after a rate-limit handoff to codex
 * `switch-account` — Switch a structured session to another account of the same agent, keeping the conversation. Accounts are tool names with their own `[session.agent_config_dir]`; the transcript is copied into the new account's store and the worker resumes it. A session parked on a rate limit continues with the interrupted prompt. Refuses, changing nothing, where the swap would start a fresh conversation (not Claude, no recorded conversation, other agent)
-* `switch-provider` — Re-route a session to another LLM provider its agent declares, such as Claude's api, bedrock or vertex, keeping the transcript. Refused mid-turn; once idle the worker restarts and resumes the same conversation, with a warning when it starts a new one because its adapter cannot load it. Credentials are not provisioned by this: the target provider's own variables must already be set on the host (for example `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION` for vertex). The session's chosen model resets, because model ids differ between providers; the adapter's configured default or a pin can still decide the next one
+* `switch-provider` — Re-route a session to another LLM provider its agent declares, such as Claude's api, bedrock or vertex, keeping the transcript. Refused mid-turn; once idle the worker restarts and resumes the same conversation, with a warning when it had to start a new one because it could not load it. Credentials are not provisioned by this: the target provider's own variables must already be set on the host (for example `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION` for vertex). The session's chosen model resets, because model ids differ between providers; the adapter's configured default or a pin can still decide the next one
 
 
 
@@ -2467,7 +2467,7 @@ Switch a structured session to another account of the same agent, keeping the co
 
 ## `aoe acp switch-provider`
 
-Re-route a session to another LLM provider its agent declares, such as Claude's api, bedrock or vertex, keeping the transcript. Refused mid-turn; once idle the worker restarts and resumes the same conversation, with a warning when it starts a new one because its adapter cannot load it. Credentials are not provisioned by this: the target provider's own variables must already be set on the host (for example `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION` for vertex). The session's chosen model resets, because model ids differ between providers; the adapter's configured default or a pin can still decide the next one
+Re-route a session to another LLM provider its agent declares, such as Claude's api, bedrock or vertex, keeping the transcript. Refused mid-turn; once idle the worker restarts and resumes the same conversation, with a warning when it had to start a new one because it could not load it. Credentials are not provisioned by this: the target provider's own variables must already be set on the host (for example `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION` for vertex). The session's chosen model resets, because model ids differ between providers; the adapter's configured default or a pin can still decide the next one
 
 **Usage:** `aoe acp switch-provider <SESSION> <PROVIDER>`
 
