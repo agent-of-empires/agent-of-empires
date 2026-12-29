@@ -53,11 +53,13 @@ import AppPublisher from '../../components/AppPublisher.astro';
       <p>
         A test version before 6.0 can keep the sign-in. If the server has a passphrase, sign out in its dashboard before you
         remove it. A server with only a token has no Sign out: delete the app, or, to be sure, give
-        the server a new token. For that, on its computer, run{' '}
-        <code>aoe serve --stop</code>, delete the file <code>serve.token</code> in aoe's folder, and start aoe again as before.
-        Every device then needs the new address. The folder is <code>~/.agent-of-empires</code> on a Mac and{' '}
-        <code>~/.config/agent-of-empires</code> on Linux.
+        the server a new token. On its computer:
       </p>
+      <ol>
+        <li>Run <code>aoe theme dir</code>. It shows a path that ends in <code>themes</code>. The file <code>serve.token</code> is in the folder just above that.</li>
+        <li>Run <code>aoe serve --stop</code>, delete <code>serve.token</code>, and start aoe again as before.</li>
+        <li>Run <code>aoe url</code>. It shows the new address, which every device needs now. If the token in it is still the old one, it was the wrong file.</li>
+      </ol>
 
       <h2>Your sessions and your passphrase</h2>
       <p>
