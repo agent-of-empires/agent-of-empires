@@ -26,23 +26,6 @@ pub struct InspectedContainer {
     pub runtime_handler: Option<String>,
 }
 
-impl InspectedContainer {
-    /// The host's path for `container_path`, unless another kind of mount hides it.
-    pub fn host_path(
-        &self,
-        container_path: &std::path::Path,
-        writable: bool,
-    ) -> Option<std::path::PathBuf> {
-        let others = self.ordinary_mounts.iter().chain(&self.opaque_mounts);
-        host_path_for_mounts(
-            &self.bind_mounts,
-            others.filter_map(|mount| mount.container_path.to_str()),
-            container_path,
-            writable,
-        )
-    }
-}
-
 pub fn host_path_for_mounts<'a>(
     volumes: &[VolumeMount],
     shadow_mounts: impl Iterator<Item = &'a str>,

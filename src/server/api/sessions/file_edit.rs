@@ -91,7 +91,7 @@ static INSPECTS: LazyLock<
 type InspectHook = Box<dyn Fn(&str) -> Option<InspectedContainer>>;
 #[cfg(test)]
 thread_local! {
-    pub(crate) static INSPECT_HOOK: std::cell::RefCell<Option<InspectHook>> = const { std::cell::RefCell::new(None) };
+    static INSPECT_HOOK: std::cell::RefCell<Option<InspectHook>> = const { std::cell::RefCell::new(None) };
 }
 
 fn inspect_fresh(id: &str) -> Option<InspectedContainer> {
@@ -121,18 +121,6 @@ fn inspect_container(id: &str, cached: bool) -> Option<InspectedContainer> {
     inspected
 }
 
-/// The Session's own container with its mounts.
-pub(crate) fn inspect_sandbox(
-    instance: &Instance,
-    cached: bool,
-) -> Result<InspectedContainer, &'static str> {
-    let info = instance.sandbox_info.as_ref();
-    let recorded = info.and_then(|info| info.container_id.as_deref());
-    inspect_container(&instance.id, cached)
-        .filter(|container| recorded == Some(container.id.as_str()))
-        .ok_or("Cannot verify this Sandbox's shared files")
-}
-
 /// `new_name` checks a folder as the parent receiving that entry, which may be a
 /// bind mount's own root; nothing may be mounted at the name. Otherwise the path
 /// is changed as a whole, so no other mount may sit inside it.
@@ -145,10 +133,18 @@ pub(super) fn sandbox_reason(
     if !instance.is_sandboxed() {
         return None;
     }
-    match inspect_sandbox(instance, cached) {
-        Ok(container) => sandbox_mount_reason(&container, canonical, new_name),
-        Err(reason) => Some(reason),
+    let Some(container) = inspect_container(&instance.id, cached) else {
+        return Some("Cannot verify this Sandbox's shared files");
+    };
+    if instance
+        .sandbox_info
+        .as_ref()
+        .and_then(|info| info.container_id.as_deref())
+        != Some(container.id.as_str())
+    {
+        return Some("Cannot verify this Sandbox's shared files");
     }
+    sandbox_mount_reason(&container, canonical, new_name)
 }
 
 fn sandbox_mount_reason(
@@ -172,8 +168,17 @@ fn sandbox_mount_reason(
         return Some("This file is mounted separately in the Sandbox");
     }
     let container_path = FsPath::new(&bind.container_path).join(relative);
-    let shared = container
-        .host_path(&container_path, true)
+    let mapped = crate::containers::container_interface::host_path_for_mounts(
+        &container.bind_mounts,
+        container
+            .ordinary_mounts
+            .iter()
+            .chain(&container.opaque_mounts)
+            .filter_map(|mount| mount.container_path.to_str()),
+        &container_path,
+        true,
+    );
+    let shared = mapped
         .and_then(|path| path.canonicalize().ok())
         .is_some_and(|path| path == canonical);
     let mount_paths = || {
