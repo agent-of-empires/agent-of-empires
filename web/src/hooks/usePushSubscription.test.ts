@@ -303,6 +303,21 @@ describe("usePushSubscription in the phone app", () => {
     expect(await act_(result, "refresh")).toEqual({ kind: "off" });
   });
 
+  it("leaves a phone that is gone to Re-subscribe, which makes new keys", async () => {
+    const app = installApp("granted");
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    const row = { registered: false, owned: false, session_bound: false };
+    installFetch(statusWith(serverSub({ ...row, last_failure: "gone", last_failure_at: "2026-09-01T10:00:00Z" })));
+    for (let i = 0; i < 2; i++) await act_(result, "refresh");
+    expect(called("/api/push/subscribe")).toBe(false);
+    expect(result.current.health).toBe("delivery-failed");
+
+    expect(await act_(result, "enable")).toEqual({ kind: "enabled" });
+    expect(app.unsubscribe).toHaveBeenCalledOnce();
+    expect(app.subscribe).toHaveBeenCalledTimes(2);
+  });
+
   it("registers no keys the app is still about to forget", async () => {
     const app = installApp("granted");
     const { result } = await mountAndSettle();

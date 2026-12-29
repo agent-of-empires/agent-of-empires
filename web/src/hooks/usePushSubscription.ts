@@ -190,10 +190,13 @@ async function refresh() {
     // saves a row the server has not persisted (session_bound false), including a legacy row
     // a passphrase daemon cannot give notification buttons until it re-registers.
     const unbound = status.subscription?.session_bound === false;
+    // The push service gave up this address. Only Enable renews it, and it has to find the failure still noted.
+    const gone = hasFreshGoneFailure(status.subscription ?? null);
     if (
       sub &&
       wanted &&
       perm === "granted" &&
+      !gone &&
       (next === "server-forgot" || (next === "healthy" && !status.subscription) || unbound)
     ) {
       const post = postPush("subscribe", sub.body).catch(() => null);

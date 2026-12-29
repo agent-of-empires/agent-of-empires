@@ -1117,15 +1117,25 @@ impl PushState {
         withdrawn.collect()
     }
 
-    /// Whether a clear withdrew `message` after it was made.
-    fn is_withdrawn<T: Serialize>(&self, message: &T) -> bool {
+    /// Whether `message` may still go to the phone app at `endpoint`, and then notes it. False when
+    /// a clear withdrew it or a newer one with its tag came first.
+    fn note_for_app<T: Serialize>(&self, endpoint: &str, message: &T) -> bool {
         let message = serde_json::to_value(message).unwrap_or_default();
         let (Some(tag), Some(seq)) = (message["tag"].as_str(), message["seq"].as_i64()) else {
-            return false;
+            return true;
         };
-        let shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
-        let cleared = shown.get(tag).and_then(|tag| tag.cleared);
-        cleared.is_some_and(|cleared| seq <= cleared)
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let tag = shown.entry(tag.to_string()).or_default();
+        if tag.cleared.is_some_and(|cleared| seq <= cleared)
+            || tag
+                .devices
+                .get(endpoint)
+                .is_some_and(|latest| seq < *latest)
+        {
+            return false;
+        }
+        tag.add(endpoint, seq);
+        true
     }
 
     /// Remembers a device again whose clear failed, so a later one reaches it.
@@ -2222,14 +2232,19 @@ pub async fn deliver_while<T: Serialize>(
     ttl_secs: u32,
     still_may: impl std::future::Future<Output = bool>,
 ) -> super::push_send::SendOutcome {
+    let to_app = super::push_expo::token(&sub.endpoint).is_some();
+    // The app gets no clears and shows what comes last, so an outdated message would stay there.
+    if to_app && !push.note_for_app(&sub.endpoint, payload) {
+        return super::push_send::SendOutcome::Failed;
+    }
     let outcome = deliver_once(push, login, client, sub, payload, ttl_secs).await;
-    if outcome != super::push_send::SendOutcome::Failed
-        || super::push_expo::token(&sub.endpoint).is_none()
-    {
+    if outcome != super::push_send::SendOutcome::Failed || !to_app {
         return outcome;
     }
-    // The app gets no clears, so a notification withdrawn meanwhile would stay on the phone.
-    if !push.expo.may_retry().await || push.is_withdrawn(payload) || !still_may.await {
+    if !push.expo.may_retry().await
+        || !still_may.await
+        || !push.note_for_app(&sub.endpoint, payload)
+    {
         return outcome;
     }
     deliver_once(push, login, client, sub, payload, ttl_secs).await

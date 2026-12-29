@@ -570,8 +570,33 @@ mod tests {
                 }
             );
             assert_eq!(outcome, want);
+            let cleared = json!({"tag": "session-s-1", "seq": cleared});
+            let withdrawn = deliver(&push, &logins, &client, &phone, &cleared, 60).await;
+            assert_eq!(withdrawn, SendOutcome::Failed);
             assert!(expo.0.try_recv().is_err(), "one more try too many");
         }
+    }
+
+    #[tokio::test]
+    async fn an_older_message_does_not_follow_a_newer_one_about_the_same_thing() {
+        let (_dir, push, logins, _login, mut expo) = signed_in_phone().await;
+        let phone = push.store.get(PHONE).await.unwrap();
+        let client = super::super::push_send::build_client().unwrap();
+        let [older, newer] = [1, 2].map(|seq| json!({"tag": "plugin-desks-card", "seq": seq}));
+        let send = |message| deliver(&push, &logins, &client, &phone, message, 60);
+        let (first, second) = tokio::join!(send(&older), async {
+            let (.., fault) = expo.next().await;
+            let ok = json!({"data": {"status": "ok", "id": "ticket"}});
+            let (sent, _) = tokio::join!(send(&newer), expo.answer(200, ok));
+            fault.send((503, Value::Null)).unwrap();
+            sent
+        });
+        assert_eq!(
+            (first, second),
+            (SendOutcome::Failed, SendOutcome::Delivered)
+        );
+        assert_eq!(send(&older).await, SendOutcome::Failed);
+        assert!(expo.0.try_recv().is_err(), "the older one went out again");
     }
 
     #[tokio::test]
