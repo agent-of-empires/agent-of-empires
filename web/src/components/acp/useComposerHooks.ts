@@ -100,11 +100,12 @@ export function useDraftPersistence(
     const onHidden = () => {
       if (document.visibilityState === "hidden") flush();
     };
-    window.addEventListener("beforeunload", flush);
+    // The page may stay after this one, so a waiting Send does too.
+    window.addEventListener("beforeunload", save);
     window.addEventListener("pagehide", flush);
     document.addEventListener("visibilitychange", onHidden);
     return () => {
-      window.removeEventListener("beforeunload", flush);
+      window.removeEventListener("beforeunload", save);
       window.removeEventListener("pagehide", flush);
       document.removeEventListener("visibilitychange", onHidden);
       flush();
