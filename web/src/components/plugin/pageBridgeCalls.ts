@@ -2,11 +2,11 @@
 
 import {
   callPluginWorker,
-  fetchPluginUiState,
   fetchPluginSessions,
   invokePluginAction,
   setSessionArchive,
   trashSession,
+  type PluginUiState,
 } from "../../lib/api";
 import { BridgeRefusal, type BridgeCall, type PageTabs } from "../../lib/pluginBridge";
 import { openExternalHref } from "../../lib/pluginHref";
@@ -22,6 +22,7 @@ const MAX_WORKER_REQUESTS = 4;
 export interface PageHost {
   /** The page's running `request` calls. One object per open page, so a poll does not reset the count. */
   workerRequests: { running: number };
+  readUiState: () => Promise<PluginUiState | null>;
   /** `newTab` opens the session page in a new browser tab, split view or not. */
   openSession: (id: string, newTab: boolean) => void;
   /** Resolves with the picked page item's id, or null. */
@@ -44,7 +45,7 @@ export async function runCall(call: BridgeCall, pluginId: string, host: PageHost
       return reply.sessions;
     }
     case "plugins.uiState": {
-      const reply = await readOnceMore(() => fetchPluginUiState());
+      const reply = await readOnceMore(host.readUiState);
       if (!reply) throw new Error("ui state unavailable");
       // `hidden` reveals one of a plugin's settings, so only that plugin's pages get it.
       const pages = reply.pages?.map(({ hidden, ...page }) =>

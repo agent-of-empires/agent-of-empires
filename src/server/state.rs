@@ -391,6 +391,8 @@ pub struct AppState {
     pub plugin_host: Option<Arc<crate::plugin::host::PluginHost>>,
     pub mcp_auth: Arc<crate::server::mcp_auth::LoginManager>,
     pub mcp_callback_base: Option<String>,
+    /// The Tunnel's address, while it answers.
+    pub(super) remote_serve_url: Option<Arc<super::startup::RemoteServeUrl>>,
     /// Tracks in-flight web plugin install / update / uninstall jobs so the
     /// dashboard can tail their host-side log. In-memory; see
     /// `api::plugins::PluginJobRegistry`.
@@ -401,6 +403,7 @@ pub struct AppState {
     /// not treat ordinary polling or a backgrounded PWA as evidence that
     /// somebody is looking at the dashboard.
     pub web_presence: std::sync::Mutex<std::collections::HashMap<WebPresenceKey, WebPresence>>,
+    pub(crate) unused: super::unused::Unused,
     /// Packed sleep-inhibit reconciler snapshot for read-only status reporting:
     /// bit `SLEEP_INHIBIT_SNAPSHOT_ENABLED` is the
     /// `prevent_sleep_when_active` toggle as the reconciler last read it, bit

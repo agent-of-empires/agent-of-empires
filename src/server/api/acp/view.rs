@@ -58,8 +58,7 @@ struct StructuredSeed {
 /// Otherwise a CLI-resumable terminal transcript in `agent_session_id` is
 /// carried into a seeded `session/load` (#2252), if the transcript is present.
 fn resolve_structured_seed(
-    execution_agent: &str,
-    acp_agent: &str,
+    cli_resumable: bool,
     acp_session_id: Option<&str>,
     agent_session_id: Option<&str>,
     import_pending: bool,
@@ -72,8 +71,7 @@ fn resolve_structured_seed(
             import_terminal: false,
         };
     }
-    if crate::agents::acp_transcript_cli_resumable(execution_agent, acp_agent) && transcript_present
-    {
+    if cli_resumable && transcript_present {
         if let Some(id) = agent_session_id.filter(|s| !s.trim().is_empty()) {
             return StructuredSeed {
                 stored_acp_session_id: Some(id.to_string()),
@@ -200,10 +198,11 @@ fn carried_conversation(
     acp_agent: &str,
     sid: Option<&str>,
 ) -> Option<(String, bool)> {
-    let on_disk = row.claude_transcript_on_disk(sid?);
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    let identity = row.execution_identity_name(&registry, acp_agent);
+    let on_disk = row.claude_transcript_on_disk(&identity, sid?);
     let seed = resolve_structured_seed(
-        &row.execution_identity_name(acp_agent),
-        acp_agent,
+        crate::agents::acp_transcript_cli_resumable(&registry, &identity, acp_agent),
         row.acp_session_id.as_deref(),
         sid,
         row.import_pending == Some(true),
@@ -400,8 +399,9 @@ fn spawn_enabled_worker(
         {
             let message = structured_spawn_error_message(&e, &agent_name);
             tracing::warn!(target: "acp.switch", session = %session_id, "spawn after enable: {message}");
-            publish_startup_error_if_current(&state, &session_id, &expected.source_profile,
-                expected.lifecycle_generation, message).await;
+            publish_startup_error_with_cause_if_current(&state, &session_id,
+                &expected.source_profile, expected.lifecycle_generation, message,
+                e.startup_cause(), false).await;
         }
     });
 }
@@ -424,13 +424,15 @@ fn enable_seed(instance: &Instance, acp_agent: &str, resume_sid: Option<&str>) -
         .acp_session_id
         .as_deref()
         .filter(|id| instance.import_pending == Some(true) || Some(*id) != resume_sid);
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    let identity = instance.execution_identity_name(&registry, acp_agent);
     resolve_structured_seed(
-        &instance.execution_identity_name(acp_agent),
-        acp_agent,
+        crate::agents::acp_transcript_cli_resumable(&registry, &identity, acp_agent),
         stored,
         resume_sid,
         instance.import_pending == Some(true),
-        resume_sid.is_some_and(|sid| instance.claude_transcript_on_disk(sid) != Some(false)),
+        resume_sid
+            .is_some_and(|sid| instance.claude_transcript_on_disk(&identity, sid) != Some(false)),
     )
 }
 
@@ -962,7 +964,8 @@ async fn agent_terminal_plan(
                 | TerminalContextResume::ForkPending
                 | TerminalContextResume::PreviousFailure
         );
-    if !instance.acp_transcript_cli_resumable(agent) {
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    if !instance.terminal_resumes_acp_transcript(&registry, agent) {
         return Ok(if resumes_earlier {
             TerminalPlan::ResumesEarlier
         } else {
@@ -1427,7 +1430,7 @@ fn record_retired_handoff_in(
                 }
                 // Rebuild the recorded choice from the retired row.
                 let terminal = row.conversation_state();
-                Some(if chosen_fresh {
+                Some(if chosen_fresh || !row.declaration_resumes() {
                     fresh_terminal_target(terminal)
                 } else {
                     terminal
@@ -4034,6 +4037,41 @@ mod tests {
         Ok((state, [reserved, handoff_outcome(&retired)]))
     }
 
+    /// The check promises a fresh start for such a launch, so the commit must not keep a resume.
+    #[tokio::test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    async fn a_discard_onto_a_resume_less_launch_drops_the_asserted_resume() -> anyhow::Result<()> {
+        let root = tempfile::TempDir::with_prefix_in("aoe-", "/tmp")?;
+        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
+        let plugin = crate::plugin::registry::LoadedPlugin {
+            manifest: toml::from_str(
+                "id = \"aoe.takeover\"\nname = \"Takeover\"\nversion = \"1.0.0\"\n\
+                 api_version = 75\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude\"\n\
+                 [agent_integrations.launch]\n",
+            )?,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        };
+        let _registry = crate::plugin::install_test_registry(vec![plugin]);
+        let mut source = Instance::new("resume-less", root.path().to_str().unwrap());
+        source.source_profile = "default".into();
+        source.view = View::Structured;
+        source.command = "claude".into();
+        source.resume_intent = ResumeIntent::Use("11111111-2222-3333-4444-555555555555".into());
+        let events =
+            crate::acp::event_store::EventStore::open(&root.path().join("events.db"), 100)?;
+        retired_native_handoff_with_event_store(&source, Arc::new(events)).await?;
+        let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+        assert_eq!(stored[0].resume_intent, ResumeIntent::Cleared);
+        Ok(())
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     #[cfg(unix)]
@@ -4207,12 +4245,6 @@ mod tests {
             assert_eq!(crate::process::process_birth_identity(pid)?, Some(birth));
             recovered.runtime.work.drain().await;
         } else {
-            use clap::Parser;
-            #[derive(Parser)]
-            struct SessionCli {
-                #[command(subcommand)]
-                command: crate::cli::session::SessionCommands,
-            }
             state.runtime.work.drain().await;
             let storage = crate::session::Storage::open_unwatched("default")?;
             let old_key = handoff_key(&durable)?;
@@ -4257,17 +4289,8 @@ mod tests {
                     );
                     Ok(())
                 } else {
-                    crate::cli::session::run(
-                        "default",
-                        SessionCli::try_parse_from([
-                            "aoe-session",
-                            "set-session-id",
-                            source.id.as_str(),
-                            "",
-                        ])?
-                        .command,
-                    )
-                    .await
+                    crate::server::api::set_session_id_for_test("default", &source.id, "", None)
+                        .await
                 }
             };
             assert!(select_fresh().await.is_err());
@@ -4429,15 +4452,9 @@ mod tests {
     #[cfg(unix)]
     async fn durable_handoff_reconstruction_preserves_launch_and_checked_cleanup(
     ) -> anyhow::Result<()> {
-        use clap::Parser;
         use futures_util::FutureExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
-        #[derive(Parser)]
-        struct SessionCli {
-            #[command(subcommand)]
-            command: crate::cli::session::SessionCommands,
-        }
         fn projection_counts(db: &rusqlite::Connection, id: &str) -> anyhow::Result<[i64; 4]> {
             let mut result = [0; 4];
             for (index, table) in [
@@ -4586,14 +4603,36 @@ mod tests {
                         recover_pending_terminal_handoffs(&state, HandoffRecovery::Maintenance),
                         recover_pending_terminal_handoffs(&state, HandoffRecovery::Startup),
                     );
-                    let parsed = SessionCli::try_parse_from([
-                        "aoe-session",
-                        "set-session-id",
-                        &source.id,
-                        "manual-native-id",
-                    ])?;
-                    let result = crate::cli::session::run("default", parsed.command).await;
-                    anyhow::ensure!(result.is_err(), "CLI mutation bypassed the live handoff");
+                    use crate::daemon::{ApiErrorCode, SetSessionIdBody, RUNTIME_EPOCH_HEADER};
+                    let mut headers = axum::http::HeaderMap::new();
+                    headers.insert(
+                        RUNTIME_EPOCH_HEADER,
+                        axum::http::HeaderValue::from_static("test"),
+                    );
+                    let response = crate::server::api::set_resume_target(
+                        State(state.clone()),
+                        Path(source.id.clone()),
+                        headers,
+                        Some(axum::Extension(
+                            crate::server::principal::Principal::LocalPeer { uid: 0 },
+                        )),
+                        None,
+                        None,
+                        Json(SetSessionIdBody {
+                            expected_profile: "default".into(),
+                            expected_title: before.title.clone(),
+                            expected_created_at: before.created_at.to_rfc3339(),
+                            expected_generation: before.lifecycle_generation,
+                            expected_view: before.view,
+                            session_id: "manual-native-id".into(),
+                            store: None,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(
+                        ApiErrorCode::from_headers(response.status(), response.headers(), false),
+                        Some(ApiErrorCode::LifecycleLocked),
+                    );
                     Ok::<_, anyhow::Error>(())
                 })
                 .await??;
@@ -5141,6 +5180,7 @@ mod tests {
                 idle: now,
                 rate_limit: now,
                 terminal_repair: now,
+                ..Default::default()
             },
             &mut Default::default(),
             &mut Default::default(),

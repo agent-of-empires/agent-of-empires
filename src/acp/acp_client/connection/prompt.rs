@@ -235,7 +235,7 @@ impl Session {
             .expect("agent turn text mutex poisoned")
             .disqualify();
         *shared.cancel_deadline.lock().unwrap() = None;
-        let identity = shared.start_turn().await;
+        let identity = shared.start_turn(now_ms()).await;
         info!(target: "acp.protocol", "sending prompt ({} content blocks)", blocks.len());
         // Bump the epoch before sending so envelopes from a handler parked on
         // the previous prompt are discarded. Under the gate, so none refills the
@@ -244,7 +244,7 @@ impl Session {
             tokio::select! {
                 biased;
                 _gate = shared.aoe.lifecycle_gate.lock() => {
-                    clear_captured_rejections(&shared.rate_limit_rejections);
+                    shared.forget_windows();
                     *shared.turn_error.lock().expect("turn error mutex poisoned") = None;
                     shared.adopted_turn_signals_lost.store(false, Ordering::Relaxed);
                     break shared.prompt_epoch.fetch_add(1, Ordering::Relaxed) + 1;
@@ -699,6 +699,14 @@ impl Session {
             if let Some(control) = self.control.as_ref() {
                 control.release_local_prompt();
             }
+            let ended = Ok(PromptResponse::new(StopReason::EndTurn));
+            if let Some(info) = self
+                .shared
+                .completion_rate_limit(&ended, turn.flags.cancelling)
+            {
+                turn.flags.rate_limit = Some(info);
+                turn.flags.shutdown = true;
+            }
             return Flow::Break;
         }
         if fire {
@@ -828,6 +836,8 @@ impl Session {
                 attachments: std::mem::take(&mut turn.prompt_attachments),
             });
         }
+        // A window with no reset never expires, so none may outlive its turn.
+        clear_captured_rejections(&shared.rate_limit_rejections);
         let f = &mut turn.flags;
         let reason = if rejected {
             "prompt_rejected"
@@ -869,7 +879,7 @@ impl Session {
         if shared.subagent_activity_at.load(Ordering::Relaxed) >= terminal_at
             || shared.subagent_working(now_ms())
         {
-            shared.arm_for_subagent_activity().await;
+            shared.arm_for_subagent_activity(now_ms()).await;
         }
         // Missing after a Stopped, this line signals a stranded prompt (#3190).
         info!(

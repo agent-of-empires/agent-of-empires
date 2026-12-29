@@ -168,6 +168,15 @@ impl<S: BroadcastSink> Supervisor<S> {
             .epoch()
     }
 
+    /// Make an installed fake worker's proxy claim `rate_limit`.
+    #[cfg(any(test, debug_assertions))]
+    pub async fn test_claim_rate_limit(&self, session_id: &str) {
+        self.client_for_session(session_id)
+            .await
+            .expect("worker installed")
+            .test_claim_rate_limit();
+    }
+
     /// The turn tracker of an installed fake worker.
     pub async fn test_turns(&self, session_id: &str) -> Arc<TurnTracker> {
         let client = self
@@ -690,6 +699,7 @@ pub fn spawn_request(session_id: &str) -> SpawnRequest {
         claude_store_pin: None,
         proxy: None,
         account: None,
+        minted_host_env: None,
     }
 }
 
@@ -724,6 +734,7 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        require_load: false,
         prior_conversation: false,
         logged_subagents: Default::default(),
         artifact_dir: None,

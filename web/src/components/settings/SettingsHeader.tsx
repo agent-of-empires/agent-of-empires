@@ -7,6 +7,7 @@ import { SettingsSearch } from "./SettingsSearch";
 import { ErrorCount } from "../ErrorBar";
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import type { SettingsSearchHit } from "./settingsSearchIndex";
+import type { SettingsSearchRow } from "./settingsSearchRows";
 import type { SidebarItem } from "./settingsSidebar";
 import { SETTINGS_BACK_EVENT, SETTINGS_TITLE_ID } from "./settingsSubPage";
 
@@ -17,6 +18,7 @@ interface Props {
   schema: SettingsFieldDescriptor[];
   sidebar: readonly SidebarItem[];
   plugins?: readonly { id: string; name: string }[];
+  searchRows: readonly SettingsSearchRow[];
   schemaLoading: boolean;
   onSearchJump: (hit: SettingsSearchHit) => void;
   /** Set on a tab page: a phone's back returns to the section list instead of closing. */
@@ -55,6 +57,7 @@ export function SettingsHeader({
   schema,
   sidebar,
   plugins,
+  searchRows,
   schemaLoading,
   onSearchJump,
   onBackToList,
@@ -77,6 +80,7 @@ export function SettingsHeader({
             schema={schema}
             sidebar={sidebar}
             plugins={plugins}
+            rows={searchRows}
             loading={schemaLoading}
             onJump={onSearchJump}
           />
@@ -97,7 +101,7 @@ export function SettingsHeader({
         type="button"
         onClick={goBack}
         aria-label={onBackToList ? (backLabel ?? "All settings") : "Back"}
-        className="w-10 h-10 shrink-0 flex items-center justify-center rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
+        className="relative tap-44 w-10 h-10 shrink-0 flex items-center justify-center rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
       >
         <ChevronLeft className="size-5" strokeWidth={1.75} aria-hidden />
       </button>
@@ -118,6 +122,7 @@ export function SettingsHeader({
           schema={schema}
           sidebar={sidebar}
           plugins={plugins}
+          rows={searchRows}
           loading={schemaLoading}
           onJump={onSearchJump}
         />

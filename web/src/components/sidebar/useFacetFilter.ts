@@ -14,11 +14,12 @@ type Session = Workspace["sessions"][number];
 
 const facetKey = (pluginId: string, entryId: string) => `${pluginId}\u0000${entryId}`;
 
-/** Ephemeral plugin facet selection; a selection for a facet missing from the snapshot is ignored, not dropped. */
-export function useFacetFilter(entries: ReturnType<typeof usePluginUiEntries>) {
+/** Plugin facet selection, `saved` at first; a selection for a facet missing from the snapshot is ignored, not
+ *  dropped. */
+export function useFacetFilter(entries: ReturnType<typeof usePluginUiEntries>, saved?: Map<string, Set<string>>) {
   const facetSpecs = useMemo(() => pluginFacetSpecs(entries), [entries]);
   const index = useMemo(() => facetValueIndex(entries), [entries]);
-  const [selection, setSelection] = useState<Map<string, Set<string>>>(new Map());
+  const [selection, setSelection] = useState(saved ?? new Map<string, Set<string>>());
 
   const toggleValue = useCallback((pluginId: string, entryId: string, value: string) => {
     const key = facetKey(pluginId, entryId);
@@ -34,6 +35,18 @@ export function useFacetFilter(entries: ReturnType<typeof usePluginUiEntries>) {
   }, []);
 
   const clearFacets = useCallback(() => setSelection(new Map()), []);
+
+  /** Drops the values that a facet of the snapshot doesn't offer. */
+  const dropGone = () => {
+    const next = new Map(selection);
+    for (const f of facetSpecs) {
+      const key = facetKey(f.pluginId, f.entryId);
+      const values = f.options.map((o) => o.value).filter((v) => selection.get(key)?.has(v));
+      if (values.length > 0) next.set(key, new Set(values));
+      else next.delete(key);
+    }
+    setSelection(next);
+  };
 
   const activeFacets = useMemo<ActiveFacet[]>(
     () =>
@@ -58,5 +71,15 @@ export function useFacetFilter(entries: ReturnType<typeof usePluginUiEntries>) {
 
   const selectedValues = (pluginId: string, entryId: string) => selection.get(facetKey(pluginId, entryId));
 
-  return { facetSpecs, activeFacets, toggleValue, clearFacets, sessionTest, tally, selectedValues };
+  return {
+    selection,
+    facetSpecs,
+    activeFacets,
+    toggleValue,
+    clearFacets,
+    dropGone,
+    sessionTest,
+    tally,
+    selectedValues,
+  };
 }

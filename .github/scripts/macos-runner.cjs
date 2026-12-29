@@ -1,7 +1,8 @@
 // Picks the runner for a merge_group run of `Cargo Test (macos)`: `aoe-mini`
 // only when every PR in the group is a same-repo, non-Dependabot PR. A group
 // commit holds every entry ahead of it, so all of them are checked. Anything
-// it cannot establish falls back to `macos-latest`.
+// it cannot establish falls back to `macos-latest`. The output `untrusted` is set
+// only when a fork or Dependabot PR is known to be the reason.
 
 const QUERY = `query($owner: String!, $name: String!, $branch: String!) {
   repository(owner: $owner, name: $name) {
@@ -26,10 +27,11 @@ module.exports = async function macosRunner({ github, context, core }) {
     log(`macOS on macos-latest: ${reason}`);
     core.setOutput('runner', 'macos-latest');
   };
+  const untrusted = reason => { core.setOutput('untrusted', 'true'); hosted(reason); };
   try {
     const group = context.payload.merge_group;
     if (!group) return hosted('no merge_group payload', core.warning);
-    if (context.actor === 'dependabot[bot]') return hosted('queued by Dependabot');
+    if (context.actor === 'dependabot[bot]') return untrusted('queued by Dependabot');
     const branch = group.base_ref.replace(/^refs\/heads\//, '');
     const { repository } = await github.graphql(QUERY, {
       owner: context.repo.owner, name: context.repo.repo, branch,
@@ -63,8 +65,8 @@ module.exports = async function macosRunner({ github, context, core }) {
 
     for (const { pullRequest: pr } of chain) {
       if (!pr) return hosted('an entry has no pull request', core.warning);
-      if (pr.isCrossRepository) return hosted(`#${pr.number} is from a fork`);
-      if (isDependabot(pr)) return hosted(`#${pr.number} is a Dependabot PR`);
+      if (pr.isCrossRepository) return untrusted(`#${pr.number} is from a fork`);
+      if (isDependabot(pr)) return untrusted(`#${pr.number} is a Dependabot PR`);
     }
     core.notice(`macOS on aoe-mini: ${chain.map(e => `#${e.pullRequest.number}`).join(', ')} are same-repo PRs`);
     core.setOutput('runner', 'aoe-mini');

@@ -617,7 +617,7 @@ fn custom_value_from_json(id: &str, current: &Value) -> FieldValue {
             };
             FieldValue::Text(text)
         }
-        "plugin-notifications" => FieldValue::List(json_to_list(current)),
+        "plugin-notifications" | "servers" => FieldValue::List(json_to_list(current)),
         "web-theme" => {
             let name = current.as_str().filter(|name| !name.is_empty());
             FieldValue::Text(name.unwrap_or("same as Theme").to_string())
@@ -703,7 +703,7 @@ fn custom_value_to_json(id: &str, value: &FieldValue) -> Value {
         ("theme-name", FieldValue::Select { selected, options }) => {
             json!(options.get(*selected).cloned().unwrap_or_default())
         }
-        ("plugin-notifications", FieldValue::List(items)) => json!(items),
+        ("plugin-notifications" | "servers", FieldValue::List(items)) => json!(items),
         ("default-tool", FieldValue::Select { selected, options }) => {
             // Persist from the rendered `options`, so a registry change between
             // render and save cannot shift the pick.

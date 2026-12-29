@@ -414,6 +414,7 @@ pub(super) async fn finish_committed_purge<S: crate::session::SessionStore + 'st
             // A pane Session holds no supervisor state, but a plugin may have recorded its
             // turns, so its rows go too. A failure keeps the journal owner, which retries.
             state.acp_event_store.delete_session_checked(id)?;
+            crate::acp::mcp_stamp::McpStamp::forget(id)?;
             prune_unused_session_locks(&state, id);
             Ok(())
         })
@@ -1028,12 +1029,7 @@ pub async fn delete_session(
             }
         };
         if matches!(outcome, PurgeOutcome::Deleted { .. }) {
-            let state = state.clone();
-            let id = id.clone();
-            let work = state.runtime.work.clone();
-            work.spawn("server.push_clear_session", async move {
-                crate::server::push::fire_clear_push(state, &format!("session-{}", id), &id).await;
-            });
+            crate::server::push::clear_session_pushes(&state, &id);
         }
         let snapshot = match state.runtime.publish(&state).await {
             Ok(snapshot) => snapshot,

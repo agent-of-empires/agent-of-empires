@@ -45,7 +45,7 @@ A dashboard page can follow a setting like `enabled`: set `visible_when` on its 
 
 Pick an `id` outside the reserved `aoe.*` and `agent-of-empires.*` namespaces, set `api_version` to the schema version you target, and set `aoe_version` to the host range you have tested.
 
-A command is a flat top-level `aoe` verb unless it names a `group`. Declare a `[[command_groups]]` verb, set `group` on the commands it carries, and the CLI nests them as `aoe <group> <command>`; core and earlier plugins keep their claim on a name. See [Command groups](../plugin-api.md#command-groups-api_version--27).
+A command appears in the CLI only if it opts in. See [CLI invocation](../plugin-api.md#cli-invocation-api_version--75) for the `cli` field, optional groups, and worker request.
 
 A worker requests only the grants it uses. `runtime.worker` is required to run any code at all; add `net`, `session.read`, `notifications`, and so on as needed. Static contributions (commands, keybinds, themes, ui, status) need no capability. The user grants the exact declared set at install, pinned to the manifest hash, so an update that widens capabilities must be re-approved. Keep the list honest and minimal.
 
@@ -65,7 +65,7 @@ The host spawns the worker, sends one JSON-RPC request per line on stdin, and re
 {"jsonrpc": "2.0", "method": "plugin.command.invoke", "params": {"command": "plugin.dev.example.my-plugin.status", "session_id": "abc123"}}
 ```
 
-The host delivers a command that has no client [`action`](../plugin-api.md#commands) as a `plugin.command.invoke` notification with params `{ "command": "plugin.<id>.<command-id>", "session_id": "..." }`. It has no `id`, so never reply; act on the commands you know and ignore the rest.
+For a UI invocation without a client [`action`](../plugin-api.md#commands), the host sends this notification. It has no `id`, so never reply. An opted-in CLI command uses a separate [`plugin.command.run` request](../plugin-api.md#cli-invocation-api_version--75) that expects a result.
 
 The host also pushes notifications that carry no `id`, such as `session.status.changed` (`api_version >= 14`) and `session.lifecycle.changed` (`api_version >= 19`) for plugins that hold `session.read`. Ignore methods you do not handle and never reply. See [Session status events](../plugin-api.md#session-driving-rpcs) in the Plugin API reference.
 

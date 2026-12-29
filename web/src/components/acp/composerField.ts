@@ -2,12 +2,16 @@ import type { RefObject } from "react";
 
 import { draftFromAnotherTab, getDraft, hasDraftAttachments } from "../../lib/acpDrafts";
 import type { PromptAttachmentInput } from "../../lib/acpTypes";
+import type { Revision } from "../../lib/attachmentStore";
 
 /** The mounted composer's field, set by the Composer inside one Session's runtime and cleared when it unmounts. */
 export interface ComposerField {
   /** Holds something a restore would take over: text, or a recalled queued message open for editing. */
   occupied: () => boolean;
   load: (text: string) => void;
+  /** A message from it is on its way. Call the result with the text that was accepted, or with null once an unsent
+   *  one is back in the field. */
+  sending?: (text: string) => ((accepted: string | null) => void) | undefined;
 }
 
 /** A Session runtime's composer field and staged files, where a send that comes back unsent goes. */
@@ -16,8 +20,8 @@ export interface ComposerOwner {
   attachments: RefObject<PromptAttachmentInput[]>;
   /** False until the stored files have loaded: until then `attachments` may be missing some. */
   attachmentsLoaded: RefObject<boolean>;
-  /** Resolves true once the files are stored. */
-  setAttachments: (attachments: PromptAttachmentInput[]) => Promise<boolean>;
+  /** Resolves true once the files are stored; `sentAt` as in `setDraftAttachments`. */
+  setAttachments: (attachments: PromptAttachmentInput[], sentAt?: Revision) => Promise<boolean>;
 }
 
 const owners = new Map<string, ComposerOwner>();

@@ -40,9 +40,13 @@ impl ProviderCallError {
             Self::RequestTooLarge => ApiErrorCode::ProviderRequestTooLarge,
             Self::ResponseTooLarge => ApiErrorCode::ProviderResponseTooLarge,
             Self::Worker(WorkerRequestError::NoWorker) => ApiErrorCode::ProviderNoWorker,
-            Self::Worker(WorkerRequestError::Timeout) => ApiErrorCode::ProviderTimeout,
+            Self::Worker(WorkerRequestError::Timeout | WorkerRequestError::AdmissionTimeout) => {
+                ApiErrorCode::ProviderTimeout
+            }
             Self::Worker(WorkerRequestError::WorkerGone) => ApiErrorCode::ProviderWorkerGone,
-            Self::Worker(WorkerRequestError::Superseded) => ApiErrorCode::ProviderSuperseded,
+            Self::Worker(WorkerRequestError::Superseded | WorkerRequestError::ContextGone) => {
+                ApiErrorCode::ProviderSuperseded
+            }
             Self::Worker(WorkerRequestError::MethodNotFound) => {
                 ApiErrorCode::ProviderMethodNotFound
             }

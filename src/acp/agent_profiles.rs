@@ -259,10 +259,10 @@ pub struct AgentProfile {
     /// When true, the agent implements the ACP subagents RFD, so aoe declares
     /// the client capability and each subagent arrives as a child session.
     pub supports_subagents: bool,
-    /// The agent expands `${VAR}` in MCP entries from its own environment, so aoe can pass
-    /// plugin credentials as references and keep the values off the command line. Verified
-    /// for `claude-agent-acp` only; other agents get no plugin entries.
-    pub expands_mcp_env_refs: bool,
+    /// How the agent takes a minted MCP credential from its own process environment, so aoe
+    /// can pass credentials by reference and keep the values off the command line. Verified
+    /// for `claude-agent-acp` and `omp acp`; other agents get no credentials.
+    pub mcp_env_refs: Option<crate::acp::mcp_rewrite::McpEnvRefs>,
     /// The adapter accepts `mcpServers` but never connects them, so withholding plugin
     /// entries loses nothing and needs no notice.
     pub ignores_mcp_servers: bool,
@@ -461,7 +461,7 @@ impl AgentProfile {
             emits_heartbeat_keepalives: false,
             native_config_agent: None,
             supports_subagents: false,
-            expands_mcp_env_refs: false,
+            mcp_env_refs: None,
             ignores_mcp_servers: false,
             loads_native_mcp_servers: false,
             todos: false,
@@ -580,7 +580,7 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
         p.execution.yolo_mode_id = Some("bypassPermissions".into());
         p.native_config_agent = Some("claude");
         p.supports_subagents = true;
-        p.expands_mcp_env_refs = true;
+        p.mcp_env_refs = Some(crate::acp::mcp_rewrite::McpEnvRefs::Braced);
         p.todos = true;
         p.skills = true;
         p.execution.legacy_mode_fallback = true;
@@ -833,6 +833,9 @@ pub static OMP: CoreProfile = LazyLock::new(|| {
         p.key = "omp".into();
         p.execution.clear_aliases = strs(&["/new"]);
         p.native_config_agent = Some("omp");
+        // `omp acp` replaces a header or `env` value that is exactly an environment variable
+        // name with that variable's value; `Bearer ${NAME}` stays literal.
+        p.mcp_env_refs = Some(crate::acp::mcp_rewrite::McpEnvRefs::WholeValue);
     })
 });
 

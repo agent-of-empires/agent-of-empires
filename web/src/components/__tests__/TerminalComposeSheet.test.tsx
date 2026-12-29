@@ -243,6 +243,75 @@ describe("TerminalComposeSheet", () => {
     }
   });
 
+  it("tells the Daemon what was fixed once a message is sent, and only where fixes are noticed", async () => {
+    const sent: string[] = [];
+    let suggestions: object | null = { on: true, waiting: 0, phrases: ["pull request"] };
+    vi.spyOn(window, "fetch").mockImplementation(async (url, init) => {
+      if (init?.method === "POST") sent.push(`${url as string} ${init.body as string}`);
+      return Response.json({ connection: { provider: "own", live_drafts: true }, suggestions });
+    });
+    vi.mocked(startRecorder).mockImplementation(async ({ policy }, { onDraft }) => {
+      await policy();
+      onDraft("open a pool");
+      return { levels: [], stop: () => async () => ({ ok: true, text: "open a pool request" }), cancel: () => {} };
+    });
+    const round = async (draftKey: string, taken: boolean, emptied = false) => {
+      const { text, type, unmount } = renderSheet(draftKey, taken);
+      fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+      await vi.waitFor(() => expect(text.value).toBe("open a pool request"));
+      if (emptied) type("");
+      type("open a pull request for my secret plan");
+      fireEvent.click(await screen.findByRole("button", { name: "Send" }));
+      unmount();
+    };
+    await round("refused", false);
+    expect(sent).toEqual([]);
+    await round("taken", true);
+    const fixes = [{ heard: "pool request", wanted: "pull request" }];
+    expect(sent).toEqual([`/api/speech/suggestions ${JSON.stringify({ fixes })}`]);
+    await round("emptied", true, true);
+    suggestions = null;
+    await round("cloud", true);
+    expect(sent).toHaveLength(1);
+  });
+
+  it.each(["elsewhere", "in the form"])("speech set up %s counts over an answer from before it", async (where) => {
+    const reads: ((connection: object | null) => Promise<void>)[] = [];
+    vi.spyOn(window, "fetch").mockImplementation(async (_url, init) => {
+      if (init?.method === "PUT") return Response.json({ connection: { provider: "own" }, seconds: 1 });
+      const answer = Promise.withResolvers<Response>();
+      reads.push((connection) =>
+        act(async () => answer.resolve(Response.json({ connection, local_server: null, cloud_providers: [] }))),
+      );
+      return answer.promise;
+    });
+    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => null, cancel: () => {} });
+    renderSheet(`set up ${where}`);
+    const comeBack = () => act(async () => window.dispatchEvent(new Event("focus")));
+    const dictate = () => fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    await reads[0]!(null);
+    await comeBack();
+    await comeBack();
+    expect(reads).toHaveLength(3);
+
+    dictate();
+    await screen.findByRole("dialog", { name: "Set up dictation" });
+    if (where === "elsewhere") await reads[2]!({ provider: "own" });
+    else {
+      await vi.waitFor(() => expect(reads).toHaveLength(4));
+      await reads[3]!(null);
+      fireEvent.click(screen.getByRole("button", { name: /My own server/ }));
+      fireEvent.change(screen.getByLabelText("Address"), { target: { value: "desk" } });
+      fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    }
+    await vi.waitFor(() => expect(screen.queryByRole("dialog", { name: "Set up dictation" })).toBeNull());
+
+    await reads[1]!(null);
+    dictate();
+    await screen.findByRole("button", { name: "Stop dictating" });
+  });
+
   it("says so when another Session hides the sheet between the arrow and the final text", async () => {
     const error = vi.fn();
     toastBus.handler = { error } as unknown as ToastApi;

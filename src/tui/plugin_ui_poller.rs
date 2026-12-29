@@ -4,7 +4,7 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use crate::acp::client::{DiscoveryError, HttpClient, HttpError, ManagerError, PluginCommandView};
-use crate::plugin::ui_state::UiSnapshot;
+use crate::plugin::ui_state::{TerminalPage, UiSnapshot};
 use crate::tui::worker::Worker;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
@@ -13,15 +13,20 @@ const INVOKE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct PluginUiUpdate {
     status: PluginUiFetch,
+    /// The browser origin to resolve relative plugin links against. Only a
+    /// successful snapshot replaces it; a failed fetch keeps the last origin.
+    dashboard_url: Option<String>,
 }
 
 #[derive(Default)]
 enum PluginUiFetch {
-    /// A freshly fetched snapshot to apply. `commands` is `Some` when the
+    /// A freshly fetched snapshot to apply. Without `terminal_checked` it lacks the home
+    /// terminal's row, because the Daemon didn't list its shells. `commands` is `Some` when the
     /// command list was fetched successfully and `None` when only the UI
     /// snapshot succeeded, so a catalog failure keeps the last command list.
     Snapshot {
         snapshot: UiSnapshot,
+        terminal_checked: bool,
         commands: Option<Vec<PluginCommandView>>,
     },
     /// A transient failure: keep the last good snapshot and retry next tick.
@@ -36,31 +41,42 @@ enum PluginUiFetch {
 }
 
 impl PluginUiUpdate {
-    fn snapshot<S>(snapshot: UiSnapshot, commands: S) -> Self
+    fn snapshot<S>(snapshot: UiSnapshot, terminal_checked: bool, commands: S) -> Self
     where
         S: Into<Option<Vec<PluginCommandView>>>,
     {
         Self {
             status: PluginUiFetch::Snapshot {
                 snapshot,
+                terminal_checked,
                 commands: commands.into(),
             },
+            dashboard_url: None,
         }
     }
     fn failed() -> Self {
         Self {
             status: PluginUiFetch::Failed,
+            dashboard_url: None,
         }
     }
     fn no_daemon() -> Self {
         Self {
             status: PluginUiFetch::NoDaemon,
+            dashboard_url: None,
         }
     }
     fn unauthorized() -> Self {
         Self {
             status: PluginUiFetch::Unauthorized,
+            dashboard_url: None,
         }
+    }
+    fn with_dashboard_url(mut self, dashboard_url: Option<String>) -> Self {
+        if matches!(self.status, PluginUiFetch::Snapshot { .. }) {
+            self.dashboard_url = dashboard_url;
+        }
+        self
     }
 }
 
@@ -83,6 +99,7 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
             return PluginUiUpdate::failed();
         }
     };
+    let dashboard_url = endpoint.dashboard_url().map(str::to_owned);
     let client = match HttpClient::new(endpoint) {
         Ok(client) => client,
         Err(HttpError::Unauthorized) => {
@@ -98,20 +115,37 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
         }
     };
     combine_ui_fetch(
-        client.plugin_ui_state().await,
+        fetch_snapshot(&client).await,
         client.plugin_commands().await,
     )
+    .with_dashboard_url(dashboard_url)
+}
+
+/// The plugins' snapshot with the home terminal's row, and whether the Daemon listed its shells.
+/// The plugins' answer counts even when it can't.
+async fn fetch_snapshot(client: &HttpClient) -> Result<(UiSnapshot, bool), HttpError> {
+    let mut snapshot = client.plugin_ui_state().await?;
+    match client.home_terminal_page().await {
+        Ok(terminal) => {
+            snapshot.terminal_pages.extend(terminal);
+            Ok((snapshot, true))
+        }
+        Err(error) => {
+            tracing::debug!(target: "tui.plugin_ui", error = %error, "home terminal check failed");
+            Ok((snapshot, false))
+        }
+    }
 }
 
 /// Combine the two daemon fetches. A successful snapshot is published even
 /// when the command list fetch fails (including a 401), keeping the last
 /// command list; only a snapshot auth rejection stops polling.
 fn combine_ui_fetch(
-    snapshot: Result<UiSnapshot, HttpError>,
+    snapshot: Result<(UiSnapshot, bool), HttpError>,
     commands: Result<Vec<PluginCommandView>, HttpError>,
 ) -> PluginUiUpdate {
-    let snapshot = match snapshot {
-        Ok(snapshot) => snapshot,
+    let (snapshot, terminal_checked) = match snapshot {
+        Ok(fetched) => fetched,
         Err(HttpError::Unauthorized) => {
             tracing::debug!(
                 target: "tui.plugin_ui",
@@ -135,7 +169,7 @@ fn combine_ui_fetch(
             None
         }
     };
-    PluginUiUpdate::snapshot(snapshot, commands)
+    PluginUiUpdate::snapshot(snapshot, terminal_checked, commands)
 }
 
 async fn invoke_plugin_command(fqid: &str, session_id: &str) -> Result<(), HttpError> {
@@ -243,7 +277,12 @@ impl IntoInvokeResult for Result<(), HttpError> {
 /// and its runtime spawn lazily on the first refresh, so a test fixture never spawns one.
 pub(crate) struct PluginUiState {
     pub(crate) snapshot: UiSnapshot,
+    /// The Daemon's last answer was that it has no home terminal; false before its first one.
+    terminal_unavailable: bool,
     pub(crate) commands: Vec<PluginCommandView>,
+    /// Browser-reachable origin of the active daemon, for resolving relative
+    /// plugin links. Kept across transient fetch failures.
+    pub(crate) dashboard_url: Option<String>,
     poller: Option<PluginUiPoller>,
     pending: bool,
     stopped: bool,
@@ -272,8 +311,22 @@ impl PluginUiState {
         match poller.worker.try_recv() {
             Ok(update) => {
                 self.pending = false;
+                let dashboard_url = update.dashboard_url;
                 match update.status {
-                    PluginUiFetch::Snapshot { snapshot, commands } => {
+                    PluginUiFetch::Snapshot {
+                        mut snapshot,
+                        terminal_checked,
+                        commands,
+                    } => {
+                        if terminal_checked {
+                            let mut pages = snapshot.terminal_pages.iter();
+                            self.terminal_unavailable = !pages.any(|page| page.is_home_terminal());
+                        } else if !self.terminal_unavailable {
+                            let mut shown = self.snapshot.terminal_pages.iter();
+                            let row = shown.find(|page| page.is_home_terminal()).cloned();
+                            let row = row.unwrap_or_else(|| TerminalPage::home_terminal(None));
+                            snapshot.terminal_pages.push(row);
+                        }
                         let commands_changed = commands
                             .as_ref()
                             .map(|next| *next != self.commands)
@@ -282,6 +335,7 @@ impl PluginUiState {
                             || self.snapshot.terminal_pages != snapshot.terminal_pages
                             || commands_changed;
                         self.snapshot = snapshot;
+                        self.dashboard_url = dashboard_url;
                         if let Some(commands) = commands {
                             self.commands = commands;
                         }
@@ -297,7 +351,9 @@ impl PluginUiState {
                             || !self.snapshot.terminal_pages.is_empty()
                             || !self.commands.is_empty();
                         self.snapshot = UiSnapshot::default();
+                        self.terminal_unavailable = false;
                         self.commands.clear();
+                        self.dashboard_url = None;
                         shown
                     }
                     // A rejected bearer token cannot recover here; stop instead
@@ -312,7 +368,9 @@ impl PluginUiState {
             Err(TryRecvError::Disconnected) => {
                 tracing::error!(target: "tui.plugin_ui", "plugin UI worker gone; respawning");
                 self.snapshot = UiSnapshot::default();
+                self.terminal_unavailable = false;
                 self.commands.clear();
+                self.dashboard_url = None;
                 self.poller = Some(PluginUiPoller::new());
                 self.stopped = false;
                 self.pending = false;
@@ -399,7 +457,9 @@ impl Default for PluginUiState {
     fn default() -> Self {
         Self {
             snapshot: UiSnapshot::default(),
+            terminal_unavailable: false,
             commands: Vec::new(),
+            dashboard_url: None,
             poller: None,
             pending: false,
             stopped: false,
@@ -417,9 +477,11 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        combine_ui_fetch, HttpError, InvokeSeam, PluginUiPoller, PluginUiState, PluginUiUpdate,
+        combine_ui_fetch, fetch_snapshot, HttpClient, HttpError, InvokeSeam, PluginUiPoller,
+        PluginUiState, PluginUiUpdate,
     };
-    use crate::plugin::ui_state::{UiEntry, UiSnapshot};
+    use crate::daemon::{DaemonEndpoint, Source};
+    use crate::plugin::ui_state::{TerminalPage, UiEntry, UiSnapshot};
     use crate::tui::worker::Worker;
     use aoe_plugin_api::UiSlot;
 
@@ -445,18 +507,69 @@ mod tests {
         snapshot
     }
 
+    fn answering(update: PluginUiUpdate) -> Option<PluginUiPoller> {
+        Some(PluginUiPoller {
+            worker: Worker::seeded_for_test("aoe-plugin-ui-poller-test", update),
+        })
+    }
+
     fn state(current: UiSnapshot, update: PluginUiUpdate) -> PluginUiState {
         PluginUiState {
             snapshot: current,
+            terminal_unavailable: false,
             commands: Vec::new(),
-            poller: Some(PluginUiPoller {
-                worker: Worker::seeded_for_test("aoe-plugin-ui-poller-test", update),
-            }),
+            dashboard_url: None,
+            poller: answering(update),
             pending: true,
             stopped: false,
             last_refresh: Instant::now(),
             pending_invoke: None,
             invoke_seam: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_terminal_check_keeps_its_row_and_the_plugin_answer() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        let plugins = snapshot("fresh", 1);
+        let row = TerminalPage::home_terminal(Some("shell".into()));
+        let mut shown = snapshot("old", 0);
+        shown.terminal_pages.push(row.clone());
+        for status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::UNAUTHORIZED] {
+            let answer = plugins.clone();
+            let app = Router::new()
+                .route("/api/plugins/ui-state", get(|| async move { Json(answer) }))
+                // Without a body, as the Daemon answers when tmux fails.
+                .route("/api/home-terminal", get(move || async move { status }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let client = HttpClient::new(DaemonEndpoint::new(base, None, Source::Env)).unwrap();
+            let fetched = fetch_snapshot(&client).await;
+            server.abort();
+            let update = combine_ui_fetch(fetched, Ok(Vec::new()));
+            let mut state = state(shown.clone(), update);
+            assert!(state.apply_pending(), "{status}");
+            assert_eq!(state.snapshot.entries, plugins.entries);
+            assert_eq!(state.snapshot.terminal_pages, std::slice::from_ref(&row));
+        }
+    }
+
+    /// A failed check must not offer the row on a Daemon that said it has none.
+    #[test]
+    fn a_failed_terminal_check_adds_the_row_only_before_the_daemons_first_answer() {
+        let answer =
+            |checked| combine_ui_fetch(Ok((UiSnapshot::default(), checked)), Ok(Vec::new()));
+        let mut state = PluginUiState::default();
+        for (step, update, rows) in [
+            ("no terminal", answer(true), 0),
+            ("failed check", answer(false), 0),
+            ("Daemon gone", PluginUiUpdate::no_daemon(), 0),
+            ("failed check on the next Daemon", answer(false), 1),
+        ] {
+            state.poller = answering(update);
+            state.apply_pending();
+            assert_eq!(state.snapshot.terminal_pages.len(), rows, "{step}");
         }
     }
 
@@ -476,7 +589,7 @@ mod tests {
         let snap = snapshot("fresh", 2);
         // Commands rejected with 401 after the snapshot succeeded: the
         // snapshot is published and polling continues.
-        let update = combine_ui_fetch(Ok(snap), Err(HttpError::Unauthorized));
+        let update = combine_ui_fetch(Ok((snap, true)), Err(HttpError::Unauthorized));
         let mut ui_state = state(snapshot("current", 1), update);
         assert!(ui_state.apply_pending());
         assert!(!ui_state.stopped);
@@ -488,6 +601,26 @@ mod tests {
         let mut ui_state = state(snapshot("current", 1), update);
         assert!(!ui_state.apply_pending());
         assert!(ui_state.stopped);
+    }
+
+    #[test]
+    fn dashboard_origin_follows_a_snapshot_and_clears_when_the_daemon_is_gone() {
+        let mut state = PluginUiState::default();
+        let origin = "http://127.0.0.1:8080/?token=secret";
+        state.poller = answering(
+            PluginUiUpdate::snapshot(snapshot("fresh", 1), true, Vec::new())
+                .with_dashboard_url(Some(origin.into())),
+        );
+        assert!(state.apply_pending());
+        assert_eq!(state.dashboard_url.as_deref(), Some(origin));
+
+        state.poller = answering(PluginUiUpdate::failed());
+        assert!(!state.apply_pending());
+        assert_eq!(state.dashboard_url.as_deref(), Some(origin));
+
+        state.poller = answering(PluginUiUpdate::no_daemon());
+        assert!(state.apply_pending());
+        assert_eq!(state.dashboard_url, None);
     }
 
     #[test]

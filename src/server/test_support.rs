@@ -384,6 +384,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
             .expect("MCP login manager"),
         ),
         mcp_callback_base: None,
+        remote_serve_url: None,
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: None,
         push_login_gate: tokio::sync::Mutex::new(()),
@@ -391,6 +392,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         web_config: crate::session::config::WebConfig::default(),
         mcp_config: crate::session::config::McpConfig::default(),
         web_presence: std::sync::Mutex::new(HashMap::new()),
+        unused: Default::default(),
         sleep_inhibit_snapshot: std::sync::atomic::AtomicU8::new(0),
         telemetry_usage_seen: crate::telemetry::usage_signals::UsageSeenCounters::new(),
         telemetry_web_clients: FormFactorCounters::default(),
@@ -864,9 +866,11 @@ pub(crate) fn workspace_capturing_launcher() -> (
 pub(crate) fn unauthenticated_launcher() -> crate::acp::supervisor::Launcher {
     Arc::new(|_config, _id| {
         Box::pin(async {
-            Err::<crate::acp::acp_client::AcpClient, _>(crate::acp::acp_client::AcpError::Spawn(
-                "Agent connection failed: Authentication required".into(),
-            ))
+            Err::<crate::acp::acp_client::AcpClient, _>(
+                crate::acp::acp_client::AcpError::AuthRequired(
+                    "Agent connection failed: Authentication required".into(),
+                ),
+            )
         })
     })
 }

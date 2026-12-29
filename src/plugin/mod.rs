@@ -202,6 +202,11 @@ pub fn registry_revision() -> u64 {
     REGISTRY_REVISION.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Keeps the registry, and so [`registry_revision`], from changing while held.
+pub fn hold_registry() -> std::sync::RwLockReadGuard<'static, Option<Arc<PluginRegistry>>> {
+    REGISTRY.read_safe()
+}
+
 pub fn registry() -> Arc<PluginRegistry> {
     if let Some(reg) = REGISTRY.read_safe().as_ref() {
         return reg.clone();
@@ -244,7 +249,9 @@ pub fn reload_registry_if_config_reads() -> anyhow::Result<Arc<PluginRegistry>> 
 
 fn publish_registry(config: &crate::session::Config) -> Arc<PluginRegistry> {
     let reg = Arc::new(PluginRegistry::load(config));
-    *REGISTRY.write_safe() = Some(reg.clone());
+    // The revision moves under the lock, for `hold_registry`.
+    let mut slot = REGISTRY.write_safe();
+    *slot = Some(reg.clone());
     agent_integration::install_pane_rules(&reg);
     bump_registry_revision();
     reg
@@ -264,7 +271,8 @@ pub struct TestRegistryGuard {
 impl Drop for TestRegistryGuard {
     fn drop(&mut self) {
         let previous = self.previous.take();
-        *REGISTRY.write_safe() = previous.clone();
+        let mut slot = REGISTRY.write_safe();
+        *slot = previous.clone();
         match previous {
             Some(registry) => agent_integration::install_pane_rules(&registry),
             None => crate::tmux::detect::install_declared_pane_rules(Vec::new()),
@@ -279,9 +287,11 @@ pub fn install_test_registry(plugins: Vec<LoadedPlugin>) -> TestRegistryGuard {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let registry = Arc::new(PluginRegistry::from_test_plugins(plugins));
-    let previous = REGISTRY.write_safe().replace(registry.clone());
+    let mut slot = REGISTRY.write_safe();
+    let previous = slot.replace(registry.clone());
     agent_integration::install_pane_rules(&registry);
     bump_registry_revision();
+    drop(slot);
     TestRegistryGuard {
         previous,
         _reload: reload,

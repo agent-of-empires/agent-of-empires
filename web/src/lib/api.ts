@@ -762,9 +762,9 @@ export function fetchSystemHealth(): Promise<SystemHealth | null> {
 
 /** Settings as they apply: the served profile's overrides over the
  *  machine-wide values, or `profile`'s when named. */
-export function fetchSettings(profile?: string): Promise<SettingsResponse | null> {
+export function fetchSettings(profile?: string, signal?: AbortSignal): Promise<SettingsResponse | null> {
   const params = profile ? `?profile=${encodeURIComponent(profile)}` : "";
-  return fetchJson<SettingsResponse>(`/api/settings${params}`);
+  return fetchJson<SettingsResponse>(`/api/settings${params}`, signal && { signal });
 }
 
 /** The machine-wide layer alone, for editors that show or set the value a
@@ -1152,6 +1152,7 @@ export interface PluginAgentLaunch {
     hook_disabling?: string[];
     hook_disabling_unless?: { option: string; contains: string }[];
   };
+  fork?: { args: string };
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
   /** Environment the launch adds on the host and in a sandbox, templated over
@@ -1211,10 +1212,12 @@ export interface PluginAcpDeclaration {
     binary?: { assets: Record<string, string>; digests: "sha256_asset" | "release_api" };
   };
   adapter_args?: string[];
+  structured_fork?: boolean;
   env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
   compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
   profile?: { modes?: { id: string; approval_class: string }[]; initial_mode?: string };
   failure_policy: "neutral_boot" | "refuse";
+  transcript_shared_with_cli?: boolean;
 }
 
 export interface PluginAgentPaneRule {
@@ -1689,9 +1692,13 @@ export async function invokePluginCommand(fqid: string, sessionId: string): Prom
 /** Save settings; the server puts each field in the layer `fetchSettings`
  *  reads it from: `profile` (default: the served one) where it may override,
  *  machine-wide otherwise. */
-export function updateSettings(updates: Record<string, unknown>, profile?: string): Promise<SaveOutcome> {
+export function updateSettings(
+  updates: Record<string, unknown>,
+  profile?: string,
+  signal?: AbortSignal,
+): Promise<SaveOutcome> {
   const params = profile ? `?profile=${encodeURIComponent(profile)}` : "";
-  return announceOutcome(sendSave(`/api/settings${params}`, jsonInit("PATCH", updates)));
+  return announceOutcome(sendSave(`/api/settings${params}`, { ...jsonInit("PATCH", updates), signal }));
 }
 
 /** An Agent's default model for new Structured view Sessions in a profile, as the Daemon resolves it. */
@@ -3228,7 +3235,13 @@ export async function decideAgentExtension(
 }
 
 // The Daemon's create stages; anything else from the wire is no stage.
-const CREATE_STAGES: readonly CreateStage[] = ["preparing", "starting_container", "running_hooks", "starting"];
+const CREATE_STAGES: readonly CreateStage[] = [
+  "preparing",
+  "pulling_image",
+  "starting_container",
+  "running_hooks",
+  "starting",
+];
 
 export async function createSession(body: CreateSessionRequest): Promise<{
   ok: boolean;
@@ -3456,6 +3469,97 @@ export function fetchPasskeys(): Promise<PasskeyInfo[] | null> {
 /** Elevation-gated; resolves false when the interceptor pops the passphrase prompt. */
 export function removePasskey(credentialId: string): Promise<boolean> {
   return fetchOk(`/api/passkeys/${encodeURIComponent(credentialId)}`, { method: "DELETE" });
+}
+
+export interface NewDeviceCode {
+  id: string;
+  code: string;
+  address: string;
+  /** Null from a Daemon built without the dashboard. */
+  qr_svg: string | null;
+  expires_in_secs: number;
+}
+
+export type DeviceCodeStatus =
+  | { state: "open"; expires_in_secs: number }
+  | {
+      state: "claimed";
+      number: number;
+      user_agent: string;
+      ip: string;
+      expires_in_secs: number;
+    }
+  | { state: "allowed" }
+  | { state: "signed_in" }
+  | { state: "too_many_guesses" };
+
+type DeviceCodeRefusal = { ok: false; code: string | null; error: string };
+
+/** For a question whose answer the screen cannot go on without: one that hangs is given up. */
+const withDeadline = (init: RequestInit): RequestInit => ({ ...init, signal: AbortSignal.timeout(10_000) });
+
+async function deviceCodeCall<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<{ ok: true; value: T } | DeviceCodeRefusal> {
+  try {
+    const res = await fetch(path, withDeadline(init));
+    const payload = (await res.json().catch(() => null)) as Payload | null;
+    if (res.ok && payload) return { ok: true, value: payload as T };
+    return {
+      ok: false,
+      code: res.headers.get("AoE-Error-Code") ?? stringField(payload, "error") ?? null,
+      error: rawMessage(payload) ?? `The Daemon answered ${res.status}`,
+    };
+  } catch {
+    return { ok: false, code: null, error: "Network error" };
+  }
+}
+
+/** Make a one-time code for a new device. Elevation-gated; a 403 pops the passphrase prompt (fetch interceptor). */
+export const createDeviceCode = () => deviceCodeCall<NewDeviceCode>("/api/login/device-codes", jsonInit("POST"));
+
+export const fetchDeviceCodeStatus = (id: string) =>
+  deviceCodeCall<DeviceCodeStatus>(`/api/login/device-codes/${encodeURIComponent(id)}`);
+
+/** Sign in the device that used the code. Elevation-gated, like making the code. */
+export const allowDevice = (id: string) =>
+  deviceCodeCall<unknown>(`/api/login/device-codes/${encodeURIComponent(id)}/allow`, jsonInit("POST"));
+
+export const closeDeviceCode = (id: string) =>
+  deviceCodeCall<unknown>(`/api/login/device-codes/${encodeURIComponent(id)}`, jsonInit("DELETE"));
+
+/** Use a code on the new device. The number shows on both devices, for the person to compare. */
+export function claimDeviceCode(code: string): Promise<{ ok: true; number: number } | { ok: false; error: string }> {
+  return withBindingSecret("Could not create device binding for this browser", async (secret) => {
+    const claimed = await deviceCodeCall<{ number: number }>(
+      "/api/login/device/claim",
+      jsonInit("POST", { code, device_binding_secret: secret }),
+    );
+    return claimed.ok
+      ? { ok: true as const, number: claimed.value.number }
+      : { ok: false as const, error: claimed.error };
+  });
+}
+
+/** Ask, on the new device, whether the code it used was allowed. Only with `finish` does an ok answer sign in, and then
+ *  every tab of this browser. A failure to reach the Daemon, as when a phone sleeps, keeps it waiting: only the Daemon's
+ *  own refusal ends the wait. */
+export function collectDeviceSignIn(
+  code: string,
+  finish: boolean,
+): Promise<{ ok: boolean; waiting?: boolean; error?: string }> {
+  return withBindingSecret("Could not access device binding for this browser", async (secret) => {
+    const reply = await send(
+      "/api/login/device/collect",
+      withDeadline(jsonInit("POST", { code, device_binding_secret: secret, finish })),
+    ).catch(() => null);
+    if (!reply) return { ok: false, waiting: true };
+    const { ok, status, payload } = reply;
+    if (status === 202) return { ok: false, waiting: true };
+    if (ok) return { ok: true };
+    return { ok: false, waiting: status >= 500, error: rawMessage(payload) ?? "The sign-in ended" };
+  });
 }
 
 /**
@@ -3896,6 +4000,13 @@ export async function setSessionArchive(
   }
 }
 
+/** Archives these unused Sessions. One used in the meantime is in neither list. */
+export const archiveUnusedSessions = (ids: string[]) =>
+  fetchJson<{ archived: string[]; failed: string[]; automatic: boolean }>(
+    "/api/sessions/archive-unused",
+    jsonInit("POST", { ids }),
+  );
+
 /** Move a session to the trash (#2489): stops the live session (ACP
  *  shutdown, which preserves the transcript, plus optional tmux teardown)
  *  and hides it from the normal list while keeping every durable artifact so
@@ -4187,7 +4298,12 @@ export interface McpServerView {
   loginAction?: McpLoginAction;
   loginSupport?: "required" | "not_required" | "unknown";
   loginSupportReason?: string;
+  /** On a kept server: what the global mcp.json holds under this name. */
+  globalEntry?: McpGlobalEntry | null;
 }
+
+/** Keeping a server is refused unless the global entry is absent or `same`. */
+export type McpGlobalEntry = "same" | "differs" | "bundle";
 
 export type McpLoginAction = "log_in" | "log_in_again" | "check_login" | "none";
 
@@ -4197,6 +4313,9 @@ export interface McpConflictView {
   previous: string;
   current: string;
   fingerprint: string;
+  /** `global`, `profile:<name>` or `project-local` when that layer, not the native file, supplies this name. */
+  shadowedBy?: string | null;
+  globalEntry?: McpGlobalEntry | null;
 }
 
 export interface McpServersResponse {
@@ -4207,6 +4326,8 @@ export interface McpServersResponse {
   disabled: McpServerView[];
   conflicts: McpConflictView[];
   driftPaused: boolean;
+  /** The native config file the drift is about; keep, drop and resolve send it back. */
+  nativeStore: string;
 }
 
 export function fetchMcpServers(agent?: string, refresh: boolean | string = false): Promise<McpServersResponse | null> {
@@ -4219,30 +4340,49 @@ export function fetchMcpServers(agent?: string, refresh: boolean | string = fals
   return fetchJson<McpServersResponse>(`/api/mcp/servers${q}`);
 }
 
-export type McpResolveResult = "applied" | "stale" | "error";
+/** A refusal the Daemon explains in a sentence for the user. */
+export interface McpRefusal {
+  refused: string;
+}
 
-export async function resolveMcpConflict(
-  name: string,
-  agent: string,
-  winner: "aoe" | "native",
-  fingerprint: string,
-): Promise<McpResolveResult> {
-  const url = mcpPath(name, "resolve");
+/** `elevation`: the passphrase prompt is up and nothing was changed. */
+async function mcpRefusal(res: Response): Promise<McpRefusal | "elevation" | null> {
+  const code = res.headers.get("AoE-Error-Code");
+  if (code === "elevation_required") return "elevation";
+  if (code !== "mcp_server_exists" && code !== "mcp_choice_not_recorded") return null;
+  const body = (await res.json()) as { message: string };
+  return { refused: body.message };
+}
+
+export type McpResolveResult = "applied" | "stale" | "error" | "elevation" | McpRefusal;
+
+/** Resolve, keep and drop answer alike: a 409 without a code means the list is out of date. */
+async function mcpDriftAction(url: string, body: unknown): Promise<McpResolveResult> {
   try {
-    const res = await fetch(url, jsonInit("POST", { agent, winner, fingerprint }));
+    const res = await fetch(url, jsonInit("POST", body));
     if (res.ok) return "applied";
-    return res.status === 409 ? "stale" : "error";
+    return (await mcpRefusal(res)) ?? (res.status === 409 ? "stale" : "error");
   } catch {
     return "error";
   }
 }
 
-export async function keepMcpServer(name: string, agent: string): Promise<boolean> {
-  return fetchOk(mcpPath(name, "keep"), jsonInit("POST", { agent }));
+export function resolveMcpConflict(
+  name: string,
+  agent: string,
+  store: string,
+  winner: "aoe" | "native",
+  fingerprint: string,
+): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "resolve"), { agent, store, winner, fingerprint });
 }
 
-export async function dropMcpServer(name: string, agent: string): Promise<boolean> {
-  return fetchOk(mcpPath(name, "drop"), jsonInit("POST", { agent }));
+export function keepMcpServer(name: string, agent: string, store: string): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "keep"), { agent, store });
+}
+
+export function dropMcpServer(name: string, agent: string, store: string): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "drop"), { agent, store });
 }
 
 /** `value` omitted keeps the stored secret on edit. */
@@ -5007,6 +5147,13 @@ export interface SpeechStatus {
   /** A Speech server that answered on the Daemon's own computer. */
   local_server: string | null;
   cloud_providers: SpeechCloudProvider[];
+  /** Correction suggestions. Unset without an own server, where none are made. */
+  suggestions?: {
+    on: boolean;
+    waiting: number;
+    /** Known words of more than one word, such as "pull request". */
+    phrases: string[];
+  } | null;
 }
 
 export type SpeechSignIn =
@@ -5067,6 +5214,14 @@ export interface SpeechWords {
   words: SpeechWord[];
   /** How many of them go to the Speech server as hints: the ones used last. */
   hinted: number;
+  /** Only in the answer to a save that changed something. */
+  saved?: SavedWord;
+}
+
+/** One save, to name it for Undo. `new` when it made the word. */
+export interface SavedWord {
+  id: string;
+  new: boolean;
 }
 
 async function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords) | SpeechRefusal> {
@@ -5078,18 +5233,31 @@ async function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords)
 
 let lastAsked: Promise<unknown> = Promise.resolve();
 /** One at a time: each answer is the whole list, so a late one would bring an old list back. */
-function askWordsInTurn(init: RequestInit, deadline = SETUP_REQUEST_TIMEOUT_MS) {
+function inTurn<T>(
+  ask: (init: RequestInit) => Promise<T>,
+  init: RequestInit,
+  deadline = SETUP_REQUEST_TIMEOUT_MS,
+): Promise<T> {
   // With a deadline, so that one without an answer cannot hold back the rest.
-  const asked = lastAsked.then(() => askWords({ ...init, signal: AbortSignal.timeout(deadline) }));
+  const asked = lastAsked.then(() => ask({ ...init, signal: AbortSignal.timeout(deadline) }));
   lastAsked = asked;
   return asked;
 }
+const askWordsInTurn = (init: RequestInit, deadline?: number) => inTurn(askWords, init, deadline);
 
 export const fetchSpeechWords = () => askWordsInTurn({});
 
+/** A change that depends on the list as it is once its turn comes. */
+type WordsChange = (words: SpeechWord[]) => RequestInit;
+
 /** Without an answer a change may still be saved, so `saved` looks for it in the list. */
-async function changeWords(init: RequestInit, saved: (words: SpeechWord[]) => boolean) {
-  const answer = await askWordsInTurn(init);
+async function changeWords(change: RequestInit | WordsChange, saved: (words: SpeechWord[]) => boolean) {
+  const answer = await (typeof change === "function"
+    ? inTurn(async (init) => {
+        const now = await askWords(init);
+        return now.ok ? askWords({ ...change(now.words), ...init }) : now;
+      }, {})
+    : askWordsInTurn(change));
   if (answer.ok || answer.code !== null) return answer;
   // Shorter, since the user has waited for one deadline already.
   const now = await askWordsInTurn({}, 5_000);
@@ -5097,26 +5265,88 @@ async function changeWords(init: RequestInit, saved: (words: SpeechWord[]) => bo
 }
 
 /** Letter by letter, as the Daemon does: a whole word would turn a final Σ into another letter. */
-const lower = (text: string) => Array.from(text, (letter) => letter.toLowerCase()).join("");
-const sameText = (a: string, b: string) => lower(a) === lower(b);
+export const lower = (text: string) => Array.from(text, (letter) => letter.toLowerCase()).join("");
+export const sameText = (a: string, b: string) => lower(a) === lower(b);
+/** The same for two fixes that the Daemon counts as one. */
+export const fixKey = ({ heard, wanted }: SpeechFix) => lower(`${heard}\n${wanted}`);
 
 /** Spaces as the Daemon keeps them. `\s` differs from it in U+0085 and U+FEFF. */
 export const cleanSpeechWord = (text: string) => text.replace(/\p{White_Space}+/gu, " ").replace(/^ | $/g, "");
 
-/** `replaces` is the word as it was before an edit. */
-export const saveSpeechWord = (entry: SpeechWord, replaces?: string) =>
-  changeWords(jsonInit("PUT", { ...entry, replaces }), (words) => {
+/** `replaces` is the word as it was before an edit, and `was` its texts: the Daemon keeps what others changed since. */
+export const saveSpeechWord = (entry: SpeechWord, replaces?: string, was: string[] = []) =>
+  changeWords(jsonInit("PUT", { ...entry, replaces, ...(replaces && { was }) }), (words) => {
     // The Daemon drops extra spaces, repeats and the word itself.
     const word = cleanSpeechWord(entry.word);
     const heard = entry.heard.map(cleanSpeechWord).filter((text) => text !== word);
     const kept = heard.filter((text, index) => heard.findIndex((other) => sameText(other, text)) === index);
     // The new name can also be another word of the list, and then the rename was not saved.
     if (replaces && !sameText(replaces, word) && words.some((known) => sameText(known.word, replaces))) return false;
-    return words.some((known) => known.word === word && known.heard.join("\n") === kept.join("\n"));
+    // After an edit, the texts another Client added stay beside these.
+    return words.some(
+      (known) =>
+        known.word === word &&
+        (replaces !== undefined || known.heard.length === kept.length) &&
+        kept.every((text) => known.heard.includes(text) || was.includes(text)) &&
+        !was.some((text) => !has(kept, text) && has(known.heard, text)),
+    );
   });
 
 export const deleteSpeechWord = (word: string) =>
   changeWords(jsonInit("DELETE", { word }), (words) => !words.some((known) => sameText(known.word, word)));
+
+/** What the server wrote, and what the user made of it. */
+export interface SpeechFix {
+  heard: string;
+  wanted: string;
+}
+
+const has = (texts: string[], text: string) => texts.some((other) => sameText(other, text));
+
+/** Adds the fix to its word, or as a new one. */
+export async function addSpeechFix({ heard, wanted }: SpeechFix) {
+  let sent = { word: wanted, heard: [heard] };
+  const result = await changeWords(
+    (words) => {
+      const before = words.find((known) => sameText(known.word, wanted));
+      // Only the capitals were fixed: the word in the list gets the user's.
+      if (before) sent = { word: sameText(heard, wanted) ? wanted : before.word, heard: [...before.heard, heard] };
+      return jsonInit("PUT", { ...sent, replaces: before?.word, was: before?.heard });
+    },
+    (words) => words.some((known) => sameText(known.word, wanted) && has(known.heard, heard)),
+  );
+  return { result, sent };
+}
+
+/** Takes back saves by their ids. */
+export async function undoSpeechWord(undo: string[]) {
+  const ask = (deadline?: number) => askWordsInTurn(jsonInit("DELETE", { undo }), deadline);
+  const answer = await ask();
+  // Without an answer it may be done already, and then the Daemon no longer knows the saves.
+  return answer.ok || answer.code !== null ? answer : ask(5_000);
+}
+
+export interface SpeechSuggestions {
+  on: boolean;
+  /** Made in at least two messages; `times` counts them. Most often first. */
+  waiting: (SpeechFix & { times: number })[];
+  dismissed: SpeechFix[];
+}
+
+async function askSuggestions(init: RequestInit): Promise<({ ok: true } & SpeechSuggestions) | SpeechRefusal> {
+  const reply = await askSpeech<SpeechSuggestions>("/api/speech/suggestions", init);
+  if (!reply.ok || (Array.isArray(reply.waiting) && Array.isArray(reply.dismissed))) return reply;
+  return { ok: false, code: "no_suggestions", message: "This Daemon does not suggest words." };
+}
+
+export const fetchSpeechSuggestions = () => inTurn(askSuggestions, {});
+
+export const changeSpeechSuggestions = (change: { on: boolean } | { dismiss: SpeechFix } | { bring_back: SpeechFix }) =>
+  inTurn(askSuggestions, jsonInit("PATCH", change));
+
+/** The fixes in one sent message. A failure only means that they do not count. */
+export const sendSpeechFixes = (fixes: SpeechFix[]) =>
+  askSpeech<object>("/api/speech/suggestions", jsonInit("POST", { fixes }));
 
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 

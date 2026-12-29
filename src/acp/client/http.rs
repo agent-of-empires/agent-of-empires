@@ -20,10 +20,12 @@ use crate::acp::protocol::{
     SwitchProviderRequest, SwitchProviderResponse,
 };
 use crate::daemon::DaemonEndpoint;
-use crate::plugin::ui_state::UiSnapshot;
+use crate::plugin::ui_state::{TerminalPage, UiSnapshot};
 
 /// The daemon revives, waits for readiness and delivers before it answers a terminal send.
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// The plugins' answer waits for this one, so a slow tmux must not hold it up.
+const HOME_TERMINAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// ACP restart waits for sandbox preparation, hooks and the adapter handshake.
 const ACP_RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const PLUGIN_PREVIEW_TIMEOUT: std::time::Duration =
@@ -169,6 +171,16 @@ pub enum HttpError {
     PluginJobActive,
     #[error("plugin is already installed; run `aoe plugin update <id>` or `aoe plugin uninstall <id>` on the same Daemon endpoint")]
     PluginAlreadyInstalled,
+    #[error(
+        "The command did not run: its plugin is not running. Open Manage plugins to check it."
+    )]
+    PluginWorkerNotRunning,
+    #[error("The command did not run: its plugin no longer offers it.")]
+    PluginCommandNotFound,
+    #[error("The command did not run: the session no longer exists.")]
+    PluginCommandSessionNotFound,
+    #[error("The command did not run: plugins are not running on the daemon.")]
+    PluginHostNotRunning,
     #[error("subagent cannot be cancelled")]
     SubagentNotCancellable,
     #[error("the daemon does not support clearing selected queued prompts; upgrade or restart it")]
@@ -633,6 +645,28 @@ impl HttpClient {
         let res = self.execute(self.http.get(&url)).await?;
         let res = check_global_status(res)?;
         Ok(crate::daemon::decode_json::<UiSnapshot>(res).await?)
+    }
+
+    /// The home terminal's row. `None` when the Daemon refuses one (read-only, CityHall) or
+    /// predates it.
+    pub async fn home_terminal_page(&self) -> Result<Option<TerminalPage>, HttpError> {
+        let url = format!("{}/api/home-terminal", self.endpoint.base_url);
+        let request = self.http.get(&url).timeout(HOME_TERMINAL_TIMEOUT);
+        let res = self.execute(request).await?;
+        if matches!(res.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+            return Ok(None);
+        }
+        let res = check_global_status(res)?;
+        // An older Daemon answers an unknown path with the dashboard's page.
+        let json = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|kind| kind.as_bytes().starts_with(b"application/json"));
+        if !json {
+            return Ok(None);
+        }
+        let shells = crate::daemon::decode_json::<crate::daemon::HomeTerminals>(res).await?;
+        Ok(Some(TerminalPage::home_terminal(shells.tmux_session)))
     }
 
     /// `GET /api/sandbox/image-status` for the configured image. `fresh` skips the cached
@@ -1313,6 +1347,50 @@ impl HttpClient {
         self.daemon_client_with(false).await
     }
 
+    /// Pick the passphrase session up front when configured; the caller will not replay a request.
+    pub async fn single_attempt_daemon_client(
+        &self,
+    ) -> Result<crate::daemon::DaemonClient, HttpError> {
+        if !passphrase_session::can_login(&self.endpoint) {
+            return Ok(self.endpoint.daemon_client()?);
+        }
+        let endpoint = self.endpoint.clone();
+        let cache = self.passphrase_session.clone();
+        let cached = tokio::task::spawn_blocking(move || cache.get(&endpoint))
+            .await
+            .map_err(|_| HttpError::Transport)?;
+        let session = match cached {
+            Some(session) => session,
+            None => match passphrase_session::login(&self.endpoint, &self.passphrase_session).await
+            {
+                Ok(session) => session,
+                Err(HttpError::Server {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) if self.endpoint.has_token() => {
+                    return Ok(self.endpoint.daemon_client()?);
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        Ok(crate::daemon::DaemonClient::with_session_and_bearer(
+            &self.endpoint.base_url,
+            &session.cookie,
+            &session.binding_secret,
+            self.endpoint.bearer_token(),
+        )?)
+    }
+
+    /// A later invocation may log in again. Do not replay the refused request.
+    pub async fn forget_passphrase_session(&self) {
+        if passphrase_session::can_login(&self.endpoint) {
+            let endpoint = self.endpoint.clone();
+            let cache = self.passphrase_session.clone();
+            let cleanup = tokio::task::spawn_blocking(move || cache.invalidate(&endpoint));
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(100), cleanup).await;
+        }
+    }
+
     pub async fn runtime_mutation_client(
         &self,
     ) -> Result<
@@ -1957,6 +2035,10 @@ fn classify_code(
         (_, Some(ApiErrorCode::PluginTreeHashMismatch)) => HttpError::PluginTreeHashMismatch,
         (_, Some(ApiErrorCode::PluginJobActive)) => HttpError::PluginJobActive,
         (_, Some(ApiErrorCode::PluginAlreadyInstalled)) => HttpError::PluginAlreadyInstalled,
+        (_, Some(ApiErrorCode::NoWorker)) => HttpError::PluginWorkerNotRunning,
+        (_, Some(ApiErrorCode::UnknownCommand)) => HttpError::PluginCommandNotFound,
+        (_, Some(ApiErrorCode::UnknownSession)) => HttpError::PluginCommandSessionNotFound,
+        (_, Some(ApiErrorCode::NoHost)) => HttpError::PluginHostNotRunning,
         (_, Some(ApiErrorCode::NoRevive)) => HttpError::RevivalRequired,
         (_, Some(ApiErrorCode::PendingTargetGone)) => HttpError::ApprovalGone,
         (_, Some(ApiErrorCode::SmartRenameSkipped)) => HttpError::SmartRenameSkipped,
@@ -2157,6 +2239,47 @@ mod tests {
         );
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn plugin_command_refusals_explain_why_the_command_did_not_run() {
+        use crate::daemon::ApiErrorCode;
+        use axum::{routing::post, Router};
+
+        for (code, message) in [
+            (
+                ApiErrorCode::NoWorker,
+                "The command did not run: its plugin is not running. Open Manage plugins to check it.",
+            ),
+            (
+                ApiErrorCode::UnknownCommand,
+                "The command did not run: its plugin no longer offers it.",
+            ),
+            (
+                ApiErrorCode::UnknownSession,
+                "The command did not run: the session no longer exists.",
+            ),
+            (
+                ApiErrorCode::NoHost,
+                "The command did not run: plugins are not running on the daemon.",
+            ),
+        ] {
+            let app = Router::new().route(
+                "/api/plugins/commands/{fqid}/invoke",
+                post(move || async move { (code.status(), code.header()) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let client = HttpClient::new(endpoint(&url, Some("fixture-token"))).unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let error = client
+                .invoke_plugin_command("plugin.acme.gate.status", "s1")
+                .await
+                .unwrap_err();
+            server.abort();
+            let _ = server.await;
+            assert_eq!(error.to_string(), message, "{code:?}");
+        }
     }
 
     #[tokio::test]

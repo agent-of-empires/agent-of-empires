@@ -276,7 +276,7 @@ export function McpToggles({
         <SectionHeading as="h4" title={TOGGLES_TITLE} description={TOGGLES_DESCRIPTION} />
       )}
       {scope.layer === "session" && scope.running && (
-        <PanelMessage className="px-1 mb-2">Applies at next agent start.</PanelMessage>
+        <PanelMessage className="px-1 mb-2">An idle session restarts to apply a change.</PanelMessage>
       )}
       {notice && (
         <PanelMessage tone="warning" role="status" className="px-1 mb-2">

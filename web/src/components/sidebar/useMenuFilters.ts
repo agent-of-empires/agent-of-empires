@@ -1,10 +1,18 @@
 import { useCallback, useMemo, useState } from "react";
-import type { ProjectInfo, SessionStatus } from "../../lib/types";
+import type { ProjectInfo } from "../../lib/types";
 import type { SidebarGroup } from "../../lib/sidebarGroups";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { normalizeProjectPathKey } from "../../lib/registeredProjects";
 import { toneTextClass } from "../../lib/pluginUi";
-import { MENU_STATUSES, menuOptionCounts, menuTests, shownSessions, type MenuSelection } from "./filterGroups";
+import { useUnreadIndicatorEnabled } from "../../lib/unreadIndicator";
+import {
+  MENU_STATUSES,
+  menuOptionCounts,
+  menuTests,
+  shownSessions,
+  type MenuSelection,
+  type MenuStatus,
+} from "./filterGroups";
 import type { useFacetFilter } from "./useFacetFilter";
 
 export interface MenuOption {
@@ -16,7 +24,7 @@ export interface MenuOption {
   chipLabel?: string;
   count: number;
   checked: boolean;
-  status?: SessionStatus;
+  status?: MenuStatus;
   className?: string;
   testId: string;
 }
@@ -34,7 +42,7 @@ export interface FilterChip {
   key: string;
   label: string;
   removeLabel: string;
-  status?: SessionStatus;
+  status?: MenuStatus;
   remove: () => void;
 }
 
@@ -76,14 +84,15 @@ export function projectLabeller(paths: string[], projects: ProjectInfo[]) {
   };
 }
 
-/** The Filter menu's Status, Agent and Project picks, plus its sections and chips with the plugin facets. Counts are
- *  over the Sessions of the rows above the footer, as the result line counts, whatever else is on. */
+/** The Filter menu's Status, Agent and Project picks, `saved` at first, plus its sections and chips with the plugin
+ *  facets. Counts are over the Sessions of the rows above the footer, as the result line counts, whatever else is on. */
 export function useMenuFilters(
   groups: SidebarGroup[],
   projects: ProjectInfo[],
   facets: ReturnType<typeof useFacetFilter>,
+  saved: MenuSelection = EMPTY,
 ) {
-  const [selection, setSelection] = useState<MenuSelection>(EMPTY);
+  const [selection, setSelection] = useState(saved);
   const toggle = useCallback(
     (key: MenuKey, value: string) =>
       setSelection((prev) => {
@@ -95,8 +104,9 @@ export function useMenuFilters(
     [],
   );
   const clear = useCallback(() => setSelection(EMPTY), []);
-  const tests = useMemo(() => menuTests(selection), [selection]);
-  const counts = useMemo(() => menuOptionCounts(groups), [groups]);
+  const unreadOn = useUnreadIndicatorEnabled();
+  const tests = useMemo(() => menuTests(selection, unreadOn), [selection, unreadOn]);
+  const counts = useMemo(() => menuOptionCounts(groups, unreadOn), [groups, unreadOn]);
   const sessions = useMemo(() => shownSessions(groups).map((l) => l.session), [groups]);
   // Recomputed only when the plugin entries, facets or Sessions change, not on every sidebar render.
   const { facetSpecs, tally } = facets;
@@ -122,6 +132,7 @@ export function useMenuFilters(
     values.sort((a, b) => compareLabels(label(a), label(b)) || a.localeCompare(b));
 
   const statuses = new Set(present("status"));
+  if (!unreadOn) statuses.delete("Unread");
   const sections: MenuSection[] = [
     {
       id: "status",
@@ -176,5 +187,25 @@ export function useMenuFilters(
       })),
   );
 
-  return { sections, chips, sessionTest: tests.session, pathTest: tests.path, clear };
+  /** Drops the saved picks of what is gone: an Agent no Session has, a Project without Sessions that isn't registered,
+   *  and a value its plugin doesn't offer. The Trash, loaded only when it was opened, counts as gone. */
+  const dropGone = () => {
+    const rows = groups.flatMap((g) => g.workspaces.map((v) => v.workspace));
+    const live = rows.filter((w) => w.sessions.some((s) => s.trashed_at == null));
+    const agents = new Set(live.flatMap((w) => w.sessions.filter((s) => s.trashed_at == null).map((s) => s.tool)));
+    const paths = new Set(
+      [...live.map((w) => w.projectPath), ...projects.map((p) => p.path)].map(normalizeProjectPathKey),
+    );
+    const pickedNow = (key: MenuKey, value: string) => !saved[key].has(value);
+    setSelection({
+      ...selection,
+      agent: new Set([...selection.agent].filter((a) => agents.has(a) || pickedNow("agent", a))),
+      project: new Set(
+        [...selection.project].filter((p) => paths.has(normalizeProjectPathKey(p)) || pickedNow("project", p)),
+      ),
+    });
+    facets.dropGone();
+  };
+
+  return { selection, sections, chips, sessionTest: tests.session, pathTest: tests.path, clear, dropGone };
 }

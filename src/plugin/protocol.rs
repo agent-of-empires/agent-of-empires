@@ -128,7 +128,10 @@ pub fn parse_worker_reply(line: &str) -> Option<WorkerReply> {
     if obj.contains_key("method") {
         return None;
     }
-    let id = obj.get("id")?.as_str()?.to_string();
+    let id = obj.get("id")?.as_str()?;
+    if !obj.contains_key("result") && !obj.contains_key("error") && !id.starts_with("h-") {
+        return None;
+    }
     let outcome = match obj.get("error").filter(|error| !error.is_null()) {
         _ if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") => {
             Err(WorkerRequestError::Rejected)
@@ -139,9 +142,15 @@ pub fn parse_worker_reply(line: &str) -> Option<WorkerReply> {
             Err(WorkerRequestError::MethodNotFound)
         }
         Some(_) => Err(WorkerRequestError::Rejected),
-        None => Ok(obj.get("result")?.clone()),
+        None => obj
+            .get("result")
+            .cloned()
+            .ok_or(WorkerRequestError::Rejected),
     };
-    Some(WorkerReply { id, outcome })
+    Some(WorkerReply {
+        id: id.to_owned(),
+        outcome,
+    })
 }
 
 #[cfg(test)]
@@ -191,6 +200,7 @@ mod tests {
                 false,
             ),
             (r#"{"jsonrpc":"2.0","id":"h-2","error":{}}"#, false),
+            (r#"{"jsonrpc":"2.0","id":"h-2"}"#, false),
             (
                 r#"{"jsonrpc":"2.0","id":"h-2","error":{"code":-32601,"message":"nope"}}"#,
                 true,

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Classify production and test reads; keep behavioral isolation in Vitest.
 import { readdirSync, readFileSync } from "node:fs";
-import { dirname, join, basename, resolve } from "node:path";
+import { dirname, join, basename, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
@@ -138,7 +138,7 @@ const patterns = [
 for (const file of files) {
   const source = readFileSync(file, "utf8");
   collectReads(inventorySource(source, true), allNames, allConstants, allConstantReads);
-  if ([...excluded].some((path) => file === path || file.startsWith(path + "/"))) continue;
+  if ([...excluded].some((path) => file === path || file.startsWith(path + sep))) continue;
   collectReads(inventorySource(source, false), names, constants, constantReads);
 }
 for (const [inventoryNames, inventoryConstants, reads] of [
