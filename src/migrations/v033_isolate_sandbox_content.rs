@@ -1085,7 +1085,7 @@ fn direct_agent(tool: &str, command: &str) -> Option<&'static str> {
     let unset = crate::session::config::SessionConfig::default();
     crate::session::Instance::execution_agent_for(tool, command, &unset)
         .ok()
-        .filter(|agent| command.split_whitespace().next() == Some(&agent.binary))
+        .filter(|agent| command.split_whitespace().next() == Some(agent.binary))
         .map(|agent| agent.name)
 }
 
