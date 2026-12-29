@@ -4171,6 +4171,7 @@ async fn finish_structured_restart(
             generation,
             namespace: Some(state.profile_namespace.clone()),
         });
+        request.minted_host_env = Some(started.minted_host_env());
         if defers_rate_limit {
             reservation.lease().defer_rate_limit_rejection();
         }

@@ -115,6 +115,37 @@ export function CollapsibleSection({
   );
 }
 
+/** The on/off control alone; `name` gives its accessible name. */
+export function Switch({
+  checked,
+  onChange,
+  disabled,
+  name,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  disabled?: boolean;
+  name: Record<string, string | undefined>;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      disabled={disabled}
+      {...name}
+      onClick={() => onChange(!checked)}
+      // iOS's switch proportions: a 51 by 31 track with a 27 knob, scaled to the row. The `before` box takes taps
+      // 9px above and below, a 44px target.
+      className={`relative inline-flex before:absolute before:inset-x-0 before:-inset-y-[9px] before:content-[''] h-[26px] w-[44px] shrink-0 items-center rounded-full transition-colors duration-200 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${checked ? "bg-brand-600" : "bg-surface-600"}`}
+    >
+      <span
+        className={`inline-block h-[22px] w-[22px] rounded-full bg-white shadow-(--bubble-shadow) transition-transform duration-200 ${checked ? "translate-x-[20px]" : "translate-x-[2px]"}`}
+      />
+    </button>
+  );
+}
+
 export function ToggleField({
   label,
   description,
@@ -131,21 +162,12 @@ export function ToggleField({
   row?: RowLabel;
 }) {
   const toggle = (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
+    <Switch
+      checked={checked}
+      onChange={onChange}
       disabled={disabled}
-      {...(row ? rowInputProps(row) : { "aria-label": label })}
-      onClick={() => onChange(!checked)}
-      // iOS's switch proportions: a 51 by 31 track with a 27 knob, scaled to the row. The `before` box takes taps
-      // 9px above and below, a 44px target.
-      className={`relative inline-flex before:absolute before:inset-x-0 before:-inset-y-[9px] before:content-[''] h-[26px] w-[44px] shrink-0 items-center rounded-full transition-colors duration-200 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${checked ? "bg-brand-600" : "bg-surface-600"}`}
-    >
-      <span
-        className={`inline-block h-[22px] w-[22px] rounded-full bg-white shadow-(--bubble-shadow) transition-transform duration-200 ${checked ? "translate-x-[20px]" : "translate-x-[2px]"}`}
-      />
-    </button>
+      name={row ? rowInputProps(row) : { "aria-label": label }}
+    />
   );
   if (row) return toggle;
   return (
@@ -338,7 +360,8 @@ export function NumberField({
         }}
         min={min}
         max={max}
-        className={`${CONTROL} ${FOCUS} text-right tabular-nums`}
+        // No spin buttons: on hover they cover the value in a 64px box; arrow keys and unit pickers step it.
+        className={`${CONTROL} ${FOCUS} text-right tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none`}
       />
     </FieldShell>
   );
@@ -359,29 +382,6 @@ export function ToggleRow({
   return (
     <PlainRow label={label} summary={description} placement="toggle">
       {(row) => <ToggleField label={label} checked={checked} onChange={onChange} row={row} />}
-    </PlainRow>
-  );
-}
-
-/** A number preference in the row every Settings setting uses; it commits on blur or Enter. */
-export function NumberRow({
-  label,
-  description,
-  value,
-  onChange,
-  min,
-  max,
-}: {
-  label: string;
-  description?: string;
-  value: number;
-  onChange: (v: number) => void;
-  min?: number;
-  max?: number;
-}) {
-  return (
-    <PlainRow label={label} summary={description} placement="number">
-      {(row) => <NumberField label={label} value={value} onChange={onChange} min={min} max={max} row={row} />}
     </PlainRow>
   );
 }

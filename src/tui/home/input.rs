@@ -22,9 +22,9 @@ use crate::tui::dialogs::{
     builtin_commands, CommandPaletteDialog, ConfirmDialog, ContextMenuAction, ContextMenuDialog,
     DeleteDialogConfig, DialogResult, GroupDeleteOptions, GroupDeleteOptionsDialog,
     HooksInstallDialog, InfoDialog, NewSessionData, NewSessionDialog, NoAgentsAction,
-    PaletteAction, PaletteCommand, PaletteGroup, Pick, ProfilePickerAction, ProjectsDialog,
-    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, Surface, TipsDialog, TipsOutcome,
-    UnifiedDeleteDialog, WorktreeNameDialog,
+    PaletteAction, PaletteCommand, PaletteGroup, Pick, PluginLinkOption, ProfilePickerAction,
+    ProjectsDialog, RenameDialog, RenameMode, RepoTrustAction, RestartDialog, Surface, TipsDialog,
+    TipsOutcome, UnifiedDeleteDialog, WorktreeNameDialog,
 };
 use crate::tui::dialogs::{DashboardLaunch, ServeAction, ServeView};
 use crate::tui::diff::{DiffAction, DiffView};
@@ -654,6 +654,7 @@ impl HomeView {
         self.pending_permission_response = None;
         self.restart_dialog = None;
         self.tool_picker_dialog = None;
+        self.plugin_link_picker_dialog = None;
         if self
             .rename_dialog
             .as_ref()
@@ -976,8 +977,8 @@ impl HomeView {
         let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
         self.match_tool_hotkey(&key).is_some()
             || bindings::binds_chord_in_any_context(&key, self.strict_hotkeys)
-            || bindings::resolve_action(&key, self.strict_hotkeys, &self.bindings_ctx(false))
-                .is_some()
+            || bindings::resolve(&key, self.strict_hotkeys, &self.bindings_ctx(false)).is_some()
+            || self.plugin_command_for_key(&key).is_some()
     }
 
     /// Click on one of the question line's answers, the same as its key.
@@ -2098,6 +2099,17 @@ impl HomeView {
             }
             return true;
         }
+        if let Some(picker) = &mut self.plugin_link_picker_dialog {
+            let result = picker.handle_click(col, row);
+            match result {
+                DialogResult::Continue => {}
+                DialogResult::Cancel => {
+                    self.plugin_link_picker_dialog = None;
+                }
+                DialogResult::Submit(idx) => self.submit_plugin_link(idx),
+            }
+            return true;
+        }
         if let Some(dialog) = &mut self.group_delete_options_dialog {
             if let Some(result) = dialog.handle_click(col, row) {
                 match result {
@@ -2824,6 +2836,21 @@ impl HomeView {
                 DialogResult::Submit(tool_name) => {
                     self.tool_picker_dialog = None;
                     return self.activate_tool(tool_name, false);
+                }
+            }
+        }
+
+        if let Some(picker) = &mut self.plugin_link_picker_dialog {
+            let result = picker.handle_key(key);
+            match result {
+                DialogResult::Continue => return None,
+                DialogResult::Cancel => {
+                    self.plugin_link_picker_dialog = None;
+                    return None;
+                }
+                DialogResult::Submit(idx) => {
+                    self.submit_plugin_link(idx);
+                    return None;
                 }
             }
         }
@@ -3577,22 +3604,11 @@ impl HomeView {
 
         // Registry-driven action keys.
         let ctx = self.bindings_ctx(false);
-        match bindings::resolve_action(&key, self.strict_hotkeys, &ctx) {
-            Some(bindings::ResolvedAction::Core(id)) => return self.run_action(id, update_info),
-            Some(bindings::ResolvedAction::Plugin(action)) => {
-                // Tier 0 has no plugin executor; the binding resolves and is
-                // inspectable, but running it waits for the runtime host (#2095).
-                self.info_dialog = Some(InfoDialog::sized_to_fit(
-                    "Plugin action",
-                    &format!(
-                        "{} is a plugin action. Running plugin actions needs the plugin runtime, \
-                         which is not available yet.",
-                        action.canonical()
-                    ),
-                ));
-                return None;
-            }
-            None => {}
+        if let Some(id) = bindings::resolve(&key, self.strict_hotkeys, &ctx) {
+            return self.run_action(id, update_info);
+        }
+        if let Some(fqid) = self.plugin_command_for_key(&key) {
+            return self.run_plugin_command_from_keybind(&fqid);
         }
 
         // Navigation / structural keys: identical in both modes, never relocate.
@@ -4143,19 +4159,7 @@ impl HomeView {
                 )
                 .is_none())
         } else {
-            let sandboxed = inst.is_sandboxed();
-            inst.fork_parent_ref().ok().flatten().is_some_and(|parent| {
-                let agent = match parent {
-                    crate::session::fork::ForkParentRef::Unattributed { agent, .. } => Some(agent),
-                    _ => parent
-                        .binding()
-                        .and_then(|binding| binding.execution.as_ref())
-                        .map(|execution| execution.agent.as_str()),
-                };
-                agent.is_some_and(|agent| {
-                    crate::session::fork::terminal_agent_can_fork_in(agent, sandboxed)
-                })
-            })
+            crate::session::fork::terminal_session_can_fork(inst)
         }
     }
 
@@ -4408,7 +4412,7 @@ impl HomeView {
             let child_id = crate::session::capture::generate_session_uuid();
             let seed = match parent_ref {
                 Ok(parent_ref) => {
-                    crate::session::fork::terminal_fork_seed(parent_ref, child_id, parent_sandboxed)
+                    crate::session::fork::terminal_fork_seed(parent_ref, child_id, parent)
                 }
                 Err(error) => {
                     self.info_dialog = Some(InfoDialog::new("Fork not supported", &error));
@@ -4421,6 +4425,7 @@ impl HomeView {
                     let dialog_title = match denied {
                         crate::session::ForkDenied::AgentCannotFork { .. }
                         | crate::session::ForkDenied::ChildNotCapturable { .. }
+                        | crate::session::ForkDenied::ForksOnlyInSandbox { .. }
                         | crate::session::ForkDenied::SandboxedParent { .. } => {
                             "Fork not supported"
                         }
@@ -4730,22 +4735,13 @@ impl HomeView {
             return;
         }
 
-        match DiffView::new_for_session(
+        self.diff_view = Some(DiffView::new_for_session(
             repo_path,
             Some(session_id_owned),
             profile,
             base_override,
             worktree_base,
-        ) {
-            Ok(view) => self.diff_view = Some(view),
-            Err(e) => {
-                tracing::error!(target: "tui.input", "Failed to open diff view: {}", e);
-                self.info_dialog = Some(InfoDialog::new(
-                    "Error",
-                    &format!("Failed to open diff view: {}", e),
-                ));
-            }
-        }
+        ));
     }
 
     /// Ask the daemon to auto-name the selected canonical session.
@@ -5074,16 +5070,12 @@ impl HomeView {
             .plugin_ui
             .commands
             .iter()
-            .filter(|command| command.action.is_none())
             .fold(std::collections::HashMap::new(), |mut acc, command| {
                 *acc.entry(command.title.as_str()).or_insert(0) += 1;
                 acc
             });
 
-        for command in &self.plugin_ui.commands {
-            if command.action.is_some() {
-                continue;
-            }
+        for (index, command) in self.plugin_ui.commands.iter().enumerate() {
             let title = match (
                 command.title.is_empty(),
                 title_counts
@@ -5101,9 +5093,7 @@ impl HomeView {
                 title,
                 group: PaletteGroup::Actions,
                 keywords: vec!["plugin"],
-                // Home cannot execute plugin keybinds yet, so do not advertise
-                // them as TUI hotkeys.
-                hotkey: String::new(),
+                hotkey: self.plugin_shortcut_label(index),
                 payload: PaletteAction::PluginCommand {
                     fqid: command.fqid.clone(),
                 },
@@ -5196,12 +5186,112 @@ impl HomeView {
                 self.open_home_terminal();
                 None
             }
-            PaletteAction::PluginCommand { fqid, .. } => self.run_plugin_command(&fqid),
+            PaletteAction::PluginCommand { fqid, .. } => {
+                self.run_plugin_command_from_palette(&fqid)
+            }
             PaletteAction::Cheat(message) => Some(Action::SetTransientStatus(message)),
         }
     }
 
-    fn run_plugin_command(&mut self, fqid: &str) -> Option<Action> {
+    fn plugin_command_for_key(&self, key: &KeyEvent) -> Option<String> {
+        self.plugin_ui
+            .commands
+            .iter()
+            .enumerate()
+            .find(|(index, command)| {
+                command.keybinds.iter().any(|keybind| {
+                    self.plugin_keybind_reaches(*index, keybind)
+                        && bindings::keybind_matches(keybind, key)
+                })
+            })
+            .map(|(_, command)| command.fqid.clone())
+    }
+
+    /// Whether `key_str` can run the command at `index` on Home: it parses, and
+    /// no tool hotkey, core binding, app-level Quit, navigation key or earlier
+    /// plugin command claims the same chord first.
+    fn plugin_keybind_reaches(&self, index: usize, key_str: &str) -> bool {
+        let Some(chord) = bindings::parse_chord(key_str) else {
+            return false;
+        };
+        if super::keybinds::navigation_owner(&chord).is_some() {
+            return false;
+        }
+        let mut modifiers = KeyModifiers::NONE;
+        if chord.ctrl {
+            modifiers |= KeyModifiers::CONTROL;
+        }
+        if chord.alt {
+            modifiers |= KeyModifiers::ALT;
+        }
+        if chord.shift {
+            modifiers |= KeyModifiers::SHIFT;
+        }
+        let key = KeyEvent::new(chord.code, modifiers);
+        // Strict mode keeps a bare lowercase letter for typing: the guard at the end
+        // of the key dispatch opens the compose dialog for it.
+        if self.strict_hotkeys
+            && modifiers == KeyModifiers::NONE
+            && matches!(chord.code, KeyCode::Char(c) if c.is_ascii_lowercase())
+        {
+            return false;
+        }
+        // `App` probes Quit with modifiers stripped and consumes the key before Home
+        // sees it, so Alt or Ctrl on Quit's key does not make it reachable.
+        if bindings::is_bound(
+            bindings::ActionId::Quit,
+            self.strict_hotkeys,
+            &KeyEvent::new(chord.code, KeyModifiers::NONE),
+        ) {
+            return false;
+        }
+        if self.match_tool_hotkey(&key).is_some()
+            || bindings::resolve(&key, self.strict_hotkeys, &self.bindings_ctx(false)).is_some()
+        {
+            return false;
+        }
+        !self.plugin_ui.commands[..index].iter().any(|command| {
+            command
+                .keybinds
+                .iter()
+                .any(|keybind| bindings::keybind_matches(keybind, &key))
+        })
+    }
+
+    /// First declared shortcut that actually runs the command at `index`.
+    fn plugin_shortcut_label(&self, index: usize) -> String {
+        self.plugin_ui
+            .commands
+            .get(index)
+            .and_then(|command| {
+                command
+                    .keybinds
+                    .iter()
+                    .find(|keybind| self.plugin_keybind_reaches(index, keybind))
+            })
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn submit_plugin_link(&mut self, idx: usize) {
+        let Some(picker) = self.plugin_link_picker_dialog.take() else {
+            return;
+        };
+        let what = picker.what().to_string();
+        if let Some(option) = picker.option(idx) {
+            match &option.target {
+                Ok(url) => self.open_plugin_link(url, option.is_absolute, &what),
+                Err(error) => self.flash_status(format!("Could not open the link: {error}")),
+            }
+        }
+    }
+
+    fn run_plugin_command_from_keybind(&mut self, fqid: &str) -> Option<Action> {
+        let session_id = self.selected_session.clone();
+        self.run_plugin_command(fqid, session_id)
+    }
+
+    fn run_plugin_command_from_palette(&mut self, fqid: &str) -> Option<Action> {
         // Preserve the session captured when the palette opened. A later feed
         // update may have moved the selection, in which case running against the
         // new row would retarget the command; refuse instead.
@@ -5212,7 +5302,12 @@ impl HomeView {
             ));
             return None;
         }
-        let Some(session_id) = self.command_palette_target_session.clone() else {
+        let session_id = self.command_palette_target_session.clone();
+        self.run_plugin_command(fqid, session_id)
+    }
+
+    fn run_plugin_command(&mut self, fqid: &str, session_id: Option<String>) -> Option<Action> {
+        let Some(session_id) = session_id else {
             self.info_dialog = Some(InfoDialog::new(
                 "Select a session first",
                 "Plugin commands run in the selected session. Select a session, then run the command again.",
@@ -5221,16 +5316,22 @@ impl HomeView {
         };
         // Reject an ambiguous or stale command id: the command must still be
         // owned by exactly one active plugin contribution.
-        let owners = self
-            .plugin_ui
-            .commands
-            .iter()
-            .filter(|command| command.fqid == fqid)
-            .count();
-        if owners != 1 {
-            self.flash_status("That plugin command is no longer available");
-            return None;
-        }
+        let command = {
+            let mut owners = self
+                .plugin_ui
+                .commands
+                .iter()
+                .filter(|command| command.fqid == fqid);
+            let Some(command) = owners.next().cloned() else {
+                self.flash_status("That plugin command is no longer available");
+                return None;
+            };
+            if owners.next().is_some() {
+                self.flash_status("That plugin command is no longer available");
+                return None;
+            }
+            command
+        };
         if self
             .get_instance(&session_id)
             .is_some_and(|inst| inst.is_trashed())
@@ -5238,14 +5339,62 @@ impl HomeView {
             self.flash_status("Plugin commands cannot run in a trashed session");
             return None;
         }
-        match self.plugin_ui.invoke_command(fqid, &session_id) {
-            Ok(()) => {}
-            Err(crate::acp::client::HttpError::PluginJobActive) => {
-                self.flash_status("A plugin command is still running");
+        match command.action {
+            Some(aoe_plugin_api::ClientAction::OpenUiLink { slot, id }) => {
+                let links =
+                    self.plugin_ui
+                        .snapshot
+                        .links_for(&command.plugin_id, slot, &id, &session_id);
+                if links.is_empty() {
+                    self.flash_status("No link for this session yet");
+                    return None;
+                }
+                // Resolve relative links against the dashboard origin captured
+                // now, so a later poll that changes the origin cannot retarget a
+                // pending choice. A declared link that cannot resolve stays in
+                // the picker as an unavailable option.
+                let origin = self.plugin_ui.dashboard_url.clone();
+                let options: Vec<PluginLinkOption> = links
+                    .into_iter()
+                    .map(|(href, label)| {
+                        let is_absolute = crate::util::is_http_url(&href);
+                        let target = crate::tui::structured_view::dashboard_href::resolve_href(
+                            origin.as_deref(),
+                            &href,
+                        )
+                        .map_err(|error| error.to_string());
+                        PluginLinkOption {
+                            label,
+                            target,
+                            is_absolute,
+                        }
+                    })
+                    .collect();
+                if options.len() == 1 {
+                    let option = options.into_iter().next().expect("one option");
+                    match option.target {
+                        Ok(url) => self.open_plugin_link(&url, option.is_absolute, &command.title),
+                        Err(error) => {
+                            self.flash_status(format!("Could not open the link: {error}"))
+                        }
+                    }
+                } else {
+                    self.plugin_link_picker_dialog =
+                        Some(crate::tui::dialogs::PluginLinkPickerDialog::new(
+                            command.title.clone(),
+                            options,
+                        ));
+                }
             }
-            Err(error) => {
-                self.flash_status(format!("command failed: {error}"));
-            }
+            None => match self.plugin_ui.invoke_command(fqid, &session_id) {
+                Ok(()) => {}
+                Err(crate::acp::client::HttpError::PluginJobActive) => {
+                    self.flash_status("A plugin command is still running");
+                }
+                Err(error) => {
+                    self.flash_status(format!("command failed: {error}"));
+                }
+            },
         }
         None
     }
@@ -7254,6 +7403,9 @@ impl HomeView {
         if let Some(picker) = &mut self.tool_picker_dialog {
             overlay_changed |= picker.handle_hover(col, row);
         }
+        if let Some(picker) = &mut self.plugin_link_picker_dialog {
+            overlay_changed |= picker.handle_hover(col, row);
+        }
         if let Some(dialog) = &mut self.group_delete_options_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
@@ -7467,6 +7619,11 @@ impl HomeView {
         // paste-into-dialog sequence, which never goes through `handle_key`.
         self.clear_preview_selection();
         self.end_hover_preview();
+        // The link picker has no text input and owns the keys, so a paste must
+        // not open a compose dialog underneath it.
+        if self.plugin_link_picker_dialog.is_some() {
+            return;
+        }
         if self.selected_is_trashed() {
             self.exit_live_send_if_active();
             if !self.has_non_live_send_overlay() || self.send_message_dialog.is_some() {

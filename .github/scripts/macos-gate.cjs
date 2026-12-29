@@ -11,6 +11,8 @@ const PREFIXES = [
 const LINUX_ONLY = ['src/process/linux.rs'];
 // Existing macOS-only bodies can change without touching their cfg.
 const EXACT = [
+  // The CLI's group test reaches a Daemon over a Unix socket.
+  'src/cli/group.rs',
   'src/hooks/dir_guard.rs',
   'src/cli/serve.rs', 'src/cli/update.rs', 'src/server/peer.rs', 'src/server/startup.rs',
   'src/status_hooks.rs',

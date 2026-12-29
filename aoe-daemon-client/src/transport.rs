@@ -71,6 +71,31 @@ impl UnixTransport {
     }
 }
 
+/// Report the cause before the variant name is all that reaches a caller.
+#[cfg(unix)]
+fn unix_transport_error(stage: &'static str, error: impl std::error::Error) -> DaemonClientError {
+    let source = error.source().map(ToString::to_string);
+    tracing::debug!(
+        target: "daemon.client",
+        stage,
+        %error,
+        ?source,
+        "daemon Unix transport failed"
+    );
+    DaemonClientError::UnixTransport
+}
+
+/// Report the deadline the body stream stopped at, then keep the timeout signal.
+#[cfg(unix)]
+fn body_timeout(deadline: tokio::time::Instant) -> std::io::Error {
+    tracing::debug!(
+        target: "daemon.client",
+        ?deadline,
+        "daemon Unix body deadline passed"
+    );
+    std::io::Error::from(std::io::ErrorKind::TimedOut)
+}
+
 #[cfg(unix)]
 pub async fn connect_unix(
     path: &Path,
@@ -79,7 +104,7 @@ pub async fn connect_unix(
 ) -> Result<tokio::net::UnixStream, DaemonClientError> {
     let stream = tokio::net::UnixStream::connect(path)
         .await
-        .map_err(|_| DaemonClientError::UnixTransport)?;
+        .map_err(|error| unix_transport_error("connect", error))?;
     verify_peer(&stream, expected_pid)?;
     Ok(stream)
 }
@@ -122,7 +147,7 @@ async fn execute_unix(
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
                 .await
-                .map_err(|_| DaemonClientError::UnixTransport)?;
+                .map_err(|error| unix_transport_error("handshake", error))?;
         tokio::spawn(async move {
             let _ = connection.await;
         });
@@ -136,11 +161,11 @@ async fn execute_unix(
         let response = sender
             .send_request(request)
             .await
-            .map_err(|_| DaemonClientError::UnixTransport)?;
+            .map_err(|error| unix_transport_error("send", error))?;
         let response = response.map(|body| {
             let chunks = futures_util::stream::try_unfold(body, move |mut body| async move {
                 if tokio::time::Instant::now() >= deadline {
-                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                    return Err(body_timeout(deadline));
                 }
                 let next_data = poll_fn(|cx| loop {
                     match ready!(Pin::new(&mut body).poll_frame(cx)) {
@@ -155,7 +180,7 @@ async fn execute_unix(
                 });
                 let data = tokio::time::timeout_at(deadline, next_data)
                     .await
-                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+                    .map_err(|_| body_timeout(deadline))?
                     .map_err(std::io::Error::other)?;
                 Ok(data.map(|data| (data, body)))
             });
@@ -168,7 +193,14 @@ async fn execute_unix(
         Ok(response)
     })
     .await
-    .map_err(|_| DaemonClientError::Timeout)?
+    .map_err(|_| {
+        tracing::debug!(
+            target: "daemon.client",
+            ?deadline,
+            "daemon request deadline passed"
+        );
+        DaemonClientError::Timeout
+    })?
 }
 
 #[derive(Clone, Copy)]
@@ -185,7 +217,16 @@ pub fn response_deadline(response: &reqwest::Response) -> tokio::time::Instant {
 }
 
 pub fn request_error(error: reqwest::Error) -> DaemonClientError {
-    tracing::debug!(target: "daemon.client", %error, "daemon request failed");
+    tracing::debug!(
+        target: "daemon.client",
+        ?error,
+        is_timeout = error.is_timeout(),
+        is_connect = error.is_connect(),
+        is_request = error.is_request(),
+        is_body = error.is_body(),
+        is_decode = error.is_decode(),
+        "daemon request failed"
+    );
     if error.is_timeout() {
         DaemonClientError::Timeout
     } else {

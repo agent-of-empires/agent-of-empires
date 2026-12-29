@@ -2876,7 +2876,8 @@ impl Storage {
 
     /// Serialize both files before writing groups, then sessions, under the storage locks. A
     /// change to the groups alone leaves the sessions file alone, and a failed sessions write
-    /// restores the groups; notifications follow each write.
+    /// restores the groups; notifications follow each write. An unchanged
+    /// save is still written, which drops the corrupt rows its read set aside.
     pub fn update<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut Vec<Instance>, &mut Vec<Group>) -> Result<R>,
@@ -2894,6 +2895,7 @@ impl Storage {
     }
 
     /// Return the committed rows and groups without rereading after releasing the flock.
+    /// Unchanged rows are not written again unless the file is missing.
     pub fn update_with_snapshot<F, R>(&self, f: F) -> Result<(R, Vec<Instance>, Vec<Group>)>
     where
         F: FnOnce(&mut Vec<Instance>, &mut Vec<Group>) -> Result<R>,
@@ -3005,8 +3007,13 @@ impl Storage {
         // Serialization failure must leave both files untouched.
         let instances_buf = serde_json::to_vec_pretty(&instances)?;
         let groups_changed = groups != groups_before;
+        let saves_unchanged = !groups_changed
+            && match policy {
+                ReadPolicy::Complete(files) => files.sessions.stamp()?.is_none(),
+                _ => true,
+            };
         let write_sessions =
-            !groups_changed || instances_buf != serde_json::to_vec_pretty(&rows_before)?;
+            saves_unchanged || instances_buf != serde_json::to_vec_pretty(&rows_before)?;
         let write_groups = |groups: &[Group]| -> Result<()> {
             let buf = serde_json::to_vec_pretty(groups)?;
             let path = self.sessions_path.with_file_name("groups.json");
@@ -3046,10 +3053,13 @@ impl Storage {
                 }
                 return Err(error);
             }
+            self.file_watch.notify_local_change(&self.sessions_path);
+        }
+        // A skipped write syncs too: an earlier replacement may have failed to.
+        if write_sessions || !groups_changed {
             if let Some(files) = self.profile_files(policy) {
                 files.sessions.sync_parent()?;
             }
-            self.file_watch.notify_local_change(&self.sessions_path);
         }
         if staged != groups {
             if let Err(error) = write_groups(&groups) {
@@ -5033,6 +5043,43 @@ mod tests {
         let original: Vec<Instance> =
             serde_json::from_slice(&fs::read(moved.join("sessions.json"))?)?;
         assert_eq!(original[0].title, "committed");
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_update_saves_unchanged_sessions_only_when_the_file_is_missing() -> Result<()> {
+        let root = tempdir()?;
+        let storage = Storage::new_for_test_path("unchanged", root.path().join("sessions.json"));
+        storage.update(|rows, _| {
+            let mut row = Instance::new("kept", "/tmp/kept");
+            for tool in ["codex", "gemini", "opencode"] {
+                row.prior_tool_session_ids
+                    .insert(tool.into(), Default::default());
+            }
+            rows.push(row);
+            Ok(())
+        })?;
+
+        let failure = storage.fail_writes_for_test();
+        let ((), rows, _) = storage.update_with_snapshot(|_, _| Ok(()))?;
+        assert_eq!(rows.len(), 1);
+        assert!(storage
+            .update_with_snapshot(|rows, _| {
+                rows[0].title = "renamed".into();
+                Ok(())
+            })
+            .is_err());
+        drop(failure);
+
+        super::super::anchored_fs::FAIL_SYNC_ONCE.set(Some(root.path().to_path_buf()));
+        assert!(
+            storage.update_with_snapshot(|_, _| Ok(())).is_err(),
+            "a skipped write still syncs the folder"
+        );
+
+        fs::remove_file(storage.sessions_path())?;
+        storage.update_with_snapshot(|_, _| Ok(()))?;
+        assert_eq!(fs::read(storage.sessions_path())?, b"[]");
         Ok(())
     }
 

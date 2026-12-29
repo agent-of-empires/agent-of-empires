@@ -488,6 +488,7 @@ async fn spawn_worker(
             claude_store_pin: inst.selected_claude_store_pin(),
             proxy: None,
             account: crate::server::acp_reconciler::launch_account(inst),
+            minted_host_env: None,
         }
     };
 
