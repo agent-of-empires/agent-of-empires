@@ -248,17 +248,19 @@ fn tmux_client_cwd() -> Option<PathBuf> {
 /// `Command::new("tmux")` would fall back to the default socket and split state
 /// across two servers.
 pub fn tmux_command() -> Command {
+    match tmux_socket() {
+        Some(TmuxSocket::Path(path)) => tmux_client_command(Some(("-S", path.as_os_str()))),
+        Some(TmuxSocket::Name(name)) => tmux_client_command(Some(("-L", name.as_ref()))),
+        None => tmux_client_command(None),
+    }
+}
+
+fn tmux_client_command(socket: Option<(&str, &std::ffi::OsStr)>) -> Command {
     #[cfg(any(test, debug_assertions))]
     fork_probe::record();
     let mut cmd = Command::new("tmux");
-    match tmux_socket() {
-        Some(TmuxSocket::Path(path)) => {
-            cmd.arg("-S").arg(path);
-        }
-        Some(TmuxSocket::Name(name)) => {
-            cmd.arg("-L").arg(name);
-        }
-        None => {}
+    if let Some((flag, value)) = socket {
+        cmd.arg(flag).arg(value);
     }
     if let Some(cwd) = tmux_client_cwd() {
         cmd.current_dir(cwd);

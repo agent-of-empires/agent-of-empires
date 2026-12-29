@@ -450,7 +450,7 @@ async fn plugin_cli_interruption_and_connection_loss_do_not_replay() {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(8), entered.notified())
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified())
             .await
             .unwrap();
         if interrupt {
@@ -524,19 +524,16 @@ fn only_a_valid_explicit_local_plugin_run_can_start_the_daemon() {
 #[parallel]
 async fn plugin_catalog_deadline_covers_receipt_of_the_response_body() {
     use axum::{body::Body, http::header, routing::get, Router};
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
     let fixture = Fixture::new();
-    let gets = Arc::new(AtomicUsize::new(0));
+    let gets = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new().route(
         "/api/plugins/commands",
         get({
             let gets = gets.clone();
             move || async move {
-                gets.fetch_add(1, Ordering::SeqCst);
+                gets.lock().unwrap().push(Instant::now());
                 (
                     [(header::CONTENT_TYPE, "application/json")],
                     Body::from_stream(
@@ -552,8 +549,9 @@ async fn plugin_catalog_deadline_covers_receipt_of_the_response_body() {
     use futures_util::StreamExt;
     let (url, server) = plugin_http_fixture(app).await;
     let command = fixture.command(&["mis-typed-command", "--json", "--daemon-url", &url]);
+    // On macOS the first start of a new build takes seconds.
     let output = tokio::time::timeout(
-        Duration::from_secs(8),
+        Duration::from_secs(30),
         tokio::process::Command::from(command)
             .kill_on_drop(true)
             .output(),
@@ -561,6 +559,10 @@ async fn plugin_catalog_deadline_covers_receipt_of_the_response_body() {
     .await
     .unwrap()
     .unwrap();
+    let waited: Vec<_> = gets.lock().unwrap().iter().map(Instant::elapsed).collect();
+    assert_eq!(waited.len(), 1);
+    // The client's own 15 seconds would end with the same message.
+    assert!(waited[0] < Duration::from_secs(10), "{waited:?}");
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -571,7 +573,6 @@ async fn plugin_catalog_deadline_covers_receipt_of_the_response_body() {
         stderr.contains("five-second discovery deadline"),
         "{stderr}"
     );
-    assert_eq!(gets.load(Ordering::SeqCst), 1);
     fixture.assert_not_started();
     server.abort();
 }
