@@ -216,8 +216,12 @@ impl McpStamp {
 
     /// Ends the hold without adopting what an unestablished replacement launched with.
     pub fn release_reload(session_id: &str) {
-        if let Err(error) = Self::discard_reload(session_id) {
-            tracing::warn!(target: "acp.mcp", session = %session_id, %error, "keeping an MCP reload mark");
+        let released = Self::reload_path(session_id).and_then(|path| {
+            remove(path.clone())?;
+            remove(path.with_extension(NEXT))
+        });
+        if let Err(error) = released {
+            tracing::warn!(target: "acp.mcp", session = %session_id, %error, "cleaning up the MCP reload mark");
         }
     }
 

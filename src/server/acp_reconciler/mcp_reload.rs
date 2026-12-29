@@ -254,7 +254,7 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
                 &fence,
                 id,
                 "MCP change pending",
-                "The agent kept its current MCP servers because its new conversation has not been saved yet. The change can apply after the conversation is saved, or you can start a new session to use the changed servers now.",
+                "AoE could not verify that this conversation has been saved. The agent kept its current MCP servers. The change can apply after AoE verifies the save. Start a new session to use the changed servers now.",
             );
         }
         check.not_before = Some(Instant::now() + UNANSWERED_RETRY);
@@ -756,7 +756,6 @@ mod tests {
             let case = format!("changed={changed} work={work:?} keeps={keeps} prompted={prompted}");
             let (_home, state, project) = reload_test_state();
             let mut row = saved_load_row(&state).await;
-            let applied = (work == Work::PendingLoad).then(|| row.clone());
             if matches!(work, Work::PendingLoad | Work::BlockedLoad) {
                 let storage = crate::session::Storage::open_reference("default").unwrap();
                 let attempt = row.arm_acp_establishment(&storage, None).unwrap();
@@ -796,10 +795,7 @@ mod tests {
                 supervisor.test_bind_native_scope(&lease, &row);
             } else {
                 supervisor
-                    .test_insert_attested_native_worker_cmd_recording(
-                        applied.as_ref().unwrap_or(&row),
-                        owner,
-                    )
+                    .test_insert_attested_native_worker_cmd_recording(&row, owner)
                     .await;
             }
             let inputs = McpStamp {
@@ -944,15 +940,6 @@ mod tests {
                 usize::from(expected == Some(RELOADED)),
                 "{case}"
             );
-            if let Some(applied) = applied {
-                persist_row(&state, &applied).await;
-                restart_changed_sessions(&state).await;
-                assert_eq!(
-                    supervisor.take_respawn_requests(),
-                    ["s-mcp"],
-                    "{case}: the change survives connection without another notification"
-                );
-            }
             let ends_work = match work {
                 Work::Idle
                 | Work::ExpiredMonitor
@@ -1032,6 +1019,66 @@ mod tests {
                 "{case}: the work ended"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_change_during_native_start_is_compared_when_the_same_attempt_is_ready() {
+        use crate::server::managed::with_managed;
+        with_managed(|scope| {
+            Box::pin(async move {
+                let project = scope.tempdir();
+                let (started, mut request_ids) = tokio::sync::mpsc::unbounded_channel();
+                let (config, peer) = scope.native_peer(project.path().into(), "codex", "codex", move |request| {
+                    let id = request.get("id")?;
+                    match request["method"].as_str()? {
+                        "initialize" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,
+                            "result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})),
+                        "session/new" => {
+                            started.send(id.clone()).unwrap();
+                            None
+                        }
+                        method => panic!("unexpected Native request: {method}"),
+                    }
+                });
+                let managed = scope.spawn(config, "mcp-during-connect").await.unwrap();
+                let request = tokio::time::timeout(Duration::from_secs(10), request_ids.recv())
+                    .await.unwrap().unwrap();
+                let state = &scope.state;
+                let id = managed.id.as_str();
+                let before = {
+                    let rows = state.instances.read().await;
+                    let row = rows.iter().find(|row| row.id == id).unwrap();
+                    let Some(AcpEstablishment::Pending { attempt, .. }) = &row.acp_establishment else {
+                        panic!("the Native New must still be pending");
+                    };
+                    attempt.id
+                };
+                std::fs::write(
+                    crate::session::get_app_dir().unwrap().join("mcp.json"),
+                    r#"{"mcpServers":{"docs":{"command":"docs"}}}"#,
+                ).unwrap();
+                state.acp_supervisor.note_mcp_changed();
+                restart_changed_sessions(state).await;
+                assert_eq!(state.acp_supervisor.running_lease(id), Some(managed.lease.clone()));
+                assert!(notices(state, id).is_empty());
+                assert!(state.acp_supervisor.take_respawn_requests().is_empty());
+
+                let sid = uuid::Uuid::new_v4().to_string();
+                peer.send(serde_json::json!({"jsonrpc":"2.0","id":request,"result":{"sessionId":sid}})).await;
+                managed.ready().await;
+                {
+                    let rows = state.instances.read().await;
+                    let row = rows.iter().find(|row| row.id == id).unwrap();
+                    assert_eq!(row.acp_establishment, Some(AcpEstablishment::Applied { attempt_id: before }));
+                    assert_eq!(row.acp_session_id.as_deref(), Some(sid.as_str()));
+                }
+                restart_changed_sessions(state).await;
+                assert_eq!(state.acp_supervisor.take_respawn_requests(), [id]);
+                assert_eq!(peer.requests(), ["initialize", "session/new"]);
+            })
+        })
+        .await;
     }
 
     #[tokio::test]

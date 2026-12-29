@@ -503,14 +503,29 @@ mod tests {
                     .await;
                 for reason in ["idle", "mcp"] {
                     let mut live = managed_control_session(scope, reason, "claude", None).await;
-                    let supervisor = &live.state.acp_supervisor;
+                    let supervisor = live.state.acp_supervisor.clone();
                     let id = live.id().to_owned();
                     let lease = live.client.lease.clone();
+                    assert!(supervisor.waits_for_native_save(&lease).await);
+                    let prompt = live.start_prompt("first input").await;
+                    assert_eq!(prompt["params"]["sessionId"], live.sid);
+                    live.finish_prompt(&prompt, None).await;
                     live.make_quota_due();
                     lease.test_backdate_idle_baseline(
                         (crate::time::Timestamp::now() - crate::time::Duration::hours(1))
                             .as_millis(),
                     );
+                    assert!(matches!(
+                        query_flushed(
+                            &supervisor,
+                            &live.state.acp_event_store,
+                            &id,
+                            "test: idle frontier",
+                            |store, id| store.holds_live_work(id)
+                        )
+                        .await,
+                        Some(Ok(Known(false)))
+                    ));
                     if reason == "idle" {
                         reap_idle_workers(&live.state).await;
                     } else {
@@ -529,11 +544,7 @@ mod tests {
                     assert_eq!(supervisor.running_lease(&id), Some(lease.clone()));
                     assert!(!crate::acp::mcp_stamp::McpStamp::reload_held(&id));
 
-                    let prompt = live.start_prompt("first input").await;
-                    assert_eq!(prompt["params"]["sessionId"], live.sid);
                     write_managed_claude_save(&live).await;
-                    live.finish_prompt(&prompt, None).await;
-                    live.make_quota_due();
                     if reason == "idle" {
                         reap_idle_workers(&live.state).await;
                     } else {

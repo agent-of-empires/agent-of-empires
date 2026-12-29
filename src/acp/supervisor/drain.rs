@@ -2470,6 +2470,15 @@ impl<S: BroadcastSink> Drain<S> {
         };
         let mcp_notices = match refreshed {
             Ok(notices) => notices,
+            Err(AcpError::RegistryBusy) => {
+                if !self
+                    .settle_refused_respawn(lease, &respawn_lease, previous, retire_prime)
+                    .await
+                {
+                    reservation.preserve_refused_owner();
+                }
+                return None;
+            }
             Err(error) => {
                 self.fail_launch(&respawn_lease, previous, &config, error)
                     .await;
@@ -2992,6 +3001,7 @@ impl<S: BroadcastSink> Drain<S> {
         .await
         .map_err(|error| match error {
             SupervisorError::Acp(error) => error,
+            SupervisorError::RegistryBusy => AcpError::RegistryBusy,
             error => AcpError::Spawn(error.to_string()),
         })?;
         config.require_load = require_load;

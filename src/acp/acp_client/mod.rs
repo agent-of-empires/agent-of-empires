@@ -1604,10 +1604,13 @@ impl AcpClient {
     pub(crate) fn waits_for_native_save(&self) -> bool {
         use crate::acp::establishment::EstablishmentTarget;
         use crate::session::capture::store;
-        let agent = agent_profiles::resolve(&self.agent_key)
+        let Some(spec) = self.reattach.as_deref() else {
+            return false;
+        };
+        let agent = agent_profiles::resolve(&spec.agent_key)
             .native_config_agent
-            .unwrap_or(&self.agent_key);
-        if agent != "claude" {
+            .unwrap_or(&spec.agent_key);
+        if agent != "claude" || spec.sandbox.is_some() {
             return false;
         }
         let Some(projection) = self.establishment_projection() else {
@@ -1640,8 +1643,18 @@ impl AcpClient {
                 .join(store::encode_claude_project_path(execution.cwd.to_str()?))
                 .join(leaf);
             let dir = crate::session::AnchoredDir::open_reference(root).ok()?;
-            let file = dir.open_file(&relative, false).ok()?;
-            Some(file.metadata().ok()?.len() > 0)
+            let nonempty = |path: &std::path::Path| {
+                dir.open_file(path, false)
+                    .and_then(|file| file.metadata().map_err(Into::into))
+                    .is_ok_and(|metadata| metadata.len() > 0)
+            };
+            if nonempty(&relative) {
+                return Some(true);
+            }
+            let (matches, _) = store::transcripts_by_id(layout, &dir, sid).ok()?;
+            Some(matches.into_iter().any(|(path, lookup)| {
+                path != relative && matches!(lookup, Ok(Some(true))) && nonempty(&path)
+            }))
         };
         saved() != Some(true)
     }

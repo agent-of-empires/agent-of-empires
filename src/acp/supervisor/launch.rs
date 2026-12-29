@@ -4254,9 +4254,7 @@ pub(super) async fn record_mcp_launch(
     with_durable_launch(admission, id.clone(), move || {
         let registry = worker_registry::try_registry_lock(&id)
             .map_err(mcp_launch_error)?
-            .ok_or_else(|| {
-                AcpError::Spawn("The agent is busy. Restart the session to try again.".into())
-            })?;
+            .ok_or(AcpError::RegistryBusy)?;
         if lease
             .as_ref()
             .is_some_and(|lease| lease.cancellation().is_cancelled())
@@ -4270,6 +4268,10 @@ pub(super) async fn record_mcp_launch(
         Ok((resolved, held))
     })
     .await
+    .map_err(|error| match error {
+        SupervisorError::Acp(AcpError::RegistryBusy) => SupervisorError::RegistryBusy,
+        error => error,
+    })
 }
 
 fn mcp_launch_error(error: anyhow::Error) -> AcpError {
