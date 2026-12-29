@@ -30,9 +30,23 @@ pub(super) fn session_selector(
     words: &[String],
 ) -> Option<String> {
     let strategy = agent.session_support.as_ref()?.resume;
+    // The word after a value option is its value, whatever it looks like.
+    let value_options = agent.managed_argv_table().value_options;
+    let mut is_value = false;
+    let options: Vec<&String> = words
+        .iter()
+        .skip(1)
+        .filter(|word| {
+            if std::mem::take(&mut is_value) {
+                return false;
+            }
+            is_value = value_options.contains(&word.as_str());
+            true
+        })
+        .collect();
     let flag_present = |flag: &str| {
-        words.iter().skip(1).any(|word| {
-            word == flag
+        options.iter().any(|word| {
+            word.as_str() == flag
                 || word
                     .strip_prefix(flag)
                     .is_some_and(|rest| rest.starts_with('='))
@@ -970,7 +984,7 @@ impl Instance {
             );
             anyhow::ensure!(
                 agent.can_fork_in(self.is_sandboxed()),
-                "{} mints the forked conversation id, and AoE can capture that id only in a sandbox",
+                "{} mints the forked conversation id, and AoE can't capture that id where this session runs",
                 agent.name
             );
             if matches!(fork_strategy, crate::agents::ForkStrategy::ServeFork) {
@@ -1000,7 +1014,7 @@ impl Instance {
                 }
                 None => anyhow::bail!("fork child seed is missing"),
             };
-            let fork_part = build_fork_flags(agent.name, &from, child_id, generation);
+            let fork_part = build_fork_flags(agent, &from, child_id, generation);
             anyhow::ensure!(
                 !fork_part.is_empty(),
                 "native agent cannot execute this fork"
@@ -1658,6 +1672,62 @@ mod tests {
                 "{command}"
             );
             assert_eq!(bare_cmd, format!("{command} resume {sid}"));
+        }
+    }
+
+    #[test]
+    fn an_option_value_is_not_read_as_a_session_selector() {
+        let claude = crate::agents::native_definition("claude").unwrap();
+        for (args, selector) in [
+            ("--system-prompt --continue", None),
+            ("--append-system-prompt --resume", None),
+            ("--system-prompt '--agent' --continue", Some("--continue")),
+            ("--system-prompt x --continue", Some("--continue")),
+            ("--system-prompt=x --resume y", Some("--resume")),
+        ] {
+            let words = shell_words::split(&format!("claude {args}")).unwrap();
+            assert_eq!(
+                super::session_selector(claude, &words).as_deref(),
+                selector,
+                "{args}"
+            );
+        }
+    }
+
+    /// A plugin's declared selector follows the same rule as a bundled one.
+    #[test]
+    fn an_option_value_is_not_read_as_a_declared_selector() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(
+                "id = \"aoe.zeta\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 75\n\
+                 [[agent_integrations]]\ntool = \"zeta\"\ncommand = \"zeta\"\n\
+                 [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--pick\"\n\
+                 [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+                 host = \"pane_scoped\"\nsandbox = \"unsupported\"\n",
+            )
+            .unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+        let declared = crate::plugin::agent_integration::declared_agent(
+            crate::plugin::registry(),
+            "zeta",
+            std::iter::empty(),
+        )
+        .unwrap();
+        for (args, selector) in [
+            ("--system-prompt --pick", None),
+            ("--system-prompt x --pick y", Some("--pick")),
+        ] {
+            let words = shell_words::split(&format!("zeta {args}")).unwrap();
+            let found = declared.with_definition(|agent| super::session_selector(agent, &words));
+            assert_eq!(found.unwrap().as_deref(), selector, "{args}");
         }
     }
 

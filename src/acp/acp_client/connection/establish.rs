@@ -542,18 +542,28 @@ impl Session {
                 self.shared.aoe.set_loading_history(true);
                 let loaded =
                     establish_session::<LoadSessionResponse>(control, "session/load", &req).await;
-                if loaded.is_ok() {
-                    self.shared.publish_replayed_subagents().await;
-                } else {
-                    self.shared.discard_replayed_subagents();
+                // SessionReady precedes the replay frames and their delivery barrier.
+                let replayed = control.session_replayed().await;
+                {
+                    let _fence = self.shared.ingress.fence.write().await;
+                    self.shared.aoe.set_loading_history(false);
+                    if loaded.is_ok() && replayed {
+                        self.shared.publish_replayed_subagents().await;
+                    } else {
+                        self.shared.discard_replayed_subagents();
+                    }
                 }
-                self.shared.aoe.set_loading_history(false);
-                loaded.map(|response| {
-                    (
+                loaded.and_then(|response| {
+                    if !replayed {
+                        return Err(acp_internal_error(
+                            "native load replay is unconfirmed".into(),
+                        ));
+                    }
+                    Ok((
                         SessionId::from(session_id.clone()),
                         response.modes,
                         response.config_options,
-                    )
+                    ))
                 })
             }
             EstablishmentTarget::New => {

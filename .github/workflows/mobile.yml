@@ -35,8 +35,6 @@ jobs:
           node-version: '22'
       - name: Types and tests
         run: |
-          # Drop this line once the app is here.
-          [ -d mobile ] || { echo '::notice::There is no mobile/ folder yet.'; exit 0; }
           cd mobile
           npm ci
           npm run types

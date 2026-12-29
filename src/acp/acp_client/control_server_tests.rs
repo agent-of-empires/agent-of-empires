@@ -1597,7 +1597,10 @@ async fn barriers_wait_for_updates_applied_by_the_crate() {
             tokio::time::timeout(Duration::from_secs(15), async {
                 let id = load_requested.await.unwrap();
                 native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                    "sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed"}}
+                    "sessionId":"s","update":{
+                        "sessionUpdate":"subagent_update","sessionId":"replayed-child",
+                        "state":{"state":"running"}
+                    }
                 }})).await;
                 native.send(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
                 entered_update.await.unwrap();
@@ -1615,16 +1618,27 @@ async fn barriers_wait_for_updates_applied_by_the_crate() {
                     }
                 }
                 assert!(release_update.release());
-                replayed.await;
+                assert!(replayed.await);
                 client.ready().await;
+                let mut published_child = false;
                 loop {
                     match client.next_event().await.expect("actual parent publishes the replay") {
                         Event::AcpSessionAssigned { .. } => break,
+                        Event::SubagentUpdated { subagent, .. }
+                            if subagent.session_id == "replayed-child" =>
+                        {
+                            assert!(!published_child);
+                            assert!(!subagent.state.is_active());
+                            assert!(!subagent.cancel_capable);
+                            assert_eq!(subagent.stop_reason.as_deref(), Some("cancelled"));
+                            published_child = true;
+                        }
                         Event::AgentStartupError { message, .. } => panic!("{message}"),
                         Event::AcpConnectionUnavailable { .. } => panic!("retained Load remains live"),
                         _ => {}
                     }
                 }
+                assert!(published_child, "the replayed child publishes before assignment");
                 for limited in [false, true] {
                     let (update_gate, release_update, entered_update) = scope.gate();
                     client.actual().gate_next_update(update_gate);

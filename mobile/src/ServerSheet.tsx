@@ -1,0 +1,295 @@
+import { useState, type ReactNode } from "react";
+import { KeyboardAvoidingView, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+import type { Server } from "./servers.ts";
+import { describe, type ServerState } from "./sessions.ts";
+import { useStyles, type Colors } from "./theme.ts";
+
+export type Panel = "list" | "add" | "manage";
+
+const TITLE: Record<Panel, string> = { list: "Switch server", add: "Add server", manage: "Manage servers" };
+
+/** The app's one list of servers, in the look of the dashboard's own (web/src/components/ServerSwitcher.tsx). */
+export function ServerSheet(props: {
+  panel: Panel | null;
+  onPanel: (panel: Panel | null) => void;
+  servers: readonly Server[];
+  states: Record<string, ServerState>;
+  open: string | null;
+  onPick: (origin: string) => void;
+  onAdd: (address: string, name: string) => string | null;
+  onScan: () => void;
+  onRename: (origin: string, name: string) => void;
+  onRemove: (server: Server) => void;
+}) {
+  const styles = useStyles(makeStyles);
+  const { panel, onPanel, servers } = props;
+  const close = () => onPanel(null);
+  return (
+    <Modal
+      visible={panel !== null}
+      transparent
+      animationType="fade"
+      // iOS shows a modal upright only unless told otherwise.
+      supportedOrientations={["portrait", "landscape"]}
+      onRequestClose={close}
+    >
+      <KeyboardAvoidingView behavior="padding" style={styles.screen}>
+        <Pressable accessible={false} style={styles.backdrop} onPress={close} />
+        <SafeAreaView style={styles.sheet} edges={["bottom", "left", "right"]}>
+          <View style={styles.head}>
+            <Text accessibilityRole="header" style={styles.title}>
+              {panel && TITLE[panel]}
+            </Text>
+            <Pressable accessibilityRole="button" accessibilityLabel="Close" style={styles.close} onPress={close}>
+              <Text style={styles.detail}>✕</Text>
+            </Pressable>
+          </View>
+          <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
+            {panel === "list" && (
+              <>
+                {servers.map((server) => (
+                  <ServerRow
+                    key={server.origin}
+                    server={server}
+                    state={props.states[server.origin] ?? { kind: "connecting" }}
+                    current={server.origin === props.open}
+                    onPress={() => props.onPick(server.origin)}
+                  />
+                ))}
+                <View style={styles.line} />
+                <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("add")}>
+                  <Text style={styles.icon}>+</Text>
+                  <Text style={styles.name}>Add server</Text>
+                </Pressable>
+                <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("manage")}>
+                  <Text style={styles.icon}>⋯</Text>
+                  <Text style={styles.name}>Manage servers</Text>
+                </Pressable>
+              </>
+            )}
+            {panel === "add" && <AddServer onAdd={props.onAdd} onScan={props.onScan} />}
+            {panel === "manage" && (
+              <>
+                {servers.map((server) => (
+                  <ManagedServer
+                    key={server.origin}
+                    server={server}
+                    onRename={(name) => props.onRename(server.origin, name)}
+                    onRemove={() => props.onRemove(server)}
+                  />
+                ))}
+                <Text style={styles.detail}>Names are for this phone only.</Text>
+              </>
+            )}
+          </ScrollView>
+        </SafeAreaView>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
+export function Initial({ name }: { name: string }) {
+  const styles = useStyles(makeStyles);
+  return (
+    <View style={styles.initial} aria-hidden>
+      <Text style={styles.initialText}>{[...name][0]?.toUpperCase()}</Text>
+    </View>
+  );
+}
+
+function Label({ name, children }: { name: string; children: ReactNode }) {
+  const styles = useStyles(makeStyles);
+  return (
+    <View style={styles.grow}>
+      <Text style={styles.name} numberOfLines={1}>
+        {name}
+      </Text>
+      {children}
+    </View>
+  );
+}
+
+function ServerRow(props: { server: Server; state: ServerState; current: boolean; onPress: () => void }) {
+  const styles = useStyles(makeStyles);
+  const { server, current } = props;
+  const { text, attention } = describe(props.state, server.origin);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ selected: current }}
+      style={styles.row}
+      onPress={props.onPress}
+    >
+      <Initial name={server.name} />
+      <Label name={server.name}>
+        <Text style={[styles.detail, attention && styles.attention]} numberOfLines={1}>
+          {text}
+        </Text>
+      </Label>
+      {current && (
+        <Text style={styles.name} aria-hidden>
+          ✓
+        </Text>
+      )}
+    </Pressable>
+  );
+}
+
+function ManagedServer(props: { server: Server; onRename: (name: string) => void; onRemove: () => void }) {
+  const styles = useStyles(makeStyles);
+  const { server } = props;
+  const [draft, setDraft] = useState<string | null>(null);
+  const save = () => {
+    if (draft?.trim()) props.onRename(draft.trim());
+    setDraft(null);
+  };
+  return (
+    <View style={styles.row}>
+      {draft === null ? (
+        <Label name={server.name}>
+          <Text style={styles.detail} numberOfLines={1}>
+            {new URL(server.origin).host}
+          </Text>
+        </Label>
+      ) : (
+        <TextInput
+          style={[styles.input, styles.grow]}
+          value={draft}
+          onChangeText={setDraft}
+          onSubmitEditing={save}
+          autoFocus
+          aria-label="Name"
+        />
+      )}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={draft === null ? `Rename ${server.name}` : "Save name"}
+        style={styles.action}
+        onPress={() => (draft === null ? setDraft(server.name) : save())}
+      >
+        <Text style={styles.actionText}>{draft === null ? "Rename" : "Save"}</Text>
+      </Pressable>
+      {draft === null && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Remove ${server.name}`}
+          style={styles.action}
+          onPress={props.onRemove}
+        >
+          <Text style={styles.danger}>Remove</Text>
+        </Pressable>
+      )}
+    </View>
+  );
+}
+
+export function AddServer(props: { onAdd: (address: string, name: string) => string | null; onScan: () => void }) {
+  const styles = useStyles(makeStyles);
+  const [address, setAddress] = useState("");
+  const [name, setName] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const submit = () => setError(props.onAdd(address, name));
+  return (
+    <View style={styles.form}>
+      <Pressable accessibilityRole="button" style={styles.button} onPress={props.onScan}>
+        <Text style={styles.buttonText}>Scan a code</Text>
+      </Pressable>
+      <Text style={styles.detail}>The code is under Add a device in the dashboard of that computer.</Text>
+      <Text style={styles.label}>Or type it</Text>
+      <TextInput
+        style={styles.input}
+        value={name}
+        onChangeText={setName}
+        onSubmitEditing={submit}
+        placeholder="Name (optional)"
+        placeholderTextColor={styles.detail.color}
+        aria-label="Name"
+      />
+      <TextInput
+        style={styles.input}
+        value={address}
+        onChangeText={setAddress}
+        onSubmitEditing={submit}
+        placeholder="https://work.example.com"
+        placeholderTextColor={styles.detail.color}
+        aria-label="Address"
+        autoCapitalize="none"
+        autoCorrect={false}
+        inputMode="url"
+      />
+      {error && (
+        <Text accessibilityRole="alert" style={styles.attention}>
+          {error}
+        </Text>
+      )}
+      <Pressable accessibilityRole="button" style={[styles.button, styles.second]} onPress={submit}>
+        <Text style={styles.name}>Add server</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+const makeStyles = (colors: Colors) =>
+  StyleSheet.create({
+    screen: { flex: 1, justifyContent: "flex-end" },
+    backdrop: { ...StyleSheet.absoluteFill, backgroundColor: "rgba(0,0,0,0.6)" },
+    sheet: {
+      alignSelf: "center",
+      width: "100%",
+      maxWidth: 560,
+      maxHeight: "85%",
+      backgroundColor: colors.sheet,
+      borderTopLeftRadius: 24,
+      borderTopRightRadius: 24,
+    },
+    head: { flexDirection: "row", alignItems: "center", paddingLeft: 16, paddingRight: 12, paddingTop: 12 },
+    title: { flex: 1, color: colors.text, fontSize: 18, fontWeight: "600" },
+    close: {
+      width: 40,
+      height: 40,
+      borderRadius: 20,
+      alignItems: "center",
+      justifyContent: "center",
+      backgroundColor: colors.line,
+    },
+    icon: { width: 28, color: colors.dim, fontSize: 20, textAlign: "center" },
+    content: { paddingHorizontal: 16, paddingBottom: 16 },
+    row: { flexDirection: "row", alignItems: "center", gap: 12, minHeight: 56 },
+    line: { height: 1, marginVertical: 4, backgroundColor: colors.line },
+    initial: {
+      width: 28,
+      height: 28,
+      borderRadius: 6,
+      alignItems: "center",
+      justifyContent: "center",
+      backgroundColor: colors.line,
+    },
+    initialText: { color: colors.text, fontSize: 13, fontWeight: "600" },
+    grow: { flex: 1 },
+    name: { color: colors.text, fontSize: 16 },
+    detail: { color: colors.dim, fontSize: 13 },
+    attention: { color: colors.warning },
+    action: { minHeight: 44, minWidth: 44, paddingHorizontal: 8, alignItems: "center", justifyContent: "center" },
+    actionText: { color: colors.link, fontSize: 16 },
+    danger: { color: colors.danger, fontSize: 16 },
+    form: { gap: 10, paddingTop: 8 },
+    label: { color: colors.text, fontSize: 15, marginTop: 10 },
+    input: {
+      color: colors.text,
+      backgroundColor: colors.field,
+      borderRadius: 8,
+      minHeight: 44,
+      paddingHorizontal: 12,
+      fontSize: 16,
+    },
+    button: {
+      alignItems: "center",
+      justifyContent: "center",
+      minHeight: 44,
+      borderRadius: 8,
+      backgroundColor: colors.brand,
+    },
+    buttonText: { color: colors.onBrand, fontSize: 16, fontWeight: "600" },
+    second: { backgroundColor: colors.line },
+  });

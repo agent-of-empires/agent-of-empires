@@ -396,7 +396,7 @@ pub(crate) async fn spawn_structured_session(
         let identity = crate::session::acquire_session_identity_lock()?;
         let (existing_titles, existing_branches): (Vec<String>, Vec<String>) = {
             let rows = worker_state.instances.blocking_read();
-            if let Some(import_id) = import_acp_session_id.as_deref().filter(|id| !id.trim().is_empty()) {
+            if let Some(import_id) = import_acp_session_id.as_deref().filter(|id| !id.is_empty()) {
                 anyhow::ensure!(
                     !rows.iter().any(|row| {
                         row.acp_session_id.as_deref() == Some(import_id)
@@ -483,7 +483,7 @@ pub(crate) async fn spawn_structured_session(
         }
         instance.view = view;
         // Imports resume the existing structured conversation.
-        if let Some(import_id) = import_acp_session_id.filter(|id| !id.trim().is_empty()) {
+        if let Some(import_id) = import_acp_session_id.filter(|id| !id.is_empty()) {
             if matches!(instance.tool.as_str(), "claude" | "claude-code") {
                 let binding = import_binding.context("Claude import needs its confirmed source store")?;
                 let execution = binding.execution.as_ref().context("Claude import source is unqualified")?;

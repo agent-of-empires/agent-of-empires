@@ -405,32 +405,29 @@ pub(super) fn build_resume_flags(
     }
 }
 
-/// Build the launch flags for a one-shot terminal fork. Returns the empty string for an unforkable
-/// agent, an invalid id, or an agent whose store mints the child over its own API (mirroring
+/// Build `agent`'s launch flags for a one-shot terminal fork. Returns the empty string for an
+/// unforkable agent, an invalid id, or an agent whose store mints the child over its own API (mirroring
 /// `build_resume_flags`'s fail-closed contract).
 pub(super) fn build_fork_flags(
-    tool: &str,
+    agent: &crate::agents::AgentDef<'_>,
     parent_id: &str,
     child_id: &str,
     generation: crate::agents::AgentGeneration,
 ) -> String {
-    use crate::agents::{native_definition, ForkStrategy};
+    use crate::agents::ForkStrategy;
 
     if !is_valid_session_id(parent_id) || !is_valid_session_id(child_id) {
         tracing::warn!(target: "session.store",
             "Refusing to build fork flags: invalid id (parent={parent_id:?} child={child_id:?})");
         return String::new();
     }
-    let Some(agent) = native_definition(tool) else {
-        return String::new();
-    };
     let Some(strategy) = agent.fork_strategy.resolve(generation) else {
         return String::new();
     };
     match strategy {
-        ForkStrategy::ClaudeFork => {
-            format!("--resume {parent_id} --fork-session --session-id {child_id}")
-        }
+        ForkStrategy::Template(args) => args
+            .replace("{parent}", parent_id)
+            .replace("{child}", child_id),
         ForkStrategy::PiFork => format!("--fork {parent_id} --session-id {child_id}"),
         ForkStrategy::CodexFork => {
             // Codex mints its own forked id; child_id is unused. The subcommand
@@ -449,7 +446,6 @@ pub(super) fn build_fork_flags(
                 _ => String::new(),
             }
         }
-        ForkStrategy::ValueFlag(fork_flag) => format!("{fork_flag} {parent_id}"),
         ForkStrategy::ServeFork
         | ForkStrategy::EitherGeneration { .. }
         | ForkStrategy::Unsupported => String::new(),
@@ -2731,7 +2727,12 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                build_fork_flags(tool, parent, child, generation),
+                build_fork_flags(
+                    crate::agents::native_definition(tool).unwrap(),
+                    parent,
+                    child,
+                    generation
+                ),
                 expected,
                 "{tool}/{generation:?}"
             );

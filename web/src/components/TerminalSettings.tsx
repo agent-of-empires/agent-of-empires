@@ -6,7 +6,8 @@ import {
   normalizePersistentTerminalLimit,
 } from "../lib/persistentTerminals";
 import { FontSizeControl } from "./settings/FontSizeControl";
-import { NumberRow, ToggleRow } from "./settings/FormFields";
+import { ToggleRow } from "./settings/FormFields";
+import { NumberRow } from "./settings/UnitNumberField";
 import { MobileKeysSettings } from "./settings/MobileKeysSettings";
 import { SettingsGroup } from "./settings/SettingsGroup";
 

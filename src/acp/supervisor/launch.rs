@@ -1782,13 +1782,22 @@ impl<S: BroadcastSink> Supervisor<S> {
                 let profile = req.source_profile.clone().unwrap_or_default();
                 let id = req.session_id.clone();
                 let continuation = req.sandbox_continuation;
+                let establishment = req
+                    .launch_admission
+                    .as_ref()
+                    .and_then(|admission| admission.establishment.clone());
                 let context = tokio::task::spawn_blocking(move || {
+                    use crate::migrations::v033_isolate_sandbox_content::AcpContextUse;
+                    let usage = match establishment.as_deref() {
+                        Some(attempt) => AcpContextUse::NativeLaunch(&attempt.target),
+                        None => AcpContextUse::Launch,
+                    };
                     crate::migrations::v033_isolate_sandbox_content::prepare_acp_context(
                         &profile,
                         &id,
                         native_agent,
                         generation,
-                        crate::migrations::v033_isolate_sandbox_content::AcpContextUse::Launch,
+                        usage,
                         continuation,
                     )
                 })

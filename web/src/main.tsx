@@ -14,6 +14,7 @@ import { installFileEditGuards } from "./lib/fileEditGuard";
 import { markIosStandalone } from "./lib/editingFocus";
 import { recordStoredSessions } from "./hooks/useOrphanSweep";
 import { warnOfStaleIosInstall } from "./lib/staleIosInstall";
+import { fillCachedCountColours } from "./lib/theme";
 import "./index.css";
 
 if ("serviceWorker" in navigator) {
@@ -26,6 +27,7 @@ markIosStandalone();
 recordStoredSessions();
 warnOfStaleIosInstall();
 installFileEditGuards();
+fillCachedCountColours();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

@@ -152,11 +152,15 @@ impl Failure {
     fn category(&self) -> &'static str {
         match self {
             Self::Worker(WorkerRequestError::NoWorker) => "no_worker",
-            Self::Worker(WorkerRequestError::Timeout) => "timeout",
+            Self::Worker(WorkerRequestError::Timeout | WorkerRequestError::AdmissionTimeout) => {
+                "timeout"
+            }
             Self::Worker(WorkerRequestError::WorkerGone) => "worker_gone",
             Self::Worker(WorkerRequestError::MethodNotFound) => "method_not_found",
             Self::Worker(WorkerRequestError::Rejected) => "rejected",
-            Self::Worker(WorkerRequestError::Superseded) => "superseded",
+            Self::Worker(WorkerRequestError::Superseded | WorkerRequestError::ContextGone) => {
+                "superseded"
+            }
             Self::Worker(WorkerRequestError::QueueFull) => "queue_full",
             Self::TooLarge => "too_large",
             Self::Malformed => "malformed",
