@@ -12840,12 +12840,13 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         "holding reused by a worktree, checkout repaired after it moved out",
         "holding reused by a worktree of its branch, checkout repaired after it moved out",
         "holding reused by a worktree of its branch, record replaced",
-        "older trash, holding reused by a worktree, checkout repaired after it moved out",
+        "older trash, holding reused by a worktree from before Trash, checkout repaired after it moved out",
         "older trash",
         "branch switched",
         "record pruned",
         "another checkout, first one moved out",
         "unsaved move, another checkout, first one moved out",
+        "unsaved move, another checkout, first one repaired after it moved out",
         "moved back",
         "moved back after an unsaved move",
         "moved back after an unsaved move, then Trash failed",
@@ -12878,6 +12879,17 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
             created_at: crate::time::Timestamp::now(),
             base_branch: None,
         });
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let mut command = std::process::Command::new("git");
+            let output = command.args(args).current_dir(dir).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+        };
+        let spare = root.path().join("spare");
+        let from_before = case.contains("from before Trash");
+        if from_before {
+            let spare = spare.to_str().unwrap();
+            run_git(&bare, &["worktree", "add", "-f", spare, branch]);
+        }
         row.trash();
         let holding = crate::session::trash::trash_holding_path(&original, &row.id).unwrap();
         if branch == "main" || case.starts_with("older trash") {
@@ -12896,11 +12908,6 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
                 "{case}: {moved:?}"
             );
         }
-        let run_git = |dir: &std::path::Path, args: &[&str]| {
-            let mut command = std::process::Command::new("git");
-            let output = command.args(args).current_dir(dir).output().unwrap();
-            assert!(output.status.success(), "{args:?}: {output:?}");
-        };
         let moved_out = root.path().join("moved-out");
         match case {
             "path reused" => std::fs::remove_dir_all(&holding)?,
@@ -12925,7 +12932,10 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
                     run_git(&bare, &["worktree", "repair", moved_out]);
                 }
                 let holding_arg = holding.to_str().unwrap();
-                if case.contains("of its branch") {
+                if from_before {
+                    let spare = spare.to_str().unwrap();
+                    run_git(&bare, &["worktree", "move", spare, holding_arg]);
+                } else if case.contains("of its branch") {
                     run_git(&bare, &["worktree", "add", "-f", "-f", holding_arg, branch]);
                 } else if case.contains("by a worktree") {
                     run_git(&bare, &["worktree", "add", "-b", "other", holding_arg]);
@@ -12940,6 +12950,10 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
                     row.project_path = row.pre_trash_project_path.take().unwrap();
                 }
                 std::fs::rename(&holding, &moved_out)?;
+                if case.contains("repaired") {
+                    let moved_out = moved_out.to_str().unwrap();
+                    run_git(&bare, &["worktree", "repair", moved_out]);
+                }
                 let original = original.to_str().unwrap();
                 run_git(&bare, &["worktree", "add", "-f", original, branch]);
             }
@@ -13034,7 +13048,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         }
         assert!(storage.load()?.is_empty(), "{case}");
         assert!(original.exists(), "{case}");
-        let kept_in_trash = matches!(case, "repair fails" | "unsaved move");
+        let kept_in_trash = matches!(case, "repair fails" | "unsaved move" | "older trash");
         let by_a_worktree = case.contains("by a worktree");
         if kept_in_trash || by_a_worktree || case.contains("unreadable record") {
             let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
@@ -13050,7 +13064,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
         assert_eq!(unrelated.exists(), case != "returned", "{case}");
         assert_eq!(
             git.branch_exists(branch)?,
-            !matches!(case, "record pruned" | "older trash" | "branch switched"),
+            !matches!(case, "record pruned" | "branch switched"),
             "{case}"
         );
         let moved_to = match case {

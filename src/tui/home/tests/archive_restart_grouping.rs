@@ -657,8 +657,15 @@ async fn trashed_row_healing_lands_through_the_native_daemon_snapshot() {
     instance.trash();
     let id = instance.id.clone();
     let holding = crate::session::trash::trash_holding_path(&recorded, &id).unwrap();
-    std::fs::create_dir_all(holding.parent().unwrap()).unwrap();
-    git.move_worktree(&recorded, &holding).unwrap();
+    // The move landed, but a crash lost the new path.
+    let moved = crate::session::trash::relocate_worktree_to_trash(&mut instance.clone());
+    assert!(
+        matches!(
+            moved,
+            crate::session::trash::RelocateOutcome::Relocated { .. }
+        ),
+        "{moved:?}"
+    );
     storage
         .update(|instances, _groups| {
             instances.push(instance);
