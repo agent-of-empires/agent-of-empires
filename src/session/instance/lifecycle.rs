@@ -955,6 +955,11 @@ impl Instance {
             {
                 tracing::warn!(target: "session.store", session = %self.id, error = %format_args!("{error:#}"), "account copy failed");
                 failure.to_string()
+            } else if let Some(refusal) =
+                error.downcast_ref::<crate::session::conversation_carry::ForkCopyRefusal>()
+            {
+                tracing::warn!(target: "session.store", session = %self.id, error = %format_args!("{error:#}"), "fork copy failed");
+                refusal.to_string()
             } else if let Some(refusal) = error.downcast_ref::<ManagedResumeRefused>() {
                 tracing::warn!(
                     target: "session.store",

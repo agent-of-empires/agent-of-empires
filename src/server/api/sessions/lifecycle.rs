@@ -5958,6 +5958,14 @@ async fn prepare_agent_session_inner(
                     ApiErrorCode::StartFailed,
                     carry_failure_message(&state, &id).await,
                 )
+            } else if let Some(refusal) =
+                error.downcast_ref::<crate::session::conversation_carry::ForkCopyRefusal>()
+            {
+                tracing::warn!(target: "http.api.sessions", session = %id, error = %format_args!("{error:#}"), "could not copy the forked conversation");
+                crate::server::api::api_error_with_code_header(
+                    ApiErrorCode::StartFailed,
+                    refusal.to_string(),
+                )
             } else if error.is::<crate::session::NativeStoreUnavailable>()
                 || error.is::<crate::session::LaunchFinalizationPending>()
             {

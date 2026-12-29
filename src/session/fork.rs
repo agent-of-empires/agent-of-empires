@@ -443,12 +443,19 @@ pub fn structured_fork_capable_in(
     )
 }
 
-/// Whether a fork can launch in a sandbox: each sandbox has its own store, and only Prime's
-/// conversation is handed off into it.
+/// Whether a fork can launch in a sandbox: each sandbox has its own store, so only Prime's
+/// conversation and one whose file the agent names are handed off into it.
 fn forks_into_sandbox(def: &AgentDef<'_>) -> bool {
     def.session_support
         .and_then(|support| support.capture)
         .is_some_and(|capture| capture.backend == crate::agents::SessionCaptureBackend::PrimeAgent)
+        || names_conversation_file(def)
+}
+
+fn names_conversation_file(def: &AgentDef<'_>) -> bool {
+    def.native_store
+        .and_then(AgentStoreDeclaration::transcript_layout)
+        .is_some()
 }
 
 /// Whether a child of `source` can fork a conversation `agent` recorded, judged on the
@@ -548,6 +555,14 @@ pub struct ForkIntoSandboxUnsupported {
     pub agent: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Nothing to fork: the new session would run in a sandbox, but the source session runs on \
+     the host, and AoE can't copy its conversation into a sandbox. Turn the sandbox off and fork \
+     again."
+)]
+pub struct ForkHostSourceIntoSandbox;
+
 /// Hold a fork child to the parent's identity when the parent is an
 /// unattributed id, which the launch cannot identity-check. `launched` is the
 /// agent the child's own command and profile actually resolve to, not the
@@ -580,22 +595,25 @@ pub(crate) fn apply_terminal_fork_seed(
     parent: crate::session::ConversationBinding,
     child_session_id: String,
     unattributed_parent_agent: Option<&str>,
-    _source_image: Option<&str>,
+    source_image: Option<&str>,
 ) -> anyhow::Result<()> {
     if instance.is_sandboxed() {
         let recorded = parent
             .execution
             .as_ref()
             .map(|execution| execution.agent.as_str());
-        if !recorded
+        let Some(def) = recorded
             .and_then(native_definition)
-            .is_some_and(forks_into_sandbox)
-        {
+            .filter(|def| forks_into_sandbox(def))
+        else {
             let agent = unattributed_parent_agent.or(recorded).unwrap_or("unknown");
             return Err(ForkIntoSandboxUnsupported {
                 agent: agent.to_owned(),
             }
             .into());
+        };
+        if source_image.is_none() && names_conversation_file(def) {
+            return Err(ForkHostSourceIntoSandbox.into());
         }
     }
     // Only an unattributed parent needs this: the launch identity-checks a
@@ -615,7 +633,11 @@ pub(crate) fn apply_terminal_fork_seed(
     };
     instance.resume_binding = Some(parent);
     instance.source_profile = profile.to_string();
-    crate::session::conversation_carry::carry_fork_parent(instance)
+    use crate::session::conversation_carry::{carry_fork_parent, carry_sandboxed_fork_parent};
+    match source_image {
+        Some(image) => carry_sandboxed_fork_parent(instance, image),
+        None => carry_fork_parent(instance),
+    }
 }
 
 /// Decide whether the terminal session `source` can be forked, and produce its one-shot seed.

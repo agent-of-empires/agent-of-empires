@@ -3098,6 +3098,12 @@ pub(super) fn public_create_session_error(e: &anyhow::Error) -> (&'static str, S
     {
         return ("fork_unsupported", refused.to_string());
     }
+    if let Some(refused) = e.downcast_ref::<crate::session::fork::ForkHostSourceIntoSandbox>() {
+        return ("fork_unsupported", refused.to_string());
+    }
+    if let Some(refused) = e.downcast_ref::<crate::session::conversation_carry::ForkCopyRefusal>() {
+        return ("fork_unsupported", refused.not_created());
+    }
     use crate::containers::error::DockerError;
     use crate::session::builder::BuildRefusal;
     use crate::session::config::repo_config::HookFailed;

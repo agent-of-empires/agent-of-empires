@@ -1269,6 +1269,22 @@ fn relocate_known_bindings(
 /// launch cannot be attested as a host one of the parent's agent carries nothing:
 /// the launch resolves the same execution and refuses it with its own message.
 pub(crate) fn carry_fork_parent(instance: &mut Instance) -> Result<()> {
+    carry_parent(instance, None)
+}
+
+/// [`carry_fork_parent`] for a parent recorded in a sandbox: a container of `source_image` can
+/// read what AoE is denied there. A sandboxed child is left to its launch, which copies.
+pub(crate) fn carry_sandboxed_fork_parent(
+    instance: &mut Instance,
+    source_image: &str,
+) -> Result<()> {
+    carry_parent(instance, Some(source_image))
+}
+
+fn carry_parent(instance: &mut Instance, source_image: Option<&str>) -> Result<()> {
+    if instance.is_sandboxed() {
+        return Ok(());
+    }
     let mut binding = [instance.resume_binding.clone()];
     let parent = binding[0]
         .as_ref()
@@ -1291,7 +1307,29 @@ pub(crate) fn carry_fork_parent(instance: &mut Instance) -> Result<()> {
             return Ok(());
         }
     };
-    if relocate_known_bindings(&destination, &mut binding, layout)? {
+    let relocated = match (
+        relocate_known_bindings(&destination, &mut binding, layout),
+        source_image,
+    ) {
+        (Err(error), Some(image)) if is_errno(&error, &[Errno::EACCES, Errno::EPERM]) => {
+            let parent = binding[0].as_mut().context("the fork has no parent")?;
+            let execution = parent.execution.as_mut().expect("known execution");
+            let target = destination.stores[0].clone();
+            std::fs::create_dir_all(&target)?;
+            copy_conversation(
+                &execution.stores[0].canonicalize()?,
+                &target,
+                layout,
+                &parent.session_id,
+                image,
+                selinux_relabel(instance),
+            )?;
+            execution.stores[0] = target;
+            true
+        }
+        (relocated, _) => relocated?,
+    };
+    if relocated {
         let [mut resume] = binding;
         if let Some(execution) = resume
             .as_mut()
@@ -1304,30 +1342,86 @@ pub(crate) fn carry_fork_parent(instance: &mut Instance) -> Result<()> {
     Ok(())
 }
 
-/// Why a sandboxed fork did not get its parent's conversation, in the user's words.
-#[derive(Debug, thiserror::Error)]
-enum ForkCopyRefusal {
-    #[error("This fork didn't start, because the source session's conversation id can't be used as a file name, so it wasn't copied into the sandbox. Delete this fork and start a new session.")]
+/// Why a fork did not get its parent's conversation, in the user's words. It reads as said of a
+/// fork that is kept; [`ForkCopyRefusal::not_created`] says it of one that never existed.
+#[derive(Debug)]
+pub enum ForkCopyRefusal {
     UnsafeId,
-    #[error("This fork didn't start, because the source session's conversation folder no longer exists. Delete this fork and fork a session that still has the conversation.")]
     StoreGone,
-    #[error("This fork didn't start, because the source session's sandbox has no file for this conversation. Delete this fork and fork a session that still has the conversation.")]
     Missing,
-    #[error("This fork didn't start, because the source session's conversation file is a link or not a regular file, so it wasn't copied. Delete this fork and start a new session.")]
     NotRegular,
-    #[error("This fork didn't start, because the source session's conversation is over the 2 GiB copy limit. Delete this fork and start a new session.")]
     TooBig,
-    #[error("This fork didn't start, because the source session's conversation has no complete line yet. The fork is kept, so start it again after the source session replies.")]
     NoCompleteLine,
-    #[error("This fork didn't start, because {0} couldn't read the source session's conversation. The fork is kept. Check that {0} is running and has the sandbox image, then start it again.")]
     Helper(&'static str),
-    #[error("This fork didn't start, because only the sandbox can read the source session's conversation, and AoE can't do that with {0}. Delete this fork and start a new session.")]
     NoHelper(&'static str),
-    #[error("This fork didn't start, because the source session's folder has ':' in its path, so its conversation can't be read. Delete this fork and start a new session.")]
     ColonInPath,
-    #[error("This fork didn't start, because the source session's conversation couldn't be copied. The fork is kept, so you can start it again.")]
     Failed,
 }
+
+impl ForkCopyRefusal {
+    fn cause(&self) -> String {
+        match self {
+            Self::UnsafeId => "the source session's conversation id can't be used as a file name, so it wasn't copied into the sandbox".into(),
+            Self::StoreGone => "the source session's conversation folder no longer exists".into(),
+            Self::Missing => "the source session's sandbox has no file for this conversation".into(),
+            Self::NotRegular => "the source session's conversation file is a link or not a regular file, so it wasn't copied".into(),
+            Self::TooBig => "the source session's conversation is over the 2 GiB copy limit".into(),
+            Self::NoCompleteLine => "the source session's conversation has no complete line yet".into(),
+            Self::Helper(runtime) => format!("{runtime} couldn't read the source session's conversation"),
+            Self::NoHelper(runtime) => format!("only the sandbox can read the source session's conversation, and AoE can't do that with {runtime}"),
+            Self::ColonInPath => "the source session's folder has ':' in its path, so its conversation can't be read".into(),
+            Self::Failed => "the source session's conversation couldn't be copied".into(),
+        }
+    }
+
+    pub fn not_created(&self) -> String {
+        let advice = match self {
+            Self::StoreGone | Self::Missing => {
+                "Fork a session that still has the conversation.".into()
+            }
+            Self::UnsafeId
+            | Self::NotRegular
+            | Self::TooBig
+            | Self::NoHelper(_)
+            | Self::ColonInPath => "Start a new session instead.".into(),
+            Self::NoCompleteLine => "Fork again after the source session replies.".into(),
+            Self::Helper(runtime) => format!(
+                "Check that {runtime} is running and has the sandbox image, then fork again."
+            ),
+            Self::Failed => "You can try the fork again.".into(),
+        };
+        format!("No session was created, because {}. {advice}", self.cause())
+    }
+}
+
+impl std::fmt::Display for ForkCopyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let advice = match self {
+            Self::StoreGone | Self::Missing => {
+                "Delete this fork and fork a session that still has the conversation.".into()
+            }
+            Self::UnsafeId
+            | Self::NotRegular
+            | Self::TooBig
+            | Self::NoHelper(_)
+            | Self::ColonInPath => "Delete this fork and start a new session.".into(),
+            Self::NoCompleteLine => {
+                "The fork is kept, so start it again after the source session replies.".into()
+            }
+            Self::Helper(runtime) => format!(
+                "The fork is kept. Check that {runtime} is running and has the sandbox image, then start it again."
+            ),
+            Self::Failed => "The fork is kept, so you can start it again.".into(),
+        };
+        write!(
+            f,
+            "This fork didn't start, because {}. {advice}",
+            self.cause()
+        )
+    }
+}
+
+impl std::error::Error for ForkCopyRefusal {}
 
 /// The native agent whose store a structured fork of the sandboxed `instance` reads or writes,
 /// and that store.
@@ -1383,8 +1477,50 @@ pub fn copy_fork_conversation(
     child: &Instance,
     session_id: &str,
 ) -> Result<()> {
-    try_copy_fork_conversation(source_store, child, session_id).map_err(|error| {
-        if error.downcast_ref::<ForkCopyRefusal>().is_some() {
+    let (layout, child_store, image) = (|| -> Result<_> {
+        let (agent, store) = fork_store(child).context("the fork has no sandbox store")?;
+        let layout = agent
+            .native_store
+            .and_then(AgentStoreDeclaration::transcript_layout)
+            .context("the fork's agent names no conversation file")?;
+        let sandbox = child
+            .sandbox_info
+            .as_ref()
+            .context("the fork has no sandbox")?;
+        Ok((layout, store, &sandbox.image))
+    })()
+    .context(ForkCopyRefusal::Failed)?;
+    copy_conversation(
+        source_store,
+        &child_store,
+        layout,
+        session_id,
+        image,
+        selinux_relabel(child),
+    )
+}
+
+/// Put the newest file `layout` names for `session_id` in `source_store` at the same path in
+/// `target_store`, up to its last complete line, unless one is there. A source AoE is denied
+/// is read by a container of `helper_image`.
+pub(crate) fn copy_conversation(
+    source_store: &Path,
+    target_store: &Path,
+    layout: TranscriptLayout,
+    session_id: &str,
+    helper_image: &str,
+    relabel: bool,
+) -> Result<()> {
+    try_copy_conversation(
+        source_store,
+        target_store,
+        layout,
+        session_id,
+        helper_image,
+        relabel,
+    )
+    .map_err(|error| {
+        if error.is::<ForkCopyRefusal>() {
             error
         } else {
             error.context(ForkCopyRefusal::Failed)
@@ -1392,19 +1528,23 @@ pub fn copy_fork_conversation(
     })
 }
 
-fn try_copy_fork_conversation(
+pub(crate) fn selinux_relabel(instance: &Instance) -> bool {
+    resolve_config_or_warn(&instance.effective_profile())
+        .sandbox
+        .selinux_relabel
+}
+
+fn try_copy_conversation(
     source_store: &Path,
-    child: &Instance,
+    target_store: &Path,
+    layout: TranscriptLayout,
     session_id: &str,
+    helper_image: &str,
+    relabel: bool,
 ) -> Result<()> {
     // The id names a file, and an ACP id can be any string.
     anyhow::ensure!(is_valid_session_id(session_id), ForkCopyRefusal::UnsafeId);
-    let (agent, child_store) = fork_store(child).context("the fork has no sandbox store")?;
-    let layout = agent
-        .native_store
-        .and_then(AgentStoreDeclaration::transcript_layout)
-        .context("the fork's agent names no conversation file")?;
-    let target = AnchoredDir::open(&child_store)?;
+    let target = AnchoredDir::open(target_store)?;
     let (kept, _) = transcripts_by_id(layout, &target, session_id)?;
     // A lookup that can't tell is left to the publish below, which never replaces.
     if !regular_transcripts(kept).0.is_empty() {
@@ -1412,9 +1552,14 @@ fn try_copy_fork_conversation(
     }
 
     let (relative, file, len) = match read_directly(source_store, layout, session_id) {
-        Err(error) if is_errno(&error, &[Errno::EACCES, Errno::EPERM]) => {
-            read_through_helper(source_store, child, &child_store, layout, session_id)?
-        }
+        Err(error) if is_errno(&error, &[Errno::EACCES, Errno::EPERM]) => read_through_helper(
+            source_store,
+            helper_image,
+            relabel,
+            target_store,
+            layout,
+            session_id,
+        )?,
         read => read?,
     };
     anyhow::ensure!(len <= TRANSCRIPT_MAX_BYTES as u64, ForkCopyRefusal::TooBig);
@@ -1487,8 +1632,9 @@ fn read_directly(
 /// as root, into an unnamed file beside the copy's destination.
 fn read_through_helper(
     store: &Path,
-    child: &Instance,
-    child_store: &Path,
+    image: &str,
+    relabel: bool,
+    target_store: &Path,
     layout: TranscriptLayout,
     session_id: &str,
 ) -> Result<(PathBuf, File, u64)> {
@@ -1502,16 +1648,8 @@ fn read_through_helper(
         !store.as_os_str().as_bytes().contains(&b':'),
         ForkCopyRefusal::ColonInPath
     );
-    let image = &child
-        .sandbox_info
-        .as_ref()
-        .context("the fork has no sandbox")?
-        .image;
     anyhow::ensure!(!image.starts_with('-'), "invalid sandbox image {image:?}");
-    let relabel = resolve_config_or_warn(&child.effective_profile())
-        .sandbox
-        .selinux_relabel
-        && runtime.base.supports_selinux_relabel;
+    let relabel = relabel && runtime.base.supports_selinux_relabel;
     let mut mount = store.as_os_str().to_os_string();
     mount.push(format!(
         ":{HELPER_MOUNT}:ro{}",
@@ -1521,7 +1659,7 @@ fn read_through_helper(
     let leaf = transcript_name(layout, session_id)?;
     let name = format!("aoe-fork-copy-{}", uuid::Uuid::new_v4().simple());
 
-    let mut content = tempfile::tempfile_in(child_store)?;
+    let mut content = tempfile::tempfile_in(target_store)?;
     let mut report = tempfile::tempfile()?;
     let mut helper = runtime
         .base
