@@ -51,6 +51,7 @@ for (const size of [
     await dialog.getByRole("button", { name: "Allow" }).click();
     await dialog.getByRole("button", { name: "Done" }).click();
     await expect(dialog).toBeHidden();
+    await expect(page.getByRole("button", { name: "More options" }).first()).toBeFocused();
   });
 }
 

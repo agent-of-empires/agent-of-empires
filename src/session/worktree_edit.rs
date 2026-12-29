@@ -454,6 +454,19 @@ pub(crate) fn confirmed_gone(container: &DockerContainer, id: &str) -> bool {
     matches!(container.runtime().does_container_exist(id), Ok(false))
 }
 
+/// [`forget_deleted_pin`] once `confirmed_gone` says that the container a removal targeted is
+/// gone, whatever that removal returned.
+pub fn forget_pin_if_gone(
+    store: &dyn super::SessionStore,
+    session_id: &str,
+    container: &DockerContainer,
+    id: &str,
+) {
+    if confirmed_gone(container, id) {
+        forget_deleted_pin(store, session_id, id);
+    }
+}
+
 fn stop_configured_container(session_id: &str) -> anyhow::Result<()> {
     let container = DockerContainer::from_session_id(session_id);
     match container.probe_running() {
@@ -470,9 +483,10 @@ fn stop_configured_container(session_id: &str) -> anyhow::Result<()> {
     }
 }
 
-/// Stop, but retain, the container this row pinned. Unpinned or replaced containers are
-/// left running rather than guessed from the current runtime configuration, except the one of
-/// an agent or provider switch that was cut off before the row named it.
+/// Stop, but retain, the container this row pinned, and one under the session's name that the
+/// row does not name, as an agent or provider switch that was cut off leaves it. A recorded
+/// container without a pin is left running rather than guessed from the current runtime
+/// configuration.
 pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()> {
     if !row.is_sandboxed() {
         return Ok(());
@@ -482,7 +496,7 @@ pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()
         .as_ref()
         .and_then(|s| s.container_id.as_deref());
     let unsaved = crate::containers::DockerContainer::from_session_id(&row.id);
-    match unsaved.replaced_is(recorded) {
+    match unsaved.is_unrecorded(recorded) {
         Ok(true) => {
             // Logs its own failure. The next start removes it.
             let _ = unsaved.stop();

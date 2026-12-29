@@ -3340,6 +3340,11 @@ impl VtChannel {
         self.armed_at.elapsed()
     }
 
+    /// Moves with every chunk of pane output, inside a synchronized-output bracket too.
+    pub fn output_generation(&self) -> u64 {
+        self.grid_gen.load(Ordering::Relaxed)
+    }
+
     /// Whether the pane is inside a synchronized-output bracket, i.e. the grid
     /// currently holds a frame the app has not finished drawing.
     pub fn sync_hold_active(&self) -> bool {

@@ -1486,6 +1486,7 @@ impl App {
             }
 
             needs_full_refresh |= self.home.apply_session_feed();
+            needs_full_refresh |= self.home.poll_diff_scan();
             needs_full_refresh |= self.poll_dashboard_launch();
             needs_full_refresh |= self.poll_dashboard_stop();
             needs_full_refresh |= self.poll_daemon_restart();
@@ -3960,9 +3961,7 @@ impl App {
         self.needs_redraw = true;
 
         if let Some(ref mut diff_view) = self.home.diff_view {
-            if let Err(e) = diff_view.refresh_files() {
-                tracing::warn!(target: "tui.input", "Failed to refresh diff after edit: {}", e);
-            }
+            diff_view.refresh_files();
         }
 
         if let Err(e) = status {

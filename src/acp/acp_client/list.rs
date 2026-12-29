@@ -66,10 +66,8 @@ async fn list_with_timeout(
         spawn_subprocess(&config).map_err(|e| ListSessionsError::Failed(e.to_string()))?;
     let stdio = (child.stdin.take(), child.stdout.take());
     let child = std::sync::Arc::new(tokio::sync::Mutex::new(child));
-    // A cancelled Import drops this, which kills the child before the lease goes.
-    let _lease = super::spawn::AdapterLease::hold(lease, &child);
+    let _agent = super::spawn::InProcAgent::hold(lease, &child);
     let (Some(stdin), Some(stdout)) = stdio else {
-        let _ = child.lock().await.kill().await;
         return Err(ListSessionsError::Failed("agent has no stdio".into()));
     };
     let newest_first = NEWEST_FIRST_AGENTS.contains(&config.agent_key.as_str());
@@ -83,7 +81,7 @@ async fn list_with_timeout(
         })
         .await
         .unwrap_or_else(|e| Err(ListSessionsError::Failed(e.to_string())));
-    let _ = child.lock().await.kill().await;
+    super::spawn::kill_agent(&mut *child.lock().await).await;
     result
 }
 
