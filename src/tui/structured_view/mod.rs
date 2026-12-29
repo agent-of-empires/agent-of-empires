@@ -2589,7 +2589,7 @@ fn redraw(
         // attach view always has the keyboard, so `active` is true.
         state.layout = Some(render::compute_layout(f.area(), state));
         // The geometry return only matters to the embedded caller.
-        let _ = render::render(f, f.area(), theme, state, true);
+        let _ = render::render(f, f.area(), theme, state, true, false);
     })?;
     Ok(())
 }
@@ -3489,7 +3489,7 @@ mod tests {
         terminal
             .draw(|f| {
                 state.layout = Some(render::compute_layout(f.area(), state));
-                render::render(f, f.area(), &theme, state, true);
+                render::render(f, f.area(), &theme, state, true, false);
             })
             .expect("draw");
     }

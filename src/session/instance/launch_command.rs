@@ -1074,6 +1074,17 @@ impl Instance {
             .is_some_and(|command| !command.trim().is_empty())
     }
 
+    /// Whether a Terminal switch for this Session resolves a terminal command. A pending
+    /// agent switch rebinds the row to its destination agent, so `agent` decides instead of
+    /// the tool the row is leaving.
+    pub fn terminal_switch_resolves_command(&self, agent: &str) -> bool {
+        if self.terminal_rebind_pending {
+            crate::agents::terminal_tool_for_acp_agent(agent).is_some()
+        } else {
+            self.terminal_launch_resolves_command()
+        }
+    }
+
     /// Launch command including any agent `launch_subcommand` (e.g.
     /// `kiro-cli chat`). A user command override takes precedence verbatim and
     /// the subcommand is not applied to it. Used when assembling the launch

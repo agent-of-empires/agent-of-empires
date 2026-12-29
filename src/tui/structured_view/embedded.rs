@@ -699,6 +699,7 @@ impl EmbeddedView {
         frame: &mut Frame,
         area: Rect,
         theme: &Theme,
+        strict_hotkeys: bool,
     ) -> Option<render::TranscriptGeometry> {
         if area.width == 0 || area.height == 0 {
             return None;
@@ -708,7 +709,14 @@ impl EmbeddedView {
         // reset the area or stale text shows through.
         frame.render_widget(ratatui::widgets::Clear, area);
         self.state.layout = Some(render::compute_layout(area, &self.state));
-        Some(render::render(frame, area, theme, &self.state, self.active))
+        Some(render::render(
+            frame,
+            area,
+            theme,
+            &self.state,
+            self.active,
+            strict_hotkeys,
+        ))
     }
 
     /// The transcript as the exact pre-wrapped rows the last render painted at

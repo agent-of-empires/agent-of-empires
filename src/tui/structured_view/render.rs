@@ -47,6 +47,7 @@ pub fn render(
     theme: &Theme,
     state: &StructuredViewState,
     active: bool,
+    strict_hotkeys: bool,
 ) -> TranscriptGeometry {
     let layout = compute_layout(area, state);
     // Keep the previous window start so hover cannot scroll rows away.
@@ -55,7 +56,7 @@ pub fn render(
     let geometry = render_transcript(frame, layout.transcript, theme, state, active);
     render_status(frame, layout.status, theme, state, active);
     if layout.approval.height > 0 {
-        render_approval_shelf(frame, layout.approval, theme, state, active);
+        render_approval_shelf(frame, layout.approval, theme, state, active, strict_hotkeys);
     }
     // After the approval shelf, which replaces the button list wholesale.
     if layout.notices.height > 0 {
@@ -667,6 +668,7 @@ fn render_approval_shelf(
     theme: &Theme,
     state: &StructuredViewState,
     active: bool,
+    strict_hotkeys: bool,
 ) {
     let Some(row) = selected_pending_approval(state) else {
         return;
@@ -722,8 +724,12 @@ fn render_approval_shelf(
         height: 1.min(inner.height),
         ..inner
     };
-    let (actions, spans) =
-        approval_actions_line(theme, active, row.choice && !row.options.is_empty());
+    let (actions, spans) = approval_actions_line(
+        theme,
+        active,
+        row.choice && !row.options.is_empty(),
+        strict_hotkeys,
+    );
     frame.render_widget(Paragraph::new(actions), actions_area);
     // An open choice picker owns the keyboard, so the decision buttons go
     // inert with their keys.
@@ -926,12 +932,27 @@ fn approval_actions_line(
     theme: &Theme,
     active: bool,
     choice: bool,
+    strict_hotkeys: bool,
 ) -> (Line<'static>, Vec<(u16, u16, Intent)>) {
     use crate::acp::protocol::ApprovalDecisionWire as Decision;
 
     if !active {
-        // The preview has no keyboard of its own; Home's `a` answers it.
-        let hint = Span::styled("a to respond", Style::default().fg(theme.hint));
+        // The preview takes Home's keys, not this view's. Choice requests are
+        // answered in the Web dashboard, where the options render.
+        let hint = if choice {
+            "Answer in the Web dashboard".to_string()
+        } else {
+            let key = crate::tui::home::bindings::label(
+                crate::tui::home::bindings::ActionId::RespondToPermission,
+                strict_hotkeys,
+            );
+            if key.is_empty() {
+                "Answer in the Web dashboard".to_string()
+            } else {
+                format!("{key} to respond")
+            }
+        };
+        let hint = Span::styled(hint, Style::default().fg(theme.hint));
         return (Line::from(hint), Vec::new());
     }
     let resolve = Intent::ResolveApproval;
@@ -3467,7 +3488,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("terminal");
         terminal
             .draw(|f| {
-                render(f, f.area(), &theme, state, active);
+                render(f, f.area(), &theme, state, active, false);
             })
             .expect("draw");
         terminal
@@ -3491,7 +3512,7 @@ mod tests {
         let mut geometry = None;
         terminal
             .draw(|f| {
-                geometry = Some(render(f, f.area(), &theme, state, true));
+                geometry = Some(render(f, f.area(), &theme, state, true, false));
             })
             .expect("draw");
         geometry.expect("geometry")
@@ -3635,7 +3656,7 @@ mod tests {
                 ],
             ),
         ] {
-            let (line, buttons) = approval_actions_line(&Theme::default(), true, choice);
+            let (line, buttons) = approval_actions_line(&Theme::default(), true, choice, false);
             let text = line_text(&line);
             assert!(
                 !text.contains('[') && !text.contains(']'),
@@ -3656,10 +3677,20 @@ mod tests {
                 want.into_iter().map(|(l, i)| (l.to_string(), i)).collect();
             assert_eq!(got, want, "choice={choice}");
         }
-        // The preview shelf has no keyboard, so nothing is clickable.
-        assert!(approval_actions_line(&Theme::default(), false, false)
-            .1
-            .is_empty());
+        // The preview shelf has no keyboard, so nothing is clickable; it names
+        // Home's real approval binding and sends choice requests to the Web dashboard.
+        for (strict, choice, want) in [
+            (false, false, "a to respond"),
+            (true, false, "A to respond"),
+            (false, true, "Answer in the Web dashboard"),
+        ] {
+            let (line, buttons) = approval_actions_line(&Theme::default(), false, choice, strict);
+            assert!(buttons.is_empty());
+            assert!(
+                line_text(&line).contains(want),
+                "{strict} {choice}: {line:?}"
+            );
+        }
         assert!(help_hint(Focus::Approval, true, false, false).contains("a answer"));
         assert!(!help_hint(Focus::Approval, true, false, false).contains("always"));
         assert!(help_hint(Focus::Approval, false, false, false).contains("A always"));
@@ -4626,7 +4657,7 @@ mod tests {
                 let start = std::time::Instant::now();
                 terminal
                     .draw(|f| {
-                        render(f, f.area(), theme, state, true);
+                        render(f, f.area(), theme, state, true, false);
                     })
                     .expect("draw");
                 start.elapsed()
@@ -4650,7 +4681,7 @@ mod tests {
             let mut draw = || {
                 terminal
                     .draw(|f| {
-                        render(f, f.area(), &theme, &state, true);
+                        render(f, f.area(), &theme, &state, true, false);
                     })
                     .expect("draw");
             };

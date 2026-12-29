@@ -935,21 +935,15 @@ async fn agent_terminal_plan(
 ) -> anyhow::Result<TerminalPlan> {
     use TerminalSwitchReason::*;
     let mut resolved = None;
+    // Whatever the agent's own terminal tool, a switch that leaves this row as it is launches
+    // the row's own command, and one that resolves nothing would only land in a bare shell.
+    if !instance.terminal_switch_resolves_command(agent) {
+        return Ok(TerminalPlan::Blocked(NoTerminalTool));
+    }
     if instance.terminal_rebind_pending {
         // The switch rebinds the row to the destination agent's tool first, so this case alone
         // resolves from the agent rather than from the row's own command.
-        return Ok(
-            if crate::agents::terminal_tool_for_acp_agent(agent).is_none() {
-                TerminalPlan::Blocked(NoTerminalTool)
-            } else {
-                TerminalPlan::StartsFresh(AgentNotResumable)
-            },
-        );
-    }
-    // Whatever the agent's own terminal tool, a switch that leaves this row as it is launches
-    // the row's own command, and one that resolves nothing would only land in a bare shell.
-    if !instance.terminal_launch_resolves_command() {
-        return Ok(TerminalPlan::Blocked(NoTerminalTool));
+        return Ok(TerminalPlan::StartsFresh(AgentNotResumable));
     }
     // A stored conversation the Terminal launch itself would resume.
     let resumes_earlier = instance.conversation_target().is_some()

@@ -4003,7 +4003,7 @@ impl HomeView {
                 // border, so the banner slot stays a blank separator.
                 let geometry = view
                     .as_mut()
-                    .and_then(|v| v.render(frame, layout.output, theme));
+                    .and_then(|v| v.render(frame, layout.output, theme, self.strict_hotkeys));
                 self.structured_preview = view;
                 // The preview now carries the mounted transcript, so the live
                 // geometry no longer describes what is on screen: the link and
@@ -5159,37 +5159,43 @@ impl HomeView {
                 ));
             }
 
-            // Pending-paste indicator: text captured at the home view that couldn't be routed
-            // yet (no runnable session selected). The hint says the paste didn't vanish;
-            // `m` after selecting a runnable session drains it into the compose dialog.
-            if let Some(buf) = &self.pending_paste {
-                if !buf.is_empty() {
-                    let (click, key) = bound(ActionId::SendMessage);
-                    let desc = format!("send {} buffered", buf.chars().count());
-                    let mut spans = mk(&key, &desc);
-                    spans[1] = Span::styled(desc, Style::default().fg(theme.running).bold());
-                    groups.push((0, click, spans));
-                }
-            }
-
             // A worker row has no terminal view to open here: Enter offers the
-            // switch to terminal when the Session can run in one. An archived or
-            // Web-only row has no switch to offer, so the footer only names where
-            // it does open.
+            // switch to terminal when the Session can run in one. An archived,
+            // Web-only or pending-fork row has no switch to offer, so the footer
+            // only names where it does open.
             let worker_row = match self.flat_items.get(self.cursor) {
                 Some(Item::Session { id, .. }) if self.structured_view_selected(id) => {
-                    self.get_instance(id).map(|inst| {
-                        if inst.is_archived() {
-                            WorkerOpen::Archived
-                        } else if inst.terminal_launch_resolves_command() {
-                            WorkerOpen::Switch
-                        } else {
-                            WorkerOpen::WebOnly
-                        }
-                    })
+                    Some(self.worker_open(id))
                 }
                 _ => None,
             };
+
+            // Pending-paste indicator: text captured at the home view that couldn't be routed
+            // yet (no runnable session selected). The hint says the paste didn't vanish;
+            // `m` after selecting a runnable session drains it into the compose dialog. A
+            // worker row has no compose dialog here, so the held paste is informational.
+            if let Some(buf) = &self.pending_paste {
+                if !buf.is_empty() {
+                    let count = buf.chars().count();
+                    if worker_row.is_some() {
+                        let desc = format!("{count} buffered");
+                        groups.push((
+                            0,
+                            None,
+                            vec![Span::styled(
+                                desc,
+                                Style::default().fg(theme.running).bold(),
+                            )],
+                        ));
+                    } else {
+                        let (click, key) = bound(ActionId::SendMessage);
+                        let desc = format!("send {count} buffered");
+                        let mut spans = mk(&key, &desc);
+                        spans[1] = Span::styled(desc, Style::default().fg(theme.running).bold());
+                        groups.push((0, click, spans));
+                    }
+                }
+            }
             let worker_web_only = worker_row == Some(WorkerOpen::WebOnly);
             // The Suggested row and a plugin row open with both keys, so they advertise only
             // Enter. Neither is a session: view, tool and group keys do not apply.

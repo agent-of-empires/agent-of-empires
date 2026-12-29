@@ -4173,11 +4173,11 @@ impl HomeView {
 
     /// Whether the session's persisted view can be switched, and which it renders now:
     /// `Some(is_structured)` when the context menu should offer a switch. A structured
-    /// session can always go back to a terminal; a terminal one can go structured only
-    /// when its tool is ACP-capable and `acp.structured_view` is not `off`, the same
-    /// gate as the new-session toggle. Archived, trashed and mid-lifecycle rows are
-    /// excluded: their agent is deliberately stopped and the swap would boot a worker
-    /// behind the parked state.
+    /// session can go back to a terminal only when opening it could offer that switch;
+    /// a terminal one can go structured only when its tool is ACP-capable and
+    /// `acp.structured_view` is not `off`, the same gate as the new-session toggle.
+    /// Archived, trashed and mid-lifecycle rows are excluded: their agent is deliberately
+    /// stopped and the swap would boot a worker behind the parked state.
     pub(super) fn session_switch_view_target(&self, id: &str) -> Option<bool> {
         let inst = self.get_instance(id)?;
         if inst.is_archived()
@@ -4187,7 +4187,7 @@ impl HomeView {
             return None;
         }
         if inst.is_structured() {
-            return Some(true);
+            return (self.worker_open(id) == WorkerOpen::Switch).then_some(true);
         }
         let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
             &inst.source_profile,
@@ -4220,7 +4220,7 @@ impl HomeView {
         if inst.fork_pending.is_some() && inst.acp_session_id.is_none() {
             return WorkerOpen::ForkPending;
         }
-        if inst.terminal_launch_resolves_command() {
+        if inst.terminal_switch_resolves_command(&inst.effective_acp_agent()) {
             WorkerOpen::Switch
         } else {
             WorkerOpen::WebOnly

@@ -198,4 +198,26 @@ fn opening_hints_follow_the_view_on_screen() {
     let footer = shown.lines().last().unwrap_or_default();
     assert!(footer.contains("Web only"), "{footer}");
     assert!(!footer.contains("Switch"), "{footer}");
+
+    // A pending fork holds the switch in both the footer and the context menu.
+    env.view.mutate_instance(&id, |inst| {
+        inst.tool = "claude".into();
+        inst.fork_pending = Some("parent-acp".into());
+        inst.acp_session_id = None;
+    });
+    let shown = render_home_to_string(&mut env.view, 160, 24);
+    let footer = shown.lines().last().unwrap_or_default();
+    assert!(!footer.contains("Switch"), "{footer}");
+    assert_eq!(env.view.session_switch_view_target(&id), None);
+
+    // A worker row cannot send buffered paste, so the hint is informational.
+    env.view.pending_paste = Some("queued draft".into());
+    let shown = render_home_to_string(&mut env.view, 160, 24);
+    let footer = shown.lines().last().unwrap_or_default();
+    assert!(footer.contains("12 buffered"), "{footer}");
+    assert!(!footer.contains("send 12"), "{footer}");
+    assert!(
+        button_key(&env, KeyCode::Char('m')).is_none(),
+        "a worker row must not bind m to send"
+    );
 }

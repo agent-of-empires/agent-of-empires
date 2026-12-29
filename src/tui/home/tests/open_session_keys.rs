@@ -153,6 +153,29 @@ fn switch_view_target_gates_by_view_and_state() {
     assert_eq!(env.view.session_switch_view_target(&id), None);
 }
 
+/// A pending agent switch is judged by its destination agent, both ways: a
+/// terminal-capable destination offers the switch even when the old tool has no
+/// command, and an ACP-only destination hides it even when the old tool does.
+#[test]
+#[serial]
+fn worker_open_uses_the_destination_agent_while_a_rebind_is_pending() {
+    use crate::tui::home::WorkerOpen;
+    let (mut env, id) = structured_session_env();
+    env.view.mutate_instance(&id, |inst| {
+        inst.tool = "worker-only".into();
+        inst.agent_name = Some("claude".into());
+        inst.terminal_rebind_pending = true;
+    });
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::Switch);
+    assert_eq!(env.view.session_switch_view_target(&id), Some(true));
+    env.view.mutate_instance(&id, |inst| {
+        inst.tool = "claude".into();
+        inst.agent_name = Some("worker-only".into());
+    });
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::WebOnly);
+    assert_eq!(env.view.session_switch_view_target(&id), None);
+}
+
 /// If the Session's view changes while the Switch view dialog is open (for
 /// example a switch completes in the Web dashboard), confirming must not reverse
 /// it from the updated row.
