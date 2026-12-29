@@ -4379,6 +4379,7 @@ pub(crate) fn build_container_config(
         provider_inputs: provider_input_names(&providers),
         provider_sources: None,
         workspace_root_identity: None,
+        switch: None,
         run_policy: RunPolicy {
             privileged: sandbox_config.privileged,
             cap_add: sandbox_config.cap_add.clone(),

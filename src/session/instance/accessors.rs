@@ -122,6 +122,7 @@ impl Instance {
             sandbox_pin: None,
             left_sandbox_pins: Vec::new(),
             left_container_count: 0,
+            unsaved_container: None,
             sandbox_store_generation:
                 crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION,
             sandbox_store_transition_paths: Vec::new(),
@@ -188,6 +189,7 @@ impl Instance {
             host_terminal_takeover_owner: None,
             pi_extension_launched: false,
             identity_publisher_launched: false,
+            checked_hook_root: None,
             pi_session_path: None,
             last_error_evidence: None,
             sandbox_stop_failed: false,

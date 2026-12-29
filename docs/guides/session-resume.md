@@ -129,6 +129,8 @@ An explicit `--store` requires the Daemon's local Unix socket. Pi/OMP transcript
 For other agents that support sandboxed pinning, keep the container running so AoE
 can resolve its environment and canonical paths.
 
+If a plugin launches the agent without declaring `resume`, AoE refuses to pin a conversation to a terminal session, or to one with a pending switch to Terminal view, because the plugin's terminal launch can't open it.
+
 This records an assertion about the intended native target, separately from any observed conversation. The pin is sticky. If the execution context changes, restore it or explicitly rebind the intended conversation before retrying. Legacy IDs and IDs from old unqualified publishers remain unknown after migration; current configuration does not relabel them.
 
 When a launch requests resume, AoE preserves an unknown stored ID and attempts it only when native execution resolves. A qualified capture can establish its binding. If the native resume probe fails, AoE preserves the ID, records a durable failure marker, and returns `resume_failed` without starting fresh in that call. The probe watches a host resume for about 2 seconds. A sandboxed resume of an agent whose detection can read idle from the screen, by a manifest rule other than its hook or title, is watched for up to 10 seconds, until the screen reads idle, because the agent starts inside the container after `docker exec` does. Other sandboxed agents get the host's probe.
@@ -256,7 +258,7 @@ The carry applies only when the new tool resolves to the same built-in agent, th
 
 When a restart fails because it couldn't copy the conversation, the session stays on the account it was on. Pick the new account again to retry.
 
-The CLI reaches this swap with `aoe session restart <session> --tool <tool>`, and a terminal session's **Switch agent** row menu item in the web dashboard does the same. For a structured session, `aoe acp switch-account <session> <tool>` does the same but refuses instead of parking when the carry does not apply. A structured session parked on a rate limit continues with the interrupted prompt; see [Switching accounts manually](../structured-view/troubleshooting.md#switching-accounts-manually).
+The CLI reaches this swap with `aoe session restart <session> --tool <tool>`, and a terminal session's **Switch agent** row menu item in the web dashboard does the same. For a structured session, `aoe acp switch-account <session> <tool>` does the same but refuses instead of parking when the carry does not apply. An account swap that requires the conversation is also refused, leaving the account unchanged, when the conversation cannot be copied. A conversation that AoE has not yet confirmed is treated differently: if it was never written, there is nothing to copy and the swap goes ahead, and if its copy fails on a swap that does not require it, the session still moves to the new account and starts fresh there unless that account already holds a copy. A structured session parked on a rate limit continues with the interrupted prompt; see [Switching accounts manually](../structured-view/troubleshooting.md#switching-accounts-manually).
 
 The outgoing account keeps its own copy, so swapping accounts back and forth stays continuous: the account you swap away from is the one that was just running, so on the way back its transcript replaces the older copy the earlier swap left behind. A copy the incoming account wrote more recently than the outgoing one is left alone.
 

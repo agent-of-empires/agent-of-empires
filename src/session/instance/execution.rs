@@ -787,6 +787,40 @@ fn host_launch_environment_from(
     (environment, raw_environment)
 }
 
+/// Resolves an absolute host path, whose tail may not exist yet.
+fn canonical_host_path(path: &std::path::Path) -> Result<PathBuf> {
+    let mut ancestor = path;
+    loop {
+        match ancestor.canonicalize() {
+            Ok(mut resolved) => {
+                for component in path.strip_prefix(ancestor)?.components() {
+                    match component {
+                        std::path::Component::ParentDir => {
+                            resolved.pop();
+                        }
+                        std::path::Component::CurDir => {}
+                        component => resolved.push(component.as_os_str()),
+                    }
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(ancestor) {
+                    Ok(_) => {
+                        bail!("native path cannot be resolved: {}", ancestor.display())
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                ancestor = ancestor
+                    .parent()
+                    .context("native path has no existing ancestor")?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 pub(super) struct NativeLaunchInputs {
     pub(super) launch_id: String,
     pub environment: std::collections::HashMap<String, String>,
@@ -1378,38 +1412,7 @@ impl NativeLaunchInputs {
         };
         match &self.container {
             Some(container) => container.runtime.canonical_path(&container.id, &path),
-            None => {
-                let mut ancestor = path.as_path();
-                loop {
-                    match ancestor.canonicalize() {
-                        Ok(mut resolved) => {
-                            for component in path.strip_prefix(ancestor)?.components() {
-                                match component {
-                                    std::path::Component::ParentDir => {
-                                        resolved.pop();
-                                    }
-                                    std::path::Component::CurDir => {}
-                                    component => resolved.push(component.as_os_str()),
-                                }
-                            }
-                            return Ok(resolved);
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            match std::fs::symlink_metadata(ancestor) {
-                                Ok(_) => {
-                                    bail!("native path cannot be resolved: {}", ancestor.display())
-                                }
-                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                                Err(error) => return Err(error.into()),
-                            }
-                            ancestor = ancestor
-                                .parent()
-                                .context("native path has no existing ancestor")?;
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-            }
+            None => canonical_host_path(&path),
         }
     }
 
@@ -2102,6 +2105,31 @@ impl Instance {
                 .is_some_and(|execution| !execution.stores.is_empty())
     }
 
+    /// Whether `binding`'s recorded store, not the configured one, holds the conversation. A
+    /// reserved Claude id counts unless certainly unwritten or its store no longer resolves, or,
+    /// under a plugin's capture, only once its transcript is found.
+    pub(crate) fn recorded_store_decides(&self, binding: &ConversationBinding) -> bool {
+        if binding.is_known() {
+            return true;
+        }
+        binding.provenance == ConversationProvenance::Preallocated
+            && binding.execution.as_ref().is_some_and(|execution| {
+                execution.agent == "claude"
+                    && execution.filesystem == "host"
+                    && single_store(&execution.stores).is_some_and(|store| {
+                        let found = crate::session::capture::claude_transcript_lookup_in_store(
+                            store,
+                            &execution.cwd.to_string_lossy(),
+                            &binding.session_id,
+                        );
+                        found == Some(true)
+                            || (found.is_none()
+                                && canonical_host_path(store).is_ok()
+                                && !self.plugin_captures_last_launch())
+                    })
+            })
+    }
+
     pub(super) fn managed_user_argv(&self, agent: &AgentDef<'_>) -> Result<Option<String>> {
         self.managed_user_argv_from(agent, None)
     }
@@ -2357,7 +2385,7 @@ impl Instance {
                 .then(|| {
                     target
                         .and_then(|(_, binding, _)| binding)
-                        .filter(|binding| binding.is_known())
+                        .filter(|binding| self.recorded_store_decides(binding))
                         .and_then(|binding| binding.execution.as_ref())
                         .filter(|execution| !execution.stores.is_empty())
                 })
@@ -3681,6 +3709,12 @@ impl Instance {
             supports_resume,
             "agent does not support exact native resume"
         );
+        // The Structured view worker resumes without the declaration's launch.
+        let terminal_launch = !self.is_structured() || self.terminal_handoff.is_some();
+        anyhow::ensure!(
+            !terminal_launch || self.declaration_resumes(),
+            "The plugin that launches this agent doesn't support resuming in Terminal view, so nothing was linked. To start fresh, run `aoe session set-session-id <session> \"\"`."
+        );
         let mut transcript_path = None;
         if matches!(
             capture_backend,
@@ -4549,6 +4583,48 @@ preassign = true
                 "{pin:?} {}",
                 reported.filesystem
             );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn set_session_id_requires_a_takeover_that_can_resume_on_restart() {
+        use super::super::test_helpers::{
+            reserved_claude_instance, write_reserved_claude_transcript,
+        };
+        use crate::plugin::agent_integration::tests::take_over_claude_with_its_store;
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let root = home.path().canonicalize().unwrap();
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            &root,
+            "claude",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let original = reserved_claude_instance(&root, sid);
+        write_reserved_claude_transcript(&original, sid);
+        let store = root.join("claude-store");
+        let resume = "[agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--resume\"\n\
+                      [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+                      host = \"pane_scoped\"\nsandbox = \"unsupported\"\n";
+        for (launch, resumes) in [(resume, true), ("", false)] {
+            let _plugin = take_over_claude_with_its_store(launch);
+            // An explicit store resolves anew. Otherwise the row retains its previous execution.
+            for target in [Some(store.as_path()), None] {
+                let mut row = original.clone();
+                let result = row.asserted_resume_binding(sid, target);
+                if let Ok(binding) = &result {
+                    row.resume_binding = Some(binding.clone());
+                    row.resume_intent = ResumeIntent::Use(sid.into());
+                    row.preflight_resume_launch().unwrap();
+                    let prepared = row
+                        .prepare_launch_command(row.conversation_state())
+                        .unwrap();
+                    assert!(prepared.is_existing);
+                }
+                assert_eq!(result.is_ok(), resumes, "{launch:?} {target:?}: {result:?}");
+            }
         }
     }
 

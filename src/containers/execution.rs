@@ -351,7 +351,7 @@ impl RuntimeExecutionSnapshot {
 
     /// Stops container `id` on this endpoint; an absent container is already stopped.
     pub(crate) fn stop_container(&self, id: &str) -> anyhow::Result<()> {
-        self.stop(id, None)
+        self.stop(id, None).map(drop)
     }
 
     /// [`Self::stop_container`] for an endpoint the configured runtime does not reach, which may
@@ -361,11 +361,12 @@ impl RuntimeExecutionSnapshot {
         &self,
         id: &str,
         deadline: std::time::Instant,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         self.stop(id, Some(deadline))
     }
 
-    fn stop(&self, id: &str, deadline: Option<std::time::Instant>) -> anyhow::Result<()> {
+    /// `false` when there is no such container.
+    fn stop(&self, id: &str, deadline: Option<std::time::Instant>) -> anyhow::Result<bool> {
         let runtime = self.runtime();
         let left = |limit: std::time::Duration| {
             deadline.map_or(limit, |deadline| {
@@ -401,7 +402,7 @@ impl RuntimeExecutionSnapshot {
             "stop failed: {}",
             stderr.trim()
         );
-        Ok(())
+        Ok(output.status.success())
     }
 
     /// Checks that the recorded container is stopped, and with `release` deletes it: its folder
@@ -463,17 +464,34 @@ impl RuntimeExecutionSnapshot {
         if !release {
             return Ok(false);
         }
+        // The pinned one can be set aside: it goes after the other ones too.
+        if !present && asides.len() > 1 {
+            for index in 0..asides.len() {
+                let name = &asides[index];
+                if runtime.inspect_container_id_with_command(name, &mut self.command(&[]))? == id {
+                    let pinned = asides.remove(index);
+                    asides.push(pinned);
+                    break;
+                }
+            }
+        }
         // By id: another container can have taken the name since the check.
         let current = present.then_some(id);
         // A removal is not a question: it gets the full limit.
         let runtime = self.runtime();
-        // The pinned one last: an error then means it is still there.
+        // The pinned one last: an error then leaves it there, or unknown.
         for name in asides.iter().map(String::as_str).chain(current) {
             match runtime
                 .base
                 .remove_with_command(name, false, &mut self.command(&[]))
             {
                 Ok(()) | Err(DockerError::ContainerNotFound(_)) => {}
+                // The engine can remove it and the command still fail, as when the answer
+                // is lost.
+                Err(error) if matches!(exists(name), Ok(false)) => {
+                    tracing::warn!(target: "containers.runtime", %error, container = %name,
+                        "removed the pinned sandbox container despite an error");
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -1015,6 +1033,26 @@ mod tests {
     use super::*;
     use crate::session::ContainerRuntimeName;
     use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_pinned_sidecar_is_removed_after_the_other_ones() {
+        use crate::session::test_support::{
+            container_file_names, container_files_runtime, fake_sandbox_pin,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let refusal = "case $target in tool-*) exit 1;; esac";
+        let (_path, containers) = container_files_runtime(root.path(), refusal);
+        for name in ["old-c1", "tool-a-c1"] {
+            std::fs::write(containers.join(name), "false").unwrap();
+        }
+        let (mut pin, _) = fake_sandbox_pin(root.path(), "old-c1", 0, "");
+        pin.runtime.program = root.path().join("runtime-bin/docker");
+        let released = pin.runtime.release_stopped_slot("c1", "old-c1", true, true);
+        assert!(released.is_err());
+        assert_eq!(container_file_names(&containers), ["old-c1", "tool-a-c1"]);
+    }
 
     #[test]
     fn release_stopped_slot_accepts_deleted_apple_container() -> anyhow::Result<()> {

@@ -1910,6 +1910,7 @@
       "trashed_at": "string",
       "unproven_native_birth_generation": "number",
       "unread": "boolean",
+      "unsaved_container": "string",
       "unused_reset_at": "string",
       "unwritten_pin": {
         "launch_id": "string",

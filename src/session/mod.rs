@@ -1057,7 +1057,7 @@ fn probe<T, E: std::fmt::Display>(
             ignored_keys: ignored(&cfg),
         },
         Err(e) => ConfigProbe {
-            load_err: Some(e.to_string()),
+            load_err: Some(format!("{e:#}").trim_end().to_string()),
             ignored_keys: Vec::new(),
         },
     }

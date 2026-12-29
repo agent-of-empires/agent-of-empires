@@ -244,6 +244,7 @@ pub(crate) fn instance() -> Value {
         },
         "left_sandbox_pins": [{"runtime": crate::containers::persisted_sample(), "container_id": "cid"}],
         "left_container_count": 1,
+        "unsaved_container": "s",
         "sandbox_store_generation": 200_u8,
         "sandbox_store_transition_paths": [{"source": "/a", "destination": "/b"}],
         "sandbox_content_policy": 200_u8,

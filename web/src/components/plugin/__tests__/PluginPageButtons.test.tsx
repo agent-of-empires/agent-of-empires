@@ -13,7 +13,10 @@ const h = vi.hoisted(() => ({
   navigate: vi.fn(),
 }));
 vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages, usePluginUiEntries: () => h.entries }));
-vi.mock("../../../lib/sessionRoute", () => ({ requestNavigate: (path: string) => h.navigate(path) }));
+vi.mock("../../../lib/sessionRoute", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../lib/sessionRoute")>()),
+  requestNavigate: (path: string) => h.navigate(path),
+}));
 
 const page = (id: string, title: string, placement?: PluginPage["placement"]): PluginPage => ({
   plugin_id: "acme.kit",

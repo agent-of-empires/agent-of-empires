@@ -1048,6 +1048,11 @@ pub struct Instance {
     /// How many times a start left a container behind, so that each one is told once.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub left_container_count: u64,
+    /// The agent or provider switch whose container is not saved yet, written before that
+    /// container is created with this as its label. Without a container that carries it, it
+    /// means nothing. Additive: absent in older rows, no migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsaved_container: Option<String>,
     /// Filesystem generation used by this container's private agent stores.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub sandbox_store_generation: u8,
@@ -1403,6 +1408,9 @@ pub struct Instance {
     pi_extension_launched: bool,
     #[serde(skip)]
     pub identity_publisher_launched: bool,
+    /// The routed store the last host hook approval check compared.
+    #[serde(skip)]
+    checked_hook_root: Option<std::path::PathBuf>,
     /// Absolute transcript path this Pi pane last published. Pi indexes
     /// sessions by their starting cwd, so this is what resumes a conversation
     /// whose managed worktree has since moved; the id alone would resolve to
