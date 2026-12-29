@@ -135,6 +135,11 @@ const REFUSED: Record<string, string> = {
   NotReadableError: "Another app is using the microphone.",
 };
 
+const refused = (name: string) =>
+  name === "NotAllowedError" && isNativeApp()
+    ? "Allow the microphone for the aoe app in this device's settings."
+    : (REFUSED[name] ?? "The microphone did not open.");
+
 /** No sound came from the microphone in time. */
 export class NoSound extends Error {
   constructor() {
@@ -149,11 +154,14 @@ const inTime = <T>(step: Promise<T>, ms: number) => {
   return Promise.race([step, late]).finally(() => clearTimeout(limit));
 };
 
-/** Why the page has no `mediaDevices`. An app's web view can lack it on https too, as the iPhone app on a Mac does. */
+/** Why the page has no `mediaDevices`. Lockdown Mode takes it away; WebKit has none for an iPhone app on a Mac. */
 const noMicrophone = () => {
   if (!isSecureOrigin()) return "The microphone needs https. Open aoe over its https address.";
-  if (isNativeApp()) return "The app can't use the microphone yet. Open aoe in a browser to dictate.";
-  return "This browser gives web pages no microphone. Try another browser.";
+  if (!isNativeApp())
+    return "This browser gives web pages no microphone. If Lockdown Mode is on, it blocks it. Otherwise try another browser.";
+  // The app's name for itself is the same everywhere, but only a Mac has no touch points.
+  if (navigator.maxTouchPoints === 0) return "The app can't use the microphone yet. Open aoe in a browser to dictate.";
+  return "The app gets no microphone. If Lockdown Mode is on, it blocks it, also in browsers.";
 };
 
 let inUse = false;
@@ -238,7 +246,7 @@ export async function startRecorder(
   } catch (e) {
     close();
     if (e instanceof NoSound) throw e;
-    throw new Error(REFUSED[(e as Error).name] ?? "The microphone did not open.", { cause: e });
+    throw new Error(refused((e as Error).name), { cause: e });
   } finally {
     clearTimeout(slowly);
     signal.removeEventListener("abort", close);

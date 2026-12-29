@@ -817,8 +817,12 @@ fn render_active(
         _ => None,
     };
     // On another device a loopback address is that device itself.
-    let loopback = super::link_host(url).is_some_and(super::is_loopback_host);
-    let scannable = !withdrawn && !loopback && device_lines.is_none();
+    let loopback = super::link_host(url).is_some_and(|host| {
+        let host = host.trim_matches(['[', ']']);
+        crate::server::classify_host(host) == crate::server::IpKind::Loopback
+    });
+    let link_shown = !withdrawn && device_lines.is_none();
+    let scannable = link_shown && !loopback;
     let (base_url, token) = split_url_and_token(url);
     // Beside a one-time code, the address to open must not carry the token.
     let hide_token = !withdrawn && (one_time.is_some() || device_lines.is_some());
@@ -863,6 +867,13 @@ fn render_active(
             ));
             qr_rows.push((height, note, None));
         }
+    }
+    if link_shown && loopback {
+        let (height, note) = wrapped(Line::styled(
+            "This address works on this computer only.",
+            dimmed,
+        ));
+        rows.push((height, note, None));
     }
     if one_time.is_some() {
         let (height, note) = wrapped(Line::styled(
@@ -1462,6 +1473,7 @@ mod tests {
             ("192.0.2.7", 40, true, false),
             ("192.0.2.7", 24, false, true),
             ("localhost", 40, false, false),
+            ("[::1]", 40, false, false),
         ] {
             let url = format!("http://{host}:8080/?token={}", "a".repeat(64));
             let view = view(ServeViewState::Active {
@@ -1480,6 +1492,8 @@ mod tests {
             let screen = text_in(&buf, buf.area);
             assert_eq!(draws_qr(&buf), whole, "{screen}");
             assert_eq!(screen.contains("Make the window larger"), small, "{screen}");
+            let here = screen.contains("This address works on this computer only.");
+            assert_eq!(here, !whole && !small, "{screen}");
             assert!(
                 screen.contains(&format!("URL: http://{host}:8080/ ")),
                 "{screen}"
