@@ -1,0 +1,138 @@
+import { CameraView, useCameraPermissions } from "expo-camera";
+import { useEffect, useState } from "react";
+import { Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { readScan, type Scanned } from "./scan.ts";
+import type { Server } from "./servers.ts";
+import { useStyles, type Colors } from "./theme.ts";
+
+export type Found = Extract<Scanned, { ok: true }>;
+
+/** Reads a server's sign-in code. Nothing is loaded or saved before `onAccept`. */
+export function ScanScreen(props: {
+  servers: readonly Server[];
+  signedIn: (origin: string) => boolean;
+  onAccept: (found: Found) => void;
+  onCancel: () => void;
+}) {
+  const styles = useStyles(makeStyles);
+  const [permission, ask] = useCameraPermissions();
+  const [broken, setBroken] = useState(false);
+  const [scanned, setScanned] = useState<Scanned | null>(null);
+  useEffect(() => {
+    if (permission && !permission.granted && permission.canAskAgain) void ask();
+  }, [permission, ask]);
+
+  if (scanned?.ok) {
+    return (
+      <Confirm
+        found={scanned}
+        signedIn={props.signedIn(scanned.server.origin)}
+        onAccept={props.onAccept}
+        onCancel={props.onCancel}
+      />
+    );
+  }
+  const refused = permission && !permission.granted && !permission.canAskAgain;
+  return (
+    <View style={styles.page}>
+      <Text style={styles.title}>Scan a server's code</Text>
+      {scanned ? (
+        <>
+          <Text accessibilityRole="alert" style={styles.warning}>
+            {scanned.error}
+          </Text>
+          <Button main label="Scan again" onPress={() => setScanned(null)} />
+        </>
+      ) : refused ? (
+        <>
+          <Text style={styles.warning}>The camera is off for this app.</Text>
+          <Button main label="Open Settings" onPress={() => void Linking.openSettings()} />
+        </>
+      ) : broken ? (
+        <Text style={styles.warning}>No camera here.</Text>
+      ) : (
+        permission?.granted && (
+          <CameraView
+            style={styles.camera}
+            barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
+            onMountError={() => setBroken(true)}
+            // It reports a code in view again and again: the first one counts.
+            onBarcodeScanned={({ data }) => setScanned((first) => first ?? readScan(data, props.servers))}
+          />
+        )
+      )}
+      <Button label="Type the address instead" onPress={props.onCancel} />
+    </View>
+  );
+}
+
+function Confirm(props: { found: Found; signedIn: boolean; onAccept: (found: Found) => void; onCancel: () => void }) {
+  const styles = useStyles(makeStyles);
+  const { found, signedIn } = props;
+  const { server, known } = found;
+  const [name, setName] = useState("");
+  return (
+    <ScrollView style={styles.scroll} contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">
+      <Text style={styles.title}>
+        {!known ? "Add this server?" : signedIn ? "Already signed in" : `Sign in to ${server.name}?`}
+      </Text>
+      {signedIn && <Text style={styles.address}>{server.name}</Text>}
+      <Text style={styles.address}>{new URL(server.origin).host}</Text>
+      {!known && (
+        <TextInput
+          style={styles.input}
+          value={name}
+          onChangeText={setName}
+          placeholder={`Name (${server.name})`}
+          placeholderTextColor={styles.text.color}
+          aria-label="Name"
+        />
+      )}
+      {!signedIn && (
+        <Text style={styles.text}>
+          {found.oneTime
+            ? "Next, this phone shows a number. Allow it on the device that showed the code."
+            : "Its page may ask for your passphrase."}
+        </Text>
+      )}
+      <Button
+        main
+        label={signedIn ? "Open" : known ? "Sign in" : "Add and sign in"}
+        onPress={() => props.onAccept({ ...found, server: { ...server, name: name.trim() || server.name } })}
+      />
+      <Button label="Cancel" onPress={props.onCancel} />
+    </ScrollView>
+  );
+}
+
+function Button(props: { label: string; onPress: () => void; main?: boolean }) {
+  const styles = useStyles(makeStyles);
+  return (
+    <Pressable accessibilityRole="button" style={[styles.button, props.main && styles.main]} onPress={props.onPress}>
+      <Text style={[styles.buttonText, props.main && styles.mainText]}>{props.label}</Text>
+    </Pressable>
+  );
+}
+
+const makeStyles = (colors: Colors) =>
+  StyleSheet.create({
+    scroll: { flex: 1 },
+    page: { flexGrow: 1, padding: 16, gap: 12 },
+    title: { color: colors.text, fontSize: 20, fontWeight: "600" },
+    address: { color: colors.text, fontSize: 18 },
+    text: { color: colors.dim, fontSize: 15 },
+    warning: { color: colors.warning, fontSize: 15 },
+    camera: { flex: 1, borderRadius: 12, overflow: "hidden" },
+    input: {
+      color: colors.text,
+      backgroundColor: colors.raised,
+      borderRadius: 8,
+      minHeight: 44,
+      paddingHorizontal: 12,
+      fontSize: 16,
+    },
+    button: { minHeight: 44, borderRadius: 8, alignItems: "center", justifyContent: "center" },
+    main: { backgroundColor: colors.brand },
+    buttonText: { color: colors.text, fontSize: 16 },
+    mainText: { color: colors.onBrand, fontWeight: "600" },
+  });

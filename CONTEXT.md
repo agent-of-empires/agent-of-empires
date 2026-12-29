@@ -250,7 +250,7 @@ A scheduled re-invocation of an Agent, started by the Agent itself rather than b
 _Avoid_: monitor
 
 **Attach**:
-Entering a Session's tmux pane from the TUI. Unrelated to attaching a Worktree to an existing branch.
+Entering a Session's tmux pane from the TUI or CLI. Unrelated to attaching a Worktree to an existing branch.
 
 **Live-send**:
 An attach mode that keeps the TUI on the home view and forwards keystrokes to whichever pane is on screen: agent, Paired terminal or Tool session.

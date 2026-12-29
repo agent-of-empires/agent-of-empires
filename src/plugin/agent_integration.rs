@@ -6694,7 +6694,7 @@ switches = ["--verbose", "--session"]
         assert!(profile.todos);
         assert_eq!(profile.mcp_prefixes, ["mcp__"]);
         assert!(profile.native_config_agent.is_none());
-        assert!(!profile.expands_mcp_env_refs);
+        assert!(profile.mcp_env_refs.is_none());
         assert!(profile.oneshot_gate.is_none() && profile.oneshot_strip_patterns.is_empty());
     }
 

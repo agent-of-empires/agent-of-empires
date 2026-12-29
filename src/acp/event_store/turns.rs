@@ -725,6 +725,29 @@ impl EventStore {
         )
     }
 
+    /// Whether the agent's current conversation was ever prompted. A log with rows missing may
+    /// have lost the prompt, so it counts. `None` when the query failed.
+    pub fn has_prompt_since_reset(&self, session_id: &str) -> Option<bool> {
+        logged(
+            self.conn().query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM acp_events
+                     WHERE session_id = ?1
+                       AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')
+                       AND seq > COALESCE((
+                           SELECT MAX(seq) FROM acp_events
+                           WHERE session_id = ?1 AND discriminant IN
+                               ('SessionCleared', 'SessionContextReset', 'AgentSwitched')), 0))
+                     OR (SELECT COUNT(*) < COALESCE(MAX(seq), 0)
+                         FROM acp_events WHERE session_id = ?1)",
+                params![session_id],
+                |row| row.get(0),
+            ),
+            "has_prompt_since_reset",
+            session_id,
+        )
+    }
+
     pub fn has_unresolved_background_tasks(&self, session_id: &str) -> bool {
         self.try_has_unresolved_background_tasks(session_id)
             .unwrap_or(false)
@@ -1789,6 +1812,16 @@ mod tests {
             .map(|t| t.task_id.as_str())
             .collect();
         assert_eq!(running, ["open", "reused"]);
+    }
+
+    #[test]
+    fn a_log_with_missing_rows_is_taken_to_hold_a_conversation() {
+        let (_tmp, store) = open_store(100);
+        assert_eq!(store.has_prompt_since_reset("s"), Some(false));
+        record_from(&store, "s", 1, [Event::SessionCleared]);
+        assert_eq!(store.has_prompt_since_reset("s"), Some(false));
+        store.record("s", 3, &Event::SessionCleared).unwrap();
+        assert_eq!(store.has_prompt_since_reset("s"), Some(true));
     }
 
     #[test]

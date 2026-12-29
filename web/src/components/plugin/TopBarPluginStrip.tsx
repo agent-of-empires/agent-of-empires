@@ -4,12 +4,11 @@ import { useLocation } from "react-router-dom";
 import type { PluginPage, PluginUiEntry } from "../../lib/api";
 import { fitCount, naturalWidth } from "../../lib/overflowFit";
 import { chipEntries, entryKey } from "../../lib/pluginUi";
-import { headerPages, pageName, pluginPagePath } from "../../lib/pluginPages";
+import { headerPages, pageCount, pageName, pluginPagePath } from "../../lib/pluginPages";
 import { usePluginPages, usePluginUiEntries } from "../../lib/pluginUiContext";
 import { requestNavigate } from "../../lib/sessionRoute";
 import { MENU, MENU_ITEM, MENU_PHONE } from "../../lib/surfaces";
-import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
-import { PageRowCount, PluginPageButton } from "./PluginPageButtons";
+import { PageRowTitle, PluginPageButton } from "./PluginPageButtons";
 import { EntryBadge } from "./PluginSlots";
 
 // Match the row's `gap-1.5` and the more chip's `w-8`.
@@ -202,6 +201,9 @@ export function TopBarPluginStrip({ floating, sidebarVisible }: { floating: bool
           setOpen={setOpen}
           floating={floating}
           count={hidden.length}
+          waiting={hidden.flatMap(({ page }) =>
+            page && pageCount(uiEntries, page) ? [pageName(uiEntries, page)] : [],
+          )}
           buttonRef={moreRef}
           menuRef={menuRef}
           // Focus stays where a click outside put it, even on nothing.
@@ -224,9 +226,7 @@ export function TopBarPluginStrip({ floating, sidebarVisible }: { floating: bool
                         requestNavigate(pluginPagePath(page));
                       }}
                     >
-                      <PluginIdentityIcon icon={page.icon} className="size-4 shrink-0" />
-                      <span className="truncate">{page.title}</span>
-                      <PageRowCount page={page} />
+                      <PageRowTitle page={page} />
                     </button>
                   ),
               )}
@@ -260,6 +260,7 @@ function MoreChip({
   setOpen,
   floating,
   count,
+  waiting,
   buttonRef,
   menuRef,
   onDismissOutside,
@@ -269,6 +270,8 @@ function MoreChip({
   setOpen: (open: boolean | ((o: boolean) => boolean)) => void;
   floating: boolean;
   count: number;
+  /** The names of the pages in it whose count waits for you. */
+  waiting: string[];
   buttonRef: RefObject<HTMLButtonElement | null>;
   menuRef: RefObject<HTMLDivElement | null>;
   onDismissOutside: () => void;
@@ -313,7 +316,7 @@ function MoreChip({
     };
   }, [open, menuRef]);
 
-  const label = `${count} more plugin item${count === 1 ? "" : "s"}`;
+  const label = [`${count} more plugin item${count === 1 ? "" : "s"}`, ...waiting].join("; ");
   return (
     <div ref={ref} data-owns-escape={open ? "open" : undefined} className="relative shrink-0">
       <button
@@ -326,7 +329,11 @@ function MoreChip({
         aria-haspopup="dialog"
         aria-expanded={open}
         // A phone's tap area reaches 44px past the chip, across the row's gap but not onto a neighbour.
-        className="relative w-8 h-8 max-md:after:absolute max-md:after:-inset-x-1.5 max-md:after:-inset-y-2 max-md:after:content-[''] flex items-center justify-center rounded-full font-mono text-[11px] md:text-meta tabular-nums cursor-pointer transition-colors text-text-secondary bg-surface-700/50 hover:bg-surface-700 hover:text-text-primary"
+        className={`relative w-8 h-8 max-md:after:absolute max-md:after:-inset-x-1.5 max-md:after:-inset-y-2 max-md:after:content-[''] flex items-center justify-center rounded-full font-mono text-[11px] md:text-meta tabular-nums cursor-pointer transition-colors ${
+          waiting.length
+            ? "bg-surface-900 font-semibold text-status-waiting-badge-text ring-1 ring-inset ring-status-waiting/60 hover:ring-status-waiting"
+            : "text-text-secondary bg-surface-700/50 hover:bg-surface-700 hover:text-text-primary"
+        }`}
       >
         +{count}
       </button>

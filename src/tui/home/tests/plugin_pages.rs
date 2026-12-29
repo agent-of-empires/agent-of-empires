@@ -257,7 +257,8 @@ fn tab_hands_the_terminal_only_to_the_shell_that_was_opened() {
     let resize = ["resize-window", "-x", "90", "-y", "20", "-t", &tmux_name];
     let resized = crate::tmux::tmux_command().args(resize).status().unwrap();
     assert!(resized.success());
-    let error = crate::tui::app::hand_over(&tmux_name, input_pane.as_ref(), &lease).unwrap_err();
+    let error =
+        crate::tui::app::hand_over(&tmux_name, input_pane.as_ref(), &lease, false).unwrap_err();
     assert!(error.to_string().contains("started again"), "{error:#}");
     let sizing = crate::tmux::test_helpers::pane_field(&tmux_name, "#{window-size}");
     assert_eq!(sizing, "manual", "the next shell's size was touched");
@@ -314,7 +315,8 @@ fn tab_attaches_nothing_when_the_permission_or_the_program_goes_meanwhile() {
             }
             std::fs::write(changed, "\n").unwrap();
         });
-        let error = crate::tui::app::hand_over(pane.name(), Some(&opened), &lease).unwrap_err();
+        let error =
+            crate::tui::app::hand_over(pane.name(), Some(&opened), &lease, false).unwrap_err();
         assert!(!bin.path().join("attached").exists(), "{refusal}");
         assert!(error.to_string().contains(refusal), "{error:#}");
     }
@@ -341,7 +343,7 @@ fn tab_opens_a_plugin_page_when_tmux_cannot_tell_its_pane() {
     // The window's sizing changes only once the check has passed.
     let sizing_after = |pane: &TmuxTestSession, opened: &LegacyToolObservation| {
         let lease = NativeLease::valid_for_test();
-        crate::tui::app::hand_over(pane.name(), Some(opened), &lease).unwrap_err();
+        crate::tui::app::hand_over(pane.name(), Some(opened), &lease, false).unwrap_err();
         crate::tmux::test_helpers::pane_field(pane.name(), "#{window-size}")
     };
     assert_eq!(sizing_after(&page.0, &pane_running(1)), "manual");
