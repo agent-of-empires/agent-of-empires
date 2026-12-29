@@ -19,6 +19,8 @@ pub enum ForkSeed {
         /// binding, so nothing else would. `None` for a qualified binding, whose
         /// identity the launch already checks.
         unattributed_parent_agent: Option<String>,
+        /// The source sandbox's image, or `None` when the source runs on the host.
+        source_image: Option<String>,
     },
     /// Structured fork: send ACP `session/fork` against
     /// `parent_acp_session_id`; the adapter mints the child id.
@@ -578,6 +580,7 @@ pub(crate) fn apply_terminal_fork_seed(
     parent: crate::session::ConversationBinding,
     child_session_id: String,
     unattributed_parent_agent: Option<&str>,
+    _source_image: Option<&str>,
 ) -> anyhow::Result<()> {
     if instance.is_sandboxed() {
         let recorded = parent
@@ -663,6 +666,11 @@ pub fn terminal_fork_seed(
         parent: Box::new(parent.clone()),
         child_session_id,
         unattributed_parent_agent,
+        source_image: source
+            .sandbox_info
+            .as_ref()
+            .filter(|sandbox| sandbox.enabled)
+            .map(|sandbox| sandbox.image.clone()),
     })
 }
 
@@ -1055,8 +1063,15 @@ mod tests {
                 sandboxed.then(|| serde_json::from_value(sandbox.clone()).unwrap());
             let session = Default::default();
             let id = "child-uuid".into();
-            let result =
-                apply_terminal_fork_seed(&mut child, &session, "default", parent, id, parent_agent);
+            let result = apply_terminal_fork_seed(
+                &mut child,
+                &session,
+                "default",
+                parent,
+                id,
+                parent_agent,
+                None,
+            );
             if refused {
                 let error = result.expect_err(agent).to_string();
                 assert!(
@@ -1081,7 +1096,7 @@ mod tests {
                 parent,
                 child_session_id,
                 unattributed_parent_agent,
-                ..
+                source_image,
             } = seed.unwrap()
             else {
                 unreachable!("a terminal source seeds a terminal fork")
@@ -1096,6 +1111,7 @@ mod tests {
                 *parent,
                 child_session_id,
                 unattributed_parent_agent.as_deref(),
+                source_image.as_deref(),
             );
             if source_sandboxed {
                 result.expect("a sandboxed source's conversation can be copied");

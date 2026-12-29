@@ -1169,6 +1169,7 @@ pub fn plan_instance(
                 parent,
                 child_session_id,
                 unattributed_parent_agent,
+                source_image,
             } => crate::session::fork::apply_terminal_fork_seed(
                 &mut instance,
                 &config.session,
@@ -1176,6 +1177,7 @@ pub fn plan_instance(
                 *parent,
                 child_session_id,
                 unattributed_parent_agent.as_deref(),
+                source_image.as_deref(),
             )?,
             crate::session::ForkSeed::Structured {
                 parent_acp_session_id,
@@ -2996,6 +2998,7 @@ mod tests {
                 parent: Box::new(parent.clone()),
                 child_session_id: "child-conversation".into(),
                 unattributed_parent_agent: None,
+                source_image: None,
             }),
             generated_name: false,
             no_submodules: false,
@@ -3122,6 +3125,7 @@ mod tests {
             parent: Box::new(parent),
             child_session_id: "child-conversation".into(),
             unattributed_parent_agent: None,
+            source_image: None,
         });
 
         let child = build_instance(params, &[], &[], "work").unwrap().instance;
