@@ -1141,7 +1141,7 @@ mod tests {
 
         // Added back as a valid entry, then as a malformed one the read skips.
         let uri = "/api/mcp/servers/fs/keep";
-        for entry in [r#"{"command":"new"}"#, r#"{"command":7}"#] {
+        for entry in [r#"{"command":"new"}"#, "{}"] {
             let native = format!(r#"{{"mcpServers":{{"fs":{entry}}}}}"#);
             std::fs::write(dir.join(".claude.json"), native).unwrap();
             let reply = call(&f.app, Method::POST, uri, body.clone()).await;
@@ -1153,6 +1153,11 @@ mod tests {
             );
             assert_eq!(stored(), before, "{entry}");
         }
+
+        // Removed again, the same Keep from the same list applies.
+        std::fs::write(dir.join(".claude.json"), r#"{"mcpServers":{}}"#).unwrap();
+        let reply = call(&f.app, Method::POST, uri, body).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     }
 
     #[tokio::test]
