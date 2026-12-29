@@ -5,7 +5,7 @@ mod agents;
 mod drain;
 mod launch;
 mod publish;
-pub use publish::UserPrompt;
+pub use publish::{NoticeFence, UserPrompt};
 mod requests;
 mod sink;
 mod teardown;
@@ -33,6 +33,7 @@ use super::runner_lifecycle::{
 use super::state::{AcpSessionId, Event};
 use crate::daemon::{AcpWorkerStart, AcpWorkerStartKind, AcpWorkerState};
 use crate::session::SandboxInfo;
+pub use launch::probe_mcp;
 use teardown::OrphanStops;
 pub use teardown::{Observed, RetirementResources, RetirementTarget};
 
@@ -114,6 +115,59 @@ impl SeqCounter {
     }
 }
 type SharedSet = Arc<std::sync::Mutex<HashSet<String>>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpRevision(u64, u64);
+
+#[derive(Default)]
+struct McpSignals {
+    changed: std::sync::atomic::AtomicBool,
+    revision: std::sync::atomic::AtomicU64,
+    /// Writes in progress. Held by a reload's stop admission, so none starts during it.
+    writes: std::sync::Mutex<usize>,
+}
+
+impl McpSignals {
+    fn note(&self) {
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.changed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// An MCP settings write in progress. Dropping it signals the change.
+pub struct McpWrite {
+    signals: Arc<McpSignals>,
+    stored: bool,
+}
+
+impl McpWrite {
+    /// Ends a write that is known to have stored nothing.
+    pub fn stored_nothing(mut self) {
+        self.stored = false;
+    }
+}
+
+impl Drop for McpWrite {
+    fn drop(&mut self) {
+        if self.stored {
+            self.signals.note();
+        }
+        *lock_recover(&self.signals.writes) -= 1;
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct McpCheck {
+    /// The forwarded set differs; only the restart is outstanding.
+    pub changed: bool,
+    /// The session was told a background command holds the restart.
+    pub announced: bool,
+    /// Probes a plugin left unanswered.
+    pub unanswered: u8,
+    pub not_before: Option<std::time::Instant>,
+}
 
 type RestartRequests = Arc<
     std::sync::Mutex<
@@ -358,8 +412,14 @@ pub struct Supervisor<S: BroadcastSink> {
     /// Runs after a failed inline Stopped write, before its claim is reopened.
     #[cfg(test)]
     claim_reopen_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    reload_admission_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Build-stale sessions draining a turn before the reconciler respawns them.
     respawn_pending: SharedSet,
+    /// An MCP write happened, so launch stamps need comparing.
+    mcp_signals: Arc<McpSignals>,
+    /// Sessions still to be compared with, or restarted for, the current MCP set.
+    mcp_checks: std::sync::Mutex<HashMap<String, McpCheck>>,
     /// Sessions parked on a compatibility rejection, keyed to the failing binary.
     incompatible_binaries: Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// Sessions the reconciler must fresh-spawn next tick, bypassing its `attempted` guard.
@@ -630,6 +690,8 @@ pub struct SpawnRequest {
     pub proxy: Option<crate::acp::acp_client::ProxySpec>,
     /// The account (config-root key) the launch runs on, recorded with any limit it hits.
     pub account: Option<String>,
+    /// What this launch's `before_session` hooks already printed; `None` has the spawn run them.
+    pub minted_host_env: Option<crate::acp::mcp_rewrite::McpCredentialEnv>,
 }
 
 impl SpawnRequest {
@@ -698,7 +760,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             carrier_snapshot_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             claim_reopen_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            reload_admission_hook: Default::default(),
             respawn_pending: Arc::default(),
+            mcp_signals: Default::default(),
+            mcp_checks: Default::default(),
             incompatible_binaries: Arc::default(),
             force_respawn: Arc::default(),
             restart_budget_resets: Default::default(),
@@ -733,6 +799,79 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     pub fn clear_respawn_pending(&self, session_id: &str) {
         lock_recover(&self.respawn_pending).remove(session_id);
+    }
+
+    pub fn note_mcp_changed(&self) {
+        self.mcp_signals.note();
+    }
+
+    /// Held by the task storing MCP settings, from before the write until it is done. No reload
+    /// stops a worker meanwhile.
+    pub fn mcp_write(&self) -> McpWrite {
+        *lock_recover(&self.mcp_signals.writes) += 1;
+        McpWrite {
+            signals: self.mcp_signals.clone(),
+            stored: true,
+        }
+    }
+
+    /// Whether no MCP write or plugin change happened since `compared`, or is still running.
+    pub fn mcp_unchanged_since(&self, compared: McpRevision) -> bool {
+        self.hold_mcp_writes(compared).is_some()
+    }
+
+    /// The same answer, and neither a write starts nor the plugin registry changes while the
+    /// returned guards live.
+    fn hold_mcp_writes(&self, compared: McpRevision) -> Option<impl Sized + '_> {
+        let writes = lock_recover(&self.mcp_signals.writes);
+        let registry = crate::plugin::hold_registry();
+        (*writes == 0 && self.mcp_revision() == compared).then_some((writes, registry))
+    }
+
+    /// Moves with every signalled MCP write and plugin change, so an answer can be told to be
+    /// older than one.
+    pub fn mcp_revision(&self) -> McpRevision {
+        McpRevision(
+            self.mcp_signals
+                .revision
+                .load(std::sync::atomic::Ordering::SeqCst),
+            crate::plugin::registry_revision(),
+        )
+    }
+
+    pub fn take_mcp_changed(&self) -> bool {
+        self.mcp_signals
+            .changed
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Compare this session again; an announced hold stays announced.
+    pub fn queue_mcp_check(&self, session_id: &str) {
+        let mut checks = lock_recover(&self.mcp_checks);
+        let announced = checks.get(session_id).is_some_and(|c| c.announced);
+        checks.insert(
+            session_id.to_string(),
+            McpCheck {
+                announced,
+                ..Default::default()
+            },
+        );
+    }
+
+    pub fn mcp_checks(&self) -> Vec<(String, McpCheck)> {
+        lock_recover(&self.mcp_checks)
+            .iter()
+            .map(|(id, check)| (id.clone(), *check))
+            .collect()
+    }
+
+    /// `None` when nothing is left to do.
+    pub fn set_mcp_check(&self, session_id: &str, check: Option<McpCheck>) {
+        let mut checks = lock_recover(&self.mcp_checks);
+        match check {
+            Some(check) => checks.insert(session_id.to_string(), check),
+            None => checks.remove(session_id),
+        };
     }
 
     pub fn running_identity(&self, session_id: &str) -> Option<RunnerIdentity> {
@@ -885,7 +1024,9 @@ impl<S: BroadcastSink> Supervisor<S> {
             .get(session_id)
             .map(|counter| counter.life);
         self.forget_session(session_id)?;
-        self.sink.delete_session_events(session_id, life, checked)
+        // The life is retired first: a retry after a later failure no longer knows it.
+        self.sink.delete_session_events(session_id, life, checked)?;
+        crate::acp::mcp_stamp::McpStamp::forget(session_id)
     }
 
     /// Seed seq counters from the event store's stored maxima.

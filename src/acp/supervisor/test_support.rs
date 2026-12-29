@@ -699,6 +699,7 @@ pub fn spawn_request(session_id: &str) -> SpawnRequest {
         claude_store_pin: None,
         proxy: None,
         account: None,
+        minted_host_env: None,
     }
 }
 
@@ -733,6 +734,7 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        require_load: false,
         prior_conversation: false,
         logged_subagents: Default::default(),
         artifact_dir: None,

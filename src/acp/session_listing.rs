@@ -57,6 +57,7 @@ async fn list_with_spec(
         agent,
         profile.to_string(),
         tmp.path().to_path_buf(),
+        None,
     )
     .await
     .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
@@ -86,6 +87,7 @@ async fn list_with_spec(
         source_profile: Some(profile.to_string()),
         mcp_servers: Vec::new(),
         seed_history_replay: false,
+        require_load: false,
         prior_conversation: false,
         logged_subagents: Default::default(),
         generation: 0,

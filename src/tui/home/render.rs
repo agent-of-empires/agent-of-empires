@@ -1472,6 +1472,7 @@ impl HomeView {
             skills_manager_dialog,
             command_palette,
             tool_picker_dialog,
+            plugin_link_picker_dialog,
             send_message_dialog,
             permission_response_dialog,
             agent_question_dialog,
@@ -1989,6 +1990,7 @@ impl HomeView {
             || self.plugin_manager_dialog.is_some()
             || self.skills_manager_dialog.is_some()
             || self.command_palette.is_some()
+            || self.plugin_link_picker_dialog.is_some()
             || self.send_message_dialog.is_some()
             || self.update_confirm_dialog.is_some()
             || serve_open

@@ -4,8 +4,9 @@
 //! wins per server name. Display must go through [`ResolvedMcpServer::redacted`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -170,10 +171,54 @@ fn resolved_profile_config(profile: Option<&str>) -> crate::session::config::Con
     )
 }
 
+/// Whether the session behind `scope` takes AoE's minted MCP credentials. A custom agent that
+/// runs its base adapter through `agent_detect_as` takes them as the base does, the same way a
+/// launch resolves it.
+fn takes_mcp_credentials(scope: &ToggleScope) -> bool {
+    let profile =
+        crate::session::config::effective_profile(scope.profile.as_deref().unwrap_or_default());
+    let config = match scope.local_config_path() {
+        Some(path) => {
+            crate::session::config::repo_config::resolve_config_with_repo_or_warn(&profile, path)
+        }
+        None => crate::session::config::profile_config::resolve_config_or_warn(&profile),
+    };
+    let adapter = crate::acp::pick_acp_agent_name(
+        &crate::acp::AgentRegistry::with_defaults(),
+        &config.session,
+        &config.acp,
+        &scope.agent,
+        None,
+    );
+    crate::acp::agent_profiles::resolve(&adapter)
+        .mcp_env_refs
+        .is_some()
+}
+
+thread_local! {
+    static UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SKIPPED: std::cell::RefCell<BTreeSet<String>> = const { std::cell::RefCell::new(BTreeSet::new()) };
+}
+
+/// Runs `load` and says whether a source failed to load, so its servers are missing rather
+/// than removed, and which native entries were skipped as malformed.
+pub(crate) fn noting_unreadable<T>(load: impl FnOnce() -> T) -> (T, bool, BTreeSet<String>) {
+    UNREADABLE.set(false);
+    SKIPPED.with_borrow_mut(BTreeSet::clear);
+    let out = load();
+    (out, UNREADABLE.replace(false), SKIPPED.take())
+}
+
+/// For a source outside this module that failed to load inside [`noting_unreadable`].
+pub(crate) fn mark_unreadable() {
+    UNREADABLE.set(true);
+}
+
 /// A broken source must never block a spawn: warn and contribute nothing.
 fn or_warn<T: Default>(result: Result<T>, source: &str) -> T {
     result.unwrap_or_else(|e| {
         warn!(target: "acp.mcp", error = %e, "failed to load {source} MCP config; contributing none from it");
+        UNREADABLE.set(true);
         T::default()
     })
 }
@@ -229,7 +274,10 @@ fn native_layer(
         native_config_override,
         cwd,
     )
-    .map(NativeRead::into_enabled);
+    .map(|read| {
+        SKIPPED.with_borrow_mut(|skipped| skipped.extend(read.skipped.iter().cloned()));
+        read.into_enabled()
+    });
     McpLayer {
         provenance: McpProvenance::AgentNative {
             agent: agent_key.to_string(),
@@ -293,6 +341,8 @@ pub struct McpSurfaceView {
     pub kept_on_removal: Vec<ResolvedMcpServer>,
     pub disabled: Vec<ResolvedMcpServer>,
     pub conflicts: Vec<super::mcp_state::McpConflict>,
+    /// The native config file the drift below is about.
+    pub native_store: String,
     /// Drift detection paused on a malformed native entry; `kept_on_removal` and `conflicts` are empty.
     pub drift_paused: bool,
 }
@@ -319,13 +369,9 @@ pub fn resolve_surface_with(
     let session_env = session_env_for_discovery(profile);
     let effective = resolve_effective(agent, profile, cwd, cwd, &session_env, None, toggles);
     let disabled = resolve_disabled(profile, toggles);
-    let reconcile = load_native_mcp_servers_checked_from_home(
-        agent,
-        profile,
-        &session_env,
-        None,
-        None,
-    )
+    let read = load_native_mcp_servers_checked_from_home(agent, profile, &session_env, None, None);
+    let native_store = read.as_ref().map(|r| r.store.clone()).unwrap_or_default();
+    let reconcile = read
     .and_then(|read| super::mcp_state::reconcile_agent(agent, &read))
     .unwrap_or_else(|e| {
         warn!(target: "acp.mcp", agent = %agent, error = %e, "failed to reconcile MCP drift store");
@@ -347,6 +393,7 @@ pub fn resolve_surface_with(
         kept_on_removal,
         disabled,
         conflicts: reconcile.conflicts,
+        native_store,
         drift_paused: reconcile.paused,
     }
 }
@@ -531,9 +578,7 @@ fn rows_for(scope: &ToggleScope, listings: &[PluginListing]) -> Vec<ToggleRow> {
         }
     }
 
-    if !rows.contains_key(aoe_key)
-        && crate::acp::agent_profiles::resolve(&scope.agent).expands_mcp_env_refs
-    {
+    if !rows.contains_key(aoe_key) && takes_mcp_credentials(scope) {
         let mut r = row(aoe_key, ToggleRowKind::Builtin);
         if !r.enabled {
             r.shadowed_by = suppliers
@@ -606,6 +651,9 @@ pub struct NativeRead {
     pub servers: Vec<ProjectMcpServer>,
     pub disabled_names: BTreeSet<String>,
     pub skipped: Vec<String>,
+    /// The config file read, which keys drift state. Empty for an unknown agent
+    /// or a path that kept changing during the read; nothing is reconciled then.
+    pub store: String,
 }
 
 impl NativeRead {
@@ -628,10 +676,32 @@ fn read_native(
     config_dir: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Result<NativeRead> {
-    match native_config_for(agent_key) {
-        None => Ok(NativeRead::default()),
-        Some(NativeMcpConfig::StandardJson(rel)) => read_json::<ClaudeConfigFile, _>(
-            &config_dir.unwrap_or(home).join(rel),
+    let path = native_config_path(agent_key, home, config_dir).unwrap_or_default();
+    read_native_at(agent_key, path, cwd)
+}
+
+/// Parses the file `native_config_path` or [`served_native_path`] named.
+pub fn read_native_at(agent_key: &str, path: PathBuf, cwd: Option<&Path>) -> Result<NativeRead> {
+    read_native_bound(agent_key, path, cwd, |_| {})
+}
+
+/// `around_open` lets a test change the path before (`false`) and after (`true`) each open.
+fn read_native_bound(
+    agent_key: &str,
+    path: PathBuf,
+    cwd: Option<&Path>,
+    around_open: impl FnMut(bool),
+) -> Result<NativeRead> {
+    let Some(config) = native_config_for(agent_key) else {
+        return Ok(NativeRead::default());
+    };
+    let (file, store) = open_native(&path, around_open)
+        .with_context(|| format!("opening native MCP config at {}", path.display()))?;
+    let mut read = match (file, config) {
+        (None, _) => NativeRead::default(),
+        (Some(file), NativeMcpConfig::StandardJson(_)) => read_json::<ClaudeConfigFile, _>(
+            file,
+            &path,
             |f| {
                 let disabled = cwd
                     .and_then(Path::to_str)
@@ -642,17 +712,210 @@ fn read_native(
                 (f.mcp_servers, disabled)
             },
             convert_standard,
-        ),
-        Some(NativeMcpConfig::GeminiJson(rel)) => read_json::<GeminiConfigFile, _>(
-            &home.join(rel),
+        )?,
+        (Some(file), NativeMcpConfig::GeminiJson(_)) => read_json::<GeminiConfigFile, _>(
+            file,
+            &path,
             |f| (f.mcp_servers, BTreeSet::new()),
             convert_gemini,
+        )?,
+        (Some(file), NativeMcpConfig::CodexToml(_)) => read_codex_toml(file, &path)?,
+    };
+    read.store = store;
+    Ok(read)
+}
+
+/// Opens the configured path and names the store of the file that was opened;
+/// `None` is a missing file. Agents replace their config by rename, so a mismatch
+/// is retried. A path that never settles gets no store but can still be launched.
+fn open_native(
+    path: &Path,
+    mut around_open: impl FnMut(bool),
+) -> std::io::Result<(Option<File>, String)> {
+    let mut tries = 5;
+    loop {
+        let key = resolve_config_path(path, false).ok();
+        around_open(false);
+        let file = match File::open(path) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        around_open(true);
+        let bound = match (&file, &key) {
+            (Some(file), Some(key)) => names_file(key, file),
+            (Some(_), None) => false,
+            (None, Some(key)) => matches!(
+                key.symlink_metadata(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ),
+            // An unopenable path does not resolve, and is keyed as written.
+            (None, None) => true,
+        };
+        if bound && resolve_config_path(path, false).ok() == key {
+            return Ok((file, encode_key(key.as_deref().unwrap_or(path))));
+        }
+        tries -= 1;
+        if tries == 0 {
+            warn!(target: "acp.mcp", path = %path.display(), "native MCP config kept changing; not reconciling it");
+            return Ok((file, String::new()));
+        }
+    }
+}
+
+/// Whether `key` itself is the opened file, which a later switch back cannot fake.
+#[cfg(unix)]
+fn names_file(key: &Path, file: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!(
+        (key.symlink_metadata(), file.metadata()),
+        (Ok(named), Ok(open)) if (named.dev(), named.ino()) == (open.dev(), open.ino())
+    )
+}
+
+/// Stable std has no file identity here, so the key comparison is the only check.
+#[cfg(not(unix))]
+fn names_file(_key: &Path, _file: &File) -> bool {
+    true
+}
+
+/// The drift-store identity of a native config file, lossless for any path.
+pub fn store_key(path: &Path) -> String {
+    match resolve_config_path(path, false) {
+        Ok(resolved) => encode_key(&resolved),
+        Err(_) => encode_key(path),
+    }
+}
+
+/// [`store_key`], but fails where that one guesses, for a key that gets persisted.
+pub(crate) fn try_store_key(path: &Path) -> std::io::Result<String> {
+    resolve_config_path(path, true).map(|resolved| encode_key(&resolved))
+}
+
+// One key per file: a symlinked config directory must not get a second snapshot.
+fn resolve_config_path(path: &Path, strict: bool) -> std::io::Result<PathBuf> {
+    // Ask the OS about the path as written: following and the fallback below
+    // drop a trailing `/` or `.` and climb past errors. `NotFound` alone can hide
+    // that requirement. A folder is never a config file, so none gets persisted.
+    match path.metadata() {
+        Ok(found) if strict && found.is_dir() => {
+            return Err(std::io::ErrorKind::IsADirectory.into())
+        }
+        Err(error)
+            if error.kind() != std::io::ErrorKind::NotFound || links_to_a_directory(path) =>
+        {
+            return Err(error)
+        }
+        _ => {}
+    }
+    let followed = follow_links(path, strict)?;
+    Ok(crate::session::capture::canonicalize_allowing_missing_leaf(&followed).unwrap_or(followed))
+}
+
+/// Whether the link chain at `path` names its target with a trailing `/` or `/.`,
+/// so it can never be the bare file.
+fn links_to_a_directory(path: &Path) -> bool {
+    let mut link = path.to_path_buf();
+    for _ in 0..32 {
+        let Ok(target) = std::fs::read_link(&link) else {
+            break;
+        };
+        let bytes = target.as_os_str().as_encoded_bytes();
+        if bytes.ends_with(b"/") || bytes.ends_with(b"/.") {
+            return true;
+        }
+        link.pop();
+        link.push(target);
+    }
+    false
+}
+
+fn encode_key(path: &Path) -> String {
+    match path.to_str() {
+        Some(path) => path.to_owned(),
+        // Hex has no separator and a joined config path does, so no UTF-8 key equals this.
+        None => format!(
+            "bytes:{}",
+            super::mcp_auth::hex(path.as_os_str().as_encoded_bytes())
         ),
-        Some(NativeMcpConfig::CodexToml(rel)) => read_codex_toml(&match config_dir {
+    }
+}
+
+/// The native config file an agent reads, if AoE knows one.
+pub(crate) fn native_config_path(
+    agent_key: &str,
+    home: &Path,
+    config_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    Some(match native_config_for(agent_key)? {
+        NativeMcpConfig::StandardJson(rel) => config_dir.unwrap_or(home).join(rel),
+        NativeMcpConfig::GeminiJson(rel) => home.join(rel),
+        NativeMcpConfig::CodexToml(rel) => match config_dir {
             Some(dir) => dir.join("config.toml"),
             None => home.join(rel),
-        }),
+        },
+    })
+}
+
+/// Replaces each symlink with its target, dangling ones too, so deleting a
+/// target does not change the store key. Fails when `..` follows a missing component or a non-directory:
+/// that path cannot be opened, so it must not share another file's key. `strict`
+/// also fails on a link that cannot be looked up or is past the budget.
+fn follow_links(path: &Path, strict: bool) -> std::io::Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    // One budget for the whole path, so link loops end.
+    push_following(&mut resolved, path, &mut 32, strict)?;
+    Ok(resolved)
+}
+
+fn push_following(
+    resolved: &mut PathBuf,
+    path: &Path,
+    hops: &mut u8,
+    strict: bool,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            // The prefix holds no links, so popping it is safe.
+            Component::ParentDir => match resolved.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    if !resolved.symlink_metadata()?.is_dir() {
+                        return Err(Error::other("`..` follows a non-directory"));
+                    }
+                    resolved.pop();
+                }
+                Some(Component::RootDir) => {}
+                _ => resolved.push(".."),
+            },
+            // An absolute part replaces what `resolved` holds.
+            Component::Prefix(_) | Component::RootDir => resolved.push(part),
+            Component::Normal(name) => {
+                resolved.push(name);
+                match std::fs::read_link(&resolved) {
+                    Ok(target) if *hops > 0 => {
+                        *hops -= 1;
+                        resolved.pop();
+                        push_following(resolved, &target, hops, strict)?;
+                    }
+                    Ok(_) if strict => return Err(Error::other("too many symbolic links")),
+                    // `InvalidInput` means not a link.
+                    Err(error)
+                        if strict
+                            && !matches!(
+                                error.kind(),
+                                ErrorKind::NotFound | ErrorKind::InvalidInput
+                            ) =>
+                    {
+                        return Err(error)
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
+    Ok(())
 }
 
 /// Enabled native servers under an injected `home`.
@@ -667,6 +930,17 @@ pub fn load_native_mcp_servers_checked_from_home(
     native_config_override: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Result<NativeRead> {
+    let path = served_native_path(agent_key, profile, session_env, native_config_override)?;
+    read_native_at(agent_key, path, cwd)
+}
+
+/// The native config file a launch reads, without opening it. Empty for an unknown agent.
+pub fn served_native_path(
+    agent_key: &str,
+    profile: Option<&str>,
+    session_env: &[(String, String)],
+    native_config_override: Option<&Path>,
+) -> Result<PathBuf> {
     let home = session_env
         .iter()
         .rfind(|(key, _)| key == "HOME")
@@ -692,7 +966,7 @@ pub fn load_native_mcp_servers_checked_from_home(
         session_env,
         std::env::var_os("CLAUDE_CONFIG_DIR"),
     );
-    read_native(agent_key, &home, config_dir.as_deref(), cwd)
+    Ok(native_config_path(agent_key, &home, config_dir.as_deref()).unwrap_or_default())
 }
 
 /// The directory the launched agent reads its native config from: a selected
@@ -747,18 +1021,11 @@ fn convert_tolerant<R>(
 
 /// Streams the file so a large `~/.claude.json` is parsed without materializing history.
 fn read_json<F: serde::de::DeserializeOwned, R>(
+    file: File,
     path: &Path,
     split: impl FnOnce(F) -> (BTreeMap<String, R>, BTreeSet<String>),
     convert: impl Fn(String, R) -> Result<ProjectMcpServer>,
 ) -> Result<NativeRead> {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(NativeRead::default()),
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("opening native MCP config at {}", path.display()))
-        }
-    };
     let parsed: F = serde_json::from_reader(BufReader::new(file))
         .with_context(|| format!("parsing native MCP config at {}", path.display()))?;
     let (servers, disabled_names) = split(parsed);
@@ -882,15 +1149,9 @@ fn convert_codex(name: String, raw: CodexRawServer) -> Result<ProjectMcpServer> 
     Ok(ProjectMcpServer { name, transport })
 }
 
-fn read_codex_toml(path: &Path) -> Result<NativeRead> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(NativeRead::default()),
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("reading native MCP config at {}", path.display()))
-        }
-    };
+fn read_codex_toml(file: File, path: &Path) -> Result<NativeRead> {
+    let text = std::io::read_to_string(file)
+        .with_context(|| format!("reading native MCP config at {}", path.display()))?;
     let parsed: CodexConfigFile = toml::from_str(&text)
         .with_context(|| format!("parsing native MCP config at {}", path.display()))?;
     let disabled_names = parsed
@@ -1164,8 +1425,9 @@ mod tests {
             "kept-on-removal:claude"
         );
 
-        assert!(super::super::mcp_state::keep_removed("claude", "kept").unwrap());
-        super::super::mcp_state::forget_native("claude", "dropped").unwrap();
+        let store = &view.native_store;
+        assert!(super::super::mcp_state::keep_removed("claude", store, "kept").unwrap());
+        super::super::mcp_state::forget_native("claude", store, "dropped").unwrap();
         let view = resolve_surface("claude", None, &cwd, None);
         assert!(view.kept_on_removal.is_empty());
         assert_eq!(resolved_names(&view.effective), vec!["fs", "kept"]);
@@ -1200,6 +1462,154 @@ mod tests {
             names(&load_native_mcp_servers("claude", home.path()).unwrap()),
             vec!["from-home"]
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn drift_is_kept_per_native_store() {
+        use super::super::mcp_state::{forget_native, reconcile_agent};
+        let (home, _env) = set_tmp_home();
+        let [a, b] = ["a", "b"].map(|dir| home.path().join(dir));
+        let reconcile = |dir: &Path, servers: &str| {
+            write(
+                dir,
+                ".claude.json",
+                &format!(r#"{{"mcpServers":{{{servers}}}}}"#),
+            );
+            let read = read_native("claude", home.path(), Some(dir), None).unwrap();
+            (reconcile_agent("claude", &read).unwrap(), read.store)
+        };
+        reconcile(&a, r#""fs":{"command":"a"}"#);
+        let (other, _) = reconcile(&b, r#""fs":{"command":"b"}"#);
+        assert!(other.conflicts.is_empty() && other.removed.is_empty());
+
+        let (gone_a, store_a) = reconcile(&a, "");
+        reconcile(&b, "");
+        assert_eq!(gone_a.removed.len(), 1);
+        forget_native("claude", &store_a, "fs").unwrap();
+        assert!(reconcile(&a, "").0.removed.is_empty());
+        assert_eq!(reconcile(&b, "").0.removed.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_config_dir_shares_its_store_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [real, link] = ["real", "link"].map(|dir| tmp.path().join(dir));
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let key =
+            |dir: &Path| store_key(&native_config_path("claude", tmp.path(), Some(dir)).unwrap());
+        assert_eq!(key(&link), key(&real));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_config_symlink_keeps_its_target_store_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target.json");
+        std::os::unix::fs::symlink("target.json", tmp.path().join(".claude.json")).unwrap();
+        let key = || store_key(&native_config_path("claude", tmp.path(), None).unwrap());
+        std::fs::write(&target, "{}").unwrap();
+        let before = key();
+        std::fs::remove_file(&target).unwrap();
+        assert_eq!(key(), before);
+        assert_eq!(Path::new(&before).file_name(), target.file_name());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_a_link_target_resolves_while_its_target_is_away() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [dirlink, away] = ["dirlink", "away/x"].map(|dir| tmp.path().join(dir));
+        std::os::unix::fs::symlink(&away, &dirlink).unwrap();
+        std::os::unix::fs::symlink(dirlink.join("file"), tmp.path().join(".claude.json")).unwrap();
+        let key = || store_key(&native_config_path("claude", tmp.path(), None).unwrap());
+        let during = key();
+        std::fs::create_dir_all(&away).unwrap();
+        assert_eq!(key(), during);
+        assert_eq!(
+            Path::new(&during),
+            away.canonicalize().unwrap().join("file")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_config_targets_have_distinct_store_keys() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        // APFS rejects non-UTF-8 file names, but not such a symlink target.
+        let [a, b] = [("a", &b"t\xff"[..]), ("b", &b"t\xfe"[..])].map(|(dir, target)| {
+            let dir = tmp.path().join(dir);
+            std::fs::create_dir(&dir).unwrap();
+            let target = tmp.path().join(std::ffi::OsStr::from_bytes(target));
+            std::os::unix::fs::symlink(target, dir.join(".claude.json")).unwrap();
+            store_key(&native_config_path("claude", tmp.path(), Some(&dir)).unwrap())
+        });
+        // Lossy keys of the two targets would be equal.
+        assert!(a.starts_with("bytes:") && b.starts_with("bytes:"));
+        assert_ne!(a, b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unopenable_config_path_neither_reads_nor_keys_another_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "real.json",
+            r#"{"mcpServers":{"fs":{"command":"c"}}}"#,
+        );
+        let link = tmp.path().join(".claude.json");
+        std::os::unix::fs::symlink("missing/../real.json", &link).unwrap();
+        let read = read_native("claude", tmp.path(), None, None).unwrap();
+        assert!(read.servers.is_empty());
+        assert_ne!(read.store, store_key(&tmp.path().join("real.json")));
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("real.json/", &link).unwrap();
+        assert_ne!(store_key(&link), store_key(&tmp.path().join("real.json")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_path_switched_during_a_read_never_crosses_stores() {
+        let app = crate::session::test_support::isolate_app_dir();
+        let root = app.path().canonicalize().unwrap();
+        for name in ["a", "b"] {
+            let native = format!(r#"{{"mcpServers":{{"{name}":{{"command":"c"}}}}}}"#);
+            write(&root, name, &native);
+        }
+        let link = root.join(".claude.json");
+        let point = |target: &str| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+        };
+        let read = |hook: &mut dyn FnMut(bool)| {
+            point("a");
+            read_native_bound("claude", link.clone(), None, hook).unwrap()
+        };
+        // Away and back around every open, to another file and to none.
+        for away in ["b", "gone"] {
+            let unbound = read(&mut |opened| point(if opened { "a" } else { away }));
+            assert_eq!(unbound.store, "", "{away}");
+            crate::session::mcp::mcp_state::reconcile_agent("claude", &unbound).unwrap();
+        }
+        let state = crate::session::get_app_dir()
+            .unwrap()
+            .join("mcp_state.json");
+        assert!(!state.exists());
+
+        let mut once = true;
+        let bound = read(&mut |opened| {
+            if opened && std::mem::take(&mut once) {
+                point("b");
+            }
+        });
+        assert_eq!(bound.store, store_key(&root.join("b")));
+        assert_eq!(names(&bound.servers), ["b"]);
     }
 
     #[test]
@@ -1400,6 +1810,42 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A custom agent that runs its base adapter through `agent_detect_as` gets the built-in
+    /// `aoe` row the base gets, since a launch sends it the server. A tool no adapter serves
+    /// follows the configured default agent, as a launch does.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn toggle_rows_show_the_builtin_server_for_a_wrapper_of_an_agent_that_takes_credentials()
+    {
+        let (_home, _env) = set_tmp_home();
+        crate::session::update_config(|c| {
+            c.session
+                .agent_detect_as
+                .insert("work-omp".into(), "omp".into());
+        })
+        .unwrap();
+        let keys = |scope: ToggleScope| async move {
+            let rows = toggle_rows(scope).await.rows;
+            rows.into_iter().map(|r| r.key).collect::<Vec<_>>()
+        };
+        let mut omp_wrapper = scope(None, OwnedToggleLayers::default());
+        omp_wrapper.agent = "work-omp".into();
+        assert!(keys(omp_wrapper).await.iter().any(|k| k == "aoe"));
+
+        let mut opencode = scope(None, OwnedToggleLayers::default());
+        opencode.agent = "opencode".into();
+        assert!(!keys(opencode).await.iter().any(|k| k == "aoe"));
+
+        // A tool no adapter serves picks the configured default, as a launch does.
+        crate::session::update_config(|c| {
+            c.acp.default_agent = Some("opencode".into());
+        })
+        .unwrap();
+        let mut unsupported = scope(None, OwnedToggleLayers::default());
+        unsupported.agent = "work-other".into();
+        assert!(!keys(unsupported).await.iter().any(|k| k == "aoe"));
     }
 
     #[tokio::test]

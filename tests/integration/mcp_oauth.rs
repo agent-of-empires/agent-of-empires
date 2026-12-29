@@ -2171,6 +2171,37 @@ async fn redirect_mode_is_daemon_behind_the_passphrase_wall() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn a_dropped_completion_request_still_signals_the_running_workers() {
+    use agent_of_empires::server::test_support::{build_router_for_test, build_test_app_state};
+    let _home = crate::common::setup_temp_home();
+    let fake = FakeOAuth::start(FakeOAuthOptions {
+        hold_code_exchange: true,
+        ..Default::default()
+    })
+    .await;
+    serve_docs(&fake);
+    let state = build_test_app_state(Vec::new());
+    let app = build_router_for_test(state.clone());
+    let started = start_login(&app, serde_json::json!({ "server": "docs" })).await;
+    let attempt_id = started.json()["attempt_id"].as_str().unwrap().to_string();
+    let location = follow(&started.json()["authorization_url"]).await;
+    let completing = tokio::spawn(async move {
+        complete_login(&app, &attempt_id, location.as_str()).await;
+    });
+    fake.token_request_held().await;
+    completing.abort();
+    assert!(completing.await.unwrap_err().is_cancelled());
+    assert!(!state.acp_supervisor.take_mcp_changed());
+    fake.release_token_requests();
+
+    eventually("the workers are told", || {
+        state.acp_supervisor.take_mcp_changed()
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn wrong_answers_use_up_the_attempt() {
     let _home = crate::common::setup_temp_home();
     let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
@@ -2725,7 +2756,7 @@ async fn cli_login_logout_auth_round_trip() {
         login
             .output
             .stdout
-            .contains("Logged in. Running sessions need a respawn."),
+            .contains("Logged in. Structured sessions restart once idle."),
         "{}",
         login.output.stdout
     );
@@ -5278,7 +5309,7 @@ async fn cli_login_waits_for_the_daemon_callback_without_a_paste() {
         .unwrap();
     assert_eq!(status.code(), Some(0), "{printed}{rest} {stderr}");
     assert!(
-        rest.contains("Logged in. Running sessions need a respawn."),
+        rest.contains("Logged in. Structured sessions restart once idle."),
         "{rest}"
     );
     assert!(!stderr.contains("Paste"), "{stderr}");

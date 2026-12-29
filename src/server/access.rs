@@ -1028,6 +1028,8 @@ pub(super) async fn cityhall_gate(
 ///   bytes, so no media element loads a blob URL.
 /// - `font-src 'self'`: the dashboard's fonts are bundled under /fonts/.
 /// - `connect-src 'self' ws: wss:`: REST + PTY WebSocket to same origin.
+/// - `frame-src 'self' blob:`: plugin pages. WebKit and Firefox check a file that
+///   a framed page saves against this too, so without `blob:` it is never saved.
 /// - `frame-ancestors 'none'`: CSP-native equivalent of X-Frame-Options.
 /// - `base-uri 'self'`, `form-action 'self'`, `object-src 'none'`: tighten
 ///   the usual attack surfaces on injection bugs.
@@ -1038,6 +1040,7 @@ pub(super) const CSP: &str = "default-src 'self'; \
     media-src 'self'; \
     font-src 'self'; \
     connect-src 'self' ws: wss:; \
+    frame-src 'self' blob:; \
     frame-ancestors 'none'; \
     base-uri 'self'; \
     form-action 'self'; \
@@ -1894,6 +1897,7 @@ mod tests {
             "img-src 'self' data: blob: https://github.com https://avatars.githubusercontent.com https://raw.githubusercontent.com",
             "media-src 'self';",
             "connect-src 'self' ws: wss:",
+            "frame-src 'self' blob:;",
             "frame-ancestors 'none'",
         ] {
             assert!(
@@ -1925,7 +1929,8 @@ mod tests {
     /// `PATCH /api/projects/{name}` (plugin settings or `mcp_access` only; so does a create that
     /// sets or shadows `mcp_access`) and
     /// `PATCH /api/profiles/{name}/settings` (elevation-only leaves such as `worktree.enabled`)
-    /// and `POST /api/sessions` (a non-inherit `mcp_access` only).
+    /// and `POST /api/sessions` (a non-inherit `mcp_access` only)
+    /// and `POST /api/mcp/servers/{name}/resolve` (`winner` `aoe` only).
     /// `DELETE /api/projects/{name}` elevates only for stored plugin settings or `mcp_access`, so an empty
     /// request is `NotElevated`.
     const ELEVATION_ROUTES: &[(&str, &str, Elevation, &str)] = &[
@@ -1981,8 +1986,13 @@ mod tests {
         ("DELETE", "/api/mcp/servers/{name}", Elevation::Elevated, "{}"),
         ("PUT", "/api/mcp/servers/{name}", Elevation::Elevated, "{}"),
         ("POST", "/api/mcp/servers/{name}/drop", Elevation::NotElevated, "{}"),
-        ("POST", "/api/mcp/servers/{name}/keep", Elevation::NotElevated, "{}"),
-        ("POST", "/api/mcp/servers/{name}/resolve", Elevation::NotElevated, "{}"),
+        ("POST", "/api/mcp/servers/{name}/keep", Elevation::Elevated, "{}"),
+        (
+            "POST",
+            "/api/mcp/servers/{name}/resolve",
+            Elevation::Elevated,
+            r#"{"agent":"claude","store":"s","winner":"aoe","fingerprint":"f"}"#,
+        ),
         ("PUT", "/api/mcp/toggles/{layer}", Elevation::Elevated, "{}"),
         ("POST", "/api/passkeys/register/finish", Elevation::Elevated, "{}"),
         ("POST", "/api/passkeys/register/start", Elevation::Elevated, "{}"),

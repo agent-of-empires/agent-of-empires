@@ -90,6 +90,8 @@ pub struct SpawnConfig {
     /// Seed an empty event store from the load replay instead of suppressing
     /// it (first spawn of an imported session, #2276).
     pub seed_history_replay: bool,
+    /// The stored conversation must load; a failure fails the launch instead of starting over.
+    pub require_load: bool,
     /// A conversation existed before this launch, so replacing it must be announced.
     pub prior_conversation: bool,
     /// Subagents the event log holds, read before each launch: a
@@ -625,6 +627,9 @@ pub(super) fn spawn_subprocess(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Its own group, so `kill_agent` reaches what it started and never the Daemon.
+    #[cfg(unix)]
+    cmd.process_group(0);
     let keys = apply_stdio_env(&mut cmd, config, &extra_path_dirs);
 
     info!(
@@ -712,27 +717,49 @@ pub(super) fn spawn_subprocess(
     ))
 }
 
-/// An in-process adapter's version lease, released only once the adapter has exited:
-/// dropping it kills the child and lets the lease go after the child is reaped.
-pub(super) struct AdapterLease {
+/// Signals the agent's process group. Nothing once the agent is reaped, as its pid can be reused.
+fn signal_group(agent: &tokio::process::Child) {
+    if let Some(pid) = agent.id() {
+        crate::process::worker::kill_process_group(pid);
+    }
+}
+
+/// Kills an in-process agent with everything in its group, and reaps it. Do not reap the agent
+/// before: one that has exited can have a helper left, and keeps its own status here.
+pub(super) async fn kill_agent(
+    agent: &mut tokio::process::Child,
+) -> Option<std::process::ExitStatus> {
+    signal_group(agent);
+    let _ = agent.kill().await;
+    agent.try_wait().ok().flatten()
+}
+
+/// Owns an in-process agent: dropping it, as a cancelled start does, kills the agent's group.
+/// The adapter's version lease goes only once the agent is reaped.
+pub(super) struct InProcAgent {
     lease: Option<std::fs::File>,
     child: std::sync::Arc<tokio::sync::Mutex<tokio::process::Child>>,
 }
 
-impl AdapterLease {
+impl InProcAgent {
     pub(super) fn hold(
         lease: Option<std::fs::File>,
         child: &std::sync::Arc<tokio::sync::Mutex<tokio::process::Child>>,
-    ) -> Option<Self> {
-        Some(Self {
-            lease: Some(lease?),
+    ) -> Self {
+        Self {
+            lease,
             child: child.clone(),
-        })
+        }
     }
 }
 
-impl Drop for AdapterLease {
+impl Drop for InProcAgent {
     fn drop(&mut self) {
+        // Here and not in a task, which a runtime that is shutting down never runs. Whoever
+        // holds the lock is killing the agent already.
+        if let Ok(child) = self.child.try_lock() {
+            signal_group(&child);
+        }
         let Some(lease) = self.lease.take() else {
             return;
         };
@@ -740,7 +767,7 @@ impl Drop for AdapterLease {
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn(async move {
-                    let _ = child.lock().await.kill().await;
+                    kill_agent(&mut *child.lock().await).await;
                     drop(lease);
                 });
             }
@@ -1117,6 +1144,19 @@ mod tests {
         replies: &[(&str, &str)],
         stored: Option<&str>,
     ) -> AcpClient {
+        let config = scripted_config(dir, load_session, replies, stored);
+        AcpClient::spawn(config, AcpSessionId("scripted".into()))
+            .await
+            .expect("spawn fake agent")
+    }
+
+    #[cfg(unix)]
+    fn scripted_config(
+        dir: &std::path::Path,
+        load_session: bool,
+        replies: &[(&str, &str)],
+        stored: Option<&str>,
+    ) -> SpawnConfig {
         let mut cases = format!(
             "    *'\"method\":\"initialize\"'*)\n      printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"loadSession\":{load_session}}}}}}}\\n' \"$id\" ;;\n"
         );
@@ -1134,9 +1174,107 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
         let mut config = reset_fake_spawn_config(&path, &cwd);
         config.stored_acp_session_id = stored.map(Into::into);
-        AcpClient::spawn(config, AcpSessionId("scripted".into()))
-            .await
-            .expect("spawn fake agent")
+        config
+    }
+
+    /// A reload keeps the conversation even where a new one would succeed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_required_load_that_fails_never_starts_a_new_conversation() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        for (load_session, require_load, starts) in [
+            (true, false, true),
+            (true, true, false),
+            (false, true, false),
+        ] {
+            let mut config = scripted_config(
+                dir.path(),
+                load_session,
+                &[
+                    (
+                        "session/load",
+                        r#""error":{"code":-32603,"message":"gone"}"#,
+                    ),
+                    ("session/new", r#""result":{"sessionId":"sid-1"}"#),
+                ],
+                Some("sid-stored"),
+            );
+            config.require_load = require_load;
+            let mut client = AcpClient::spawn(config, AcpSessionId("required".into()))
+                .await
+                .expect("spawn fake agent");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let assigned = loop {
+                match tokio::time::timeout_at(deadline, client.next_event())
+                    .await
+                    .expect("timed out waiting for the session")
+                {
+                    Some(Event::AcpSessionAssigned { acp_session_id }) => {
+                        break Some(acp_session_id)
+                    }
+                    Some(Event::AgentStartupError { .. }) | None => break None,
+                    Some(_) => {}
+                }
+            };
+            assert_eq!(
+                assigned,
+                starts.then(|| "sid-1".to_string()),
+                "load_session={load_session} require_load={require_load}"
+            );
+            let _ = client.shutdown().await;
+        }
+    }
+
+    /// An agent that ignores its closed input goes with the start that launched it, and so does
+    /// its helper: when the start is dropped, as a probe's time limit does, when it fails, and
+    /// when the agent exits by itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unfinished_start_leaves_no_agent_behind() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let refuse = r#"read -r line; id=$(printf '%s' "$line" | sed -En 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"no"}}\n' "$id""#;
+        for (case, reply) in [("dropped", ""), ("refused", refuse), ("exited", "exit 1")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (script, pids) = (dir.path().join("agent.sh"), dir.path().join("pids"));
+            let body = format!(
+                "sleep 600 >/dev/null 2>&1 &\necho \"$$ $!\" > '{}'\n{reply}\nwait\n",
+                pids.display()
+            );
+            std::fs::write(&script, body).unwrap();
+            let config = reset_fake_spawn_config(&script, dir.path());
+            let mut start = Box::pin(AcpClient::spawn(config, AcpSessionId(case.into())));
+            let running = async {
+                while !std::fs::read_to_string(&pids).is_ok_and(|pids| pids.ends_with('\n')) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                result = &mut start => assert!(result.is_err() && !reply.is_empty(), "{case}"),
+                () = running, if reply.is_empty() => {}
+            }
+            drop(start);
+
+            let pids = std::fs::read_to_string(&pids).unwrap();
+            let pids: Vec<u32> = pids
+                .split_whitespace()
+                .map(|p| p.parse().unwrap())
+                .collect();
+            let executing = |pid: &u32| crate::process::process_executing(*pid).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while pids.iter().any(executing) && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let left: Vec<u32> = pids.iter().copied().filter(executing).collect();
+            for pid in &left {
+                crate::process::worker::kill_process_group(*pid);
+            }
+            assert!(
+                left.is_empty(),
+                "{case}: {left:?} of {pids:?} stayed behind"
+            );
+        }
     }
 
     /// A plugin adapter that serves ACP only under its declared arguments, as `grok agent

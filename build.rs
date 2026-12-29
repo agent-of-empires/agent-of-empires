@@ -3,21 +3,10 @@ include!("build_linker.rs");
 
 fn main() {
     check_stale_build_cache();
-    warn_on_deprecated_serve_feature();
     use_bundled_lld_on_arm64_linux();
 
     #[cfg(feature = "web")]
     build_frontend();
-}
-
-/// Cargo sets `CARGO_FEATURE_SERVE` only when the `serve` alias itself was selected.
-fn warn_on_deprecated_serve_feature() {
-    if std::env::var_os("CARGO_FEATURE_SERVE").is_some() {
-        println!(
-            "cargo:warning=the `serve` feature is deprecated and will be removed after the next \
-             release; use `--features web` instead"
-        );
-    }
 }
 
 /// A changed Cargo.lock can leave incompatible artifacts in target/; warn clearly.

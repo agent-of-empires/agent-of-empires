@@ -5130,7 +5130,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
 }
 
 /// Installs a plugin that takes over `claude` and declares no store of its own.
-fn claude_takeover() -> crate::plugin::TestRegistryGuard {
+pub(super) fn claude_takeover() -> crate::plugin::TestRegistryGuard {
     let manifest = "id = \"aoe.takeover\"\nname = \"Takeover\"\nversion = \"1.0.0\"\n\
          api_version = 68\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude\"\n\
          [agent_integrations.launch]\n";
@@ -5229,6 +5229,8 @@ fn created_fork_is(row: &Instance, want: ForkOutcome, parent: &str) -> bool {
 #[serial_test::serial]
 async fn a_structured_fork_follows_the_sources_sandbox() {
     use ForkOutcome::{Boxed, Host, Refused};
+    const OPAQUE: &str = "conversation:42/a ";
+    const BLANK: &str = " \t ";
     let home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
@@ -5258,6 +5260,8 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
         was_codex,
         source,
         fork_source("host", &host, false),
+        fork_source("opaque", OPAQUE, false),
+        fork_source("blank", BLANK, false),
         fork_source("shared-boxed", &shared, true),
         fork_source("shared-host", &shared, false),
         not_moved,
@@ -5348,6 +5352,11 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
         ),
         (from(&host), none(), false, false, Host),
         (row("host"), none(), false, false, Host),
+        // ACP ids are opaque on both routes.
+        (from(OPAQUE), none(), false, false, Host),
+        (row("opaque"), none(), false, false, Host),
+        (from(BLANK), none(), false, false, Host),
+        (row("blank"), none(), false, false, Host),
         (from(&shared), none(), false, false, Host),
         (
             from(&host),
@@ -5398,6 +5407,8 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
                 let parent = match source.as_str() {
                     "b-boxed" => &boxed,
                     "host" => &host,
+                    "opaque" => OPAQUE,
+                    "blank" => BLANK,
                     id => id,
                 };
                 status == StatusCode::CREATED && created_fork_is(fork, want, parent)
@@ -5415,6 +5426,22 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+
+    // An omitted view reads a blank `fork_from` as none, though a row records that id.
+    crate::session::config::update_config(|c| c.acp.structured_view_agents = vec!["claude".into()])
+        .unwrap();
+    let request = serde_json::json!({
+        "path": project.path(), "tool": "claude", "sandbox": false, "fork_from": BLANK,
+    });
+    let (status, _, body) = post_create_raw(&state, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let rows = storage.load().unwrap();
+    let made = rows
+        .iter()
+        .find(|row| body["id"] == row.id.as_str())
+        .unwrap();
+    assert_eq!(made.view, crate::session::View::Structured);
+    assert_eq!(made.fork_pending, None);
 }
 
 #[tokio::test]
@@ -6170,15 +6197,18 @@ async fn a_defaulted_view_opens_terminal_without_an_adapter() {
 
 #[test]
 fn create_sources_are_mutually_exclusive() {
-    for (import, raw_fork, row_fork, conflicts) in [
-        (Some("import"), Some("parent"), None, true),
-        (Some("import"), None, Some("row"), true),
-        (None, Some("parent"), Some("row"), true),
-        (None, None, Some("row"), false),
-        (Some("import"), Some(" "), Some(" "), false),
+    for (view, import, raw_fork, row_fork, conflicts) in [
+        ("structured", Some("import"), Some("parent"), None, true),
+        ("structured", Some("import"), None, Some("row"), true),
+        ("structured", None, Some("parent"), Some("row"), true),
+        ("structured", None, None, Some("row"), false),
+        ("structured", None, Some(" "), Some("row"), true),
+        ("structured", Some(" "), None, Some("row"), true),
+        ("structured", Some("import"), Some(""), Some(" "), false),
+        ("terminal", Some("import"), Some(" "), None, false),
     ] {
         let body = create_body_from_json(serde_json::json!({
-            "path": "/tmp/p", "tool": "claude", "import_acp_session_id": import,
+            "path": "/tmp/p", "tool": "claude", "view": view, "import_acp_session_id": import,
             "fork_from": raw_fork, "fork_session_id": row_fork,
         }));
         assert_eq!(create_body_has_conflicting_sources(&body), conflicts);
@@ -12613,6 +12643,7 @@ done
     )
     .unwrap();
 
+    crate::server::test_support::seed_instances_on_disk_for_test("test", Vec::new());
     let state = crate::server::test_support::build_test_app_state(Vec::new());
     let other = other.to_string_lossy().into_owned();
     for (extra, message) in [
@@ -12646,6 +12677,11 @@ done
             serde_json::json!({ "tool": "pi", "import_acp_session_id": "unlisted" }),
             "Unknown session",
         ),
+        // An explicit Structured create keeps the id exact.
+        (
+            serde_json::json!({ "view": "structured", "import_acp_session_id": " listed " }),
+            "Unknown session",
+        ),
     ] {
         let mut body = serde_json::json!({
             "path": project.to_string_lossy(),
@@ -12670,6 +12706,15 @@ done
             "{extra}: {json}"
         );
     }
+
+    // With the view omitted a padded id is trimmed and imports.
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let body = serde_json::json!({
+        "path": project.to_string_lossy(), "tool": "claude", "import_acp_session_id": " listed ",
+    });
+    let (status, json) = post_create(&state, body).await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{json}");
 }
 
 #[tokio::test]
@@ -14421,6 +14466,91 @@ async fn restart_admission_decides_on_the_incoming_tool() -> anyhow::Result<()> 
             crate::session::forget_before_start_resolution(&row.id);
         }
     }
+    Ok(())
+}
+
+/// A restart the user asked for may start a new conversation where an MCP reload may not.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_structured_restart_lifts_the_mcp_reload_hold() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    let project = tempfile::tempdir()?;
+    let mut row = Instance::new("reload-hold", project.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.tool = "claude".into();
+    row.agent_name = Some("claude".into());
+    row.view = crate::session::View::Structured;
+    row.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+    let state = crate::server::test_support::build_test_app_state_with_launcher(
+        vec![row.clone()],
+        launcher,
+    );
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    crate::acp::mcp_stamp::McpStamp::hold_reload(&row.id, true)?;
+
+    let response = restart_session(
+        State(state),
+        Path(row.id.clone()),
+        HeaderMap::new(),
+        Ok(None),
+    )
+    .await
+    .into_response();
+    let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        !crate::acp::mcp_stamp::McpStamp::reload_held(&row.id),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn starting_a_running_session_keeps_the_mcp_reload_hold() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    let project = tempfile::tempdir()?;
+    let mut row = Instance::new("reload-hold", project.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.tool = "claude".into();
+    row.agent_name = Some("claude".into());
+    row.view = crate::session::View::Structured;
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    state.acp_supervisor.test_insert_worker(&row.id).await;
+    crate::acp::mcp_stamp::McpStamp::hold_reload(&row.id, true)?;
+
+    let response = start_session(
+        State(state.clone()),
+        Path(row.id.clone()),
+        HeaderMap::new(),
+        None,
+        Ok(None),
+    )
+    .await
+    .into_response();
+
+    assert!(response.status().is_success(), "{}", response.status());
+    assert_eq!(
+        state.acp_supervisor.take_respawn_requests(),
+        [row.id.clone()]
+    );
+    assert!(crate::acp::mcp_stamp::McpStamp::reload_held(&row.id));
     Ok(())
 }
 

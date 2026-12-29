@@ -248,17 +248,19 @@ fn tmux_client_cwd() -> Option<PathBuf> {
 /// `Command::new("tmux")` would fall back to the default socket and split state
 /// across two servers.
 pub fn tmux_command() -> Command {
+    match tmux_socket() {
+        Some(TmuxSocket::Path(path)) => tmux_client_command(Some(("-S", path.as_os_str()))),
+        Some(TmuxSocket::Name(name)) => tmux_client_command(Some(("-L", name.as_ref()))),
+        None => tmux_client_command(None),
+    }
+}
+
+fn tmux_client_command(socket: Option<(&str, &std::ffi::OsStr)>) -> Command {
     #[cfg(any(test, debug_assertions))]
     fork_probe::record();
     let mut cmd = Command::new("tmux");
-    match tmux_socket() {
-        Some(TmuxSocket::Path(path)) => {
-            cmd.arg("-S").arg(path);
-        }
-        Some(TmuxSocket::Name(name)) => {
-            cmd.arg("-L").arg(name);
-        }
-        None => {}
+    if let Some((flag, value)) = socket {
+        cmd.arg(flag).arg(value);
     }
     if let Some(cwd) = tmux_client_cwd() {
         cmd.current_dir(cwd);
@@ -2051,7 +2053,11 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
         let Some((pane_start_command, pane_pid)) = rest.rsplit_once(FIELD_SEP) else {
             continue;
         };
-        let pane_pid = pane_pid.trim().parse().ok();
+        let pane_pid = pane_pid
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&pid| pid > 0 && i32::try_from(pid).is_ok());
         if !session_name.starts_with(SESSION_PREFIX) {
             continue;
         }
@@ -6562,6 +6568,34 @@ exit 1
         let map = parse_pane_metadata(&output);
         let meta = map.get(&format!("{P}proj_abc12345")).unwrap();
         assert!(meta.pane_current_command.is_none());
+    }
+
+    #[test]
+    fn test_parse_pane_metadata_drops_zero_and_out_of_range_pane_pid() {
+        let valid_max = i32::MAX as u32;
+        let overflow = valid_max + 1;
+        let output = format!(
+            "{P}empty_abc12345|$42|%42||0|0|0|190|52|claude|claude|0\n\
+             {P}overflow_def67890|$43|%43||0|0|0|190|52|claude|claude|{overflow}\n\
+             {P}max_ghi11111|$44|%44||0|0|0|190|52|claude|claude|{valid_max}\n"
+        );
+        let map = parse_pane_metadata(&output);
+
+        let empty = map.get(&format!("{P}empty_abc12345")).unwrap();
+        assert_eq!(empty.pane_pid, None);
+        assert_eq!(empty.session_id, "$42");
+        assert_eq!(empty.pane_id, "%42");
+        assert_eq!(empty.pane_current_command.as_deref(), Some("claude"));
+        assert_eq!(empty.window_size, Some((190, 52)));
+
+        assert_eq!(
+            map.get(&format!("{P}overflow_def67890")).unwrap().pane_pid,
+            None
+        );
+        assert_eq!(
+            map.get(&format!("{P}max_ghi11111")).unwrap().pane_pid,
+            Some(valid_max)
+        );
     }
 
     #[test]

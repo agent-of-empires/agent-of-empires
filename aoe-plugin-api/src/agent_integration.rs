@@ -154,6 +154,10 @@ pub struct AcpDeclaration {
     /// Requires API 42: the adapter command's arguments, passed verbatim with no shell.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adapter_args: Vec<String>,
+    /// Requires API 75: whether the adapter supports `session/fork`. Absent keeps the
+    /// answer of the bundled agent this entry takes over, else no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_fork: Option<bool>,
     #[serde(default, skip_serializing_if = "AcpEnv::is_empty")]
     pub env: AcpEnv,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -809,6 +813,10 @@ pub struct AgentLaunchDeclaration {
     /// means a bundled or the host's generic table, not "accept anything".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_argv: Option<ManagedArgvDeclaration>,
+    /// Requires API 75: how the agent forks a conversation. Absent means a
+    /// bundled agent's own fork, else no fork.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<AgentForkDeclaration>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub container_env: BTreeMap<String, String>,
     /// Environment this provider's launch adds on the host and in a container.
@@ -906,6 +914,18 @@ pub enum AgentResumeDeclaration {
         command: String,
     },
 }
+
+/// How an agent forks a conversation into a new session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentForkDeclaration {
+    /// Launch arguments: flags, one `{parent}` and at most one `{child}`, each
+    /// as a flag's value. The host mints `{child}` under `capture.preassign`;
+    /// without `{child}` the agent mints the child id.
+    pub args: String,
+}
+
+pub const AGENT_FORK_ARGS_MAX: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

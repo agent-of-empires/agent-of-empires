@@ -288,6 +288,21 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(settings).toBeInViewport({ ratio: 1 });
   });
 
+  test("a long session list leaves a sidebar page's row in view", async ({ page }) => {
+    await mockApis(page, [{ ...PAGE, placement: "sidebar" }]);
+    await mockSessionsList(page, () =>
+      Array.from({ length: 40 }, (_, i) => ({ id: `s${i}`, title: `Session ${i}`, project_path: "/tmp/kit" })),
+    );
+    await page.goto("/");
+    const row = page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button", { name: "Board" });
+    const last = page.getByRole("link", { name: /Session 39/ });
+    await expect(row).toBeInViewport({ ratio: 1 });
+    await expect(last).not.toBeInViewport();
+    await last.scrollIntoViewIfNeeded();
+    await expect(last).toBeInViewport({ ratio: 1 });
+    await expect(row).toBeInViewport({ ratio: 1 });
+  });
+
   test("a sidebar page is a sidebar row on a wide screen and a drawer row on a phone; a header page stays in the header", async ({
     page,
   }) => {
@@ -307,7 +322,7 @@ test.describe("Plugin pages (#4460)", () => {
     );
     await page.goto("/session/sess-a");
     const banner = page.getByRole("banner");
-    const sidebarRow = page.getByRole("navigation", { name: "Sidebar actions" }).getByRole("button", { name: "Stats" });
+    const sidebarRow = page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button", { name: "Stats" });
     await expect(sidebarRow).toBeVisible();
     await expect(banner.getByRole("button", { name: "Board", exact: true })).toBeVisible();
     await expect(banner.getByRole("button", { name: "Stats", exact: true })).toHaveCount(0);
@@ -397,7 +412,7 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(anyDesk).toHaveCount(0);
 
     pages = [{ ...desk, hidden: false }, other];
-    const row = page.getByRole("navigation", { name: "Sidebar actions" }).getByRole("button", { name: "Desk" });
+    const row = page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button", { name: "Desk" });
     await expect(row).toBeVisible();
     await expect(row).toHaveAttribute("aria-current", "page");
 
@@ -406,7 +421,7 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
     // An open sidebar becomes the phone's pushed drawer, whose scrim covers its menu button.
     await page.getByRole("banner").getByRole("button", { name: "Toggle sidebar" }).click();
-    await expect(page.getByRole("navigation", { name: "Sidebar actions" })).toBeHidden();
+    await expect(page.getByRole("navigation", { name: "Plugin pages" })).toBeHidden();
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByTestId("topbar-menu").click();
     await expect(page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button")).toHaveText(["Stats"]);

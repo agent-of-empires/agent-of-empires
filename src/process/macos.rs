@@ -1606,42 +1606,44 @@ pub(super) fn throttle_child(cmd: &mut Command) {
 }
 
 pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
+    if super::positive_pid(pid).is_none() {
+        return Vec::new();
+    }
     let children_map = build_children_map();
     let mut pids = vec![pid];
     super::collect_descendants_from_map(pid, &children_map, &mut pids);
     pids
 }
 
-fn try_children_map(
-    timeout: std::time::Duration,
-    deadline: Option<std::time::Instant>,
-) -> Option<(HashMap<u32, Vec<u32>>, bool)> {
-    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
-
-    let Ok(Some(output)) = crate::process::run_with_timeout(
-        Command::new("ps").args(["-o", "pid=,ppid=", "-A"]),
-        timeout,
-    ) else {
+/// Parent to children from the kernel process list (#7826), so starting `ps` cannot stall
+/// the pre-signal capture past its deadline (#7821). `None` when the table is unavailable
+/// or `deadline` has already passed; the flag is false when the read ends past `deadline`.
+fn try_children_map(deadline: std::time::Instant) -> Option<(HashMap<u32, Vec<u32>>, bool)> {
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    let Ok(processes) = list_processes() else {
         return None;
     };
+    let complete = std::time::Instant::now() < deadline;
+    Some((children_map_from(processes), complete))
+}
 
-    if !output.status.success() {
-        return None;
-    }
-
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-            return Some((children_map, false));
+fn children_map_from(processes: impl IntoIterator<Item = ListedProcess>) -> HashMap<u32, Vec<u32>> {
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    for process in processes {
+        // Some XNU versions list the kernel task as its own child. Keep real
+        // children of PID 0, but never map PID 0 to itself: the tree walk has
+        // no visited set and would loop.
+        if process.pid == 0 {
+            continue;
         }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 {
-            if let (Ok(child_pid), Ok(ppid)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
-                children_map.entry(ppid).or_default().push(child_pid);
-            }
-        }
+        children_map
+            .entry(process.parent)
+            .or_default()
+            .push(process.pid);
     }
-
-    Some((children_map, true))
+    children_map
 }
 
 /// Capture holds audit tokens, not descriptors.
@@ -1650,7 +1652,7 @@ pub(super) fn descriptor_budget() -> usize {
 }
 
 pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
-    try_children_map(std::time::Duration::from_secs(5), None)
+    try_children_map(std::time::Instant::now() + std::time::Duration::from_secs(5))
         .map(|(map, _)| map)
         .unwrap_or_default()
 }
@@ -1660,14 +1662,11 @@ pub(super) fn collect_descendant_pids(
     pid: u32,
     deadline: std::time::Instant,
 ) -> Option<(Vec<u32>, bool)> {
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    let (children_map, parsed) = try_children_map(
-        remaining.min(std::time::Duration::from_secs(5)),
-        Some(deadline),
-    )?;
+    super::positive_pid(pid)?;
+    let (children_map, complete) = try_children_map(deadline)?;
     let mut pids = vec![pid];
     let walked = super::collect_descendants_until(pid, &children_map, Some(deadline), &mut pids);
-    Some((pids, parsed && walked))
+    Some((pids, complete && walked))
 }
 
 /// One `ps -A -ww -E -o command=` fork deciding, for each candidate `i`,
@@ -1758,6 +1757,8 @@ struct ListedProcess {
     zombie: bool,
     /// Set when the exit begins, before its threads stop, its files close and it is a zombie.
     exiting: bool,
+    /// Start time in seconds since the Unix epoch.
+    started: i64,
 }
 
 impl ListedProcess {
@@ -1812,6 +1813,7 @@ fn list_processes() -> anyhow::Result<Vec<ListedProcess>> {
 fn parse_process_list(bytes: &[u8]) -> anyhow::Result<Vec<ListedProcess>> {
     // `struct kinfo_proc` from <sys/sysctl.h>, which libc does not declare.
     const RECORD: usize = 648;
+    const STARTED: usize = 0;
     const FLAGS: usize = 32;
     const STATE: usize = 36;
     const PID: usize = 40;
@@ -1835,6 +1837,11 @@ fn parse_process_list(bytes: &[u8]) -> anyhow::Result<Vec<ListedProcess>> {
                 group: id(GROUP)?,
                 zombie: u32::from(record[STATE]) == libc::SZOMB,
                 exiting: u32::from_ne_bytes(word(FLAGS)) & P_WEXIT != 0,
+                started: i64::from_ne_bytes(
+                    record[STARTED..STARTED + 8]
+                        .try_into()
+                        .expect("eight bytes"),
+                ),
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -2482,44 +2489,27 @@ pub(super) fn prime_processes(
     socket: &std::path::Path,
     known: &[super::PrimeProcessIdentity],
 ) -> anyhow::Result<Vec<super::PrimeProcessIdentity>> {
-    let mut command = Command::new("ps");
-    command
-        .args(["-A", "-o", "pid=,ppid=,stat=,lstart="])
-        .env("LC_ALL", "C")
-        .env("LC_TIME", "C")
-        .env("LANG", "C")
-        .env("TZ", "UTC");
-    let output = crate::session::capture::run_with_timeout_limit(
-        command,
-        std::time::Duration::from_secs(2),
-        "Prime process census",
-        1024 * 1024,
-    )?;
     let mut samples = Vec::new();
     let mut bytes = Vec::new();
     let mut legacy_observed = Vec::new();
     let mut known_zombies = Vec::new();
-    for line in std::str::from_utf8(&output)?.lines() {
-        let mut rest = line;
-        let mut take = || -> anyhow::Result<&str> {
-            let (value, tail) = rest
-                .trim_start()
-                .split_once(char::is_whitespace)
-                .context("incomplete process census row")?;
-            rest = tail;
-            Ok(value)
-        };
-        let pid = take()?.parse::<u32>()?;
-        let parent = take()?.parse::<u32>()?;
-        let zombie = take()?.starts_with('Z');
+    // Not `ps`: it can stall past any deadline on a busy Mac (#8039).
+    for process in list_processes().context("Prime process census")? {
+        let ListedProcess {
+            pid,
+            parent,
+            zombie,
+            started,
+            ..
+        } = process;
         if zombie && known.iter().any(|identity| identity.pid == pid) {
             known_zombies.push(pid);
         }
-        if zombie || pid == std::process::id() {
+        // `ps` leaves out the kernel's own pid 0.
+        if zombie || pid == 0 || pid == std::process::id() {
             continue;
         }
-        let start = rest.trim();
-        anyhow::ensure!(!start.is_empty(), "missing process start identity");
+        let start = ps_lstart(started)?;
         let marked = match prime_launch_marker(pid, marker, socket, &mut bytes) {
             Ok(marked) => marked,
             Err(error) if known.iter().any(|identity| identity.pid == pid) => return Err(error),
@@ -2595,6 +2585,12 @@ pub(super) fn prime_processes(
         );
     }
     Ok(owned)
+}
+
+/// The start time as `LC_ALL=C TZ=UTC ps -o lstart=` prints it, without the trailing padding.
+fn ps_lstart(seconds: i64) -> anyhow::Result<String> {
+    let started = jiff::Timestamp::from_second(seconds).context("invalid process start time")?;
+    Ok(started.strftime("%a %b %e %T %Y").to_string())
 }
 
 fn prime_launch_marker(
@@ -3125,6 +3121,78 @@ mod tests {
         finished.wait().unwrap();
     }
 
+    /// Pre-signal capture must not depend on `ps` starting (#7978): with `ps` unavailable on
+    /// `PATH`, it still reads the kernel process list and finds the child. Runs in a child
+    /// process so the empty `PATH` cannot race other tests that spawn by name.
+    #[test]
+    fn descendant_capture_reads_the_kernel_process_list_without_ps() {
+        const CHILD: &str = "_AOE_DESCENDANT_CAPTURE_WITHOUT_PS";
+        if std::env::var_os(CHILD).is_none() {
+            let no_bin = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!(
+                        "{module}::descendant_capture_reads_the_kernel_process_list_without_ps"
+                    ),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("PATH", no_bin.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        struct Group(std::process::Child);
+        impl Drop for Group {
+            fn drop(&mut self) {
+                // SAFETY: the unreaped leader still owns its group id.
+                unsafe { libc::killpg(self.0.id() as i32, libc::SIGKILL) };
+                let _ = self.0.wait();
+            }
+        }
+        assert!(
+            Command::new("ps").output().is_err(),
+            "test PATH must not resolve ps"
+        );
+        let mut shell = Group(
+            Command::new("/bin/sh")
+                .args(["-c", "/bin/sleep 300 & echo $!; wait"])
+                .process_group(0)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let root = shell.0.id();
+        let stdout = shell.0.stdout.take().unwrap();
+        let (pid_tx, pid_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let line = std::io::BufReader::new(stdout).lines().next();
+            let _ = pid_tx.send(line);
+        });
+        let child = pid_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("shell did not publish its child PID in time")
+            .unwrap()
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (pids, complete) = collect_descendant_pids(root, deadline).unwrap();
+        assert!(complete);
+        assert!(pids.contains(&child), "child {child} missing from {pids:?}");
+    }
+
     /// For some milliseconds after a kill, a process is listed as running although its identity
     /// can no longer be read. A stop that took it for a stranger in the group gave up.
     #[test]
@@ -3154,6 +3222,45 @@ mod tests {
             assert_eq!(member.executes_in(GROUP), executes, "{state} {flags:#x}");
             assert_eq!(member.survives_in(GROUP), survives, "{state} {flags:#x}");
         }
+    }
+
+    #[test]
+    fn zero_pid_is_not_mapped_and_zero_root_is_rejected() {
+        let process = |pid, parent| ListedProcess {
+            pid,
+            parent,
+            group: 0,
+            zombie: false,
+            exiting: false,
+            started: 0,
+        };
+        let map = children_map_from([process(0, 0), process(1, 0), process(2, 1)]);
+        assert_eq!(map.get(&0), Some(&vec![1]));
+        assert_eq!(map.get(&1), Some(&vec![2]));
+        assert!(!map.values().flatten().any(|&pid| pid == 0));
+        assert!(collect_pid_tree(0).is_empty());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        assert!(collect_descendant_pids(0, deadline).is_none());
+    }
+
+    #[test]
+    fn a_kernel_start_time_reads_as_ps_prints_it() {
+        // The first days of a month are space padded.
+        assert_eq!(ps_lstart(0).unwrap(), "Thu Jan  1 00:00:00 1970");
+        let pid = std::process::id();
+        let listed = list_processes().unwrap();
+        let own = listed.iter().find(|process| process.pid == pid).unwrap();
+        let output = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "lstart="])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            ps_lstart(own.started).unwrap(),
+            String::from_utf8(output.stdout).unwrap().trim()
+        );
     }
 
     #[test]
