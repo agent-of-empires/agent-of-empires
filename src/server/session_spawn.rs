@@ -1433,7 +1433,7 @@ async fn release_refused_created_sandbox(
     attempt: Option<Arc<crate::acp::establishment::EstablishmentAttempt>>,
     generation: Option<u64>,
 ) -> anyhow::Result<()> {
-    use crate::session::LifecycleReservationError;
+    use crate::session::{LifecycleReservationError, Status};
 
     let attempt = attempt.ok_or(crate::acp::establishment::EstablishmentRefusal::Unconfirmed)?;
     tokio::task::spawn_blocking(move || {
