@@ -30,14 +30,14 @@ visible = true
 line_regex = ['(?i)^[\s\x{2502}]*(?:[\x{276F}\x{203A}>]\s*)?\d\.\s+(?:yes, and approve\b.*\bfor the rest of the running session|no, and tell copilot what to do differently)']
 
 # A question's footer. A narrow pane wraps it, which can split `enter accept` or
-# push it above the last three lines.
+# push it above the last three lines. The `·` keeps a draft from matching.
 [[rules]]
 id = "question_footer"
 state = "waiting"
 priority = 950
 region = "bottom_non_empty_lines(3)"
 visible = true
-regex = ['(?i)\b(?:enter\s+accept|ctrl\+d\s+decline)\b']
+regex = ['(?i)\b(?:enter\s+accept|ctrl\+d\s+decline)\s+\x{B7}']
 
 # The parked footer (`/ commands · ? help · tab next tab`). Only the last three
 # lines, because the same text can be in the transcript during a turn.
@@ -82,9 +82,18 @@ contains_any = [
   "working",
   "esc to interrupt",
   "ctrl+c to interrupt",
-  "ctrl+c interrupt",
   "esc cancel",
 ]
+
+# A longer tool run (`◉ Running bash · 19s · 22.3 KiB ctrl+c interrupt`). The symbol
+# in front keeps a draft from matching. An open sidebar puts its border before it.
+[[rules]]
+id = "footer_tool_run"
+state = "running"
+priority = 920
+region = "bottom_non_empty_lines(3)"
+visible = true
+line_regex = ['(?i)(?:^|\x{2502})\s*[^\w\s\x{2502}\x{276F}]\s.*ctrl\+c interrupt']
 
 # The empty input box, for a pane too narrow to show the ready footer. It stays up
 # during a turn, so it ranks below the running rules.
