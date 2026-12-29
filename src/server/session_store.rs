@@ -206,18 +206,6 @@ impl NativeSessionStore {
         }
     }
 
-    pub(crate) fn try_load_for_attach(&self) -> Result<Option<Vec<Instance>>> {
-        self.check_source()?;
-        self.storage
-            .try_load_complete_with_groups()
-            .map(|bundle| bundle.map(|(rows, _)| rows))
-            .map_err(|error| {
-                let publication = self.state.publication.blocking_write();
-                mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
-                error.context(NativeStoreUnavailable)
-            })
-    }
-
     pub(crate) fn set_status_id(&mut self, id: String) {
         self.status_id = Some(id);
     }

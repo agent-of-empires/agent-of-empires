@@ -324,11 +324,18 @@ pub async fn terminal_attach_target(
         return attach_target_busy();
     };
     let selected = {
-        let _publication = state.publication.read().await;
-        if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
+        let Ok(_publication) = state.publication.try_read() else {
+            return attach_target_busy();
+        };
+        let Ok(health) = state.canonical_health.try_read() else {
+            return attach_target_busy();
+        };
+        if *health != crate::daemon::RuntimeHealth::Healthy {
             return attach_target_unavailable();
         }
-        let metadata = state.canonical_metadata.read().await;
+        let Ok(metadata) = state.canonical_metadata.try_read() else {
+            return attach_target_busy();
+        };
         let profile = if query.profile.is_empty() {
             &metadata.default_profile
         } else {
@@ -340,7 +347,9 @@ pub async fn terminal_attach_target(
                 "That profile does not exist on the Daemon.",
             );
         }
-        let rows = state.instances.read().await;
+        let Ok(rows) = state.instances.try_read() else {
+            return attach_target_busy();
+        };
         let scoped = rows
             .iter()
             .enumerate()
@@ -453,24 +462,17 @@ fn observe_terminal_attach_target(
     state: Arc<AppState>,
     selected: Instance,
 ) -> anyhow::Result<crate::daemon::TerminalAttachTarget> {
-    use crate::session::SessionStore;
-
-    let store = crate::server::session_store::NativeSessionStore::open(
-        state.clone(),
-        &selected.source_profile,
-        None,
-    )?;
+    let storage =
+        crate::session::Storage::open(&selected.source_profile, state.file_watch.clone())?;
     let _title =
         crate::session::try_acquire_session_title_lock(&selected.id)?.ok_or(AttachTargetBusy)?;
-    let _lifecycle = store
-        .storage()
+    let _lifecycle = storage
         .try_acquire_instance_lifecycle_lock(&selected.id)?
         .ok_or(AttachTargetBusy)?;
-    let mut matches = store
-        .try_load_for_attach()?
-        .ok_or(AttachTargetBusy)?
-        .into_iter()
-        .filter(|row| row.id == selected.id);
+    let (rows, _) = storage
+        .try_load_complete_with_groups()?
+        .ok_or(AttachTargetBusy)?;
+    let mut matches = rows.into_iter().filter(|row| row.id == selected.id);
     let mut row = matches.next().ok_or(crate::session::SessionGone)?;
     anyhow::ensure!(
         matches.next().is_none()
@@ -489,16 +491,25 @@ fn observe_terminal_attach_target(
         crate::session::PaneNotRunning
     );
 
-    anyhow::ensure!(
-        !state
-            .instances
-            .blocking_read()
-            .iter()
-            .filter(|other| other.id == row.id)
-            .nth(1)
-            .is_some(),
-        crate::tmux::InputTargetChanged
-    );
+    {
+        let _publication = state.publication.try_read().map_err(|_| AttachTargetBusy)?;
+        let health = state
+            .canonical_health
+            .try_read()
+            .map_err(|_| AttachTargetBusy)?;
+        anyhow::ensure!(
+            *health == crate::daemon::RuntimeHealth::Healthy,
+            crate::session::NativeStoreUnavailable
+        );
+        let rows = state.instances.try_read().map_err(|_| AttachTargetBusy)?;
+        anyhow::ensure!(
+            rows.iter()
+                .filter(|other| other.id == row.id)
+                .nth(1)
+                .is_none(),
+            crate::tmux::InputTargetChanged
+        );
+    }
 
     let (pane, foreground_command) = agent_pane_in(&row, None, false, |name, pane, _| {
         let receipt = crate::tmux::Session::from_name(name).observe_input_pane(&pane.pane_id)?;
@@ -533,7 +544,7 @@ fn observe_terminal_attach_target(
         foreground_command,
     };
     crate::tmux::Session::verify_native_attach_target(&target)?;
-    store.storage().verify_bound_profile()?;
+    storage.verify_bound_profile()?;
     Ok(target)
 }
 
@@ -1172,6 +1183,43 @@ mod tests {
     use crate::tmux::test_helpers::{
         only_pane_id, wait_for_pane_command, wait_for_pane_shell, TmuxTestSession,
     };
+
+    #[tokio::test]
+    #[serial_test::serial(hook_base)]
+    async fn terminal_attach_refuses_while_publication_is_excluded() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let row = Instance::new("Attach while publishing", "/tmp");
+        let identifier = row.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            crate::daemon::RUNTIME_EPOCH_HEADER,
+            state.runtime.epoch().parse().unwrap(),
+        );
+        let publication = state.publication.write().await;
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            terminal_attach_target(
+                State(state.clone()),
+                Some(axum::Extension(
+                    crate::server::principal::Principal::LocalPeer { uid: 1000 },
+                )),
+                headers,
+                axum::extract::Query(crate::daemon::TerminalAttachQuery {
+                    identifier,
+                    profile: String::new(),
+                }),
+            ),
+        )
+        .await
+        .expect("admission must return before the writer releases publication");
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            crate::daemon::ApiErrorCode::LifecycleLocked.as_str(),
+        );
+        assert!(state.profile_namespace.try_write().is_ok());
+        drop(publication);
+    }
 
     #[test]
     #[serial_test::serial(hook_base)]
