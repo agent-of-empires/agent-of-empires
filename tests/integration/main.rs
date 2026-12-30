@@ -25,6 +25,7 @@ mod common;
 #[cfg(unix)]
 mod frozen_environment;
 
+mod acp_doctor_profile;
 mod acp_lint_stream;
 mod acp_meta_schema;
 mod agents_detect;
