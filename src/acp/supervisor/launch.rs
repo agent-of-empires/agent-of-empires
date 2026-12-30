@@ -6736,6 +6736,7 @@ time.sleep(60)
         vec![
             Event::WorkflowRunStarted {
                 run_id: "run-1".into(),
+                tool_call_id: None,
                 started_at: None,
             },
             Event::BackgroundAgentLaunched {

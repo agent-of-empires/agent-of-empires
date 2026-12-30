@@ -694,11 +694,18 @@ pub struct WorkflowRunRecord {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    /// Closed by its task's finish, or by a later start reusing the task id.
+    /// Closed by its task's finish, or by a later start reusing the task id;
+    /// a claimed run by its own finish.
     #[serde(default)]
     pub finished: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<Timestamp>,
+    /// How a claimed run ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<BackgroundTaskStatus>,
+    /// Reported through `_meta.aoe`: `task_id` is the run id and no task ends it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claimed: bool,
 }
 
 /// Progress a `_meta.aoe` workflow run reports.
@@ -1037,7 +1044,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 5;
+pub const FOLD_VERSION: u32 = 6;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -1368,8 +1375,8 @@ pub enum Event {
         task_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_call_id: Option<String>,
-        /// The Bash command, or the workflow's name. A `_meta.aoe` task has
-        /// none and is listed as a commandless shell row labelled with its id.
+        /// The Bash command, or the workflow's name. A `_meta.aoe` task sent
+        /// without one is listed as a commandless shell row labelled with its id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1571,6 +1578,8 @@ pub enum Event {
     WorkflowRunStarted {
         run_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<Timestamp>,
     },
     WorkflowRunProgress {
@@ -1579,6 +1588,10 @@ pub enum Event {
     },
     WorkflowRunFinished {
         run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<BackgroundTaskStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended_at: Option<Timestamp>,
     },
     /// A turn began, whoever started it. Its seq is the token for cancelling
     /// exactly that turn.
@@ -1622,11 +1635,20 @@ impl AcpState {
         if let Some(run) = self
             .workflow_runs
             .iter_mut()
-            .find(|run| run.task_id == task_id && !run.finished)
+            .find(|run| run.task_id == task_id && !run.finished && !run.claimed)
         {
             run.finished = true;
             run.ended_at = ended_at;
         }
+    }
+
+    fn claimed_runs<'a>(
+        &'a mut self,
+        run_id: &'a str,
+    ) -> impl Iterator<Item = &'a mut WorkflowRunRecord> {
+        self.workflow_runs
+            .iter_mut()
+            .filter(move |run| run.claimed && run.task_id == run_id)
     }
 
     /// Queue delivery ignores background work, but never overlaps a foreground turn.
@@ -2053,6 +2075,8 @@ impl AcpState {
                         summary: workflow.summary,
                         finished: false,
                         ended_at: None,
+                        status: None,
+                        claimed: false,
                     });
                 }
             }
@@ -2094,7 +2118,25 @@ impl AcpState {
                     });
                 }
             }
-            Event::WorkflowRunStarted { run_id, started_at } => {
+            Event::WorkflowRunStarted {
+                run_id,
+                tool_call_id,
+                started_at,
+            } => {
+                if let Some(tool_call_id) = tool_call_id {
+                    self.workflow_runs
+                        .retain(|run| run.tool_call_id != tool_call_id);
+                    self.workflow_runs.push(WorkflowRunRecord {
+                        task_id: run_id.clone(),
+                        tool_call_id,
+                        name: run_id.clone(),
+                        summary: None,
+                        finished: false,
+                        ended_at: None,
+                        status: None,
+                        claimed: true,
+                    });
+                }
                 if !self.lifecycle_runs.iter().any(|r| r.run_id == run_id) {
                     self.lifecycle_runs.push(LifecycleRunRecord {
                         run_id,
@@ -2104,6 +2146,11 @@ impl AcpState {
                 }
             }
             Event::WorkflowRunProgress { run_id, progress } => {
+                if let Some(label) = progress.label.as_ref().filter(|l| !l.is_empty()) {
+                    for run in self.claimed_runs(&run_id) {
+                        run.name.clone_from(label);
+                    }
+                }
                 match self.lifecycle_runs.iter_mut().find(|r| r.run_id == run_id) {
                     Some(run) => run.progress = Some(progress),
                     None => self.lifecycle_runs.push(LifecycleRunRecord {
@@ -2113,8 +2160,17 @@ impl AcpState {
                     }),
                 }
             }
-            Event::WorkflowRunFinished { run_id } => {
+            Event::WorkflowRunFinished {
+                run_id,
+                status,
+                ended_at,
+            } => {
                 self.lifecycle_runs.retain(|r| r.run_id != run_id);
+                for run in self.claimed_runs(&run_id) {
+                    run.finished = true;
+                    run.status = Some(status.unwrap_or(BackgroundTaskStatus::Completed));
+                    run.ended_at = ended_at;
+                }
             }
             Event::WakeupScheduled { at, reason, .. } => {
                 self.pending_wakeup = Some(PendingWakeup { at, reason });

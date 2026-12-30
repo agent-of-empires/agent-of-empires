@@ -149,12 +149,19 @@ pub(super) fn raw_input_has_no_user_context(raw_input: &serde_json::Value) -> bo
 
 /// The `command` a Bash call was launched with, capped to a readable length.
 pub(super) fn shell_command(cache: &ToolContextCache, tool_call_id: &str) -> Option<String> {
-    const MAX_COMMAND_BYTES: usize = 16 * 1024;
     let raw = cache
         .lock()
         .expect("tool context cache mutex poisoned")
         .get(tool_call_id)?;
-    let command = raw.get("command")?.as_str()?;
+    cap_command(raw.get("command")?.as_str()?)
+}
+
+/// `command` capped to a readable length; `None` when blank.
+pub(super) fn cap_command(command: &str) -> Option<String> {
+    const MAX_COMMAND_BYTES: usize = 16 * 1024;
+    if command.trim().is_empty() {
+        return None;
+    }
     let end = (0..=MAX_COMMAND_BYTES.min(command.len()))
         .rev()
         .find(|&i| command.is_char_boundary(i))?;

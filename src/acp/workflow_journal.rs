@@ -353,7 +353,7 @@ impl Follower {
     }
 }
 
-fn detached(agent_id: &str) -> Event {
+pub(crate) fn detached(agent_id: &str) -> Event {
     completed(
         agent_id,
         BackgroundAgentStatus::Detached,
@@ -362,7 +362,7 @@ fn detached(agent_id: &str) -> Event {
     )
 }
 
-fn completed(
+pub(crate) fn completed(
     agent_id: &str,
     status: BackgroundAgentStatus,
     result: Option<String>,

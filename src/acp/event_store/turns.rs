@@ -1351,9 +1351,14 @@ mod tests {
         };
         let run_started = Event::WorkflowRunStarted {
             run_id: "w".into(),
+            tool_call_id: None,
             started_at: None,
         };
-        let run_finished = Event::WorkflowRunFinished { run_id: "w".into() };
+        let run_finished = Event::WorkflowRunFinished {
+            run_id: "w".into(),
+            status: None,
+            ended_at: None,
+        };
         // (events, holds live work)
         let cases = [
             (vec![], false),

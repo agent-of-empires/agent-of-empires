@@ -1588,10 +1588,13 @@ mod tests {
             },
             "WorkflowRunStarted" => Event::WorkflowRunStarted {
                 run_id: "w-1".into(),
+                tool_call_id: None,
                 started_at: None,
             },
             "WorkflowRunFinished" => Event::WorkflowRunFinished {
                 run_id: "w-1".into(),
+                status: None,
+                ended_at: None,
             },
             "WorkflowRunProgress" => Event::WorkflowRunProgress {
                 run_id: "w-1".into(),

@@ -279,7 +279,11 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
                 sink,
                 seqs,
                 id,
-                &Event::WorkflowRunFinished { run_id },
+                &Event::WorkflowRunFinished {
+                    run_id,
+                    status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                    ended_at: Some(crate::time::Timestamp::now()),
+                },
             )
             .1
             {
@@ -512,7 +516,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                 self.sink.as_ref(),
                 &self.next_seqs,
                 session_id,
-                &Event::WorkflowRunFinished { run_id },
+                &Event::WorkflowRunFinished {
+                    run_id,
+                    status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                    ended_at: Some(crate::time::Timestamp::now()),
+                },
             )
             .1
             {
@@ -3072,6 +3080,7 @@ mod tests {
                 4,
                 &Event::WorkflowRunStarted {
                     run_id: "run-1".into(),
+                    tool_call_id: None,
                     started_at: None,
                 },
             )
