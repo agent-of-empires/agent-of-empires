@@ -25,6 +25,7 @@ const SCHEMA = PAGES.flatMap((p) =>
 vi.mock("../../lib/api", async (real) => ({
   ...(await real<typeof import("../../lib/api")>()),
   fetchSpeech: vi.fn(() => Promise.resolve(null)),
+  fetchSkills: vi.fn(() => Promise.resolve({ skills: [], roots: [] })),
   fetchProfiles: vi.fn(() => Promise.resolve([{ name: "main", is_default: true }])),
   fetchSettings: vi.fn(() => Promise.resolve({})),
   getSettingsSchema: vi.fn(() => Promise.resolve(SCHEMA)),
@@ -49,7 +50,7 @@ describe("Settings sections", () => {
     const folds = titles.filter((t) => t === "Advanced" || t === "Terminal app");
     expect(folds).toEqual(["Advanced", "Terminal app"]);
     expect(titles.slice(-2)).toEqual(folds);
-    expect(page.querySelectorAll("input[type=checkbox]")).toHaveLength(0);
+    expect(page.querySelectorAll("[data-settings-section] input[type=checkbox]")).toHaveLength(0);
   });
 
   it("puts the Logs folds above its log output, which isn't a setting", async () => {

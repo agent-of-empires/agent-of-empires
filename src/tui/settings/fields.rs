@@ -1374,6 +1374,70 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn core_schema_defaults_have_tui_rows_and_lossless_values() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::plugin::install_test_registry(Vec::new());
+        let config = Config::default();
+        let defaults = serde_json::to_value(&config).unwrap();
+        let profile = ProfileConfig::default();
+        let rows: Vec<_> = super::super::SettingsView::categories_for_scope(SettingsScope::Global)
+            .into_iter()
+            .filter_map(|category| category.as_tab())
+            .flat_map(|category| {
+                build_fields_for_category(category, SettingsScope::Global, &config, &profile)
+            })
+            .collect();
+        for desc in crate::session::config::settings_schema::schema_ref() {
+            let path = desc.path();
+            if desc.section == "speech" {
+                // Dictation has no terminal app page.
+                assert!(
+                    desc.web_only,
+                    "{path} needs a TUI row or an explicit exemption"
+                );
+                continue;
+            }
+            if path == "logging.targets" {
+                let targets: Vec<_> = rows
+                    .iter()
+                    .filter_map(|row| match row.kind {
+                        FieldKind::LoggingTarget(index) => Some(index),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    targets,
+                    (0..crate::logging::KNOWN_SUB_TARGETS.len()).collect::<Vec<_>>()
+                );
+                continue;
+            }
+            let row = field(&rows, &path);
+            if desc.web_only {
+                assert!(matches!(row.value, FieldValue::ReadOnly(_)), "{path}");
+            }
+            // Bespoke and host-resolved widgets have their own value contracts.
+            if matches!(
+                desc.widget,
+                WidgetKind::Custom { .. } | WidgetKind::DynamicSelect { .. }
+            ) {
+                continue;
+            }
+            let expected = json_at(&defaults, &desc.section, &desc.field)
+                .or(desc.default.as_ref())
+                .unwrap_or_else(|| panic!("{path} has no default leaf"));
+            let decoded = value_from_json(&desc.widget, Some(expected));
+            for value in std::iter::once(&decoded).chain((!desc.web_only).then_some(&row.value)) {
+                assert_eq!(
+                    schema_value_to_json(&desc.widget, &desc.section, &desc.field, value),
+                    *expected,
+                    "{path} loses its default in the TUI"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn smart_rename_picker_retains_a_configured_agent_until_discovery_finishes() {
         let _home = crate::session::test_support::isolate_app_dir();
         let memo = crate::tmux::AgentAvailabilityGuard::capture();

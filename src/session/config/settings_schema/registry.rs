@@ -70,6 +70,78 @@ pub fn section_in_schema(section: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::config::Config;
+
+    #[test]
+    fn select_defaults_and_options_deserialize() {
+        use super::super::{merge_json, WidgetKind};
+        let defaults = serde_json::to_value(Config::default()).unwrap();
+        for desc in schema_ref() {
+            let WidgetKind::Select { options } = &desc.widget else {
+                continue;
+            };
+            let path = desc.path();
+            let default = defaults
+                .get(&desc.section)
+                .and_then(|s| s.get(&desc.field))
+                .or(desc.default.as_ref())
+                .unwrap_or_else(|| panic!("{path} has no default"));
+            assert!(
+                options
+                    .iter()
+                    .any(|option| default.as_str() == Some(option.value.as_str())),
+                "{path} default {default} is not a declared option"
+            );
+            for option in options {
+                let mut candidate = defaults.clone();
+                merge_json(
+                    &mut candidate,
+                    &serde_json::json!({
+                        &desc.section: { &desc.field: &option.value }
+                    }),
+                );
+                serde_json::from_value::<Config>(candidate)
+                    .unwrap_or_else(|error| panic!("{path} option {:?}: {error}", option.value));
+            }
+        }
+    }
+
+    #[test]
+    fn config_defaults_match_empty_toml_and_each_schema_table() {
+        let defaults = serde_json::to_value(Config::default()).unwrap();
+        let sections: std::collections::BTreeSet<_> = schema_ref()
+            .iter()
+            .map(|desc| desc.section.as_str())
+            .collect();
+        for input in std::iter::once(String::new())
+            .chain(sections.into_iter().map(|section| format!("[{section}]\n")))
+        {
+            let parsed: Config =
+                toml::from_str(&input).unwrap_or_else(|error| panic!("{input:?}: {error}"));
+            assert_eq!(
+                serde_json::to_value(parsed).unwrap(),
+                defaults,
+                "Config::default() differs from parsing {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_config_tables_have_schema_sections_or_explicit_exemptions() {
+        let defaults = serde_json::to_value(Config::default()).unwrap();
+        for (section, value) in defaults.as_object().unwrap() {
+            if !value.is_object() || section_in_schema(section) {
+                continue;
+            }
+            match section.as_str() {
+                // Arbitrary commands stay outside the web settings schema.
+                "hooks" | "host_hooks" => {}
+                // Runtime bookkeeping is persisted separately in state.toml.
+                "app_state" => {}
+                _ => panic!("Config table {section} has no schema section or explicit exemption"),
+            }
+        }
+    }
 
     #[test]
     fn schema_has_no_duplicate_paths() {

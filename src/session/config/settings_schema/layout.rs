@@ -170,7 +170,7 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
                 intro: Some(
                     "Reusable instructions your Agents share, and where each one comes from.",
                 ),
-                tui_sections: &["skills"],
+                sections: &["skills"],
                 web_notice: Some(
                     "Add, edit, adopt and sync skills with `aoe skill`, or in the Web dashboard.",
                 ),
@@ -427,13 +427,15 @@ mod tests {
         assert_eq!(page_for_descriptor(trash), Some("trash"));
         let plain = descriptor("theme", "name").unwrap();
         assert_eq!(page_for_descriptor(plain), Some("theme"));
+        let skills = descriptor("skills", "auto_propagate").unwrap();
+        assert_eq!(page_for_descriptor(skills), Some("skills"));
+        assert_eq!(tui_page_for_descriptor(skills), Some("skills"));
     }
 
     #[test]
     fn terminal_only_sections_have_a_corresponding_tui_page() {
         for (path, page) in [
             ("diff.split_view", "layout"),
-            ("skills.auto_propagate", "skills"),
             ("telemetry.enabled", "usage-data"),
             ("status_hooks.enabled", "hooks"),
             ("auth.persist_sessions", "security"),
