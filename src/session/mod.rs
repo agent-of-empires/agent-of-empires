@@ -1817,6 +1817,42 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn case_only_profile_create_and_rename_preserve_the_original() {
+        let temp = isolate_app_dir();
+        let dir = app_dir(&temp);
+        let profiles = dir.join("profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        let probe = profiles.join("case-probe");
+        fs::write(&probe, "probe").unwrap();
+        let case_insensitive = profiles.join("CASE-PROBE").try_exists().unwrap();
+        fs::remove_file(&probe).unwrap();
+        if !case_insensitive {
+            eprintln!("requires a case-insensitive filesystem");
+            return;
+        }
+
+        purge_owners::initialize(&dir).unwrap();
+        create_profile("Work").unwrap();
+        set_default_profile("Work").unwrap();
+        let sentinel = profiles.join("Work/sentinel");
+        fs::write(&sentinel, "original profile data").unwrap();
+        let config_before = fs::read(dir.join("config.toml")).unwrap();
+        for rename in [false, true] {
+            let result = if rename {
+                rename_profile("Work", "work")
+            } else {
+                create_profile("work")
+            };
+            let error = result.expect_err("a case-only destination already exists");
+            assert!(error.to_string().contains("already exists"), "{error}");
+            assert_eq!(list_profiles().unwrap(), vec!["Work".to_string()]);
+            assert_eq!(fs::read(&sentinel).unwrap(), b"original profile data");
+            assert_eq!(fs::read(dir.join("config.toml")).unwrap(), config_before);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn test_delete_profile_preserves_a_resolvable_default() {
         for (configured, replacement, expected) in [
             ("default", None, "alpha"),

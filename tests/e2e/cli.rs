@@ -110,6 +110,100 @@ fn tmux_server_identity(h: &TuiTestHarness, name: &str) -> (String, u32) {
 
 #[test]
 #[parallel]
+fn cli_c_locale_plain_output_survives_session_lifecycle() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_c_locale");
+    h.stop_daemon_on_drop();
+    for (key, value) in [
+        ("LANG", "C"),
+        ("LC_ALL", "C"),
+        ("TERM", "dumb"),
+        ("NO_COLOR", "1"),
+    ] {
+        h.set_env(key, value);
+    }
+    h.install_path_command("opencode");
+    let agent = h.home_path().join("locale-agent");
+    write_executable(
+        &agent,
+        "#!/bin/sh\nprintf 'Ask anything...\\n'\nwhile IFS= read -r line; do printf 'GOT:[%s]\\n' \"$line\"; done\n",
+    );
+    h.start_daemon();
+    let project = h.project_path();
+    let id = h.add_session(&[
+        project.to_str().unwrap(),
+        "-t",
+        "Locale",
+        "--tool",
+        "opencode",
+        "--cmd-override",
+        agent.to_str().unwrap(),
+        "--terminal-view",
+    ]);
+    let plain = |args: &[&str]| {
+        let output = h.run_cli(args);
+        assert_eq!(output.status.code(), Some(0), "aoe {args:?}: {output:?}");
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(!text.contains("panicked at"), "aoe {args:?}: {text}");
+            assert!(
+                !text.contains('\u{1b}'),
+                "aoe {args:?} emitted ANSI: {text:?}"
+            );
+        }
+        String::from_utf8(output.stdout).expect("CLI output must remain UTF-8 in the C locale")
+    };
+    plain(&["--help"]);
+    assert!(plain(&["list"]).contains("Locale"));
+    let name = tmux_name(&id, "Locale");
+    let capture = || {
+        let output = h
+            .tmux()
+            .args(["capture-pane", "-p", "-t", &name])
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    for _ in 0..2 {
+        plain(&["session", "start", &id]);
+        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+            let screen = capture()?;
+            screen
+                .contains("Ask anything...")
+                .then_some(())
+                .ok_or(screen)
+        });
+        plain(&["send", &id, "locale message"]);
+        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+            let screen = capture()?;
+            screen
+                .contains("GOT:[locale message]")
+                .then_some(())
+                .ok_or(screen)
+        });
+        let before = tmux_pane_pid(&h, &name);
+        plain(&["session", "restart", &id]);
+        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+            let screen = capture()?;
+            (tmux_pane_pid(&h, &name) != before && screen.contains("Ask anything..."))
+                .then_some(())
+                .ok_or(screen)
+        });
+        plain(&["session", "stop", &id]);
+        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+            let row = json_out(&h, &["session", "show", &id, "--json"]);
+            (row["status"] == "stopped" && !h.tmux_has_session(&name))
+                .then_some(())
+                .ok_or_else(|| row.to_string())
+        });
+    }
+}
+
+#[test]
+#[parallel]
 fn cli_restart_all_keeps_the_calling_session_and_restarts_others() {
     require_tmux!();
     let mut h = TuiTestHarness::new("cli_restart_all_from_caller");

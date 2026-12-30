@@ -5369,6 +5369,47 @@ mod tests {
         assert_eq!(writer.unwrap_err(), nix::errno::Errno::ENXIO, "no reader");
     }
 
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn read_file_no_follow_rejects_fifo_swapped_after_inspection() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        fs::write(&path, "original").unwrap();
+        let root = tmp.path().to_path_buf();
+        let swapped = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let result = read_file_no_follow_impl(&root, Path::new("config.json"), || {
+                fs::remove_file(&swapped).unwrap();
+                nix::unistd::mkfifo(&swapped, nix::sys::stat::Mode::from_bits_truncate(0o600))
+                    .unwrap();
+                ready_tx.send(()).unwrap();
+            });
+            tx.send(result).unwrap();
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        // Release a regressed blocking open before failing, so teardown still completes.
+        let _release = result.is_err().then(|| {
+            nix::fcntl::open(
+                &path,
+                nix::fcntl::OFlag::O_RDWR | nix::fcntl::OFlag::O_NONBLOCK,
+                nix::sys::stat::Mode::empty(),
+            )
+            .unwrap()
+        });
+        reader.join().unwrap();
+        assert_eq!(
+            result
+                .expect("FIFO read blocked waiting for a writer")
+                .unwrap(),
+            None
+        );
+    }
+
     fn seed_storage_rows(storage: &Storage, instances: &[Instance]) -> Result<()> {
         storage.update(|rows, groups| {
             *rows = instances.to_vec();
