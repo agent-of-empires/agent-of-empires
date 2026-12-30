@@ -189,10 +189,14 @@ pub(super) fn refuse_if_gone<T>(container: &DockerContainer, attach: Result<T>) 
     attach.map_err(|error| {
         // A not-found answer stands even if another container has taken the name since.
         // A label or inspect probe does not say that, so the name is asked again.
-        let gone = matches!(
-            error.downcast_ref(),
-            Some(containers::error::DockerError::ContainerNotFound(_))
-        ) || matches!(container.exists(), Ok(false));
+        let gone = match error.downcast_ref::<containers::error::DockerError>() {
+            Some(containers::error::DockerError::ContainerNotFound(_)) => true,
+            Some(
+                containers::error::DockerError::InspectFailed(_)
+                | containers::error::DockerError::IoError(_),
+            ) => matches!(container.exists(), Ok(false)),
+            _ => false,
+        };
         if gone {
             error.context(ContainerNotAttachable)
         } else {
@@ -3927,6 +3931,7 @@ mod tests {
              *sandbox-store-generation*) echo 2 ;;\n\
              *provider-inputs*) echo '[]' ;;\n\
              *State.Running*) echo false ;;\n\
+             *.Id*) echo fake ;;\n\
              esac\n\
              exit 0\n\
              fi\n\

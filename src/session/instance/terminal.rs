@@ -447,6 +447,10 @@ impl Instance {
             return Ok((session, false));
         }
         anyhow::ensure!(!only_if_running, refuse_start(session.name()));
+        anyhow::ensure!(
+            self.terminal_handoff.is_none(),
+            LifecycleReservationError::Busy(LifecycleOperation::Launch)
+        );
         let existing = containers::DockerContainer::from_session_id(&self.id);
         let exists = existing.exists()?;
         // A running container of this tool is only attached to, with no reservation: one
@@ -457,11 +461,10 @@ impl Instance {
             if !exists {
                 return Ok(None);
             }
-            let id = existing.id();
+            let id = existing.id()?;
             Ok((existing.is_running()?
                 && existing.agent_tool_matches(&self.container_agent_identity()?)? != Some(false))
-            .then_some(id)
-            .transpose()?)
+            .then_some(id))
         };
         let admitted = refuse_if_gone(&existing, admit_running())?;
         let attach = admitted.is_some();
@@ -502,6 +505,12 @@ impl Instance {
                     store.check_available()?;
                     instance.reconcile_from_store(store)?;
                     instance.ensure_startable()?;
+                    if generation.is_none() {
+                        anyhow::ensure!(
+                            instance.terminal_handoff.is_none(),
+                            LifecycleReservationError::Busy(LifecycleOperation::Launch)
+                        );
+                    }
                     // Attaching holds no reservation, so any operation since entry moved
                     // the generation.
                     let unclaimed = generation.map_or(

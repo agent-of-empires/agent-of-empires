@@ -161,6 +161,9 @@ impl LaunchExclusion {
             && (self.replacing || changed)
             && matches!(now.1, WorkerPhase::Resuming | WorkerPhase::Running)
         {
+            if instance.terminal_destination_preflight && now.1 == WorkerPhase::Resuming {
+                return Err(AgentStarting.into());
+            }
             return Err(crate::session::LifecycleReservationError::Superseded.into());
         }
         Ok(())
@@ -889,6 +892,7 @@ case "$1" in
                 '{{.Id}}')
                     if [ -e "$resource/id-misses" ]; then
                         rm "$resource/id-misses"
+                        if [ -e "$resource/stops" ]; then printf false > "$resource/running"; fi
                         echo "Error: No such container: $target" >&2
                         exit 1
                     fi
@@ -3291,6 +3295,9 @@ mod tests {
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
     async fn a_container_terminal_leaves_another_workers_container() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
         // (the agent; the container was built for another tool, or is absent)
         for (agent, rebuild) in [
             ("running without a container", true),
@@ -3392,6 +3399,9 @@ mod tests {
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
     async fn a_container_terminal_keeps_a_launch_admitted_after_its_check() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
         let _app = crate::session::test_support::isolate_app_dir();
         crate::session::config::update_config(|c| {
             c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
@@ -3449,6 +3459,9 @@ mod tests {
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
     async fn a_wake_during_a_container_terminal_bring_up_keeps_its_launch() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
         use crate::server::acp_reconciler::{trigger_resume_background, ResumeTrigger};
         let _app = crate::session::test_support::isolate_app_dir();
         crate::session::config::update_config(|c| {
@@ -3518,8 +3531,11 @@ mod tests {
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
     async fn a_reservation_free_terminal_refuses_what_changed_under_it() {
-        // The container exits after the first probe, or exits or vanishes after the attachment's
-        // own with another one set aside; a Stop settles or the container exits during the hook.
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        // The container exits or vanishes around attachment (possibly with another set
+        // aside), or a Stop settles or a launch-owed handoff arrives before/during its hook.
         let cases = [
             "attach",
             "exit",
@@ -3528,9 +3544,12 @@ mod tests {
             "gone-id",
             "gone-label",
             "name-taken",
+            "name-taken-exit",
             "replaced",
             "stop",
             "hook-exit",
+            "handoff",
+            "hook-handoff",
         ];
         for change in cases {
             let _app = crate::session::test_support::isolate_app_dir();
@@ -3565,7 +3584,23 @@ mod tests {
                 // Gone before the label read, which fails as an inspect error.
                 "gone-label" => std::fs::write(resource.join("vanishes"), "0").unwrap(),
                 // The ID read finds nothing, and the name is held again right after.
-                "name-taken" => std::fs::write(resource.join("id-misses"), "").unwrap(),
+                "name-taken" | "name-taken-exit" => {
+                    std::fs::write(resource.join("id-misses"), "").unwrap();
+                    if change == "name-taken-exit" {
+                        std::fs::write(resource.join("stops"), "100").unwrap();
+                    }
+                }
+                "handoff" => {
+                    store
+                        .storage()
+                        .update(|rows, _| {
+                            rows[0].terminal_handoff = Some(Box::new(
+                                crate::session::test_support::launch_owed_handoff(&rows[0]),
+                            ));
+                            Ok(())
+                        })
+                        .unwrap();
+                }
                 "replaced" => std::fs::write(resource.join("replaced"), "").unwrap(),
                 "exit-aside" | "gone-aside" => {
                     let name = &instance.sandbox_info.as_ref().unwrap().container_name;
@@ -3606,6 +3641,7 @@ mod tests {
                 .unwrap()
                 .before_start_env
                 .clear();
+            std::fs::write(runtime.path().join("calls"), "").unwrap();
             tokio::task::spawn_blocking(move || {
                 let native =
                     NativeSessionStore::open(state.clone(), &instance.source_profile, None)
@@ -3622,6 +3658,15 @@ mod tests {
                     |launch: &mut Instance, config: &crate::session::LaunchConfig| {
                         if change == "hook-exit" {
                             std::fs::write(resource.join("running"), "false")?;
+                            return launch.mint_before_start_env(config);
+                        }
+                        if change == "hook-handoff" {
+                            (&native as &dyn SessionStore).update(|rows, _| {
+                                rows[0].terminal_handoff = Some(Box::new(
+                                    crate::session::test_support::launch_owed_handoff(&rows[0]),
+                                ));
+                                Ok(())
+                            })?;
                             return launch.mint_before_start_env(config);
                         }
                         // A Stop is another caller, with its own copy of the row.
@@ -3662,7 +3707,35 @@ mod tests {
                 }
                 let error = opened.err().expect(change);
                 assert!(!terminal.has_container_terminal(), "{change}");
-                if change != "stop" {
+                if matches!(change, "handoff" | "hook-handoff") {
+                    assert_eq!(
+                        error.downcast_ref::<crate::session::LifecycleReservationError>(),
+                        Some(&crate::session::LifecycleReservationError::Busy(
+                            crate::session::LifecycleOperation::Launch,
+                        )),
+                        "{change}: {error:#}"
+                    );
+                    assert_eq!(generation(), entry, "{change}");
+                    assert_eq!(
+                        std::fs::read_to_string(resource.join("running")).unwrap(),
+                        "true",
+                        "{change}"
+                    );
+                    let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
+                    if change == "handoff" {
+                        assert!(calls.is_empty(), "{change}: {calls}");
+                    }
+                    assert!(
+                        calls.lines().all(|line| !matches!(
+                            line.split_whitespace().next(),
+                            Some("start" | "stop" | "run" | "create" | "rename" | "rm")
+                        )),
+                        "{change}: {calls}"
+                    );
+                    assert!(store.storage().load().unwrap()[0]
+                        .terminal_handoff
+                        .is_some());
+                } else if change != "stop" {
                     let refused = error.is::<crate::session::ContainerNotAttachable>();
                     assert!(refused, "{change}: {error:#}");
                     assert_eq!(generation(), entry, "{change}");
@@ -3870,153 +3943,240 @@ mod tests {
     #[serial_test::serial(hook_base)]
     async fn a_terminal_preflight_stays_reuse_only_when_its_running_worker_respawns() {
         use std::os::unix::fs::OpenOptionsExt as _;
-        let _app = crate::session::test_support::isolate_app_dir();
-        crate::session::config::update_config(|c| {
-            c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
-        })
-        .unwrap();
-        let (runtime, _path) = construction_runtime();
-        let project = runtime.path().join("project");
-        std::fs::create_dir(&project).unwrap();
-        let mut instance = construction_instance(&project);
-        instance.lifecycle_generation = 17;
-        let _hooks = ConstructionHookCleanup(instance.id.clone());
-        let (state, store) = native(&instance).await;
-        let id = instance.id.clone();
-        let exclusion = LaunchExclusion::acquire(state.clone(), &id, false)
-            .await
+        for case in [
+            "runtime-probe",
+            "hook",
+            "hook-invalidated-gone",
+            "hook-failed-gone",
+        ] {
+            let app = crate::session::test_support::isolate_app_dir();
+            let _env =
+                crate::session::test_support::EnvGuard::unset(&[]).and_set("SHELL", "/bin/sh");
+            crate::session::config::update_config(|c| {
+                c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            })
             .unwrap();
-        let (_, exclusion) = ensure_container_for_session(store.clone(), instance, exclusion)
-            .await
-            .unwrap();
-        drop(exclusion);
-        let before = store.storage().load().unwrap().remove(0);
-        let resource = runtime.path().join("resources/built-original");
-        let name = std::fs::read_to_string(resource.join("name")).unwrap();
-        let generation = std::fs::read_to_string(resource.join("generation")).unwrap();
-        std::fs::write(resource.join("layer"), "keep this layer").unwrap();
-        std::fs::write(runtime.path().join("calls"), "").unwrap();
-        let up = resource.join("probe-up");
-        let go = resource.join("probe-go");
-        for fifo in [&up, &go] {
-            assert!(std::process::Command::new("mkfifo")
-                .arg(fifo)
-                .status()
-                .unwrap()
-                .success());
-        }
-        let open_fifo = |path: &std::path::Path| {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(path)
-                .unwrap()
-        };
-        let (mut up_fifo, mut go_fifo) = (open_fifo(&up), open_fifo(&go));
-        std::fs::write(resource.join("probe-values"), "").unwrap();
-        std::fs::write(resource.join("probe-hold"), "").unwrap();
-        let initial_epoch = state.acp_supervisor.test_insert_worker(&id).await;
-        assert_eq!(
-            state.acp_supervisor.worker_owner(&id).1,
-            WorkerPhase::Running
-        );
-        let exclusion = LaunchExclusion::acquire(state.clone(), &id, false)
-            .await
-            .unwrap();
-        let mut terminal = before.clone();
-        terminal.view = crate::session::View::Terminal;
-        terminal.terminal_destination_preflight = true;
-        let launch = tokio::spawn(ensure_container_for_session(
-            store.clone(),
-            terminal,
-            exclusion,
-        ));
-        // The first Running inspect is in the workspace check, after worker_owner sampled
-        // Running. It captures true, then waits while the live drain's transition is injected.
-        let signalled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let mut signal = [0u8; 8];
-            loop {
-                match std::io::Read::read(&mut up_fifo, &mut signal) {
-                    Ok(n) if n > 0 => return true,
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => return false,
+            let (runtime, _path) = construction_runtime();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut instance = construction_instance(&project);
+            instance.lifecycle_generation = 17;
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            let (state, store) = native(&instance).await;
+            let id = instance.id.clone();
+            let exclusion = LaunchExclusion::acquire(state.clone(), &id, false)
+                .await
+                .unwrap();
+            let (_, exclusion) = ensure_container_for_session(store.clone(), instance, exclusion)
+                .await
+                .unwrap();
+            drop(exclusion);
+            let before = store.storage().load().unwrap().remove(0);
+            let resource = runtime.path().join("resources/built-original");
+            let name = std::fs::read_to_string(resource.join("name")).unwrap();
+            let generation = std::fs::read_to_string(resource.join("generation")).unwrap();
+            std::fs::write(resource.join("layer"), "keep this layer").unwrap();
+            std::fs::write(runtime.path().join("calls"), "").unwrap();
+            let mut probe_up = None;
+            let (up, mut go_fifo) = if case == "runtime-probe" {
+                let up = resource.join("probe-up");
+                let go = resource.join("probe-go");
+                for fifo in [&up, &go] {
+                    assert!(std::process::Command::new("mkfifo")
+                        .arg(fifo)
+                        .status()
+                        .unwrap()
+                        .success());
                 }
-                if launch.is_finished() {
-                    return false;
+                let open_fifo = |path: &std::path::Path| {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(path)
+                        .unwrap()
+                };
+                probe_up = Some(open_fifo(&up));
+                std::fs::write(resource.join("probe-values"), "").unwrap();
+                std::fs::write(resource.join("probe-hold"), "").unwrap();
+                (up, open_fifo(&go))
+            } else {
+                let gate = held_before_start_hook(app.path());
+                if case == "hook-failed-gone" {
+                    crate::session::config::update_config(|c| {
+                        c.host_hooks.before_start.push("exit 17".into());
+                    })
+                    .unwrap();
                 }
-                tokio::task::yield_now().await;
+                gate
+            };
+            let initial_epoch = state.acp_supervisor.test_insert_worker(&id).await;
+            assert_eq!(
+                state.acp_supervisor.worker_owner(&id).1,
+                WorkerPhase::Running
+            );
+            let exclusion = LaunchExclusion::acquire(state.clone(), &id, false)
+                .await
+                .unwrap();
+            let mut terminal = before.clone();
+            terminal.view = crate::session::View::Terminal;
+            terminal.terminal_destination_preflight = true;
+            let launch = tokio::spawn(ensure_container_for_session(
+                store.clone(),
+                terminal,
+                exclusion,
+            ));
+            // Both gates are reached after worker_owner samples Running. The hook gives
+            // the launch guards up, unlike the workspace's first Running inspect.
+            let signalled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                if let Some(up_fifo) = &mut probe_up {
+                    let mut signal = [0u8; 8];
+                    loop {
+                        match std::io::Read::read(up_fifo, &mut signal) {
+                            Ok(n) if n > 0 => return true,
+                            Ok(_) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(_) => return false,
+                        }
+                        if launch.is_finished() {
+                            return false;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }
+                hook_runs(&up, &launch).await;
+                true
+            })
+            .await;
+            let removed = case.ends_with("-gone");
+            let mut expected_generation = before.lifecycle_generation;
+            if matches!(signalled, Ok(true)) {
+                if case == "hook-invalidated-gone" {
+                    let (store, mut row) = (store.clone(), before.clone());
+                    expected_generation = tokio::task::spawn_blocking(move || {
+                        let held = row
+                            .acquire_lifecycle_reservation(
+                                &*store,
+                                crate::session::LifecycleOperation::Stop,
+                                None,
+                            )
+                            .unwrap();
+                        store
+                            .storage()
+                            .update(|rows, _| {
+                                rows[0].release_lifecycle_reservation_if_owned(
+                                    crate::session::LifecycleOperation::Stop,
+                                    held,
+                                );
+                                Ok(())
+                            })
+                            .unwrap();
+                        held
+                    })
+                    .await
+                    .unwrap();
+                } else if !removed {
+                    state.acp_supervisor.test_begin_respawn(&id).await;
+                    std::fs::write(resource.join("running"), "false").unwrap();
+                }
+                if removed {
+                    std::fs::remove_dir_all(&resource).unwrap();
+                }
             }
-        })
-        .await;
-        if matches!(signalled, Ok(true)) {
-            state.acp_supervisor.test_begin_respawn(&id).await;
-            std::fs::write(resource.join("running"), "false").unwrap();
+            let owner = state.acp_supervisor.worker_owner(&id);
+            // Release even a failed handshake, so a late hook/probe cannot stay blocked.
+            std::io::Write::write_all(&mut go_fifo, b"go\n").unwrap();
+            assert!(
+                matches!(signalled, Ok(true)),
+                "{case}: the gate never signalled"
+            );
+            assert_eq!(
+                owner.1,
+                if removed {
+                    WorkerPhase::Running
+                } else {
+                    WorkerPhase::Resuming
+                }
+            );
+            assert_eq!(
+                owner.0.as_ref().unwrap().epoch(),
+                initial_epoch + u64::from(!removed)
+            );
+            let error = tokio::time::timeout(std::time::Duration::from_secs(10), launch)
+                .await
+                .expect("the preflight finishes after the gate is released")
+                .unwrap()
+                .err()
+                .expect("the preflight is refused");
+            match case {
+                "hook-invalidated-gone" => assert_eq!(
+                    error.downcast_ref::<crate::session::LifecycleReservationError>(),
+                    Some(&crate::session::LifecycleReservationError::Superseded),
+                    "{case}: {error:#}"
+                ),
+                "hook-failed-gone" => assert_eq!(
+                    error.downcast_ref::<crate::session::BeforeStartHookError>(),
+                    Some(&crate::session::BeforeStartHookError::Failed),
+                    "{case}: {error:#}"
+                ),
+                _ => assert!(error.is::<AgentStarting>(), "{case}: {error:#}"),
+            }
+            assert_eq!(state.acp_supervisor.worker_owner(&id), owner, "{case}");
+            if case == "runtime-probe" {
+                let probes = std::fs::read_to_string(resource.join("probe-values")).unwrap();
+                let mut probes = probes.lines();
+                assert_eq!(probes.next(), Some("true"));
+                assert_eq!(probes.next(), Some("false"));
+            }
+            if !removed {
+                for (field, expected) in [
+                    ("name", name.as_str()),
+                    ("generation", generation.as_str()),
+                    ("layer", "keep this layer"),
+                    ("running", "false"),
+                ] {
+                    assert_eq!(
+                        std::fs::read_to_string(resource.join(field)).unwrap(),
+                        expected,
+                        "{case}: {field}"
+                    );
+                }
+            } else {
+                assert!(!resource.exists(), "{case}");
+            }
+            let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
+            assert!(
+                calls.lines().all(|line| !matches!(
+                    line.split_whitespace().next(),
+                    Some("start" | "stop" | "run" | "create" | "rename" | "rm")
+                )),
+                "{case}: {calls}"
+            );
+            let after = store.storage().load().unwrap().remove(0);
+            let before_sandbox = before.sandbox_info.as_ref().unwrap();
+            let after_sandbox = after.sandbox_info.as_ref().unwrap();
+            assert_eq!(
+                before_sandbox.container_id.as_deref(),
+                Some("built-original")
+            );
+            assert_eq!(
+                after_sandbox.container_id, before_sandbox.container_id,
+                "{case}"
+            );
+            assert_eq!(
+                after_sandbox.container_name, before_sandbox.container_name,
+                "{case}"
+            );
+            assert_eq!(after_sandbox.provider, before_sandbox.provider, "{case}");
+            assert_eq!(
+                after.sandbox_store_generation, before.sandbox_store_generation,
+                "{case}"
+            );
+            assert_eq!(after.lifecycle_generation, expected_generation, "{case}");
+            assert_eq!(after.view, crate::session::View::Structured, "{case}");
+            assert!(after.lifecycle_reservation.is_none(), "{case}");
+            assert!(after.terminal_handoff.is_none(), "{case}");
         }
-        let respawning = state.acp_supervisor.worker_owner(&id);
-        // Release even a failed handshake, so a late probe cannot leave a child blocked.
-        std::io::Write::write_all(&mut go_fifo, b"go\n").unwrap();
-        assert!(
-            matches!(signalled, Ok(true)),
-            "the runtime probe never signalled"
-        );
-        assert_eq!(respawning.1, WorkerPhase::Resuming);
-        assert_eq!(respawning.0.as_ref().unwrap().epoch(), initial_epoch + 1);
-        let error = tokio::time::timeout(std::time::Duration::from_secs(10), launch)
-            .await
-            .expect("the preflight finishes after the probe is released")
-            .unwrap()
-            .err()
-            .expect("the stopped container is refused");
-        assert!(error.is::<AgentStarting>(), "{error:#}");
-        assert_eq!(state.acp_supervisor.worker_owner(&id), respawning);
-        let probes = std::fs::read_to_string(resource.join("probe-values")).unwrap();
-        let mut probes = probes.lines();
-        assert_eq!(probes.next(), Some("true"));
-        assert_eq!(probes.next(), Some("false"));
-        assert_eq!(
-            std::fs::read_to_string(resource.join("name")).unwrap(),
-            name
-        );
-        assert_eq!(
-            std::fs::read_to_string(resource.join("generation")).unwrap(),
-            generation
-        );
-        assert_eq!(
-            std::fs::read_to_string(resource.join("layer")).unwrap(),
-            "keep this layer"
-        );
-        assert_eq!(
-            std::fs::read_to_string(resource.join("running")).unwrap(),
-            "false"
-        );
-        let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
-        assert!(
-            calls.lines().all(|line| !matches!(
-                line.split_whitespace().next(),
-                Some("start" | "stop" | "run" | "create" | "rename" | "rm")
-            )),
-            "{calls}"
-        );
-        let after = store.storage().load().unwrap().remove(0);
-        let before_sandbox = before.sandbox_info.as_ref().unwrap();
-        let after_sandbox = after.sandbox_info.as_ref().unwrap();
-        assert_eq!(
-            before_sandbox.container_id.as_deref(),
-            Some("built-original")
-        );
-        assert_eq!(after_sandbox.container_id, before_sandbox.container_id);
-        assert_eq!(after_sandbox.container_name, before_sandbox.container_name);
-        assert_eq!(after_sandbox.provider, before_sandbox.provider);
-        assert_eq!(
-            after.sandbox_store_generation,
-            before.sandbox_store_generation
-        );
-        assert_eq!(after.lifecycle_generation, before.lifecycle_generation);
-        assert_eq!(after.view, crate::session::View::Structured);
-        assert!(after.lifecycle_reservation.is_none());
-        assert!(after.terminal_handoff.is_none());
     }
 
     #[cfg(unix)]
