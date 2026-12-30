@@ -2360,7 +2360,13 @@ async fn project_local_logins_are_per_project_root() {
         .to_string(),
     )
     .unwrap();
-    let after = list_logins(&app).await;
+    let after = call(
+        &app,
+        axum::http::Method::GET,
+        "/api/mcp/auth?check_usage=true",
+        None,
+    )
+    .await;
     let by_id: std::collections::HashMap<_, _> = after.json()["logins"]
         .as_array()
         .unwrap()

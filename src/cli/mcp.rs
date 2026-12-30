@@ -326,19 +326,17 @@ enum Step {
 }
 
 fn unsupported_source(provenance: &str) -> Option<(String, bool)> {
-    if provenance == "global" {
-        Some(("the global mcp.json".to_string(), true))
-    } else if provenance == "project-local" {
-        Some(("the project's .mcp.json".to_string(), false))
-    } else if let Some(profile) = provenance.strip_prefix("profile:") {
-        let source = if profile.is_empty() {
-            "the profile's mcp.json".to_string()
-        } else {
-            format!("profile {}'s mcp.json", printable(profile))
-        };
-        Some((source, false))
-    } else {
-        None
+    match provenance {
+        "global" => Some(("the global mcp.json".into(), true)),
+        "project-local" => Some(("the project's .mcp.json".into(), false)),
+        _ => provenance.strip_prefix("profile:").map(|profile| {
+            let source = if profile.is_empty() {
+                "the profile's mcp.json".into()
+            } else {
+                format!("profile {}'s mcp.json", printable(profile))
+            };
+            (source, false)
+        }),
     }
 }
 
@@ -369,47 +367,38 @@ fn unsupported_login_message(name: &str, text: &str, remote: bool) -> String {
                 .filter(|h| h.eq_ignore_ascii_case("authorization"))
                 .collect();
             if headers.is_empty() {
-                if let Some(h) = body["header"]
-                    .as_str()
-                    .filter(|h| h.eq_ignore_ascii_case("authorization"))
-                {
-                    headers.push(h);
-                }
-            }
-            if headers.is_empty() {
                 headers.push("Authorization");
             }
             headers.sort_unstable();
             headers.dedup();
             let can_edit = is_global && !remote && aoe_plugin_api::is_valid_mcp_server_name(name);
             let where_host = if remote { " on the Daemon's host" } else { "" };
-            if headers.len() == 1 {
-                let header = headers[0];
-                if can_edit {
-                    format!(
-                        "MCP server \"{name}\" in {source} has a static {header} header, so aoe cannot log in to it; remove it with `aoe mcp edit {name} --unset-header {header}`"
-                    )
-                } else {
-                    format!(
-                        "MCP server \"{name}\" in {source} has a static {header} header, so aoe cannot log in to it; remove that header from {source}{where_host}"
-                    )
-                }
+            let (noun, target, fix_prefix) = if headers.len() == 1 {
+                (
+                    format!("a static {} header", headers[0]),
+                    "that header",
+                    "remove it",
+                )
             } else {
-                let names = headers.join(", ");
-                if can_edit {
-                    let flags = headers
-                        .iter()
-                        .map(|h| format!("--unset-header {h}"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    format!(
-                        "MCP server \"{name}\" in {source} has static {names} headers, so aoe cannot log in to it; remove them with `aoe mcp edit {name} {flags}`"
-                    )
-                } else {
-                    format!(
-                        "MCP server \"{name}\" in {source} has static {names} headers, so aoe cannot log in to it; remove those headers from {source}{where_host}"
-                    )
-                }
+                (
+                    format!("static {} headers", headers.join(", ")),
+                    "those headers",
+                    "remove them",
+                )
+            };
+            if can_edit {
+                let flags = headers
+                    .iter()
+                    .map(|h| format!("--unset-header {h}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(
+                    "MCP server \"{name}\" in {source} has {noun}, so aoe cannot log in to it; {fix_prefix} with `aoe mcp edit {name} {flags}`"
+                )
+            } else {
+                format!(
+                    "MCP server \"{name}\" in {source} has {noun}, so aoe cannot log in to it; remove {target} from {source}{where_host}"
+                )
             }
         }
         Some("unsupported_transport") => match body["transport"].as_str() {
@@ -726,8 +715,8 @@ async fn list_logins(
             query.push(format!("profile={}", percent(profile)));
         }
     }
-    if !check_usage {
-        query.push("check_usage=false".to_string());
+    if check_usage {
+        query.push("check_usage=true".to_string());
     }
     let path = if query.is_empty() {
         "/api/mcp/auth".to_string()
@@ -2645,34 +2634,25 @@ mod tests {
             "{not_owned}"
         );
         assert!(!not_owned.contains('\u{202e}'), "{not_owned}");
+    }
 
-        let hdr_msg = |name, remote, prov, hdrs: &[&str]| {
+    #[test]
+    fn authorization_header_refusal_tailors_remediation_by_source_and_host() {
+        let msg = |name, remote, prov, hdrs: &[&str]| {
             let body = serde_json::json!({
                 "provenance": prov,
                 "reason": "authorization_header",
-                "header": hdrs[0],
                 "headers": hdrs,
                 "message": "secret"
             });
-            let msg = login_failure_for(
-                refusal(ApiErrorCode::McpServerUnsupported, body),
-                Step::Login,
-                name,
-                remote,
-            )
-            .to_string();
+            let out = unsupported_login_message(name, &body.to_string(), remote);
             assert!(
-                !msg.contains("secret") && !msg.contains('\u{202e}'),
-                "{msg}"
+                !out.contains("secret") && !out.contains('\u{202e}'),
+                "{out}"
             );
-            msg
+            out
         };
-        let one = hdr_msg("docs", false, "global", &["authorization"]);
-        assert!(
-            one.contains("aoe mcp edit docs --unset-header authorization"),
-            "{one}"
-        );
-        let both = hdr_msg("docs", false, "global", &["Authorization", "authorization"]);
+        let both = msg("docs", false, "global", &["Authorization", "authorization"]);
         assert!(
             both.contains(
                 "aoe mcp edit docs --unset-header Authorization --unset-header authorization"
@@ -2699,8 +2679,8 @@ mod tests {
                 "profile work?'s mcp.json",
             ),
         ] {
-            let msg = hdr_msg(name, remote, prov, &["Authorization"]);
-            assert!(msg.contains(want) && !msg.contains("aoe mcp edit"), "{msg}");
+            let out = msg(name, remote, prov, &["Authorization"]);
+            assert!(out.contains(want) && !out.contains("aoe mcp edit"), "{out}");
         }
     }
 

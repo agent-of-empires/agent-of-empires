@@ -112,9 +112,6 @@ fn server_unsupported(
     });
     match reason {
         McpLoginIneligible::AuthorizationHeader(headers) => {
-            if let Some(first) = headers.first() {
-                payload["header"] = serde_json::Value::String(first.clone());
-            }
             payload["headers"] = serde_json::json!(headers);
         }
         McpLoginIneligible::Transport(transport) => {
@@ -660,15 +657,11 @@ fn summary(
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Deserialize)]
 pub struct McpLoginListQuery {
     profile: Option<String>,
     project: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     check_usage: bool,
 }
 
@@ -677,57 +670,29 @@ const USAGE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 async fn resolve_unused_reasons(
     keys: Vec<McpAuthKey>,
     project_root: Option<(String, std::path::PathBuf)>,
-    timeout: std::time::Duration,
 ) -> Vec<Option<McpLoginUnusedReason>> {
     let count = keys.len();
     if count == 0 {
         return Vec::new();
     }
-    let results = Arc::new(std::sync::Mutex::new(vec![None; count]));
-    let writer = results.clone();
     let task = tokio::task::spawn_blocking(move || {
         let mut usage = match project_root {
             Some((hash, root)) => LoginUsageCheck::for_project(hash, root),
             None => LoginUsageCheck::default(),
         };
-        let (local_indices, project_indices): (Vec<usize>, Vec<usize>) =
-            (0..count).partition(|&i| keys[i].provenance() != "project-local");
-        for i in local_indices {
-            let reason = usage.unused_reason(&keys[i]);
-            if let Ok(mut guard) = writer.lock() {
-                guard[i] = reason;
-            }
-        }
-        if !project_indices.is_empty() {
-            let wanted: std::collections::HashSet<&str> = project_indices
-                .iter()
-                .filter_map(|&i| keys[i].project_hash())
-                .collect();
-            usage.resolve_projects_for(&wanted);
-            for i in project_indices {
-                let reason = usage.unused_reason(&keys[i]);
-                if let Ok(mut guard) = writer.lock() {
-                    guard[i] = reason;
-                }
-            }
-        }
+        keys.iter().map(|key| usage.unused_reason(key)).collect()
     });
-    match tokio::time::timeout(timeout, task).await {
-        Ok(Ok(())) => {}
+    match tokio::time::timeout(USAGE_CHECK_TIMEOUT, task).await {
+        Ok(Ok(reasons)) => reasons,
         Ok(Err(error)) => {
             tracing::warn!(target: "http.api", error = %error, "checking MCP login usage did not finish");
+            vec![None; count]
         }
         Err(_) => {
-            tracing::warn!(
-                target: "http.api",
-                "checking MCP login usage timed out; returning partial status"
-            );
+            tracing::warn!(target: "http.api", "checking MCP login usage timed out");
+            vec![None; count]
         }
     }
-    results
-        .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_else(|_| vec![None; count])
 }
 
 pub async fn list_mcp_logins(
@@ -786,7 +751,7 @@ pub async fn list_mcp_logins(
     };
     let reasons = if query.check_usage {
         let keys = logins.iter().map(|login| login.key.clone()).collect();
-        resolve_unused_reasons(keys, project_root, USAGE_CHECK_TIMEOUT).await
+        resolve_unused_reasons(keys, project_root).await
     } else {
         vec![None; logins.len()]
     };
@@ -957,7 +922,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn list_mcp_logins_skips_usage_checks_when_disabled() {
+    async fn list_mcp_logins_checks_usage_only_when_requested() {
         use crate::server::test_support;
         use tower::ServiceExt;
         let dir = tempfile::tempdir().unwrap();
@@ -985,8 +950,9 @@ mod tests {
         );
         let app = test_support::build_router_for_test(state);
         for (uri, want) in [
-            ("/api/mcp/auth", Some("server_removed")),
+            ("/api/mcp/auth", None),
             ("/api/mcp/auth?check_usage=false", None),
+            ("/api/mcp/auth?check_usage=true", Some("server_removed")),
         ] {
             let req = axum::http::Request::builder()
                 .uri(uri)

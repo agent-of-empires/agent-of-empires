@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use aoe_daemon_client::McpLoginUnusedReason;
@@ -221,14 +221,6 @@ impl McpLoginIneligible {
     }
 }
 
-pub fn authorization_headers(headers: &BTreeMap<String, String>) -> Vec<String> {
-    headers
-        .keys()
-        .filter(|name| name.eq_ignore_ascii_case("authorization"))
-        .cloned()
-        .collect()
-}
-
 /// Single eligibility check shared by login start, runtime proxy injection, UI login actions,
 /// and stored-login status reporting.
 pub fn login_url(server: &ProjectMcpServer) -> Result<&str, McpLoginIneligible> {
@@ -236,7 +228,11 @@ pub fn login_url(server: &ProjectMcpServer) -> Result<&str, McpLoginIneligible> 
         ProjectMcpTransport::Stdio { .. } => Err(McpLoginIneligible::Transport("stdio")),
         ProjectMcpTransport::Sse { .. } => Err(McpLoginIneligible::Transport("sse")),
         ProjectMcpTransport::Http { url, headers } => {
-            let auth_headers = authorization_headers(headers);
+            let auth_headers: Vec<String> = headers
+                .keys()
+                .filter(|name| name.eq_ignore_ascii_case("authorization"))
+                .cloned()
+                .collect();
             if !auth_headers.is_empty() {
                 return Err(McpLoginIneligible::AuthorizationHeader(auth_headers));
             }
@@ -278,7 +274,6 @@ pub struct LoginUsageCheck {
     global: Option<Result<Vec<ProjectMcpServer>, ()>>,
     profiles: HashMap<String, Result<Vec<ProjectMcpServer>, ()>>,
     known_projects: HashMap<String, PathBuf>,
-    restrict_to_known_projects: bool,
     projects_scanned: bool,
     project_states: HashMap<String, Result<ProjectUsageState, ()>>,
 }
@@ -289,43 +284,30 @@ impl LoginUsageCheck {
     pub fn for_project(hash: String, root: PathBuf) -> Self {
         Self {
             known_projects: HashMap::from([(hash, root)]),
-            restrict_to_known_projects: true,
+            projects_scanned: true,
             ..Self::default()
         }
     }
 
-    pub fn resolve_projects_for(&mut self, wanted_hashes: &HashSet<&str>) {
-        if self.restrict_to_known_projects
-            || self.projects_scanned
-            || wanted_hashes.is_empty()
-            || wanted_hashes
-                .iter()
-                .all(|hash| self.known_projects.contains_key(*hash))
-        {
+    fn scan_projects(&mut self) {
+        if self.projects_scanned {
             return;
         }
+        self.projects_scanned = true;
         let mut all = crate::session::projects::load_global().unwrap_or_default();
         for profile in crate::session::list_profiles().unwrap_or_default() {
             all.extend(crate::session::projects::load_profile(&profile).unwrap_or_default());
         }
         let mut seen_paths = HashSet::new();
         for project in all {
-            if !seen_paths.insert(project.path.clone()) {
-                continue;
-            }
-            if let Ok((scope, root)) = project_scope(Path::new(&project.path)) {
-                self.known_projects
-                    .entry(scope.hash().to_string())
-                    .or_insert(root);
-                if wanted_hashes
-                    .iter()
-                    .all(|hash| self.known_projects.contains_key(*hash))
-                {
-                    return;
+            if seen_paths.insert(project.path.clone()) {
+                if let Ok((scope, root)) = project_scope(Path::new(&project.path)) {
+                    self.known_projects
+                        .entry(scope.hash().to_string())
+                        .or_insert(root);
                 }
             }
         }
-        self.projects_scanned = true;
     }
 
     pub fn unused_reason(&mut self, key: &McpAuthKey) -> Option<McpLoginUnusedReason> {
@@ -351,33 +333,27 @@ impl LoginUsageCheck {
         }
         if provenance == "project-local" {
             let hash = key.project_hash()?;
-            if !self.known_projects.contains_key(hash) {
-                let wanted = HashSet::from([hash]);
-                self.resolve_projects_for(&wanted);
-            }
+            self.scan_projects();
             let root = self.known_projects.get(hash)?.clone();
             let state = self
                 .project_states
                 .entry(hash.to_string())
                 .or_insert_with(|| {
                     let servers = load_project_mcp_servers(&root).map_err(|_| ())?;
-                    let trusted = if servers.is_empty() {
-                        Some(true)
-                    } else {
-                        let fp = super::project_mcp::fingerprint(&servers);
-                        crate::session::config::repo_config::is_repo_trusted(&root, None, Some(&fp))
-                            .ok()
-                    };
+                    let fp = super::project_mcp::fingerprint(&servers);
+                    let trusted = crate::session::config::repo_config::is_repo_trusted(
+                        &root,
+                        None,
+                        Some(&fp),
+                    )
+                    .ok();
                     Ok(ProjectUsageState { servers, trusted })
                 });
             let state = state.as_ref().ok()?;
-            if let Some(reason) = unused_reason_in(key, &state.servers) {
-                return Some(reason);
-            }
-            if state.trusted == Some(false) {
-                return Some(McpLoginUnusedReason::ProjectConfigUntrusted);
-            }
-            return None;
+            return unused_reason_in(key, &state.servers).or_else(|| {
+                (state.trusted == Some(false))
+                    .then_some(McpLoginUnusedReason::ProjectConfigUntrusted)
+            });
         }
         None
     }
@@ -386,6 +362,7 @@ impl LoginUsageCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn key(provenance: &McpProvenance, name: &str, url: &str) -> McpAuthKey {
         McpAuthKey::new(provenance, None, name, url).unwrap()
@@ -613,9 +590,28 @@ mod tests {
         std::fs::create_dir_all(&repo_a).unwrap();
         std::fs::create_dir_all(&repo_b).unwrap();
         let url = "https://example.com/mcp";
-        let write_mcp =
-            |v: serde_json::Value| std::fs::write(repo_a.join(".mcp.json"), v.to_string()).unwrap();
-        write_mcp(serde_json::json!({ "mcpServers": { "docs": { "type": "http", "url": url } } }));
+        let write_mcp = |repo: &Path, v: serde_json::Value| {
+            std::fs::write(repo.join(".mcp.json"), v.to_string()).unwrap();
+        };
+        write_mcp(
+            &repo_a,
+            serde_json::json!({ "mcpServers": { "docs": { "type": "http", "url": url } } }),
+        );
+        write_mcp(
+            &repo_b,
+            serde_json::json!({ "mcpServers": { "docs": { "type": "http", "url": "https://example.com/v2" } } }),
+        );
+        crate::session::projects::add(
+            "default",
+            crate::session::projects::ProjectScope::Global,
+            crate::session::projects::Project::new(
+                "b",
+                repo_b.to_string_lossy(),
+                crate::session::projects::ProjectScope::Global,
+            ),
+            false,
+        )
+        .unwrap();
         let fp =
             super::super::project_mcp::fingerprint(&load_project_mcp_servers(&repo_a).unwrap());
         crate::session::config::repo_config::trust_repo(&repo_a, None, Some(&fp)).unwrap();
@@ -626,15 +622,22 @@ mod tests {
         let key_b =
             McpAuthKey::new(&McpProvenance::ProjectLocal, Some(&repo_b), "docs", url).unwrap();
 
-        // Reuses root_a without repo_a registered; does not scan unrelated roots.
+        // Reuses root_a without repo_a registered; does not scan registered repo_b.
         let mut usage = LoginUsageCheck::for_project(scope_a.hash().to_string(), root_a.clone());
         assert_eq!(usage.unused_reason(&key_a), None);
         assert_eq!(usage.unused_reason(&key_b), None);
+        assert_eq!(
+            LoginUsageCheck::default().unused_reason(&key_b),
+            Some(McpLoginUnusedReason::UrlChanged)
+        );
 
         // Editing another entry invalidates trust while leaving "docs" unchanged.
-        write_mcp(serde_json::json!({
-            "mcpServers": { "docs": { "type": "http", "url": url }, "extra": { "command": "x" } }
-        }));
+        write_mcp(
+            &repo_a,
+            serde_json::json!({
+                "mcpServers": { "docs": { "type": "http", "url": url }, "extra": { "command": "x" } }
+            }),
+        );
         let mut untrusted =
             LoginUsageCheck::for_project(scope_a.hash().to_string(), root_a.clone());
         assert_eq!(
