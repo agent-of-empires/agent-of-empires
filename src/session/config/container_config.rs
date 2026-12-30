@@ -1167,18 +1167,22 @@ fn check_shared_credential(
         }
         Ok(())
     };
-    // Taking a missing lock would create it.
-    let decided = if shared.with_extension("lock").symlink_metadata().is_ok() {
-        crate::hooks::with_config_lock_policy(&shared, "lock", SymlinkPolicy::Never, decide)
-    } else {
-        // The sync creates its root and lock first: fail where it could not.
-        match shared.ancestors().skip(1).find(|dir| dir.exists()) {
-            Some(dir) => nix::unistd::access(dir, nix::unistd::AccessFlags::W_OK)
-                .with_context(|| format!("creating the lock of {}", shared.display()))
-                .and_then(|()| decide()),
-            None => decide(),
-        }
-    };
+    let decided = crate::hooks::with_existing_config_lock_policy(
+        &shared,
+        "lock",
+        SymlinkPolicy::Never,
+        |locked| {
+            if locked {
+                return decide();
+            }
+            // The sync creates its root and lock first: fail where it could not.
+            if let Some(dir) = shared.ancestors().skip(1).find(|dir| dir.exists()) {
+                nix::unistd::access(dir, nix::unistd::AccessFlags::W_OK)
+                    .with_context(|| format!("creating the lock of {}", shared.display()))?;
+            }
+            decide()
+        },
+    );
     match decided.map_err(|error| unfolded(error, credential, &shared, copy, fold, needs_shared)) {
         Err(error) if error.is::<HiddenCredentialCopy>() => Err(error),
         // The sync only warns about any other failure.
@@ -2952,10 +2956,17 @@ pub fn login_capable_agents() -> impl Iterator<Item = &'static str> {
         })
 }
 
-/// The file's content read under its config lock; `None` when absent or empty.
-/// A missing file is not locked: taking the lock would create its root and lock file.
-/// A file over the cap is an error, so no login is started over it.
+/// Reads an existing credential under its config lock, creating the lock if necessary.
 pub(crate) fn read_shared_credential(path: &Path) -> Result<Option<String>> {
+    read_shared_credential_with(path, true)
+}
+
+/// The preflight takes an existing lock but never creates one.
+pub(crate) fn inspect_shared_credential(path: &Path) -> Result<Option<String>> {
+    read_shared_credential_with(path, false)
+}
+
+fn read_shared_credential_with(path: &Path, create_lock: bool) -> Result<Option<String>> {
     let (Some(root), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
     else {
         return Ok(None);
@@ -2963,16 +2974,21 @@ pub(crate) fn read_shared_credential(path: &Path) -> Result<Option<String>> {
     if std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return Ok(None);
     }
-    crate::hooks::with_config_lock_policy(path, "lock", SymlinkPolicy::Never, || {
-        match read_credential_file(root, name, SymlinkPolicy::Never)? {
-            CredentialRead::Present(content) => Ok(Some(content)),
-            CredentialRead::Absent => Ok(None),
-            CredentialRead::Oversized => anyhow::bail!(
-                "{} is over the {STORE_FILE_READ_MAX} byte cap; delete it to log in again",
-                path.display()
-            ),
-        }
-    })
+    let read = || match read_credential_file(root, name, SymlinkPolicy::Never)? {
+        CredentialRead::Present(content) => Ok(Some(content)),
+        CredentialRead::Absent => Ok(None),
+        CredentialRead::Oversized => anyhow::bail!(
+            "{} is over the {STORE_FILE_READ_MAX} byte cap; delete it to log in again",
+            path.display()
+        ),
+    };
+    if create_lock {
+        crate::hooks::with_config_lock_policy(path, "lock", SymlinkPolicy::Never, read)
+    } else {
+        crate::hooks::with_existing_config_lock_policy(path, "lock", SymlinkPolicy::Never, |_| {
+            read()
+        })
+    }
 }
 
 /// Creates the file as `{}` under its config lock when it holds nothing, the

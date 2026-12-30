@@ -88,6 +88,21 @@ fn identity_publisher_mount_matches(
     Ok(container.mount_fingerprint_matches(config)? == Some(true))
 }
 
+/// The strict relaunch check must not create even a credential lock file.
+enum SharedCredentialRead {
+    Inspect,
+    CreateLock,
+}
+
+impl SharedCredentialRead {
+    fn read(self, path: &Path) -> Result<Option<String>> {
+        match self {
+            Self::Inspect => container_config::inspect_shared_credential(path),
+            Self::CreateLock => container_config::read_shared_credential(path),
+        }
+    }
+}
+
 /// How long a resolved `host_hooks.before_start` environment stays good for the next
 /// container come-up. A session held longer re-runs the hook, so it never starts on a stale
 /// minted token.
@@ -1125,7 +1140,14 @@ impl Instance {
         repo_session: Option<&crate::session::config::SessionConfig>,
     ) -> Result<(), SandboxLoginRequired> {
         let hook_env = self.trusted_before_start_env(config, std::time::Duration::ZERO);
-        match self.sandbox_login_gate_with(config, repo_session, None, &[], hook_env) {
+        match self.sandbox_login_gate_with(
+            config,
+            repo_session,
+            None,
+            &[],
+            hook_env,
+            SharedCredentialRead::CreateLock,
+        ) {
             Some((container_config::LoginGate::LoginRequired, target)) => {
                 Err(self.login_required(&target))
             }
@@ -1172,7 +1194,8 @@ impl Instance {
 
     #[cfg(test)]
     pub(crate) fn test_launchable_strict(&self) -> anyhow::Result<()> {
-        self.ensure_sandbox_launchable_strict(&self.test_store())
+        let config = self.admission_config(&self.test_store())?;
+        self.ensure_sandbox_launchable_strict(&config)
     }
 
     #[cfg(test)]
@@ -1229,10 +1252,10 @@ impl Instance {
             request_env: request_env.to_vec(),
         });
         let gate = self.resolve_before_start_if_refused(
-            store,
             &config,
             launch_agent,
             request_env,
+            |this| this.try_reconcile_from_store(store),
             run_hook,
         )?;
         self.admission_result(gate)
@@ -1244,10 +1267,10 @@ impl Instance {
     /// run, and the decision is taken on the environment just resolved.
     fn resolve_before_start_if_refused(
         &mut self,
-        store: &dyn SessionStore,
         config: &crate::session::LaunchConfig,
         launch_agent: Option<&str>,
         request_env: &[(String, String)],
+        reconcile: impl FnOnce(&mut Self) -> Result<bool>,
         run_hook: &mut impl BeforeStartHook,
     ) -> anyhow::Result<Option<(container_config::LoginGate, container_config::LoginTarget)>> {
         let margin = std::time::Duration::ZERO;
@@ -1267,11 +1290,12 @@ impl Instance {
             launch_agent,
             request_env,
             self.trusted_before_start_env(config, margin),
+            SharedCredentialRead::CreateLock,
         );
         if refused(&gate) && self.before_start_hook_pending(config, margin) {
             // The hook's environment is built from the reconciled row, and the reconciled
             // row may decide differently before any hook is needed.
-            if let Err(error) = self.try_reconcile_from_store(store) {
+            if let Err(error) = reconcile(self) {
                 tracing::warn!(
                     target: "session.store",
                     session = %self.id,
@@ -1285,11 +1309,18 @@ impl Instance {
                 launch_agent,
                 request_env,
                 self.trusted_before_start_env(config, margin),
+                SharedCredentialRead::CreateLock,
             );
             if refused(&gate) && self.before_start_hook_pending(config, margin) {
                 let resolved = self.resolve_before_start_in_slot(config, margin, run_hook)?;
-                gate =
-                    self.sandbox_login_gate_with(config, None, launch_agent, request_env, resolved);
+                gate = self.sandbox_login_gate_with(
+                    config,
+                    None,
+                    launch_agent,
+                    request_env,
+                    resolved,
+                    SharedCredentialRead::CreateLock,
+                );
             }
         }
         Ok(gate)
@@ -1300,14 +1331,17 @@ impl Instance {
     /// was never resolved, its resolution expired, would expire within a restart's safety
     /// margin, or a concurrent come-up consumed it. [`Self::preflight_relaunch`] tells those
     /// apart.
-    fn ensure_sandbox_launchable_strict(&self, store: &dyn SessionStore) -> anyhow::Result<()> {
-        let config = self.admission_config(store)?;
+    fn ensure_sandbox_launchable_strict(
+        &self,
+        config: &crate::session::LaunchConfig,
+    ) -> anyhow::Result<()> {
         let gate = self.sandbox_login_gate_with(
-            &config,
+            config,
             None,
             None,
             &[],
-            self.trusted_before_start_env(&config, RESTART_RESOLUTION_MARGIN),
+            self.trusted_before_start_env(config, RESTART_RESOLUTION_MARGIN),
+            SharedCredentialRead::Inspect,
         );
         self.admission_result(gate)
     }
@@ -1327,7 +1361,7 @@ impl Instance {
                     .as_ref()
                     .is_some_and(|sandbox| sandbox.provider != self.agent_provider);
         let hook_due = self.before_start_hook_pending(&config, RESTART_RESOLUTION_MARGIN);
-        let login = self.ensure_sandbox_launchable_strict(store);
+        let login = self.ensure_sandbox_launchable_strict(&config);
         if login.is_err() {
             if !hook_due {
                 return login.map(|()| false);
@@ -1646,11 +1680,12 @@ impl Instance {
             launch_agent,
             request_env,
             self.trusted_before_start_env(&config, std::time::Duration::ZERO),
+            SharedCredentialRead::CreateLock,
         )
     }
 
-    /// [`Self::sandbox_login_gate`] on an explicit `before_start` environment: the one a
-    /// come-up has just minted, which is not resolved in any slot.
+    /// The gate with an explicit `before_start` environment and credential read mode.
+    /// A come-up can pass the environment it just minted, even without a slot resolution.
     fn sandbox_login_gate_with(
         &self,
         config: &crate::session::LaunchConfig,
@@ -1658,6 +1693,7 @@ impl Instance {
         launch_agent: Option<&str>,
         request_env: &[(String, String)],
         hook_env: Vec<(String, String)>,
+        credential_read: SharedCredentialRead,
     ) -> Option<(container_config::LoginGate, container_config::LoginTarget)> {
         if !self.is_sandboxed() {
             return None;
@@ -1695,11 +1731,12 @@ impl Instance {
                 request_env,
                 hook_env,
             ),
-            || {
-                container_config::read_shared_credential(&target.credential).unwrap_or_else(|e| {
-                tracing::warn!(target: "session.profile", session = %self.id, "Failed to read the shared credential: {e:#}");
-                None
-            })
+            || match credential_read.read(&target.credential) {
+                Ok(content) => content,
+                Err(error) => {
+                    tracing::warn!(target: "session.profile", session = %self.id, "Failed to read the shared credential: {error:#}");
+                    None
+                }
             },
         );
         Some((gate, target))
@@ -2377,6 +2414,7 @@ impl Instance {
                     admission.agent.as_deref(),
                     &admission.request_env,
                     minted,
+                    SharedCredentialRead::CreateLock,
                 );
                 this.admission_result(gate)?;
             }
@@ -2607,6 +2645,50 @@ mod tests {
         let mut host = sandboxed_instance("claude");
         host.sandbox_info = None;
         assert_eq!(host.ensure_sandbox_login(), Ok(()));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    fn strict_relaunch_login_gate_does_not_create_a_lock_but_admission_does() -> Result<()> {
+        let (_hg, _, _base) = crate::hooks::test_support::BaseGuard::ready();
+        let home = tempfile::TempDir::new()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _unset = hook_env_unset();
+        set_shared_credential_mode(SharedCredentialMode::SeparateLogin);
+        let mut claude = sandboxed_instance("claude");
+        claude.project_path = crate::session::test_support::project_dir(home.path());
+        let config = claude.test_launch_config();
+        let credential = claude.sandbox_login_request().unwrap().credential;
+        let lock_path = credential.with_extension("lock");
+
+        assert!(required_error(
+            claude.ensure_sandbox_launchable_strict(&config)
+        ));
+        assert!(!credential.parent().unwrap().try_exists()?);
+
+        write_shared_credential(home.path(), "{}");
+        assert!(required_error(
+            claude.ensure_sandbox_launchable_strict(&config)
+        ));
+        assert!(!lock_path.try_exists()?);
+
+        write_shared_credential(home.path(), &usable_credential());
+        claude.ensure_sandbox_launchable_strict(&config)?;
+        assert!(!lock_path.try_exists()?);
+
+        let gate = claude.resolve_before_start_if_refused(
+            &config,
+            None,
+            &[],
+            |_| panic!("valid shared credentials must not require store reconciliation"),
+            &mut |_: &mut Instance, _: &crate::session::LaunchConfig| -> Result<()> {
+                panic!("valid shared credentials must not require a hook")
+            },
+        )?;
+        claude.admission_result(gate)?;
+        assert!(lock_path.is_file());
+        Ok(())
     }
 
     /// A launch on another auth route (a cloud provider pick, an API key or token in the
