@@ -68,7 +68,7 @@ fn may_be_implied(row: &Map<String, Value>, adapters: &HashMap<String, String>) 
     if ALWAYS_YOLO.contains(&tool) || ALWAYS_YOLO.contains(&text("agent_name")) {
         return true;
     }
-    // A custom agent ran its base's CLI, unless Structured view ran its own adapter.
+    // A custom agent ran its base's CLI, unless Structured view runs its own adapter.
     let own_adapter = text("view") == "structured"
         && adapters
             .get(tool)
