@@ -845,7 +845,7 @@ fn render_active(
             labeled("Code: ", code.clone(), accent.bold()),
             Some(("Code: ", code.chars().count() as u16, code.clone())),
         ));
-        const COPY: &str = "click to copy";
+        const COPY: &str = "press C to copy";
         rows.push((
             1,
             labeled("Link: ", COPY.to_owned(), accent),
@@ -1115,7 +1115,7 @@ fn render_help_overlay(
 ) {
     let is_tunnel = mode == ServeMode::Tunnel;
     let width = 72.min(area.width.saturating_sub(4));
-    let height = (if is_tunnel { 21 } else { 15 }).min(area.height.saturating_sub(4));
+    let height = (if is_tunnel { 22 } else { 15 }).min(area.height.saturating_sub(2));
     let dialog_area = centered_rect(area, width, height);
 
     let heading = Style::default()
@@ -1137,6 +1137,7 @@ fn render_help_overlay(
     let mut shortcuts = Vec::new();
     if is_tunnel {
         shortcuts.push(("A / N", "Allow or refuse a new device, when one asks"));
+        shortcuts.push(("C", "Copy the link, while a code for a new device shows"));
         shortcuts.push(("G", "New passphrase (signs every Device out)"));
     }
     shortcuts.extend([
@@ -1445,7 +1446,7 @@ mod tests {
             for shown in [
                 "Open the address on any device and type the code, then choose Allow here.",
                 "Code: BCDF-GHJK",
-                "Link: click to copy",
+                "Link: press C to copy",
                 "Make the window larger to see a QR code.",
                 "A new one follows.",
                 "URL: https://host.tailnet.ts.net/ ",
