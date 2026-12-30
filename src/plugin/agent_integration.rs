@@ -746,10 +746,16 @@ fn selector_floor<'a>(agent: &crate::agents::AgentDef<'a>) -> Vec<&'a str> {
     floor
 }
 
-/// The options a fork template passes.
-fn fork_flags(strategy: crate::agents::ForkStrategy<'_>) -> Vec<&str> {
+/// The options a fork template or flag passes, across both generation arms.
+fn fork_flags<'a>(strategy: crate::agents::ForkStrategy<'a>) -> Vec<&'a str> {
     match strategy {
         crate::agents::ForkStrategy::Template(args) => template_options(args),
+        crate::agents::ForkStrategy::Flag(flag) => vec![flag],
+        crate::agents::ForkStrategy::EitherGeneration { legacy, current } => {
+            let mut flags = fork_flags(*legacy);
+            flags.extend(fork_flags(*current));
+            flags
+        }
         _ => Vec::new(),
     }
 }
@@ -1326,12 +1332,37 @@ pub fn runs_always_yolo(
     }
 }
 
+/// As [`runs_always_yolo`], but true when any generation arm is always-on.
+/// The automatic-start refusal uses this so an unresolved generation is not started.
+pub fn runs_always_yolo_in_any_generation(
+    launch: Option<&aoe_plugin_api::agent_integration::AgentLaunchDeclaration>,
+    tool: &str,
+    view: crate::session::View,
+    agent_acp_cmd: &std::collections::HashMap<String, String>,
+    agent_detect_as: &std::collections::HashMap<String, String>,
+) -> bool {
+    match launch.filter(|_| view == crate::session::View::Terminal) {
+        Some(launch) => launch.yolo.as_ref().is_some_and(yolo_always_on_any_arm),
+        None => crate::acp::runs_always_yolo(tool, view, agent_acp_cmd, agent_detect_as),
+    }
+}
+
 pub(crate) fn yolo_always_on(yolo: &AgentYoloDeclaration) -> bool {
     match yolo {
         AgentYoloDeclaration::Always => true,
         AgentYoloDeclaration::EitherGeneration {
             legacy, current, ..
-        } => yolo_always_on(legacy) || yolo_always_on(current),
+        } => yolo_always_on(legacy) && yolo_always_on(current),
+        AgentYoloDeclaration::Flag { .. } | AgentYoloDeclaration::Env { .. } => false,
+    }
+}
+
+fn yolo_always_on_any_arm(yolo: &AgentYoloDeclaration) -> bool {
+    match yolo {
+        AgentYoloDeclaration::Always => true,
+        AgentYoloDeclaration::EitherGeneration {
+            legacy, current, ..
+        } => yolo_always_on_any_arm(legacy) || yolo_always_on_any_arm(current),
         AgentYoloDeclaration::Flag { .. } | AgentYoloDeclaration::Env { .. } => false,
     }
 }
@@ -6374,6 +6405,7 @@ sandbox = "unsupported"
         for (tool, fork, flags, kept) in [
             ("claude", "", &claude[..], true),
             ("omp", "", &["--fork"][..], true),
+            ("opencode", "", &["--fork"][..], true),
             ("claude", own_fork, &["--session-id"][..], false),
         ] {
             let manifest = format!(
@@ -6483,7 +6515,7 @@ switches = ["--verbose", "--session"]
     /// declaration probe and the fallback listing, for both bundled tools.
     #[test]
     fn only_an_active_reserved_api21_launch_declaration_takes_over_a_fallback() {
-        for tool in ["claude", "omp", "antigravity"] {
+        for tool in ["claude", "omp", "opencode", "antigravity"] {
             let full = |id: &str| bundled_manifest(id, 28, tool, "launch command");
             const AMBIGUOUS: usize = 7;
             // (plugins, taken over)
@@ -6524,9 +6556,13 @@ switches = ["--verbose", "--session"]
                     "{context}"
                 );
                 assert_eq!(
-                    catalog(&registry, std::iter::empty(), std::iter::empty())
-                        .iter()
-                        .any(|agent| agent.tool == tool),
+                    catalog(
+                        &registry,
+                        crate::agents::builtin_tool_names(),
+                        std::iter::empty()
+                    )
+                    .iter()
+                    .any(|agent| agent.tool == tool),
                     // The catalog lists each eligible declaration; ambiguity drops both.
                     *expected,
                     "{context}"
@@ -6783,7 +6819,7 @@ switches = ["--verbose", "--session"]
     #[serial_test::serial]
     fn a_reserved_takeover_hides_the_fallback_until_it_is_disabled_or_removed() {
         let isolated = isolated_registry();
-        for tool in ["claude", "omp", "antigravity"] {
+        for tool in ["claude", "omp", "opencode", "antigravity"] {
             let manifest = |id: &str| bundled_manifest(id, 28, tool, "launch command");
             let listed = || crate::agents::listed_agents().any(|agent| agent.name == tool);
             let mut instance = Instance::new("takeover", isolated.home.path().to_str().unwrap());

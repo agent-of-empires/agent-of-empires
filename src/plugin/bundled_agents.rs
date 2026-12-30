@@ -79,7 +79,8 @@ static OPENCODE_MANIFEST: LazyLock<aoe_plugin_api::PluginManifest> = LazyLock::n
 });
 static OPENCODE_DATA: LazyLock<DefinitionData<'static>> =
     LazyLock::new(|| DefinitionData::new(&OPENCODE_MANIFEST.agent_integrations[0]));
-/// The declaration cannot express the pane detector or the store fork yet.
+/// The declaration cannot express the pane detector, the store fork or OpenCode's
+/// preassigned host capture yet.
 static OPENCODE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
     let mut definition = OPENCODE_DATA
         .definition(&OPENCODE_MANIFEST.agent_integrations[0], false)
@@ -87,6 +88,15 @@ static OPENCODE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
     definition.detect_status = crate::tmux::status_detection::detect_opencode_status;
     definition.pane_detection = crate::agents::PaneDetection::Manifest;
     definition.set_default_command = true;
+    definition.session_support = Some(SessionSupport {
+        resume: ResumeStrategy::Flag("--session"),
+        capture: Some(SessionCaptureSpec {
+            backend: SessionCaptureBackend::OpenCode,
+            host: SessionCaptureContext::Preassigned,
+            sandbox: SessionCaptureContext::Unsupported,
+            preassign: false,
+        }),
+    });
     definition.fork_strategy = ForkStrategy::EitherGeneration {
         legacy: &ForkStrategy::Flag("--fork"),
         current: &ForkStrategy::ServeFork,

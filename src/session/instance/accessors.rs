@@ -1298,6 +1298,9 @@ impl Instance {
                             let Some(yolo) = definition.yolo.as_ref() else {
                                 return false;
                             };
+                            if !yolo.always_on() {
+                                return false;
+                            }
                             let generation = if definition.spans_agent_generations {
                                 self.host_agent_command(definition, None).map_or(
                                     crate::agents::AgentGeneration::Unknown,

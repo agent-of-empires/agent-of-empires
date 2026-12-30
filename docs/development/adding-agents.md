@@ -34,7 +34,7 @@ Each level is additive; do only what the agent supports.
 | 4. Session resume | A restart resumes the same native conversation | A `session_support` contract with verified resume argv |
 | 5. Sandbox | Runs isolated with host config synced in | A `BUILTIN_MOUNTS` row plus a Dockerfile install |
 
-Levels 3 and 4 are independent. `session_support` declares verified native resume argv; its optional capture spec is the only backend allowed to supply an id, with each environment explicitly `PaneScoped`, `ManagedExclusiveStore`, or `Unsupported`. Use `capture: None` for argv-only support, and omit `session_support` entirely when the resume argv itself is unverified. Managed-store capture additionally requires a physically per-instance store, a cwd match, a launch-time floor, and a cross-process ownership lease.
+Levels 3 and 4 are independent. `session_support` declares verified native resume argv; its optional capture spec is the only backend allowed to supply an id, with each environment explicitly `PaneScoped`, `Preassigned`, `ManagedExclusiveStore`, or `Unsupported`. Use `capture: None` for argv-only support, and omit `session_support` entirely when the resume argv itself is unverified. Managed-store capture additionally requires a physically per-instance store, a cwd match, a launch-time floor, and a cross-process ownership lease.
 
 ## Steps
 

@@ -796,62 +796,6 @@ pub(crate) const fn agent(
 
 static AGENTS: &[AgentDef<'static>] = &[
     AgentDef {
-        oneshot_flag: Some("run"),
-        aliases: &["open-code"],
-        // 2.x dropped the inlined permission object and the root fork flag, and
-        // serves the fork endpoint under `/api` where 1.x used no prefix, so
-        // both generations are declared and the launch resolves against the one
-        // the installed build speaks.
-        yolo: Some(YoloMode::EitherGeneration {
-            legacy: &YoloMode::EnvVar("OPENCODE_PERMISSION", r#"{"*":"allow"}"#),
-            current: &YoloMode::CliFlag("--auto"),
-        }),
-        set_default_command: true,
-        detect_status: status_detection::detect_opencode_status,
-        pane_detection: PaneDetection::Manifest,
-        session_support: session_support(
-            ResumeStrategy::Flag("--session"),
-            SessionCaptureBackend::OpenCode,
-            SessionCaptureContext::Preassigned,
-            SessionCaptureContext::Unsupported,
-        ),
-        fork_strategy: ForkStrategy::EitherGeneration {
-            legacy: &ForkStrategy::Flag("--fork"),
-            current: &ForkStrategy::ServeFork,
-        },
-        spans_agent_generations: true,
-        ready_markers: &["ask anything"],
-        permission_response: Some(PermissionResponse {
-            allow: &[KeyToken::Named("Enter")],
-            allow_always: Some(&[
-                KeyToken::Named("Right"),
-                KeyToken::Named("Enter"),
-                KeyToken::Named("Enter"),
-            ]),
-            deny: &[
-                KeyToken::Named("Right"),
-                KeyToken::Named("Right"),
-                KeyToken::Named("Enter"),
-            ],
-        }),
-        managed_argv: Some(ManagedArgv {
-            value_options: &["--model", "-m", "--agent", "--prompt"],
-            switches: &[
-                "--auto",
-                "--yolo",
-                "--dangerously-skip-permissions",
-                "--verbose",
-            ],
-            ..ManagedArgv::EMPTY
-        }),
-        display_name: "OpenCode",
-        ..agent(
-            "opencode",
-            "opencode",
-            "curl -fsSL https://opencode.ai/install | bash",
-        )
-    },
-    AgentDef {
         oneshot_flag: Some("-p"),
         aliases: &["mistral-vibe"],
         detection: DetectionMethod::RunWithArg("vibe", "--version"),
@@ -1834,13 +1778,11 @@ pub fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
     let (before_kimi, remaining) = builtins.split_at(kimi);
     claude
         .into_iter()
+        .chain(crate::plugin::bundled_agents::definition("opencode"))
         .chain(before_kimi)
         .chain(crate::plugin::bundled_agents::definition("antigravity"))
         .chain(remaining)
-        .chain(bundled.filter(|agent| {
-            agent.name != "antigravity"
-                && !builtins.iter().any(|builtin| builtin.name == agent.name)
-        }))
+        .chain(bundled.filter(|agent| agent.name != "antigravity" && agent.name != "opencode"))
 }
 
 /// Whether `agent` is a native definition, not one built from a plugin declaration.
@@ -2516,7 +2458,7 @@ mod tests {
     /// A preassigning spec mints in the context in use, and only where that context is pane scoped.
     #[test]
     fn preassign_mints_only_in_a_pane_scoped_context_in_use() {
-        use SessionCaptureContext::{ManagedExclusiveStore, PaneScoped, Unsupported};
+        use SessionCaptureContext::{ManagedExclusiveStore, PaneScoped, Preassigned, Unsupported};
         let spec = |host, sandbox, preassign| SessionCaptureSpec {
             backend: SessionCaptureBackend::ExtensionSidecar,
             host,
@@ -2529,20 +2471,8 @@ mod tests {
             (Unsupported, PaneScoped, true, true, true),
             (Unsupported, PaneScoped, true, false, false),
             (PaneScoped, PaneScoped, true, true, true),
-            (
-                ManagedExclusiveStore,
-                ManagedExclusiveStore,
-                true,
-                false,
-                false,
-            ),
-            (
-                ManagedExclusiveStore,
-                ManagedExclusiveStore,
-                true,
-                true,
-                false,
-            ),
+            (Preassigned, ManagedExclusiveStore, true, false, false),
+            (Preassigned, ManagedExclusiveStore, true, true, false),
             (PaneScoped, PaneScoped, false, false, false),
         ] {
             assert_eq!(

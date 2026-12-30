@@ -55,8 +55,8 @@ mod legacy {
             Some(Omp) => Some(ManagedArgumentPolicy::Omp),
             Some(Pi) => Some(ManagedArgumentPolicy::Pi),
             Some(PrimeAgent) => Some(ManagedArgumentPolicy::Prime),
-            Some(OpenCode) => Some(ManagedArgumentPolicy::OpenCode),
             Some(Codex) => Some(ManagedArgumentPolicy::Codex),
+            Some(OpenCode) => Some(ManagedArgumentPolicy::OpenCode),
             Some(Claude) => Some(ManagedArgumentPolicy::Claude),
             Some(Gemini | HookSidecar | Hermes | Kimi) => Some(ManagedArgumentPolicy::Generic),
             // A plugin-declared agent has no core argv table; the tool-name fallback
