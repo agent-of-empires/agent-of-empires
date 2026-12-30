@@ -2,27 +2,13 @@
 //! must reach the pane intact, since `send-keys -l` reads a trailing `;` as a
 //! command separator (#1942).
 
+use agent_of_empires::tmux::test_helpers::TmuxTestSession;
 use agent_of_empires::tmux::{self, Session};
 use serial_test::serial;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::common::tmux_socket;
-
-struct KillSession<'a> {
-    socket: &'a std::path::Path,
-    name: &'a str,
-}
-
-impl Drop for KillSession<'_> {
-    fn drop(&mut self) {
-        let _ = Command::new("tmux")
-            .arg("-S")
-            .arg(self.socket)
-            .args(["kill-session", "-t", self.name])
-            .output();
-    }
-}
 
 #[test]
 #[serial]
@@ -36,10 +22,7 @@ fn send_keys_keeps_a_trailing_semicolon() {
     _env.bind(home.path());
     let socket = tmux_socket();
     let name = format!("{}send_keys_semicolon", tmux::SESSION_PREFIX);
-    let _cleanup = KillSession {
-        socket: &socket,
-        name: &name,
-    };
+    let _cleanup = TmuxTestSession::from_name(name.as_str());
     let session = Session::from_name(&name);
     session
         .create(

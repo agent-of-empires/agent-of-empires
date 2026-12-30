@@ -240,7 +240,7 @@ mod tests {
     use crate::tmux::test_helpers::{
         create_grouped_session, create_session, pane_field, require_tmux, TmuxTestSession,
     };
-    use crate::tmux::{tmux_command, SESSION_PREFIX};
+    use crate::tmux::{append_session_kind_args, tmux_command, SESSION_PREFIX};
 
     const ID: &str = "7ea0d15c";
 
@@ -253,14 +253,10 @@ mod tests {
 
     fn start_named(name: String, kind: SessionKind) -> TmuxTestSession {
         let session = TmuxTestSession::from_name(name);
-        create_session(session.name(), &["sleep 60"]);
-        tmux(&[
-            "set-option",
-            "-t",
-            session.name(),
-            KIND_OPTION,
-            kind.as_marker(),
-        ]);
+        let mut args = vec!["sleep 60".to_owned()];
+        append_session_kind_args(&mut args, session.name(), kind);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        create_session(session.name(), &args);
         session
     }
 

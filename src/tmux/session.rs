@@ -5703,20 +5703,15 @@ mod tests {
                 "-y",
                 "10",
                 r#"sh -c 'read -r line; printf "got:<%s>" "$line"; sleep 60'"#,
-            ],
-        );
-        // What a hook prints comes back with the acknowledgement of each key.
-        assert!(crate::tmux::tmux_command()
-            .args([
+                ";",
+                // What a hook prints comes back with the acknowledgement of each key.
                 "set-hook",
                 "-t",
                 &name,
                 "after-send-keys",
                 "display-message -p hooked",
-            ])
-            .status()
-            .expect("tmux set-hook")
-            .success());
+            ],
+        );
         // The global session-existence cache has a short TTL and can be
         // refreshed by unrelated concurrent tests between session creation
         // and this check; inject directly so `exists()` can't false-negative.
@@ -6266,19 +6261,23 @@ mod tests {
         let guard = TmuxTestSession::new("aoe_test_splitpane");
         let session_name = guard.name().to_string();
 
-        create_session(&session_name, &["-x", "80", "-y", "24", "exec sleep 30"]);
-        assert!(crate::tmux::tmux_command()
-            .args([
+        create_session(
+            &session_name,
+            &[
+                "-x",
+                "80",
+                "-y",
+                "24",
+                "exec sleep 30",
+                ";",
                 "set-option",
                 "-p",
                 "-t",
                 &session_name,
                 "remain-on-exit",
                 "on",
-            ])
-            .status()
-            .expect("tmux set-option")
-            .success());
+            ],
+        );
         let agent_pane = only_pane_id(&session_name);
 
         let output = crate::tmux::tmux_command()
@@ -6768,19 +6767,19 @@ mod tests {
     fn kill_retains_the_last_pane_until_exact_session_removal() {
         if std::env::var_os("AOE_TEST_KILL_LAST_PANE_CHILD").is_some() {
             let name = "aoe_test_last_pane_teardown";
-            create_session(name, &["exec sleep 120"]);
-            assert!(crate::tmux::tmux_command()
-                .args([
+            create_session(
+                name,
+                &[
+                    "exec sleep 120",
+                    ";",
                     "set-option",
                     "-p",
                     "-t",
                     &format!("={name}:^"),
                     "remain-on-exit",
                     "off",
-                ])
-                .status()
-                .expect("tmux set-option")
-                .success());
+                ],
+            );
             let session = Session::from_name(name);
             session
                 .kill()

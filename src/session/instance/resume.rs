@@ -2694,7 +2694,6 @@ command = "prime-agent"
                 .unwrap();
 
             let tmux_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-            drop(crate::tmux::test_helpers::TmuxTestSession::from_name(&tmux_name));
             let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(tmux_name);
             let outcome = inst.start_with_resume_fallback(None, true, ResumeAttemptPolicy::Allow);
 
@@ -3162,10 +3161,6 @@ command = "prime-agent"
             .unwrap();
 
         let tmux_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-        drop(crate::tmux::test_helpers::TmuxTestSession::from_name(
-            &tmux_name,
-        ));
-
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(tmux_name.clone());
         let observed = std::rc::Rc::new(std::cell::Cell::new(false));
         let observed_in_probe = observed.clone();

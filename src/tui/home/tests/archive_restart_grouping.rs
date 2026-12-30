@@ -719,6 +719,7 @@ fn tui_send_refuses_a_shelved_live_pane() {
             let inst = env.view.instance_at(0).clone();
             env.view.mutate_instance(&inst.id, shelve);
             let pane = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+            let _guard = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.as_str());
             crate::tmux::test_helpers::create_session(&pane, &["sleep", "60"]);
             crate::tmux::refresh_session_cache();
 
@@ -750,9 +751,6 @@ fn tui_send_refuses_a_shelved_live_pane() {
                     dialog.message()
                 );
             }
-            let _ = crate::tmux::tmux_command()
-                .args(["kill-session", "-t", &pane])
-                .output();
             assert!(
                 env.view
                     .get_instance(&inst.id)

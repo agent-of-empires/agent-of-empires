@@ -8518,6 +8518,7 @@ async fn send_refuses_a_live_pane_a_peer_shelved() {
             })
             .unwrap();
         let pane = crate::tmux::Session::generate_name(&id, &inst.title);
+        let _guard = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.as_str());
         crate::tmux::test_helpers::create_session(&pane, &["sleep", "60"]);
         crate::tmux::refresh_session_cache();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
@@ -8532,9 +8533,6 @@ async fn send_refuses_a_live_pane_a_peer_shelved() {
         )
         .await
         .into_response();
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &pane])
-            .output();
         assert_eq!(response.status(), want, "stored_row={stored_row}");
         if stored_row {
             assert!(storage.load().unwrap()[0].is_archived());

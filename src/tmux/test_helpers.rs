@@ -26,12 +26,13 @@ impl TmuxTestSession {
 
 impl Drop for TmuxTestSession {
     fn drop(&mut self) {
+        // Never panics: the test may already be unwinding.
         let _ = crate::tmux::run_kill(crate::tmux::tmux_command().args([
             "kill-session",
             "-t",
             &self.name,
         ]));
-        // Never panics: the test may already be unwinding.
+        // `run_kill` skips this wait when the pane had already ended by itself.
         let _ = crate::tmux::wait_for_settled_server(std::time::Duration::from_secs(5));
     }
 }
@@ -50,9 +51,7 @@ pub fn create_session(name: &str, args: &[&str]) {
         .map(|arg| (*arg).to_owned())
         .collect();
     super::utils::append_pane_base_index_args(&mut command, name);
-    let deadline = super::TmuxCommandDeadline::until(
-        std::time::Instant::now() + std::time::Duration::from_secs(5),
-    );
+    let deadline = super::TmuxCommandDeadline::new();
     loop {
         let failure = match deadline.run(crate::tmux::tmux_command().args(&command)) {
             Ok(output) if output.status.success() => return,
@@ -71,9 +70,7 @@ pub fn create_session(name: &str, args: &[&str]) {
     }
 }
 
-/// The server's answer to `list-sessions`, for a failure's diagnostics. Bounded like any tmux
-/// command, since a panic that unwinds into it would otherwise wait on a stuck server.
-pub fn server_state() -> String {
+fn server_state() -> String {
     match crate::tmux::run_tmux_command_with_timeout(
         crate::tmux::tmux_command().arg("list-sessions"),
     ) {
