@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useReducer, useRef } from "react";
 import { shownModals, useFocusTrap } from "../hooks/useFocusTrap";
 import { IS_MAC, SHORTCUTS, SHORTCUTS_BY_ID, formatHelpShortcut } from "../lib/shortcuts";
 import { CAPTION } from "../lib/surfaces";
@@ -34,10 +34,35 @@ const MOBILE_GESTURES = [
 export function HelpOverlay({ onClose, opener }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const wasTop = useRef(false);
+  const takenFrom = useRef<Element | null>(null);
+  const [, renderAgain] = useReducer((n: number) => n + 1, 0);
+  // A dialog over Help can close without App rendering, so watch the page for a change of the top dialog.
   useEffect(() => {
-    // `?` can open Help under About or Tips, which keep the focus.
-    if (shownModals().at(-1) === dialogRef.current) contentRef.current?.focus({ preventScroll: true });
+    const observer = new MutationObserver(() => {
+      if ((shownModals().at(-1) === dialogRef.current) !== wasTop.current) renderAgain();
+    });
+    observer.observe(document.body, { childList: true, subtree: true, attributeFilter: ["hidden", "inert"] });
+    return () => observer.disconnect();
   }, []);
+  // After every render: Help takes the focus once it is the top dialog.
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    const isTop = shownModals().at(-1) === dialog;
+    if (isTop && !wasTop.current && !dialog?.contains(document.activeElement)) {
+      takenFrom.current = document.activeElement;
+      contentRef.current?.focus({ preventScroll: true });
+    }
+    wasTop.current = isTop;
+  });
+  // The dialog that was over Help is gone by then, so the focus goes where that dialog had left it.
+  useEffect(
+    () => () => {
+      const from = takenFrom.current;
+      if (document.activeElement === document.body && from instanceof HTMLElement) from.focus();
+    },
+    [],
+  );
   useFocusTrap(() => dialogRef.current, { restoreFocus: true, opener });
 
   const shortcuts = SHORTCUTS.map((s) => ({

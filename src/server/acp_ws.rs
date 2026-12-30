@@ -24,6 +24,7 @@ use super::login::SocketStop;
 use super::pane::CLOSE_CODE_TRY_AGAIN_LATER;
 use super::session_service::SessionService;
 use super::{AcpBroadcastFrame, AppState};
+use crate::acp::client::PreviewOpened;
 use crate::acp::event_store::last_replay_gap_end;
 use crate::acp::state::{projects_control_state, AcpSessionId, AcpState, AgentName, Event};
 use crate::acp::transcript::TranscriptModel;
@@ -65,6 +66,10 @@ pub struct AcpWsQuery {
     /// Set `handoffs=1` to get raw `PromptHandoffFailed` frames, also with `frames=0`.
     #[serde(default)]
     pub handoffs: Option<u8>,
+    /// Set `preview=1` when the user only sees the session in passing, like the row under the
+    /// TUI's cursor. That is no use of it until the client sends [`PreviewOpened`].
+    #[serde(default)]
+    pub preview: Option<u8>,
     /// The runtime protocol version the client speaks; required from every client.
     #[serde(default)]
     pub protocol: Option<u16>,
@@ -142,6 +147,8 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
     let forward_frames = q.frames.unwrap_or(1) != 0;
     let bounded = q.bounded.unwrap_or(1) != 0;
     let handoffs = q.handoffs == Some(1);
+    let preview = q.preview == Some(1);
+    let mut _view = (!preview).then(|| crate::server::unused::open_view(&state, &session_id));
 
     if socket
         .send(Message::Text(protocol_frame().into()))
@@ -222,7 +229,12 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
                         last_pong_at = Instant::now();
                         continue;
                     }
-                    // Inbound messages from the client are not used today.
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(PreviewOpened { opened }) = serde_json::from_str(&text) {
+                            _view = opened
+                                .then(|| crate::server::unused::open_view(&state, &session_id));
+                        }
+                    }
                     Some(Ok(_)) => continue,
                     Some(Err(e)) => {
                         warn!(target: "acp.ws", "client recv error: {e}");
@@ -1130,15 +1142,17 @@ pub async fn trigger_approval_push(
     let (body, body_shows_target) =
         approval_body(approval, state.web_config.notify_show_request_details);
     let tag = approval_tag(session_id, &approval.nonce.0);
-    send_acp_push(state, session_id, false, |sub, url| AcpNotifyPayload {
-        kind: "notify",
-        title: title.clone(),
-        body: body.clone(),
-        url,
-        tag: tag.clone(),
-        session_id: session_id.to_string(),
-        seq,
-        actions: approval_actions(state, session_id, approval, sub, body_shows_target),
+    send_acp_push(state, session_id, &tag, seq, false, |sub, url| {
+        AcpNotifyPayload {
+            kind: "notify",
+            title: title.clone(),
+            body: body.clone(),
+            url,
+            tag: tag.clone(),
+            session_id: session_id.to_string(),
+            seq,
+            actions: approval_actions(state, session_id, approval, sub, body_shows_target),
+        }
     })
     .await;
 }
@@ -1210,7 +1224,7 @@ fn approval_actions(
     sub: &super::push::Subscription,
     body_shows_target: bool,
 ) -> Vec<super::push::PushAction> {
-    use super::push::{device_id, login_binding, ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
+    use super::push::{device_id, ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
     use crate::acp::approvals::ApprovalOptionKind;
     use crate::acp::protocol::ApprovalDecisionWire;
     if state.read_only
@@ -1221,7 +1235,7 @@ fn approval_actions(
         || approval.options.is_empty()
         // A passphrase daemon trusts only a device bound to the login that registered it, so
         // a row stored before that binding existed gets no buttons until it re-registers.
-        || (state.login_manager.is_enabled() && sub.login_session.is_none())
+        || (state.login_manager.is_enabled() && sub.login.is_none())
     {
         return Vec::new();
     }
@@ -1279,7 +1293,7 @@ fn approval_actions(
                 device: device_id(&sub.endpoint),
                 decision,
                 option_id: Some(option.option_id.clone()),
-                login: sub.login_session.as_deref().map(login_binding),
+                login: sub.login.clone(),
                 owner: Some(super::push::owner_binding(&sub.owner_token_hash)),
                 registration: super::push::registration_binding(&sub.registration),
                 exp,
@@ -1297,8 +1311,7 @@ fn approval_actions(
         .collect()
 }
 
-/// Retract a previously shown approval notification on every device once the approval is
-/// handled.
+/// Retract an approval notification on the devices that got it, once the approval is handled.
 pub async fn trigger_approval_clear_push(
     state: &AppState,
     session_id: &str,
@@ -1306,14 +1319,16 @@ pub async fn trigger_approval_clear_push(
     seq: u64,
 ) {
     let tag = approval_tag(session_id, nonce);
-    send_acp_push(state, session_id, true, |_sub, url| AcpClearPayload {
-        kind: "clear",
-        title: "Resolved",
-        body: "Handled on another device",
-        url,
-        tag: tag.clone(),
-        session_id: session_id.to_string(),
-        seq,
+    send_acp_push(state, session_id, &tag, seq, true, |_sub, url| {
+        AcpClearPayload {
+            kind: "clear",
+            title: "Resolved",
+            body: "Handled on another device",
+            url,
+            tag: tag.clone(),
+            session_id: session_id.to_string(),
+            seq,
+        }
     })
     .await;
 }
@@ -1346,15 +1361,17 @@ pub async fn trigger_question_push(
     let (body, question_shown) =
         question_body(elicitation, state.web_config.notify_show_request_details);
     let tag = question_tag(session_id, &elicitation.nonce.0);
-    send_acp_push(state, session_id, false, |sub, url| AcpNotifyPayload {
-        kind: "notify",
-        title: title.clone(),
-        body: body.clone(),
-        url,
-        tag: tag.clone(),
-        session_id: session_id.to_string(),
-        seq,
-        actions: question_actions(state, session_id, elicitation, sub, question_shown),
+    send_acp_push(state, session_id, &tag, seq, false, |sub, url| {
+        AcpNotifyPayload {
+            kind: "notify",
+            title: title.clone(),
+            body: body.clone(),
+            url,
+            tag: tag.clone(),
+            session_id: session_id.to_string(),
+            seq,
+            actions: question_actions(state, session_id, elicitation, sub, question_shown),
+        }
     })
     .await;
 }
@@ -1427,11 +1444,9 @@ fn lock_screen_question(
         // A URL elicitation has nothing to answer from the lock screen.
         return None;
     };
-    // AskUserQuestion pairs every selectable question with a free-text `_custom` box, so the
-    // form has two fields for the common case. Count only the selectable ones.
-    let mut selectable = questions
-        .iter()
-        .filter(|field| !is_custom_companion(field, questions));
+    // AskUserQuestion pairs every selectable question with an "Other" box, so the form has
+    // two fields for the common case. Count only the selectable ones.
+    let mut selectable = questions.iter().filter(|field| field.other_for.is_none());
     let question = selectable.next()?;
     if selectable.next().is_some() {
         return None;
@@ -1451,13 +1466,13 @@ fn question_actions(
     sub: &super::push::Subscription,
     question_shown: bool,
 ) -> Vec<super::push::PushAction> {
-    use super::push::{device_id, login_binding, ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
+    use super::push::{device_id, ActionPayload, PushAction, ACTION_TOKEN_TTL_SECS};
     if state.read_only
         || !state.web_config.notify_inline_actions
         || state.cityhall_mode
         || !question_shown
         // A passphrase daemon trusts only a device bound to the login that registered it.
-        || (state.login_manager.is_enabled() && sub.login_session.is_none())
+        || (state.login_manager.is_enabled() && sub.login.is_none())
     {
         return Vec::new();
     }
@@ -1500,7 +1515,7 @@ fn question_actions(
             device: device_id(&sub.endpoint),
             field: question.field_key.clone(),
             value: option.value.clone(),
-            login: sub.login_session.as_deref().map(login_binding),
+            login: sub.login.clone(),
             owner: Some(super::push::owner_binding(&sub.owner_token_hash)),
             registration: super::push::registration_binding(&sub.registration),
             exp,
@@ -1520,27 +1535,6 @@ fn question_actions(
     actions
 }
 
-/// The optional `question_N_custom` free-text box the form parser pairs with `question_N`.
-/// A required or non-empty defaulted one is another answer the dashboard would submit.
-fn is_custom_companion(
-    field: &crate::acp::elicitations::ElicitationQuestion,
-    all: &[crate::acp::elicitations::ElicitationQuestion],
-) -> bool {
-    use crate::acp::elicitations::ElicitationFieldKind;
-    field.kind == ElicitationFieldKind::FreeText
-        && !field.required
-        && field.default.as_ref().is_none_or(|value| {
-            matches!(
-                value,
-                crate::acp::elicitations::AnswerValue::Text(text) if text.trim().is_empty()
-            )
-        })
-        && field
-            .field_key
-            .strip_suffix("_custom")
-            .is_some_and(|base| all.iter().any(|other| other.field_key == base))
-}
-
 /// A button submits the full answer, so its label must fit without hiding any of it.
 /// The title is what the notification renders, with whitespace collapsed and display-hiding
 /// characters removed, so labels that render the same collide here.
@@ -1558,14 +1552,16 @@ pub async fn trigger_question_clear_push(
     seq: u64,
 ) {
     let tag = question_tag(session_id, nonce);
-    send_acp_push(state, session_id, true, |_sub, url| AcpClearPayload {
-        kind: "clear",
-        title: "Resolved",
-        body: "Handled on another device",
-        url,
-        tag: tag.clone(),
-        session_id: session_id.to_string(),
-        seq,
+    send_acp_push(state, session_id, &tag, seq, true, |_sub, url| {
+        AcpClearPayload {
+            kind: "clear",
+            title: "Resolved",
+            body: "Handled on another device",
+            url,
+            tag: tag.clone(),
+            session_id: session_id.to_string(),
+            seq,
+        }
     })
     .await;
 }
@@ -1591,15 +1587,17 @@ pub async fn trigger_access_request_push(state: &AppState, session_id: &str, ask
     );
     let body = push_body_snippet(ask);
     let tag = access_request_tag(session_id);
-    send_acp_push(state, session_id, false, |_sub, url| AcpNotifyPayload {
-        kind: "notify",
-        title: title.clone(),
-        body: body.clone(),
-        url,
-        tag: tag.clone(),
-        session_id: session_id.to_string(),
-        seq,
-        actions: Vec::new(),
+    send_acp_push(state, session_id, &tag, seq, false, |_sub, url| {
+        AcpNotifyPayload {
+            kind: "notify",
+            title: title.clone(),
+            body: body.clone(),
+            url,
+            tag: tag.clone(),
+            session_id: session_id.to_string(),
+            seq,
+            actions: Vec::new(),
+        }
     })
     .await;
 }
@@ -1609,14 +1607,16 @@ pub async fn trigger_access_request_push(state: &AppState, session_id: &str, ask
 pub async fn trigger_access_request_clear_push(state: &AppState, session_id: &str, id: u64) {
     let seq = access_request_seqs(id).1;
     let tag = access_request_tag(session_id);
-    send_acp_push(state, session_id, true, |_sub, url| AcpClearPayload {
-        kind: "clear",
-        title: "Resolved",
-        body: "Handled on another device",
-        url,
-        tag: tag.clone(),
-        session_id: session_id.to_string(),
-        seq,
+    send_acp_push(state, session_id, &tag, seq, true, |_sub, url| {
+        AcpClearPayload {
+            kind: "clear",
+            title: "Resolved",
+            body: "Handled on another device",
+            url,
+            tag: tag.clone(),
+            session_id: session_id.to_string(),
+            seq,
+        }
     })
     .await;
 }
@@ -1641,15 +1641,17 @@ pub async fn trigger_plugin_prompt_push(
     );
     let body = push_body_snippet(ask);
     let tag = plugin_prompt_tag(session_id, prompt);
-    send_acp_push(state, session_id, false, |_sub, url| AcpNotifyPayload {
-        kind: "notify",
-        title: title.clone(),
-        body: body.clone(),
-        url,
-        tag: tag.clone(),
-        session_id: session_id.to_string(),
-        seq: prompt,
-        actions: Vec::new(),
+    send_acp_push(state, session_id, &tag, prompt, false, |_sub, url| {
+        AcpNotifyPayload {
+            kind: "notify",
+            title: title.clone(),
+            body: body.clone(),
+            url,
+            tag: tag.clone(),
+            session_id: session_id.to_string(),
+            seq: prompt,
+            actions: Vec::new(),
+        }
     })
     .await;
 }
@@ -1657,15 +1659,17 @@ pub async fn trigger_plugin_prompt_push(
 /// Retract a plugin prompt's notification once it is settled. The tag is the prompt's own, so
 /// the clear's seq sits above the notify's and the service worker drops a notify delivered late.
 pub async fn trigger_plugin_prompt_clear_push(state: &AppState, session_id: &str, prompt: u64) {
-    let tag = plugin_prompt_tag(session_id, prompt);
-    send_acp_push(state, session_id, true, |_sub, url| AcpClearPayload {
-        kind: "clear",
-        title: "Resolved",
-        body: "Handled on another device",
-        url,
-        tag: tag.clone(),
-        session_id: session_id.to_string(),
-        seq: prompt + 1,
+    let (tag, seq) = (plugin_prompt_tag(session_id, prompt), prompt + 1);
+    send_acp_push(state, session_id, &tag, seq, true, |_sub, url| {
+        AcpClearPayload {
+            kind: "clear",
+            title: "Resolved",
+            body: "Handled on another device",
+            url,
+            tag: tag.clone(),
+            session_id: session_id.to_string(),
+            seq,
+        }
     })
     .await;
 }
@@ -1750,10 +1754,17 @@ fn collapse_whitespace(s: &str) -> String {
 }
 
 /// Shared sender for the dedicated ACP "needs your attention" pushes (approval and
-/// question) and their matching clear pushes. A clear shows nothing, so it skips
-/// subscriptions whose browser revokes push after silent deliveries (#2491).
-async fn send_acp_push<T, F>(state: &AppState, session_id: &str, silent: bool, make_payload: F)
-where
+/// question) and their matching clear pushes. A clear shows nothing, so it goes only to devices
+/// that got the notification, and to none whose browser revokes push after silent deliveries
+/// (#2491).
+async fn send_acp_push<T, F>(
+    state: &AppState,
+    session_id: &str,
+    tag: &str,
+    seq: u64,
+    silent: bool,
+    make_payload: F,
+) where
     T: Serialize,
     F: Fn(&super::push::Subscription, String) -> T,
 {
@@ -1765,11 +1776,17 @@ where
         return;
     }
     let path = format!("/session/{session_id}");
+    let seq = seq as i64;
+    let shown = silent.then(|| push.take_shown(tag, seq));
+    let mut subs = push.store.snapshot().await;
+    if let Some(shown) = shown {
+        subs.retain(|sub| {
+            shown.contains_key(&sub.endpoint) && super::push::accepts_silent_push(sub)
+        });
+    }
     // Approval and question alerts bypass active-device targeting but not the login gate.
-    let subs =
-        super::push::live_subscriptions(push, &state.login_manager, push.store.snapshot().await)
-            .await;
-    if subs.is_empty() {
+    let subs = super::push::live_subscriptions(push, &state.login_manager, subs).await;
+    if subs.is_empty() || (!silent && !push.note_shown(tag, seq, &subs)) {
         return;
     }
     tracing::info!(
@@ -1786,18 +1803,16 @@ where
             return;
         }
     };
-    for sub in subs {
-        if silent && !super::push::accepts_silent_push(&sub) {
-            continue;
-        }
-        let Some(url) = super::push::build_push_url(&sub, &path) else {
-            continue;
-        };
-        if !super::push::subscription_is_current(push, &state.login_manager, &sub).await {
-            continue;
-        }
-        super::push::deliver(push, &client, &sub, &make_payload(&sub, url), 60).await;
-    }
+    let messages = subs
+        .into_iter()
+        .filter_map(|sub| {
+            let url = super::push::build_push_url(&sub, &path)?;
+            let payload = make_payload(&sub, url);
+            Some((sub, payload))
+        })
+        .collect();
+    let login = &state.login_manager;
+    super::push::deliver_all(push, login, &client, messages, 60, silent).await;
 }
 
 #[cfg(test)]
@@ -2446,6 +2461,7 @@ mod tests {
                     output: Vec::new(),
                     completed_at: at,
                     async_subagent: false,
+                    output_redacted: false,
                 }
             } else {
                 Event::ThinkingEnded
@@ -2947,6 +2963,7 @@ mod tests {
                 output: Vec::new(),
                 completed_at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
                 async_subagent: false,
+                output_redacted: false,
             });
             record(chunk("a"));
             record(chunk("b"));
@@ -3042,6 +3059,7 @@ mod tests {
                 output: Vec::new(),
                 completed_at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
                 async_subagent: false,
+                output_redacted: false,
             },
             8 if turn.is_multiple_of(11) => Event::AgentSwitched {
                 from: "claude".into(),
@@ -3453,7 +3471,7 @@ mod tests {
             created_at: crate::time::Timestamp::now(),
             generation: 0,
             origin: "https://aoe.example.test".into(),
-            login_session: None,
+            login: None,
             registration: "reg-1".into(),
             client: None,
         }
@@ -3801,6 +3819,7 @@ mod tests {
             minimum: None,
             maximum: None,
             default: None,
+            other_for: None,
         }
     }
 
@@ -3842,7 +3861,7 @@ mod tests {
         let push = state.push.clone().unwrap();
         let cookie = "aoe-session-cookie-value";
         let mut sub = subscription("https://p/a");
-        sub.login_session = Some(cookie.into());
+        sub.login = Some(crate::server::push::login_binding(cookie));
         let approval = approval(vec![
             option("proceed_once", ApprovalOptionKind::AllowOnce),
             option("cancel", ApprovalOptionKind::RejectOnce),
@@ -3868,13 +3887,14 @@ mod tests {
     }
 
     #[test]
-    fn question_buttons_ignore_only_an_empty_paired_custom_box() {
+    fn question_buttons_ignore_only_a_paired_other_box() {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         // AskUserQuestion pairs every selectable question with an optional free-text box.
         let mut companion = question("question_0_custom", ElicitationFieldKind::FreeText, &[]);
         companion.required = false;
+        companion.other_for = Some("question_0".into());
         let mut form = elicitation(vec![
             question(
                 "question_0",
@@ -3903,12 +3923,9 @@ mod tests {
             })
         );
 
-        // The dashboard submits a non-empty default with the selected answer, so this form
-        // cannot be answered by signing only the select field.
+        // Unpaired, the box is a question of its own that the button would leave out.
         if let ElicitationKind::Form { questions } = &mut form.kind {
-            questions[1].default = Some(crate::acp::elicitations::AnswerValue::Text(
-                "Use this account too".into(),
-            ));
+            questions[1].other_for = None;
         }
         assert!(
             question_actions(&state, "s1", &form, &subscription("https://p/a"), true).is_empty()
@@ -4082,27 +4099,6 @@ mod tests {
         assert!(actions.is_empty());
     }
 
-    #[test]
-    fn a_required_custom_box_is_a_question_of_its_own() {
-        let dir = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir();
-        let state = action_test_state(dir.path(), |_| {});
-        let mut companion = question("question_0_custom", ElicitationFieldKind::FreeText, &[]);
-        companion.required = true;
-        let form = elicitation(vec![
-            question(
-                "question_0",
-                ElicitationFieldKind::SingleSelect,
-                &["Staging", "Prod"],
-            ),
-            companion,
-        ]);
-        // Answering only the select would leave the required box empty, so no button may.
-        assert!(
-            question_actions(&state, "s1", &form, &subscription("https://p/a"), true).is_empty()
-        );
-    }
-
     #[tokio::test]
     async fn a_push_prunes_a_subscription_whose_login_session_expired() {
         let dir = tempfile::tempdir().unwrap();
@@ -4112,7 +4108,7 @@ mod tests {
         });
         let push = state.push.clone().unwrap();
         let mut sub = subscription("https://p/a");
-        sub.login_session = Some("expired-session".into());
+        sub.login = Some(crate::server::push::login_binding("expired-session"));
         push.store.upsert(sub).await.unwrap();
         let form = elicitation(vec![question(
             "question_0",
@@ -4161,7 +4157,9 @@ mod tests {
         let state = action_test_state(dir.path(), |_| {});
         let push = state.push.clone().unwrap();
         let mut sub = subscription("https://p/a");
-        sub.login_session = Some("session-from-an-earlier-run".into());
+        sub.login = Some(crate::server::push::login_binding(
+            "session-from-an-earlier-run",
+        ));
         push.store.upsert(sub).await.unwrap();
         let form = elicitation(vec![question(
             "question_0",
@@ -4484,6 +4482,7 @@ mod tests {
                 output: Vec::new(),
                 completed_at: Timestamp::now(),
                 async_subagent: false,
+                output_redacted: false,
             });
         }
 

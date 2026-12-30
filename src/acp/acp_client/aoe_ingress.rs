@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex};
 struct Frame {
     admitted: Admitted,
     local_prompt_signals: bool,
-    /// Whether its lease may be taken: live, not replayed history. Decided on
-    /// arrival, as a held frame is released after the load ends.
-    admit_leases: bool,
+    /// Whether a `session/load` was replaying history. Read on arrival, as a
+    /// held frame is released after the load ends.
+    replayed_history: bool,
     /// The prompt epoch when the frame arrived, not when it is released.
     epoch: u64,
     /// The last turn a report on this frame may count for, taken on arrival too.
@@ -36,6 +36,7 @@ pub(super) struct Lifecycle {
 pub(super) struct Delivered {
     pub(super) admitted: Admitted,
     pub(super) local_prompt_signals: bool,
+    pub(super) replayed_history: bool,
     pub(super) epoch: u64,
     pub(super) turn: u64,
     /// Set when its lifecycle primitives may be applied: live, not replayed
@@ -199,6 +200,7 @@ impl AoeIngress {
                 return Ingested::Deliver(vec![Delivered {
                     admitted,
                     local_prompt_signals,
+                    replayed_history: self.is_loading_history(),
                     epoch,
                     turn,
                     lifecycle: None,
@@ -230,7 +232,7 @@ impl AoeIngress {
         let frame = Frame {
             admitted,
             local_prompt_signals,
-            admit_leases: local_prompt_signals && !self.loading_history.load(Ordering::Relaxed),
+            replayed_history: self.is_loading_history(),
             epoch,
             turn,
             envelope: envelope.clone(),
@@ -243,6 +245,7 @@ impl AoeIngress {
             return Ingested::Deliver(vec![Delivered {
                 admitted: frame.admitted,
                 local_prompt_signals,
+                replayed_history: frame.replayed_history,
                 epoch,
                 turn,
                 lifecycle: None,
@@ -262,7 +265,8 @@ impl AoeIngress {
         let mut deliver = Vec::with_capacity(released.len());
         for frame in released {
             let mut lifecycle = None;
-            if let Some(envelope) = frame.envelope.clone().filter(|_| frame.admit_leases) {
+            let takes_leases = frame.local_prompt_signals && !frame.replayed_history;
+            if let Some(envelope) = frame.envelope.clone().filter(|_| takes_leases) {
                 match self.apply_leases(&envelope, now_ms) {
                     Ok((task_open, run_open)) => {
                         lifecycle = Some(Lifecycle {
@@ -292,6 +296,7 @@ impl AoeIngress {
             deliver.push(Delivered {
                 admitted: frame.admitted,
                 local_prompt_signals: frame.local_prompt_signals,
+                replayed_history: frame.replayed_history,
                 epoch: frame.epoch,
                 turn: frame.turn,
                 lifecycle,
@@ -600,9 +605,15 @@ mod tests {
         let held = lease("held", Some(3));
         assert!(ids(i.ingest(frame("h2", held), true, 0, 0)).is_empty());
         i.set_loading_history(false);
+        let mut replayed = Vec::new();
         for n in 0..2 {
-            ids(i.ingest(frame("f", json!(null)), true, 0, n));
+            let Ingested::Deliver(frames) = i.ingest(frame("f", json!(null)), true, 0, n) else {
+                panic!("expected delivery");
+            };
+            replayed.extend(frames.into_iter().map(|d| d.replayed_history));
         }
+        // Two live frames, then the held one, still marked as history.
+        assert_eq!(replayed, [false, false, true]);
         assert!(!i.leases.holds_reset(1), "no historical lease is taken");
         ids(i.ingest(frame("live", lease("new", None)), true, 0, 1));
         assert!(i.leases.working(2), "a live lease after the load applies");

@@ -676,16 +676,19 @@ impl Session {
     async fn on_orphan_check(&mut self, turn: &mut Turn) -> Flow {
         let label = self.shared.session_label.clone();
         let subagents_active = self.shared.subagent_working(now_ms());
+        let background_job_running = self.shared.background_jobs.running();
+        // Either holds the prompt open with no tool call in flight.
+        let work_running = subagents_active || background_job_running;
         let fire = turn
             .watchdog
-            .should_fire(Instant::now(), turn.cfg, subagents_active)
+            .should_fire(Instant::now(), turn.cfg, work_running)
             && !self.shared.aoe.leases.working(now_ms());
         let off_protocol = turn.watchdog.off_protocol_work_seen();
         let grace_secs = turn
             .watchdog
-            .effective_grace(turn.cfg, subagents_active)
+            .effective_grace(turn.cfg, work_running)
             .as_secs();
-        if fire && turn.watchdog.cost_seen() && off_protocol.is_none() && !subagents_active {
+        if fire && turn.watchdog.cost_seen() && off_protocol.is_none() && !work_running {
             // The turn finished but the PromptResponse never came: end cleanly
             // as prompt_complete with no flag set (#2237).
             info!(
@@ -716,6 +719,7 @@ impl Session {
                 off_protocol_work = ?off_protocol,
                 in_flight_tools = turn.watchdog.tool_calls_in_flight_len(),
                 subagents_active,
+                background_job_running,
                 grace_secs,
                 "silent-orphan watchdog fired: no progress past grace and no in-flight tools; sending session/cancel"
             );

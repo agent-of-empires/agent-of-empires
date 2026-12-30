@@ -2,6 +2,7 @@
 
 mod endpoint;
 mod error;
+mod plugin_commands;
 mod runtime;
 pub mod runtime_read;
 mod scope;
@@ -17,6 +18,7 @@ pub use error::{
     ApiErrorCode, ManagedResumeCause, TerminalSwitchReason, ERROR_CODE_HEADER,
     MANAGED_RESUME_ARGUMENT_HEADER, MANAGED_RESUME_CAUSE_HEADER,
 };
+pub use plugin_commands::*;
 pub use runtime::*;
 pub use scope::SessionScope;
 pub use selector::{lookup_session, SessionRef};
@@ -83,6 +85,7 @@ enum ErrorDetails {
     Default,
     SetBase,
     GuardedTerminalRestart,
+    TerminalAttach,
 }
 
 /// Failure from constructing or calling a [`DaemonClient`].
@@ -254,6 +257,7 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::PluginTerminalFailed) => rejection_message(body)
             .unwrap_or_else(|| "The plugin's program did not start; check the Daemon logs".into()),
         Some(ApiErrorCode::PluginTerminalNotFound) => "No installed plugin has this page any more".into(),
+        Some(ApiErrorCode::PluginLinkInvalid) => "This page can't open that link".into(),
         Some(ApiErrorCode::PluginInactive) => "The plugin is off or needs approval".into(),
         Some(ApiErrorCode::SessionNotRunning) => rejection_message(body)
             .unwrap_or_else(|| "The program in this pane is not running".into()),
@@ -358,16 +362,27 @@ impl DaemonClient {
         cookie: &str,
         binding_secret: &str,
     ) -> Result<Self, DaemonClientError> {
-        Self::with_credentials(
-            base_url,
-            vec![
-                (COOKIE, sensitive_header(cookie)?),
-                (
-                    HeaderName::from_static("x-aoe-device-binding"),
-                    sensitive_header(binding_secret)?,
-                ),
-            ],
-        )
+        Self::with_session_and_bearer(base_url, cookie, binding_secret, None)
+    }
+
+    /// Offer a session and a bearer together when the Daemon's auth mode may have changed.
+    pub fn with_session_and_bearer(
+        base_url: &str,
+        cookie: &str,
+        binding_secret: &str,
+        bearer_token: Option<&str>,
+    ) -> Result<Self, DaemonClientError> {
+        let mut credentials = vec![
+            (COOKIE, sensitive_header(cookie)?),
+            (
+                HeaderName::from_static("x-aoe-device-binding"),
+                sensitive_header(binding_secret)?,
+            ),
+        ];
+        if let Some(authorization) = authorization_header(bearer_token)? {
+            credentials.push((AUTHORIZATION, authorization));
+        }
+        Self::with_credentials(base_url, credentials)
     }
 
     fn with_credentials(
@@ -578,6 +593,26 @@ impl DaemonClient {
         self.request_json(self.http.post(url).json(body)).await
     }
 
+    /// `GET /api/plugins/{id}/pages/{page_id}/search`: what the page's plugin finds for `text`.
+    pub async fn search_plugin_page(
+        &self,
+        plugin_id: &str,
+        page_id: &str,
+        text: &str,
+    ) -> Result<PluginSearchResults, DaemonClientError> {
+        let path = format!(
+            "plugins/{}/pages/{}/search",
+            transport::path_segment(plugin_id)?,
+            transport::path_segment(page_id)?
+        );
+        let url = self
+            .sessions_url
+            .join(&path)
+            .map_err(|_| DaemonClientError::Transport)?;
+        self.request_json(self.http.get(url).query(&[("q", text)]))
+            .await
+    }
+
     /// `POST /api/home-terminal`: start the home terminal's first shell, or find the running one.
     pub async fn open_home_terminal(
         &self,
@@ -671,6 +706,26 @@ impl DaemonClient {
             transport::path_segment(session_id)?
         );
         self.request_mutation(self.http.post(url), epoch).await
+    }
+
+    pub async fn terminal_attach_target(
+        &self,
+        query: &TerminalAttachQuery,
+        epoch: &str,
+    ) -> Result<TerminalAttachTarget, DaemonClientError> {
+        let url = format!("{}/terminal-attach", self.sessions_url);
+        let response = self
+            .request_response_with_peer(
+                self.http
+                    .get(url)
+                    .query(query)
+                    .header(RUNTIME_EPOCH_HEADER, epoch),
+                None,
+                ErrorDetails::TerminalAttach,
+            )
+            .await?;
+        validate_receipt_epoch(response.headers(), epoch)?;
+        decode_json(response).await
     }
 
     /// Prepare the agent pane; apply the receipt snapshot before using its target.
@@ -1471,6 +1526,16 @@ impl DaemonClient {
             .await
     }
 
+    pub async fn archive_unused(
+        &self,
+        body: &ArchiveUnusedBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<ArchiveUnusedOutcome>, DaemonClientError> {
+        let url = format!("{}/archive-unused", self.sessions_url);
+        let request = self.http.post(url).json(body).timeout(PURGE_DEADLINE);
+        self.request_mutation_with_outcome(request, epoch).await
+    }
+
     pub async fn mutate_profile(
         &self,
         mutation: &ProfileMutation,
@@ -1636,6 +1701,28 @@ impl DaemonClient {
         let status = response.status();
         if !status.is_success() {
             let code = ApiErrorCode::from_headers(status, response.headers(), false);
+            if details == ErrorDetails::TerminalAttach {
+                let (body, truncated) = if self.is_unix()
+                    && !self.authenticated()
+                    && matches!(
+                        code,
+                        Some(
+                            ApiErrorCode::SessionNotRunning
+                                | ApiErrorCode::SurfaceUnavailable
+                                | ApiErrorCode::LaunchIndeterminate
+                        )
+                    ) {
+                    self.read_error_body(&mut response).await?
+                } else {
+                    (String::new(), false)
+                };
+                return Err(DaemonClientError::Status {
+                    status,
+                    code,
+                    body,
+                    truncated,
+                });
+            }
             if matches!(
                 code,
                 Some(
@@ -1928,7 +2015,8 @@ async fn read_bounded_body(
     limit: usize,
 ) -> Result<Vec<u8>, DaemonClientError> {
     let limit = limit.min(isize::MAX as usize);
-    tokio::time::timeout_at(transport::response_deadline(response), async {
+    let deadline = transport::response_deadline(response);
+    tokio::time::timeout_at(deadline, async {
         if response
             .content_length()
             .is_some_and(|length| length > limit as u64)
@@ -1953,7 +2041,14 @@ async fn read_bounded_body(
         Ok(bytes)
     })
     .await
-    .map_err(|_| DaemonClientError::Timeout)?
+    .map_err(|_| {
+        tracing::debug!(
+            target: "daemon.client",
+            ?deadline,
+            "daemon response body deadline passed"
+        );
+        DaemonClientError::Timeout
+    })?
 }
 
 pub fn native_http_client(
@@ -1975,7 +2070,8 @@ pub fn native_http_client_builder(
     let mut builder = reqwest::Client::builder()
         .timeout(DEFAULT_TIMEOUT)
         .user_agent(concat!("aoe-daemon-client/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::none());
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
     if is_loopback_url(url) {
         builder = builder.no_proxy();
         if url

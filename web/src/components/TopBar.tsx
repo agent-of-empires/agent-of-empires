@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { setHeaderPageSlot } from "../lib/headerSlot";
 import { ChevronLeft, Folder, LayoutGrid, Menu, type LucideIcon } from "lucide-react";
+import { countText } from "../lib/countText";
 import { pageBackRef } from "../lib/pageBackFocus";
 import { getStatusTextClass } from "../lib/session";
 import { headerStatusLine } from "../lib/headerStatusLine";
@@ -14,6 +15,7 @@ import { PluginHeaderStartSegments } from "./plugin/PluginSlots";
 import { SandboxPullChip } from "./SandboxPullChip";
 import { TopBarPluginStrip } from "./plugin/TopBarPluginStrip";
 import { PanelControl, TerminalToggle, type PanelControlProps, type TerminalToggleProps } from "./PanelControl";
+import { needsYouText, type PhoneNeedsYou } from "../hooks/useNeedsYouCount";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useSidebarCountsShown } from "../lib/sidebarCounts";
 import { StrokeIcon } from "./icons";
@@ -65,6 +67,8 @@ interface Props {
   /** Sessions that need you, counted as the sidebar headers count them; the sidebar toggle shows it while the
    *  sidebar is hidden. */
   needsYouCount: number;
+  /** What a phone's ☰ shows instead, counting the plugin pages its drawer lists. */
+  phoneNeedsYou: PhoneNeedsYou;
   /** When true, render a "DEV" badge (in the `status-warning` amber) in the right-hand status zone so debug builds
    *  (port 8081 / `aoe_dev_` tmux / `~/.agent-of-empires-dev/`) are visually distinct from release builds at a
    *  glance, including in PWA installs where the port is not visible in the window chrome. */
@@ -105,6 +109,7 @@ export function TopBar({
   phoneViews,
   appMenu,
   needsYouCount,
+  phoneNeedsYou,
   isDevBuild,
   onGoDashboard,
   onExitFocusMode,
@@ -139,16 +144,17 @@ export function TopBar({
   const phoneFloat = phoneFloating && !onExitFocusMode;
   const idleDecayWindowMs = useIdleDecayWindowMs();
 
-  // The left zone only borrows the sidebar's width while that column is visible, so the compact rail only crowds
-  // the wordmark in that combination.
+  // The left zone borrows the sidebar's width while that column is visible, and a compact rail's leaves no room beside
+  // the logo.
   const { settings: webSettings } = useWebSettings();
-  const hideWordmark = sidebarColumnVisible && webSettings.sidebarCompact;
+  const besideRail = sidebarColumnVisible && webSettings.sidebarCompact;
   const toggleLabel = onExitFocusMode ? "All Sessions" : "Toggle sidebar";
   const countsShown = useSidebarCountsShown();
-  const menuBadge = countsShown ? needsYouCount : 0;
+  const menuBadge = countsShown ? phoneNeedsYou.count : 0;
+  const pageWaits = countsShown && phoneNeedsYou.pageWaits;
   // The headers show the count while the sidebar is open.
-  const badge = sidebarColumnVisible ? 0 : menuBadge;
-  const needsYouText = `${needsYouCount} need${needsYouCount === 1 ? "s" : ""} you`;
+  const badge = countsShown && !sidebarColumnVisible ? needsYouCount : 0;
+  const toggleText = needsYouText(needsYouCount);
 
   return (
     <header
@@ -157,8 +163,8 @@ export function TopBar({
       // it rather than blurring.
       className={`group/header h-12 md:bg-transparent flex items-stretch shrink-0 ${
         phoneFloat
-          ? `max-md:h-14 max-md:bg-transparent ${activeSession ? "max-md:border-b max-md:border-surface-700" : ""}`
-          : "max-md:h-14 bg-surface-900 max-md:sticky max-md:top-0 max-md:z-30"
+          ? `max-md:h-(--phone-bar) max-md:bg-transparent ${activeSession ? "max-md:border-b max-md:border-surface-700" : ""}`
+          : "max-md:h-(--phone-bar) bg-surface-900 max-md:sticky max-md:top-0 max-md:z-30"
       }`}
     >
       {/* Left zone: widens to the sidebar column when it's visible, so the header lines up with the sidebar on the
@@ -168,18 +174,24 @@ export function TopBar({
           // A phone opens the session list as a drawer from here, as Muse and Claude's app do, carrying its counts.
           <button
             onClick={onToggleSidebar}
-            aria-label={menuBadge > 0 ? `Show sessions, ${needsYouText}` : "Show sessions"}
+            aria-label={menuBadge > 0 ? `Show sessions, ${phoneNeedsYou.text}` : "Show sessions"}
             data-testid="topbar-menu"
             data-sidebar-toggle=""
-            className="md:hidden relative w-11 h-11 flex items-center justify-center shrink-0 rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
+            className={`md:hidden relative w-11 h-11 flex items-center justify-center shrink-0 rounded-full float-control cursor-pointer active:scale-95 transition-transform ${
+              pageWaits ? "text-status-waiting-control-text" : "text-text-secondary"
+            }`}
           >
             <Menu className="size-5" strokeWidth={1.75} aria-hidden />
             {menuBadge > 0 && (
               <span
                 aria-hidden="true"
-                className="absolute -top-0.5 -right-0.5 min-w-[1.1rem] rounded-full bg-surface-900 px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-status-unread-text ring-1 ring-status-unread/60"
+                className={`absolute -top-0.5 -right-0.5 min-w-[1.1rem] rounded-full bg-surface-900 px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center ring-1 ${
+                  pageWaits
+                    ? "text-status-waiting-badge-text ring-status-waiting/60"
+                    : "text-status-unread-badge-text ring-status-unread/60"
+                }`}
               >
-                {menuBadge}
+                {countText(menuBadge)}
               </span>
             )}
           </button>
@@ -193,7 +205,7 @@ export function TopBar({
           title={toggleLabel}
           data-testid={onExitFocusMode ? "topbar-exit-focus" : undefined}
           data-sidebar-toggle={onExitFocusMode ? undefined : ""}
-          aria-label={badge > 0 ? `${toggleLabel}, ${needsYouText}` : toggleLabel}
+          aria-label={badge > 0 ? `${toggleLabel}, ${toggleText}` : toggleLabel}
         >
           {/* The badge is pinned to this icon box, not the button, so a labelled button keeps it on the icon. */}
           <span className="relative w-8 h-8 flex items-center justify-center shrink-0">
@@ -205,9 +217,9 @@ export function TopBar({
               // On this wrapper, not inside Tooltip, whose in-flow trigger would inflate the button's box. The
               // button's label and the live region below carry the count.
               <span className="absolute -top-1 -right-1" aria-hidden="true">
-                <Tooltip text={needsYouText}>
+                <Tooltip text={toggleText}>
                   <span
-                    className="block min-w-[1.1rem] rounded-full bg-status-error px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-text-on-status-error"
+                    className="block min-w-[1.1rem] rounded-full bg-surface-900 px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-status-unread-badge-text ring-1 ring-status-unread/60"
                     data-testid="topbar-needs-you-badge"
                   >
                     {badge}
@@ -225,7 +237,7 @@ export function TopBar({
         {/* Persistent and carrying the count even at zero, so clearing the last one is a text change screen readers
            announce, not a removal they may skip. */}
         <span className="sr-only" aria-live="polite" aria-atomic="true" data-testid="topbar-attention-live-region">
-          {countsShown && needsYouText}
+          {countsShown && (phoneFloat ? phoneNeedsYou.text : toggleText)}
         </span>
 
         {!onExitFocusMode && (
@@ -237,11 +249,7 @@ export function TopBar({
             aria-label="Go to dashboard"
           >
             <img src="/icon-192.png" alt="" width="18" height="18" className="rounded-sm shrink-0" />
-            {/* This zone matches the sidebar column, so a compact rail leaves no room for the wordmark next to the
-               toggle and the logo: it would sit flush against the divider and read as clipped. */}
-            <span className={`font-mono text-xs md:text-meta leading-none truncate ${hideWordmark ? "md:hidden" : ""}`}>
-              aoe
-            </span>
+            <span className="md:hidden font-mono text-xs leading-none truncate">aoe</span>
           </button>
         )}
         {page && (
@@ -267,20 +275,19 @@ export function TopBar({
               {page.title}
             </span>
           )}
-          {/* Capped, and hidden with the wordmark: the compact rail leaves no room beside the logo. */}
           <div
             data-testid="topbar-header-start"
-            className={`hidden ${hideWordmark ? "md:hidden" : "md:flex"} items-center gap-1.5 min-w-0 max-w-48 overflow-hidden`}
+            className={`hidden ${besideRail ? "md:hidden" : "md:flex"} items-center gap-1.5 min-w-0 max-w-48 overflow-hidden`}
           >
             <PluginHeaderStartSegments />
           </div>
         </div>
       </div>
 
-      {/* Center zone: on desktop the open session's `project / title`, as Claude Code desktop heads its pane, with
-          search in the sidebar; otherwise the palette trigger. The plugin strip follows, giving way to the title's
-          minimum width. Beside a page's title, or with the strip, the zone keeps room for that minimum and "+N", so
-          "+N" never spills onto the controls on its right. */}
+      {/* Center zone: on desktop the open session's `project / title`, as Claude Code desktop heads its pane;
+          otherwise the palette trigger, while no sidebar offers Search. The plugin strip follows, giving way to the
+          title's minimum width. Beside a page's title, or with the strip, the zone keeps room for that minimum and
+          "+N", so "+N" never spills onto the controls on its right. */}
       <div
         className={`flex-1 flex items-center px-3 max-md:px-1 min-w-0 ${page ? "md:min-w-80" : "md:has-[[data-plugin-strip]]:min-w-80"}`}
       >
@@ -369,13 +376,15 @@ export function TopBar({
               </span>
             </button>
           )}
-          {/* Search lives in the sidebar on desktop with a Session open, and on the phone's session list. */}
           {page || pageSlot ? (
             <div ref={setHeaderPageSlot} className="flex-1 min-w-0 flex items-center justify-end gap-3" />
           ) : (
-            <div className={activeSession ? "hidden" : "hidden md:contents"}>
-              <PaletteTriggerPill onClick={onOpenPalette} />
-            </div>
+            !activeSession && (
+              // Hidden rather than gone beside the sidebar, so its focus can go to the sidebar's toggle.
+              <div hidden={sidebarColumnVisible} className="hidden md:contents">
+                <PaletteTriggerPill onClick={onOpenPalette} />
+              </div>
+            )
           )}
           <LiveSlowNotice sessionId={activeSession?.id ?? null} />
         </div>
@@ -393,7 +402,7 @@ export function TopBar({
         <SandboxPullChip />
         {isDevBuild && (
           <span
-            className={`font-mono text-[11px] md:text-meta px-1.5 py-0.5 rounded-full bg-status-warning/15 text-status-warning ring-1 ring-status-warning/30 ${
+            className={`font-mono text-[11px] md:text-meta px-1.5 py-0.5 rounded-full bg-status-warning/15 text-status-warning-text ring-1 ring-status-warning/30 ${
               phoneFloat ? "max-md:hidden" : ""
             }`}
             title="Debug build (cfg!(debug_assertions)); distinguishes the dev instance from a concurrent release build. See issue #1055."

@@ -30,6 +30,8 @@ const projectRow = (page: Page, name: string) =>
   page.getByTestId("sidebar-projects-section").locator("[data-testid='sidebar-project-row']").filter({ hasText: name });
 
 async function addProject(page: Page, projectPath: string, name: string) {
+  // The section starts closed.
+  await page.getByTestId("sidebar-projects-toggle").click();
   await page.getByTestId("sidebar-projects-add").click();
   await page.getByPlaceholder("/path/to/repo").fill(projectPath);
   // More options starts folded and stays open once opened, so the edit below finds it open.

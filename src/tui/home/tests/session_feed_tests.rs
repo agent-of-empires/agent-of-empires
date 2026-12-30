@@ -2114,21 +2114,18 @@ fn diff_admission_fixture() -> (TestEnv, String, tempfile::TempDir) {
         .map(|row| canonical_row(row, serde_json::json!({})))
         .collect();
     publish_canonical_snapshot(&mut env, rows, vec![], 1);
-    env.view.diff_view = Some(
-        crate::tui::diff::DiffView::new_for_session(
-            temporary.path().to_owned(),
-            Some(id.clone()),
-            "test".into(),
-            Some("main".into()),
-            None,
-        )
-        .unwrap(),
+    let mut diff = crate::tui::diff::DiffView::new_for_session(
+        temporary.path().to_owned(),
+        Some(id.clone()),
+        "test".into(),
+        Some("main".into()),
+        None,
     );
+    diff.land_scan(std::time::Duration::from_secs(10));
     assert!(env
         .view
         .diff_view
-        .as_mut()
-        .unwrap()
+        .insert(diff)
         .get_current_diff()
         .unwrap()
         .hunks
@@ -2428,8 +2425,9 @@ async fn the_terminal_row_shows_a_shell_only_from_the_daemons_tmux_server() {
         .unwrap();
 
         env.view.plugin_ui.snapshot.terminal_pages = vec![row];
+        env.view.show_terminal_row = true;
         env.view.refresh_projection_presentation();
-        env.view.cursor = 0;
+        env.view.cursor = env.view.flat_items.len() - 1;
         env.view.update_selected();
         // The preview and the passive resize both take their target from here.
         let shown = env.view.displayed_pane_tmux_name();

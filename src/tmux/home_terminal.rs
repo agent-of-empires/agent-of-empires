@@ -20,7 +20,7 @@ fn lock() -> MutexGuard<'static, ()> {
 }
 
 /// Names the app dir, because Daemons of two app dirs can share one tmux server.
-fn name_prefix() -> Result<String> {
+pub(super) fn name_prefix() -> Result<String> {
     let app_dir = crate::session::get_app_dir()?;
     Ok(format!(
         "{HOME_TERMINAL_PREFIX}{}_",

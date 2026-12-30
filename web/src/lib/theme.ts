@@ -69,11 +69,70 @@ export function setPageSurface(surface: PageSurface): void {
   paintThemeColor();
 }
 
+// Written out in full: a Rust test looks up every colour variable this source names.
+const FILL_TEXTS = [
+  ["--color-surface-900", "--color-status-unread-badge-text"],
+  ["--color-surface-900", "--color-status-waiting-badge-text"],
+  ["--color-surface-800", "--color-status-waiting-control-text"],
+] as const;
+const COUNT_VARS = [
+  ["--color-status-error", "--color-status-error-count", "--color-status-error-count-text"],
+  ["--color-status-unread", "--color-status-unread-count", "--color-status-unread-count-text"],
+  ["--color-status-waiting", "--color-status-waiting-count", "--color-status-waiting-count-text"],
+] as const;
+
+/** Whether black reads better than white on a `#rgb` or `#rrggbb` colour, by WCAG contrast; null for anything else, as a cache may hold. */
+function blackReads(color: unknown): boolean | null {
+  const m = typeof color === "string" && color.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)?.[1];
+  if (!m) return null;
+  const hex = m.length === 3 ? [...m].map((c) => c + c).join("") : m;
+  const [r, g, b] = [0, 2, 4].map((i) => {
+    const v = parseInt(hex.slice(i, i + 2), 16) / 255;
+    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  });
+  const lum = 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+  return (lum + 0.05) / 0.05 >= 1.05 / (lum + 0.05);
+}
+const readableOn = (color: unknown) => {
+  const black = blackReads(color);
+  return black === null ? null : black ? "#000000" : "#ffffff";
+};
+
+/**
+ * A projection cached by an older release has no count colours, and their CSS defaults reuse its status text, which
+ * need not read on a count's fill. Fill in each one missing as resolved.rs does where no tint reads: the toggles'
+ * counts and a waiting ☰ black or white on their fill, a group count's fill its hue opaque under black or white.
+ */
+export function withCountFallbacks(vars: Record<string, string>): Record<string, string> {
+  const out = { ...vars };
+  for (const [fill, text] of FILL_TEXTS) {
+    const readable = readableOn(vars[fill]);
+    if (!(text in vars) && readable) out[text] = readable;
+  }
+  for (const [hueVar, fill, fillText] of COUNT_VARS) {
+    const hue = vars[hueVar];
+    const text = readableOn(hue);
+    if (fill in vars || fillText in vars || !hue || !text) continue;
+    out[fill] = hue;
+    out[fillText] = text;
+  }
+  return out;
+}
+
+/** Before the first render: the bootstrap painted the cached projection, without the count colours an older one lacks. */
+export function fillCachedCountColours(): void {
+  const vars: unknown = readCachedResolvedTheme()?.web?.cssVars;
+  if (!vars || typeof vars !== "object") return;
+  for (const [name, value] of Object.entries(withCountFallbacks(vars as Record<string, string>))) {
+    if (!(name in vars)) document.documentElement.style.setProperty(name, value);
+  }
+}
+
 /** Paints `theme` on <html> and notifies subscribers; `persist` is false when another window already cached it. */
 export function setResolvedTheme(theme: ResolvedTheme, persist = true): void {
   // setProperty needs no CSP allowance and repaints Tailwind utilities immediately.
   const root = document.documentElement;
-  for (const [name, value] of Object.entries({ ...theme.web.cssVars, ...theme.terminal.cssVars })) {
+  for (const [name, value] of Object.entries({ ...withCountFallbacks(theme.web.cssVars), ...theme.terminal.cssVars })) {
     root.style.setProperty(name, value);
   }
   root.dataset.theme = theme.name;

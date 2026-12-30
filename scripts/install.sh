@@ -68,6 +68,28 @@ get_latest_nightly() {
         | sed -E 's/.*"([^"]+)"$/\1/'
 }
 
+# Exits unless file $1 matches the checksum published at $2.
+verify_checksum() {
+    local expected actual
+    curl -fsSL "$2" -o "$1.sha256" \
+        || error "Could not download the checksum for this release, so nothing was installed. Try again later."
+    # `read` fails on a missing final newline but still sets the variable.
+    read -r expected _ < "$1.sha256" || true
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum < "$1")
+    elif command -v shasum >/dev/null 2>&1; then
+        actual=$(shasum -a 256 < "$1")
+    else
+        error "Checking the download needs sha256sum or shasum, so nothing was installed. Install one of them and run this again."
+    fi
+    actual="${actual%% *}"
+    if [ -z "$actual" ] || [ "$actual" != "$expected" ]; then
+        error "The download does not match its published checksum, so nothing was installed. Try again later.
+  expected: $expected
+  actual:   $actual"
+    fi
+}
+
 usage() {
     cat <<EOF
 Usage: install.sh [--channel stable|nightly] [--version TAG]
@@ -140,6 +162,9 @@ main() {
 
     curl -fsSL "$download_url" -o "$tmp_dir/aoe.tar.gz" || error "Download failed"
     success "Downloaded successfully"
+
+    verify_checksum "$tmp_dir/aoe.tar.gz" "$download_url.sha256"
+    success "Checksum verified"
 
     info "Extracting..."
     tar xzf "$tmp_dir/aoe.tar.gz" -C "$tmp_dir"

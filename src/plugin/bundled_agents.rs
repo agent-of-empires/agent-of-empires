@@ -3,8 +3,8 @@
 //! Only an active, approved declaration can supersede these defaults. Launch
 //! stays host-side so disabling a plugin leaves a launchable command; status
 //! does not. Without a declaration, the OMP fallback reads no pane-derived
-//! status, while the Claude and Antigravity fallbacks read pane status through
-//! their native detectors.
+//! status, while the Claude, OpenCode and Antigravity fallbacks read pane status
+//! through their native detectors.
 
 use std::sync::LazyLock;
 
@@ -23,19 +23,23 @@ fn manifest(source: &str, tool: &str) -> aoe_plugin_api::PluginManifest {
     manifest
 }
 
+/// Claude's fork, which a manifest cannot declare yet.
+pub(crate) const CLAUDE_FORK_ARGS: &str = "--resume {parent} --fork-session --session-id {child}";
+
 static CLAUDE_MANIFEST: LazyLock<aoe_plugin_api::PluginManifest> =
     LazyLock::new(|| manifest(include_str!("../../assets/agents/claude.toml"), "claude"));
 static CLAUDE_DATA: LazyLock<DefinitionData<'static>> =
     LazyLock::new(|| DefinitionData::new(&CLAUDE_MANIFEST.agent_integrations[0]));
-/// The declaration lacks the pane detector, fork, non-strict hook
-/// installation and session support: validation accepts `resume` only with OMP capture.
+/// The declaration lacks the pane detector, non-strict hook installation, session support and
+/// fork: a manifest cannot declare Claude capture, which `resume` and `fork` require.
 static CLAUDE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
     let mut definition = CLAUDE_DATA
         .definition(&CLAUDE_MANIFEST.agent_integrations[0], false)
         .expect("bundled Claude fallback must declare a command");
     definition.detect_status = crate::tmux::status_detection::detect_claude_status;
     definition.pane_detection = crate::agents::PaneDetection::Manifest;
-    definition.fork_strategy = ForkStrategy::ClaudeFork;
+    definition.fork_strategy = ForkStrategy::Template(CLAUDE_FORK_ARGS);
+    definition.structured_fork = true;
     if let Some(hooks) = definition.hook_config.as_mut() {
         hooks.strict = false;
     }
@@ -64,8 +68,41 @@ static OMP: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
         .expect("bundled OMP fallback must declare a command");
     definition.display_name = "Oh My Pi";
     definition.pane_detection = crate::agents::PaneDetection::HookOnly;
-    definition.fork_strategy = ForkStrategy::ValueFlag("--fork");
-    definition.fork_host_only = true;
+    definition
+});
+
+static OPENCODE_MANIFEST: LazyLock<aoe_plugin_api::PluginManifest> = LazyLock::new(|| {
+    manifest(
+        include_str!("../../assets/agents/opencode.toml"),
+        "opencode",
+    )
+});
+static OPENCODE_DATA: LazyLock<DefinitionData<'static>> =
+    LazyLock::new(|| DefinitionData::new(&OPENCODE_MANIFEST.agent_integrations[0]));
+/// The declaration cannot express the pane detector, the store fork or OpenCode's
+/// preassigned host capture yet.
+static OPENCODE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
+    let mut definition = OPENCODE_DATA
+        .definition(&OPENCODE_MANIFEST.agent_integrations[0], false)
+        .expect("bundled OpenCode fallback must declare a command");
+    definition.detect_status = crate::tmux::status_detection::detect_opencode_status;
+    definition.pane_detection = crate::agents::PaneDetection::Manifest;
+    definition.set_default_command = true;
+    definition.session_support = Some(SessionSupport {
+        resume: ResumeStrategy::Flag("--session"),
+        capture: Some(SessionCaptureSpec {
+            backend: SessionCaptureBackend::OpenCode,
+            host: SessionCaptureContext::Preassigned,
+            sandbox: SessionCaptureContext::Unsupported,
+            preassign: false,
+        }),
+    });
+    definition.fork_strategy = ForkStrategy::EitherGeneration {
+        legacy: &ForkStrategy::Flag("--fork"),
+        current: &ForkStrategy::ServeFork,
+    };
+    definition.legacy_help_flag = Some("--fork");
+    definition.spans_agent_generations = true;
     definition
 });
 
@@ -86,8 +123,13 @@ static ANTIGRAVITY: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
     definition
 });
 
-fn manifests() -> [&'static aoe_plugin_api::PluginManifest; 3] {
-    [&CLAUDE_MANIFEST, &OMP_MANIFEST, &ANTIGRAVITY_MANIFEST]
+fn manifests() -> [&'static aoe_plugin_api::PluginManifest; 4] {
+    [
+        &CLAUDE_MANIFEST,
+        &OMP_MANIFEST,
+        &OPENCODE_MANIFEST,
+        &ANTIGRAVITY_MANIFEST,
+    ]
 }
 
 /// First-wave takeovers do not remove the built-in or change non-Terminal routing.
@@ -126,7 +168,7 @@ pub(crate) fn sandbox_mounts() -> impl Iterator<
 
 /// Static fallback metadata; callers decide whether an approved declaration takes over.
 pub(crate) fn definitions() -> impl Iterator<Item = &'static AgentDef<'static>> {
-    [&*CLAUDE, &*OMP, &*ANTIGRAVITY].into_iter()
+    [&*CLAUDE, &*OMP, &*OPENCODE, &*ANTIGRAVITY].into_iter()
 }
 
 /// The fallback identity for `tool`, even once an approved declaration has

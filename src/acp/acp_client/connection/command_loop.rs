@@ -641,6 +641,7 @@ impl Session {
                 // Before the replay below, which may arm the new conversation.
                 self.shared.forget_windows();
                 self.shared.between_prompt.reset_for_prompt();
+                self.shared.background_jobs.clear();
                 for event in self.shared.aoe.session_reset() {
                     self.shared.emit(event).await;
                 }
@@ -656,6 +657,7 @@ impl Session {
                     "conversation reset: session/new succeeded, swapped acp_session_id"
                 );
                 self.shared.terminal_claim.clear_failed_outcome();
+                crate::acp::mcp_stamp::McpStamp::note_started_empty(&label, &new_id.0);
                 self.shared.emit(Event::SessionCleared).await;
                 self.shared
                     .emit(Event::SessionContextReset {

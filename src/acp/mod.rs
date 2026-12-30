@@ -1,5 +1,7 @@
 //! Acp: native rendering of structured agent state via ACP.
 
+#![deny(clippy::allow_attributes_without_reason)]
+
 pub mod acp_client;
 pub mod adapter_lock;
 pub mod adapters;
@@ -25,6 +27,7 @@ pub mod launch_env;
 pub mod mcp_config;
 pub mod mcp_oauth_inject;
 pub mod mcp_rewrite;
+pub mod mcp_stamp;
 pub mod node;
 /// Recall cache of per-agent ACP config options, consumed by the dashboard's
 /// defaults page.

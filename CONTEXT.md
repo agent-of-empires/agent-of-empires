@@ -79,6 +79,10 @@ _Avoid_: dismissed, ignored
 **Unread**:
 A Session with output the user has not looked at since it last changed.
 
+**Unused**:
+A Session that for 3 days nobody opened and whose Agent did nothing. The Daemon decides it, and the dashboard and the TUI show it. A Session never counts while its workspace holds a Pin, while it is hidden, dismissed or needs the user, while it or one of its side terminals is open, while its Agent works or is stopped at a usage limit, while a message waits in it, or while it manages a Session in the list. Unarchive, Restore and the end of a Snooze start its days over.
+_Avoid_: idle (a Status), inactive, stale
+
 ### Where sessions run
 
 **Project**:
@@ -246,7 +250,7 @@ A scheduled re-invocation of an Agent, started by the Agent itself rather than b
 _Avoid_: monitor
 
 **Attach**:
-Entering a Session's tmux pane from the TUI. Unrelated to attaching a Worktree to an existing branch.
+Entering a Session's tmux pane from the TUI or CLI. Unrelated to attaching a Worktree to an existing branch.
 
 **Live-send**:
 An attach mode that keeps the TUI on the home view and forwards keystrokes to whichever pane is on screen: agent, Paired terminal or Tool session.
@@ -260,6 +264,10 @@ _Avoid_: server, agent daemon
 **Client**:
 A program that pilots a Daemon: the TUI, the CLI or the Web dashboard. Target (#2734): reaches the Daemon only through its API, holding no Session runtime state. Today the Web dashboard and both local and remote TUI use the Daemon for canonical Session state; the CLI cutover is incomplete.
 _Avoid_: surface (that is what a Client draws), frontend
+
+**Phone app**:
+The app in `mobile/`: a list of Daemons and, for each, its Web dashboard in a web view. The dashboard is the Client; the app adds what a page can't do on a phone, and never sees a passphrase.
+_Avoid_: mobile client, native client
 
 **Client-only build**:
 An `aoe` build without the Daemon. It cannot start one, so it only pilots a Daemon that is already running. Target (#4504): what Windows ships.
@@ -309,7 +317,7 @@ Target (#4394): who a request to the Daemon acts as: the local owner over the Un
 _Avoid_: user, owner, account
 
 **Push subscription**:
-A browser's Web Push registration, bound to the current access token and the browser's login session, and dropped when either is revoked or rotates. Each registration also carries a random id so a notification button from before an unsubscribe or re-register stops resolving.
+A browser's Web Push registration, or the phone app's with Expo, bound to its login session and dropped when that login ends. Without a passphrase login it belongs to the access token it was made with. Each registration also carries a random id so a notification button from before an unsubscribe or re-register stops resolving.
 _Avoid_: device
 
 ### Plugins and events

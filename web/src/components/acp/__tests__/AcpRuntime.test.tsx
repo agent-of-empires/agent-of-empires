@@ -309,7 +309,10 @@ describe("AcpRuntime", () => {
       sendPrompt.mockImplementationOnce(() => new Promise((resolve) => (release = () => resolve(outcome))));
       return () => act(async () => release());
     };
-    const typed = (text: string) => ({ occupied: () => text.trim() !== "", load: vi.fn() });
+    const typed = (text: string) => {
+      const settle = vi.fn();
+      return { occupied: () => text.trim() !== "", load: vi.fn(), settle, sending: vi.fn(() => settle) };
+    };
     afterEach(() => {
       unsentRows.restoreUnsentPrompt.mockClear();
       unsentRows.markPromptNotSent.mockClear();
@@ -336,6 +339,9 @@ describe("AcpRuntime", () => {
         expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-1", "Could not send prompt (400). too long");
         expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
         expect(field.load).toHaveBeenCalledWith("go");
+        expect(field.sending).toHaveBeenCalledExactlyOnceWith("go");
+        expect(field.settle).toHaveBeenCalledExactlyOnceWith(null);
+        expect(field.load.mock.invocationCallOrder[0]).toBeLessThan(field.settle.mock.invocationCallOrder[0]!);
         expect(names(view)).toBe("staged.png");
         expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
       },
@@ -620,10 +626,11 @@ describe("AcpRuntime", () => {
     });
 
     it.each([
-      ["an accepted send", { kind: "accepted", promptId: "row-1", queued: false }],
-      ["a refused send whose text the queue keeps", { kind: "refused", message: "Couldn't queue your message" }],
-      ["a send that may have reached the Daemon", { kind: "uncertain", rowId: "row-1", message: null }],
-    ])("leaves %s alone", async (_label, outcome) => {
+      ["an accepted send", { kind: "accepted", promptId: "row-1", queued: false }, "go"],
+      ["a send edited while it waited", { kind: "accepted", promptId: "row-1", queued: false, edited: "stop" }, "stop"],
+      ["a refused send whose text the queue keeps", { kind: "refused", message: "Couldn't queue your message" }, null],
+      ["a send that may have reached the Daemon", { kind: "uncertain", rowId: "row-1", message: null }, null],
+    ])("leaves %s alone", async (_label, outcome, accepted) => {
       session.activity = [];
       const field = typed("");
       const release = answer(outcome);
@@ -631,6 +638,7 @@ describe("AcpRuntime", () => {
       await loaded();
       await click(view, "append");
       await release();
+      expect(field.settle).toHaveBeenCalledExactlyOnceWith(accepted);
       expect(field.load).not.toHaveBeenCalled();
       expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();

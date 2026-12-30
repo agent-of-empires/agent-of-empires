@@ -1,5 +1,5 @@
 {
-  "current_version": 88,
+  "current_version": 91,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -315,6 +315,7 @@
         "show_diagnostics_pane": "boolean",
         "show_shortcut_bar": "boolean",
         "show_structured_badge": "boolean",
+        "show_terminal_row": "boolean",
         "show_tips": "boolean",
         "sidebar_position": "string",
         "smart_rename": "boolean",
@@ -330,6 +331,7 @@
         "tie_workdir_to_name": "boolean",
         "trash_retention_minutes": "number",
         "unread_indicator": "boolean",
+        "unused_sessions": "string",
         "yolo_mode_default": "boolean"
       },
       "skills": {
@@ -351,6 +353,9 @@
         "server_start_enabled": "boolean",
         "server_volume": "number",
         "server_waiting_enabled": "boolean"
+      },
+      "speech": {
+        "suggest_words": "boolean"
       },
       "status_hooks": {
         "enabled": "boolean",
@@ -411,6 +416,10 @@
         "notify_on_wake_fire": "boolean",
         "notify_show_request_details": "boolean",
         "notify_wait_for_response_secs": "number",
+        "server_name": "string",
+        "servers": [
+          "string"
+        ],
         "show_sidebar_counts": "boolean"
       },
       "worktree": {
@@ -533,6 +542,7 @@
       "command": "string",
       "created_at": "string",
       "created_by_plugin": "string",
+      "created_from": "string",
       "created_without_setup": "boolean",
       "default_instructions_sent": "boolean",
       "detect_as": "string",
@@ -546,6 +556,7 @@
       },
       "first_launch_names_agent": "boolean",
       "fork_pending": "string",
+      "fork_source_store": "string",
       "group_path": "string",
       "hidden_at": "string",
       "host_terminal_takeover_owner": "string",
@@ -1863,6 +1874,7 @@
       "trashed_at": "string",
       "unproven_native_birth_generation": "number",
       "unread": "boolean",
+      "unused_reset_at": "string",
       "unwritten_pin": {
         "launch_id": "string",
         "session_id": "string"

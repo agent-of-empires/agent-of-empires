@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useSyncExternalSto
 import { flushSync } from "react-dom";
 import {
   emptyAcpState,
+  PROMPT_ORIGIN_HEADERS,
   SANDBOX_LOGIN_REQUIRED_CODE,
   type AcpAttachment,
   type AcpState,
@@ -78,8 +79,9 @@ type PromptSendResult =
 
 /** What one send did, and where it left its text. `message` says why a send failed when the sender knows. */
 export type PromptSendOutcome =
-  /** The Daemon took it; `promptId` is the id its row lands under. `queued` says it waits for the running turn. */
-  | { kind: "accepted"; promptId: string; queued: boolean }
+  /** The Daemon took it; `promptId` is the id its row lands under. `queued` says it waits for the running turn, and
+   *  `edited` is its text when that was changed before it went out. */
+  | { kind: "accepted"; promptId: string; queued: boolean; edited?: string }
   /** Nothing ran and the caller has nothing to restore: a queue retry row holds the text, or it was removed. */
   | { kind: "refused"; message: string | null }
   /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller restores the text, which
@@ -127,9 +129,6 @@ function acpUrl(sessionId: string, path: string): string {
 function jsonPost(body: unknown, headers: Record<string, string> = {}): RequestInit {
   return { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) };
 }
-
-/** Self-identifies the dashboard to the daemon, which records it as the prompt's origin. */
-const PROMPT_ORIGIN_HEADERS = { "X-Aoe-Prompt-Origin": "dashboard" };
 
 async function safeText(res: Response, limit = 200): Promise<string> {
   try {
@@ -255,11 +254,6 @@ function notifyQueueClears(): void {
   for (const listener of queueClearListeners) listener();
 }
 
-/** A caller waiting on queued prompts learns which rows the user removed or cleared. Only a
- *  confirmed removal is reported: a drain also takes the row away, and its transcript echo
- *  follows. */
-const queueDropListeners = new Map<string, Set<(promptIds: ReadonlySet<string>) => void>>();
-
 /** A refused prompt's JSON `message`, else its body text. */
 function refusalText(body: string): string {
   try {
@@ -269,20 +263,6 @@ function refusalText(body: string): string {
     // A plain-text body.
   }
   return body.slice(0, 200);
-}
-
-export function subscribeQueueDrops(sessionId: string, listener: (promptIds: ReadonlySet<string>) => void): () => void {
-  const listeners = queueDropListeners.get(sessionId) ?? new Set<(promptIds: ReadonlySet<string>) => void>();
-  queueDropListeners.set(sessionId, listeners.add(listener));
-  return () => {
-    listeners.delete(listener);
-    if (!listeners.size && queueDropListeners.get(sessionId) === listeners) queueDropListeners.delete(sessionId);
-  };
-}
-
-function notifyQueueDrop(sessionId: string, promptIds: Iterable<string>): void {
-  const dropped = new Set(promptIds);
-  for (const listener of queueDropListeners.get(sessionId) ?? []) listener(dropped);
 }
 
 function admissionOrder(sessionId: string): QueueAdmissionOrder {
@@ -430,7 +410,6 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[], refre
     // Drop stale server rows before re-listing, but keep paused local drafts.
     flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids, keepPending: true }));
     finish();
-    notifyQueueDrop(sessionId, ids);
   };
   const clear = { ids, deferred, state: "pending" as QueueClearState, allowAdmission, resume };
   order.clear = clear;
@@ -472,7 +451,6 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[], refre
         }
         flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids }));
         finish();
-        notifyQueueDrop(sessionId, ids);
       } else {
         releasePause?.();
         deferLocal(false);
@@ -607,7 +585,6 @@ async function postQueuedRow(
       void settled.then((late) => {
         if (late !== "removed") return;
         drop();
-        notifyQueueDrop(sessionId, [row.id]);
       });
       return "unresolved";
     }
@@ -1172,9 +1149,9 @@ export function useAcpSession(
     [sessionId, lastActivityRef],
   );
 
-  // Reports what the submission did, including the prompt id the daemon files the row under,
-  // so a caller that has to follow this one send (voice mode) can find its turn; refused when
-  // nothing was submitted, with the sender's reason when there is one.
+  // Reports what the submission did, including the prompt id the daemon files the row under, so
+  // AcpRuntime can restore or label an unsent prompt's row; refused when nothing was submitted,
+  // with the sender's reason when there is one.
   const sendPrompt = useCallback(
     async (text: string, attachments?: PromptAttachmentInput[]): Promise<PromptSendOutcome> => {
       if (!sessionId) return { kind: "refused", message: null };
@@ -1186,6 +1163,7 @@ export function useAcpSession(
       // Set by the callback below, so a send that never reaches it stays refused.
       let outcome: PromptSendOutcome = { kind: "refused", message: null };
       const admitted = await orderPromptSend(sessionId, text, attachments, async (promptId, sent, afterEarlier) => {
+        const edited = sent === text ? undefined : sent;
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
           const message = "Could not wake this session. Please retry, or unsnooze from the sidebar.";
@@ -1227,7 +1205,7 @@ export function useAcpSession(
           showServerQueued(sessionId, result.queuedId, sent, attachments, result.submissionId);
           reportAcpInteraction("prompt_queued");
           // The daemon parked it under this row id, which is the id it delivers under.
-          outcome = { kind: "accepted", promptId: result.queuedId, queued: true };
+          outcome = { kind: "accepted", promptId: result.queuedId, queued: true, edited };
           return;
         }
         if (result.kind === "worker_not_ready") {
@@ -1253,7 +1231,7 @@ export function useAcpSession(
             outcome = { kind: "uncertain", rowId: promptId, message };
             return;
           }
-          outcome = { kind: "accepted", promptId, queued: true };
+          outcome = { kind: "accepted", promptId, queued: true, edited };
           return;
         }
         if (result.kind === "queued_gone") {
@@ -1264,7 +1242,7 @@ export function useAcpSession(
           outcome = { kind: "refused", message: "This message was removed before it was sent." };
           return;
         }
-        outcome = { kind: "accepted", promptId, queued: false };
+        outcome = { kind: "accepted", promptId, queued: false, edited };
       });
       if (!admitted) {
         return {
@@ -1412,17 +1390,11 @@ export function useAcpSession(
       const held = row?.held;
       if (!held) dispatch({ kind: "dequeue_prompt", id });
       if (!sessionId) return;
-      if (queueAdmissionOrder.get(sessionId)?.waiting.delete(id)) {
-        notifyQueueDrop(sessionId, [id]);
-        return;
-      }
+      if (queueAdmissionOrder.get(sessionId)?.waiting.delete(id)) return;
       markQueuedRemoved(sessionId, [id]);
       bumpQueueMutations();
       const settle = (result: "removed" | "gone") => {
-        if (result === "removed") {
-          queuePosts.get(sessionId)?.taken.add(id);
-          notifyQueueDrop(sessionId, [id]);
-        }
+        if (result === "removed") queuePosts.get(sessionId)?.taken.add(id);
         dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
       };
       const remove = async () => {

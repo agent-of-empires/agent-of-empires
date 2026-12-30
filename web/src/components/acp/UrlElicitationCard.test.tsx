@@ -8,10 +8,12 @@ import { UrlElicitationCard } from "./UrlElicitationCard";
 
 const launched = () => ({ opener: {} }) as unknown as Window;
 const openSpy = vi.spyOn(window, "open").mockImplementation(launched);
+const uaSpy = vi.spyOn(navigator, "userAgent", "get");
 
 afterEach(() => {
   setServerDown(false);
   vi.unstubAllGlobals();
+  uaSpy.mockReset();
   openSpy.mockClear();
   cleanup();
 });
@@ -71,6 +73,53 @@ describe("UrlElicitationCard", () => {
     expect(link.rel).toBe("noopener noreferrer");
     expect(button("I opened the link")).toBeTruthy();
     expect((button("Decline") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("takes the link as opened in the phone app, where window.open always answers null", async () => {
+    uaSpy.mockReturnValue("Mozilla/5.0 (iPhone) Mobile/15E148 AoEApp/1");
+    openSpy.mockReturnValueOnce(null);
+    const onResolve = renderCard();
+    fireEvent.click(button("Open link"));
+    await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
+    expect(screen.queryByText(/blocked the popup/)).toBeNull();
+  });
+
+  it("offers manual confirmation for an address of this server in the phone app", async () => {
+    uaSpy.mockReturnValue("Mozilla/5.0 (iPhone) Mobile/15E148 AoEApp/1");
+    const url = `${window.location.origin}/session/1`;
+    const onResolve = renderCard(url);
+
+    expect(
+      screen.getByRole("link", {
+        name: url,
+        description: "This link opens over the dashboard in the phone app. Open it, then return here to confirm.",
+      }),
+    ).toBeTruthy();
+    expect(screen.queryByText(/blocked the popup/)).toBeNull();
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(onResolve).not.toHaveBeenCalled();
+
+    const link = screen.getByRole("link") as HTMLAnchorElement;
+    expect(link.href).toBe(url);
+    expect(link.target).toBe("_blank");
+    expect(link.rel).toBe("noopener noreferrer");
+
+    fireEvent.click(button("I opened the link"));
+    await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
+    expect(onResolve).toHaveBeenCalledTimes(1);
+    expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  it("opens a same-origin link normally outside the phone app", async () => {
+    uaSpy.mockReturnValue("Mozilla/5.0");
+    const url = `${window.location.origin}/session/1`;
+    const onResolve = renderCard(url);
+
+    expect(screen.queryByText(/opens over the dashboard/)).toBeNull();
+    fireEvent.click(button("Open link"));
+
+    expect(openSpy).toHaveBeenCalledWith(url, "_blank");
+    await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
   });
 
   it("keeps Open disabled and inert until the first session snapshot, but not Decline", () => {

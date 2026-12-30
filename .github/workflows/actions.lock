@@ -75,6 +75,9 @@ workflows:
         - 'dtolnay/rust-toolchain@master'
         - 'kunobi-ninja/kache-action@v1'
         - 'runs-on/action@v2.7.1'
+    '.github/workflows/mobile.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-node@v7.2.0'
     '.github/workflows/needs-triage.yml': []
     '.github/workflows/nightly.yml':
         - 'actions/cache@v6.1.0'

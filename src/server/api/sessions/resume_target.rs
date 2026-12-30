@@ -348,10 +348,12 @@ fn set_resume_target_in(
         && !binding
             .as_ref()
             .and_then(|binding| binding.execution.as_ref())
-            .is_some_and(|execution| execution.agent == "claude")
+            .is_some_and(|execution| {
+                crate::session::capture::store::transcript_layout(&execution.agent).is_some()
+            })
     {
         return Err(anyhow::anyhow!(
-            "ACP terminal handoff is supported only for an explicitly bound Claude conversation"
+            "This agent's conversation can't continue in Terminal view, so nothing was linked. The conversation stays in Structured view."
         )
         .context(ResumeRefused));
     }
@@ -703,6 +705,19 @@ mod session_mutation_tests {
                 Ok(())
             })
             .unwrap();
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "claude",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let _takeover = super::super::tests::claude_takeover();
+        let before = std::fs::read(storage.sessions_path()).unwrap();
+        let error = set_session_id_for_test(profile, &id, SID_A, None)
+            .await
+            .unwrap_err();
+        assert!(error.is::<super::ResumeRefused>(), "{error:#}");
+        assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
+
         let args = || SetSessionIdArgs {
             identifier: id.clone(),
             session_id: String::new(),

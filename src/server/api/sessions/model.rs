@@ -17,7 +17,6 @@ pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse
     let mut response = session_response_from_instance_with_plan(
         &agents,
         inst,
-        &crate::json_probe::Memo::default(),
         None,
         crate::daemon::AcpWorkerState::Absent,
         (None, None),
@@ -27,13 +26,13 @@ pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse
     // Only a plugin profile can be shadowed by a custom agent, so only then read the config.
     let key = agent_key(inst);
     if crate::acp::agent_profiles::resolve_undeclared(key).is_none() {
-        response.agent_profile = crate::acp::agent_profiles::wire_for(
-            crate::plugin::registry(),
-            &agents,
-            key,
-            load().session(),
-            &crate::json_probe::Memo::default(),
-        );
+        response.agent_profile =
+            crate::acp::agent_profiles::to_wire(&crate::acp::agent_profiles::client_profile(
+                crate::plugin::registry(),
+                &agents,
+                key,
+                load().session(),
+            ));
     }
     response
 }
@@ -67,7 +66,6 @@ fn agent_key(inst: &Instance) -> &str {
 pub(super) fn session_response_from_instance_with_plan(
     registry: &crate::acp::AgentRegistry,
     inst: &Instance,
-    probes: &crate::json_probe::Memo,
     plan_summary: Option<PlanSummary>,
     acp_worker_state: crate::daemon::AcpWorkerState,
     (next_wakeup_at, next_wakeup_reason): (Option<String>, Option<String>),
@@ -82,13 +80,13 @@ pub(super) fn session_response_from_instance_with_plan(
     let row = SessionProjection::new(inst, &inst.source_profile);
     // Same agent resolution as `acp_agent`; callers that hold the session config apply it
     // afterwards.
-    let agent_profile_wire = crate::acp::agent_profiles::wire_for(
-        crate::plugin::registry(),
-        registry,
-        agent_key(inst),
-        &crate::session::config::SessionConfig::default(),
-        probes,
-    );
+    let agent_profile_wire =
+        crate::acp::agent_profiles::to_wire(&crate::acp::agent_profiles::client_profile(
+            crate::plugin::registry(),
+            registry,
+            agent_key(inst),
+            &crate::session::config::SessionConfig::default(),
+        ));
     let timestamp = |value: Option<Timestamp>| value.map(|t| t.to_rfc3339());
     let status = if inst
         .lifecycle_reservation
@@ -177,6 +175,8 @@ pub(super) fn session_response_from_instance_with_plan(
         ),
         hidden_group: None,
         snoozed_until: timestamp(row.active_snoozed_until),
+        // Overlaid in list_sessions; single-session responses leave it out.
+        unused_since: None,
         trashed_at: timestamp(row.trashed_at),
         trash_lifecycle_id: inst.trash_lifecycle_id.clone(),
         failed_purge_forced: inst.failed_purge_forced(),
@@ -244,17 +244,17 @@ pub(super) fn session_response_from_instance_with_plan(
         acp_provider: inst.agent_provider.clone(),
         // Same rules as the create guard, so the web "Fork" action and server
         // acceptance cannot drift. list_sessions overlays custom agents.
-        acp_can_fork: inst.is_structured()
-            && !inst.is_sandboxed()
-            && crate::session::fork::structured_fork_capable(
-                &inst.tool,
-                inst.agent_name.as_deref(),
-            ),
+        acp_can_fork: crate::session::fork::offers_structured_fork(
+            registry,
+            inst,
+            &crate::session::config::SessionConfig::default(),
+        ),
         structured_view_off: false,
         // Same agent resolution as `acp_agent` above; computed once here so
         // the web dashboard and native TUI stop mirroring the gate.
         // Config-free; the list overlay refines it from its cached config.
         keeps_context: crate::agents::acp_transcript_cli_resumable(
+            registry,
             &inst.tool,
             &inst.effective_acp_agent_with(crate::session::config::SessionConfig::default),
         ),
