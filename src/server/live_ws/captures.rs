@@ -1,6 +1,7 @@
 //! Share only overlapping unobserved snapshots, never a completed sample.
 
 use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::Instant;
 
 use tokio::sync::OnceCell;
 
@@ -11,7 +12,7 @@ use crate::tmux::WindowCapture;
 struct Key {
     name: Arc<str>,
     lines: usize,
-    target: Target,
+    target: Arc<LegacyToolObservation>,
 }
 
 impl Key {
@@ -19,35 +20,18 @@ impl Key {
         name: &Arc<str>,
         lines: usize,
         bound: Option<&Arc<LegacyToolObservation>>,
-        namespace: Option<&Arc<LegacyToolObservation>>,
-        pane0: &Option<String>,
         share: bool,
     ) -> Option<Self> {
         if !share {
             return None;
         }
-        let target = match bound {
-            Some(receipt) => Target::Bound(receipt.clone()),
-            None => Target::Unbound {
-                namespace: namespace?.clone(),
-                pane0: pane0.clone(),
-            },
-        };
+        let target = bound?.clone();
         Some(Self {
             name: name.clone(),
             lines,
             target,
         })
     }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum Target {
-    Bound(Arc<LegacyToolObservation>),
-    Unbound {
-        namespace: Arc<LegacyToolObservation>,
-        pane0: Option<String>,
-    },
 }
 
 #[derive(Clone)]
@@ -62,7 +46,7 @@ type WorkResult = (anyhow::Result<WindowCapture>, Option<String>);
 
 #[derive(Default)]
 struct Captures {
-    flights: Mutex<Vec<(Key, Weak<Cell>)>>,
+    flights: Mutex<Vec<(Key, Instant, Weak<Cell>)>>,
 }
 
 static CAPTURES: LazyLock<Captures> = LazyLock::new(Captures::default);
@@ -76,33 +60,31 @@ impl Drop for Flight<'_> {
     fn drop(&mut self) {
         let mut flights = self.registry.flights.lock().unwrap();
         if self.cell.initialized() || Arc::strong_count(&self.cell) == 1 {
-            flights.retain(|(_, cell)| cell.as_ptr() != Arc::as_ptr(&self.cell));
+            flights.retain(|(_, _, cell)| cell.as_ptr() != Arc::as_ptr(&self.cell));
         }
     }
 }
 
 impl Captures {
     fn invalidate(&self, name: &str, server: &crate::session::TmuxServerIdentity) {
-        self.flights.lock().unwrap().retain(|(key, _)| {
-            let receipt = match &key.target {
-                Target::Bound(receipt)
-                | Target::Unbound {
-                    namespace: receipt, ..
-                } => receipt,
-            };
-            key.name.as_ref() != name || receipt.server.as_ref() != server
+        self.flights.lock().unwrap().retain(|(key, _, _)| {
+            key.name.as_ref() != name || key.target.server.as_ref() != server
         });
     }
 
-    fn admit(&self, key: Key) -> Flight<'_> {
+    fn admit(&self, key: Key, not_before: Option<Instant>) -> Flight<'_> {
         let mut flights = self.flights.lock().unwrap();
-        flights.retain(|(_, cell)| cell.upgrade().is_some_and(|cell| !cell.initialized()));
+        flights.retain(|(_, _, cell)| cell.upgrade().is_some_and(|cell| !cell.initialized()));
         let cell = flights
             .iter()
-            .find_map(|(active, cell)| (*active == key).then(|| cell.upgrade()).flatten())
+            .find_map(|(active, admitted, cell)| {
+                (*active == key && not_before.is_none_or(|cutoff| *admitted >= cutoff))
+                    .then(|| cell.upgrade())
+                    .flatten()
+            })
             .unwrap_or_else(|| {
                 let cell = Arc::new(Cell::new());
-                flights.push((key, Arc::downgrade(&cell)));
+                flights.push((key, Instant::now(), Arc::downgrade(&cell)));
                 cell
             });
         Flight {
@@ -113,13 +95,14 @@ impl Captures {
 
     async fn run(
         &self,
+        not_before: Option<Instant>,
         key: Option<Key>,
         work: impl FnOnce() -> WorkResult + Send + 'static,
     ) -> Joined {
         let Some(key) = key else {
             return blocking(work).await;
         };
-        let flight = self.admit(key);
+        let flight = self.admit(key, not_before);
         // Cancellation drops the initializer, so a waiter may retry. Any detached
         // blocking capture still has the Session API's command deadline.
         flight.cell.get_or_init(|| blocking(work)).await.clone()
@@ -146,15 +129,20 @@ pub(super) async fn capture(
     name: Arc<str>,
     lines: usize,
     bound: Option<&Arc<LegacyToolObservation>>,
-    namespace: Option<&Arc<LegacyToolObservation>>,
     pane0: Option<String>,
     share: bool,
+    not_before: &mut Option<Instant>,
 ) -> Joined {
-    let key = Key::new(&name, lines, bound, namespace, &pane0, share);
+    let key = Key::new(&name, lines, bound, share);
     let bound = bound.cloned();
-    CAPTURES
-        .run(key, move || sample(&name, lines, bound.as_deref(), pane0))
-        .await
+    let result = CAPTURES
+        .run(*not_before, key, move || {
+            sample(&name, lines, bound.as_deref(), pane0)
+        })
+        .await;
+    // Even an independent or failed sample advances this viewer's freshness floor.
+    *not_before = Some(Instant::now());
+    result
 }
 
 fn sample(

@@ -1384,24 +1384,6 @@ async fn handle_live_ws_inner(
         None
     };
 
-    let capture_name: Arc<str> = tmux_name.as_str().into();
-    let capture_binding = route.as_ref().map(|route| Arc::new(route.pane.clone()));
-    // Namespace identity only: read-only captures still resolve and follow pane 0.
-    let capture_namespace = if route.is_none() {
-        let name = tmux_name.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::tmux::utils::observe_pane(&name, &crate::tmux::TmuxCommandDeadline::new())
-                .ok()
-                .flatten()
-                .map(|(receipt, _, _)| Arc::new(receipt))
-        })
-        .await
-        .ok()
-        .flatten()
-    } else {
-        None
-    };
-
     let wake = wake.map(|wake| InputWake::spawn(wake, route.clone(), tmux_name.clone()));
     let settings = Arc::new(LiveSettings::new());
     // Identifies this connection in the cross-process size-owner lock (shared
@@ -1412,6 +1394,8 @@ async fn handle_live_ws_inner(
     );
     // Wakes the capture loop out of its inter-capture sleep.
     let nudge = Arc::new(tokio::sync::Notify::new());
+    let capture_name: Arc<str> = tmux_name.as_str().into();
+    let capture_binding = route.as_ref().map(|route| Arc::new(route.pane.clone()));
 
     #[cfg(unix)]
     let config = crate::session::config::Config::load_or_warn();
@@ -1495,10 +1479,7 @@ async fn handle_live_ws_inner(
     let sizing = Arc::new(LiveSizing {
         route: route.clone(),
         resized_windows: Default::default(),
-        capture_identity: capture_binding
-            .as_ref()
-            .or(capture_namespace.as_ref())
-            .cloned(),
+        capture_identity: capture_binding.clone(),
     });
     let capture_sizing = sizing.clone();
     let paste_close_fence = Arc::new(tokio::sync::Mutex::new(()));
@@ -1592,6 +1573,7 @@ async fn handle_live_ws_inner(
         let mut last_reclaim = std::time::Instant::now() - SIZE_OWNER_HEARTBEAT;
         let mut last_holder_check = std::time::Instant::now();
         let mut capture_lost = false;
+        let mut capture_not_before = None;
         loop {
             if capture_cancelled.is_cancelled() {
                 break;
@@ -1735,35 +1717,6 @@ async fn handle_live_ws_inner(
                 }
             }
             let lines = capture_settings.window_lines.load(Ordering::Relaxed);
-            #[cfg(unix)]
-            let idle_frame = {
-                dirty |= last_published.is_none()
-                    || dead_probes > 0
-                    || capture_settings.force_full.load(Ordering::Relaxed)
-                    || capture_settings
-                        .resize_settle_until_ms
-                        .load(Ordering::Relaxed)
-                        != 0;
-                // A window the grid can't serve still learns from it when the pane wrote.
-                let grid_at = live_grid.as_ref().map(|ch| (lines, ch.output_generation()));
-                let unwritten = captured_at.is_some() && captured_at == grid_at;
-                let due = capture_due(
-                    pane_observed(output_rx.is_some() || unwritten, pane_count.0),
-                    dirty,
-                    wake,
-                );
-                wake = Wake::Timeout;
-                if due {
-                    captured_at = grid_at;
-                    if let Some(rx) = output_rx.as_mut() {
-                        rx.borrow_and_update();
-                    }
-                    None
-                } else {
-                    last_published.clone()
-                }
-            };
-
             let sample_started = std::time::Instant::now();
 
             // Fetch tmux's authoritative rendered cells.
@@ -1816,10 +1769,9 @@ async fn handle_live_ws_inner(
                         PaneLookup::Found(probe) => Some(probe),
                         PaneLookup::Gone | PaneLookup::Unanswered => None,
                     };
-                    pane_count = (
-                        probed.as_ref().map(|p| p.count).or(pane_count.0),
-                        Instant::now(),
-                    );
+                    let count = probed.as_ref().map(|p| p.count);
+                    dirty |= pane_count.0 != count;
+                    pane_count = (count, Instant::now());
                     // A moved pane keeps its id and stays capturable, so the cached
                     // target and the observer are rebound when pane 0 changes.
                     if let Some(probe) = probed {
@@ -1867,11 +1819,41 @@ async fn handle_live_ws_inner(
                         break;
                     }
                 }
+                let idle_frame = {
+                    dirty |= last_published.is_none()
+                        || dead_probes > 0
+                        || capture_settings.force_full.load(Ordering::Relaxed)
+                        || capture_settings
+                            .resize_settle_until_ms
+                            .load(Ordering::Relaxed)
+                            != 0;
+                    // A pane-zero stream covers the window only after a single-pane probe.
+                    let grid_at = live_grid.as_ref().map(|ch| (lines, ch.output_generation()));
+                    let unwritten = captured_at.is_some() && captured_at == grid_at;
+                    let due = capture_due(
+                        pane_observed(output_rx.is_some() || unwritten, pane_count.0),
+                        dirty,
+                        wake,
+                    );
+                    wake = Wake::Timeout;
+                    if due {
+                        captured_at = grid_at;
+                        if let Some(rx) = output_rx.as_mut() {
+                            rx.borrow_and_update();
+                        }
+                        None
+                    } else {
+                        last_published.clone()
+                    }
+                };
                 let captured = idle_frame.is_none();
                 idle_cycle = !captured;
                 // Observed viewers consume their output generation before sampling;
                 // joining an older sample could hide that generation indefinitely.
-                let share_snapshot = live_grid.is_none() && output_rx.is_none();
+                let share_snapshot = snapshot_share_eligible(
+                    live_grid.is_some() || output_rx.is_some(),
+                    pane_count.0,
+                );
                 outcome = match (idle_frame, live_grid) {
                     (Some(frame), _) => CaptureOutcome::Frame(frame),
                     (None, Some(ch)) if grid_transport_eligible(pane_count.0, lines) => {
@@ -1901,9 +1883,9 @@ async fn handle_live_ws_inner(
                             capture_name.clone(),
                             lines,
                             capture_binding.as_ref(),
-                            capture_namespace.as_ref(),
                             pane0.take(),
                             share_snapshot,
+                            &mut capture_not_before,
                         )
                         .await;
                         let Ok(snapshot) = joined else {
@@ -1935,6 +1917,7 @@ async fn handle_live_ws_inner(
                     }
                 };
                 if captured {
+                    capture_not_before = Some(Instant::now());
                     dirty = capture_remains_dirty(&outcome, output_rx.as_ref());
                     if grid_frame {
                         captured_at = None;
@@ -1947,9 +1930,9 @@ async fn handle_live_ws_inner(
                     capture_name.clone(),
                     lines,
                     capture_binding.as_ref(),
-                    capture_namespace.as_ref(),
                     None,
                     true,
+                    &mut capture_not_before,
                 )
                 .await
                 {
@@ -2958,6 +2941,13 @@ fn observer_retry_due(may_retry: bool, missing: bool, since_last: Duration) -> b
 #[cfg(unix)]
 fn pane_observed(has_observer: bool, pane_count: Option<u16>) -> bool {
     has_observer && pane_count == Some(1)
+}
+
+/// A known split is not fully observed by a pane-zero stream. Unknown coverage
+/// still polls, but cannot join a capture predating a consumed output signal.
+#[cfg(unix)]
+fn snapshot_share_eligible(has_observer: bool, pane_count: Option<u16>) -> bool {
+    !has_observer || pane_count.is_some_and(|count| count > 1)
 }
 
 /// Capture interval for a viewer: the grid ceiling, the fast cadence for a

@@ -56,26 +56,12 @@ fn receipt() -> Arc<LegacyToolObservation> {
     })
 }
 
-fn key(bound: bool) -> Key {
-    let receipt = receipt();
-    Key::new(
-        &"live-session".into(),
-        50,
-        bound.then_some(&receipt),
-        Some(&receipt),
-        &Some("%0".into()),
-        true,
-    )
-    .unwrap()
+fn key() -> Key {
+    Key::new(&"live-session".into(), 50, Some(&receipt()), true).unwrap()
 }
 
 fn observation(key: &mut Key) -> &mut LegacyToolObservation {
-    match &mut key.target {
-        Target::Bound(receipt)
-        | Target::Unbound {
-            namespace: receipt, ..
-        } => Arc::make_mut(receipt),
-    }
+    Arc::make_mut(&mut key.target)
 }
 
 #[tokio::test]
@@ -87,10 +73,10 @@ async fn overlapping_equal_requests_share_one_work_and_never_reuse_completed_sna
         calls.fetch_add(1, Ordering::SeqCst);
         frame("before\n")
     });
-    let mut first = Box::pin(registry.run(Some(key(true)), work));
+    let mut first = Box::pin(registry.run(None, Some(key()), work));
     assert!(matches!(futures_util::poll!(&mut first), Poll::Pending));
     bounded(entry).await.unwrap();
-    let mut second = Box::pin(registry.run(Some(key(true)), || panic!("duplicate work")));
+    let mut second = Box::pin(registry.run(None, Some(key()), || panic!("duplicate work")));
     assert!(matches!(futures_util::poll!(&mut second), Poll::Pending));
     release.send(()).unwrap();
     let first = bounded(first).await.unwrap();
@@ -102,7 +88,7 @@ async fn overlapping_equal_requests_share_one_work_and_never_reuse_completed_sna
     assert_eq!(second.pane0.as_deref(), Some("%7"));
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let next = registry
-        .run(Some(key(true)), || frame("after\n"))
+        .run(None, Some(key()), || frame("after\n"))
         .await
         .unwrap();
     assert_eq!(next.result.unwrap().content, "after\n");
@@ -114,22 +100,15 @@ async fn observed_snapshot_cannot_join_a_capture_that_predates_consumed_output()
     let registry = Captures::default();
     let old_cells = frame("before");
     let (entry, release, work) = held(move || old_cells);
-    let mut old = Box::pin(registry.run(Some(key(true)), work));
+    let mut old = Box::pin(registry.run(None, Some(key()), work));
     assert!(matches!(futures_util::poll!(&mut old), Poll::Pending));
     bounded(entry).await.unwrap();
     let (output, mut observer) = tokio::sync::watch::channel(0_u64);
     output.send(1).unwrap();
     observer.borrow_and_update();
     let receipt = receipt();
-    let observed = Key::new(
-        &"live-session".into(),
-        50,
-        Some(&receipt),
-        None,
-        &Some("%0".into()),
-        false,
-    );
-    let fresh = bounded(registry.run(observed, || frame("after")))
+    let observed = Key::new(&"live-session".into(), 50, Some(&receipt), false);
+    let fresh = bounded(registry.run(None, observed, || frame("after")))
         .await
         .unwrap()
         .result
@@ -147,26 +126,85 @@ async fn observed_snapshot_cannot_join_a_capture_that_predates_consumed_output()
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_sharing_uses_complete_observation_not_just_a_stream_handle() {
+    for (has_observer, count, share) in [
+        (false, None, true),
+        (false, Some(1), true),
+        (true, Some(2), true),
+        (true, None, false),
+        (true, Some(1), false),
+    ] {
+        let registry = Captures::default();
+        let (entry, release, work) = held(|| frame("old"));
+        let mut old = Box::pin(registry.run(None, Some(key()), work));
+        assert!(matches!(futures_util::poll!(&mut old), Poll::Pending));
+        bounded(entry).await.unwrap();
+        let eligible = super::super::snapshot_share_eligible(has_observer, count);
+        assert_eq!(eligible, share);
+        let selected = Key::new(&"live-session".into(), 50, Some(&receipt()), eligible);
+        let mut next = Box::pin(registry.run(None, selected, || frame("fresh")));
+        if share {
+            assert!(matches!(futures_util::poll!(&mut next), Poll::Pending));
+            release.send(()).unwrap();
+            bounded(old).await.unwrap();
+            assert_eq!(bounded(next).await.unwrap().result.unwrap().content, "old");
+        } else {
+            assert_eq!(
+                bounded(next).await.unwrap().result.unwrap().content,
+                "fresh"
+            );
+            release.send(()).unwrap();
+            bounded(old).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn viewer_completion_floor_skips_old_flights_and_finds_newer_equal_flights() {
+    let registry = Captures::default();
+    let (entry, release_old, work) = held(|| frame("old A"));
+    let mut old = Box::pin(registry.run(None, Some(key()), work));
+    assert!(matches!(futures_util::poll!(&mut old), Poll::Pending));
+    bounded(entry).await.unwrap();
+    // B cannot join A: its previous sample completed after A's admission.
+    let previous_completion = Instant::now();
+    let newer = bounded(registry.run(Some(previous_completion), Some(key()), || frame("new B")))
+        .await
+        .unwrap();
+    assert_eq!(newer.result.unwrap().content, "new B");
+    let b_completion = Instant::now();
+    // A is still held. B's next request must start a new equal-key flight.
+    let (entry, release_new, work) = held(|| frame("next B"));
+    let mut next = Box::pin(registry.run(Some(b_completion), Some(key()), work));
+    assert!(matches!(futures_util::poll!(&mut next), Poll::Pending));
+    bounded(entry).await.unwrap();
+    // Search past A to find the newer eligible flight instead of duplicating it.
+    let mut waiter =
+        Box::pin(registry.run(Some(b_completion), Some(key()), || panic!("duplicate")));
+    assert!(matches!(futures_util::poll!(&mut waiter), Poll::Pending));
+    release_new.send(()).unwrap();
+    let next = bounded(next).await.unwrap().result.unwrap();
+    assert_eq!(next.content, "next B");
+    assert!(Arc::ptr_eq(
+        &next,
+        &bounded(waiter).await.unwrap().result.unwrap()
+    ));
+    release_old.send(()).unwrap();
+    assert_eq!(bounded(old).await.unwrap().result.unwrap().content, "old A");
+}
+
 #[tokio::test]
 async fn invalidation_replaces_all_matching_admissions_without_old_completion_evicting_new_work() {
-    let mut deep = key(true);
+    let mut deep = key();
     deep.lines = 4000;
-    let mut uncached = key(false);
-    let Target::Unbound { pane0, .. } = &mut uncached.target else {
-        unreachable!()
-    };
-    *pane0 = None;
-    let mut selected = key(false);
-    let Target::Unbound { pane0, .. } = &mut selected.target else {
-        unreachable!()
-    };
-    *pane0 = Some("%9".into());
-    for key in [key(true), key(false), deep, uncached, selected] {
+    for key in [key(), deep] {
         let registry = Captures::default();
         let receipt = receipt();
         let old_cells = frame("before mutation");
         let (entry, release_old, work) = held(move || old_cells);
-        let mut old = Box::pin(registry.run(Some(key.clone()), work));
+        let mut old = Box::pin(registry.run(None, Some(key.clone()), work));
         assert!(matches!(futures_util::poll!(&mut old), Poll::Pending));
         bounded(entry).await.unwrap();
         let mut other_server = receipt.server.as_ref().clone();
@@ -174,7 +212,7 @@ async fn invalidation_replaces_all_matching_admissions_without_old_completion_ev
         registry.invalidate("another-session", &receipt.server);
         registry.invalidate(&key.name, &other_server);
         let mut old_waiter =
-            Box::pin(registry.run(Some(key.clone()), || panic!("unrelated invalidation")));
+            Box::pin(registry.run(None, Some(key.clone()), || panic!("unrelated invalidation")));
         assert!(matches!(
             futures_util::poll!(&mut old_waiter),
             Poll::Pending
@@ -182,7 +220,7 @@ async fn invalidation_replaces_all_matching_admissions_without_old_completion_ev
         registry.invalidate(&key.name, &receipt.server);
         let new_cells = frame("after mutation");
         let (entry, release_new, work) = held(move || new_cells);
-        let mut new = Box::pin(registry.run(Some(key.clone()), work));
+        let mut new = Box::pin(registry.run(None, Some(key.clone()), work));
         assert!(matches!(futures_util::poll!(&mut new), Poll::Pending));
         bounded(entry).await.unwrap();
         release_old.send(()).unwrap();
@@ -195,7 +233,7 @@ async fn invalidation_replaces_all_matching_admissions_without_old_completion_ev
             "before mutation"
         );
         let mut new_waiter =
-            Box::pin(registry.run(Some(key), || panic!("old flight evicted replacement")));
+            Box::pin(registry.run(None, Some(key), || panic!("old flight evicted replacement")));
         assert!(matches!(
             futures_util::poll!(&mut new_waiter),
             Poll::Pending
@@ -234,53 +272,34 @@ async fn different_targets_depths_and_server_incarnations_never_join() {
                 .push('x')
         },
     ];
-    for bound in [true, false] {
-        let registry = Captures::default();
-        let (entry, release, work) = held(|| frame("original"));
-        let mut original = Box::pin(registry.run(Some(key(bound)), work));
-        assert!(matches!(futures_util::poll!(&mut original), Poll::Pending));
-        bounded(entry).await.unwrap();
-        let mut variants: Vec<Key> = changes
-            .iter()
-            .map(|change| {
-                let mut changed = key(bound);
-                change(&mut changed);
-                changed
-            })
-            .collect();
-        variants.push(key(!bound));
-        if !bound {
-            for pane0 in [None, Some("%9".into())] {
-                let mut changed = key(false);
-                let Target::Unbound { pane0: cached, .. } = &mut changed.target else {
-                    unreachable!()
-                };
-                *cached = pane0;
-                variants.push(changed);
-            }
-        }
-        for variant in variants {
-            let result = bounded(registry.run(Some(variant), || frame("independent")))
-                .await
-                .unwrap();
-            assert_eq!(result.result.unwrap().content, "independent");
-        }
-        release.send(()).unwrap();
-        bounded(original).await.unwrap();
-        assert!(registry.flights.lock().unwrap().is_empty());
+    let registry = Captures::default();
+    let (entry, release, work) = held(|| frame("original"));
+    let mut original = Box::pin(registry.run(None, Some(key()), work));
+    assert!(matches!(futures_util::poll!(&mut original), Poll::Pending));
+    bounded(entry).await.unwrap();
+    for change in changes {
+        let mut variant = key();
+        change(&mut variant);
+        let result = bounded(registry.run(None, Some(variant), || frame("independent")))
+            .await
+            .unwrap();
+        assert_eq!(result.result.unwrap().content, "independent");
     }
+    release.send(()).unwrap();
+    bounded(original).await.unwrap();
+    assert!(registry.flights.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn missing_namespace_bypasses_sharing() {
+async fn unbound_capture_bypasses_sharing() {
     let registry = Captures::default();
-    let key = Key::new(&"live-session".into(), 50, None, None, &None, true);
+    let key = Key::new(&"live-session".into(), 50, None, true);
     assert!(key.is_none());
     let (entry, release, work) = held(|| frame("first"));
-    let mut first = Box::pin(registry.run(key.clone(), work));
+    let mut first = Box::pin(registry.run(None, key.clone(), work));
     assert!(matches!(futures_util::poll!(&mut first), Poll::Pending));
     bounded(entry).await.unwrap();
-    let second = bounded(registry.run(key, || frame("second")))
+    let second = bounded(registry.run(None, key, || frame("second")))
         .await
         .unwrap();
     assert_eq!(second.result.unwrap().content, "second");
@@ -292,10 +311,10 @@ async fn missing_namespace_bypasses_sharing() {
 async fn errors_are_shared_without_losing_type_or_pane_reset_and_never_reused() {
     let registry = Captures::default();
     let (entry, release, work) = held(|| (Err(crate::tmux::InputTargetChanged.into()), None));
-    let mut first = Box::pin(registry.run(Some(key(true)), work));
+    let mut first = Box::pin(registry.run(None, Some(key()), work));
     assert!(matches!(futures_util::poll!(&mut first), Poll::Pending));
     bounded(entry).await.unwrap();
-    let mut second = Box::pin(registry.run(Some(key(true)), || panic!("duplicate error")));
+    let mut second = Box::pin(registry.run(None, Some(key()), || panic!("duplicate error")));
     assert!(matches!(futures_util::poll!(&mut second), Poll::Pending));
     release.send(()).unwrap();
     let first = bounded(first).await.unwrap();
@@ -305,13 +324,13 @@ async fn errors_are_shared_without_losing_type_or_pane_reset_and_never_reused() 
     assert!(Arc::ptr_eq(&error, &second.result.unwrap_err()));
     assert!(first.pane0.is_none() && second.pane0.is_none());
     let empty = registry
-        .run(Some(key(true)), || (Ok(WindowCapture::default()), None))
+        .run(None, Some(key()), || (Ok(WindowCapture::default()), None))
         .await
         .unwrap();
     assert!(empty.result.unwrap().content.is_empty());
     assert!(empty.pane0.is_none());
     let fresh = registry
-        .run(Some(key(true)), || frame("recovered"))
+        .run(None, Some(key()), || frame("recovered"))
         .await
         .unwrap();
     assert_eq!(fresh.result.unwrap().content, "recovered");
@@ -322,14 +341,14 @@ async fn canceled_initializer_releases_waiter_and_canceled_last_caller_leaves_no
     let registry = Captures::default();
     let (done, finished) = tokio::sync::oneshot::channel();
     let (entry, release, work) = held(|| frame("detached"));
-    let mut first = Box::pin(registry.run(Some(key(true)), move || {
+    let mut first = Box::pin(registry.run(None, Some(key()), move || {
         let result = work();
         let _ = done.send(());
         result
     }));
     assert!(matches!(futures_util::poll!(&mut first), Poll::Pending));
     bounded(entry).await.unwrap();
-    let mut waiter = Box::pin(registry.run(Some(key(true)), || frame("retried")));
+    let mut waiter = Box::pin(registry.run(None, Some(key()), || frame("retried")));
     assert!(matches!(futures_util::poll!(&mut waiter), Poll::Pending));
     drop(first);
     assert_eq!(
@@ -339,7 +358,7 @@ async fn canceled_initializer_releases_waiter_and_canceled_last_caller_leaves_no
     release.send(()).unwrap();
     bounded(finished).await.unwrap();
     let (entry, release, work) = held(|| frame("abandoned"));
-    let mut last = Box::pin(registry.run(Some(key(true)), work));
+    let mut last = Box::pin(registry.run(None, Some(key()), work));
     assert!(matches!(futures_util::poll!(&mut last), Poll::Pending));
     bounded(entry).await.unwrap();
     drop(last);
@@ -353,17 +372,15 @@ async fn shared_tmux_sample(
     name: &str,
     receipt: &Arc<LegacyToolObservation>,
     lines: usize,
-    bound: bool,
 ) -> Snapshot {
-    let bound = bound.then_some(receipt);
     let name: Arc<str> = name.into();
-    let key = Key::new(&name, lines, bound, Some(receipt), &None, true);
-    let bound = bound.cloned();
-    let (entry, release, work) = held(move || sample(&name, lines, bound.as_deref(), None));
-    let mut first = Box::pin(registry.run(key.clone(), work));
+    let key = Key::new(&name, lines, Some(receipt), true);
+    let bound = receipt.clone();
+    let (entry, release, work) = held(move || sample(&name, lines, Some(&bound), None));
+    let mut first = Box::pin(registry.run(None, key.clone(), work));
     assert!(matches!(futures_util::poll!(&mut first), Poll::Pending));
     bounded(entry).await.unwrap();
-    let mut second = Box::pin(registry.run(key, || panic!("duplicate tmux snapshot")));
+    let mut second = Box::pin(registry.run(None, key, || panic!("duplicate tmux snapshot")));
     assert!(matches!(futures_util::poll!(&mut second), Poll::Pending));
     release.send(()).unwrap();
     let first = bounded(first).await.unwrap();
@@ -409,14 +426,14 @@ async fn shared_tmux_snapshots_keep_foreign_pipe_split_redraw_and_authoritative_
     );
     run(&["pipe-pane", "-t", &original, &pipe])?;
     let registry = Captures::default();
-    let deep = shared_tmux_sample(&registry, pane.name(), &receipt, 200, false)
+    let deep = shared_tmux_sample(&registry, pane.name(), &receipt, 200)
         .await
         .result
         .unwrap();
     assert!(deep.content.contains("HISTORY-000"));
     assert!(deep.cursor.is_some_and(|cursor| cursor.history_size > 0));
     run(&["clear-history", "-t", &original])?;
-    let cleared = shared_tmux_sample(&registry, pane.name(), &receipt, 200, false)
+    let cleared = shared_tmux_sample(&registry, pane.name(), &receipt, 200)
         .await
         .result
         .unwrap();
@@ -433,7 +450,7 @@ async fn shared_tmux_snapshots_keep_foreign_pipe_split_redraw_and_authoritative_
         "printf 'SIBLING_READY\\n'; exec cat",
     ])?;
     crate::tmux::test_helpers::wait_for_pane_text(&sibling, "SIBLING_READY");
-    let split = shared_tmux_sample(&registry, pane.name(), &receipt, 50, true)
+    let split = shared_tmux_sample(&registry, pane.name(), &receipt, 50)
         .await
         .result
         .unwrap();
@@ -444,7 +461,7 @@ async fn shared_tmux_snapshots_keep_foreign_pipe_split_redraw_and_authoritative_
     run(&["send-keys", "-t", &sibling, "-l", "SIBLING_REDRAW"])?;
     run(&["send-keys", "-t", &sibling, "Enter"])?;
     crate::tmux::test_helpers::wait_for_pane_text(&sibling, "SIBLING_REDRAW");
-    let redraw = shared_tmux_sample(&registry, pane.name(), &receipt, 50, true)
+    let redraw = shared_tmux_sample(&registry, pane.name(), &receipt, 50)
         .await
         .result
         .unwrap();
@@ -471,10 +488,10 @@ async fn shared_tmux_snapshots_keep_foreign_pipe_split_redraw_and_authoritative_
 async fn blocking_panic_reaches_all_waiters_as_join_failure_and_next_capture_recovers() {
     let registry = Captures::default();
     let (entry, release, work) = held(|| panic!("capture panic"));
-    let mut first = Box::pin(registry.run(Some(key(true)), work));
+    let mut first = Box::pin(registry.run(None, Some(key()), work));
     assert!(matches!(futures_util::poll!(&mut first), Poll::Pending));
     bounded(entry).await.unwrap();
-    let mut second = Box::pin(registry.run(Some(key(true)), || panic!("duplicate panic")));
+    let mut second = Box::pin(registry.run(None, Some(key()), || panic!("duplicate panic")));
     assert!(matches!(futures_util::poll!(&mut second), Poll::Pending));
     release.send(()).unwrap();
     let first = bounded(first).await.err().unwrap();
@@ -482,7 +499,7 @@ async fn blocking_panic_reaches_all_waiters_as_join_failure_and_next_capture_rec
     assert!(first.is_panic());
     assert!(Arc::ptr_eq(&first, &second));
     let next = registry
-        .run(Some(key(true)), || frame("recovered"))
+        .run(None, Some(key()), || frame("recovered"))
         .await
         .unwrap();
     assert_eq!(next.result.unwrap().content, "recovered");
