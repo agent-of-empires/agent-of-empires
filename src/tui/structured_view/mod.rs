@@ -3,7 +3,7 @@
 //! Consumes the same daemon HTTP / WebSocket surface as the web frontend; the
 //! per-frame reducer mirrors the activity semantics of `web/src/hooks/useAcp.ts`.
 
-mod dashboard_href;
+pub(crate) mod dashboard_href;
 pub mod embedded;
 pub mod input;
 pub mod mention;

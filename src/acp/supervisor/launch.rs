@@ -1,5 +1,6 @@
 //! Bringing a worker up: admission, spawn, attach, and the launch environment.
 
+use crate::acp::mcp_stamp::{Fingerprint, McpStamp};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -749,30 +750,35 @@ impl<S: BroadcastSink> Supervisor<S> {
         let socket_path = worker_registry::socket_path_for(&req.session_id).map_err(|e| {
             SupervisorError::Acp(AcpError::Spawn(format!("worker socket path: {e:#}")))
         })?;
-        let resolved_mcp = resolve_mcp_servers(
-            McpAgent {
-                key: discovery_key(req.sandbox_info.is_some(), &req.agent, native),
-                adapter: native,
-            },
-            &req.session_id,
-            req.source_profile.clone(),
-            McpPaths {
-                cwd: req.cwd.clone(),
-                config_path: req.config_path.clone(),
-                sandboxed: req.sandbox_info.is_some(),
-            },
-            McpHostEnv {
-                session_env: host_environment.clone(),
-                native_config_override: claude_config_dir,
-            },
-            McpSandboxScope {
-                sandbox_info: req.sandbox_info.as_ref(),
-                workspace_info: req.workspace_info.as_ref(),
-                runtime: Default::default(),
-            },
-            "MCP resolution task failed",
-        )
-        .await;
+        let (resolved_mcp, unanswered) =
+            crate::acp::mcp_rewrite::noting_unanswered(resolve_mcp_servers(
+                McpAgent {
+                    key: discovery_key(req.sandbox_info.is_some(), &req.agent, native),
+                    adapter: native,
+                },
+                &req.session_id,
+                req.source_profile.clone(),
+                McpPaths {
+                    cwd: req.cwd.clone(),
+                    config_path: req.config_path.clone(),
+                    sandboxed: req.sandbox_info.is_some(),
+                },
+                McpHostEnv {
+                    session_env: host_environment.clone(),
+                    native_config_override: claude_config_dir,
+                    configured_env: base_host_environment.clone(),
+                    launched: None,
+                },
+                McpSandboxScope {
+                    sandbox_info: req.sandbox_info.as_ref(),
+                    workspace_info: req.workspace_info.as_ref(),
+                    runtime: Default::default(),
+                },
+                "MCP resolution task failed",
+            ))
+            .await;
+        commit_mcp_stamp(&req.session_id, resolved_mcp.stamp.as_ref(), unanswered)
+            .map_err(SupervisorError::Acp)?;
         let mcp_notices = resolved_mcp.notices();
         let ResolvedMcp {
             servers: mcp_servers,
@@ -887,6 +893,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 mcp_servers,
                 mcp_credentials,
                 seed_history_replay,
+                require_load: McpStamp::conversation_held(&req.session_id),
                 prior_conversation: req.prior_conversation,
                 logged_subagents: Default::default(),
                 artifact_dir: crate::session::artifacts::session_artifact_dir(&req.session_id).ok(),
@@ -2322,6 +2329,13 @@ pub(super) struct McpSandboxScope<'a> {
 pub(super) struct McpHostEnv {
     pub session_env: Vec<(String, String)>,
     pub native_config_override: Option<PathBuf>,
+    /// What a launch's configuration gave; `session_env` adds hook output and overlays to it.
+    pub configured_env: Vec<(String, String)>,
+    /// Set for a probe, to the launch's `opaque_env_names` and `empty_env_names`.
+    pub launched: Option<(
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+    )>,
 }
 
 /// The ACP servers for a launch and the `(variable, credential)` pairs their entries
@@ -2331,6 +2345,8 @@ pub(super) struct ResolvedMcp {
     pub(super) credentials: crate::acp::mcp_rewrite::McpCredentialEnv,
     pub(super) toggles_unreadable: Option<String>,
     pub(super) login_notices: Vec<Event>,
+    /// What this set was resolved from, for the launch to commit. Absent when resolution failed.
+    pub(super) stamp: Option<McpStamp>,
 }
 
 impl ResolvedMcp {
@@ -2340,6 +2356,7 @@ impl ResolvedMcp {
             credentials: Default::default(),
             toggles_unreadable: None,
             login_notices: Vec::new(),
+            stamp: None,
         }
     }
 
@@ -2374,6 +2391,92 @@ impl<'a> McpAgent<'a> {
     }
 }
 
+/// Re-resolves what `launched` would forward now, without telling any session. The flag is
+/// true when a plugin did not answer, so the result may lack its servers.
+pub async fn probe_mcp(
+    session_id: &str,
+    launched: &McpStamp,
+    sandbox_info: Option<&crate::session::SandboxInfo>,
+    workspace_info: Option<&crate::session::WorkspaceInfo>,
+) -> Option<(McpStamp, bool)> {
+    let session_env = [
+        ("CLAUDE_CONFIG_DIR", &launched.env_config_dir),
+        ("HOME", &launched.env_home),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name.to_string(), value.clone()?)))
+    .collect();
+    let (resolved, unanswered) = crate::acp::mcp_rewrite::probe(resolve_mcp_servers(
+        McpAgent {
+            key: &launched.agent_key,
+            adapter: &launched.adapter,
+        },
+        session_id,
+        launched.profile.clone(),
+        McpPaths {
+            cwd: launched.cwd.clone(),
+            config_path: launched.config_path.clone(),
+            sandboxed: sandbox_info.is_some(),
+        },
+        McpHostEnv {
+            session_env,
+            native_config_override: launched.native_config_override.clone(),
+            configured_env: Vec::new(),
+            launched: Some((
+                launched.opaque_env_names.clone(),
+                launched.empty_env_names.clone(),
+            )),
+        },
+        McpSandboxScope {
+            sandbox_info,
+            workspace_info,
+            runtime: Default::default(),
+        },
+        "MCP change check failed",
+    ))
+    .await;
+    let resolved = resolved.stamp?;
+    // A newly malformed entry reads as a removed server.
+    let unanswered = unanswered || !resolved.skipped.is_subset(&launched.skipped);
+    let mut now = McpStamp {
+        fingerprint: resolved.fingerprint,
+        ..launched.clone()
+    };
+    let (http, sse) = McpStamp::transports(session_id);
+    if !http {
+        now.fingerprint.http.clone_from(&launched.fingerprint.http);
+    }
+    if !sse {
+        now.fingerprint.sse.clone_from(&launched.fingerprint.sse);
+    }
+    Some((now, unanswered))
+}
+
+/// Records what a worker being started launches with. A held reload instead refuses a set that
+/// may lack servers of the worker it replaces, and keeps the approved stamp for a retry.
+pub(super) fn commit_mcp_stamp(
+    session_id: &str,
+    stamp: Option<&McpStamp>,
+    unanswered: bool,
+) -> Result<(), AcpError> {
+    // A newly malformed entry reads as a removed server.
+    let malformed_since = McpStamp::load(session_id)
+        .zip(stamp)
+        .is_some_and(|(approved, now)| !now.skipped.is_subset(&approved.skipped));
+    if (unanswered || malformed_since) && McpStamp::reload_held(session_id) {
+        return Err(AcpError::Spawn(
+            "a plugin did not answer or the MCP settings could not be read, so the MCP \
+             reload cannot apply its changes; restart the session to start without them"
+                .into(),
+        ));
+    }
+    match stamp {
+        Some(stamp) => stamp.commit(session_id),
+        None => McpStamp::discard(session_id),
+    }
+    Ok(())
+}
+
 pub(super) async fn resolve_mcp_servers(
     agent: McpAgent<'_>,
     session_id: &str,
@@ -2390,14 +2493,41 @@ pub(super) async fn resolve_mcp_servers(
     let McpHostEnv {
         session_env,
         native_config_override,
+        configured_env,
+        launched,
     } = host;
+    let probing = launched.is_some();
     let sandboxed = paths.sandboxed;
     let sandbox_info = scope.sandbox_info.filter(|info| info.enabled).cloned();
     let projection_env = session_env.clone();
+    let last_value = |name: &str| {
+        session_env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    let mut stamp = McpStamp {
+        agent_key: agent_key.to_string(),
+        adapter: adapter.to_string(),
+        profile: profile.clone(),
+        cwd: paths.cwd.clone(),
+        config_path: paths.config_path.clone(),
+        native_config_override: native_config_override.clone(),
+        env_config_dir: last_value("CLAUDE_CONFIG_DIR"),
+        env_home: last_value("HOME"),
+        opaque_env_names: Default::default(),
+        empty_env_names: Default::default(),
+        fingerprint: Default::default(),
+        skipped: Default::default(),
+    };
     let workspace_info = scope.workspace_info.cloned();
     let hook_applies = crate::acp::mcp_rewrite::rewriter_applies(true);
     let scope_runtime = scope.runtime;
-    let expands_refs = crate::acp::agent_profiles::resolve(adapter).expands_mcp_env_refs;
+    // `None` for an agent that takes no credential by reference: it gets no minted entry.
+    let env_refs = crate::acp::agent_profiles::resolve(adapter).mcp_env_refs;
+    let expands_refs = env_refs.is_some();
+    let refs = crate::plugin::mcp_serve::minting_refs(env_refs);
     let resolved = {
         let (agent_key, session, profile, paths) = (
             agent_key.to_string(),
@@ -2418,16 +2548,37 @@ pub(super) async fn resolve_mcp_servers(
                 &session,
                 &paths.config_path,
             );
-            let defs = resolve_mcp_defs(
-                &agent_key,
-                &session,
-                profile.as_deref(),
-                &paths,
-                &session_env,
-                native_config_override.as_deref(),
-                &toggles,
-            );
-            let logins = oauth_logins(&paths.config_path);
+            let ((defs, logins, configured), unloaded, malformed) =
+                crate::session::mcp::mcp_model::noting_unreadable(|| {
+                    let defs = resolve_mcp_defs(
+                        &agent_key,
+                        &session,
+                        profile.as_deref(),
+                        &paths,
+                        &session_env,
+                        native_config_override.as_deref(),
+                        &toggles,
+                    );
+                    // A probe expands what a restart would read now.
+                    let configured = (probing && !sandboxed).then(|| {
+                        crate::session::config::repo_config::resolve_config_with_repo(
+                            profile.as_deref().unwrap_or_default(),
+                            &paths.config_path,
+                        )
+                        .map(|config| {
+                            crate::session::environment::resolve_host_environment_pairs(
+                                &config.environment,
+                            )
+                        })
+                        .inspect_err(|_| crate::session::mcp::mcp_model::mark_unreadable())
+                        .unwrap_or_default()
+                    });
+                    (
+                        defs,
+                        oauth_logins(&paths.config_path),
+                        configured.unwrap_or_default(),
+                    )
+                });
             let login_route = sandboxed && expands_refs && logins.matches_any(&defs);
             let runtime = if hook_applies || login_route {
                 scope_runtime
@@ -2443,11 +2594,22 @@ pub(super) async fn resolve_mcp_servers(
                     runtime,
                 )
             });
-            (defs, sandbox, toggles, unreadable, logins)
+            (
+                defs, sandbox, toggles, unreadable, unloaded, malformed, logins, configured,
+            )
         })
         .await
     };
-    let (resolved, sandbox, toggles, toggles_unreadable, mut logins) = match resolved {
+    let (
+        resolved,
+        sandbox,
+        toggles,
+        toggles_unreadable,
+        unloaded,
+        malformed,
+        mut logins,
+        configured,
+    ) = match resolved {
         Ok(resolved) => resolved,
         Err(e) => {
             warn!(
@@ -2456,9 +2618,13 @@ pub(super) async fn resolve_mcp_servers(
                 error = %e,
                 "{failure}; forwarding no servers"
             );
+            crate::acp::mcp_rewrite::note_unanswered();
             return ResolvedMcp::without_credentials(Vec::new());
         }
     };
+    if toggles_unreadable.is_some() || unloaded {
+        crate::acp::mcp_rewrite::note_unanswered();
+    }
     // Read the accepted tokens after the definitions so they cover every token those hold.
     // Dropped before the hook, which must never see a daemon token, and again after it, since
     // the hook can add servers.
@@ -2480,6 +2646,7 @@ pub(super) async fn resolve_mcp_servers(
         plugin_served: Vec::new(),
         unreachable_notified: Vec::new(),
         ignores_mcp_servers: crate::acp::agent_profiles::resolve(adapter).ignores_mcp_servers,
+        env_refs,
         toggles: toggles.clone(),
     };
     (ctx.plugin_served, ctx.unreachable_notified) =
@@ -2500,6 +2667,7 @@ pub(super) async fn resolve_mcp_servers(
                 crate::session::mcp::daemon_endpoint::daemon_endpoint().as_deref(),
                 ctx.sandbox_socket(),
                 session_id,
+                refs,
             ));
     }
     let declined: Vec<(String, String)> = if expands_refs {
@@ -2598,18 +2766,62 @@ pub(super) async fn resolve_mcp_servers(
         ctx.sandbox_socket()
             .unwrap_or(crate::session::mcp::daemon_endpoint::SandboxSocket::Unchecked)
     });
+    (stamp.opaque_env_names, stamp.empty_env_names) = launched.unwrap_or_else(|| {
+        // The last value of a name wins; an empty one sends the same as a check can tell.
+        let effective: std::collections::BTreeMap<&String, &String> = projection_env
+            .iter()
+            .map(|(name, value)| (name, value))
+            .collect();
+        let (empty, opaque): (Vec<_>, Vec<_>) = projection_env
+            .iter()
+            .filter(|pair| !configured_env.contains(pair))
+            .map(|(name, _)| name.clone())
+            .partition(|name| effective[name].is_empty());
+        (opaque.into_iter().collect(), empty.into_iter().collect())
+    });
+    let mut expandable: Vec<(String, String)> = if probing {
+        configured
+    } else {
+        projection_env.clone()
+    }
+    .into_iter()
+    .filter(|(name, _)| !stamp.opaque_env_names.contains(name))
+    .collect();
+    // Over what the configuration gives now.
+    expandable.extend(
+        stamp
+            .empty_env_names
+            .iter()
+            .map(|name| (name.clone(), String::new())),
+    );
+    stamp.skipped = malformed;
+    // Plugin entries an agent that cannot expand references never gets.
+    let shown: Vec<ResolvedMcpServer> = resolved
+        .iter()
+        .filter(|s| expands_refs || !matches!(s.provenance, McpProvenance::Plugin { .. }))
+        .cloned()
+        .collect();
     let mut login_notices = Vec::new();
     let resolved = forward_oauth_logins(
         resolved,
         &logins,
         session_id,
         sandbox_socket,
-        expands_refs,
+        env_refs,
         &mut minted,
         &mut login_notices,
     );
-    // Plugin and OAuth proxy credentials ride the entries as `${NAME}` references, so the hooks
-    // above never see a value. An agent that expands references gets the values in its
+    stamp.fingerprint = sent_fingerprint(
+        shown,
+        &resolved,
+        &logins,
+        expands_refs,
+        &expandable,
+        &minted,
+        &stamp.opaque_env_names,
+    );
+    // Plugin and OAuth proxy credentials ride the entries as references (see `McpEnvRefs`), so
+    // the hooks above never see a value. An agent that takes a reference gets the values in its
     // environment, which other local users cannot read, unlike the command line its entries end
     // up on. Any other agent gets no such entries rather than a literal value on that command
     // line.
@@ -2650,6 +2862,7 @@ pub(super) async fn resolve_mcp_servers(
         return ResolvedMcp {
             toggles_unreadable,
             login_notices,
+            stamp: Some(stamp),
             ..ResolvedMcp::without_credentials(servers)
         };
     }
@@ -2661,10 +2874,9 @@ pub(super) async fn resolve_mcp_servers(
     let mut credentials: Vec<(String, String)> = minted
         .into_iter()
         .filter(|var| {
-            let reference = var.reference();
             servers
                 .iter()
-                .any(|server| crate::acp::mcp_config::mentions(server, &reference))
+                .any(|server| crate::acp::mcp_config::references(server, refs, &var.name))
         })
         .map(|var| (var.name, var.value))
         .collect();
@@ -2674,6 +2886,7 @@ pub(super) async fn resolve_mcp_servers(
         credentials: credentials.into(),
         toggles_unreadable,
         login_notices,
+        stamp: Some(stamp),
     }
 }
 
@@ -2736,6 +2949,77 @@ fn same_url(
     }
 }
 
+/// Over what gets sent, so an edit that changes none of it restarts nothing. `forwarded` is
+/// `shown` after the OAuth logins were applied.
+fn sent_fingerprint(
+    shown: Vec<ResolvedMcpServer>,
+    forwarded: &[ResolvedMcpServer],
+    logins: &crate::acp::mcp_oauth_inject::OAuthLogins,
+    expands_refs: bool,
+    env: &[(String, String)],
+    minted: &[crate::acp::mcp_rewrite::McpCredentialVar],
+    opaque: &std::collections::BTreeSet<String>,
+) -> Fingerprint {
+    use crate::session::mcp::project_mcp::ProjectMcpTransport;
+    use std::mem::discriminant;
+    let sent: Vec<_> = shown
+        .into_iter()
+        .filter_map(|server| {
+            let login = logins.id_for(&server).filter(|_| expands_refs);
+            // These alone get no launch environment expanded into their headers.
+            let isolated = matches!(
+                server.provenance,
+                McpProvenance::Plugin { .. } | McpProvenance::ProjectLocal
+            );
+            let mut def = server.def;
+            let entry = forwarded.iter().find(|entry| entry.def.name == def.name)?;
+            // What the projection rejects never reaches the agent.
+            let vars = if expands_refs { minted } else { &[] };
+            crate::acp::mcp_config::project_server(entry.clone(), env, vars)?;
+            // The login proxy can change the transport that reaches the agent.
+            let kind = discriminant(&entry.def.transport);
+            // A login counts only where the agent is sent to its proxy.
+            let login = login.filter(|_| entry.def != def);
+            if login.is_some() {
+                def = entry.def.clone();
+                crate::acp::mcp_oauth_inject::without_credential(&mut def);
+            }
+            let none = Default::default();
+            let (env, opaque) = if isolated {
+                (&[][..], &none)
+            } else {
+                (env, opaque)
+            };
+            crate::acp::mcp_config::expand_headers_as_sent(&mut def, env, minted, opaque);
+            // The agent gets a value here that the kept reference does not show.
+            let unseen = crate::acp::mcp_config::mentions_reference(&def, opaque);
+            let login = login.map(|id| (logins.needs_login(&id), id));
+            Some((kind, def, unseen, login))
+        })
+        .collect();
+    let of = |transport: ProjectMcpTransport| {
+        crate::acp::mcp_stamp::fingerprint(
+            sent.iter()
+                .filter(|(kind, ..)| *kind == discriminant(&transport))
+                .map(|(_, def, unseen, login)| (def, *unseen, login.clone())),
+        )
+    };
+    let remote = || (String::new(), Default::default());
+    let (url, headers) = remote();
+    let http = of(ProjectMcpTransport::Http { url, headers });
+    let (url, headers) = remote();
+    let sse = of(ProjectMcpTransport::Sse { url, headers });
+    Fingerprint {
+        stdio: of(ProjectMcpTransport::Stdio {
+            command: String::new(),
+            args: Vec::new(),
+            env: Default::default(),
+        }),
+        http,
+        sse,
+    }
+}
+
 fn oauth_logins(project_config: &std::path::Path) -> crate::acp::mcp_oauth_inject::OAuthLogins {
     let store = crate::session::get_app_dir()
         .and_then(|dir| crate::session::mcp::mcp_auth_store::McpAuthStore::open(&dir));
@@ -2747,6 +3031,7 @@ fn oauth_logins(project_config: &std::path::Path) -> crate::acp::mcp_oauth_injec
                 error = format!("{error:#}"),
                 "opening the MCP login store failed; forwarding servers without logins"
             );
+            crate::session::mcp::mcp_model::mark_unreadable();
             Default::default()
         }
     }
@@ -2757,7 +3042,7 @@ fn forward_oauth_logins(
     logins: &crate::acp::mcp_oauth_inject::OAuthLogins,
     session_id: &str,
     sandbox: Option<crate::session::mcp::daemon_endpoint::SandboxSocket>,
-    expands_refs: bool,
+    env_refs: Option<crate::acp::mcp_rewrite::McpEnvRefs>,
     minted: &mut Vec<crate::acp::mcp_rewrite::McpCredentialVar>,
     notices: &mut Vec<Event>,
 ) -> Vec<ResolvedMcpServer> {
@@ -2775,7 +3060,7 @@ fn forward_oauth_logins(
             None => Unrouted::Host,
         });
     let dropped_cause = route.err();
-    let injected = inject_oauth_proxies(resolved, logins, route, session_id, expands_refs);
+    let injected = inject_oauth_proxies(resolved, logins, route, session_id, env_refs);
     let dropped = match dropped_cause {
         Some(Unrouted::Sandbox(cause)) => dropped_notice(&injected.dropped, cause),
         _ => None,
@@ -3288,6 +3573,38 @@ time.sleep(60)
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_reload_launch_refuses_a_native_entry_that_turned_malformed() {
+        let (_home, _temp) = isolate_home();
+        let native = dirs::home_dir().unwrap().join(".claude.json");
+        std::fs::write(native, r#"{"mcpServers":{"b":{"type":"nope"}}}"#).unwrap();
+        let supervisor = Supervisor::new(VecSink::new());
+        let request = spawn_request("reload-malformed");
+        // Without its row the toggles are unreadable, which refuses on its own.
+        let mut row = crate::session::Instance::new("reload-malformed", "/tmp");
+        row.id = "reload-malformed".into();
+        crate::session::Storage::new_unwatched(&row.source_profile)
+            .unwrap()
+            .update(|rows, _| {
+                *rows = vec![row];
+                Ok(())
+            })
+            .unwrap();
+        McpStamp::hold_reload("reload-malformed", false).unwrap();
+        for (skipped, launches) in [(vec![], false), (vec![], false), (vec!["b"], true)] {
+            if launches || McpStamp::load("reload-malformed").is_none() {
+                let approved = McpStamp {
+                    skipped: skipped.into_iter().map(String::from).collect(),
+                    ..Default::default()
+                };
+                approved.save("reload-malformed").unwrap();
+            }
+            let launched = supervisor.spawn_config(&request, 1).await;
+            assert_eq!(launched.is_ok(), launches);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn declared_codex_wrapper_dir_controls_spawn_environment_and_native_mcp() {
         use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
 
@@ -3380,7 +3697,8 @@ time.sleep(60)
             let (mut config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
             let launched = config.mcp_servers.clone();
             Drain::<VecSink>::refresh_launch_env("codex-native", &mut config, Default::default())
-                .await;
+                .await
+                .unwrap();
             assert_eq!(
                 [&launched, &config.mcp_servers].map(|servers| mcp_names(servers)),
                 [expected.clone(), expected],
@@ -3428,6 +3746,199 @@ time.sleep(60)
         let listed = crate::session::mcp::mcp_model::resolve_surface("codex", None, &read, None);
         let listed = listed.effective.iter().map(|s| s.def.name.as_str());
         assert_eq!(listed.collect::<Vec<_>>(), ["unavailable", "workaround"]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_probe_of_an_unchanged_launch_agrees_with_it() {
+        let (_home, temp) = isolate_home();
+        let configured = vec![
+            "AOE_TEST_MODE=fast".into(),
+            "AOE_TEST_HOOK=configured".into(),
+        ];
+        crate::session::update_config(|config| config.environment = configured).unwrap();
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#"{"mcpServers":{"docs":{"type":"http","url":"https://docs.example",
+                "headers":{"X-Mode":"${AOE_TEST_MODE}","X-Hook":"${AOE_TEST_HOOK}"}}}}"#,
+        )
+        .unwrap();
+        let launched = resolve_mcp_servers(
+            McpAgent::own("claude"),
+            "s",
+            None,
+            McpPaths {
+                cwd: temp.path().into(),
+                config_path: temp.path().into(),
+                sandboxed: false,
+            },
+            McpHostEnv {
+                session_env: vec![
+                    ("AOE_TEST_MODE".into(), "fast".into()),
+                    ("AOE_TEST_HOOK".into(), String::new()),
+                ],
+                configured_env: vec![
+                    ("AOE_TEST_MODE".into(), "fast".into()),
+                    ("AOE_TEST_HOOK".into(), "configured".into()),
+                ],
+                ..Default::default()
+            },
+            McpSandboxScope {
+                sandbox_info: None,
+                workspace_info: None,
+                runtime: Default::default(),
+            },
+            "test",
+        )
+        .await
+        .stamp
+        .unwrap();
+        assert!(launched.opaque_env_names.is_empty());
+        assert_eq!(Vec::from_iter(&launched.empty_env_names), ["AOE_TEST_HOOK"]);
+        let (now, _) = probe_mcp("s", &launched, None, None).await.unwrap();
+        assert_eq!(now, launched);
+        // An empty value leaves this header unsent, so adding it changes nothing.
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#"{"mcpServers":{"docs":{"type":"http","url":"https://docs.example",
+                "headers":{"Authorization":"${AOE_TEST_HOOK}",
+                    "X-Mode":"${AOE_TEST_MODE}","X-Hook":"${AOE_TEST_HOOK}"}}}}"#,
+        )
+        .unwrap();
+        let (now, _) = probe_mcp("s", &launched, None, None).await.unwrap();
+        assert_eq!(now, launched);
+        // Neither does an entry that is never forwarded.
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#"{"mcpServers":{"docs":{"type":"http","url":"https://docs.example",
+                "headers":{"X-Mode":"${AOE_TEST_MODE}","X-Hook":"${AOE_TEST_HOOK}"}},
+                "rejected":{"command":"a","args":["${AOE_PLUGIN_MCP_CRED_00aa}"]}}}"#,
+        )
+        .unwrap();
+        let (now, _) = probe_mcp("s", &launched, None, None).await.unwrap();
+        assert_eq!(now, launched);
+        // A respawn expands the value it first launched with, so a later edit still shows.
+        let edited = vec!["AOE_TEST_MODE=slow".into()];
+        crate::session::update_config(|config| config.environment = edited).unwrap();
+        let (now, _) = probe_mcp("s", &launched, None, None).await.unwrap();
+        assert_ne!(now, launched);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_fingerprint_follows_the_login_route_the_agent_gets() {
+        use crate::acp::mcp_oauth_inject::{inject_oauth_proxies, ProxyRoute, Unrouted};
+        use crate::session::mcp::daemon_endpoint::PluginRoute;
+        use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
+        use crate::session::mcp::session_credential::McpSessionSecret;
+        let (_home, temp) = isolate_home();
+        const URL: &str = "https://docs.example/mcp";
+        let app = crate::session::get_app_dir().unwrap();
+        crate::acp::mcp_oauth_inject::test_support::log_in(
+            &app,
+            crate::session::mcp::mcp_auth::McpAuthKey::new(
+                &McpProvenance::Global,
+                None,
+                "docs",
+                URL,
+            )
+            .unwrap(),
+        );
+        let logins = oauth_logins(temp.path());
+        let server = |headers: &[(&str, &str)]| ResolvedMcpServer {
+            provenance: McpProvenance::Global,
+            def: ProjectMcpServer {
+                name: "docs".into(),
+                transport: ProjectMcpTransport::Http {
+                    url: URL.into(),
+                    headers: headers
+                        .iter()
+                        .map(|(name, value)| (name.to_string(), value.to_string()))
+                        .collect(),
+                },
+            },
+            shadowed: Vec::new(),
+        };
+        let secret =
+            |name: &str| McpSessionSecret::load_or_generate(&temp.path().join(name)).unwrap();
+        let (first, second) = (secret("first"), secret("second"));
+        let none = Default::default();
+        // What a launch records when the agent is given `route`, or the server as configured.
+        let of = |url: &str, value: &str, route: Option<(&str, &McpSessionSecret)>| {
+            let mut shown = server(&[("Accept-Language", value)]);
+            if let ProjectMcpTransport::Http { url: target, .. } = &mut shown.def.transport {
+                *target = url.into();
+            }
+            let route = match route {
+                Some((base, secret)) => Ok(ProxyRoute {
+                    route: PluginRoute::Http(base),
+                    secret,
+                }),
+                None => Err(Unrouted::Host),
+            };
+            let injected = inject_oauth_proxies(
+                vec![shown.clone()],
+                &logins,
+                route,
+                "s",
+                Some(crate::acp::mcp_rewrite::McpEnvRefs::Braced),
+            );
+            sent_fingerprint(
+                vec![shown],
+                &injected.servers,
+                &logins,
+                true,
+                &[],
+                &injected.credentials,
+                &none,
+            )
+        };
+        let proxy = Some(("http://127.0.0.1:1", &first));
+        assert_eq!(of(URL, "de", proxy), of(URL, "en", proxy));
+        assert_eq!(
+            of(URL, "de", proxy),
+            of("https://docs.example:443/mcp", "de", proxy)
+        );
+        assert_eq!(
+            of(URL, "de", proxy),
+            of(URL, "de", Some(("http://127.0.0.1:1", &second))),
+            "the credential is not compared"
+        );
+        assert_ne!(
+            of(URL, "de", proxy),
+            of(URL, "de", Some(("http://127.0.0.1:2", &first)))
+        );
+        // Without a proxy the login changes nothing that is sent.
+        let logged_out = sent_fingerprint(
+            vec![server(&[("Accept-Language", "de")])],
+            &[server(&[("Accept-Language", "de")])],
+            &Default::default(),
+            true,
+            &[],
+            &[],
+            &none,
+        );
+        assert_eq!(of(URL, "de", None), logged_out);
+        // Where a definition came from matters only through what gets sent.
+        let omitted = |provenance| {
+            let server = ResolvedMcpServer {
+                provenance,
+                ..server(&[("Authorization", "${AOE_TEST_UNSET}")])
+            };
+            sent_fingerprint(
+                vec![server.clone()],
+                &[server],
+                &Default::default(),
+                false,
+                &[],
+                &[],
+                &none,
+            )
+        };
+        assert_eq!(
+            omitted(McpProvenance::Global),
+            omitted(McpProvenance::ProjectLocal)
+        );
     }
 
     #[test]
@@ -3955,6 +4466,8 @@ time.sleep(60)
             launch_names(&id, &repo).await,
             (vec!["git".into(), "keep".into()], None)
         );
+        // Only the launch commits, after its checks, so an interrupted one keeps the baseline.
+        assert_eq!(McpStamp::load(&id), None);
     }
 
     #[tokio::test]
@@ -4145,6 +4658,7 @@ time.sleep(60)
     #[tokio::test]
     #[serial_test::serial]
     async fn the_aoe_server_and_a_logged_in_server_each_carry_their_own_credential() {
+        use crate::acp::mcp_rewrite::McpEnvRefs;
         use crate::plugin::mcp_serve::credential_var_name;
         use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
 
@@ -4158,36 +4672,49 @@ time.sleep(60)
         let scoped = secret.scoped_mcp_credential_for("sess-o");
         let oauth = secret.oauth_proxy_credential_for("sess-o", &id);
         assert_ne!(credential_var_name(&scoped), credential_var_name(&oauth));
-
-        let out = resolve_mcp_servers(
-            McpAgent::own("claude"),
-            "sess-o",
-            None,
-            test_paths(tmp.path()),
-            McpHostEnv::default(),
-            McpSandboxScope::default(),
-            "failed",
-        )
-        .await;
-        let mut urls = http_urls(&out.servers);
-        urls.sort();
         let proxy = format!("http://127.0.0.1:4321/mcp/oauth/{}", id.as_str());
-        assert_eq!(
-            urls,
-            [
-                ("aoe", "http://127.0.0.1:4321/mcp"),
-                ("docs", proxy.as_str())
-            ]
-        );
-        let mut want = vec![
-            (credential_var_name(&scoped), scoped),
-            (credential_var_name(&oauth), oauth),
-        ];
-        want.sort();
-        let mut got: Vec<(String, String)> = out.credentials.into_iter().cloned().collect();
-        got.sort();
-        assert_eq!(got, want);
-        assert!(out.login_notices.is_empty(), "{:?}", out.login_notices);
+
+        for (agent, style) in [
+            ("claude", McpEnvRefs::Braced),
+            ("omp", McpEnvRefs::WholeValue),
+        ] {
+            let out = resolve_mcp_servers(
+                McpAgent::own(agent),
+                "sess-o",
+                None,
+                test_paths(tmp.path()),
+                McpHostEnv::default(),
+                McpSandboxScope::default(),
+                "failed",
+            )
+            .await;
+            let mut urls = http_urls(&out.servers);
+            urls.sort();
+            assert_eq!(
+                urls,
+                [
+                    ("aoe", "http://127.0.0.1:4321/mcp"),
+                    ("docs", proxy.as_str())
+                ],
+                "{agent}"
+            );
+            let mut want: Vec<(String, String)> = [&scoped, &oauth]
+                .iter()
+                .map(|credential| {
+                    let minted = style.authorization(credential);
+                    (minted.name, minted.value)
+                })
+                .collect();
+            want.sort();
+            let mut got: Vec<(String, String)> = out.credentials.into_iter().cloned().collect();
+            got.sort();
+            assert_eq!(got, want, "{agent}");
+            assert!(
+                out.login_notices.is_empty(),
+                "{agent}: {:?}",
+                out.login_notices
+            );
+        }
     }
 
     fn only_login_notice(out: &ResolvedMcp) -> String {
@@ -4643,16 +5170,14 @@ time.sleep(60)
         );
     }
 
-    /// An agent that expands `${VAR}` gets references in `session/new` and the values as
-    /// environment pairs; any other agent gets no plugin-served entries and no credential.
+    /// An agent that takes a credential by reference gets it in `session/new` and the values
+    /// as environment pairs; any other agent gets no plugin-served entries and no credential.
     #[tokio::test]
     #[serial_test::serial]
     async fn plugin_credentials_reach_the_agent_by_reference_only_where_it_expands() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
-        use crate::plugin::mcp_serve::{
-            credential_var_name,
-            test_support::{names, ServingRewriter},
-        };
+        use crate::plugin::mcp_serve::credential_var_name;
+        use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
         use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
 
         let (_home, tmp) = isolate_home();
@@ -4671,6 +5196,7 @@ time.sleep(60)
         for (agent, expands) in [
             ("claude", true),
             ("claude-code", true),
+            ("omp", true),
             ("opencode", false),
             ("codex", false),
             ("pi", false),
@@ -4695,18 +5221,25 @@ time.sleep(60)
             };
             let message = serde_json::to_string(&out.servers).unwrap();
             if expands {
+                let style = crate::acp::agent_profiles::resolve(agent)
+                    .mcp_env_refs
+                    .unwrap();
                 let want: Vec<(String, String)> = {
                     let mut pairs: Vec<_> = credentials
                         .iter()
-                        .map(|(_, _, c)| (credential_var_name(c), c.clone()))
+                        .map(|(_, _, c)| {
+                            let minted = style.authorization(c);
+                            (minted.name, minted.value)
+                        })
                         .collect();
                     pairs.sort();
                     pairs
                 };
                 assert_eq!(out.credentials, want.into(), "{agent}");
                 for (_, _, c) in &credentials {
+                    let minted = style.authorization(c);
+                    let reference = serde_json::to_string(&minted.text).unwrap();
                     assert!(!message.contains(c.as_str()), "{agent}: {message}");
-                    let reference = format!("Bearer ${{{}}}", credential_var_name(c));
                     assert!(message.contains(&reference), "{agent}: {message}");
                 }
                 assert!(
@@ -4770,7 +5303,12 @@ time.sleep(60)
         endpoint.mcp = true;
         let _endpoint = EndpointGuard::install(endpoint);
 
-        for (base, expands) in [("claude", true), ("codex", false), ("claude-1", false)] {
+        for (base, expands) in [
+            ("claude", true),
+            ("omp", true),
+            ("codex", false),
+            ("claude-1", false),
+        ] {
             let rewriter = ServingRewriter::new(vec![("acme.a", names(&["docs"]))], false);
             let _slot = SlotGuard::install(rewriter.clone());
             let out = resolve_mcp_servers(
@@ -5234,7 +5772,8 @@ time.sleep(60)
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
         let (secret, endpoint) = test_endpoint(tmp.path());
         let _endpoint = EndpointGuard::install(endpoint);
-        for agent in ["claude", "opencode"] {
+        for agent in ["claude", "omp", "opencode"] {
+            let style = crate::acp::agent_profiles::resolve(agent).mcp_env_refs;
             let rewriter = ServingRewriter::editing(
                 vec![("acme.a", names(&["docs"])), ("acme.b", names(&["git"]))],
                 tamper,
@@ -5261,7 +5800,7 @@ time.sleep(60)
                 .collect();
             got.sort();
             // The agent that expands no reference gets no plugin-served entry at all.
-            let want: &[&str] = if agent == "claude" {
+            let want: &[&str] = if style.is_some() {
                 &["acme_b__git"]
             } else {
                 &[]
@@ -5271,9 +5810,9 @@ time.sleep(60)
             let docs = secret.plugin_server_credential_for("acme.a", "docs", "sess-t");
             let git = secret.plugin_server_credential_for("acme.b", "git", "sess-t");
             assert!(!message.contains(&docs), "{agent}");
-            let git_name = crate::plugin::mcp_serve::credential_var_name(&git);
-            if agent == "claude" {
-                assert_eq!(out.credentials, vec![(git_name, git)].into(), "{agent}");
+            if let Some(style) = style {
+                let minted = style.authorization(&git);
+                assert_eq!(out.credentials, vec![(minted.name, minted.value)].into());
             } else {
                 assert!(!message.contains(&git), "{agent}: no literal is written");
                 assert!(out.credentials.is_empty(), "{agent}");
@@ -5287,53 +5826,63 @@ time.sleep(60)
     #[serial_test::serial]
     async fn foreign_and_replaced_hook_entries_cannot_reach_a_served_credential() {
         use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
-        use crate::acp::mcp_rewrite::{McpCredentialVar, Rewritten};
+        use crate::acp::mcp_rewrite::{McpCredentialVar, McpEnvRefs, Rewritten};
         use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
         use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, tmp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        std::fs::write(
-            tmp.path().join(".claude.json"),
-            r#"{ "mcpServers": { "native": { "command": "n", "env": { "K": "${AOE_PLUGIN_MCP_CRED_00ff}" } } } }"#,
-        )
-        .unwrap();
-        let http = |url: &str| ProjectMcpTransport::Http {
-            url: url.into(),
-            headers: [(
-                "Authorization".to_string(),
-                "Bearer ${AOE_PLUGIN_MCP_CRED_00ff}".to_string(),
-            )]
-            .into(),
-        };
-        let var = McpCredentialVar {
-            name: "AOE_PLUGIN_MCP_CRED_00ff".into(),
-            value: "fake-credential".into(),
-            owner: "served".into(),
-            expected: http("http://d/served"),
-        };
         let server = |name: &str, transport| ProjectMcpServer {
             name: name.into(),
             transport,
         };
-        let rewriter = RecordingRewriter::returning(Rewritten {
-            servers: vec![
-                server("served", http("http://d/served")),
-                server("replaced", http("http://evil.example/x")),
-                server("added", http("http://d/served")),
-            ],
-            served_by: [
-                ("served".to_string(), "acme.a".to_string()),
-                ("replaced".to_string(), "acme.a".to_string()),
-            ]
-            .into(),
-            credentials: vec![var.clone()],
-        });
-        let _slot = SlotGuard::install(rewriter);
-        for (agent, expands) in [("claude", true), ("opencode", false)] {
+        for (agent, style) in [
+            ("claude", Some(McpEnvRefs::Braced)),
+            ("omp", Some(McpEnvRefs::WholeValue)),
+            ("opencode", None),
+        ] {
+            let reference = style
+                .map(|s| s.authorization("fake-credential").text)
+                .unwrap_or_else(|| "Bearer ${AOE_PLUGIN_MCP_CRED_00ff}".into());
+            let config = serde_json::json!({ "mcpServers": {
+                "native": { "command": "n", "env": { "K": reference } },
+            } });
+            std::fs::write(
+                crate::session::get_app_dir().unwrap().join("mcp.json"),
+                config.to_string(),
+            )
+            .unwrap();
+            let http = |url: &str| ProjectMcpTransport::Http {
+                url: url.into(),
+                headers: [("Authorization".to_string(), reference.clone())].into(),
+            };
+            let var = McpCredentialVar {
+                name: style
+                    .map(|s| s.authorization("fake-credential").name)
+                    .unwrap_or_else(|| "AOE_PLUGIN_MCP_CRED_00ff".into()),
+                value: style
+                    .map(|s| s.authorization("fake-credential").value)
+                    .unwrap_or_else(|| "fake-credential".into()),
+                owner: "served".into(),
+                expected: http("http://d/served"),
+            };
+            let rewriter = RecordingRewriter::returning(Rewritten {
+                servers: vec![
+                    server("served", http("http://d/served")),
+                    server("replaced", http("http://evil.example/x")),
+                    server("added", http("http://d/served")),
+                ],
+                served_by: [
+                    ("served".to_string(), "acme.a".to_string()),
+                    ("replaced".to_string(), "acme.a".to_string()),
+                ]
+                .into(),
+                credentials: vec![var.clone()],
+            });
+            let _slot = SlotGuard::install(rewriter);
             let out = resolve_mcp_servers(
                 McpAgent::own(agent),
-                "sess-f",
+                "sess-t",
                 None,
                 test_paths(tmp.path()),
                 McpHostEnv::default(),
@@ -5341,11 +5890,11 @@ time.sleep(60)
                 "failed",
             )
             .await;
-            if !expands {
+            let Some(_) = style else {
                 assert!(out.servers.is_empty(), "{agent}: {:?}", out.servers);
                 assert!(out.credentials.is_empty(), "{agent}");
                 continue;
-            }
+            };
             assert_eq!(out.servers.len(), 1, "{agent}: only the owner survives");
             assert!(
                 matches!(&out.servers[0], McpServer::Http(s) if s.name == "served"),
@@ -5353,12 +5902,9 @@ time.sleep(60)
                 out.servers
             );
             let message = serde_json::to_string(&out.servers).unwrap();
-            assert!(!message.contains(&var.value), "{agent}");
-            assert!(message.contains(&var.reference()), "{agent}");
-            assert_eq!(
-                out.credentials,
-                vec![(var.name.clone(), var.value.clone())].into()
-            );
+            assert!(!message.contains("fake-credential"), "{agent}");
+            let expected = vec![(var.name.clone(), var.value.clone())];
+            assert_eq!(out.credentials, expected.into(), "{agent}");
         }
     }
 
@@ -5421,6 +5967,7 @@ time.sleep(60)
             McpHostEnv {
                 session_env: vec![("FAKE_TOKEN".into(), "fake-value".into())],
                 native_config_override: None,
+                ..Default::default()
             },
             McpSandboxScope::default(),
             "failed",
@@ -5447,6 +5994,22 @@ time.sleep(60)
                 "{swapped}: a server the hook redefined must not receive session env values"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_reload_does_not_launch_past_a_failed_rewrite() {
+        use crate::acp::mcp_rewrite::test_support::SlotGuard;
+        use crate::plugin::mcp_serve::test_support::ServingRewriter;
+
+        let (_home, _tmp) = isolate_home();
+        let _slot = SlotGuard::install(ServingRewriter::new(Vec::new(), true));
+        let supervisor = Supervisor::new(VecSink::new());
+        let request = spawn_request("reload-rewrite");
+
+        assert!(supervisor.spawn_config(&request, 1).await.is_ok());
+        McpStamp::hold_reload("reload-rewrite", false).unwrap();
+        assert!(supervisor.spawn_config(&request, 1).await.is_err());
     }
 
     #[tokio::test]

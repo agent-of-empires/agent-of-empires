@@ -147,6 +147,7 @@ async fn cancel_under_flood() {
         mode: ConnectMode::Fresh {
             stored_acp_session_id: None,
             seed_history_replay: false,
+            require_load: false,
             prior_conversation: false,
             logged_subagents: Default::default(),
             fork_from: None,
@@ -644,6 +645,7 @@ async fn spawn_fake_connection_for(
         mode: mode.unwrap_or(ConnectMode::Fresh {
             stored_acp_session_id: None,
             seed_history_replay: false,
+            require_load: false,
             prior_conversation: false,
             logged_subagents: Default::default(),
             fork_from: None,
@@ -2145,6 +2147,7 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
         mode: ConnectMode::Fresh {
             stored_acp_session_id: None,
             seed_history_replay: false,
+            require_load: false,
             prior_conversation: false,
             logged_subagents: Default::default(),
             fork_from: None,
@@ -2770,6 +2773,7 @@ async fn a_handed_off_prompt_is_skipped_when_the_old_session_establishes_later()
         mode: ConnectMode::Fresh {
             stored_acp_session_id: None,
             seed_history_replay: false,
+            require_load: false,
             prior_conversation: false,
             logged_subagents: Default::default(),
             fork_from: None,
@@ -2902,6 +2906,7 @@ async fn carried_fixture_with(
         mode: ConnectMode::Fresh {
             stored_acp_session_id: None,
             seed_history_replay: false,
+            require_load: false,
             prior_conversation: false,
             logged_subagents: Default::default(),
             fork_from: None,
@@ -3210,6 +3215,7 @@ async fn a_lost_control_channel_leaves_carried_prompts_to_the_supervisor() {
             mode: ConnectMode::Fresh {
                 stored_acp_session_id: None,
                 seed_history_replay: false,
+                require_load: false,
                 prior_conversation: false,
                 logged_subagents: Default::default(),
                 fork_from: None,

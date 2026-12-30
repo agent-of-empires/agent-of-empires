@@ -308,7 +308,7 @@ fn build_widget(field: &syn::Field, attrs: &FieldAttrs) -> syn::Result<proc_macr
                         "columns" => quote!(Columns),
                         "rows" => quote!(Rows),
                         "events" => quote!(Events),
-                        "processes" => quote!(Processes),
+                        "tasks" => quote!(Tasks),
                         "sessions" => quote!(Sessions),
                         "files" => quote!(Files),
                         "lines" => quote!(Lines),

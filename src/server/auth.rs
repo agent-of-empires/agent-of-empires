@@ -853,12 +853,15 @@ async fn run_passphrase_wall(
 
     let mut response = next.run(request).await;
 
-    // Refresh login session cookie (sliding window).
-    let login_cookie = super::login::build_login_cookie(&session_id, state.behind_tunnel);
-    response.headers_mut().append(
-        header::SET_COOKIE,
-        login_cookie.parse().expect("cookie format must be valid"),
-    );
+    // Refresh login session cookie (sliding window), unless the session was signed out
+    // while the handler ran.
+    if state.login_manager.session_live(&session_id).await {
+        let login_cookie = super::login::build_login_cookie(&session_id, state.behind_tunnel);
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            login_cookie.parse().expect("cookie format must be valid"),
+        );
+    }
 
     response
 }
@@ -1333,7 +1336,9 @@ async fn handle_session_authenticated(
 
     let mut response = next.run(request).await;
 
-    if should_refresh_session_cookie(&path) {
+    // A session signed out while the handler ran gets no refresh: it would replace the
+    // cookie of the session this browser signed in with since.
+    if should_refresh_session_cookie(&path) && state.login_manager.session_live(&session_id).await {
         let login_cookie = super::login::build_login_cookie(&session_id, state.behind_tunnel);
         response.headers_mut().append(
             header::SET_COOKIE,
@@ -1690,6 +1695,84 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
+        }
+    }
+
+    /// A response for a session that was signed out while its handler ran must not set that
+    /// session's cookie again: it would replace the cookie of the session signed in since.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn no_cookie_refresh_for_a_session_signed_out_during_the_request() {
+        use crate::server::login::LoginManager;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let binding = [0xAB; 32];
+        for token in [None, Some("secret-token")] {
+            let login = Arc::new(LoginManager::new(Some("passphrase")));
+            let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+                Vec::new(),
+                vec!["localhost".to_string()],
+                Vec::new(),
+                token.map(str::to_string),
+                |state| state.login_manager = login.clone(),
+            );
+            let app = axum::Router::new()
+                .route(
+                    "/api/probe",
+                    axum::routing::get({
+                        let login = login.clone();
+                        move |axum::extract::Query(q): axum::extract::Query<
+                            std::collections::HashMap<String, String>,
+                        >| async move {
+                            if let Some(id) = q.get("revoke") {
+                                login.revoke_session(id).await;
+                            }
+                            "ok"
+                        }
+                    }),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    auth_middleware,
+                ));
+
+            for revoke in [false, true] {
+                let session_id = login
+                    .create_session(&binding, "203.0.113.7", "test-agent")
+                    .await;
+                let uri = if revoke {
+                    format!("/api/probe?revoke={session_id}")
+                } else {
+                    "/api/probe".to_string()
+                };
+                let mut request = Request::builder()
+                    .uri(uri)
+                    .header("host", "localhost")
+                    .header("cookie", format!("aoe_session={session_id}"))
+                    .header("x-aoe-device-binding", URL_SAFE_NO_PAD.encode(binding))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                request.extensions_mut().insert(ConnectInfo(
+                    "203.0.113.7:5555".parse::<SocketAddr>().unwrap(),
+                ));
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "{token:?} revoke={revoke}"
+                );
+                let refreshed = response
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .any(|value| value.starts_with(&format!("aoe_session={session_id}")));
+                assert_eq!(refreshed, !revoke, "{token:?} revoke={revoke}");
+            }
         }
     }
 

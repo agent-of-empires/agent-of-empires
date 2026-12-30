@@ -242,6 +242,25 @@ pub fn wait_for_pane_command(pane_id: &str, expected: &str) {
     }
 }
 
+pub fn wait_for_pane_text(pane_id: &str, expected: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let output = crate::tmux::tmux_command()
+            .args(["capture-pane", "-p", "-t", pane_id])
+            .output()
+            .expect("capture pane");
+        let text = String::from_utf8_lossy(&output.stdout);
+        if text.contains(expected) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pane {pane_id} never showed {expected:?}, last capture {text:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Waits for a live, unprotected shell and returns its foreground command.
 pub fn wait_for_pane_shell(pane_id: &str) -> String {
     use super::utils::{is_pane_running_shell_command, PANE_ENV_FILE_PREFIX};

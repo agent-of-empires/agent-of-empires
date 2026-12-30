@@ -23,9 +23,10 @@ import { PageDictation } from "./PageDictation";
 import { usePageSpeech } from "./usePageSpeech";
 import { pageBackRef } from "../../lib/pageBackFocus";
 import { isDeepLinkValue } from "../../lib/pluginHref";
-import { usePluginPages } from "../../lib/pluginUiContext";
+import { usePluginPages, usePluginUiRead } from "../../lib/pluginUiContext";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
-import { openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
+import { NAVIGATE_EVENT, openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
+import { pluginPagePath } from "../../lib/pluginPages";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/theme";
 import { feedDrawerSwipe, subscribeDrawerEngage } from "../../hooks/useDrawerSwipe";
@@ -223,6 +224,7 @@ export function PluginPageView({
   banner,
 }: Props) {
   const pages = usePluginPages();
+  const readUiState = usePluginUiRead();
   const page = pages?.find((p) => p.plugin_id === pluginId && p.id === pageId);
   const opensLinks = page?.capabilities.includes("browser_open") ?? false;
   const link = page?.deep_link && isDeepLinkValue(rawLink) ? rawLink : null;
@@ -363,6 +365,19 @@ export function PluginPageView({
     linkRef.current = link;
     port.current?.postMessage(bridgePush("link", { link }));
   }, [link]);
+  // Opening the same link again changes no URL, but the user may have moved on in the page.
+  useEffect(() => {
+    const openedAgain = (event: Event) => {
+      const { path } = (event as CustomEvent<{ path: string }>).detail;
+      const target = new URL(path, window.location.origin);
+      const here = target.pathname === pluginPagePath({ plugin_id: pluginId, id: pageId });
+      if (link && here && target.searchParams.get("link") === link) {
+        port.current?.postMessage(bridgePush("link", { link }));
+      }
+    };
+    window.addEventListener(NAVIGATE_EVENT, openedAgain);
+    return () => window.removeEventListener(NAVIGATE_EVENT, openedAgain);
+  }, [link, pluginId, pageId]);
 
   // The tabs the open channel asked for; closing it drops them.
   const [tabs, setTabs] = useState<PageTabList | null>(null);
@@ -491,6 +506,7 @@ export function PluginPageView({
       // A call that outlives its frame must not open a menu over the next one.
       const live: PageHost = {
         workerRequests: host.workerRequests,
+        readUiState,
         openSession: host.openSession,
         openMenu: (r) =>
           port.current === channel ? host.openMenu({ ...r, source: page.title }) : Promise.resolve(null),
@@ -558,7 +574,21 @@ export function PluginPageView({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, webLinks, webImages, speech, speechCalls]);
+  }, [
+    page,
+    pluginId,
+    pageId,
+    readOnly,
+    cityhall,
+    pageUpdated,
+    theme,
+    host,
+    webLinks,
+    webImages,
+    speech,
+    speechCalls,
+    readUiState,
+  ]);
 
   useEffect(
     () =>

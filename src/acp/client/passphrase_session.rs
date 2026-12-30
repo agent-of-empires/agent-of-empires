@@ -126,7 +126,11 @@ pub async fn login(
     cache: &PassphraseSessionCache,
 ) -> Result<PassphraseSession, HttpError> {
     let passphrase = resolved_passphrase(endpoint).ok_or(HttpError::Unauthorized)?;
-    let binding_secret = device_binding_secret(endpoint);
+    let owned_endpoint = endpoint.clone();
+    let binding_secret =
+        tokio::task::spawn_blocking(move || device_binding_secret(&owned_endpoint))
+            .await
+            .map_err(|_| HttpError::Transport)?;
     let (client, url) = login_client(format!("{}/api/login", endpoint.base_url))?;
     let body = serde_json::json!({
         "passphrase": passphrase,
@@ -147,7 +151,11 @@ pub async fn login(
         cookie,
         binding_secret,
     };
-    persist_session(endpoint, &session);
+    let owned_endpoint = endpoint.clone();
+    let persisted = session.clone();
+    tokio::task::spawn_blocking(move || persist_session(&owned_endpoint, &persisted))
+        .await
+        .map_err(|_| HttpError::Transport)?;
     cache.set(session.clone());
     Ok(session)
 }
@@ -743,6 +751,7 @@ pub mod test_daemon {
                 cli_no_sandbox: false,
                 cli_terminal_stop: false,
                 cli_terminal_start: false,
+                cli_terminal_attach: false,
                 cli_terminal_restart_all: false,
                 cli_orphan_session_cleanup: false,
                 cli_session_import_per_target: false,

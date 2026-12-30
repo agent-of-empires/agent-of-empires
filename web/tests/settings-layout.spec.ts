@@ -1,7 +1,10 @@
 // Settings layout at 1440px: a section is two columns (240px heading, 640px rows) 920px wide, so every card on a page
 // ends at one right edge, and with a mouse the config key never adds a line to a row, yet always has room to show its
 // copy button. Across 768px, focus on the Back that closes Settings moves to the other layout's Back. On a phone a
-// switch takes taps 44px tall. jsdom can't lay out, so this spec measures in a browser.
+// switch takes taps 44px tall. A unit picker, a zero switch go under their labels on a phone and beside them wider, a
+// plain number stays beside, and all end at one edge with the number box whole. jsdom can't lay out, so this spec
+// measures in a browser.
+
 import { test, expect } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
 import { SETTINGS_GROUPS, TRASH_FIELDS } from "../src/lib/generated/settingsLayout";
@@ -27,6 +30,19 @@ const SCHEMA = [
     web_tab: "idle-and-sleep",
     summary: IDLE_SUMMARY,
   },
+  ...(
+    [
+      ["trash_retention_minutes", "Purge after", { unit: "minutes", zero: "forever" }],
+      ["auto_stop_idle_secs", "Stop Idle Terminal view Sessions after", { unit: "seconds", zero: "off" }],
+      ["session_id_poller_max_threads", "Conversation lookup threads", {}],
+    ] as const
+  ).map(([field, label, widget]) => ({
+    section: "session",
+    field,
+    label,
+    widget: { kind: "number", min: 0, ...widget },
+    web_tab: "idle-and-sleep",
+  })),
 ].map((d) => ({
   category: d.section,
   description: "",
@@ -36,7 +52,10 @@ const SCHEMA = [
   web_write: { policy: "allow" },
   ...d,
 }));
-const SETTINGS = () => ({ session: {}, acp: { auto_stop_idle_secs: "1h" } });
+const SETTINGS = () => ({
+  session: { trash_retention_minutes: 1440, auto_stop_idle_secs: 0, session_id_poller_max_threads: 50 },
+  acp: { auto_stop_idle_secs: "1h" },
+});
 
 async function open(page: Page, tab: string, first: string) {
   await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
@@ -324,3 +343,144 @@ test.describe("every page", () => {
     });
   }
 });
+
+for (const target of ["words", "knob"] as const) {
+  test(`clicking Keep forever's ${target} with a typed amount saves only the 0`, async ({ page }) => {
+    await open(page, "idle-and-sleep", "Purge after");
+    const saves: unknown[] = [];
+    await page.route(
+      (url) => url.pathname.endsWith("/settings"),
+      (route) => {
+        if (route.request().method() !== "PATCH") return route.fallback();
+        saves.push(route.request().postDataJSON());
+        return route.fulfill({ json: route.request().postDataJSON() });
+      },
+    );
+    const r = row(page, "session.trash_retention_minutes");
+    await r.getByRole("spinbutton").fill("5");
+    // A 5 would be saved on the press, before the click's 0, so the first save decides.
+    await (target === "words" ? r.getByText("Keep forever", { exact: true }) : r.getByRole("switch")).click();
+    await expect.poll(() => saves.length).toBeGreaterThan(0);
+    expect(saves).toEqual([{ session: { trash_retention_minutes: 0 } }]);
+  });
+}
+
+test("0.5 days is valid to the browser and saves 720 minutes", async ({ page }) => {
+  await open(page, "idle-and-sleep", "Purge after");
+  const saves: unknown[] = [];
+  await page.route(
+    (url) => url.pathname.endsWith("/settings"),
+    (route) => {
+      if (route.request().method() !== "PATCH") return route.fallback();
+      saves.push(route.request().postDataJSON());
+      return route.fulfill({ json: route.request().postDataJSON() });
+    },
+  );
+  const r = row(page, "session.trash_retention_minutes");
+  await expect(r.getByLabel("Purge after unit")).toHaveValue("1440");
+  const amount = r.getByRole("spinbutton");
+  await amount.fill("0.5");
+  expect(await amount.evaluate((el: HTMLInputElement) => el.validity.valid)).toBe(true);
+  await amount.press("Enter");
+  await expect.poll(() => saves).toEqual([{ session: { trash_retention_minutes: 720 } }]);
+});
+
+for (const [section, field, label, unit, max, value, pick, typed, saved, tab] of [
+  ["session", "snooze_duration_minutes", "Snooze for", "minutes", 43200, 1, "1440", "1", 1440, "idle-and-sleep"],
+  [
+    "web",
+    "notify_wait_for_response_secs",
+    "Wait before notifying",
+    "seconds",
+    600,
+    600,
+    "3600",
+    "0.1",
+    360,
+    "notifications",
+  ],
+] as const) {
+  test(`${label} at ${value}, shown in a larger unit, stays valid to the browser and saves nothing`, async ({
+    page,
+  }) => {
+    const min = section === "session" ? 1 : 0;
+    const schema = [{ ...SCHEMA[2]!, section, field, label, widget: { kind: "number", min, max, unit }, web_tab: tab }];
+    await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
+    await mockSettingsApis(page, { schema, settings: () => ({ [section]: { [field]: value } }) });
+    const saves: unknown[] = [];
+    await page.route(
+      (url) => url.pathname.endsWith("/settings"),
+      (route) => {
+        if (route.request().method() !== "PATCH") return route.fallback();
+        saves.push(route.request().postDataJSON());
+        return route.fulfill({ json: route.request().postDataJSON() });
+      },
+    );
+    await page.goto(`/settings/${tab}`);
+    const r = row(page, `${section}.${field}`);
+    await r.getByLabel(`${label} unit`).selectOption(pick);
+    const amount = r.getByRole("spinbutton");
+    expect(await amount.evaluate((el: HTMLInputElement) => el.validity.valid)).toBe(true);
+    await expect(amount).not.toHaveAttribute("aria-invalid");
+    await amount.blur();
+    // A later save in the larger unit shows the untouched amount sent nothing before it.
+    await amount.fill(typed);
+    await amount.press("Enter");
+    await expect.poll(() => saves).toEqual([{ [section]: { [field]: saved } }]);
+  });
+}
+
+for (const width of [375, 1280]) {
+  test(`at ${width}px a unit picker, a zero switch and a plain number end at one edge, the box whole`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await open(page, "idle-and-sleep", "Purge after");
+    await expect(row(page, "session.trash_retention_minutes").getByLabel("Purge after unit")).toHaveValue("1440");
+    await expect(row(page, "session.auto_stop_idle_secs").getByRole("spinbutton")).toHaveCount(0);
+    const edges = [];
+    for (const key of ["trash_retention_minutes", "auto_stop_idle_secs", "session_id_poller_max_threads"]) {
+      const r = row(page, `session.${key}`);
+      const label = await box(r.locator(".col-start-1").first());
+      const control = await box(r.locator(".grid > *", { has: page.locator("[role=switch], input") }).first());
+      if (width < 640 && key !== "session_id_poller_max_threads")
+        expect(control.y, key).toBeGreaterThanOrEqual(label.y + label.height - 1);
+      else expect(control.y, key).toBeLessThan(label.y + label.height);
+      const input = r.getByRole("spinbutton");
+      if (await input.count()) {
+        expect((await box(input)).width, key).toBeGreaterThanOrEqual(60);
+        // Five digits fit: picking minutes on 30 days shows 43200.
+        // A span, not a canvas: the shorthand font is empty once tabular-nums is set.
+        const room = await input.evaluate((el: HTMLInputElement) => {
+          const css = getComputedStyle(el);
+          const probe = document.createElement("span");
+          for (const k of ["fontFamily", "fontSize", "fontWeight", "fontVariantNumeric", "letterSpacing"] as const)
+            probe.style[k] = css[k];
+          probe.style.position = "absolute";
+          probe.textContent = "43200";
+          document.body.append(probe);
+          const text = probe.getBoundingClientRect().width;
+          probe.remove();
+          return el.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight) - text;
+        });
+        expect(room, key).toBeGreaterThanOrEqual(0);
+      }
+      // The unit picker fits its longest unit, with room on the right for the native arrow.
+      const picker = r.locator("select");
+      if (await picker.count()) {
+        const fit = await picker.evaluate((el: HTMLSelectElement) => {
+          const css = getComputedStyle(el);
+          const ctx = document.createElement("canvas").getContext("2d")!;
+          ctx.font = css.font;
+          const words = Math.max(...Array.from(el.options, (o) => ctx.measureText(o.text).width));
+          const [left, right] = [parseFloat(css.paddingLeft), parseFloat(css.paddingRight)];
+          return { room: el.clientWidth - left - right - words, right };
+        });
+        expect(fit.room, key).toBeGreaterThanOrEqual(0);
+        expect(fit.right, key).toBeGreaterThanOrEqual(24);
+      }
+      edges.push(Math.round(control.x + control.width));
+    }
+    expect(new Set(edges).size, edges.join(",")).toBe(1);
+  });
+}

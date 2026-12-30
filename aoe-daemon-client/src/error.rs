@@ -32,10 +32,19 @@ pub enum ApiErrorCode {
     /// No installed plugin declares the page or its terminal view.
     PluginTerminalNotFound,
     PluginTerminalFailed,
+    /// The page takes no links, or not this one.
+    PluginLinkInvalid,
     /// No running worker for a plugin command's plugin.
     NoWorker,
     /// No active plugin command matches the requested id.
     UnknownCommand,
+    PluginCliUnsupported,
+    PluginCliContext,
+    PluginCliArguments,
+    PluginCliReply,
+    PluginCliTimeout,
+    PluginCliAdmissionTimeout,
+    PluginCliWorkerGone,
     /// The target session does not exist.
     UnknownSession,
     /// The plugin host is not running.
@@ -46,11 +55,15 @@ pub enum ApiErrorCode {
     AgentExtensionRefused,
     /// Another plugin operation holds the operation lock.
     AgentExtensionBusy,
+    /// Terminal attach could not read canonical state before selecting a Session.
+    AttachSelectionBusy,
     LifecycleLocked,
     TrashIncomplete,
     LifecycleSuperseded,
     /// A conditional mutation no longer identifies its selected target.
     StaleTarget,
+    /// A Group move's Sessions are not the ones the client named, or changed before it committed.
+    GroupMembershipChanged,
     /// An exact ACP stop committed but the Worker retirement is not yet proven.
     AcpWorkerRetirementPending,
     /// The caller selected its target under a profile the Daemon does not serve.
@@ -182,6 +195,7 @@ pub enum ApiErrorCode {
     /// The profile's default snooze duration is out of range.
     InvalidSnoozeDuration,
     SessionNotFound,
+    AmbiguousSession,
     /// The runtime serves no such surface (for example, a keys write to a worker's terminal).
     SurfaceUnavailable,
     ProjectNotFound,
@@ -240,17 +254,27 @@ impl ApiErrorCode {
             Self::PluginInactive => "plugin_inactive",
             Self::PluginTerminalNotFound => "plugin_terminal_not_found",
             Self::PluginTerminalFailed => "terminal_failed",
+            Self::PluginLinkInvalid => "invalid_link",
             Self::NoWorker => "no_worker",
             Self::UnknownCommand => "unknown_command",
+            Self::PluginCliUnsupported => "plugin_cli_unsupported",
+            Self::PluginCliContext => "plugin_cli_context",
+            Self::PluginCliArguments => "plugin_cli_arguments",
+            Self::PluginCliReply => "plugin_cli_reply",
+            Self::PluginCliTimeout => "plugin_cli_timeout",
+            Self::PluginCliAdmissionTimeout => "plugin_cli_admission_timeout",
+            Self::PluginCliWorkerGone => "plugin_cli_worker_gone",
             Self::UnknownSession => "unknown_session",
             Self::NoHost => "no_host",
             Self::LocalOwnerRequired => "local_owner_required",
             Self::AgentExtensionRefused => "agent_extension_refused",
             Self::AgentExtensionBusy => "agent_extension_busy",
+            Self::AttachSelectionBusy => "attach_selection_busy",
             Self::LifecycleLocked => "lifecycle_locked",
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
             Self::StaleTarget => "stale_target",
+            Self::GroupMembershipChanged => "group_membership_changed",
             Self::AcpWorkerRetirementPending => "acp_worker_retirement_pending",
             Self::ProfileMismatch => "profile_mismatch",
             Self::PendingTargetGone => "pending_target_gone",
@@ -350,6 +374,7 @@ impl ApiErrorCode {
             Self::WorktreeRestoreFailed => "worktree_restore_failed",
             Self::InvalidSnoozeDuration => "invalid_snooze_duration",
             Self::SessionNotFound => "session_not_found",
+            Self::AmbiguousSession => "ambiguous_session",
             Self::SurfaceUnavailable => "surface_unavailable",
             Self::ProjectNotFound => "project_not_found",
             Self::ProfileNotFound => "profile_not_found",
@@ -393,10 +418,12 @@ impl ApiErrorCode {
             | Self::LocalOwnerRequired
             | Self::CityhallMode
             | Self::PullDisabled => StatusCode::FORBIDDEN,
-            Self::LifecycleLocked
+            Self::AttachSelectionBusy
+            | Self::LifecycleLocked
             | Self::TrashIncomplete
             | Self::LifecycleSuperseded
             | Self::StaleTarget
+            | Self::GroupMembershipChanged
             | Self::AcpWorkerRetirementPending
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
@@ -471,7 +498,12 @@ impl ApiErrorCode {
             Self::ProviderNoWorker | Self::ProviderQueueFull | Self::NoHost => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
-            Self::ProviderTimeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::ProviderTimeout | Self::PluginCliTimeout | Self::PluginCliAdmissionTimeout => {
+                StatusCode::GATEWAY_TIMEOUT
+            }
+            Self::PluginCliUnsupported | Self::PluginCliContext => StatusCode::BAD_REQUEST,
+            Self::PluginCliArguments => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::PluginCliReply | Self::PluginCliWorkerGone => StatusCode::BAD_GATEWAY,
             Self::ProviderSuperseded => StatusCode::CONFLICT,
             Self::TlsRequired | Self::ProtocolMismatch => StatusCode::UPGRADE_REQUIRED,
             Self::CreateHookFailed
@@ -497,7 +529,9 @@ impl ApiErrorCode {
             | Self::McpServerNotOwned
             | Self::McpProjectRequired
             | Self::McpLoginInvalid
+            | Self::PluginLinkInvalid
             | Self::SpeechAddressRefused
+            | Self::AmbiguousSession
             | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
             Self::SessionNotFound
             | Self::ProjectNotFound
@@ -591,17 +625,27 @@ impl ApiErrorCode {
             b"plugin_inactive" => Self::PluginInactive,
             b"plugin_terminal_not_found" => Self::PluginTerminalNotFound,
             b"terminal_failed" => Self::PluginTerminalFailed,
+            b"invalid_link" => Self::PluginLinkInvalid,
             b"no_worker" => Self::NoWorker,
             b"unknown_command" => Self::UnknownCommand,
+            b"plugin_cli_unsupported" => Self::PluginCliUnsupported,
+            b"plugin_cli_context" => Self::PluginCliContext,
+            b"plugin_cli_arguments" => Self::PluginCliArguments,
+            b"plugin_cli_reply" => Self::PluginCliReply,
+            b"plugin_cli_timeout" => Self::PluginCliTimeout,
+            b"plugin_cli_admission_timeout" => Self::PluginCliAdmissionTimeout,
+            b"plugin_cli_worker_gone" => Self::PluginCliWorkerGone,
             b"unknown_session" => Self::UnknownSession,
             b"no_host" => Self::NoHost,
             b"local_owner_required" => Self::LocalOwnerRequired,
             b"agent_extension_refused" => Self::AgentExtensionRefused,
             b"agent_extension_busy" => Self::AgentExtensionBusy,
+            b"attach_selection_busy" => Self::AttachSelectionBusy,
             b"lifecycle_locked" => Self::LifecycleLocked,
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
             b"stale_target" => Self::StaleTarget,
+            b"group_membership_changed" => Self::GroupMembershipChanged,
             b"acp_worker_retirement_pending" => Self::AcpWorkerRetirementPending,
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
@@ -701,6 +745,7 @@ impl ApiErrorCode {
             b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
             b"invalid_snooze_duration" => Self::InvalidSnoozeDuration,
             b"session_not_found" => Self::SessionNotFound,
+            b"ambiguous_session" => Self::AmbiguousSession,
             b"surface_unavailable" => Self::SurfaceUnavailable,
             b"project_not_found" => Self::ProjectNotFound,
             b"profile_not_found" => Self::ProfileNotFound,
@@ -1152,17 +1197,27 @@ mod tests {
             PluginInactive,
             PluginTerminalNotFound,
             PluginTerminalFailed,
+            PluginLinkInvalid,
             NoWorker,
             UnknownCommand,
+            PluginCliUnsupported,
+            PluginCliContext,
+            PluginCliArguments,
+            PluginCliReply,
+            PluginCliTimeout,
+            PluginCliAdmissionTimeout,
+            PluginCliWorkerGone,
             UnknownSession,
             NoHost,
             LocalOwnerRequired,
             AgentExtensionRefused,
             AgentExtensionBusy,
+            AttachSelectionBusy,
             LifecycleLocked,
             TrashIncomplete,
             LifecycleSuperseded,
             StaleTarget,
+            GroupMembershipChanged,
             ProfileMismatch,
             PendingTargetGone,
             ApprovalRefused,
@@ -1262,6 +1317,7 @@ mod tests {
             PullDisabled,
             InvalidSnoozeDuration,
             SessionNotFound,
+            AmbiguousSession,
             SurfaceUnavailable,
             ProjectNotFound,
             ProfileNotFound,

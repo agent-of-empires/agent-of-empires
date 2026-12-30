@@ -154,6 +154,10 @@ pub struct AcpDeclaration {
     /// Requires API 42: the adapter command's arguments, passed verbatim with no shell.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adapter_args: Vec<String>,
+    /// Requires API 75: whether the adapter supports `session/fork`. Absent keeps the
+    /// answer of the bundled agent this entry takes over, else no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_fork: Option<bool>,
     #[serde(default, skip_serializing_if = "AcpEnv::is_empty")]
     pub env: AcpEnv,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -318,6 +322,8 @@ pub const AGENT_DISPLAY_NAME_MAX: usize = 40;
 pub const AGENT_PROFILE_LIST_MAX: usize = 32;
 pub const AGENT_PROFILE_STRING_MAX: usize = 128;
 pub const AGENT_PROFILE_REGEX_MAX: usize = 256;
+/// Bytes a profile regex may compile to.
+pub const AGENT_PROFILE_REGEX_SIZE_MAX: usize = 1 << 20;
 pub const AGENT_FREE_TEXT_LABELS_MAX: usize = 8;
 pub const AGENT_FREE_TEXT_SELECTED_MAX: usize = 4;
 pub const AGENT_MCP_TITLE_SEPARATOR_MAX: usize = 4;
@@ -376,6 +382,50 @@ pub struct AgentProfileDeclaration {
     pub sign_in: Option<AgentSignInDeclaration>,
     /// Hints shown for a startup error whose message contains `match`, ignoring case.
     pub startup_error_hints: Vec<AgentStartupErrorHint>,
+    /// The banner dropped from a terminal capture before auto-naming. Requires API 75. Left out
+    /// when unset, since an older Client refuses a preview with a field it does not know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_banner: Option<AgentStartupBannerDeclaration>,
+}
+
+/// An agent's startup banner, as regexes matched ignoring case.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentStartupBannerDeclaration {
+    /// Nothing is dropped unless the captured text matches this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
+    /// Leading lines that match any of these are dropped.
+    pub lines: Vec<String>,
+}
+
+/// The compiled patterns of a startup banner.
+pub struct StartupBannerMatcher {
+    pub gate: Option<regex::Regex>,
+    pub lines: regex::RegexSet,
+}
+
+impl AgentStartupBannerDeclaration {
+    /// The compiled patterns, or the name of the field that does not compile.
+    pub fn matcher(&self) -> Result<StartupBannerMatcher, &'static str> {
+        let gate = self
+            .gate
+            .as_deref()
+            .map(|gate| {
+                regex::RegexBuilder::new(gate)
+                    .case_insensitive(true)
+                    .size_limit(AGENT_PROFILE_REGEX_SIZE_MAX)
+                    .build()
+            })
+            .transpose()
+            .map_err(|_| "gate")?;
+        let lines = regex::RegexSetBuilder::new(&self.lines)
+            .case_insensitive(true)
+            .size_limit(AGENT_PROFILE_REGEX_SIZE_MAX)
+            .build()
+            .map_err(|_| "lines")?;
+        Ok(StartupBannerMatcher { gate, lines })
+    }
 }
 
 /// How a user signs an agent in.
@@ -809,6 +859,10 @@ pub struct AgentLaunchDeclaration {
     /// means a bundled or the host's generic table, not "accept anything".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_argv: Option<ManagedArgvDeclaration>,
+    /// Requires API 75: how the agent forks a conversation. Absent means a
+    /// bundled agent's own fork, else no fork.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<AgentForkDeclaration>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub container_env: BTreeMap<String, String>,
     /// Environment this provider's launch adds on the host and in a container.
@@ -906,6 +960,18 @@ pub enum AgentResumeDeclaration {
         command: String,
     },
 }
+
+/// How an agent forks a conversation into a new session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentForkDeclaration {
+    /// Launch arguments: flags, one `{parent}` and at most one `{child}`, each
+    /// as a flag's value. The host mints `{child}` under `capture.preassign`;
+    /// without `{child}` the agent mints the child id.
+    pub args: String,
+}
+
+pub const AGENT_FORK_ARGS_MAX: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

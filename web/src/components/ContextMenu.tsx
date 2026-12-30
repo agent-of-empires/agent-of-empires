@@ -147,6 +147,7 @@ export function ContextMenu({
 export function MenuItem({
   onClick,
   href,
+  target,
   testId,
   ariaLabel,
   icon,
@@ -168,6 +169,8 @@ export function MenuItem({
   /** Makes the item a real link, which Back returns from and the browser can open in a new tab. Not while it is
    *  unavailable. */
   href?: string;
+  /** Where that link opens, for one that leaves the dashboard. */
+  target?: string;
   testId?: string;
   /** Where the visible text leaves out what an icon shows. */
   ariaLabel?: string;
@@ -241,6 +244,8 @@ export function MenuItem({
     // The browser's own link menu, with "open in new tab", stays available inside a sheet.
     <a
       href={href}
+      target={target}
+      rel={target && "noopener noreferrer"}
       onContextMenu={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
         // A menu item answers Space too, which a link does not.

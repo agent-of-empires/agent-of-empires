@@ -15,6 +15,7 @@ import {
   Archive,
   ArchiveRestore,
   Copy,
+  ExternalLink,
   FileDiff,
   FolderTree,
   Pin,
@@ -44,9 +45,9 @@ import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
 import { lazyView, withOpener } from "./lib/lazyView";
 import { CloseOnEscape } from "./components/diff/comments/CloseOnEscape";
 import { useSessions } from "./hooks/useSessions";
-import { useNeedsYouCount } from "./hooks/useNeedsYouCount";
+import { useNeedsYouCount, usePhoneNeedsYou } from "./hooks/useNeedsYouCount";
 import { useStatusSounds } from "./hooks/useStatusSounds";
-import { shownModals } from "./hooks/useFocusTrap";
+import { closeModals, shownModals } from "./hooks/useFocusTrap";
 import { onSoundBlocked } from "./lib/soundPlayer";
 import { useSessionStatusStream } from "./hooks/useSessionStatusStream";
 import { useConnectionRetry } from "./hooks/useConnectionRetry";
@@ -55,7 +56,7 @@ import { useDashboardPresence } from "./hooks/useDashboardPresence";
 import { useLatestReader, useLatestRef } from "./hooks/useLatestRef";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
 import { useFocusMode, useFocusSession } from "./hooks/useFocusMode";
-import { createToasts, focusNavigation, noticedSessions, withFocusMode } from "./lib/focusMode";
+import { createToasts, focusNavigation, focusSessionOfUrl, noticedSessions, withFocusMode } from "./lib/focusMode";
 import { FocusModeNote } from "./components/FocusModeNote";
 import { FocusSessionGone } from "./components/FocusSessionGone";
 import { clearAcpCache } from "./hooks/useAcpSession";
@@ -73,7 +74,9 @@ import { SCRATCH_GROUP_ID } from "./hooks/useRepoGroups";
 import { useSendFailures } from "./hooks/app/useSendFailures";
 import { useSidebarModel } from "./hooks/app/useSidebarModel";
 import { PluginUiProvider, usePluginPages, usePluginUiEntries } from "./lib/pluginUiContext";
-import { buildPluginPageActions, pluginPagePath } from "./lib/pluginPages";
+import { pluginLinkProps } from "./components/plugin/slotPayload";
+import { recordLinkLabel, sessionRecordLinks } from "./lib/pluginUi";
+import { buildPluginPageActions, buildPluginSearchGroups, pluginPagePath } from "./lib/pluginPages";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
@@ -191,11 +194,14 @@ import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/syst
 import { toastBus, reportError, reportInfo } from "./lib/toastBus";
 import { writeClipboard } from "./lib/clipboard";
 import { startPendingCreates } from "./lib/pendingCreates";
+import { usePhoneAppLinks, usePhoneAppPageState } from "./lib/phoneApp";
 import { isAbsolutePath, resolveToRepoRelative, type FileRef } from "./lib/fileRef";
 import {
   NAVIGATE_EVENT,
   OPEN_SESSION_EVENT,
+  currentPath,
   openFocusWindow,
+  reloadDocument,
   replaceDocument,
   requestNavigate,
 } from "./lib/sessionRoute";
@@ -413,6 +419,7 @@ import { TipsModal } from "./components/TipsModal";
 import { useTips, shouldAutoPopTips } from "./hooks/useTips";
 import type { CommandAction } from "./components/command-palette/types";
 import { useConversationSearch } from "./hooks/useConversationSearch";
+import { usePluginSearch } from "./hooks/usePluginSearch";
 import { BannerStack } from "./components/BannerStack";
 import { useAboutWatch } from "./hooks/useAboutWatch";
 import { SandboxImageProvider } from "./components/SandboxImageProvider";
@@ -501,6 +508,7 @@ export default function App() {
   }, [refreshAppSettings]);
 
   const signedOut = tokenExpired || (loginRequired && !loginAuthenticated);
+  usePhoneAppPageState(!!signedOut);
   // A browser that is signed in has no use for a scanned code, also not after it signs out. `loginRequired` is true
   // only when the Daemon said so, not after a failed request.
   if (deviceSignIn && loginRequired && !signedOut) setDeviceSignIn(null);
@@ -794,6 +802,7 @@ function AppContent({
   // What this window notices: a focus-mode window ignores every other session's attention and sounds.
   const windowSessions = useMemo(() => noticedSessions(sessions, focusSessionId), [sessions, focusSessionId]);
   const needsYouCount = useNeedsYouCount(windowSessions, focusSessionId !== null);
+  const phoneNeedsYou = usePhoneNeedsYou(windowSessions);
   const { onSoundDue, cancelCue } = useStatusSounds(windowSessions, activeSessionId);
   const onPushedStatus = useCallback(
     (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => {
@@ -1658,7 +1667,7 @@ function AppContent({
         window.open(detail.path, "_blank");
         return;
       }
-      navigate(detail.path);
+      if (detail.path !== currentPath()) navigate(detail.path);
       // See handleSelectSession: a mobile sidebar left open would cover the destination.
       if (window.innerWidth < 768) setSidebarOpen(false);
     };
@@ -2344,6 +2353,27 @@ function AppContent({
     [activeSession, singlePane],
   );
 
+  // After a tapped notification the person sees what it is about, whatever was open.
+  usePhoneAppLinks((href) => {
+    const focused = focusMode && focusSessionOfUrl(withFocusMode(href)) === focusSessionId;
+    // A focus window never switches Session, and a second window may be blocked here.
+    if (focusMode && !focused) return replaceDocument(href);
+    const path = focused ? withFocusMode(href) : href;
+    const here = path === currentPath();
+    if (!here && !confirmFileEditNavigation()) return;
+    if (here && singlePane && rightPanelView !== "agent" && !confirmFileEditPanes([null])) return;
+    if (here && !singlePane && rightSheetOpen && !setDockCollapsed("right", true)) return;
+    // The sheet with a Session's own questions is what its notification is about.
+    if (!closeModals(here ? "[data-needs-you]" : undefined)) return here ? reloadDocument() : replaceDocument(path);
+    // Also when it is open already: a plugin's page listens, as it may have moved on from the card of its address.
+    if (!focused) requestNavigate(path);
+    else if (!here) navigate(path);
+    setRightPanelView("agent");
+    setAgentTabFor(selectedFile);
+    setRightMaximized(false);
+    if (singlePane) setSidebarOpen(false);
+  });
+
   const readSelectedFile = useLatestReader(selectedFile);
   // On a phone, a file opened from the conversation closes back to it, one from the Diff list to that list.
   const closeFile = useCallback(() => {
@@ -2842,6 +2872,10 @@ function AppContent({
           void writeClipboard(branch).then((ok) => (ok ? reportInfo("Branch copied") : reportError("Couldn't copy"))),
       });
     }
+    // The links the row menu lists for this Session, which a phone would otherwise reach only from its title.
+    for (const link of sessionRecordLinks(pluginUiEntries, s.id)) {
+      items.push({ id: link.key, label: recordLinkLabel(link), icon: ExternalLink, ...pluginLinkProps(link.url) });
+    }
     if (sessionActionEligible("switchView", s) || (deviceSurface.canChoose && !s.structured_view_off)) {
       // A pane (terminal runtime) waits for the surfaces read before offering, so a pending read
       // does not label a device-local switch as a runtime conversion.
@@ -2902,6 +2936,7 @@ function AppContent({
     deviceSurface.read,
     surface,
     handleSwitchView,
+    pluginUiEntries,
   ]);
 
   const commandActions = useCommandActions({
@@ -2954,6 +2989,11 @@ function AppContent({
   // declared above (near showPalette) so the keyboard handlers can clear it
   // on close/toggle; consumed here.
   const { results: conversationHits, loading: conversationSearching } = useConversationSearch(paletteQuery);
+  const { answers: pluginAnswers, loading: pluginsSearching } = usePluginSearch(
+    paletteQuery,
+    focusMode ? null : pluginPages,
+  );
+  const pluginSearchGroups = useMemo(() => buildPluginSearchGroups(pluginAnswers), [pluginAnswers]);
   const conversationActions = useMemo(
     () =>
       focusMode
@@ -3666,7 +3706,7 @@ function AppContent({
   // On /, also hold it until setup status answers, so first run's form opens over a settled dashboard. Deep links
   // render without it, so a stalled /api/setup can't blank them.
   if (!serverAboutLoaded || (setup.status === undefined && location.pathname === "/")) {
-    return <div className="h-(--app-height) bg-surface-900 safe-area-inset" />;
+    return <AppShellSkeleton />;
   }
 
   // A phone shows one page at a time, the landing page or a Session, with the session list in a drawer that pushes
@@ -3736,6 +3776,7 @@ function AppContent({
           : undefined
       }
       needsYouCount={needsYouCount}
+      phoneNeedsYou={phoneNeedsYou}
       isDevBuild={isDebugBuild(serverAbout)}
       onGoDashboard={handleGoDashboard}
       onExitFocusMode={focusMode ? exitFocusMode : undefined}
@@ -4134,6 +4175,8 @@ function AppContent({
                 ]}
                 onSearchChange={setPaletteQuery}
                 searching={conversationSearching}
+                plugins={pluginSearchGroups}
+                pluginsSearching={pluginsSearching}
               />
 
               {pluginLinkPicker}

@@ -46,6 +46,7 @@
                 ./acp-worker/test-shim/shim.mjs
                 ./assets
                 ./bundled_sounds
+                ./scripts/install.sh
                 ./tests/fixtures/acp-events.jsonl
                 ./tests/fixtures/app-dirs
                 ./tests/fixtures/cli-read
