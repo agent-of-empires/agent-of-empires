@@ -562,21 +562,18 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/debug-rerun
-      # checkout cleans the workspace, so a persistent target dir lives outside it,
-      # one per runner. It replaces kache, whose S3 role needs RunsOn.
-      # The runner empties RUNNER_TEMP before and after each job, so what tests
-      # leave in TMPDIR goes with it. Keep that path short: tests bind sockets there.
-      # The runner's folder above it holds a `.env`, and aoe refuses a managed
-      # Gemini session on the host below a folder with one.
-      - name: Use persistent target dir and own temp dir
-        if: runner.environment == 'self-hosted'
+      # The runner empties this directory after the job. Keep socket paths short
+      # on hosted Macs too; the system temp root exceeds the Unix socket limit.
+      - name: Use own temp dir
         run: |
           mkdir -p "$RUNNER_TEMP/t"
+          echo "TMPDIR=$RUNNER_TEMP/t" >> "$GITHUB_ENV"
+      # Persist targets outside checkout; kache needs RunsOn's S3 role.
+      - name: Use persistent target dir
+        if: runner.environment == 'self-hosted'
+        run: |
           touch "$RUNNER_TEMP/job-start"
-          {
-            echo "CARGO_TARGET_DIR=$HOME/cargo-target/$RUNNER_NAME"
-            echo "TMPDIR=$RUNNER_TEMP/t"
-          } >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$HOME/cargo-target/$RUNNER_NAME" >> "$GITHUB_ENV"
       - if: runner.environment != 'self-hosted'
         uses: $/.github/actions/kache
         timeout-minutes: 8

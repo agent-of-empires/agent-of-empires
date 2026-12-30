@@ -708,10 +708,8 @@ async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
         wait_for_file_contents(&second_output, Duration::from_secs(5)).trim(),
         row.project_path
     );
-    assert_eq!(
-        pane().trim().rsplit('\t').next(),
-        Some(row.project_path.as_str())
-    );
+    let physical_cwd = fs::canonicalize(&row.project_path).unwrap();
+    assert_eq!(pane().trim().rsplit('\t').next(), physical_cwd.to_str());
     let sent = Command::new("tmux")
         .arg("-S")
         .arg(h.home_path().join("tmux.sock"))
