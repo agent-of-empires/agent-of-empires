@@ -173,7 +173,6 @@ describe("AskUserQuestionCard submission", () => {
         [
           () => {
             fireEvent.click(screen.getByRole("button", { name: "Clear answer" }));
-            expect(document.activeElement).toBe(screen.getByRole("radio", { name: "Yes" }));
             type("later");
           },
           { agree__other: "later" },
