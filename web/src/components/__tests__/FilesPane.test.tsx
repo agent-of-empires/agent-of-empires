@@ -130,6 +130,24 @@ describe("FilesPane", () => {
     setFileDraft(key, null);
   });
 
+  it.each([
+    ["a file opens", null, true],
+    ["a folder is refused in plain words", listing([]), false],
+  ])("checks what a link leads to before opening it: %s", async (_, target, opens) => {
+    const base = vi.mocked(api.listSessionDir).getMockImplementation()!;
+    vi.mocked(api.listSessionDir).mockImplementation(async (id, path) =>
+      path === "" ? listing([{ name: "link", kind: "symlink" }]) : path === "link" ? target : base(id, path),
+    );
+    const error = vi.fn();
+    toastBus.handler = { error } as unknown as ToastApi;
+    const onOpenFile = vi.fn();
+    render(<FilesPane sessionId="s15" onOpenFile={onOpenFile} />);
+    fireEvent.click(await screen.findByRole("button", { name: "link" }));
+    if (opens) await waitFor(() => expect(onOpenFile).toHaveBeenCalledWith("link"));
+    else await waitFor(() => expect(error).toHaveBeenCalledWith(expect.stringContaining("links to a folder")));
+    expect(onOpenFile).toHaveBeenCalledTimes(opens ? 1 : 0);
+  });
+
   it("lets a save sent while a move is in flight settle before asking about the edits", async () => {
     editingOn();
     const moved = Promise.withResolvers<{ ok: boolean }>();

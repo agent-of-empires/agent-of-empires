@@ -9,7 +9,13 @@ import {
   type ReactNode,
 } from "react";
 import { File, FilePlus, FileSymlink, Folder, FolderPlus, RefreshCw } from "lucide-react";
-import { createSessionEntry, deleteSessionEntry, moveSessionEntry, sessionRawFileUrl } from "../lib/api";
+import {
+  createSessionEntry,
+  deleteSessionEntry,
+  listSessionDir,
+  moveSessionEntry,
+  sessionRawFileUrl,
+} from "../lib/api";
 import { useWebSettings } from "../hooks/useWebSettings";
 import {
   discardFileEditsWithin,
@@ -290,7 +296,17 @@ function ProjectTree({
     if (await settleEdits(row.path, consent)) onEntryDeleted?.(row.path);
   };
 
+  // A link's listing says only that it is a link; the Daemon lists one that leads to a folder (#7969).
+  const openLink = async (path: string) => {
+    const open = deferOpen?.() ?? onOpenFile;
+    if (!(await listSessionDir(sessionId, path))) return open(path);
+    toastBus.handler?.error(
+      `${path} links to a folder, which the Files tree can't open yet. Open the folder it points to.`,
+    );
+  };
+
   const activate = (row: TreeRow) => {
+    if (row.kind === "symlink") return void openLink(row.path);
     if (row.kind !== "dir") return onOpenFile(row.path);
     // A filtered folder match opens in the tree, which the filter would hide.
     if (query) {

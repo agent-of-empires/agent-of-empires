@@ -153,11 +153,12 @@ for (const change of ["deleted", "renamed"] as const) {
       { name: "link.rs", kind: "symlink" },
       { name: "real.rs", kind: "file" },
     ];
-    await page.route("**/api/sessions/*/files?*", (r) =>
-      r.request().method() === "DELETE"
-        ? r.fulfill({ status: 204 })
-        : r.fulfill({ json: { entries, truncated: false } }),
-    );
+    await page.route("**/api/sessions/*/files?*", (r) => {
+      if (r.request().method() === "DELETE") return r.fulfill({ status: 204 });
+      // A link to a file is no folder to list.
+      if (new URL(r.request().url()).searchParams.get("path")) return r.fulfill({ status: 400 });
+      return r.fulfill({ json: { entries, truncated: false } });
+    });
     await page.route("**/api/sessions/*/files/move", (r) => r.fulfill({ status: 204 }));
     const held = Promise.withResolvers<void>();
     let reads = 0;
