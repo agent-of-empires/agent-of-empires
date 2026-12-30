@@ -810,12 +810,20 @@ impl Instance {
             // for either would then be watching the pane this launch is replacing.
             self.capture_poller.clear();
             if !self.is_sandboxed() {
-                let launch = prepared
-                    .execution
-                    .as_ref()
-                    .map(|execution| &execution.binding);
+                let launch = prepared.execution.as_ref();
+                let required_root =
+                    launch.and_then(|execution| execution.required_recorded_claude_root.as_ref());
+                if let Some((root, sid)) = required_root {
+                    super::hooks::require_available_recorded_claude_root(root, sid)?;
+                }
                 self.recheck_hook_path_before_install();
-                self.with_hook_agent(|this, agent| this.install_agent_hooks(agent, launch));
+                self.with_hook_agent(|this, agent| {
+                    this.install_agent_hooks_for_prepared(agent, launch)
+                });
+                // The root may have disappeared while the hook writer was running.
+                if let Some((root, sid)) = required_root {
+                    super::hooks::require_available_recorded_claude_root(root, sid)?;
+                }
                 // A plugin-declared tool's extension ships with the plugin, so core
                 // installs no hook file that would mark it launched.
                 if self.resolved_capture_backend()
@@ -1661,6 +1669,7 @@ mod tests {
             opencode_preassign: false,
             opencode_schema: None,
             store_override: None,
+            required_recorded_claude_root: None,
         }
     }
 
@@ -2822,10 +2831,33 @@ preassign = true
             .as_mut()
             .unwrap()
             .capture_plugin = None;
+        // The takeover fixture does not write a native transcript or create the store.
+        // Without capture authority that is unknown, not proof the parent is missing.
+        let root = not_captured
+            .agent_session_binding
+            .as_ref()
+            .unwrap()
+            .execution
+            .as_ref()
+            .unwrap()
+            .stores[0]
+            .clone();
+        assert!(!root.exists());
+        for error in fork_refusals(&mut not_captured) {
+            let refusal = error.downcast_ref::<ManagedResumeRefused>().unwrap();
+            assert_eq!(refusal.0, ManagedResumeCause::ExecutionContextUnattested);
+        }
+        // A readable empty store really does prove the missing parent.
+        std::fs::create_dir_all(&root).unwrap();
         for error in fork_refusals(&mut not_captured) {
             let refusal = error.downcast_ref::<ManagedResumeRefused>().unwrap();
             assert_eq!(refusal.0, ManagedResumeCause::ForkParentMissing);
         }
+        assert_eq!(
+            not_captured.resume_binding.as_ref().unwrap().session_id,
+            FORK_PARENT
+        );
+        std::fs::remove_dir(&root).unwrap();
         let launch_id = stopped.minted_launch.clone().unwrap().launch_id;
         stopped.unwritten_pin = Some(super::super::UnwrittenPin {
             session_id: FORK_CHILD.into(),
@@ -3047,6 +3079,120 @@ preassign = true
         };
         let hooked = hooked_by_launch(&mut row, [&redirect, &old], redirected, || {});
         assert_eq!(hooked, [false, false], "[unchecked redirect, old store]");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_missing_recorded_claude_store_is_not_recreated_by_host_hooks() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let Some(_tmux) = hook_launch_env(directory.path()) else {
+            return;
+        };
+        let old = directory.path().join("recorded");
+        std::fs::create_dir(&old).unwrap();
+        let old = old.canonicalize().unwrap();
+        let other = directory.path().join("configured");
+        std::fs::create_dir(&other).unwrap();
+        launch_in(&mut row, Some(&old));
+        let sid = row.agent_session_id.clone().unwrap();
+        super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
+        // The configured root is the recorded root too, so both the trust and hook writers
+        // must not materialize the missing directory. The old transcript is on the offline store.
+        let _store =
+            crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", old.clone())]);
+        crate::session::config::update_config(|config| {
+            config.session.pre_trust_agent_folders = true
+        })
+        .unwrap();
+        super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        let claude = crate::agents::get_agent("claude").unwrap();
+        let prepared = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        let launch = prepared
+            .execution
+            .as_ref()
+            .map(|execution| &execution.binding);
+        row.recheck_hook_path_before_install();
+        let offline = old.with_file_name("offline");
+        std::fs::rename(&old, &offline).unwrap();
+        for _ in 0..2 {
+            // Actual pre-launch admission refuses before pre-trust and other hooks can write.
+            let error = row
+                .run_agent_launch_hooks(true, &storage, None, None)
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+                ManagedResumeCause::ExecutionContextUnattested
+            );
+            // Exercise the actual installer too, as if the root disappeared after admission.
+            row.install_agent_hooks(Some(claude), launch);
+            assert!(!old.exists(), "a missing recorded root was recreated");
+            assert!(!row.identity_publisher_launched);
+            assert_eq!(row.agent_session_binding.as_ref().unwrap().session_id, sid);
+        }
+        // A dangling path no longer resolves during a live routing lookup. The
+        // already-prepared command remains pinned, so actual pane birth must refuse.
+        let unavailable = directory.path().join("unavailable");
+        std::os::unix::fs::symlink(&unavailable, &old).unwrap();
+        let before = row.conversation_state();
+        let session = row.tmux_session().unwrap();
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
+        let mut prepared = prepared;
+        prepared.command = Some("exec sleep 60".into());
+        let failure = row
+            .spawn_prepared_launch(None, &storage, prepared)
+            .err()
+            .expect("missing recorded root must refuse pane birth");
+        assert_eq!(
+            failure
+                .error
+                .downcast_ref::<ManagedResumeRefused>()
+                .unwrap()
+                .0,
+            ManagedResumeCause::ExecutionContextUnattested
+        );
+        assert!(failure.born.is_none());
+        assert!(!session.exists_live());
+        assert!(before.matches(&row));
+        assert!(!unavailable.exists());
+        std::fs::remove_file(&old).unwrap();
+        std::fs::rename(&offline, &old).unwrap();
+        let hooked = hooked_by_launch(&mut row, [&old, &other], |_| {}, || {});
+        assert_eq!(hooked, [true, false]);
+        assert_eq!(row.agent_session_id.as_deref(), Some(sid.as_str()));
+        assert_eq!(
+            row.agent_session_binding
+                .as_ref()
+                .unwrap()
+                .execution
+                .as_ref()
+                .unwrap()
+                .stores[0],
+            old
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn host_hooks_can_create_a_genuinely_new_configured_claude_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let Some(_tmux) = hook_launch_env(directory.path()) else {
+            return;
+        };
+        let fresh = directory.path().join("fresh");
+        let other = directory.path().join("other");
+        let _store =
+            crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", fresh.clone())]);
+        assert!(!fresh.exists());
+        super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+        assert_eq!(
+            hooked_by_launch(&mut row, [&fresh, &other], |_| {}, || {}),
+            [true, false]
+        );
     }
 
     #[test]

@@ -130,10 +130,27 @@ fn install_hooks_with(
     strict: bool,
     owner_checked: bool,
 ) -> Result<()> {
+    install_hooks_with_policy(
+        settings_path,
+        events,
+        target,
+        strict,
+        owner_checked,
+        SymlinkPolicy::for_target(target),
+    )
+}
+
+fn install_hooks_with_policy(
+    settings_path: &Path,
+    events: impl AsRef<[ResolvedHookEvent]>,
+    target: HookInstallTarget,
+    strict: bool,
+    owner_checked: bool,
+    policy: SymlinkPolicy,
+) -> Result<()> {
     if events.as_ref().is_empty() && !settings_path.exists() {
         return Ok(());
     }
-    let policy = SymlinkPolicy::for_target(target);
     // Locked on the file the write lands in, as the trust writers do, so two
     // writers reaching one JSON file through different names still exclude each other.
     with_config_lock_policy(
@@ -336,11 +353,19 @@ pub fn install_named_group_hooks(
     events: impl AsRef<[ResolvedHookEvent]>,
     target: HookInstallTarget,
 ) -> Result<()> {
+    install_named_group_hooks_with_policy(path, events, target, SymlinkPolicy::for_target(target))
+}
+
+fn install_named_group_hooks_with_policy(
+    path: &Path,
+    events: impl AsRef<[ResolvedHookEvent]>,
+    target: HookInstallTarget,
+    policy: SymlinkPolicy,
+) -> Result<()> {
     let events = events.as_ref();
     if events.is_empty() && !path.exists() {
         return Ok(());
     }
-    let policy = SymlinkPolicy::for_target(target);
     with_config_lock_policy(&policy.lock_path(path)?, "json.lock", policy, || {
         let mut settings = match policy.read(path)? {
             None => serde_json::json!({}),
@@ -391,6 +416,22 @@ pub fn install_named_group_hooks(
         log_installed(path);
         Ok(())
     })
+}
+
+/// Installs host hooks without creating a missing parent, so an unavailable
+/// recorded store is not mistaken for a newly configured empty store.
+pub(crate) fn install_json_hooks_existing_parent(
+    hook_cfg: &crate::agents::AgentHookConfig<'_>,
+    settings_path: &Path,
+    events: &[ResolvedHookEvent],
+) -> Result<()> {
+    let target = HookInstallTarget::Host;
+    let policy = SymlinkPolicy::FollowExisting;
+    if hook_cfg.format == crate::agents::HookFormat::JsonNamedGroups {
+        install_named_group_hooks_with_policy(settings_path, events, target, policy)
+    } else {
+        install_hooks_with_policy(settings_path, events, target, hook_cfg.strict, true, policy)
+    }
 }
 
 /// Removes AoE's entries from the `aoe` group, and the group once nothing but `enabled` is

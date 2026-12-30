@@ -550,6 +550,9 @@ pub(super) struct NativeExecution {
     /// A recorded store outranks the store a new session would use here, as
     /// `(launch, new_session, source)`. The launch reports it once.
     pub(super) store_override: Option<(PathBuf, PathBuf, &'static str)>,
+    /// A native preallocated recorded Claude root selected during preparation.
+    /// Keep the exact selection even if lookup no longer resolves at pane birth.
+    pub(super) required_recorded_claude_root: Option<(PathBuf, String)>,
 }
 
 /// The native program in its resolved environment, with `routing` applied.
@@ -2363,6 +2366,7 @@ impl Instance {
         let mut pi_transcript_path = None;
         let mut namespace_arguments = Vec::new();
         let mut store_override = None;
+        let mut required_recorded_claude_root = None;
         let capture_backend = agent
             .session_support
             .and_then(|support| support.capture)
@@ -2376,18 +2380,28 @@ impl Instance {
         let mut roots = if omp_backend || storeless_sidecar {
             Vec::new()
         } else if let Some(store) = agent.native_store {
-            let recorded_execution = (inputs.container.is_none())
+            let recorded_binding = (inputs.container.is_none())
                 .then(|| {
                     target
                         .and_then(|(_, binding, _)| binding)
                         .filter(|binding| self.recorded_store_decides(binding))
-                        .and_then(|binding| binding.execution.as_ref())
-                        .filter(|execution| !execution.stores.is_empty())
                 })
                 .flatten();
+            let recorded_execution = recorded_binding
+                .and_then(|binding| binding.execution.as_ref())
+                .filter(|execution| !execution.stores.is_empty());
             let recorded = recorded_execution
                 .map(|execution| inputs.canonical_path(&absolute(execution.stores[0].clone())))
                 .transpose()?;
+            if let (Some(binding), Some(root)) = (recorded_binding, recorded.as_ref()) {
+                if agent.name == "claude"
+                    && binding.provenance == ConversationProvenance::Preallocated
+                    && recorded_execution.is_some_and(|execution| execution.filesystem == "host")
+                {
+                    required_recorded_claude_root =
+                        Some((root.clone(), binding.session_id.clone()));
+                }
+            }
             // The routed root is the one recorded on the binding below, so
             // both name one canonical path. A recorded store that differs from
             // a new session's is reported, never what decides.
@@ -2977,6 +2991,7 @@ impl Instance {
             opencode_preassign,
             opencode_schema: None,
             store_override,
+            required_recorded_claude_root,
         };
         if agent.name == "opencode" {
             if let Some((sid, _, _)) = target {
@@ -4165,6 +4180,7 @@ mod tests {
             opencode_preassign: false,
             opencode_schema: Some(OpenCodeSessionSchema::Session),
             store_override: None,
+            required_recorded_claude_root: None,
         };
         execution
             .validate_opencode_session_target("native")
@@ -4514,6 +4530,7 @@ preassign = true
             opencode_preassign: false,
             opencode_schema: None,
             store_override: None,
+            required_recorded_claude_root: None,
         }
     }
 

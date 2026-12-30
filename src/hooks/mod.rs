@@ -44,6 +44,7 @@ pub use status_file::{
 /// stops in the container (`crate::containers::launch_stop`); a change must keep both.
 pub const SESSION_SOURCE_ENV: &str = "AOE_SESSION_SOURCE";
 pub use hermes::{install_hermes_hooks_with_events, uninstall_hermes_hooks, HERMES_ALLOWLIST_FILE};
+pub(crate) use json_settings::install_json_hooks_existing_parent;
 pub use json_settings::{
     install_cursor_hooks_with_events, install_declared_hooks, install_hooks,
     install_named_group_hooks, uninstall_cursor_hooks, uninstall_hooks,

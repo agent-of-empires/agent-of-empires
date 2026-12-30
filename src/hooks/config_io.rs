@@ -14,6 +14,8 @@ use serde_json::{Map, Value};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SymlinkPolicy {
     Follow,
+    /// Follow host symlinks, but do not create a missing parent directory.
+    FollowExisting,
     Never,
 }
 
@@ -30,7 +32,7 @@ impl SymlinkPolicy {
     /// but a regular file reads as absent, checked and read on one `O_NOFOLLOW` fd.
     pub(crate) fn read(self, path: &Path) -> Result<Option<String>> {
         match self {
-            Self::Follow => match std::fs::read_to_string(path) {
+            Self::Follow | Self::FollowExisting => match std::fs::read_to_string(path) {
                 Ok(content) => Ok(Some(content)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
@@ -45,6 +47,7 @@ impl SymlinkPolicy {
     pub(super) fn write(self, path: &Path, content: &[u8]) -> Result<()> {
         match self {
             Self::Follow => write_file(path, content),
+            Self::FollowExisting => crate::session::atomic_write(path, content),
             Self::Never => {
                 let (dir, name) = split_in_bind(path)?;
                 crate::session::replace_file_no_follow(dir, Path::new(name), content)
@@ -56,7 +59,7 @@ impl SymlinkPolicy {
     /// under `Never` resolving would move the lock outside the bind.
     pub(super) fn lock_path(self, path: &Path) -> Result<PathBuf> {
         match self {
-            Self::Follow => crate::session::resolve_symlink_chain(path),
+            Self::Follow | Self::FollowExisting => crate::session::resolve_symlink_chain(path),
             Self::Never => Ok(path.to_path_buf()),
         }
     }
@@ -191,7 +194,10 @@ pub(crate) fn with_config_lock_policy<T>(
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     use std::os::unix::fs::OpenOptionsExt;
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path
+        .parent()
+        .filter(|_| policy != SymlinkPolicy::FollowExisting)
+    {
         std::fs::create_dir_all(parent)?;
     }
     let lock_path = path.with_extension(lock_extension);
@@ -226,6 +232,38 @@ pub(crate) fn with_config_lock_policy<T>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn follow_existing_never_recreates_a_parent_at_lock_or_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("recorded");
+        let path = root.join("settings.json");
+        let policy = super::SymlinkPolicy::FollowExisting;
+        assert!(super::with_config_lock_policy(&path, "json.lock", policy, || Ok(())).is_err());
+        assert!(!root.exists());
+        std::fs::create_dir(&root).unwrap();
+        let offline = tmp.path().join("offline");
+        super::with_config_lock_policy(&path, "json.lock", policy, || {
+            // A missing root after acquiring the lock must not be recreated by the write.
+            std::fs::rename(&root, &offline)?;
+            assert!(policy.write(&path, b"{}").is_err());
+            assert!(!root.exists());
+            Ok(())
+        })
+        .unwrap();
+        std::fs::rename(&offline, &root).unwrap();
+        policy.write(&path, b"{}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        let configured = tmp.path().join("configured").join("settings.json");
+        super::with_config_lock_policy(
+            &configured,
+            "json.lock",
+            super::SymlinkPolicy::Follow,
+            || super::SymlinkPolicy::Follow.write(&configured, b"{}"),
+        )
+        .unwrap();
+        assert!(configured.is_file());
+    }
+
     use super::*;
 
     #[test]
