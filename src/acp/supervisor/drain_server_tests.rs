@@ -164,19 +164,14 @@ async fn dead_runner_replacement_commits_its_own_retained_load_receipt() {
             .await
             .expect("replacement applies its receipt and publishes capabilities");
             let replacement = scope.observe_external_resume(id.clone(), frames).await;
+            assert_eq!(replacement.lease, lease);
             replacement.ready().await;
-            let receipt = replacement
-                .actual()
-                .establishment_projection()
-                .unwrap()
-                .receipt_snapshot()
-                .unwrap();
+            let receipt = scope
+                .observe_crash_replacement(&original, &replacement)
+                .await;
             assert_eq!(receipt.owner, replacement_owner);
             assert_eq!(receipt.attempt.as_ref(), attempt.as_ref());
             assert_eq!(receipt.session_id(), Some(SID));
-            store
-                .establishment_seal(&receipt)
-                .expect("durable seal for the replacement's exact receipt");
             assert_eq!(
                 row().acp_establishment,
                 Some(AcpEstablishment::Applied {

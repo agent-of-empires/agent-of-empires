@@ -2458,6 +2458,104 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         self.installed(id, events).await
     }
 
+    /// Observe a completed crash replacement without replaying Stop against its predecessor.
+    #[cfg(unix)]
+    pub(crate) async fn observe_crash_replacement(
+        &self,
+        original: &ManagedClient,
+        replacement: &ManagedClient,
+    ) -> Arc<crate::acp::establishment::NativeEstablishmentReceipt> {
+        use crate::acp::establishment::EstablishmentTarget;
+
+        let retirement = &original.retirement;
+        let _operation = retirement.operation.lock().await;
+        assert!(Arc::ptr_eq(&original.supervisor, &replacement.supervisor));
+        assert_eq!(original.id, replacement.id);
+        assert_ne!(original.lease, replacement.lease);
+        let owner = original.lease.spawned_runner().expect("original runner");
+        assert_eq!(replacement.lease.previous_runner(), Some(owner));
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            retirement.wait_original_constructor(),
+        )
+        .await
+        .expect("the predecessor's original constructor completed");
+        let mut waited = original.lease.test_child_wait_completed();
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(5), waited.wait_for(Option::is_some))
+                .await
+                .expect("the predecessor's Child owner completed its wait")
+                .unwrap();
+        assert_eq!(*outcome, Some(true), "the exact predecessor was reaped");
+        wait_original_reaped(
+            owner.pid,
+            owner.birth_fingerprint.expect("attested predecessor"),
+        )
+        .await;
+        let native = self.original_native_proof(&original.lease);
+        assert_eq!(native.runner, owner);
+        wait_original_reaped(
+            native.pid,
+            crate::process::process_birth_fingerprint(&native.birth),
+        )
+        .await;
+
+        let previous = original.lease.retirement();
+        assert!(retirement.prepared.get().is_none());
+        assert!(!original.lease.stop_completion_pending());
+        assert!(previous.binding_checkpoint().is_none());
+        assert!(!previous.binding_checkpoint_delegated());
+        let previous = previous
+            .establishment_projection()
+            .and_then(|projection| projection.applied())
+            .expect("the predecessor already applied its original result");
+
+        let projection = replacement.client.establishment_projection().unwrap();
+        let receipt = projection.receipt_snapshot().expect("replacement receipt");
+        let applied = projection.applied().expect("replacement Applied");
+        assert_eq!(applied.attempt_id, receipt.attempt.id);
+        assert_ne!(receipt.attempt.id, previous.attempt_id);
+        assert_eq!(
+            receipt.attempt.preimage.authority,
+            previous.choice.authority
+        );
+        assert_eq!(
+            receipt.attempt.producer,
+            Some(replacement.lease.producer_id())
+        );
+        assert_eq!(
+            receipt.session_id(),
+            previous.choice.acp_session_id.as_deref()
+        );
+        assert!(matches!(
+            &receipt.attempt.target,
+            EstablishmentTarget::Load { session_id, import: false }
+                if Some(session_id.as_str()) == receipt.session_id()
+        ));
+        assert_eq!(replacement.lease.spawned_runner(), Some(receipt.owner));
+        assert_ne!(receipt.owner, owner);
+        assert_eq!(
+            replacement
+                .supervisor
+                .current_lease(&replacement.id)
+                .as_ref(),
+            Some(&replacement.lease)
+        );
+        replacement
+            .state
+            .acp_event_store
+            .establishment_seal(&receipt)
+            .expect("durable seal for the replacement's exact receipt");
+
+        // This was an Applied crash predecessor, not a controller-owned retirement.
+        // Reopening its checkpoint would try to write against the successor's Applied row.
+        retirement
+            .completed
+            .store(true, std::sync::atomic::Ordering::Release);
+        receipt
+    }
+
     pub(crate) async fn stop_observed_original(&mut self, lease: &Lease) {
         assert!(
             self.leases.lock().unwrap().contains(lease),

@@ -17172,12 +17172,30 @@ async fn check_sleeping_pooled_session_wakes_on_free_account() {
                             .touch_and_wake_on_prompt(&row.id, false),
                     )
                     .await;
-                    assert!(
-                        matches!(
-                            touch,
-                            crate::server::session_service::PromptTouch::Touched { .. }
-                        ),
-                        "stopped: {stopped}: the prompt did not wake the session"
+                    let crate::server::session_service::PromptTouch::Touched {
+                        resume_reservation: Some(reservation),
+                        ..
+                    } = touch
+                    else {
+                        panic!("stopped: {stopped}: the prompt did not wake the session");
+                    };
+                    let storage = Storage::open_reference(&row.source_profile).unwrap();
+                    let stored = storage
+                        .load()
+                        .unwrap()
+                        .into_iter()
+                        .find(|stored| stored.id == row.id)
+                        .unwrap();
+                    let attempt = reservation.establishment.as_ref().unwrap();
+                    assert_eq!(stored.tool, "b");
+                    assert!(!stored.is_idle_dormant());
+                    assert!(attempt.matches_pending(&stored, &storage).unwrap());
+                    assert_eq!(
+                        attempt.target,
+                        crate::acp::establishment::EstablishmentTarget::Load {
+                            session_id: row.acp_session_id.clone().unwrap(),
+                            import: false,
+                        }
                     );
                 }
 

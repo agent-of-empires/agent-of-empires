@@ -3598,20 +3598,86 @@ async fn capture_admission_scope(
     Ok(())
 }
 
+#[derive(Clone)]
+struct CrashReload {
+    owner: RunnerIdentity,
+    terminal: Option<CrashReloadTerminal>,
+}
+
+#[derive(Clone)]
+struct CrashReloadTerminal {
+    terminal: crate::acp::state::NativeEventOrigin,
+    receipt: Arc<crate::acp::establishment::NativeEstablishmentReceipt>,
+    journal: Arc<crate::acp::event_store::EventStore>,
+}
+
+fn crash_predecessor_unchanged(
+    registry: &worker_registry::RegistryGuard<'_>,
+    owner: RunnerIdentity,
+    profile: &str,
+) -> anyhow::Result<bool> {
+    Ok(registry.record()?.is_none_or(|record| {
+        owner.owns_record(&record) && record.source_profile.as_deref() == Some(profile)
+    }))
+}
+
 /// Prepare a new producer for the same, already established conversation.
 pub(super) async fn prepare_crash_reload(
     lease: &Lease,
+    predecessor: &Lease,
     owner: RunnerIdentity,
+    escalated_stop: Option<crate::acp::state::NativeEventOrigin>,
+    sink: &impl BroadcastSink,
 ) -> Result<(super::LaunchAdmission, String), SupervisorError> {
     use crate::acp::establishment::EstablishmentRefusal;
 
     let previous = lease.admission().ok_or(EstablishmentRefusal::Unconfirmed)?;
+    let terminal = if let Some(terminal) = escalated_stop {
+        let projection = predecessor
+            .retirement()
+            .establishment_projection()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let receipt = projection
+            .receipt_snapshot()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let applied = projection
+            .applied()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let source = previous
+            .native_scope
+            .as_ref()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        if receipt.owner != owner
+            || predecessor.spawned_runner() != Some(owner)
+            || lease.previous_runner() != Some(owner)
+            || terminal.owner != Some(owner)
+            || terminal.producer != predecessor.producer_id()
+            || receipt.attempt.producer != Some(terminal.producer)
+            || terminal.attempt_id != receipt.attempt.id
+            || applied.attempt_id != receipt.attempt.id
+            || applied.context != source.context
+            || source.choice.as_deref() != Some(&applied.choice)
+        {
+            return Err(EstablishmentRefusal::Superseded.into());
+        }
+        Some(CrashReloadTerminal {
+            terminal,
+            receipt,
+            journal: sink
+                .establishment_store()
+                .ok_or(EstablishmentRefusal::Unconfirmed)?,
+        })
+    } else {
+        None
+    };
+    let terminal_origin = terminal.as_ref().map(|proof| proof.terminal);
+    let crash = CrashReload { owner, terminal };
     let mut admission = previous.clone();
     admission.establishment = None;
     let id = lease.session_id();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     let row = loop {
-        match prepare_establishment(&mut admission, lease, None, Some(owner)).await {
+        match prepare_establishment(&mut admission, lease, None, Some(crash.clone())).await {
             Err(SupervisorError::RegistryBusy) => {
                 let wait = worker_registry::registry_lock_until(id, deadline);
                 let result = await_resume(lease.cancellation(), wait)
@@ -3622,7 +3688,7 @@ pub(super) async fn prepare_crash_reload(
             result => break result?,
         }
     };
-    if !lease.bind_crash_reload_admission(&previous, admission.clone()) {
+    if !lease.bind_crash_reload_admission(&previous, admission.clone(), terminal_origin) {
         admission
             .release_unissued_selection(lease.producer_id())
             .await;
@@ -3639,7 +3705,7 @@ async fn prepare_establishment(
     admission: &mut super::LaunchAdmission,
     lease: &Lease,
     namespace_held: Option<&tokio::sync::OwnedRwLockReadGuard<()>>,
-    crashed: Option<RunnerIdentity>,
+    crashed: Option<CrashReload>,
 ) -> Result<crate::session::Instance, SupervisorError> {
     let store = admission.store.clone();
     let generation = admission.generation;
@@ -3647,7 +3713,7 @@ async fn prepare_establishment(
     let original_scope = admission.native_scope.clone();
     let id = lease.session_id().to_owned();
     let producer = lease.producer_id();
-    let crashed = crashed.map(|owner| (owner, lease.cancellation().clone()));
+    let crashed = crashed.map(|crash| (crash, lease.cancellation().clone()));
     let namespace = match (namespace_held, admission.namespace.as_ref()) {
         (None, Some(namespace)) => Some(namespace.clone().read_owned().await),
         _ => None,
@@ -3661,19 +3727,23 @@ async fn prepare_establishment(
         use crate::acp::establishment::{AcpEstablishment, EstablishmentRefusal, EstablishmentTarget};
 
         // Same lock order as runner registration; the guard spans the Pending commit.
-        let _registry = if let Some((owner, _)) = crashed.as_ref() {
+        let _registry = if let Some((crash, _)) = crashed.as_ref() {
             let registry = worker_registry::try_registry_lock(&id)
                 .map_err(registry_error)?
                 .ok_or(SupervisorError::RegistryBusy)?;
             registry
                 .verify_resume(worker_registry::ResumeAuthority::Automatic, &None)
                 .map_err(|error| resume_registry_error(error, &id))?;
-            if !registry
-                .record()
+            if !crash_predecessor_unchanged(&registry, crash.owner, store.storage().profile())
                 .map_err(registry_error)?
-                .is_none_or(|record| owner.owns_record(&record))
             {
                 return Err(EstablishmentRefusal::Superseded.into());
+            }
+            if let Some(proof) = &crash.terminal {
+                proof
+                    .journal
+                    .establishment_seal(&proof.receipt)
+                    .map_err(|error| admission_error(error, &id))?;
             }
             Some(registry)
         } else {
@@ -3692,16 +3762,35 @@ async fn prepare_establishment(
                     !cancellation.is_cancelled(),
                     crate::session::LifecycleReservationError::Superseded
                 );
+                row.ensure_startable()?;
+                crate::session::config::enforce_sandbox(row.is_sandboxed())?;
                 anyhow::ensure!(
                     original_scope.is_some()
+                        && row.terminal_handoff.is_none()
+                        && row.is_structured()
+                        && row.launch_is_finalized()
                         && matches!(row.acp_establishment, Some(AcpEstablishment::Applied { .. })),
                     EstablishmentRefusal::Superseded
                 );
             }
-            anyhow::ensure!(
-                row.lifecycle_generation == generation,
-                crate::session::LifecycleReservationError::Superseded
-            );
+            if let Some(proof) = crashed.as_ref().and_then(|(crash, _)| crash.terminal.as_ref()) {
+                let applied = proof.receipt.current_applied_postimage(
+                    row,
+                    store.storage(),
+                    &proof.receipt.owner,
+                )?;
+                anyhow::ensure!(
+                    row.lifecycle_generation >= generation
+                        && row.lifecycle_generation == proof.terminal.generation
+                        && applied.context == proof.terminal.context,
+                    EstablishmentRefusal::Superseded
+                );
+            } else {
+                anyhow::ensure!(
+                    row.lifecycle_generation == generation,
+                    crate::session::LifecycleReservationError::Superseded
+                );
+            }
             anyhow::ensure!(
                 row.status != crate::session::Status::Stopped && !row.is_idle_dormant(),
                 crate::session::LifecycleReservationError::Superseded
@@ -3709,12 +3798,17 @@ async fn prepare_establishment(
             if let Some(scope) = &original_scope {
                 anyhow::ensure!(
                     scope.context
-                        == crate::acp::state::NativeEventContext::capture(row, store.storage())?
+                        == crate::acp::state::NativeEventContext::capture_identity(
+                            &row.id,
+                            row.created_at,
+                            generation,
+                            store.storage(),
+                        )?
                         && scope
                             .choice
                             .as_ref()
                             .is_some_and(|choice| choice.matches(row)),
-                    crate::acp::establishment::EstablishmentRefusal::Superseded
+                    EstablishmentRefusal::Superseded
                 );
             }
             let attempt = match &expected {
@@ -3753,6 +3847,7 @@ async fn prepare_establishment(
     })
     .await
     .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))??;
+    admission.generation = attempt.generation;
     admission.establishment = Some(attempt);
     admission.native_scope = Some(scope);
     Ok(row)
@@ -4325,6 +4420,7 @@ pub(super) async fn record_mcp_launch(
 ) -> Result<(ResolvedMcp, bool), SupervisorError> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     let cancellation = lease.as_ref().map(Lease::cancellation);
+    let predecessor = lease.as_ref().and_then(Lease::previous_runner);
     let stopped = || AcpError::Spawn("The agent was stopped before it could restart.".into());
     loop {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -4345,6 +4441,15 @@ pub(super) async fn record_mcp_launch(
                 || registry.stop().map_err(mcp_launch_error)?.is_some()
             {
                 return Err(stopped());
+            }
+            if let (Some(owner), Some(attempt)) = (predecessor, attempt.as_deref()) {
+                if !crash_predecessor_unchanged(&registry, owner, &attempt.profile)
+                    .map_err(mcp_launch_error)?
+                {
+                    return Err(AcpError::Spawn(
+                        crate::acp::establishment::EstablishmentRefusal::Superseded.to_string(),
+                    ));
+                }
             }
             let held =
                 commit_mcp_stamp(&id, resolved.stamp.as_ref(), unanswered, attempt.as_deref())?;

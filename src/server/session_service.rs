@@ -1459,7 +1459,6 @@ impl SessionService {
                 row.is_idle_dormant(),
             )
         };
-        let mut account_move = None;
         let observation_deadline =
             tokio::time::Instant::now() + crate::acp::supervisor::WORKER_READY_TIMEOUT;
         // Refusal order comes from the canonical row, even when no resume is needed.
@@ -1633,12 +1632,9 @@ impl SessionService {
             }
             // No lifecycle/title flock crosses late-construction retirement.
             let (expected, reservation) = if needs_resume {
-                match crate::server::api::sessions::resume_structured_stop_with_restart(
+                match crate::server::api::sessions::resume_structured_prompt_wake(
                     &state,
                     expected,
-                    None,
-                    None,
-                    None,
                     allow_explicit_stop,
                 )
                 .await
@@ -1664,23 +1660,6 @@ impl SessionService {
                     idle_dormant: false,
                     resume_reservation: None,
                 };
-            }
-            // The wake starts the worker, so it also starts it on the account the pool
-            // order prefers. The transcript copy runs under the instance lock only; the
-            // commit below takes the move only if the row has not changed since.
-            if needs_resume && !no_revive {
-                if let Some(tool) =
-                    crate::server::acp_reconciler::preferred_account(&state, &expected).await
-                {
-                    let before = expected.clone();
-                    account_move = tokio::task::spawn_blocking(move || {
-                        crate::server::api::sessions::wake_account_move(&before, &tool)
-                            .map(|moved| (before, moved))
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                }
             }
             if reservation.is_some() {
                 current_native = None;
@@ -1815,16 +1794,6 @@ impl SessionService {
                 if let Some(unavailable) = unavailable {
                     refused = Some(PromptTouch::Unavailable(unavailable));
                     anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
-                }
-                if let Some((before, moved)) = &account_move {
-                    if row.tool == before.tool
-                        && row.agent_session_binding == before.agent_session_binding
-                    {
-                        crate::server::api::sessions::apply_wake_account_move(row, moved);
-                    } else {
-                        tracing::debug!(target: "server.session_service", session = %row.id, to = %moved.tool,
-                            "the row changed while the wake carried its conversation; it wakes on its account");
-                    }
                 }
                 let idle_dormant = was_idle_dormant || row.is_idle_dormant();
                 let wake = row.is_snoozed() || idle_dormant;

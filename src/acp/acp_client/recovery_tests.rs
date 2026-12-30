@@ -564,6 +564,10 @@ impl Runner {
         self.stopped_since(start, "agent_unresponsive").await;
         bounded(self.actual().observe_sdk_task()).await.unwrap();
         self.shutdown().await;
+        self.assert_cancel_terminal(grace, prefix)
+    }
+
+    fn assert_cancel_terminal(&self, grace: &CancelGrace, prefix: u64) -> StoredEvent {
         let mut terminals = self
             .store
             .replay_from(&self.client.id, prefix)
@@ -1063,24 +1067,41 @@ async fn live_first_start_admits_prompt_intent_for_its_unissued_attempt() {
     with_managed(|scope| {
         Box::pin(async move {
             let project = scope.tempdir();
-            let (initializing, initialized) = oneshot::channel();
-            let mut initializing = Some(initializing);
+            let (fence, release, entered) = scope.gate();
+            // The SDK reports successful Initialize to the installer before
+            // taking the ingress fence that precedes Fresh Native dispatch.
+            scope.configure_sdk(SdkTestOptions {
+                bootstrap_fence: Some(fence),
+                ..Default::default()
+            });
             let (config, peer) =
-                scope.native_peer(project.path().into(), "gemini", "gemini", move |request| {
+                scope.native_peer(project.path().into(), "gemini", "gemini", |request| {
                     let id = request.get("id")?;
-                    match request["method"].as_str()? {
-                        "initialize" => {
-                            initializing.take().unwrap().send(id.clone()).unwrap();
-                            None
+                    Some(match request["method"].as_str()? {
+                        "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{
+                            "protocolVersion":1,"agentCapabilities":{}
+                        }}),
+                        "session/new" => {
+                            json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"first-native"}})
                         }
-                        "session/new" => Some(
-                            json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"first-native"}}),
-                        ),
                         method => panic!("unexpected Native request: {method}"),
-                    }
+                    })
                 });
             let live = scope.spawn(config, "first-start-composer").await.unwrap();
-            let initialize_id = bounded(initialized).await.unwrap();
+            bounded(entered).await.unwrap();
+            let current = scope
+                .state
+                .acp_supervisor
+                .current_native_availability(&live.id)
+                .await
+                .expect("initialized worker is installed before Native New");
+            assert_eq!(current.lease, live.lease);
+            assert!(Arc::ptr_eq(&current.client, &live.actual()));
+            assert_eq!(
+                current.owner,
+                Some(live.lease.spawned_runner().expect("attested live runner"))
+            );
+            assert!(live.initial_prompt_intent_available());
             let row = Storage::open_unwatched("test")
                 .unwrap()
                 .load_instances_complete()
@@ -1101,7 +1122,7 @@ async fn live_first_start_admits_prompt_intent_for_its_unissued_attempt() {
             let (active, revision) =
                 bounded(service.settle_native_control_observation(&live.id, active)).await;
             assert!(revision.is_some());
-            assert!(active.prompt_wake_eligible && !active.ready);
+            assert!(active.prepared_retry && active.prompt_wake_eligible && !active.ready);
             assert!(active.unavailable.is_none() && active.host_prompt_intent.is_none());
             assert!(!active.retry_same);
 
@@ -1127,10 +1148,7 @@ async fn live_first_start_admits_prompt_intent_for_its_unissued_attempt() {
             assert!(!unobserved.ready && !unobserved.prompt_wake_eligible);
             assert_eq!(peer.requests(), ["initialize"]);
 
-            peer.send(json!({"jsonrpc":"2.0","id":initialize_id,"result":{
-                "protocolVersion":1,"agentCapabilities":{}
-            }}))
-            .await;
+            assert!(release.release());
             live.ready().await;
             assert_eq!(peer.requests(), ["initialize", "session/new"]);
             live.stop_and_forget().await;
@@ -1238,9 +1256,12 @@ async fn active_turn_can_be_cancelled_and_force_stopped_after_tool_pane_generati
 #[tokio::test]
 #[serial_test::serial]
 async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
-    use crate::acp::establishment::EstablishmentRefusal;
+    use crate::acp::establishment::{
+        AcpEstablishment, EstablishmentDispatch, EstablishmentRefusal, EstablishmentTarget,
+    };
     use crate::acp::state::AgentName;
     use crate::process::worker_registry::RegistryBusy;
+    use crate::session::Storage;
 
     with_managed(|scope| {
         Box::pin(async move {
@@ -1283,7 +1304,8 @@ async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
                 }
             })
             .await;
-            assert_eq!(runner.assert_owner().await, original.origin.owner.unwrap());
+            let owner = runner.assert_owner().await;
+            assert_eq!(Some(owner), original.origin.owner);
             assert_eq!(actual.turns().current(), Some(turn));
             assert!(!state.terminal_claim.claimed());
             let mut durable = runner
@@ -1299,6 +1321,31 @@ async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
                 .state;
             assert!(durable.turn_active && durable.cancelling);
 
+            let sid = runner.sid.clone();
+            let (report_load, loaded) = oneshot::channel();
+            let mut report_load = Some(report_load);
+            let (config, replacement_peer) = scope.native_peer(
+                runner.directory.path().into(),
+                "codex",
+                "codex",
+                move |request| {
+                    let id = &request["id"];
+                    match request["method"].as_str().unwrap() {
+                        "initialize" => Some(json!({"jsonrpc":"2.0","id":id,"result":{
+                            "protocolVersion":1,"agentCapabilities":{"loadSession":true}
+                        }})),
+                        "session/load" => {
+                            assert_eq!(request["params"]["sessionId"], sid);
+                            report_load.take().unwrap().send(id.clone()).unwrap();
+                            None
+                        }
+                        method => panic!("unexpected replacement Native request: {method}"),
+                    }
+                },
+            );
+            let id = runner.client.id.clone();
+            let mut frames = scope.bind_external_launch(&id, config);
+
             // The peer never completed the prompt. Expire the original grace
             // only after the pane closure has committed.
             tokio::time::pause();
@@ -1307,7 +1354,90 @@ async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
             tokio::time::advance(grace.deadline - now).await;
             tokio::time::resume();
 
-            let terminal = runner.finish_cancel(&grace, start, original.prefix).await;
+            runner.stopped_since(start, "agent_unresponsive").await;
+            bounded(actual.observe_sdk_task()).await.unwrap();
+            // Terminal publication is not retirement. The drain must retire
+            // this runner and its next producer may Load only the retained SID.
+            let load_id = bounded(loaded)
+                .await
+                .expect("replacement issued retained Load");
+            let lease = scope.state.acp_supervisor.current_lease(&id).unwrap();
+            assert_ne!(lease, runner.client.lease);
+            let replacement_owner = lease.spawned_runner().expect("attested replacement");
+            assert_ne!(replacement_owner, owner);
+            let storage = Storage::open_unwatched("test").unwrap();
+            let row = || {
+                storage
+                    .load_instances_complete()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .unwrap()
+            };
+            let pending = row();
+            assert_eq!(pending.lifecycle_generation, generation);
+            assert_eq!(pending.acp_session_id.as_deref(), Some(runner.sid.as_str()));
+            let Some(AcpEstablishment::Pending {
+                attempt,
+                dispatch: Some(EstablishmentDispatch::MayHaveIssuedBy(dispatched_by)),
+            }) = pending.acp_establishment
+            else {
+                panic!("replacement must dispatch under its own durable Load attempt");
+            };
+            assert_eq!(dispatched_by, replacement_owner);
+            assert_ne!(attempt.id, original.origin.attempt_id);
+            assert_eq!(attempt.producer, Some(lease.producer_id()));
+            assert_eq!(attempt.generation, generation);
+            assert_eq!(
+                attempt.target,
+                EstablishmentTarget::Load {
+                    session_id: runner.sid.clone(),
+                    import: false,
+                }
+            );
+            replacement_peer
+                .send(json!({"jsonrpc":"2.0","id":load_id,"result":{}}))
+                .await;
+            bounded(async {
+                loop {
+                    let frame = frames.recv().await.unwrap();
+                    if frame.session_id != id {
+                        continue;
+                    }
+                    match frame.event.as_ref() {
+                        Event::AgentStartupError { message, .. } => {
+                            panic!("unexpected replacement startup failure: {message}");
+                        }
+                        Event::AcpSessionAssigned {
+                            acp_session_id,
+                            connection_ready: true,
+                            ..
+                        } if frame.worker_generation == Some(lease.epoch()) => {
+                            assert_eq!(acp_session_id, &runner.sid);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+            let replacement = scope.observe_external_resume(id.clone(), frames).await;
+            assert_eq!(replacement.lease, lease);
+            replacement.ready().await;
+            let receipt = scope
+                .observe_crash_replacement(&runner.client, &replacement)
+                .await;
+            assert_eq!(receipt.attempt.as_ref(), attempt.as_ref());
+            assert_eq!(
+                row().acp_establishment,
+                Some(AcpEstablishment::Applied {
+                    attempt_id: attempt.id,
+                })
+            );
+
+            replacement.shutdown().await.unwrap();
+            runner.drain_observer();
+            let terminal = runner.assert_cancel_terminal(&grace, original.prefix);
             let metadata = &terminal.metadata;
             assert_eq!(metadata.scope, EventScope::OperationCurrent);
             let origin = metadata.native_origin.unwrap();
@@ -1334,6 +1464,7 @@ async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
                     "session/cancel"
                 ],
             );
+            assert_eq!(replacement_peer.requests(), ["initialize", "session/load"]);
         })
     })
     .await;

@@ -3033,7 +3033,7 @@ mod tests {
 
     #[tokio::test]
     async fn actual_native_ready_survives_fence_contention_without_another_event_or_rpc() {
-        use crate::acp::establishment::{AcpEstablishment, EstablishmentBlockReason};
+        use crate::acp::establishment::EstablishmentBlockReason;
         use crate::server::managed::with_managed;
         use futures_util::FutureExt as _;
         with_managed(|managed| {
@@ -3075,7 +3075,6 @@ mod tests {
                         .find(|row| row.id == id)
                         .unwrap();
                     assert!(applied.matches(&preimage, &disk).unwrap());
-                    let preimage = serde_json::to_value(preimage).unwrap();
                     let frontier = state.acp_event_store.highest_seq(&id).unwrap();
                     let requests = live.native.requests();
                     let mut events = state.acp_events_tx.subscribe();
@@ -3092,18 +3091,17 @@ mod tests {
                             .unwrap();
                         if uncertain_selection {
                             let disk = crate::session::Storage::open_reference("test").unwrap();
-                            disk.update(|rows, _| {
+                            disk.update_complete(|rows, _| {
                                 let row = rows.iter_mut().find(|row| row.id == held_id).unwrap();
                                 let selected = "different-uncertain-native".to_owned();
                                 row.acp_session_id = Some(selected.clone());
                                 row.resume_intent = crate::session::ResumeIntent::Use(selected);
                                 let attempt = row.arm_acp_establishment(&disk, None)?;
-                                row.acp_establishment = Some(AcpEstablishment::Blocked {
-                                    attempt: Box::new(attempt),
-                                    reason: EstablishmentBlockReason::OutcomeUnknown,
-                                    dispatch_owner: None,
-                                });
-                                Ok(())
+                                row.block_acp_establishment(
+                                    &disk,
+                                    &attempt,
+                                    EstablishmentBlockReason::OutcomeUnknown,
+                                )
                             })
                             .unwrap();
                         }
@@ -3166,44 +3164,14 @@ mod tests {
                         let _ = server.await;
                     }
                     if uncertain_selection {
-                        // The deliberately inconsistent authority cannot pass Storage's
-                        // validated read. Repair only the three fields this case changed.
-                        {
-                            let _transition = disk.acquire_write_transition().unwrap();
-                            let _storage = crate::session::acquire_storage_flock(
-                                disk.sessions_path().parent().unwrap(),
-                                crate::session::STORAGE_LOCK_FILENAME,
-                            )
-                            .unwrap();
-                            let mut rows: serde_json::Value = serde_json::from_slice(
-                                &std::fs::read(disk.sessions_path()).unwrap(),
-                            )
-                            .unwrap();
-                            let row = rows
-                                .as_array_mut()
-                                .unwrap()
-                                .iter_mut()
-                                .find(|row| row["id"].as_str() == Some(id.as_str()))
-                                .unwrap()
-                                .as_object_mut()
-                                .unwrap();
-                            for field in ["acp_session_id", "resume_intent", "acp_establishment"] {
-                                match preimage.get(field) {
-                                    Some(value) => {
-                                        row.insert(field.to_owned(), value.clone());
-                                    }
-                                    None => {
-                                        row.remove(field);
-                                    }
-                                }
-                            }
-                            crate::session::atomic_write(
-                                disk.sessions_path(),
-                                &serde_json::to_vec_pretty(&rows).unwrap(),
-                            )
-                            .unwrap();
-                        }
-                        // Re-read repaired disk through the real canonical health commit.
+                        disk.update_complete(|rows, _| {
+                            let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                            row.acp_session_id = preimage.acp_session_id;
+                            row.resume_intent = preimage.resume_intent;
+                            row.acp_establishment = preimage.acp_establishment;
+                            Ok(())
+                        })
+                        .unwrap();
                         crate::server::test_support::accept_runtime_read_cache_for_test(&state)
                             .await;
                     }

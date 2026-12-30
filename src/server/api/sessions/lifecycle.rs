@@ -2401,7 +2401,26 @@ pub(crate) async fn resume_structured_stop_with_restart(
         kind,
         restart,
         establishment,
-        true,
+        ResumeSelection::Current,
+        allow_explicit_stop,
+    )
+    .await
+}
+
+/// Admit a prompt wake on the preferred pool account when it can keep the retained conversation.
+pub(crate) async fn resume_structured_prompt_wake(
+    state: &Arc<AppState>,
+    expected: Instance,
+    allow_explicit_stop: bool,
+) -> Result<(Instance, Option<crate::acp::supervisor::ResumeReservation>), axum::response::Response>
+{
+    resume_structured_stop_inner(
+        state,
+        expected,
+        None,
+        None,
+        None,
+        ResumeSelection::PreferAccount,
         allow_explicit_stop,
     )
     .await
@@ -2414,7 +2433,23 @@ pub(crate) async fn resume_structured_stop_deferred(
     kind: Option<crate::acp::supervisor::ResumeKind>,
 ) -> Result<(Instance, Option<crate::acp::supervisor::ResumeReservation>), axum::response::Response>
 {
-    resume_structured_stop_inner(state, expected, kind, None, None, false, true).await
+    resume_structured_stop_inner(
+        state,
+        expected,
+        kind,
+        None,
+        None,
+        ResumeSelection::Deferred,
+        true,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResumeSelection {
+    Deferred,
+    Current,
+    PreferAccount,
 }
 
 async fn resume_structured_stop_inner(
@@ -2423,7 +2458,7 @@ async fn resume_structured_stop_inner(
     kind: Option<crate::acp::supervisor::ResumeKind>,
     restart: Option<&crate::acp::supervisor::RestartRequestGuard>,
     establishment: Option<Arc<crate::acp::establishment::EstablishmentAttempt>>,
-    arm_selection: bool,
+    selection: ResumeSelection,
     allow_explicit_stop: bool,
 ) -> Result<(Instance, Option<crate::acp::supervisor::ResumeReservation>), axum::response::Response>
 {
@@ -2434,7 +2469,7 @@ async fn resume_structured_stop_inner(
         restart,
         establishment,
         StructuredResumePolicy {
-            arm_selection,
+            selection,
             allow_explicit_stop,
             retry_active: false,
             validate_start_selection: false,
@@ -2446,7 +2481,7 @@ async fn resume_structured_stop_inner(
 }
 
 struct StructuredResumePolicy {
-    arm_selection: bool,
+    selection: ResumeSelection,
     allow_explicit_stop: bool,
     retry_active: bool,
     validate_start_selection: bool,
@@ -2469,7 +2504,7 @@ async fn begin_structured_resume(
     axum::response::Response,
 > {
     let StructuredResumePolicy {
-        arm_selection,
+        selection,
         allow_explicit_stop,
         retry_active,
         validate_start_selection,
@@ -2697,6 +2732,29 @@ async fn begin_structured_resume(
                 )
             }
         })?;
+    // The original has retired. Copy outside the native locks, then commit the
+    // carried route with the establishment that will Load it.
+    let preferred = if selection == ResumeSelection::PreferAccount
+        && establishment.is_none()
+        && !expected.has_unresolved_acp_establishment()
+        && matches!(
+            expected.selected_acp_target(),
+            Ok(crate::acp::establishment::EstablishmentTarget::Load { import: false, .. })
+        ) {
+        crate::server::acp_reconciler::preferred_account(state, &expected).await
+    } else {
+        None
+    };
+    let (expected, account_move) = if let Some(tool) = preferred {
+        tokio::task::spawn_blocking(move || {
+            let moved = wake_account_move(&expected, &tool);
+            (expected, moved)
+        })
+        .await
+        .map_err(|error| resume_error(error.into()))?
+    } else {
+        (expected, None)
+    };
     let supervisor = state.acp_supervisor.clone();
     tokio::task::spawn_blocking(move || {
         let _title = crate::session::acquire_session_title_lock(&expected.id)?;
@@ -2744,7 +2802,19 @@ async fn begin_structured_resume(
                             if attempt.same_source(original) && attempt.matches_pending(row, native.storage())?),
                     crate::acp::establishment::EstablishmentRefusal::Superseded
                 );
-            } else if arm_selection {
+            } else if selection != ResumeSelection::Deferred {
+                if let Some(moved) = &account_move {
+                    if row.account_pinned == expected.account_pinned
+                        && row.command == expected.command
+                        && row.extra_args == expected.extra_args
+                        && row.detect_as == expected.detect_as
+                    {
+                        apply_wake_account_move(row, moved);
+                    } else {
+                        tracing::debug!(target: "http.api.sessions", session = %row.id, to = %moved.tool,
+                            "the row launch changed while the wake carried its conversation; it wakes on its account");
+                    }
+                }
                 row.arm_acp_establishment(native.storage(), None)?;
             }
             row.resume_structured_after_retirement(expected_generation)?;
@@ -3432,9 +3502,9 @@ fn is_asleep(row: &Instance) -> bool {
         && (row.status == Status::Stopped || row.is_idle_dormant())
 }
 
-/// `row` moved onto `tool` with its conversation carried there, for a prompt wake to commit.
-/// Runs under the wake's lifecycle lock. `None` leaves the session on its account.
-pub(crate) fn wake_account_move(row: &Instance, tool: &str) -> Option<Instance> {
+/// Prepare a prompt wake on `tool` by carrying the conversation before the native commit.
+/// `None` leaves the session on its current account.
+fn wake_account_move(row: &Instance, tool: &str) -> Option<Instance> {
     use crate::session::conversation_carry;
     let body = crate::daemon::RestartSessionBody {
         tool: Some(tool.to_owned()),
@@ -3462,8 +3532,8 @@ pub(crate) fn wake_account_move(row: &Instance, tool: &str) -> Option<Instance> 
     Some(moved)
 }
 
-/// Commits a [`wake_account_move`] onto the stored `row`.
-pub(crate) fn apply_wake_account_move(row: &mut Instance, moved: &Instance) {
+/// Apply the prepared carry to the validated source row before arming Load.
+fn apply_wake_account_move(row: &mut Instance, moved: &Instance) {
     let launched = crate::session::conversation_carry::launched_account(row).is_some();
     row.swap_account_from(&moved.tool, launched);
     row.agent_session_binding
@@ -6056,7 +6126,11 @@ async fn prepare_agent_session_inner(
             None,
             establishment,
             StructuredResumePolicy {
-                arm_selection: restart.is_none(),
+                selection: if restart.is_none() {
+                    ResumeSelection::Current
+                } else {
+                    ResumeSelection::Deferred
+                },
                 allow_explicit_stop: true,
                 retry_active,
                 validate_start_selection: preparation == AgentPreparation::Start,

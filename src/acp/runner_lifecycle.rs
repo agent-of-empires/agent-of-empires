@@ -168,12 +168,19 @@ pub enum StopTerminal {
     Published,
 }
 
+#[repr(u8)]
+enum ChildWait {
+    Unowned,
+    Pending,
+    Reaped,
+}
+
 struct Construction {
     id: uuid::Uuid,
     cancellation: CancellationToken,
     retirement_authorized: std::sync::atomic::AtomicBool,
     constructor_finished: std::sync::atomic::AtomicBool,
-    owned_child_wait_pending: std::sync::atomic::AtomicBool,
+    owned_child_wait: std::sync::atomic::AtomicU8,
     runner: Mutex<Option<RunnerIdentity>>,
     retired_proxy_runners: Mutex<[Option<RunnerIdentity>; 2]>,
     scopes: Mutex<Vec<crate::process::worker_registry::ScopeOwnership>>,
@@ -237,7 +244,7 @@ impl Default for Construction {
             child_wait_completed: tokio::sync::watch::channel(None).0,
             original_constructor_obligations: std::sync::atomic::AtomicUsize::new(usize::MAX),
             original_constructor_notify: std::sync::OnceLock::new(),
-            owned_child_wait_pending: std::sync::atomic::AtomicBool::new(false),
+            owned_child_wait: std::sync::atomic::AtomicU8::new(ChildWait::Unowned as u8),
         }
     }
 }
@@ -699,9 +706,10 @@ impl Lease {
                 .unwrap_or_else(|error| error.into_inner());
             assert!(runner.is_none(), "one physical child per construction");
             *runner = Some(identity);
-            self.construction
-                .owned_child_wait_pending
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.construction.owned_child_wait.store(
+                ChildWait::Pending as u8,
+                std::sync::atomic::Ordering::Release,
+            );
         }
         #[cfg(any(test, debug_assertions))]
         let wait_completed = self.construction.child_wait_completed.clone();
@@ -710,9 +718,10 @@ impl Lease {
             tokio::spawn(async move {
                 let outcome = child.wait().await;
                 if outcome.is_ok() {
-                    construction
-                        .owned_child_wait_pending
-                        .store(false, std::sync::atomic::Ordering::Release);
+                    construction.owned_child_wait.store(
+                        ChildWait::Reaped as u8,
+                        std::sync::atomic::Ordering::Release,
+                    );
                 }
                 #[cfg(any(test, debug_assertions))]
                 let _ = wait_completed.send_replace(Some(outcome.is_ok()));
@@ -747,10 +756,10 @@ impl Lease {
             }
             let outcome = child.wait().await;
             if outcome.is_ok() {
-                owner
-                    .construction
-                    .owned_child_wait_pending
-                    .store(false, std::sync::atomic::Ordering::Release);
+                owner.construction.owned_child_wait.store(
+                    ChildWait::Reaped as u8,
+                    std::sync::atomic::Ordering::Release,
+                );
             }
             #[cfg(any(test, debug_assertions))]
             let _ = wait_completed.send_replace(Some(outcome.is_ok()));
@@ -779,6 +788,10 @@ impl Lease {
                 runner
                     .take()
                     .expect("a proxy retry requires a retired physical runner"),
+            );
+            self.construction.owned_child_wait.store(
+                ChildWait::Unowned as u8,
+                std::sync::atomic::Ordering::Release,
             );
         }
         *self
@@ -993,7 +1006,7 @@ impl Lease {
         prepared: crate::acp::supervisor::LaunchAdmission,
     ) -> bool {
         use crate::acp::establishment::{EstablishmentOrigin, EstablishmentTarget};
-        self.replace_applied_admission(expected, prepared, |attempt| {
+        self.replace_applied_admission(expected, prepared, None, |attempt| {
             attempt.origin == EstablishmentOrigin::LiveFresh
                 && attempt.target == EstablishmentTarget::New
         })
@@ -1003,9 +1016,10 @@ impl Lease {
         &self,
         expected: &crate::acp::supervisor::LaunchAdmission,
         prepared: crate::acp::supervisor::LaunchAdmission,
+        terminal: Option<crate::acp::state::NativeEventOrigin>,
     ) -> bool {
         use crate::acp::establishment::{EstablishmentOrigin, EstablishmentTarget};
-        self.replace_applied_admission(expected, prepared, |attempt| {
+        self.replace_applied_admission(expected, prepared, terminal, |attempt| {
             attempt.origin == EstablishmentOrigin::Selection
                 && attempt.preimage.same_selection(&attempt.destination)
                 && matches!(&attempt.target, EstablishmentTarget::Load { session_id, import: false }
@@ -1017,6 +1031,7 @@ impl Lease {
         &self,
         expected: &crate::acp::supervisor::LaunchAdmission,
         prepared: crate::acp::supervisor::LaunchAdmission,
+        terminal: Option<crate::acp::state::NativeEventOrigin>,
         accepts: impl FnOnce(&crate::acp::establishment::EstablishmentAttempt) -> bool,
     ) -> bool {
         use crate::acp::establishment::AuthorityPhase;
@@ -1051,12 +1066,24 @@ impl Lease {
             }
             _ => false,
         };
+        let same_context = if current.generation == prepared.generation {
+            new.context == source.context
+        } else {
+            terminal.is_some_and(|origin| {
+                prepared.generation > current.generation
+                    && origin.generation == prepared.generation
+                    && origin.context == new.context
+                    && origin.attempt_id == old_authority.id
+                    && origin.owner.is_some()
+                    && origin.owner == self.previous_runner()
+            })
+        };
         if self.cancellation().is_cancelled()
             || !same_namespace
+            || !same_context
             || !Arc::ptr_eq(&current.store, &expected.store)
             || !Arc::ptr_eq(&current.store, &prepared.store)
             || current.generation != expected.generation
-            || current.generation != prepared.generation
             || current.establishment != expected.establishment
             || source.context != expected_scope.context
             || source.choice != expected_scope.choice
@@ -1069,9 +1096,8 @@ impl Lease {
                 .establishment
                 .as_ref()
                 .is_some_and(|old| old.id != old_authority.id || old.created_at != new.created_at)
-            || new.generation != current.generation
-            || new.source_context != source.context
-            || new.context != source.context
+            || new.generation != prepared.generation
+            || new.source_context != new.context
             || !source.choice.as_ref().is_some_and(|choice| {
                 choice
                     .authority
@@ -1119,8 +1145,16 @@ impl Lease {
 
     pub fn owned_child_wait_pending(&self) -> bool {
         self.construction
-            .owned_child_wait_pending
+            .owned_child_wait
             .load(std::sync::atomic::Ordering::Acquire)
+            == ChildWait::Pending as u8
+    }
+
+    pub(crate) fn owned_child_reaped(&self) -> bool {
+        self.construction
+            .owned_child_wait
+            .load(std::sync::atomic::Ordering::Acquire)
+            == ChildWait::Reaped as u8
     }
 
     pub(crate) fn has_retired_proxy_birth(&self) -> bool {

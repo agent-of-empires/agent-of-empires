@@ -33,7 +33,9 @@ use crate::acp::runner_lifecycle::{
     InstallError, Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity,
 };
 
-use crate::acp::state::{AcpSessionId, Event, IntegrationLostReason, StartupCause};
+use crate::acp::state::{
+    AcpSessionId, Event, IntegrationLostReason, NativeEventOrigin, StartupCause,
+};
 use crate::process::worker_registry;
 
 /// Bounds recovery of a live runner whose control channel closed.
@@ -211,6 +213,7 @@ impl<S> Drain<S> {
 #[derive(Default)]
 struct StreamEnd {
     agent_unresponsive: bool,
+    escalated_stop: Option<NativeEventOrigin>,
     rate_limited: bool,
     startup_failed: bool,
     superseded: bool,
@@ -506,7 +509,8 @@ impl<S: BroadcastSink> Drain<S> {
                 self.drop_handle(&lease).await;
                 return;
             }
-            let (returned, config) = self.approve_respawn(&lease).await;
+            let reaped_escalation = self.reaped_escalation(&lease, end.escalated_stop).await;
+            let (returned, config) = self.approve_respawn(&lease, reaped_escalation).await;
             self = returned;
             let Some(config) = config else {
                 if let Some(carried) = carried {
@@ -514,7 +518,10 @@ impl<S: BroadcastSink> Drain<S> {
                 }
                 return;
             };
-            match self.respawn(&lease, config, probe).await {
+            match self
+                .respawn(&lease, config, probe, end.escalated_stop)
+                .await
+            {
                 Some((next_lease, next_inbound)) => {
                     #[cfg(any(test, debug_assertions))]
                     {
@@ -1616,7 +1623,11 @@ impl<S: BroadcastSink> Drain<S> {
         match data.event.as_ref() {
             Event::Stopped { reason, .. } => match reason.as_str() {
                 "agent_unresponsive" | "prompt_orphaned" | "user_forced" => {
-                    end.agent_unresponsive = true
+                    end.agent_unresponsive = true;
+                    // Only the durable, current Stop guard sets this prompt witness.
+                    if data.metadata.stopped_prompt.is_some() {
+                        end.escalated_stop = data.metadata.native_origin;
+                    }
                 }
                 "rate_limited"
                     if !*established || data.metadata.observes_native_idle_boundary() =>
@@ -2243,10 +2254,41 @@ impl<S: BroadcastSink> Drain<S> {
         Some(inbound)
     }
 
+    /// A runner that exits after TERM can remove its registry record before the Child wait.
+    async fn reaped_escalation(
+        &self,
+        lease: &Lease,
+        terminal: Option<NativeEventOrigin>,
+    ) -> Option<RunnerIdentity> {
+        let terminal = terminal.filter(|terminal| terminal.producer == lease.producer_id())?;
+        let owner = terminal.owner.filter(|owner| {
+            owner.birth_fingerprint.is_some()
+                && lease.spawned_runner() == Some(*owner)
+                && !self.process_control.is_alive(*owner)
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while lease.owned_child_wait_pending() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        lease.owned_child_reaped().then_some(owner)
+    }
+
     /// Decide whether the closed worker respawns, publishing why when it does not.
-    async fn approve_respawn(self, lease: &Lease) -> (Self, Option<SpawnConfig>) {
+    async fn approve_respawn(
+        self,
+        lease: &Lease,
+        reaped_escalation: Option<RunnerIdentity>,
+    ) -> (Self, Option<SpawnConfig>) {
         let session_id = &self.session_id;
-        match restart_decision(&self.workers, &self.lifecycle, session_id, lease).await {
+        match restart_decision(
+            &self.workers,
+            &self.lifecycle,
+            session_id,
+            lease,
+            reaped_escalation,
+        )
+        .await
+        {
             RestartDecision::Respawn(config) => {
                 info!(
                     target: "acp.supervisor",
@@ -2334,6 +2376,7 @@ impl<S: BroadcastSink> Drain<S> {
         lease: &Lease,
         mut config: SpawnConfig,
         probe: Option<(ContainerState, Instant)>,
+        escalated_stop: Option<NativeEventOrigin>,
     ) -> Option<(Lease, mpsc::Receiver<SdkEvent>)> {
         let session_id = &self.session_id;
         let original_prime = lease.prime();
@@ -2525,6 +2568,49 @@ impl<S: BroadcastSink> Drain<S> {
             None
         };
         respawn_lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
+        // The MCP launch commit must use the exact retained admission, not the dead
+        // producer's old row generation. Nothing has issued the new Load yet.
+        let reload = if let Some(owner) = crashed {
+            match prepare_crash_reload(
+                &respawn_lease,
+                lease,
+                owner,
+                escalated_stop,
+                self.sink.as_ref(),
+            )
+            .await
+            {
+                Ok((admission, retained)) => {
+                    config.stored_acp_session_id = Some(retained);
+                    config.fork_from = None;
+                    config.seed_history_replay = false;
+                    Some(admission)
+                }
+                Err(SupervisorError::RegistryBusy) => {
+                    self.settle_refused_respawn(lease, &respawn_lease, previous, retire_prime)
+                        .await;
+                    return None;
+                }
+                Err(error) => {
+                    if matches!(error, SupervisorError::StopSuperseded(_)) {
+                        lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped", false);
+                    }
+                    self.refuse_if_dismissed(&config).await;
+                    self.fail_launch(&respawn_lease, previous, &config, acp_error(error))
+                        .await;
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let release_reload = || async {
+            if let Some(admission) = reload.as_ref() {
+                admission
+                    .release_unissued_selection(respawn_lease.producer_id())
+                    .await;
+            }
+        };
         // Keep the environment and its durable MCP commit out of the cancellation future.
         let refreshed = await_resume_to_completion(
             reservation.cancellation(),
@@ -2538,7 +2624,11 @@ impl<S: BroadcastSink> Drain<S> {
         .ok();
         self.refuse_if_dismissed(&config).await;
         let cancelled = lock_recover(&self.lifecycle).cancel_requested(&respawn_lease);
-        let Some(refreshed) = refreshed.filter(|_| cancelled.is_none()) else {
+        let refreshed = refreshed.filter(|_| cancelled.is_none());
+        if !matches!(&refreshed, Some(Ok(_))) {
+            release_reload().await;
+        }
+        let Some(refreshed) = refreshed else {
             if lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease) {
                 self.finish_cancelled(&respawn_lease, previous).await;
             }
@@ -2579,7 +2669,11 @@ impl<S: BroadcastSink> Drain<S> {
             &mut readmission,
         )
         .await;
-        match setup.unwrap_or_else(|error| AdapterSetup::Failed(acp_error(error))) {
+        let setup = setup.unwrap_or_else(|error| AdapterSetup::Failed(acp_error(error)));
+        if !matches!(&setup, AdapterSetup::Ready) {
+            release_reload().await;
+        }
+        match setup {
             AdapterSetup::Ready => {}
             AdapterSetup::Failed(error) => {
                 self.refuse_if_dismissed(&config).await;
@@ -2594,32 +2688,6 @@ impl<S: BroadcastSink> Drain<S> {
                 return None;
             }
         }
-        let reload = if let Some(owner) = crashed {
-            match prepare_crash_reload(&respawn_lease, owner).await {
-                Ok((admission, retained)) => {
-                    config.stored_acp_session_id = Some(retained);
-                    config.fork_from = None;
-                    config.seed_history_replay = false;
-                    Some(admission)
-                }
-                Err(SupervisorError::RegistryBusy) => {
-                    self.settle_refused_respawn(lease, &respawn_lease, previous, retire_prime)
-                        .await;
-                    return None;
-                }
-                Err(error) => {
-                    if matches!(error, SupervisorError::StopSuperseded(_)) {
-                        lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped", false);
-                    }
-                    self.refuse_if_dismissed(&config).await;
-                    self.fail_launch(&respawn_lease, previous, &config, acp_error(error))
-                        .await;
-                    return None;
-                }
-            }
-        } else {
-            None
-        };
         // Keep the handshake result so Stop can retire the adapter-side session.
         respawn_lease.retirement().prepare_proxy_retry(&config);
         let mut launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
@@ -2678,11 +2746,7 @@ impl<S: BroadcastSink> Drain<S> {
             };
         }
         if launched.is_err() && respawn_lease.spawned_runner().is_none() {
-            if let Some(admission) = reload {
-                admission
-                    .release_unissued_selection(respawn_lease.producer_id())
-                    .await;
-            }
+            release_reload().await;
         }
         let mut client = match launched {
             Ok(client) => client,
@@ -3375,6 +3439,7 @@ async fn restart_decision(
     lifecycle: &std::sync::Mutex<LifecycleTable>,
     session_id: &str,
     lease: &Lease,
+    reaped_escalation: Option<RunnerIdentity>,
 ) -> RestartDecision {
     let mut guard = workers.lock().await;
     let Some(handle) = guard.get_mut(session_id) else {
@@ -3405,8 +3470,18 @@ async fn restart_decision(
             Err(_) => return RestartDecision::Fenced,
             Ok(None) => {}
         }
-        if !matches!(registry.record(), Ok(Some(_))) {
-            return RestartDecision::Fenced;
+        match registry.record() {
+            Ok(Some(_)) => {}
+            Ok(None)
+                if reaped_escalation.is_some()
+                    && identity == reaped_escalation
+                    && matches!(handle.kind, WorkerKind::Runner { .. })
+                    && lease.admission().is_some() =>
+            {
+                // Pending admission will still validate the terminal, saved choice, and
+                // registry under native exclusion before a replacement can launch.
+            }
+            _ => return RestartDecision::Fenced,
         }
     }
     let now = Instant::now();
@@ -3722,7 +3797,7 @@ mod tests {
                 .await;
             let mut drain = recovery_test_drain(&sup, id);
 
-            assert!(drain.respawn(&original, config, None).await.is_none());
+            assert!(drain.respawn(&original, config, None, None).await.is_none());
             assert!(attempted.load(std::sync::atomic::Ordering::Acquire));
             assert!(
                 control.signals().is_empty(),
@@ -3830,7 +3905,7 @@ mod tests {
         let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["queued"]);
         lease.set_carried_prompts(carried.clone());
         let (replacement, _inbound) = recovery_test_drain(&sup, id)
-            .respawn(&lease, config, None)
+            .respawn(&lease, config, None, None)
             .await
             .expect("respawn installs a replacement");
         let moved = replacement.carried_prompts().expect("carrier moved");
@@ -3871,7 +3946,7 @@ mod tests {
                 let lease = lease.clone();
                 tokio::spawn(async move {
                     recovery_test_drain(&sup, id)
-                        .respawn(&lease, config, None)
+                        .respawn(&lease, config, None, None)
                         .await
                         .is_none()
                 })
@@ -3937,7 +4012,7 @@ mod tests {
                 let lease = lease.clone();
                 tokio::spawn(async move {
                     recovery_test_drain(&sup, id)
-                        .respawn(&lease, config, None)
+                        .respawn(&lease, config, None, None)
                         .await
                         .is_none()
                 })
@@ -4843,18 +4918,18 @@ mod tests {
         for i in 0..MAX_RESPAWNS_IN_WINDOW {
             assert!(
                 matches!(
-                    restart_decision(&sup.workers, &sup.lifecycle, "s-1", &first_lease).await,
+                    restart_decision(&sup.workers, &sup.lifecycle, "s-1", &first_lease, None).await,
                     RestartDecision::Respawn(_)
                 ),
                 "decision #{i} should be Respawn",
             );
         }
         assert!(matches!(
-            restart_decision(&sup.workers, &sup.lifecycle, "s-1", &first_lease).await,
+            restart_decision(&sup.workers, &sup.lifecycle, "s-1", &first_lease, None).await,
             RestartDecision::BudgetBurned
         ));
         let decision =
-            restart_decision(&sup.workers, &sup.lifecycle, "s-stop", &stopped_lease).await;
+            restart_decision(&sup.workers, &sup.lifecycle, "s-stop", &stopped_lease, None).await;
         assert!(
             matches!(decision, RestartDecision::Fenced),
             "missing ownership is not a user-stop receipt: {decision:?}"
@@ -6425,7 +6500,7 @@ exit 0
             .test_install_runner(id, config.clone(), Some(attested_test_identity(4343, 0)))
             .await;
         let mut driver = recovery_test_drain(&sup, id);
-        let replacement = driver.respawn(&lease, config, None).await.is_some();
+        let replacement = driver.respawn(&lease, config, None, None).await.is_some();
         let notices = sink
             .frames
             .lock()

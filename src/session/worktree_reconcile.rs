@@ -365,6 +365,10 @@ mod tests {
 
         crate::git::test_support::run_git(
             main.path(),
+            &["worktree", "unlock", original.to_str().unwrap()],
+        );
+        crate::git::test_support::run_git(
+            main.path(),
             &[
                 "worktree",
                 "move",

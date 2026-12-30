@@ -3522,6 +3522,15 @@ mod tests {
                         {
                             tokio::task::yield_now().await;
                         }
+                        // The mirror holds this lock from the memory change through its disk write.
+                        drop(
+                            state
+                                .session_service
+                                .persist_lock(&id)
+                                .await
+                                .lock_owned()
+                                .await,
+                        );
                     })
                     .await
                     .expect("qualified dormant Native wakes for new queued input");
