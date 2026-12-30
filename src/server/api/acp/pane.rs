@@ -291,6 +291,16 @@ pub(crate) fn published(instance: &Instance, approvals: &PaneApprovals) -> Optio
     })
 }
 
+fn manager_chain<'a>(instances: &'a [Instance], id: &'a str) -> impl Iterator<Item = &'a str> {
+    std::iter::successors(Some(id), move |id| {
+        instances
+            .iter()
+            .find(|instance| instance.id == *id)
+            .and_then(|instance| instance.parent_session_id.as_deref())
+    })
+    .take(instances.len() + 1)
+}
+
 /// Why an answer never reached the broker.
 pub(crate) enum PaneDispatchError {
     /// The scoped caller lost its authority over the Session while the answer waited.
@@ -306,8 +316,8 @@ pub(crate) enum PaneDispatchError {
 /// mid-delivery. A worker approval must not wait behind a same-Session adapter install,
 /// which holds that lock for up to 180 s while the native request's deadline is 15 s.
 ///
-/// `scoped_caller` was admitted before any wait here, so its authority is checked again while
-/// its own lock and the target's are held.
+/// A scoped caller's manager paths stay locked through publication. If a changed path needs
+/// another lock, refuse rather than acquire it out of order.
 pub(crate) async fn answer(
     state: &Arc<AppState>,
     id: &str,
@@ -321,9 +331,29 @@ pub(crate) async fn answer(
     }
     let guards = match scoped_caller {
         Some(caller) => {
-            let held = lock_sessions_for_write(state, &[id, caller]).await;
+            let ids = {
+                let instances = state.instances.read().await;
+                let mut ids: Vec<String> = Vec::new();
+                for manager in
+                    manager_chain(&instances, caller).chain(manager_chain(&instances, id))
+                {
+                    if !ids.iter().any(|id| id == manager) {
+                        ids.push(manager.to_owned());
+                    }
+                }
+                ids
+            };
+            let refs: Vec<_> = ids.iter().map(String::as_str).collect();
+            let held = lock_sessions_for_write(state, &refs).await;
             let reach = reach_for(&state.instances, caller).await;
-            if !reach.administers(&state.instances.read().await, id) {
+            let allowed = {
+                let instances = state.instances.read().await;
+                manager_chain(&instances, caller)
+                    .chain(manager_chain(&instances, id))
+                    .all(|manager| ids.iter().any(|id| id == manager))
+                    && reach.administers(&instances, id)
+            };
+            if !allowed {
                 return Err(PaneDispatchError::OutOfScope);
             }
             (Some(held), None)

@@ -2383,6 +2383,130 @@ async fn pane_approval_rechecks_scoped_authority_after_the_lock() {
     assert!(!fixture.reply_path.exists(), "a refusal writes no reply");
 }
 
+/// Reclaiming an intermediate manager while its lock is held must fence a pane answer.
+#[tokio::test]
+#[serial_test::serial]
+async fn pane_approval_rechecks_intermediate_manager_after_the_lock() {
+    use std::{sync::Arc, time::Duration};
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = crate::server::api::PaneApprovalFixture::new();
+    fixture.start_pane();
+    let mut manager = structured_session("mcp-a");
+    manager.mcp_access = crate::session::config::McpAccess::Tree;
+    let mut pane = fixture.state.instances.read().await[0].clone();
+    pane.parent_session_id = Some("mcp-b".into());
+    let (state, secret) = mcp_session_secret_state(
+        vec![pane, child_row("mcp-b", "mcp-a"), manager],
+        Some(TOKEN),
+    );
+    let app = test_support::build_router_for_test(state.clone());
+    let lock = state.instance_lock("mcp-b").await;
+    let held = lock.clone().lock_owned().await;
+    let holders = Arc::strong_count(&lock);
+    let args = json!({"session_id": fixture.id, "nonce": fixture.nonce, "decision": "allow"});
+    let mut approval =
+        tokio::spawn(async move { scoped_call_as(&app, &secret, "mcp-a", "approve", args).await });
+
+    // Observe the actual lock wait, racing completion so caller+target-only locking fails.
+    let queued = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            biased;
+            result = &mut approval => Err(result),
+            _ = async {
+                while Arc::strong_count(&lock) == holders {
+                    tokio::task::yield_now().await;
+                }
+            } => Ok(()),
+        }
+    })
+    .await;
+    if matches!(queued, Ok(Ok(()))) {
+        state.instances.write().await[1].reclaim_ownership();
+    } else {
+        approval.abort();
+    }
+    // Release even when synchronization failed, before asserting or cleaning up the pane.
+    drop(held);
+    queued
+        .expect("the approval reaches the intermediate manager's lock")
+        .expect("the approval must not finish before acquiring the manager's lock");
+    let refused = tokio::time::timeout(Duration::from_secs(10), &mut approval).await;
+    if refused.is_err() {
+        approval.abort();
+    }
+    let refused = refused
+        .expect("the approval returns after reclaim")
+        .unwrap();
+    assert_eq!(error_code(&refused), Some("out_of_scope"), "{refused}");
+    assert!(!fixture.reply_path.exists(), "a refusal writes no reply");
+}
+
+/// Still being an ancestor is insufficient when a new manager was not locked.
+#[tokio::test]
+#[serial_test::serial]
+async fn pane_approval_refuses_manager_path_expansion_during_lock_acquisition() {
+    use std::{sync::Arc, time::Duration};
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = crate::server::api::PaneApprovalFixture::new();
+    fixture.start_pane();
+    let mut manager = structured_session("mcp-a");
+    manager.mcp_access = crate::session::config::McpAccess::Tree;
+    let mut pane = fixture.state.instances.read().await[0].clone();
+    pane.parent_session_id = Some("mcp-b".into());
+    let rows = vec![
+        pane,
+        child_row("mcp-b", "mcp-a"),
+        child_row("mcp-d", "mcp-a"),
+        manager,
+    ];
+    let (state, secret) = mcp_session_secret_state(rows, Some(TOKEN));
+    let app = test_support::build_router_for_test(state.clone());
+    let lock = state.instance_lock(&fixture.id).await;
+    let held = lock.clone().lock_owned().await;
+    let holders = Arc::strong_count(&lock);
+    let args = json!({"session_id": fixture.id, "nonce": fixture.nonce, "decision": "allow"});
+    let mut approval =
+        tokio::spawn(async move { scoped_call_as(&app, &secret, "mcp-a", "approve", args).await });
+
+    // The target lock is requested only after the initial manager path was captured.
+    let queued = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            biased;
+            result = &mut approval => Err(result),
+            _ = async {
+                while Arc::strong_count(&lock) == holders {
+                    tokio::task::yield_now().await;
+                }
+            } => Ok(()),
+        }
+    })
+    .await;
+    if matches!(queued, Ok(Ok(()))) {
+        state.instances.write().await[0].parent_session_id = Some("mcp-d".into());
+    } else {
+        approval.abort();
+    }
+    drop(held);
+    queued
+        .expect("the approval reaches the target's lock")
+        .expect("the approval must not finish before acquiring the target's lock");
+    let refused = tokio::time::timeout(Duration::from_secs(10), &mut approval).await;
+    if refused.is_err() {
+        approval.abort();
+    }
+    let refused = refused
+        .expect("the approval returns after the path changes")
+        .unwrap();
+    assert_eq!(error_code(&refused), Some("out_of_scope"), "{refused}");
+    assert!(!fixture.reply_path.exists(), "a refusal writes no reply");
+}
+
 /// A wait spanning a switch to Terminal view must use the pane's current approval source.
 #[tokio::test]
 #[serial_test::serial]
