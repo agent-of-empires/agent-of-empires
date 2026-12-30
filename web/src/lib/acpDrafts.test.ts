@@ -859,6 +859,19 @@ describe("drafts in full storage (#7961)", () => {
     clearSentDraft("s-1");
   });
 
+  it("gives way to the scheduled save that another tab stores while this one makes room", () => {
+    const attempt = (id: string) => ({ id, text: "go", dueAt: null, sessionId: "s-1" });
+    localStorage.setItem("acp:draft:s-1", "go");
+    saveState(1);
+    const { setItem } = Storage.prototype;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(function (this: Storage, key) {
+      setItem.call(this, key, JSON.stringify(attempt("theirs")));
+      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    });
+    expect(saveScheduleAttempt(attempt("ours"))).toBe(false);
+    expect(getScheduleAttempt("s-1")).toEqual(attempt("theirs"));
+  });
+
   it.each([
     ["save", 1, [img("ONE")]],
     ["clear with no state to evict", 0, []],

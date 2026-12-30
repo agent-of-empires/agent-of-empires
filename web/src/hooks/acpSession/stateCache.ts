@@ -66,9 +66,12 @@ function holdsOnlyCopy(sessionId: string, { savedAt, state }: PersistedEntry): b
   if (Date.now() - savedAt > STATE_TTL_MS) return false;
   try {
     const { queuedPrompts, rejectedPrompts = [], dismissedLabels = [] } = state;
+    const { sessionNotices = [], dismissedNoticeIds = [] } = state;
     return (
       // A replay reads only the latest events, which may no longer hold the rejection.
       rejectedPrompts.length > 0 ||
+      // The Daemon still reports these, so without the state they show again.
+      sessionNotices.some((n) => dismissedNoticeIds.includes(n.id)) ||
       queuedPrompts.some((q) => q.pending && !isDurable(sessionId, q)) ||
       // An older dashboard didn't renew these, so they can expire before the transcript.
       dismissedLabels.some((l) => (storedAt(labelledKey(sessionId, l)) ?? 0) < savedAt)
@@ -278,10 +281,9 @@ function pendingRowsOf(state: AcpState): QueuedPrompt[] {
 }
 
 // Per session, the ids this tab saw pending at its last sync (so it removes only rows it removed itself) and
-// the text it has durably written for each (so a failed write is retried and an edit is rewritten), null once an edit
-// was refused.
+// the text it has durably written for each (so a failed write is retried and an edit is rewritten).
 const knownPendingIds = new Map<string, ReadonlySet<string>>();
-const writtenPendingText = new Map<string, Map<string, string | null>>();
+const writtenPendingText = new Map<string, Map<string, string>>();
 
 function writePendingRow(sessionId: string, row: QueuedPrompt): boolean {
   const key = pendingPrefix(sessionId) + row.id;
@@ -289,7 +291,7 @@ function writePendingRow(sessionId: string, row: QueuedPrompt): boolean {
   // Also in place of this Session's own transcript: with an entry, no tab that evicts one can take the row along.
   const ok = storeWithEviction(key, body);
   if (ok) {
-    const written = writtenPendingText.get(sessionId) ?? new Map<string, string | null>();
+    const written = writtenPendingText.get(sessionId) ?? new Map<string, string>();
     written.set(row.id, row.text);
     writtenPendingText.set(sessionId, written);
   }
@@ -332,16 +334,10 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
       const stored = written?.get(row.id);
       if (stored === row.text) continue;
       // An edit must not recreate a row another tab already confirmed or removed.
-      const key = pendingPrefix(sessionId) + row.id;
-      if (stored === null ? isDurable(sessionId, row) : stored !== undefined && !hasStored(key)) continue;
+      if (stored !== undefined && !hasStored(pendingPrefix(sessionId) + row.id)) continue;
       // A row sent and then queued again under its id is unfinished again.
       if (stored === undefined) window.localStorage.removeItem(donePrefix(sessionId) + row.id);
-      if (writePendingRow(sessionId, row) || stored === undefined || stored === null) continue;
-      // Rather no copy of an edited row than its old text, which a reload would send. The next sync tries again.
-      // Another tab's newer text stays, and only a further edit here replaces it.
-      const outdated = parseEntry<PendingEntry>(window.localStorage.getItem(key))?.row?.text === stored;
-      if (outdated) window.localStorage.removeItem(key);
-      written?.set(row.id, outdated ? null : row.text);
+      writePendingRow(sessionId, row);
     }
   } catch {
     // Storage unavailable.
@@ -369,7 +365,7 @@ function adoptPendingRows(sessionId: string, state: AcpState): AcpState {
   const rows = pendingRowsOf(live);
   knownPendingIds.set(sessionId, new Set(rows.map((q) => q.id)));
   const stored = new Set(readPendingRows(sessionId).map((q) => q.id));
-  const written = new Map<string, string | null>();
+  const written = new Map<string, string>();
   writtenPendingText.set(sessionId, written);
   for (const row of rows) {
     if (stored.has(row.id)) written.set(row.id, row.text);

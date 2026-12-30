@@ -252,12 +252,17 @@ export function useScheduleAttempt(sessionId: string): ScheduleAttempt | undefin
 export function saveScheduleAttempt(attempt: ScheduleAttempt): boolean {
   const { sessionId, text } = attempt;
   if (getDraft(sessionId) !== text && !setDraft(sessionId, text)) return false;
-  if (!storeWithEviction(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`, JSON.stringify(attempt))) {
-    notifyDraftPersistFailure(sessionId);
-    return false;
-  }
-  notify(sessionId);
-  return true;
+  const key = `${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`;
+  do {
+    // Another tab can save its attempt while this one makes room. Two ids would schedule the text twice.
+    if ((getScheduleAttempt(sessionId)?.id ?? attempt.id) !== attempt.id) return false;
+    if (safeSetItem(key, JSON.stringify(attempt))) {
+      notify(sessionId);
+      return true;
+    }
+  } while (evictOldestPersistedAcpState(key));
+  notifyDraftPersistFailure(sessionId);
+  return false;
 }
 
 export function clearScheduleAttempt(attempt: ScheduleAttempt): boolean {

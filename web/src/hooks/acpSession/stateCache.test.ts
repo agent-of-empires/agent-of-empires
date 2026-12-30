@@ -373,42 +373,18 @@ describe("pending queued rows", () => {
     expect(loadedIds("pr-full")).toEqual(["a"]);
   });
 
-  it("keeps no outdated text of a row when storage refuses its edit, and stores the edit once it fits", async () => {
-    const edited = row("a", { text: "do not deploy", pendingEdit: true });
-    const refuse = (id: string) => {
-      cacheSet(id, withRows(row("a", { text: "deploy" })));
-      leaveRoom(0);
-      cacheSet(id, withRows(edited));
-      cacheSet(id, { ...withRows(edited), lastSeq: 2 });
-      vi.restoreAllMocks();
-      expect(pendingKeys(id)).toEqual([]);
-    };
-    refuse("pr-old");
-    cacheSet("pr-old", withRows(edited));
-    expect(loadedPending("pr-old")).toEqual([{ id: "a", text: "do not deploy" }]);
-
-    // Unless another tab dropped the row meanwhile.
-    refuse("pr-gone");
-    localStorage.setItem(`${PENDING_DONE_KEY_PREFIX}pr-gone:a`, JSON.stringify({ savedAt: Date.now() }));
-    cacheSet("pr-gone", withRows(edited));
-    expect(pendingKeys("pr-gone")).toEqual([]);
-    expect(isQueuedReplayBlocked("pr-gone", "a")).toBe(true);
-  });
-
-  it("keeps another tab's newer edit when storage refuses this tab's", async () => {
+  it("leaves the stored row as it is when storage refuses an edit, also one another tab saves meanwhile", async () => {
     cacheSet("pr-tabs", withRows(row("a", { text: "deploy" })));
     vi.resetModules();
     const otherTab = await import("./stateCache");
     const loaded = otherTab.loadPersistedState("pr-tabs")!;
-    otherTab.cacheSet("pr-tabs", { ...loaded, queuedPrompts: [row("a", { text: "wait" })] });
+    const edited = withRows(row("a", { text: "deploy to staging" }));
     leaveRoom(0);
-    const refused = withRows(row("a", { text: "deploy to staging" }));
-    cacheSet("pr-tabs", refused);
-    vi.restoreAllMocks();
-    cacheSet("pr-tabs", { ...refused, lastSeq: 2 });
+    cacheSet("pr-tabs", edited);
+    expect(loadedPending("pr-tabs")).toEqual([{ id: "a", text: "deploy" }]);
+    otherTab.cacheSet("pr-tabs", { ...loaded, queuedPrompts: [row("a", { text: "wait" })] });
+    cacheSet("pr-tabs", { ...edited, lastSeq: 2 });
     expect(loadedPending("pr-tabs")).toEqual([{ id: "a", text: "wait" }]);
-    cacheSet("pr-tabs", withRows(row("a", { text: "stop" })));
-    expect(loadedPending("pr-tabs")).toEqual([{ id: "a", text: "stop" }]);
   });
 
   it("keeps a waiting row in its transcript once the row's own entry is too old to load", async () => {
@@ -492,6 +468,10 @@ describe("pending queued rows", () => {
     localStorage.setItem(UNSENT_KEY_PREFIX + "pr-label:d", JSON.stringify({ savedAt: T - 1, dismissed: true }));
     writeEntry("pr-label", { ...withRows(), dismissedLabels: ["d"] }, T);
     writeEntry("pr-rejected", rejected);
+    // Dismissed here, and still reported by the Daemon.
+    const notice = { id: "n", severity: "warning", title: "", at: "" } as const;
+    writeEntry("pr-notice", { ...withRows(), sessionNotices: [notice], dismissedNoticeIds: ["n"] });
+    writeEntry("pr-notice-gone", { ...withRows(), dismissedNoticeIds: ["n"] });
     // Too old to load again, so it holds nothing.
     writeEntry("pr-expired", rejected, Date.now() - 8 * DAY_MS);
     writeEntry("pr-malformed", { queuedPrompts: [null] });
@@ -499,7 +479,7 @@ describe("pending queued rows", () => {
     flushPersist("pr-stored");
     while (evictOldestPersistedAcpState(""));
     const left = Object.keys(localStorage).filter((k) => k.startsWith(STORAGE_KEY_PREFIX));
-    expect(left.sort()).toEqual(["pr-label", "pr-rejected", "pr-row"].map(key));
+    expect(left.sort()).toEqual(["pr-label", "pr-notice", "pr-rejected", "pr-row"].map(key));
     expect(loadPersistedState("pr-stored")).toMatchObject({ queuedPrompts: [{ id: "b" }], dismissedLabels: ["d"] });
   });
 
