@@ -8,11 +8,16 @@ export type ParsedServer =
   | { ok: true; server: Server; /** May carry a token; load it once and never store it. */ firstUrl: string }
   | { ok: false; error: string };
 
-export function parseServer(address: string, name: string, existing: readonly Server[]): ParsedServer {
+/** An address as people type it. */
+export function withScheme(address: string): string {
   const text = address.trim();
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`;
+}
+
+export function parseServer(address: string, name: string, existing: readonly Server[]): ParsedServer {
   let url: URL;
   try {
-    url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
+    url = new URL(withScheme(address));
   } catch {
     return { ok: false, error: "That is not a web address." };
   }
@@ -32,7 +37,7 @@ export function parseServer(address: string, name: string, existing: readonly Se
   return { ok: true, server: { origin: url.origin, name: label }, firstUrl: url.href };
 }
 
-function isOrigin(text: string): boolean {
+export function isOrigin(text: string): boolean {
   try {
     return new URL(text).origin === text;
   } catch {

@@ -2,6 +2,7 @@
   "expo": {
     "name": "aoe",
     "slug": "aoe-mobile",
+    "scheme": "aoe",
     "version": "0.1",
     "platforms": ["ios"],
     "orientation": "default",

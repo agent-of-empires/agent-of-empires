@@ -7,8 +7,10 @@ import {
   AppState,
   Keyboard,
   KeyboardAvoidingView,
+  Linking,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   View,
@@ -21,6 +23,8 @@ import { ScanScreen, type Found } from "./src/ScanScreen";
 import { askToLoad, Failed, ServerPage, type ServerPageHandle } from "./src/ServerPage";
 import { AddServer, Initial, ServerSheet, type Panel } from "./src/ServerSheet";
 import { Sized, SizeProvider } from "./src/Sized";
+import { ListScreen } from "./src/ListScreen";
+import { listLink, readList, type SentList } from "./src/listLink.ts";
 import { keyboardState, type KeyboardState } from "./src/keyboard.ts";
 import { clearServer, coverPages, forgetMicrophone, onMac, setWindowTitle } from "./src/mac.ts";
 import { lookAt } from "./src/lookAt.ts";
@@ -29,6 +33,7 @@ import { Opening } from "./src/OpeningCover";
 import { COVER_LIMIT_MS, openingView, readStoredOrigins, wasOpened, type Shell } from "./src/opening.ts";
 import { push } from "./src/push.ts";
 import { forgetPush, tapTarget, type Tapped } from "./src/pushCalls.ts";
+import { readTyped } from "./src/scan.ts";
 import { parseServer, serverList, type Server } from "./src/servers.ts";
 import type { ServerState } from "./src/sessions.ts";
 import {
@@ -86,6 +91,9 @@ function useKeyboard(): KeyboardState {
   return keyboardState(keyboard, screen);
 }
 
+/** What covers the pages while servers are added. */
+type Adding = { by: "camera" } | { by: "link"; found: Found } | { by: "list"; list: Extract<SentList, { ok: true }> };
+
 function Home() {
   const keyboard = useKeyboard();
   const [servers, setServers] = useState<Server[] | null>(null);
@@ -100,7 +108,8 @@ function Home() {
   const [last, setLast] = useState<string | null>(null);
   const [panel, setPanel] = useState<Panel | null>(null);
   useEffect(() => coverPages(panel !== null), [panel]);
-  const [scanning, setScanning] = useState(false);
+  const [adding, setAdding] = useState<Adding | null>(null);
+  const scanning = adding !== null;
   const [sharing, setSharing] = useState<Sharing>(EACH_ITS_OWN);
   const [theming, setTheming] = useState<Theming>(EACH_ITS_THEME);
   // Part of a page's key: the dashboard reads a code only while it loads.
@@ -299,7 +308,28 @@ function Home() {
     ]);
   };
 
-  const add = async (address: string, name: string, left: AbortSignal): Promise<string | null> => {
+  const startAdding = (next: Adding) => {
+    setPanel(null);
+    setAdding(next);
+  };
+
+  const add = async (address: string, code: string, name: string, left: AbortSignal): Promise<string | null> => {
+    const sent = readList(address, list.now());
+    if (sent && !sent.ok) return sent.error;
+    if (sent) {
+      startAdding({ by: "list", list: sent });
+      return null;
+    }
+    const typed = readTyped(address, code, list.now());
+    if (typed && !typed.ok) return typed.error;
+    if (typed) {
+      const { server, known } = typed;
+      const found = { ...typed, server: known ? server : { ...server, name: name.trim() || server.name } };
+      if (code.trim()) return acceptScan(found, left);
+      // It may have come from somebody else, so its address is shown first.
+      startAdding({ by: "link", found });
+      return null;
+    }
     const parsed = parseServer(address, name, list.now());
     if (!parsed.ok) return parsed.error;
     await clearing.current.get(new URL(parsed.server.origin).hostname);
@@ -319,7 +349,7 @@ function Home() {
       const problem = await lookAt(server.origin, left);
       if (left.aborted || problem) return problem;
     }
-    setScanning(false);
+    setAdding(null);
     show(server.origin);
     if (states[server.origin]?.kind === "ready") return null;
     const signIn = () => {
@@ -331,6 +361,46 @@ function Home() {
     void loadAgain(pages.current[server.origin], ask, signIn);
     return null;
   };
+
+  const addList = async (sent: Server[], left: AbortSignal): Promise<null> => {
+    const problems = await Promise.all(
+      sent.map(async ({ origin }) => {
+        await clearing.current.get(new URL(origin).hostname);
+        return lookAt(origin, left);
+      }),
+    );
+    if (left.aborted) return null;
+    const added = sent.filter((_, i) => problems[i] === null);
+    list.change((all) => [...all, ...added.filter((s) => all.every((other) => other.origin !== s.origin))]);
+    const refused = sent.flatMap(({ origin }, i) =>
+      problems[i] ? [{ address: new URL(origin).host, why: problems[i] }] : [],
+    );
+    if (refused.length > 0) setAdding({ by: "list", list: { ok: true, add: [], known: added, refused } });
+    else listDone();
+    return null;
+  };
+  const listDone = () => {
+    setAdding(null);
+    if (list.now().length > 0) setPanel("list");
+  };
+
+  // A list that was sent to this device opens the app by its link.
+  const [sentLink, setSentLink] = useState<string | null>(null);
+  useEffect(() => {
+    void Linking.getInitialURL().then(
+      (url) => setSentLink(url ?? null),
+      () => {},
+    );
+    const heard = Linking.addEventListener("url", ({ url }) => setSentLink(url));
+    return () => heard.remove();
+  }, []);
+  useEffect(() => {
+    if (!sentLink || !servers) return;
+    setSentLink(null);
+    const sent = readList(sentLink, servers);
+    if (sent?.ok) startAdding({ by: "list", list: sent });
+    else if (sent) Alert.alert("Can't read the list", sent.error);
+  }, [sentLink, servers]);
 
   const go = async (origin: string, link: string) => {
     const page = pages.current[origin];
@@ -351,7 +421,7 @@ function Home() {
     const target = tapTarget(tapped, servers);
     if (target && (last !== target.origin || scanning)) {
       // The page asks about a file edit itself, which only the one in front may.
-      setScanning(false);
+      setAdding(null);
       return show(target.origin);
     }
     setTapped(null);
@@ -360,10 +430,7 @@ function Home() {
     if (target.link) void go(target.origin, target.link);
   }, [tapped, servers, last, scanning]);
 
-  const scan = () => {
-    setPanel(null);
-    setScanning(true);
-  };
+  const scan = () => startAdding({ by: "camera" });
 
   const openServers = () => {
     Keyboard.dismiss();
@@ -518,17 +585,22 @@ function Home() {
           </KeyboardAvoidingView>
         )}
         {/* Over the pages, not in place of them: a page that unmounts loads again. */}
-        {scanning && (
+        {adding && (
           <View style={[StyleSheet.absoluteFill, styles.cover]}>
-            <ScanScreen
-              servers={servers}
-              signedIn={(origin) => states[origin]?.kind === "ready"}
-              onAccept={acceptScan}
-              onCancel={() => {
-                setScanning(false);
-                if (current) setPanel("add");
-              }}
-            />
+            {adding.by === "list" ? (
+              <ListScreen key={listLink(adding.list.add)} list={adding.list} onAdd={addList} onDone={listDone} />
+            ) : (
+              <ScanScreen
+                pasted={adding.by === "link" ? adding.found : null}
+                servers={servers}
+                signedIn={(origin) => states[origin]?.kind === "ready"}
+                onAccept={acceptScan}
+                onCancel={() => {
+                  setAdding(null);
+                  if (current) setPanel("add");
+                }}
+              />
+            )}
           </View>
         )}
       </View>
@@ -546,6 +618,11 @@ function Home() {
           void push?.phone.rename(origin, name).catch(() => {});
         }}
         onRemove={remove}
+        onSend={() =>
+          void Share.share({ url: listLink(servers) }).catch(() =>
+            Alert.alert("Not sent", "The list could not be shared. Your servers are unchanged."),
+          )
+        }
         sharing={sharing}
         onSharing={saveSharing}
         onLookAtSpeech={lookAtSpeech}

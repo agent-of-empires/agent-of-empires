@@ -17,7 +17,8 @@ import { keyboardState, type KeyboardState } from "./keyboard.ts";
 import { leadsTo, linkTarget, windowTarget } from "./links.ts";
 import { openingView } from "./opening.ts";
 import { parseServer, readStoredServers, serverList, type Server } from "./servers.ts";
-import { readScan } from "./scan.ts";
+import { listLink, readList } from "./listLink.ts";
+import { readScan, readTyped } from "./scan.ts";
 import { countWaiting } from "./sessions.ts";
 import { PAGE_COLORS, readStoredLooks, type Look } from "./theme.ts";
 import { loadAgain, Questions } from "./unsaved.ts";
@@ -104,6 +105,54 @@ test("only the links aoe makes are read from a QR code", () => {
   ]) {
     assert.equal(readScan(text, [HOME]).ok, false, text);
   }
+});
+
+test("an address with a code signs in like a scan, also a pasted link, and an address alone does not", () => {
+  const signsIn = "https://work.example.ts.net/login#code=";
+  for (const [address, code] of [
+    ["work.example.ts.net", " bcdf-ghjk "],
+    ["https://work.example.ts.net/", "BCDF GHJK"],
+    ["work.example.ts.net/login#code=BCDF-GHJK", ""],
+  ] as const) {
+    const read = readTyped(address, code, [HOME]);
+    assert.ok(read?.ok && read.oneTime && !read.known, address);
+    assert.equal(read.firstUrl.replace(/-/g, "").toUpperCase(), `${signsIn}BCDFGHJK`.replace(/-/g, "").toUpperCase());
+  }
+  const again = readTyped(HOME.origin, "BCDF-GHJK", [HOME]);
+  assert.ok(again?.ok && again.known, "a server of the list can be signed in again");
+  assert.equal(readTyped("work.example.ts.net", "", [HOME]), null);
+  for (const [address, code] of [
+    ["work.example.ts.net", "BCDF"],
+    ["", "BCDF-GHJK"],
+    ["http://192.0.2.7:8080", "BCDF-GHJK"],
+    ["https://example.com/other#code=BCDF-GHJK", ""],
+  ] as const) {
+    assert.equal(readTyped(address, code, [HOME])?.ok, false, `${address} ${code}`);
+  }
+});
+
+test("a sent list holds no sign-in, adds nothing twice, and says what it can't add", () => {
+  const work = { origin: "https://work.example.ts.net", name: "work & play" };
+  const local = { origin: "http://localhost:8080", name: "here" };
+  assert.deepEqual(readList(` ${listLink([HOME, work, local, work])}\n`, [HOME]), {
+    ok: true,
+    add: [work],
+    known: [HOME],
+    refused: [],
+  });
+  const other = readList(listLink([{ origin: `${HOME.origin}:8443`, name: "second" }]), [HOME]);
+  assert.ok(other?.ok && other.add.length === 0 && other.refused.length === 1);
+  const forged = (...entries: unknown[]) => `aoe://servers#${encodeURIComponent(JSON.stringify(entries))}`;
+  for (const text of [
+    "aoe://servers#%",
+    forged(),
+    forged(["https://work.example.ts.net/?token=abc", "work"]),
+    forged(["https://work.example.ts.net@evil.example", "work"]),
+    forged(["http://192.0.2.7", "work"]),
+  ]) {
+    assert.equal(readList(text, [HOME])?.ok, false, text);
+  }
+  assert.equal(readList("https://work.example.ts.net", [HOME]), null);
 });
 
 test("another site never opens in the page that holds the sign-in, and a server of the list opens in the app", () => {

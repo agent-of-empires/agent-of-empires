@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { KeyboardAvoidingView, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
+import { onMac } from "./mac.ts";
 import type { Server } from "./servers.ts";
 import { describe, type ServerState } from "./sessions.ts";
 import { Sized } from "./Sized";
@@ -23,7 +24,7 @@ const TITLE: Record<Panel, string> = {
 };
 
 /** What was typed. */
-type AddTyped = (address: string, name: string, left: AbortSignal) => Promise<string | null>;
+type AddTyped = (address: string, code: string, name: string, left: AbortSignal) => Promise<string | null>;
 
 /** The panels that fill the screen, and where their back button leads. */
 const BACK: Partial<Record<Panel, Panel>> = { settings: "list", speech: "settings", theme: "settings" };
@@ -40,6 +41,8 @@ export function ServerSheet(props: {
   onScan: () => void;
   onRename: (origin: string, name: string) => void;
   onRemove: (server: Server) => void;
+  /** Offers the list to another device. */
+  onSend: () => void;
   sharing: Sharing;
   onSharing: (sharing: Sharing) => void;
   onLookAtSpeech: (origin: string) => Promise<OwnSpeech | Problem>;
@@ -187,7 +190,14 @@ export function ServerSheet(props: {
                       onRemove={() => props.onRemove(server)}
                     />
                   ))}
-                  <Text style={styles.detail}>Names are for this phone only.</Text>
+                  <Text style={styles.detail}>A new name stays on this device.</Text>
+                  <View style={styles.line} />
+                  <Pressable accessibilityRole="button" style={styles.row} onPress={props.onSend}>
+                    <Text style={styles.icon}>↗</Text>
+                    <Label name="Send this list to another device">
+                      <Text style={styles.detail}>Names and addresses only. You sign in there again.</Text>
+                    </Label>
+                  </Pressable>
                 </>
               )}
             </ScrollView>
@@ -296,16 +306,52 @@ function ManagedServer(props: { server: Server; onRename: (name: string) => void
 export function AddServer(props: { onAdd: AddTyped; onScan: () => void }) {
   const styles = useStyles(makeStyles);
   const [address, setAddress] = useState("");
+  const [code, setCode] = useState("");
   const [name, setName] = useState("");
   const { adding, problem, run } = useAdding();
-  const submit = () => void run((left) => props.onAdd(address, name, left));
+  const submit = () => void run((left) => props.onAdd(address, code, name, left));
+  // A Mac has a keyboard, and holding a phone up to its camera is the harder way.
+  const scan = (
+    <Pressable accessibilityRole="button" style={[styles.button, onMac && styles.second]} onPress={props.onScan}>
+      <Text style={onMac ? styles.name : styles.buttonText}>Scan a code</Text>
+    </Pressable>
+  );
   return (
     <View style={styles.form}>
-      <Pressable accessibilityRole="button" style={styles.button} onPress={props.onScan}>
-        <Text style={styles.buttonText}>Scan a code</Text>
-      </Pressable>
-      <Text style={styles.detail}>The code is under Add a device in the dashboard of that computer.</Text>
-      <Text style={styles.label}>Or type it</Text>
+      {onMac ? (
+        <Text style={styles.detail}>
+          On a device that is signed in, choose Add a device in the dashboard's menu. It shows an address and a code.
+        </Text>
+      ) : (
+        <>
+          {scan}
+          <Text style={styles.detail}>The code is under Add a device in the dashboard of that computer.</Text>
+          <Text style={styles.label}>Or type it</Text>
+        </>
+      )}
+      <TextInput
+        style={styles.input}
+        value={address}
+        onChangeText={setAddress}
+        onSubmitEditing={submit}
+        placeholder="Address or link"
+        placeholderTextColor={styles.detail.color}
+        aria-label="Address"
+        autoCapitalize="none"
+        autoCorrect={false}
+        inputMode="url"
+      />
+      <TextInput
+        style={styles.input}
+        value={code}
+        onChangeText={setCode}
+        onSubmitEditing={submit}
+        placeholder="Code, such as BCDF-GHJK (optional)"
+        placeholderTextColor={styles.detail.color}
+        aria-label="Code"
+        autoCapitalize="characters"
+        autoCorrect={false}
+      />
       <TextInput
         style={styles.input}
         value={name}
@@ -315,26 +361,15 @@ export function AddServer(props: { onAdd: AddTyped; onScan: () => void }) {
         placeholderTextColor={styles.detail.color}
         aria-label="Name"
       />
-      <TextInput
-        style={styles.input}
-        value={address}
-        onChangeText={setAddress}
-        onSubmitEditing={submit}
-        placeholder="https://work.example.com"
-        placeholderTextColor={styles.detail.color}
-        aria-label="Address"
-        autoCapitalize="none"
-        autoCorrect={false}
-        inputMode="url"
-      />
       {problem && (
         <Text accessibilityRole="alert" style={styles.attention}>
           {problem}
         </Text>
       )}
-      <Pressable accessibilityRole="button" style={[styles.button, styles.second]} onPress={submit}>
-        <Text style={styles.name}>{adding ? "Looking for aoe…" : "Add server"}</Text>
+      <Pressable accessibilityRole="button" style={[styles.button, !onMac && styles.second]} onPress={submit}>
+        <Text style={onMac ? styles.buttonText : styles.name}>{adding ? "Looking for aoe…" : "Add server"}</Text>
       </Pressable>
+      {onMac && scan}
     </View>
   );
 }
