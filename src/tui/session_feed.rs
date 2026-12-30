@@ -251,6 +251,8 @@ pub(crate) enum CommandFailure {
     /// A refused creation whose `on_create` hook failed, with the daemon's text. Retrying, or
     /// creating without setup, can succeed where an ordinary refusal can't.
     CreateHookFailed(String),
+    /// A creation refused because the Daemon's plugins changed since its form showed them.
+    PluginsChanged(String),
     Unknown(String),
 }
 
@@ -267,7 +269,15 @@ impl CommandFailure {
             } => Some(body.clone()),
             _ => None,
         };
+        let plugins_changed = matches!(
+            &error,
+            crate::daemon::DaemonClientError::Status {
+                code: Some(crate::daemon::ApiErrorCode::PluginsChanged),
+                ..
+            }
+        );
         match (Self::classify(error, false), hook_text) {
+            (Self::Rejected(message), _) if plugins_changed => Self::PluginsChanged(message),
             // A local owner gets the daemon's own text; otherwise the summary is all there is.
             (Self::Rejected(message), Some(body)) => {
                 Self::CreateHookFailed(if body.is_empty() { message } else { body })
@@ -320,9 +330,10 @@ impl CommandFailure {
 
     fn message(self) -> String {
         match self {
-            Self::Rejected(message) | Self::CreateHookFailed(message) | Self::Unknown(message) => {
-                message
-            }
+            Self::Rejected(message)
+            | Self::CreateHookFailed(message)
+            | Self::PluginsChanged(message)
+            | Self::Unknown(message) => message,
         }
     }
 }
@@ -1037,6 +1048,7 @@ async fn run_queued_command(
                             match &mut failure {
                                 CommandFailure::Rejected(message)
                                 | CommandFailure::CreateHookFailed(message)
+                                | CommandFailure::PluginsChanged(message)
                                 | CommandFailure::Unknown(message) => {
                                     message.insert_str(
                                         0,
@@ -1635,7 +1647,9 @@ impl SessionFeed {
                     return self.poll_write(slot);
                 }
                 Ok(Err(
-                    CommandFailure::Rejected(message) | CommandFailure::CreateHookFailed(message),
+                    CommandFailure::Rejected(message)
+                    | CommandFailure::CreateHookFailed(message)
+                    | CommandFailure::PluginsChanged(message),
                 )) => ViewWriteFailure::Refused(message),
                 Ok(Err(CommandFailure::Unknown(message))) => ViewWriteFailure::Unconfirmed(message),
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
@@ -2886,6 +2900,22 @@ impl SessionFeed {
             fail(CommandFailure::Rejected("denied".into()))
                 .idempotency_key
                 .expect("creation idempotency identity")
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn creation_capture_for_test(
+        &mut self,
+    ) -> impl FnMut() -> Option<(CreateSessionBody, HeldReply)> {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<SessionCommand>(COMMAND_CAPACITY);
+        self.commands = Some(sender);
+        set_grant(&self.grant, true);
+        move || {
+            let command = receiver.try_recv().ok()?;
+            let CommandRequest::Create(body) = command.request else {
+                panic!("expected creation");
+            };
+            Some((*body, HeldReply(command.result)))
         }
     }
 

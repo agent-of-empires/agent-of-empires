@@ -4188,7 +4188,11 @@ impl HomeView {
         );
         // The reverse direction stays available regardless, so a session can always get out.
         (config.acp.structured_view.is_offered()
-            && crate::session::builder::structured::tool_acp_capable(&inst.tool, &config))
+            && crate::session::builder::structured::tool_acp_capable(
+                &inst.tool,
+                &config,
+                &crate::acp::AgentRegistry::with_snapshot(&inst.launch_plugins()),
+            ))
         .then_some(false)
     }
 
@@ -4448,6 +4452,26 @@ impl HomeView {
             }
         };
 
+        // The ACP agent the Daemon will run for this fork, which the form compares.
+        let fork_agent_name = match &seed {
+            crate::session::ForkSeed::Structured {
+                parent_acp_session_id,
+                ..
+            } => {
+                let rows: Vec<_> = self.instances().cloned().collect();
+                crate::server::api::sessions::structured_fork_agent_name(
+                    &rows,
+                    parent_acp_session_id,
+                    &parent_profile,
+                    &tool,
+                    None,
+                )
+                .ok()
+                .flatten()
+            }
+            _ => None,
+        };
+
         let existing_groups: Vec<String> = self.all_group_paths();
         // A structured fork opens in its parent's profile, which the dialog then
         // keeps: a custom agent's command and store are the profile's.
@@ -4473,8 +4497,9 @@ impl HomeView {
         dialog.set_title(format!("{} (fork)", title));
         // The seed forks the parent's agent, so the dialog opens on that agent rather
         // than the configured default; otherwise a Codex parent would land on claude.
-        dialog.set_tool(&tool);
+        dialog.set_source_tool(&tool);
         dialog.set_fork_from(seed);
+        dialog.set_fork_agent_name(fork_agent_name);
         if keeps_sandbox {
             dialog.keep_fork_sandboxed();
         }
@@ -8752,6 +8777,7 @@ impl HomeView {
             is_update: offer.is_update,
             installed: true,
             data,
+            stale: false,
         });
     }
 
@@ -8772,6 +8798,7 @@ impl HomeView {
             is_update: false,
             installed: false,
             data,
+            stale: false,
         });
     }
 

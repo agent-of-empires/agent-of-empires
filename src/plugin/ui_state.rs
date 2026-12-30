@@ -312,6 +312,9 @@ pub struct UiSnapshot {
     /// Set by the daemon response.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<PageSummary>,
+    /// Set by the daemon response.
+    #[serde(default, skip_serializing)]
+    pub plugin_revision: String,
 }
 
 /// What the TUI reads of a dashboard page.
@@ -672,6 +675,7 @@ impl UiStore {
                 .insert(scope.clone(), *rev);
         }
         UiSnapshot {
+            plugin_revision: String::new(),
             entries,
             notifications: inner.notifications.iter().cloned().collect(),
             revisions,
@@ -911,8 +915,7 @@ mod tests {
             )],
             notifications: vec![],
             revisions: BTreeMap::new(),
-            terminal_pages: Vec::new(),
-            pages: Vec::new(),
+            ..Default::default()
         };
         assert_eq!(
             snap.links_for("acme.gh", UiSlot::DetailBadge, "pr", "s1"),
@@ -927,8 +930,7 @@ mod tests {
             entries: vec![entry("s1", json!({"href": "https://example.com/pr/9"}))],
             notifications: vec![],
             revisions: BTreeMap::new(),
-            terminal_pages: Vec::new(),
-            pages: Vec::new(),
+            ..Default::default()
         };
         assert_eq!(
             snap.links_for("acme.gh", UiSlot::DetailBadge, "pr", "s1"),
@@ -945,8 +947,7 @@ mod tests {
             entries: vec![entry("s1", json!({"href": "file:///etc/passwd"}))],
             notifications: vec![],
             revisions: BTreeMap::new(),
-            terminal_pages: Vec::new(),
-            pages: Vec::new(),
+            ..Default::default()
         };
         assert!(snap
             .links_for("acme.gh", UiSlot::DetailBadge, "pr", "s1")

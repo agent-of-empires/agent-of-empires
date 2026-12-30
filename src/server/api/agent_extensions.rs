@@ -79,6 +79,7 @@ pub async fn agent_extension_offer(
             &query.tool,
             query.inherited_tool.as_deref(),
             &config,
+            &crate::plugin::registry(),
         ) else {
             return Ok(None);
         };

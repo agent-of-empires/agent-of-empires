@@ -1171,7 +1171,16 @@ fn test_scratch_round_trip_does_not_count_an_unreadable_registry_as_resolved() {
         "a project whose defaults were replaced by scratch must not submit them"
     );
 
-    fs::write(&registry, valid).expect("repair registry");
+    fs::write(&registry, &valid).expect("repair registry");
+    // A project picked with Enter is recorded like a clicked one.
+    let mut picker = single_tool_dialog();
+    picker.docker_available = true;
+    picker
+        .recent_picker
+        .activate(vec![repo.path().display().to_string()]);
+    picker.handle_key(key(KeyCode::Enter));
+    assert!(picker.sandbox_enabled && picker.wanted[0]);
+
     // Structured is preselected by default, and its adapter check is not under test.
     dialog.structured_enabled = false;
     let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
@@ -1179,6 +1188,19 @@ fn test_scratch_round_trip_does_not_count_an_unreadable_registry_as_resolved() {
         data.sandbox,
         "the repaired registry's override applies on retry"
     );
+
+    // A retry that drops the sandbox asks, and No leaves it still asking.
+    dialog.overrides_unresolved = true;
+    dialog.overrides_resolved_for = None;
+    dialog.wanted = [true, false, false, false];
+    // Off the path row, whose own reseed counts as picking the project.
+    dialog.focus_title();
+    fs::write(&registry, "[]").expect("drop the override");
+    for press in 0..3 {
+        let result = dialog.handle_key(key(KeyCode::Enter));
+        assert!(matches!(result, DialogResult::Continue), "{press}");
+    }
+    assert!(dialog.confirm_host_fork.is_some());
 }
 
 #[test]
@@ -1297,6 +1319,22 @@ fn a_fork_left_on_the_host_without_a_runtime_stays_in_its_folder() {
     dialog.reload_config_defaults();
     let data = submitted(dialog.build_submit_result());
     assert!(!data.sandbox && !data.worktree_enabled, "after a reload");
+}
+
+#[test]
+#[serial_test::serial]
+fn a_refresh_leaves_a_fork_sandbox_turned_off() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = true;
+    dialog.set_fork_from(terminal_fork_seed());
+    dialog.keep_fork_sandboxed();
+    focus(&mut dialog, |fields| fields.sandbox);
+    dialog.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(!dialog.sandbox_enabled);
+    dialog.refresh_available_tools(AvailableTools::with_tools(&["claude"]));
+    assert!(!dialog.sandbox_enabled);
 }
 
 /// A structured fork's child must run the ACP `session/fork` handshake, so the
@@ -1811,4 +1849,506 @@ fn ctrl_p_on_path_offers_recent_projects_then_the_browser() {
     dialog.handle_key(key(KeyCode::Esc));
     assert!(!dialog.dir_picker.is_active());
     assert!(!dialog.recent_picker.is_active());
+}
+
+#[test]
+fn a_missing_plugin_agent_shows_its_install_command_and_cannot_be_picked() {
+    let mut dialog = multi_tool_dialog();
+    let offer = |agent: &str| crate::plugin::agent_integration::AgentPluginOffer {
+        plugin_id: "acme.zz".into(),
+        agent: agent.into(),
+        install_command: format!("aoe plugin install gh:acme/{agent}"),
+    };
+    dialog.missing_plugin_agents = vec![offer("zzagent"), offer("opencode")];
+    let shown = screen_of(&mut dialog, 100, 40);
+    assert!(
+        shown.contains("zzagent: needs aoe plugin install gh:acme/zzagent"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("gh:acme/opencode"),
+        "an available agent needs no plugin"
+    );
+    let narrow = screen_of(&mut dialog, 40, 40);
+    assert!(narrow.contains("gh:acme/zzagent"), "{narrow}");
+    dialog.set_tool("zzagent");
+    assert_eq!(dialog.selected_tool(), "claude");
+}
+
+#[test]
+fn plugin_offers_leave_room_for_the_form_and_confirm_prompt_on_a_short_terminal() {
+    let mut dialog = multi_tool_dialog();
+    dialog.missing_plugin_agents = (0..8)
+        .map(|n| crate::plugin::agent_integration::AgentPluginOffer {
+            plugin_id: "acme.zz".into(),
+            agent: format!("zz{n}"),
+            install_command: format!(
+                "aoe plugin install gh:an-organisation-with-a-long-name/plugin-{n}-end{n}"
+            ),
+        })
+        .collect();
+    dialog.confirm_create_dir = Some(false);
+    let shown = screen_of(&mut dialog, 80, 18);
+    for part in [
+        "Path:", "Agent:", "Title:", "Create?", "[y]es", "[N]o", "end0",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    assert!(!shown.contains("zz7:"), "{shown}");
+    for n in 0..8 {
+        assert_eq!(
+            shown.contains(&format!("zz{n}:")),
+            shown.contains(&format!("end{n}")),
+            "{n}: {shown}"
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn an_agent_that_turns_host_only_drops_the_hidden_sandbox_and_worktree() {
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut dialog =
+        NewSessionDialog::new_with_tools(vec!["hostplug", "claude"], TEST_PATH.to_string());
+    dialog.sandbox_enabled = true;
+    dialog.worktree_enabled = true;
+    // What `new` records for a form that opens like this.
+    dialog.wanted = [true, true, true, false];
+    dialog.extra_args = Input::new("--typed".to_string());
+
+    crate::session::test_support::install_host_only_agent_plugin();
+    dialog.refresh_available_tools(AvailableTools::with_tools(&["hostplug", "claude"]));
+
+    assert_eq!(dialog.selected_tool(), "hostplug");
+    assert_eq!(dialog.extra_args.value(), "--typed");
+    // Off the path row, so Enter does not reseed the toggles.
+    dialog.focus_title();
+    // The host launch is not submitted until it is confirmed.
+    for (answer, submits) in [('n', false), ('y', true)] {
+        let asked = dialog.handle_key(key(KeyCode::Enter));
+        assert!(matches!(asked, DialogResult::Continue));
+        assert!(dialog.sandbox_enabled && dialog.confirm_host_fork.is_some());
+        let result = dialog.handle_key(key(KeyCode::Char(answer)));
+        assert_eq!(matches!(result, DialogResult::Submit(_)), submits);
+        if let DialogResult::Submit(data) = result {
+            assert!(!data.sandbox && !data.worktree_enabled);
+        }
+    }
+
+    // The question closes when the agent it asks about goes away.
+    // As on a first Enter, with nothing saved from the submit above.
+    dialog.confirmed_launch = None;
+    dialog.wanted = [true, false, false, false];
+    dialog.handle_key(key(KeyCode::Enter));
+    for (tools, open) in [(&["hostplug", "claude"][..], true), (&["claude"], false)] {
+        dialog.refresh_available_tools(AvailableTools::with_tools(tools));
+        assert_eq!(dialog.confirm_host_fork.is_some(), open, "{tools:?}");
+    }
+    let result = dialog.handle_key(key(KeyCode::Enter));
+    assert!(matches!(result, DialogResult::Continue));
+}
+
+#[test]
+#[serial_test::serial]
+fn a_refresh_compares_the_adapter_a_structured_fork_inherits() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let adapter = |command: &str| {
+        crate::session::config::update_config(|config| {
+            let session = &mut config.session;
+            session.agent_acp_cmd.insert("other".into(), command.into());
+        })
+        .unwrap();
+    };
+    adapter("other-acp");
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("new").display().to_string();
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], missing);
+    dialog.set_structured_capable(true);
+    dialog.set_fork_from(crate::session::ForkSeed::Structured {
+        parent_acp_session_id: "acp-parent".into(),
+        source_store: None,
+    });
+    dialog.set_fork_agent_name(Some("other".into()));
+    dialog.refresh_available_tools(AvailableTools::with_tools(&["claude"]));
+    dialog.focus_title();
+    dialog.handle_key(key(KeyCode::Enter));
+    for (command, open) in [("other-acp", true), ("other-acp --new", false)] {
+        adapter(command);
+        dialog.refresh_available_tools(AvailableTools::with_tools(&["claude"]));
+        assert_eq!(dialog.confirm_create_dir.is_some(), open, "{command}");
+    }
+
+    // A fork that lost the structured view is refused, not offered the terminal view.
+    dialog.confirm_host_fork = None;
+    dialog.set_structured_capable(false);
+    dialog.wanted = [false, false, false, true];
+    dialog.focus_title();
+    dialog.handle_key(key(KeyCode::Enter));
+    assert!(dialog.confirm_host_fork.is_none() && dialog.error_message.is_some());
+}
+
+#[test]
+#[serial_test::serial]
+fn a_refresh_that_drops_the_agent_creates_nothing_and_keeps_it_selected() {
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    for others in [&["claude"][..], &[]] {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("new");
+        let mut dialog =
+            NewSessionDialog::new_with_tools(vec!["codex"], missing.display().to_string());
+        // The `Create?` confirmation opens for codex, then codex goes away.
+        dialog.handle_key(key(KeyCode::Enter));
+        assert!(dialog.confirm_create_dir.is_some());
+        dialog.refresh_available_tools(AvailableTools::with_tools(&["codex"]));
+        assert!(dialog.confirm_create_dir.is_some(), "unchanged refresh");
+        dialog.refresh_available_tools(AvailableTools::with_tools(others));
+
+        // Left answers an open confirmation with Yes; Enter sits on the Path row.
+        for code in [KeyCode::Left, KeyCode::Enter, KeyCode::Enter] {
+            let result = dialog.handle_key(key(code));
+            assert!(matches!(result, DialogResult::Continue), "{others:?}");
+        }
+        assert!(!missing.exists(), "{others:?}");
+        assert_eq!(dialog.selected_tool(), "codex", "{others:?}");
+        assert!(dialog.error_message.is_some(), "{others:?}");
+    }
+
+    // A fork opened after its source agent is gone stays on it.
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], TEST_PATH.to_string());
+    dialog.set_source_tool("codex");
+    let result = dialog.handle_key(key(KeyCode::Enter));
+    assert!(matches!(result, DialogResult::Continue));
+    assert_eq!(dialog.selected_tool(), "codex");
+}
+
+#[test]
+#[serial_test::serial]
+fn a_refresh_moves_an_untouched_command_and_keeps_an_edited_one() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("new").display().to_string();
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["codex"], missing);
+    let default_command = |command: &str| {
+        crate::session::config::update_config(|config| {
+            let overrides = &mut config.session.agent_command_override;
+            overrides.insert("codex".into(), command.into());
+        })
+        .unwrap();
+    };
+    // Typed field, new default, field after the refresh, whether `Create?` stays open.
+    for (typed, default, expected, open) in [
+        (None, "codex-2", "codex-2", false),
+        (Some("mine"), "codex-3", "mine", true),
+        // A cleared field submits empty, which launches the new default.
+        (Some(""), "codex-4", "", false),
+    ] {
+        if let Some(typed) = typed {
+            dialog.command_override = Input::new(typed.into());
+        }
+        dialog.confirm_create_dir = None;
+        dialog.handle_key(key(KeyCode::Enter));
+        assert!(dialog.confirm_create_dir.is_some());
+        default_command(default);
+        dialog.refresh_available_tools(AvailableTools::with_tools(&["codex"]));
+        assert_eq!(dialog.command_override.value(), expected);
+        assert_eq!(dialog.confirm_create_dir.is_some(), open, "{default}");
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn a_refresh_closes_a_confirmation_when_only_the_structured_adapter_changed() {
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let adapter = |command: &str| {
+        crate::session::config::update_config(|config| {
+            let session = &mut config.session;
+            session.custom_agents.insert("mine".into(), "mine".into());
+            session.agent_acp_cmd.insert("mine".into(), command.into());
+        })
+        .unwrap();
+    };
+    adapter("mine-acp");
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("new").display().to_string();
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["mine"], missing);
+    dialog.set_structured_capable(true);
+    dialog.set_structured(true);
+    // The test constructor skips the config prefill a first refresh brings.
+    dialog.refresh_available_tools(AvailableTools::with_tools(&["mine"]));
+    dialog.handle_key(key(KeyCode::Enter));
+    for (command, open) in [("mine-acp", true), ("mine-acp --new", false)] {
+        adapter(command);
+        dialog.refresh_available_tools(AvailableTools::with_tools(&["mine"]));
+        assert_eq!(dialog.confirm_create_dir.is_some(), open, "{command}");
+    }
+
+    // A plugin's profile is read at launch too.
+    install_zeta("a");
+    let mut dialog = zeta_dialog(dir.path().join("new"));
+    dialog.handle_key(key(KeyCode::Enter));
+    for (mode, open) in [("a", true), ("b", false)] {
+        install_zeta(mode);
+        dialog.refresh_available_tools(AvailableTools::with_tools(&["sh"]));
+        assert_eq!(dialog.confirm_create_dir.is_some(), open, "{mode}");
+    }
+}
+
+/// A plugin agent, on a tool found on PATH, whose ACP row changes with `mode`; every call replaces the registry.
+fn install_zeta(mode: &str) {
+    let plugin = crate::plugin::plugins_dir().unwrap().join("acme.zeta");
+    std::fs::create_dir_all(plugin.join("bin")).unwrap();
+    std::fs::write(plugin.join("bin/proxy"), "").unwrap();
+    crate::session::test_support::install_agent_plugin(
+        "acme.zeta",
+        &format!(
+            "id = \"acme.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\napi_version = 57\n\
+             capabilities = [\"acp.agent.provide\"]\n\
+             [[agent_integrations]]\ntool = \"sh\"\ncommand = \"sh\"\n\
+             [agent_integrations.profile]\nyolo_mode_id = \"{mode}\"\n\
+             [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
+             failure_policy = \"neutral_boot\"\n\
+             [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
+             protocol_version = 2\nprimitive_schema_version = 4\n"
+        ),
+    );
+}
+
+fn zeta_dialog(path: std::path::PathBuf) -> NewSessionDialog {
+    let path = path.display().to_string();
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["sh"], path);
+    dialog.set_structured_capable(true);
+    dialog.set_structured(true);
+    // The test constructor skips the config prefill a first refresh brings.
+    dialog.refresh_available_tools(AvailableTools::with_tools(&["sh"]));
+    assert!(dialog.structured_value(), "the plugin agent is installed");
+    dialog
+}
+
+#[test]
+#[serial_test::serial]
+fn a_launch_the_form_did_not_show_is_stale_until_accepted_again() {
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    // The registry reloaded before Enter, on the question, and after the submit.
+    for (swap_at, mode, stale) in [
+        (0, "b", true),
+        (1, "b", true),
+        (2, "b", true),
+        (0, "a", false),
+        (1, "a", false),
+        (2, "a", false),
+    ] {
+        install_zeta("a");
+        let dir = tempfile::tempdir().unwrap();
+        let mut dialog = zeta_dialog(dir.path().join("new"));
+        let swap = |at| (at == swap_at).then(|| install_zeta(mode));
+        swap(0);
+        dialog.handle_key(key(KeyCode::Enter));
+        swap(1);
+        let result = dialog.handle_key(key(KeyCode::Char('y')));
+        assert!(
+            matches!(result, DialogResult::Submit(_)),
+            "{swap_at} {mode}: {:?}",
+            dialog.error_message
+        );
+        swap(2);
+        assert_eq!(dialog.launch_is_stale(), stale, "{swap_at} {mode}");
+    }
+
+    // A refresh that arrives before the answer closes the question.
+    install_zeta("a");
+    let dir = tempfile::tempdir().unwrap();
+    let mut dialog = zeta_dialog(dir.path().join("new"));
+    install_zeta("b");
+    dialog.handle_key(key(KeyCode::Enter));
+    assert!(dialog.refresh_available_tools(AvailableTools::with_tools(&["sh"])));
+    assert!(dialog.confirm_create_dir.is_none());
+
+    // A declined question leaves nothing to go stale under the user's later edits.
+    dialog.handle_key(key(KeyCode::Enter));
+    dialog.handle_key(key(KeyCode::Char('n')));
+    dialog.yolo_mode = !dialog.yolo_mode;
+    assert!(!dialog.refresh_available_tools(AvailableTools::with_tools(&["sh"])));
+}
+
+#[test]
+#[serial_test::serial]
+fn a_changed_sandbox_mount_makes_a_sandboxed_launch_stale() {
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    // Only a takeover of a bundled agent replaces what the sandbox copies.
+    let install = |files: &str| {
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            &format!(
+                "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 55\n\
+                 [[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-next\"\n\
+                 [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
+                 [[agent_integrations.sandbox_mounts]]\nhost_dir = \".claude\"\n\
+                 container_dir = \".claude\"\ncopy_files = [{files}]\n"
+            ),
+        );
+    };
+    for sandboxed in [true, false] {
+        install("\"settings.json\"");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().display().to_string();
+        let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], path);
+        dialog.sandbox_enabled = sandboxed;
+        dialog.sandbox_dirty = true;
+        let result = dialog.handle_key(key(KeyCode::Enter));
+        let data = submitted(result);
+        assert_eq!(data.sandbox, sandboxed);
+        install("");
+        assert_eq!(dialog.launch_is_stale(), sandboxed, "{sandboxed}");
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn a_protection_the_user_was_shown_is_not_lost_without_asking() {
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let host_only = crate::session::test_support::install_host_only_agent_plugin;
+    let remove = || {
+        crate::session::config::update_config(|config| {
+            config.plugins.remove("acme.host-only");
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+    };
+    let form = |tools: Vec<&str>| {
+        let mut dialog = NewSessionDialog::new_with_tools(tools, TEST_PATH.to_string());
+        dialog.sandbox_enabled = true;
+        dialog.worktree_enabled = true;
+        // What `new` records for a form that opens like this.
+        dialog.wanted = [true, true, true, false];
+        dialog
+    };
+    let refresh = |dialog: &mut NewSessionDialog, tools: &[&str]| {
+        dialog.refresh_available_tools(AvailableTools::with_tools(tools));
+    };
+    let tab_off_the_path = |dialog: &mut NewSessionDialog| {
+        dialog.focused_field = dialog.path_field();
+        dialog.handle_key(key(KeyCode::Tab));
+    };
+    let submit = |dialog: &mut NewSessionDialog| {
+        dialog.focus_title();
+        dialog.handle_key(key(KeyCode::Enter))
+    };
+    let both = ["hostplug", "claude"];
+
+    // The path reseeds while the agent is host-only, then another agent is picked, or the
+    // same one turns sandboxable again: the sandbox and worktree come back.
+    for pick_another in [true, false] {
+        remove();
+        let mut dialog = form(both.to_vec());
+        host_only();
+        refresh(&mut dialog, &both);
+        tab_off_the_path(&mut dialog);
+        if pick_another {
+            focus(&mut dialog, |f| f.tool);
+            dialog.handle_key(key(KeyCode::Right));
+        } else {
+            remove();
+            refresh(&mut dialog, &both);
+        }
+        let data = submitted(submit(&mut dialog));
+        assert!(data.sandbox && data.worktree_enabled, "{pick_another}");
+    }
+
+    // Enter before the refresh arrives, or on a form that had no agent: it asks.
+    for (tools, refreshed) in [(vec!["hostplug"], false), (vec![], true)] {
+        remove();
+        let mut dialog = form(tools);
+        host_only();
+        if refreshed {
+            refresh(&mut dialog, &["hostplug"]);
+        } else {
+            dialog.available_tools = vec!["hostplug".into()];
+            tab_off_the_path(&mut dialog);
+        }
+        assert!(matches!(submit(&mut dialog), DialogResult::Continue));
+        assert_eq!(dialog.weaker(), [true, true, false, false], "{refreshed}");
+    }
+
+    // A host-only agent the user picks does not ask.
+    let mut dialog = form(both.to_vec());
+    focus(&mut dialog, |f| f.tool);
+    dialog.handle_key(key(KeyCode::Right));
+    dialog.handle_key(key(KeyCode::Left));
+    assert_eq!(dialog.selected_tool(), "hostplug");
+    assert!(!submitted(submit(&mut dialog)).sandbox);
+
+    // Passing through a host-only agent lowers nothing.
+    let mut dialog = form(vec!["claude", "hostplug"]);
+    focus(&mut dialog, |f| f.tool);
+    dialog.handle_key(key(KeyCode::Right));
+    dialog.handle_key(key(KeyCode::Left));
+    let data = submitted(submit(&mut dialog));
+    assert!(data.sandbox && data.worktree_enabled);
+
+    // A click behind the question changes nothing.
+    let mut dialog = form(both.to_vec());
+    focus(&mut dialog, |f| f.tool);
+    let row = ratatui::layout::Rect::new(0, 0, 1, 1);
+    dialog.focusable_rects = vec![(dialog.focused_field, row)];
+    dialog.confirm_host_fork = Some(false);
+    dialog.handle_click(0, 0);
+    assert_eq!(dialog.selected_tool(), "hostplug");
+
+    // A toggle the user turns off does not ask.
+    let mut dialog = form(vec!["claude"]);
+    focus(&mut dialog, |f| f.worktree);
+    dialog.handle_key(key(KeyCode::Char(' ')));
+    assert!(!submitted(submit(&mut dialog)).worktree_enabled);
+
+    // Newly always-Yolo, before the refresh arrives: it asks.
+    let mut dialog = form(vec!["locked"]);
+    dialog.wanted = [false, false, true, false];
+    crate::session::test_support::install_agent_plugin(
+        "acme.locked",
+        "id = \"acme.locked\"\nname = \"Locked\"\nversion = \"1.0.0\"\napi_version = 21\n\
+         [[agent_integrations]]\ntool = \"locked\"\ncommand = \"locked\"\n\
+         [agent_integrations.launch.yolo]\nkind = \"always\"\n",
+    );
+    assert!(matches!(submit(&mut dialog), DialogResult::Continue));
+    assert_eq!(dialog.weaker(), [false, false, true, false]);
+}
+
+#[test]
+#[serial_test::serial]
+fn a_structured_view_that_goes_away_and_returns_without_an_adapter_asks() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let adapter = |present: bool| {
+        crate::session::config::update_config(|config| {
+            let session = &mut config.session;
+            if present {
+                session
+                    .agent_acp_cmd
+                    .insert("mine".into(), "mine-acp".into());
+                session.custom_agents.insert("mine".into(), "mine".into());
+            } else {
+                session.agent_acp_cmd.clear();
+                session.custom_agents.clear();
+            }
+        })
+        .unwrap();
+    };
+    adapter(true);
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["mine"], TEST_PATH.to_string());
+    dialog.set_structured_capable(true);
+    dialog.set_structured(true);
+    // What `new` records for a form that opens like this.
+    dialog.wanted = [false, false, false, true];
+    adapter(false);
+    dialog.refresh_available_tools(AvailableTools::with_tools(&[]));
+    dialog.refresh_available_tools(AvailableTools::with_tools(&["mine"]));
+    dialog.focus_title();
+    let asked = dialog.handle_key(key(KeyCode::Enter));
+    assert!(matches!(asked, DialogResult::Continue));
+    assert_eq!(dialog.weaker(), [false, false, false, true]);
 }

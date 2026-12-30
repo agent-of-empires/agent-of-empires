@@ -287,12 +287,58 @@ pub(crate) struct PluginUiState {
     pending: bool,
     stopped: bool,
     last_refresh: Instant,
+    /// The Daemon's last seen plugin revision.
+    registry_revision: Option<String>,
+    registry_moved: bool,
     pub(crate) pending_invoke: Option<Worker<(), Result<(), HttpError>>>,
     #[cfg(test)]
     pub(crate) invoke_seam: Option<std::sync::Arc<InvokeSeam>>,
 }
 
 impl PluginUiState {
+    /// Whether the Daemon replaced its plugin registry since the last call.
+    pub(crate) fn take_registry_moved(&mut self) -> bool {
+        std::mem::take(&mut self.registry_moved)
+    }
+
+    /// The last seen revision; `None` before the first poll and from an older Daemon.
+    pub(crate) fn plugin_revision(&self) -> Option<String> {
+        self.registry_revision
+            .clone()
+            .filter(|seen| !seen.is_empty())
+    }
+
+    /// A successful snapshot from an older Daemon explicitly omitted the revision.
+    pub(crate) fn sends_no_revision(&self) -> bool {
+        self.registry_revision.as_deref() == Some("")
+    }
+
+    /// Makes the next poll count as a change, so the plugins are reloaded.
+    pub(crate) fn recheck_registry(&mut self) {
+        self.registry_revision = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_registry_revision(&mut self, plugin_revision: &str) {
+        let snapshot = UiSnapshot {
+            plugin_revision: plugin_revision.to_owned(),
+            ..UiSnapshot::default()
+        };
+        self.poller = Some(PluginUiPoller {
+            worker: Worker::seeded_for_test(
+                "aoe-plugin-ui-seeded",
+                PluginUiUpdate::snapshot(snapshot, true, None),
+            ),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_failed_refresh(&mut self) {
+        self.poller = Some(PluginUiPoller {
+            worker: Worker::seeded_for_test("aoe-plugin-ui-failed", PluginUiUpdate::failed()),
+        });
+    }
+
     pub(crate) fn request_refresh(&mut self) {
         if self.stopped || self.pending || self.last_refresh.elapsed() < REFRESH_INTERVAL {
             return;
@@ -334,6 +380,10 @@ impl PluginUiState {
                         let changed = self.snapshot.entries != snapshot.entries
                             || self.snapshot.terminal_pages != snapshot.terminal_pages
                             || commands_changed;
+                        // The first one seen counts too: an install may precede this poll.
+                        let revision = Some(std::mem::take(&mut snapshot.plugin_revision));
+                        self.registry_moved |= self.registry_revision != revision;
+                        self.registry_revision = revision;
                         self.snapshot = snapshot;
                         self.dashboard_url = dashboard_url;
                         if let Some(commands) = commands {
@@ -353,6 +403,7 @@ impl PluginUiState {
                         self.snapshot = UiSnapshot::default();
                         self.terminal_unavailable = false;
                         self.commands.clear();
+                        self.registry_revision = None;
                         self.dashboard_url = None;
                         shown
                     }
@@ -464,6 +515,8 @@ impl Default for PluginUiState {
             pending: false,
             stopped: false,
             last_refresh: Instant::now() - REFRESH_INTERVAL,
+            registry_revision: None,
+            registry_moved: false,
             pending_invoke: None,
             #[cfg(test)]
             invoke_seam: None,
@@ -525,6 +578,8 @@ mod tests {
             last_refresh: Instant::now(),
             pending_invoke: None,
             invoke_seam: None,
+            registry_revision: None,
+            registry_moved: false,
         }
     }
 

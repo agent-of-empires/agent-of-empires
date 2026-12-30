@@ -671,6 +671,30 @@ fn setting_notices_show_oldest_first_and_state_is_empty_after_both_are_dismissed
     assert!(!last.contains("a click outside leaves"));
 }
 
+#[test]
+#[serial]
+fn the_no_agents_dialog_offers_the_missing_plugin_on_a_small_terminal() {
+    let mut env = create_test_env_empty();
+    let index = env._temp.path().join("featured.toml");
+    std::fs::write(
+        &index,
+        "[plugins.\"acme.zz\"]\nsource = \"gh:acme/zz\"\nversions = {}\nprovides_agents = [\"zzmissing\"]\n",
+    )
+    .unwrap();
+    let _featured =
+        crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
+    env.view
+        .set_available_tools(AvailableTools::with_tools(&[]));
+    env.view.handle_key(key(KeyCode::Char('n')), None);
+
+    for (width, height) in [(80, 24), (40, 20)] {
+        let shown = render_home_to_string(&mut env.view, width, height);
+        assert!(shown.contains("zzmissing: needs aoe plugin"), "{shown}");
+        assert!(shown.contains("gh:acme/zz"), "{shown}");
+        assert!(shown.contains("[Re-check]"), "{shown}");
+    }
+}
+
 /// The second row is cut beside the dismiss control, so the page name must fit at 68 columns.
 #[test]
 #[serial]
@@ -756,6 +780,7 @@ fn esc_in_the_form_during_an_extension_install_creates_no_session() {
             tool: "omp".to_string(),
             ..NewSessionData::default()
         },
+        stale: false,
     });
 
     env.view.handle_key(key(KeyCode::Esc), None);
@@ -810,6 +835,7 @@ fn enter_in_the_form_while_an_extension_answer_is_saved_submits_nothing() {
                 is_update: false,
                 installed: true,
                 data: NewSessionData::default(),
+                stale: false,
             });
 
         env.view.handle_key(key(KeyCode::Enter), None);

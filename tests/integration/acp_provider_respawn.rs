@@ -50,6 +50,7 @@ fn spawn_config(
     }
     SpawnConfig {
         launch_lease: None,
+        initial_acceptance: None,
         wrapper_substitution: None,
         agent_key: "claude".into(),
         tool: "claude".into(),

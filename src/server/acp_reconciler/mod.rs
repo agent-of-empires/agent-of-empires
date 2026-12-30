@@ -7,7 +7,7 @@ mod resume;
 #[cfg(test)]
 pub(crate) use resume::seed_in_flight_status;
 #[cfg(test)]
-mod test_fixtures;
+pub(super) mod test_fixtures;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

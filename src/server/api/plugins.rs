@@ -696,6 +696,13 @@ pub async fn plugin_commands(State(state): State<std::sync::Arc<AppState>>) -> R
     Json(json!({ "commands": commands })).into_response()
 }
 
+/// The plugin registry of this Daemon boot, which a restart or a reload replaces.
+pub(crate) fn plugin_revision(state: &AppState) -> String {
+    // Loads the registry first: a revision read before that would be refused at create.
+    let revision = plugin::registry_identity().revision;
+    format!("{}:{revision}", state.runtime.epoch())
+}
+
 /// `GET /api/plugins/ui-state`: the plugin host's aggregated UI-state snapshot
 /// Includes worker slots, notifications, and active plugin pages.
 pub async fn plugin_ui_state(
@@ -749,6 +756,7 @@ pub async fn plugin_ui_state(
     body["pages"] = json!(pages);
     body["terminal_pages"] = json!(terminal_pages);
     body["registry_revision"] = json!(plugin::registry_revision());
+    body["plugin_revision"] = json!(plugin_revision(&state));
     body["config_revision"] = json!(crate::session::config::config_revision());
     mark_lazy_panes(&mut body);
     annotate_entry_plugin_names(&mut body);

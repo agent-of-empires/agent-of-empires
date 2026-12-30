@@ -279,6 +279,7 @@ impl HomeView {
             search_match_index: 0,
             available_tools,
             plugin_ui: crate::tui::plugin_ui_poller::PluginUiState::default(),
+            plugin_revision: None,
             command_palette_target_session: None,
             suggestion_provider_names: HashMap::new(),
             show_diagnostics: resolved.session.show_diagnostics_pane,

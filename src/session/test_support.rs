@@ -553,21 +553,31 @@ fn install_env_vars(path: PathBuf, temp: Option<TempDir>) -> AppDirGuard {
         pairs.push(("XDG_CONFIG_HOME", path.join(".config")));
         pairs.push(("XDG_DATA_HOME", path.join(".local/share")));
     }
-    AppDirGuard {
+    let guard = AppDirGuard {
         _env: EnvGuard::set(&pairs).and_unset(AGENT_CONFIG_DIR_VARS),
         path,
         _temp: temp,
-    }
+    };
+    initialize_first_start_approvals();
+    guard
+}
+
+/// Models a migrated install: every launch refuses a missing first-start approval journal.
+pub(crate) fn initialize_first_start_approvals() {
+    super::initial_launch::initialize(&super::get_app_dir().expect("isolated app directory"))
+        .expect("initialize isolated first-start approvals");
 }
 
 pub type HomeGuard = EnvGuard;
 
 pub fn isolate_home(temp: &Path) -> HomeGuard {
-    EnvGuard::set(&[
+    let guard = EnvGuard::set(&[
         ("HOME", temp.to_path_buf()),
         ("XDG_CONFIG_HOME", temp.join(".config")),
     ])
-    .and_unset(AGENT_CONFIG_DIR_VARS)
+    .and_unset(AGENT_CONFIG_DIR_VARS);
+    initialize_first_start_approvals();
+    guard
 }
 
 /// A project directory of the test's own under `temp`, for a test whose code reads project files (`.env`, the

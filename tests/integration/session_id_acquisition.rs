@@ -69,7 +69,10 @@ struct IsolatedHome {
 impl IsolatedHome {
     fn new() -> Self {
         let home = setup_temp_home();
-        disable_systemd_scopes(&agent_of_empires::session::get_app_dir().unwrap());
+        let app = agent_of_empires::session::get_app_dir().unwrap();
+        // As a migrated install has it: a launch refuses a missing approval journal.
+        agent_of_empires::session::initial_launch::initialize(&app).unwrap();
+        disable_systemd_scopes(&app);
         let runtime_dir = tempfile::tempdir().unwrap();
         Self {
             _runtime: EnvRestore::set("XDG_RUNTIME_DIR", runtime_dir.path()),

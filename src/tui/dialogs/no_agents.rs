@@ -7,7 +7,9 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 
+use super::new_session::{missing_agent_rows, missing_plugin_agents};
 use super::DialogResult;
+use crate::plugin::agent_integration::AgentPluginOffer;
 use crate::tui::components::hover::{paint_hover_bg, HoverState};
 use crate::tui::styles::Theme;
 
@@ -23,6 +25,7 @@ pub struct NoAgentsDialog {
     quit_button_area: Rect,
     /// The hovered button. Visual only; never changes `recheck_focused`.
     hover: HoverState,
+    missing_plugin_agents: Vec<AgentPluginOffer>,
 }
 
 impl NoAgentsDialog {
@@ -32,7 +35,13 @@ impl NoAgentsDialog {
             recheck_button_area: Rect::default(),
             quit_button_area: Rect::default(),
             hover: HoverState::default(),
+            missing_plugin_agents: missing_plugin_agents(),
         }
+    }
+
+    /// Re-reads which plugins are still missing, keeping focus and hover.
+    pub fn refresh_offers(&mut self) {
+        self.missing_plugin_agents = missing_plugin_agents();
     }
 
     pub fn handle_click(&self, col: u16, row: u16) -> Option<DialogResult<NoAgentsAction>> {
@@ -78,12 +87,31 @@ impl NoAgentsDialog {
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let block =
             super::toned_dialog_block(" Welcome to Agent of Empires ", theme.accent, theme.accent);
-        let (_, inner) = super::render_dialog_frame(frame, area, 70, 20, block);
+        let width = 70;
+        // Border, margin, the two button rows and the blank line above the offers.
+        let mut offers: Vec<Line> = missing_agent_rows(
+            &self.missing_plugin_agents,
+            width.min(area.width).saturating_sub(4) as usize,
+            area.height.saturating_sub(7) as usize,
+        )
+        .into_iter()
+        .map(|row| Line::styled(row, Style::default().fg(theme.dimmed)))
+        .collect();
+        if !offers.is_empty() {
+            offers.insert(0, Line::from(""));
+        }
+        let offer_height = offers.len() as u16;
+        let (_, inner) = super::render_dialog_frame(frame, area, width, 20 + offer_height, block);
 
+        // On a short terminal the intro clips first, keeping the offers and buttons.
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .margin(1)
-            .constraints([Constraint::Min(1), Constraint::Length(2)])
+            .constraints([
+                Constraint::Min(0),
+                Constraint::Length(offer_height),
+                Constraint::Length(2),
+            ])
             .split(inner);
 
         let mut content = vec![
@@ -131,6 +159,7 @@ impl NoAgentsDialog {
 
         let paragraph = Paragraph::new(content).wrap(Wrap { trim: false });
         frame.render_widget(paragraph, chunks[0]);
+        frame.render_widget(Paragraph::new(offers), chunks[1]);
 
         let recheck_style = if self.recheck_focused {
             Style::default().fg(theme.accent).bold()
@@ -149,7 +178,7 @@ impl NoAgentsDialog {
             Span::styled("[Quit]", quit_style),
         ]);
 
-        let button_area = chunks[1];
+        let button_area = chunks[2];
         // Centered deterministically, so the hit rects line up with the glyphs.
         let recheck_label = "[Re-check]";
         let quit_label = "[Quit]";

@@ -41,6 +41,7 @@ pub(super) fn compaction_chunk(id: &str, text: &str) -> SessionUpdate {
 pub(super) fn env_test_spawn_config(cwd: std::path::PathBuf) -> SpawnConfig {
     SpawnConfig {
         launch_lease: None,
+        initial_acceptance: None,
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
         wrapper_substitution: None,
@@ -104,6 +105,7 @@ pub(super) fn reset_fake_spawn_config(
 ) -> SpawnConfig {
     SpawnConfig {
         launch_lease: None,
+        initial_acceptance: None,
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
         wrapper_substitution: None,

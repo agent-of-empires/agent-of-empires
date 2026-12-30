@@ -620,6 +620,8 @@ pub(super) async fn spawn_runner_detached(
         "spawning detached structured view runner"
     );
 
+    #[cfg(test)]
+    tests::before_birth(&session_id);
     let lease = config.launch_lease.clone();
     let admission = lease.as_ref().and_then(|lease| lease.admission());
     let generation = config.generation;
@@ -673,7 +675,10 @@ pub(super) async fn spawn_runner_detached(
         Ok(pid)
     })
     .await
-    .map_err(|error| AcpError::Spawn(error.to_string()))?;
+    .map_err(|error| match error {
+        crate::acp::supervisor::SupervisorError::Acp(error) => error,
+        error => AcpError::Spawn(error.to_string()),
+    })?;
     Ok((pid, native_store, exited_rx))
 }
 
@@ -681,6 +686,106 @@ pub(super) async fn spawn_runner_detached(
 mod tests {
     use super::*;
     use crate::process::systemd::ScopePrefix;
+    type BirthCallback = Box<dyn FnOnce()>;
+    thread_local! {
+        static BEFORE_BIRTH: std::cell::RefCell<Option<(String, BirthCallback)>> = const { std::cell::RefCell::new(None) };
+    }
+
+    struct BirthObserver;
+
+    impl Drop for BirthObserver {
+        fn drop(&mut self) {
+            BEFORE_BIRTH.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    pub(super) fn before_birth(session_id: &str) {
+        let callback = BEFORE_BIRTH.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|(id, _)| id == session_id) {
+                slot.take().map(|(_, callback)| callback)
+            } else {
+                None
+            }
+        });
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_initial_launch_reload_immediately_before_runner_birth_starts_nothing() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| config.systemd.enabled = false).unwrap();
+        let mut row =
+            crate::session::Instance::new("initial-runner-birth", home.path().to_str().unwrap());
+        row.view = crate::session::View::Structured;
+        row.status = crate::session::Status::Starting;
+        let storage = std::sync::Arc::new(crate::session::Storage::new_unwatched("").unwrap());
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let accepted = crate::session::initial_launch::Acceptance::capture("birth-daemon");
+        crate::session::initial_launch::record(&row.id, row.lifecycle_generation, &accepted)
+            .unwrap();
+        let pending = crate::session::initial_launch::pending(&row.id).unwrap();
+        let mut lifecycle = crate::acp::runner_lifecycle::LifecycleTable::new(1);
+        let lease = lifecycle
+            .admit(
+                &row.id,
+                crate::acp::runner_lifecycle::ResumeKind::SpawnFirst,
+            )
+            .unwrap();
+        lease.set_admission(Some(crate::acp::supervisor::LaunchAdmission {
+            store: storage,
+            generation: row.lifecycle_generation,
+            namespace: None,
+        }));
+        let mut config =
+            super::super::test_helpers::env_test_spawn_config(home.path().to_path_buf());
+        config.spec.command = "/bin/sh".into();
+        config.launch_lease = Some(lease.clone());
+        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = reached.clone();
+        BEFORE_BIRTH.with(|slot| {
+            *slot.borrow_mut() = Some((
+                row.id.clone(),
+                Box::new(move || {
+                    observed.set(true);
+                    crate::plugin::reload_registry();
+                }),
+            ));
+        });
+        let _observer = BirthObserver;
+        let socket = home.path().join("initial-runner.sock");
+        let error = match spawn_runner_detached(&config, &socket, row.id.clone(), None).await {
+            Err(error) => error,
+            Ok(_) => panic!("reload must refuse birth"),
+        };
+        assert!(
+            reached.get(),
+            "the fully prepared runner reached physical admission"
+        );
+        assert!(
+            matches!(&error, AcpError::InitialLaunchRefused(cause) if cause.is::<crate::session::initial_launch::Refused>()),
+            "{error:?}"
+        );
+        assert!(lease.spawned_runner().is_none());
+        assert!(
+            lease.scopes().is_empty(),
+            "no native birth ownership was recorded"
+        );
+        assert!(!socket.exists());
+        assert_eq!(
+            crate::session::initial_launch::pending(&row.id).unwrap(),
+            pending
+        );
+    }
 
     /// Minted MCP credentials reach a host agent through the owner-only carrier, after the
     /// configured environment, and never through the carrier of a sandboxed one.

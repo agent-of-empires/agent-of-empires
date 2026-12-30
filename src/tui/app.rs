@@ -217,11 +217,14 @@ pub struct App {
 #[derive(Debug)]
 struct DetectedTools {
     tools: AvailableTools,
+    /// The Daemon's plugin revision the registry was reloaded for.
+    plugin_revision: Option<String>,
 }
 
 struct ToolDetection {
     cancel: tokio_util::sync::CancellationToken,
     thread: Option<std::thread::JoinHandle<()>>,
+    forced: bool,
 }
 
 impl Drop for ToolDetection {
@@ -472,7 +475,9 @@ impl App {
         if !self.startup_dialogs_pending || self.home.has_dialog() {
             return false;
         }
-        if !detection_finished {
+        // "No agent" is not final while another probe is running.
+        let rechecking = self.available_tools_rx.is_some();
+        if !detection_finished || rechecking && !self.home.available_tools.any_in_profiles() {
             return false;
         }
         self.startup_dialogs_pending = false;
@@ -533,47 +538,89 @@ impl App {
         self.available_tools_rx = Some(rx);
         let cancel = tokio_util::sync::CancellationToken::new();
         let worker_cancel = cancel.clone();
+        // Read before the reload, so it is never newer than what was loaded.
+        let seen = self.home.plugin_ui.plugin_revision();
         match std::thread::Builder::new()
             .name("aoe-tool-detection".into())
             .spawn(move || {
+                // A plugin installed outside the TUI is not in the cached registry.
+                let mut plugin_revision = None;
+                if force {
+                    match crate::plugin::reload_registry_if_config_reads() {
+                        Ok(_) => plugin_revision = seen,
+                        Err(error) => tracing::warn!(target: "tui.startup", %error, "could not reload plugins before agent re-check"),
+                    }
+                }
                 let tools = AvailableTools::detect_cancellable(&worker_cancel, force);
-                let _ = tx.send(DetectedTools { tools });
+                let _ = tx.send(DetectedTools { tools, plugin_revision });
             }) {
             Ok(thread) => {
                 self.tool_detection = Some(ToolDetection {
                     cancel,
                     thread: Some(thread),
+                    forced: force,
                 })
             }
             Err(error) => {
-                tracing::warn!(target: "tui.startup", %error, "could not start agent detection")
+                tracing::warn!(target: "tui.startup", %error, "could not start agent detection");
+                if force && !self.home.plugin_ui.sends_no_revision() {
+                    self.home.plugin_ui.recheck_registry();
+                }
             }
         }
     }
 
+    fn poll_plugin_ui(&mut self) -> bool {
+        let changed = self.home.apply_plugin_ui_updates();
+        // A plugin installed elsewhere can bring an agent.
+        if self.home.plugin_ui.take_registry_moved() {
+            self.spawn_tool_detection(true);
+        }
+        changed
+    }
+
     fn poll_tool_detection(&mut self) -> bool {
         if let Some(rx) = self.available_tools_rx.as_mut() {
+            let mut registry_applied = false;
             match rx.try_recv() {
-                Ok(DetectedTools { tools }) => {
-                    if self.home.no_agents_dialog.is_some() {
+                Ok(DetectedTools {
+                    tools,
+                    plugin_revision,
+                }) => {
+                    registry_applied = plugin_revision.is_some();
+                    if registry_applied {
+                        self.home.plugin_revision = plugin_revision;
+                    }
+                    if let Some(dialog) = self.home.no_agents_dialog.as_mut() {
                         if tools.any_in_profiles() {
                             self.home.no_agents_dialog = None;
                         } else {
+                            dialog.refresh_offers();
                             self.startup_dialogs_pending = false;
                         }
                     }
                     self.home.set_available_tools(tools);
                 }
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    // A forced probe follows a finished one, so startup need not wait for it.
+                    let rechecking = self.tool_detection.as_ref().is_some_and(|d| d.forced);
+                    return self.finish_startup_dialogs(rechecking);
+                }
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+            }
+            if !registry_applied
+                && self.tool_detection.as_ref().is_some_and(|d| d.forced)
+                && !self.home.plugin_ui.sends_no_revision()
+            {
+                // Retry a failed reload on the next successful snapshot, even at the same revision.
+                self.home.plugin_ui.recheck_registry();
             }
             self.available_tools_rx = None;
             self.tool_detection = None;
             if std::mem::take(&mut self.pending_forced_tool_detection) {
                 self.spawn_tool_detection(true);
-            } else {
-                self.finish_startup_dialogs(true);
             }
+            self.finish_startup_dialogs(true);
             return true;
         }
         self.finish_startup_dialogs(true)
@@ -1482,9 +1529,7 @@ impl App {
                 refresh_needed = true;
             }
 
-            if self.home.apply_plugin_ui_updates() {
-                needs_full_refresh = true;
-            }
+            needs_full_refresh |= self.poll_plugin_ui();
 
             needs_full_refresh |= self.home.apply_session_feed();
             needs_full_refresh |= self.home.poll_diff_scan();
@@ -6110,6 +6155,7 @@ mod tests {
             }
             tx.send(DetectedTools {
                 tools: AvailableTools::with_tools(&["claude"]),
+                plugin_revision: None,
             })
             .unwrap();
             assert!(app.poll_tool_detection());
@@ -6240,6 +6286,7 @@ mod tests {
             app.available_tools_rx = Some(rx);
             tx.send(DetectedTools {
                 tools: AvailableTools::with_tools(tools),
+                plugin_revision: None,
             })
             .unwrap();
             assert!(app.poll_tool_detection());
@@ -6292,6 +6339,7 @@ mod tests {
             app.available_tools_rx = Some(rx);
             tx.send(DetectedTools {
                 tools: AvailableTools::with_tools(&["claude"]),
+                plugin_revision: None,
             })
             .unwrap();
             assert!(app.poll_tool_detection());
@@ -6300,6 +6348,244 @@ mod tests {
             assert_eq!(app.home.changelog_dialog.is_some(), upgraded, "{case:?}");
             assert_eq!(app.home.has_dialog(), upgraded, "the ask is never a dialog");
         }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    async fn a_daemon_registry_change_picks_up_a_plugin_installed_outside_the_tui() {
+        use std::os::unix::fs::PermissionsExt;
+        for on_path in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+            let _registry = crate::plugin::ReloadRegistryOnDrop;
+            crate::session::get_profile_dir("test").unwrap();
+            let _memo = crate::tmux::AgentAvailabilityGuard::capture();
+            let bin = temp.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            // The stub login shell keeps the developer's own agents out of the probe.
+            let shell = bin.join("login-shell");
+            for path in [Some(&shell), on_path.then_some(&bin.join("zzmissing"))]
+                .into_iter()
+                .flatten()
+            {
+                std::fs::write(path, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let index = temp.path().join("featured.toml");
+            std::fs::write(&index, "[plugins.\"acme.zz\"]\nsource = \"gh:acme/zz\"\nversions = {}\nprovides_agents = [\"zzmissing\"]\n").unwrap();
+            let _env = crate::session::test_support::EnvGuard::set(&[
+                ("PATH", format!("{}:/usr/bin:/bin", bin.display())),
+                ("SHELL", shell.display().to_string()),
+                ("AOE_FEATURED_INDEX_PATH", index.display().to_string()),
+            ]);
+            // Install, then leave the cached registry as it was before the install.
+            crate::session::test_support::install_agent_plugin(
+                "acme.zz",
+                "id = \"acme.zz\"\nname = \"Z\"\nversion = \"0.1.0\"\napi_version = 21\n\
+                 [[agent_integrations]]\ntool = \"zzmissing\"\ncommand = \"zzmissing\"\n",
+            );
+            let installed = crate::plugin::plugins_dir().unwrap().join("acme.zz");
+            let aside = temp.path().join("aside");
+            std::fs::rename(&installed, &aside).unwrap();
+            crate::plugin::reload_registry();
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&[]),
+                false,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            app.home.show_no_agents();
+            app.home.new_dialog = Some(crate::tui::dialogs::NewSessionDialog::new(
+                AvailableTools::with_tools(&["claude"]),
+                Vec::new(),
+                "test",
+                vec!["test".to_string()],
+            ));
+            std::fs::rename(&aside, &installed).unwrap();
+            assert!(crate::plugin::registry().get("acme.zz").is_none());
+            assert!(draw_at(&mut app, 100).contains("gh:acme/zz"));
+
+            // The first revision seen counts: the install may precede the first poll.
+            app.home.plugin_ui.seed_registry_revision("boot:1");
+            app.poll_plugin_ui();
+            assert!(app.available_tools_rx.is_some());
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !app.poll_tool_detection() {
+                assert!(std::time::Instant::now() < deadline, "no detection result");
+                std::thread::yield_now();
+            }
+
+            assert_eq!(app.home.plugin_revision.as_deref(), Some("boot:1"));
+            assert_eq!(app.home.no_agents_dialog.is_none(), on_path);
+            assert!(!draw_at(&mut app, 100).contains("gh:acme/zz"), "{on_path}");
+            let dialog = app.home.new_dialog.as_mut().unwrap();
+            dialog.set_tool("zzmissing");
+            assert_eq!(dialog.selected_tool() == "zzmissing", on_path);
+            app.home.plugin_ui.seed_registry_revision("boot:1");
+            app.poll_plugin_ui();
+            assert!(app.available_tools_rx.is_none(), "same revision");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn creation_waits_for_an_acknowledged_reload_and_matching_detection() {
+        use crate::tui::dialogs::{DialogResult, NewSessionData, NewSessionDialog};
+        use crate::tui::session_feed::SessionFeedResult;
+
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::get_profile_dir("test").unwrap();
+        crate::session::config::update_config(|config| {
+            config.acp.structured_view = crate::session::config::StructuredView::Off;
+        })
+        .unwrap();
+        let tools = || AvailableTools::with_tools(&["claude"]);
+        let mut app = App::new(
+            "test",
+            tools(),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        app.suppress_first_run_dialogs = true;
+        let mut capture = app.home.session_feed.creation_capture_for_test();
+        app.home
+            .session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(std::sync::Arc::new(
+                crate::tui::home::tests::fixture_snapshot(Vec::new(), "test", "test", 1),
+            )));
+        app.home.apply_session_feed();
+        let path = temp.path().display().to_string();
+        let mut form = NewSessionDialog::new(tools(), Vec::new(), "test", vec!["test".into()]);
+        form.set_path(path.clone());
+        form.set_title("Kept title".into());
+        form.set_group("work".into());
+        form.focus_title();
+        app.home.new_dialog = Some(form);
+        let submit = |app: &mut App| {
+            let form = app.home.new_dialog.as_mut().expect("retained form");
+            let DialogResult::Submit(data) = form.handle_key(KeyEvent::from(KeyCode::Enter)) else {
+                panic!("the form must allow another submit");
+            };
+            assert_eq!(
+                (data.title.as_str(), data.path.as_str(), data.group.as_str()),
+                ("Kept title", path.as_str(), "work")
+            );
+            app.home.request_creation(data, None, None, false);
+        };
+        let mut detection = None;
+        for stage in [
+            "first probe gap",
+            "failed probe",
+            "blocked reload",
+            "failed reload",
+            "blocked matching detection",
+        ] {
+            match stage {
+                "failed probe" => {
+                    app.home.plugin_ui.seed_failed_refresh();
+                    app.home.apply_plugin_ui_updates();
+                }
+                "blocked reload" | "blocked matching detection" => {
+                    app.home.plugin_ui.seed_registry_revision("boot:1");
+                    app.home.apply_plugin_ui_updates();
+                    assert!(
+                        app.home.plugin_ui.take_registry_moved(),
+                        "{stage}: recheck is due"
+                    );
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    detection = Some(tx);
+                    app.available_tools_rx = Some(rx);
+                    app.tool_detection = Some(ToolDetection {
+                        cancel: Default::default(),
+                        thread: None,
+                        forced: true,
+                    });
+                    app.poll_tool_detection();
+                }
+                "failed reload" => {
+                    detection
+                        .take()
+                        .unwrap()
+                        .send(DetectedTools {
+                            tools: tools(),
+                            plugin_revision: None,
+                        })
+                        .unwrap();
+                    app.poll_tool_detection();
+                }
+                _ => {}
+            }
+            submit(&mut app);
+            assert!(capture().is_none(), "{stage}: no unstamped request");
+            assert!(app.home.creating_stub_id.is_none(), "{stage}: no stub");
+            assert!(app.home.new_dialog.is_some(), "{stage}: the form stays");
+        }
+        detection
+            .take()
+            .unwrap()
+            .send(DetectedTools {
+                tools: tools(),
+                plugin_revision: Some("boot:1".into()),
+            })
+            .unwrap();
+        app.poll_tool_detection();
+        submit(&mut app);
+        let (body, _reply) = capture().expect("the matching detection permits creation");
+        assert_eq!(body.plugin_revision.as_deref(), Some("boot:1"));
+        assert_eq!(body.title.as_deref(), Some("Kept title"));
+        app.home
+            .request_creation(NewSessionData::default(), None, None, false);
+        assert!(capture().is_none(), "one create despite another submit");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_queued_or_running_recheck_does_not_hold_back_startup() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _memo = crate::tmux::AgentAvailabilityGuard::capture();
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&["claude"]),
+            false,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        app.suppress_first_run_dialogs = true;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.available_tools_rx = Some(rx);
+        app.pending_forced_tool_detection = true;
+        let tools = AvailableTools::with_tools(&["claude"]);
+        tx.send(DetectedTools {
+            tools,
+            plugin_revision: None,
+        })
+        .unwrap();
+        app.poll_tool_detection();
+        assert!(!app.startup_dialogs_pending, "a re-check is queued");
+
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        app.available_tools_rx = Some(rx);
+        app.tool_detection = Some(ToolDetection {
+            cancel: Default::default(),
+            thread: None,
+            forced: true,
+        });
+        app.startup_dialogs_pending = true;
+        app.poll_tool_detection();
+        assert!(!app.startup_dialogs_pending, "a re-check is running");
+
+        app.home
+            .set_available_tools(AvailableTools::with_tools(&[]));
+        app.startup_dialogs_pending = true;
+        app.poll_tool_detection();
+        assert!(app.startup_dialogs_pending, "no agent yet: wait for it");
     }
 
     fn start_app_with_claude() -> App {
@@ -6315,6 +6601,7 @@ mod tests {
         app.available_tools_rx = Some(rx);
         tx.send(DetectedTools {
             tools: AvailableTools::with_tools(&["claude"]),
+            plugin_revision: None,
         })
         .unwrap();
         assert!(app.poll_tool_detection());
@@ -6443,6 +6730,7 @@ mod tests {
                 trust_review: None,
                 skip_on_create: false,
             },
+            form: None,
             daemon_id: None,
             request_key: "other-creation".into(),
             origin_epoch: "test".into(),

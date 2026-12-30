@@ -1056,6 +1056,22 @@ comes from that published snapshot. The session and its group hierarchy are
 committed before the receipt. A native client must apply a snapshot from the
 same epoch at or beyond that revision before acting on the new row.
 
+A Client that showed launch choices from the installed plugins passes
+`plugin_revision`, read from `GET /api/plugins/ui-state`. If the Daemon restarted
+or its plugins changed since, it creates nothing and returns `409` with
+`aoe-error-code: plugins_changed`. Refresh the choices and ask again. A request
+without `plugin_revision` is not checked.
+
+The initial launch is held to that accepted setup too. A change before the
+create commits returns the same refusal. After publication, a refused start
+keeps the Session stopped with its first prompt and a startup error. Neither
+queued work nor Daemon recovery can launch a replacement definition. An
+explicitly admitted start approves the current setup; a refused request does
+not. Interrupted first starts whose accepted setup cannot be proven wait for
+that explicit start instead of launching automatically. Until then, `/ensure`
+on such a Terminal session returns `409` `plugins_changed`; use `/start` or
+`/restart`.
+
 An omitted `profile` targets the served profile reported by `GET /api/about`, not
 the machine-default profile. Load project registries and launch defaults for that
 same profile until an explicit profile is selected.

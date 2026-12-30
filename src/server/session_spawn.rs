@@ -16,7 +16,7 @@ pub(crate) fn spawn_defaults_agent(instance: &Instance) -> (String, crate::sessi
         instance.repo_config_path(),
     );
     let key = crate::acp::pick_acp_agent_name(
-        &crate::acp::AgentRegistry::with_defaults(),
+        &crate::acp::AgentRegistry::with_snapshot(&instance.launch_plugins()),
         &config.session,
         &config.acp,
         &instance.tool,
@@ -46,6 +46,11 @@ impl InitialTurn {
 
 /// Validated creation inputs shared by HTTP and plugin callers.
 pub(crate) struct StructuredSessionSpec {
+    /// The registry the Client acknowledged, retained only for this initial create.
+    pub accepted_plugins: Option<(
+        crate::session::initial_launch::Acceptance,
+        Arc<crate::plugin::PluginRegistry>,
+    )>,
     pub title: Option<String>,
     pub title_typed: bool,
     pub size: Option<crate::daemon::TerminalSize>,
@@ -280,6 +285,7 @@ pub(crate) async fn spawn_structured_session(
             workspace,
             repo_base_branches,
             scratch,
+            accepted_plugins,
             trust_hooks,
             trust_review,
             skip_on_create,
@@ -311,6 +317,11 @@ pub(crate) async fn spawn_structured_session(
             cli,
             requested,
         } = spec;
+        let check_plugins = || match &accepted_plugins {
+            Some((acceptance, _)) => acceptance.check(Some(worker_state.runtime.epoch())),
+            None => Ok(()),
+        };
+        check_plugins()?;
 
         // Blank resolves against the profile-merged config in the builder.
         let sandbox_image = sandbox_image.unwrap_or_default();
@@ -426,6 +437,7 @@ pub(crate) async fn spawn_structured_session(
             &title_refs,
             &branch_refs,
             &profile,
+            accepted_plugins.as_ref().map(|(_, plugins)| Arc::clone(plugins)),
         )?;
         plan.requested = requested;
         let instance = &mut plan.result.instance;
@@ -541,7 +553,11 @@ pub(crate) async fn spawn_structured_session(
                 LifecycleOperation::Launch, Instance::LIFECYCLE_RESERVATION_TTL, crate::time::Timestamp::now(),
             )?;
             instance.status = Status::Creating;
-            store.update(|rows, groups| {
+            if let Some((acceptance, _)) = &accepted_plugins {
+                acceptance.check(Some(worker_state.runtime.epoch()))?;
+                crate::session::initial_launch::record(&instance.id, generation, acceptance)?;
+            }
+            let publication = store.update(|rows, groups| {
                 anyhow::ensure!(!rows.iter().any(|row| row.id == instance.id), "created session already exists");
                 if cli.is_some() && crate::session::is_duplicate_session(rows.iter(), &instance.title, &instance.project_path, None) {
                     return Err(CliDuplicateSession(crate::session::duplicate_session_error(&instance.title)).into());
@@ -549,7 +565,9 @@ pub(crate) async fn spawn_structured_session(
                 rows.push(instance.clone());
                 *groups = crate::session::GroupTree::new_with_groups(std::slice::from_ref(instance), groups).get_all_groups();
                 Ok(())
-            })?;
+            });
+            // A failed sync can still have replaced the row. Retain its approval.
+            publication?;
             if let Some(progress) = progress.as_deref() {
                 progress.set_session_id(&instance.id);
             }
@@ -559,6 +577,8 @@ pub(crate) async fn spawn_structured_session(
         drop(namespace);
 
         creation_guard.phase(CreationPhase::Provisioning);
+        #[cfg(test)]
+        worker_state.session_service.pause_creation_provision(&instance.id);
         let (build_result, provision_error) = match plan.provision() {
             Ok(result) => (result, None),
             Err(failure) => {
@@ -567,13 +587,17 @@ pub(crate) async fn spawn_structured_session(
             }
         };
         let mut instance = build_result.instance;
+        if let Some((_, plugins)) = &accepted_plugins {
+            instance.bind_initial_plugins(Arc::clone(plugins));
+        }
         let mut build_warnings = build_result.warnings;
         let created_worktree = build_result.created_worktree;
         let created_workspace_worktrees = build_result.created_workspace_worktrees;
         let mut validation_error = None;
         let agent_effort = if provision_error.is_none() {
             let (agent_key, resolved_config) = spawn_defaults_agent(&instance);
-            let acp_registry = crate::acp::AgentRegistry::with_defaults();
+            let launch_plugins = instance.launch_plugins();
+            let acp_registry = crate::acp::AgentRegistry::with_snapshot(&launch_plugins);
             let defaults = resolved_config.acp.acp_defaults_for(&agent_key);
             // Preserve the explicit request model separately (trimmed to match the
             // resolver's normalization) so a terminal fallback below can keep it while
@@ -605,6 +629,7 @@ pub(crate) async fn spawn_structured_session(
                 };
                 let choice = StructuredChoice {
                     tool: &instance.tool,
+                    plugins: &launch_plugins,
                     agent_name: instance.agent_name.as_deref(),
                     command_override: &instance.command,
                     sandboxed: instance.is_sandboxed(),
@@ -617,7 +642,7 @@ pub(crate) async fn spawn_structured_session(
                         skip_on_create,
                     ),
                 };
-                if let Err(error) = validate_structured_choice(&choice, &resolved_config) {
+                if let Err(error) = validate_structured_choice(&choice, &resolved_config, &acp_registry) {
                     if matches!(error, StructuredChoiceError::NotCapable(_))
                         || instance.agent_name.is_some()
                         || instance.acp_effort.is_some()
@@ -723,6 +748,12 @@ pub(crate) async fn spawn_structured_session(
         match rollback {
             Ok(result) => {
                 if matches!(result.disposition, DeletionDisposition::Removed | DeletionDisposition::AlreadyGone) {
+                    if accepted_plugins.is_some() {
+                        if let Err(error) = crate::session::initial_launch::forget(&result.session_id, generation) {
+                            tracing::warn!(target: "session.create", session = %result.session_id,
+                                "could not discard a rolled-back first-start approval: {error:#}");
+                        }
+                    }
                     if let Err(error) = crate::server::api::sessions::release_removed_session_locks_blocking(
                         worker_state.clone(), &result.session_id, &storage_profile,
                     ) {
@@ -787,7 +818,10 @@ pub(crate) async fn spawn_structured_session(
             rollback(native, instance, provisioning_failed);
             return Err(error);
         }
-        let creation = match provision_error.or(validation_error) {
+        if let Some((_, plugins)) = &accepted_plugins {
+            instance.bind_initial_plugins(Arc::clone(plugins));
+        }
+        let creation = match check_plugins().err().or(provision_error).or(validation_error) {
             Some(error) => Err(error),
             None => creation_guard
                 .check()
@@ -800,6 +834,7 @@ pub(crate) async fn spawn_structured_session(
                     Ok(())
                 })
                 .and_then(|()| {
+                    check_plugins()?;
                     creation_guard.phase(CreationPhase::CreateHooks);
                     if let Some(sandbox) = instance.sandbox_info.as_ref().filter(|_| pull_latest_image) {
                         pull_latest(&sandbox.image, progress.as_deref(), &creation_guard.cancellation())?;
@@ -834,15 +869,15 @@ pub(crate) async fn spawn_structured_session(
                 })
                 .and_then(|()| creation_guard.check().map_err(anyhow::Error::from)),
         };
-        if let Err(error) = creation {
+        if let Err(error) = creation.and_then(|()| check_plugins()) {
             rollback(native, instance, provisioning_failed);
-            return Err(error);
+            return Err(check_plugins().err().unwrap_or(error));
         }
 
         if cli.is_some() && !instance.is_structured() {
-            if let Err(error) = creation_guard.commit() {
+            if let Err(error) = creation_guard.commit(accepted_plugins.as_ref().map(|(acceptance, _)| acceptance)) {
                 rollback(native, instance, false);
-                return Err(error.into());
+                return Err(error);
             }
             let _namespace = runtime.block_on(worker_state.profile_namespace.read());
             let _submission = runtime.block_on(worker_state.session_service.prompt_submission(&instance.id));
@@ -906,24 +941,35 @@ pub(crate) async fn spawn_structured_session(
         // With no on_create, this is where a missing image is pulled, under the create's cancel.
         let cancel = creation_guard.cancellation();
         let hooks = instance.run_pre_launch_hooks(false, store, Some(&creation_progress), Some(generation), &cancel);
-        if let Err(error) = hooks {
+        if let Err(error) = hooks.and_then(|()| check_plugins()) {
             rollback(native, instance, false);
-            return Err(crate::server::session_service::CreationCancelled::or_error(&cancel, error));
+            return Err(check_plugins().err().unwrap_or_else(||
+                crate::server::session_service::CreationCancelled::or_error(&cancel, error)));
         }
-        if let Err(error) = creation_guard.commit() {
+        if let Err(error) = creation_guard.commit(accepted_plugins.as_ref().map(|(acceptance, _)| acceptance)) {
             rollback(native, instance, false);
-            return Err(error.into());
+            return Err(error);
         }
 
+        #[cfg(test)]
+        worker_state.session_service.pause_initial_launch(&instance.id);
         let namespace = runtime.block_on(worker_state.profile_namespace.read());
         let submission = runtime.block_on(worker_state.session_service.prompt_submission(&instance.id));
         let guard = lock.blocking_lock();
         let mut acp_reservation = None;
         let post_hooks: anyhow::Result<()> = (|| {
             if instance.is_structured() {
+                crate::session::initial_launch::check(
+                    &instance.id, generation, Some(worker_state.runtime.epoch()),
+                )?;
                 let _ownership = instance.reacquire_launch_locks_after_hooks(store, generation, Ok(()))?;
                 let kind = crate::acp::supervisor::ResumeKind::spawn(instance.acp_session_id.is_some());
-                acp_reservation = match runtime.block_on(worker_state.acp_supervisor.begin_resume(&instance.id, kind, crate::process::worker_registry::ResumeAuthority::Explicit)) {
+                let authority = if accepted_plugins.is_some() {
+                    crate::process::worker_registry::ResumeAuthority::Automatic
+                } else {
+                    crate::process::worker_registry::ResumeAuthority::Explicit
+                };
+                acp_reservation = match runtime.block_on(worker_state.acp_supervisor.begin_resume(&instance.id, kind, authority)) {
                     Ok(crate::acp::supervisor::ResumeReservationOutcome::Reserved(lease)) => Some(lease),
                     Err(crate::acp::supervisor::SupervisorError::CapacityFull { .. }) => None,
                     Ok(crate::acp::supervisor::ResumeReservationOutcome::AlreadyPresent) => {
@@ -988,8 +1034,17 @@ pub(crate) async fn spawn_structured_session(
                 );
                 return Err(error);
             }
-            // Archiving during hooks preserves the row but refuses ACP admission.
-            if !error.is::<crate::session::StartBlocked>() {
+            if initial_launch_refusal(&error).is_some() {
+                // The create committed. Keep its prompt and durable gate even if settling fails.
+                if let Err(settle) = settle_initial_launch_refusal_blocking(&native, &instance.id, generation, &error) {
+                    tracing::warn!(target: "session.create", session = %instance.id,
+                        "could not settle a refused first start: {settle:#}");
+                }
+                instance.status = Status::Stopped;
+                instance.last_error.set(error.to_string());
+                worker_state.acp_supervisor.publish_startup_error(&instance.id, error.to_string());
+            } else if !error.is::<crate::session::StartBlocked>() {
+                // Archiving during hooks also preserves the row but refuses ACP admission.
                 rollback(native, instance, false);
                 return Err(error);
             }
@@ -1050,7 +1105,7 @@ pub(crate) async fn spawn_structured_session(
             if let Some((
                 id,
                 tool,
-                agent_override,
+                _agent_override,
                 model,
                 effort,
                 effort_explicit,
@@ -1067,15 +1122,7 @@ pub(crate) async fn spawn_structured_session(
             )) = acp_spawn_target
             {
                 let reservation = acp_reservation.expect("spawn target owns its ACP lease");
-                let agent = service
-                    .acp_supervisor
-                    .pick_agent_for_tool(
-                        &tool,
-                        agent_override.as_deref(),
-                        &source_profile,
-                        &config_path,
-                    )
-                    .await;
+                let agent = spawn_defaults_agent(&instance).0;
                 let command_override =
                     crate::acp::supervisor::command_override_for_spawn(&tool, &command);
                 let cwd = std::path::PathBuf::from(project_path);
@@ -1114,6 +1161,7 @@ pub(crate) async fn spawn_structured_session(
                     };
                     let check_id = id.clone();
                     let check_config_path = config_path.clone();
+                    let check_epoch = spawn_state.runtime.epoch().to_owned();
                     let checked = tokio::task::spawn_blocking(move || {
                         use crate::session::SessionStore;
                         let validation = (|| -> anyhow::Result<()> {
@@ -1132,6 +1180,11 @@ pub(crate) async fn spawn_structured_session(
                             // `before_session` hook ran: the session may no
                             // longer launch (#4116).
                             row.ensure_startable()?;
+                            crate::session::initial_launch::check(
+                                &check_id,
+                                generation,
+                                Some(&check_epoch),
+                            )?;
                             // The creation dropped its launch reservation when
                             // its registration window closed, so the generation
                             // it published is the ownership proof here. Every
@@ -1214,9 +1267,17 @@ pub(crate) async fn spawn_structured_session(
                             .await
                             .map_err(|error| {
                                 launch_cause = error.startup_cause();
-                                anyhow::anyhow!(crate::server::api::structured_spawn_error_message(
-                                    &error, &agent
-                                ))
+                                let error = anyhow::Error::new(error);
+                                if initial_launch_refusal(&error).is_some() {
+                                    error
+                                } else {
+                                    anyhow::anyhow!(
+                                        crate::server::api::structured_spawn_error_message(
+                                            error.downcast_ref().expect("supervisor error"),
+                                            &agent
+                                        )
+                                    )
+                                }
                             }),
                     };
                     if let Err(error) = &spawned {
@@ -1242,6 +1303,7 @@ pub(crate) async fn spawn_structured_session(
                     }
                 });
             } else if !response_instance.is_structured()
+                && response_instance.status != crate::session::Status::Stopped
                 && response_instance.pending_initial_turn.is_some()
             {
                 let id = response_instance.id.clone();
@@ -1295,10 +1357,13 @@ async fn admit_created_sandbox(
 ) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || {
         let mut row = row;
+        crate::session::initial_launch::check(&row.id, row.lifecycle_generation, None)?;
         if !row.is_sandboxed() {
             return Ok(());
         }
-        row.ensure_sandbox_launchable(&*native)
+        let admitted = row.ensure_sandbox_launchable(&*native);
+        crate::session::initial_launch::check(&row.id, row.lifecycle_generation, None)?;
+        admitted
     })
     .await
     .map_err(anyhow::Error::from)?
@@ -1327,6 +1392,99 @@ async fn acquire_spawn_guards(
     tokio::select! {
         guards = acquire => Some(guards),
         () = cancelled.cancelled() => None,
+    }
+}
+
+pub(crate) fn initial_launch_refusal(
+    error: &anyhow::Error,
+) -> Option<&crate::session::initial_launch::Refused> {
+    error.chain().find_map(|cause| cause.downcast_ref())
+}
+
+/// Reconstitute only an admission that this Daemon can still honor.
+pub(crate) fn bind_initial_plugins_for_launch(
+    instance: &mut Instance,
+    epoch: &str,
+) -> anyhow::Result<()> {
+    if let Some(admission) = crate::session::initial_launch::pending(&instance.id)? {
+        admission.acceptance.check(Some(epoch))?;
+        let (identity, plugins) = crate::plugin::registry_snapshot();
+        anyhow::ensure!(
+            admission.generation == instance.lifecycle_generation
+                && admission.acceptance.registry == identity,
+            crate::session::initial_launch::Refused::ChangedSetup
+        );
+        instance.bind_initial_plugins(plugins);
+    } else {
+        instance.clear_initial_plugins();
+    }
+    Ok(())
+}
+
+/// The saved admission remains the authority if this status write is interrupted.
+fn settle_initial_launch_refusal_blocking(
+    native: &super::session_store::NativeSessionStore,
+    id: &str,
+    generation: u64,
+    error: &anyhow::Error,
+) -> anyhow::Result<()> {
+    use crate::session::{LifecycleOperation, SessionStore, Status};
+    let _title = crate::session::acquire_session_title_lock(id)?;
+    let _lifecycle = native.storage().acquire_instance_lifecycle_lock(id)?;
+    let store: &dyn SessionStore = native;
+    let mut settled = None;
+    store.update(|rows, _| {
+        let row = rows
+            .iter_mut()
+            .find(|row| row.id == id)
+            .ok_or(crate::session::LifecycleReservationError::Superseded)?;
+        anyhow::ensure!(
+            row.lifecycle_generation == generation,
+            crate::session::LifecycleReservationError::Superseded
+        );
+        row.status = Status::Stopped;
+        row.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
+        settled = Some(row.clone());
+        Ok(())
+    })?;
+    native.adopt_last_error(&settled.expect("updated row"), error.to_string())
+}
+
+/// Settle a failed first-start check without consuming its durable gate or prompt.
+pub(crate) async fn refuse_initial_launch(
+    state: &Arc<super::AppState>,
+    id: &str,
+    profile: &str,
+    generation: u64,
+    error: anyhow::Error,
+) {
+    let message = error.to_string();
+    let namespace = state.profile_namespace.read().await;
+    // Prompt wake can be waiting for this failure under the submission guard.
+    let lock = state.instance_lock(id).await;
+    let guard = lock.lock().await;
+    let (state_for_store, profile, session_id) = (state.clone(), profile.to_owned(), id.to_owned());
+    // Opening the store blocks, so it belongs on the blocking pool with the write.
+    if let Err(failure) = tokio::task::spawn_blocking(move || {
+        // Named, so the commit also mirrors the stopped status into the live rows.
+        let native = super::session_store::NativeSessionStore::open(
+            state_for_store,
+            &profile,
+            Some(session_id.clone()),
+        )?;
+        settle_initial_launch_refusal_blocking(&native, &session_id, generation, &error)
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()))
+    {
+        tracing::warn!(target: "acp.supervisor", session = %id,
+            "could not settle a refused first start: {failure:#}");
+    }
+    drop(guard);
+    drop(namespace);
+    state.acp_supervisor.publish_startup_error(id, message);
+    if let Err(error) = state.runtime.publish(state).await {
+        tracing::warn!(target: "server.runtime", "could not publish a refused first start: {error:#}");
     }
 }
 
@@ -1450,6 +1608,7 @@ mod tests {
             let state = crate::server::test_support::build_test_app_state(Vec::new());
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             let spec = StructuredSessionSpec {
+                accepted_plugins: None,
                 title: Some("hook rollback".into()),
                 title_typed: false,
                 size: None,
@@ -1621,6 +1780,7 @@ mod tests {
             });
             let title = format!("setup-pull-{own}-{shared}");
             let spec = StructuredSessionSpec {
+                accepted_plugins: None,
                 title: Some(title.clone()),
                 title_typed: true,
                 size: None,
@@ -1914,6 +2074,7 @@ mod tests {
             let state = crate::server::test_support::build_test_app_state(peers.clone());
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             let spec = StructuredSessionSpec {
+                accepted_plugins: None,
                 suggestion: None,
                 title: Some("hooked".into()),
                 title_typed: true,

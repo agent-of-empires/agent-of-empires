@@ -106,6 +106,9 @@ pub struct SpawnConfig {
     pub generation: u64,
     /// Producer cancellation and pre-publication runner identity for the admitted epoch.
     pub launch_lease: Option<crate::acp::runner_lifecycle::Lease>,
+    /// A bound import lists before a Session or durable launch admission exists.
+    /// Checked under the registry lock at the in-process adapter's physical birth.
+    pub initial_acceptance: Option<crate::session::initial_launch::Acceptance>,
     pub claude_store_pin: Option<crate::session::capture::ClaudeStorePin>,
     /// Trusted environment before the current hook overlay or Claude routing.
     pub base_host_environment: Vec<(String, String)>,
@@ -676,7 +679,13 @@ pub(super) fn spawn_subprocess(
             .kill_on_drop(true);
         cmd = owned;
     }
-    let mut child = cmd.spawn().map_err(|e| {
+    let spawned = match config.initial_acceptance.as_ref() {
+        Some(acceptance) => acceptance
+            .with_birth(|| Ok(cmd.spawn()))
+            .map_err(AcpError::InitialLaunchRefused)?,
+        None => cmd.spawn(),
+    };
+    let mut child = spawned.map_err(|e| {
         warn!(
             target: "acp.protocol.spawn",
             command = %config.spec.command,

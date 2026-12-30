@@ -23,7 +23,35 @@ impl HomeView {
     /// Replace available tools (used after re-check from no-agents dialog).
     pub fn set_available_tools(&mut self, tools: AvailableTools) {
         tracing::debug!(target: "tui.home", count = tools.available_list().len(), "available tools refreshed");
+        if let Some(dialog) = self.new_dialog.as_mut() {
+            if dialog.refresh_available_tools(tools.clone()) {
+                self.drop_creation_prompts();
+            }
+        }
         self.available_tools = tools;
+    }
+
+    /// Drops what the open form still waits on: it was asked for the agent as it was.
+    fn drop_creation_prompts(&mut self) {
+        let mut dropped = self.pending_extension_offer.take().is_some();
+        dropped |= self.extension_install_dialog.take().is_some();
+        dropped |= self.hooks_install_dialog.take().is_some();
+        dropped |= self.volume_ignores_glob_dialog.take().is_some();
+        self.pending_extension_install_data = None;
+        self.pending_hooks_install_data = None;
+        self.pending_volume_ignores_glob_data = None;
+        // A prompt reopened by a failed creation holds that request, not this form's.
+        if self.repo_trust_dialog.is_some() && self.pending_repo_trust_recovery.is_none() {
+            self.cancel_repo_trust();
+            dropped = true;
+        }
+        // A sent answer is still reported, but no longer starts the session.
+        if let Some(pending) = self.pending_extension_decision.as_mut() {
+            pending.stale = true;
+        }
+        if let Some(dialog) = self.new_dialog.as_mut().filter(|_| dropped) {
+            dialog.interrupt_submit();
+        }
     }
 
     pub fn show_changelog(&mut self, from_version: Option<String>) {

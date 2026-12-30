@@ -252,6 +252,17 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                 );
                 match timeout(Duration::from_secs(3), attach).await {
                     Ok(Ok(())) => {
+                        // The live runner proves the accepted birth; no new process was created.
+                        let completed_id = id.clone();
+                        let generation = target.lifecycle_generation;
+                        let completed = tokio::task::spawn_blocking(move || {
+                            crate::session::initial_launch::complete(&completed_id, generation)
+                        })
+                        .await;
+                        if !matches!(completed, Ok(Ok(()))) {
+                            tracing::warn!(target: "acp.supervisor", session = %id,
+                                "could not consume the attached worker first-start approval: {completed:?}");
+                        }
                         // Flagged only once attached: a failed attach respawns on the current binary.
                         // An old build kept for `sandbox.required` is flagged too, to be replaced
                         // once the setting allows it.
@@ -440,6 +451,23 @@ async fn report_spawn_failure(
     ) {
         return;
     }
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = cause {
+        if let Some(refusal) = current.downcast_ref::<crate::session::initial_launch::Refused>() {
+            if let Ok(state) = service.native_state() {
+                crate::server::session_spawn::refuse_initial_launch(
+                    &state,
+                    &target.id,
+                    &target.source_profile,
+                    target.lifecycle_generation,
+                    anyhow::anyhow!(refusal.to_string()),
+                )
+                .await;
+            }
+            return;
+        }
+        cause = current.source();
+    }
     let message = format!("Failed to start structured view agent {agent:?}: {error}");
     tracing::warn!(target: "acp.supervisor", session = %target.id, agent = %agent,
         "structured view spawn failed: {message}");
@@ -552,20 +580,35 @@ async fn build_spawn_request(
             inst.workspace_info.clone(),
         )
     };
+    let epoch = state.runtime.epoch().to_owned();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let mut instance = instance;
+        crate::server::session_spawn::bind_initial_plugins_for_launch(&mut instance, &epoch)?;
+        let agent = crate::server::session_spawn::spawn_defaults_agent(&instance).0;
+        Ok::<_, anyhow::Error>((instance, agent))
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|result| result);
+    let (instance, agent) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            drop(exclusion);
+            crate::server::session_spawn::refuse_initial_launch(
+                &state,
+                &target.id,
+                &target.source_profile,
+                target.lifecycle_generation,
+                error,
+            )
+            .await;
+            return Err(PrepFailure::Reported);
+        }
+    };
     let config_path = instance.repo_config_path().to_path_buf();
-    // From the same read as `account`: a wake can have moved the session to another account
-    // since the target was taken.
     let tool = instance.tool.clone();
     let command = instance.command.clone();
     let yolo_mode = instance.yolo_mode;
-    let agent = supervisor
-        .pick_agent_for_tool(
-            &tool,
-            instance.agent_name.as_deref(),
-            &target.source_profile,
-            &config_path,
-        )
-        .await;
     let (native, exclusion) = crate::server::session_store::NativeSessionStore::open_for_launch(
         state.clone(),
         &instance,
@@ -574,13 +617,29 @@ async fn build_spawn_request(
     .await
     .map_err(|_| PrepFailure::Raced)?;
     let account = super::launch_account(&instance);
-    let (sandbox_info, _exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
+    let ensured = crate::server::acp_sandbox::ensure_container_for_session(
         native.clone(),
         instance,
         exclusion,
     )
-    .await
-    {
+    .await;
+    if let Err(error) = crate::session::initial_launch::check(
+        &target.id,
+        target.lifecycle_generation,
+        Some(state.runtime.epoch()),
+    ) {
+        drop(ensured);
+        crate::server::session_spawn::refuse_initial_launch(
+            &state,
+            &target.id,
+            &target.source_profile,
+            target.lifecycle_generation,
+            error,
+        )
+        .await;
+        return Err(PrepFailure::Reported);
+    }
+    let (sandbox_info, _exclusion) = match ensured {
         Ok(info) => info,
         // A stop that won during preparation is a cancellation, whatever the preparation returned.
         Err(_) if cancelled.is_cancelled() => return Err(PrepFailure::Cancelled),

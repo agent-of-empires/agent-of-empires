@@ -704,6 +704,15 @@ pub type RewriteFuture<'a> =
 /// Rewrites the resolved set for one session. An implementation with no applicable hook
 /// returns the servers unchanged.
 pub trait McpRewriter: Send + Sync {
+    /// Bind first-create resolution to the declarations accepted by its caller.
+    /// Custom rewriters without registry-backed declarations keep their own behavior.
+    fn with_registry_snapshot(
+        &self,
+        _registry: Arc<crate::plugin::PluginRegistry>,
+    ) -> Option<Arc<dyn McpRewriter>> {
+        None
+    }
+
     fn rewrite<'a>(
         &'a self,
         ctx: &'a McpRewriteContext,
@@ -739,6 +748,16 @@ static REWRITER: Mutex<Option<Arc<dyn McpRewriter>>> = Mutex::new(None);
 
 fn current_rewriter() -> Option<Arc<dyn McpRewriter>> {
     REWRITER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(crate) fn rewriter_from_snapshot(
+    registry: Arc<crate::plugin::PluginRegistry>,
+) -> Option<Arc<dyn McpRewriter>> {
+    current_rewriter().map(|rewriter| {
+        rewriter
+            .with_registry_snapshot(registry)
+            .unwrap_or(rewriter)
+    })
 }
 
 pub fn set_rewriter(rewriter: Option<Arc<dyn McpRewriter>>) {

@@ -707,6 +707,7 @@ pub fn spawn_request(session_id: &str) -> SpawnRequest {
 pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
     SpawnConfig {
         launch_lease: None,
+        initial_acceptance: None,
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
         wrapper_substitution: None,

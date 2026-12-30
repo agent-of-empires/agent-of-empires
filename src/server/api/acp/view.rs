@@ -146,12 +146,14 @@ pub async fn acp_enable(
         let project_path = instance.repo_config_path().to_path_buf();
         let tool = instance.tool.clone();
         let agent_name = instance.agent_name.clone();
+        let registry = crate::acp::AgentRegistry::with_defaults();
         tokio::task::spawn_blocking(move || {
             super::super::sessions::agent_is_acp_capable(
                 &profile,
                 &project_path,
                 &tool,
                 agent_name.as_deref(),
+                &registry,
             )
         })
         .await

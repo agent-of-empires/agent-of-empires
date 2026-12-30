@@ -20,6 +20,10 @@ pub async fn list_agent_sessions(
     profile: &str,
     import: Option<ImportLaunch>,
     owned: &Owned,
+    accepted: Option<&(
+        crate::session::initial_launch::Acceptance,
+        std::sync::Arc<crate::plugin::PluginRegistry>,
+    )>,
 ) -> Result<ImportableList, ListSessionsError> {
     let profile_owned = profile.to_string();
     let (cfg, launch_cfg, command_override) = tokio::task::spawn_blocking(move || {
@@ -34,7 +38,11 @@ pub async fn list_agent_sessions(
     })
     .await
     .map_err(|e| ListSessionsError::Failed(format!("config load task failed: {e}")))?;
-    let registry = AgentRegistry::with_defaults();
+    // A create resolves its adapter only from the setup it was accepted under.
+    let registry = match accepted {
+        Some((_, plugins)) => AgentRegistry::with_snapshot(plugins),
+        None => AgentRegistry::with_defaults(),
+    };
     let row = listable_row(&registry, agent)?;
     let launch_cfg = launch_cfg.as_ref().unwrap_or(&cfg);
     if !launches_row(&registry, &row, agent, launch_cfg, &command_override) {
@@ -44,7 +52,8 @@ pub async fn list_agent_sessions(
     if row.spec.adapter_ref().is_none() && !crate::acp::command_lookup::command_present(&row.spec) {
         return Err(ListSessionsError::NotInstalled);
     }
-    let list = list_from_row(agent, row.clone(), &cfg, profile, owned).await?;
+    let acceptance = accepted.map(|(acceptance, _)| acceptance.clone());
+    let list = list_from_row(agent, row.clone(), &cfg, profile, owned, acceptance).await?;
     // A plugin updated while its adapter answered may launch another one.
     if row.source != AcpAgentSource::Builtin
         && AgentRegistry::with_defaults().resolved(agent) != Some(&row)
@@ -102,6 +111,7 @@ async fn list_from_row(
     cfg: &crate::session::Config,
     profile: &str,
     owned: &Owned,
+    initial_acceptance: Option<crate::session::initial_launch::Acceptance>,
 ) -> Result<ImportableList, ListSessionsError> {
     let mut spec = row.spec.clone();
     if spec.command.contains("${aoe_data_dir}") {
@@ -127,6 +137,7 @@ async fn list_from_row(
     .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
     let config = SpawnConfig {
         launch_lease: None,
+        initial_acceptance,
         wrapper_substitution: None,
         agent_key: agent.to_string(),
         tool: agent.to_string(),
@@ -266,7 +277,7 @@ mod tests {
             })
         };
         for launch in [None, import()] {
-            let list = list_agent_sessions("zeta", "", launch, &owned).await;
+            let list = list_agent_sessions("zeta", "", launch, &owned, None).await;
             assert_eq!(list.unwrap().sessions.len(), 1);
         }
         std::fs::write(
@@ -275,7 +286,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            list_agent_sessions("zeta", "", import(), &owned).await,
+            list_agent_sessions("zeta", "", import(), &owned, None).await,
             Err(ListSessionsError::OtherAdapter)
         ));
 
@@ -297,11 +308,12 @@ mod tests {
             );
             std::fs::remove_file(&hold).unwrap();
         };
-        let (listed, ()) = tokio::join!(list_agent_sessions("zeta", "", None, &owned), replace);
+        let (listed, ()) =
+            tokio::join!(list_agent_sessions("zeta", "", None, &owned, None), replace);
         assert!(matches!(listed, Err(ListSessionsError::PluginChanged)));
 
         let cfg = crate::session::Config::default();
-        let gone = list_from_row("zeta", row, &cfg, "", &owned).await;
+        let gone = list_from_row("zeta", row, &cfg, "", &owned, None).await;
         assert!(matches!(gone, Err(ListSessionsError::PluginChanged)));
     }
 
@@ -334,7 +346,7 @@ done
             ],
             ..Default::default()
         };
-        let list = list_from_row("pi", row, &cfg, "", &Owned::default())
+        let list = list_from_row("pi", row, &cfg, "", &Owned::default(), None)
             .await
             .unwrap();
         assert_eq!(list.sessions[0].session_id, "pi-wrapper");

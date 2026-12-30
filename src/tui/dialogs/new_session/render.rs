@@ -174,9 +174,30 @@ struct ConfirmPrompt {
 
 impl NewSessionDialog {
     fn confirm_prompt(&self, theme: &Theme, cols: u16) -> Option<ConfirmPrompt> {
+        let lost: Vec<&str> = [
+            "without a sandbox",
+            "without a worktree",
+            "with Yolo mode on",
+            "in the terminal view",
+        ]
+        .into_iter()
+        .zip(self.weaker())
+        .filter_map(|(words, lost)| lost.then_some(words))
+        .collect();
         let (text, selected) = match (self.confirm_create_dir, self.confirm_host_fork) {
-            (Some(selected), _) => ("⚠ Path does not exist. Create?", selected),
-            (None, Some(selected)) => ("⚠ Sandbox is your default. Fork on the host?", selected),
+            (Some(selected), _) => ("⚠ Path does not exist. Create?".to_string(), selected),
+            (None, Some(selected)) if !lost.is_empty() => (
+                format!(
+                    "⚠ {} would run {}. Start it that way?",
+                    self.selected_tool(),
+                    lost.join(", ")
+                ),
+                selected,
+            ),
+            (None, Some(selected)) => (
+                "⚠ Sandbox is your default. Fork on the host?".to_string(),
+                selected,
+            ),
             (None, None) => return None,
         };
         let answer = |choice: bool, label| {
@@ -189,7 +210,7 @@ impl NewSessionDialog {
         };
         let (yes, no) = (answer(true, "[y]es"), answer(false, "[N]o"));
         let [yes_width, no_width] = [&yes, &no].map(|span| span.width() as u16);
-        let mut question: Vec<Line> = wrap_prompt(text, cols as usize)
+        let mut question: Vec<Line> = wrap_prompt(&text, cols as usize)
             .into_iter()
             .map(|(_, row)| Line::styled(row, Style::default().fg(theme.error)))
             .collect();
@@ -232,6 +253,7 @@ impl NewSessionDialog {
         }
 
         let has_tool_selection = self.available_tools.len() > 1;
+        self.drawn_fields = Some(self.field_indices());
         let fields = self.field_indices();
         let dialog_width = 80;
         // Captured before the loop below shadows `area` per field, or the
@@ -255,7 +277,11 @@ impl NewSessionDialog {
         if fields.profile != super::FieldIndices::ABSENT {
             constraints.push(Constraint::Length(profile_field_height));
         }
-        constraints.extend([Constraint::Length(1); 2]);
+        constraints.push(Constraint::Length(1));
+        // The plugin offers' row, sized once the rest of the form is known.
+        let offers_at = constraints.len();
+        constraints.push(Constraint::Length(0));
+        constraints.push(Constraint::Length(1));
         for (field, height) in [
             (fields.issue_text, 1),
             (fields.more, 1),
@@ -294,7 +320,20 @@ impl NewSessionDialog {
                 _ => 0,
             })
             .sum();
-        let dialog_height = fields_height + 4; // +2 border, +2 margin
+        // A profile's custom agent of the same name is available, so it needs no plugin.
+        let missing: Vec<Line> = super::missing_agent_rows(
+            self.missing_plugin_agents.iter().filter(|offer| {
+                !self.available_tools.contains(&offer.agent)
+                    || self.unavailable_agent.as_ref() == Some(&offer.agent)
+            }),
+            dialog_width.min(area.width).saturating_sub(4) as usize,
+            area.height.saturating_sub(fields_height + 4) as usize,
+        )
+        .into_iter()
+        .map(|row| Line::styled(row, Style::default().fg(theme.dimmed)))
+        .collect();
+        constraints[offers_at] = Constraint::Length(missing.len() as u16);
+        let dialog_height = fields_height + missing.len() as u16 + 4; // +2 border, +2 margin
 
         if self.render_open_picker(
             frame,
@@ -413,6 +452,9 @@ impl NewSessionDialog {
         if has_tool_selection {
             self.focusable_rects.push((fields.tool, area));
         }
+        ci += 1;
+
+        frame.render_widget(Paragraph::new(missing), chunks[ci]);
         ci += 1;
 
         let area = chunks[ci];

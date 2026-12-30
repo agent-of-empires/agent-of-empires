@@ -57,6 +57,18 @@ impl HomeView {
             self.flash_status("A session is already being created");
             return Err(Box::new(request));
         }
+        // Every create from the New session form passes here, whatever it was asked on the way.
+        if self
+            .new_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.launch_is_stale())
+        {
+            self.set_available_tools(self.available_tools.clone());
+            if let Some(dialog) = &mut self.new_dialog {
+                dialog.interrupt_submit();
+            }
+            return Err(Box::new(request));
+        }
         // The daemon owns the creation, so a disconnected runtime must refuse
         // before a placeholder claims a row that nothing will ever commit.
         if !self.session_feed.mutations_available() {
@@ -73,6 +85,23 @@ impl HomeView {
         };
         if self.refuse_missing_creation_profile(&data.profile) {
             return Err(Box::new(request));
+        }
+        // Stamp once: recovery keeps the revision the first request accepted.
+        if data.plugin_revision.is_none() {
+            // CityHall has no plugin snapshot; an older Daemon explicitly sends no revision.
+            if self.plugin_revision.is_none()
+                && !self.session_feed.cityhall_mode()
+                && !self.plugin_ui.sends_no_revision()
+            {
+                let message = "Agent setup is still loading, so no session was created. Press Enter to try again.";
+                if let Some(dialog) = &mut self.new_dialog {
+                    dialog.refuse_submit(message);
+                } else {
+                    self.flash_status(message);
+                }
+                return Err(Box::new(request));
+            }
+            data.plugin_revision.clone_from(&self.plugin_revision);
         }
         // Pre-resolve the title with the same logic the daemon's builder runs,
         // so the placeholder and the committed row agree (otherwise an empty
@@ -154,7 +183,8 @@ impl HomeView {
             self.cursor = pos;
             self.update_selected();
         }
-        if let Some(dialog) = self.new_dialog.take() {
+        let form = self.new_dialog.take();
+        if let Some(dialog) = &form {
             dialog.remember_choices();
         }
 
@@ -176,6 +206,7 @@ impl HomeView {
         }
         self.pending_creation = Some(PendingCreation {
             request,
+            form,
             daemon_id: None,
             request_key: stub_id,
             origin_epoch,
@@ -421,6 +452,22 @@ impl HomeView {
                     }
                     return None;
                 }
+                Err(CommandFailure::PluginsChanged(message)) => {
+                    if let Some(pending) = self.settle_refused_creation(&stub_id) {
+                        self.plugin_ui.recheck_registry();
+                        match pending.form.filter(|_| self.new_dialog.is_none()) {
+                            Some(mut form) => {
+                                form.interrupt_submit();
+                                self.new_dialog = Some(form);
+                            }
+                            None => {
+                                self.info_dialog =
+                                    Some(InfoDialog::sized_to_fit("Creation Failed", &message))
+                            }
+                        }
+                    }
+                    return None;
+                }
                 Err(CommandFailure::Rejected(message)) => {
                     if self.settle_refused_creation(&stub_id).is_some() {
                         self.info_dialog =
@@ -628,7 +675,8 @@ impl HomeView {
             Ok(_) => {}
             Err(
                 crate::tui::session_feed::CommandFailure::Rejected(error)
-                | crate::tui::session_feed::CommandFailure::CreateHookFailed(error),
+                | crate::tui::session_feed::CommandFailure::CreateHookFailed(error)
+                | crate::tui::session_feed::CommandFailure::PluginsChanged(error),
             ) => {
                 tracing::warn!(target: "tui.home", %error, "creation cancellation at quit was refused");
             }
@@ -793,6 +841,7 @@ pub(super) fn wizard_create_body(
         retry_origin: None,
         parent_session_id: None,
         mcp_access: Some(data.mcp_access).filter(|level| !level.is_inherit()),
+        plugin_revision: data.plugin_revision.clone(),
         cli: None,
     }
 }

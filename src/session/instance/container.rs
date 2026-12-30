@@ -481,6 +481,7 @@ impl Instance {
             &self.id,
             &self.container_workdir(),
             self.is_yolo_mode(),
+            self.launch_plugins(),
         )
     }
 
@@ -697,6 +698,7 @@ impl Instance {
                     global_config.skills.auto_propagate,
                     Path::new(&self.container_workdir()),
                 ),
+                self.launch_plugins(),
             );
             let config = self.build_container_config_with(&launch_config, fold)?;
             self.finish_container_reuse(&container, &config, &command, &profile_config.session)?;
@@ -732,6 +734,7 @@ impl Instance {
                         global_config.skills.auto_propagate,
                         Path::new(&self.container_workdir()),
                     ),
+                    self.launch_plugins(),
                 );
                 let config = self.build_container_config(&launch_config)?;
                 // Built before its agent shared a credential file, so it
@@ -762,6 +765,7 @@ impl Instance {
                         &self.id,
                         &self.container_workdir(),
                         self.is_yolo_mode(),
+                        self.launch_plugins(),
                     )?;
                     container.start()?;
                     self.finish_container_reuse(
@@ -818,6 +822,7 @@ impl Instance {
             Some(command.as_str()),
             &profile_config.session,
             &self.id,
+            self.launch_plugins(),
         );
         let mut config = self.build_container_config(&launch_config)?;
         // The profile `spawn_prepared_launch` gives `scope_prefix_for`, so the
@@ -942,10 +947,11 @@ impl Instance {
     }
 
     fn container_agent_identity(&self) -> Result<String> {
-        container_config::container_agent_identity(
+        container_config::container_agent_identity_with_plugins(
             &self.tool,
             Some(&self.get_tool_command()),
             &self.source_profile,
+            self.launch_plugins(),
         )
         .context("cannot resolve the session's agent to check its sandbox container")
     }
@@ -960,10 +966,11 @@ impl Instance {
         command: &str,
         session_config: &crate::session::config::SessionConfig,
     ) -> Result<bool> {
-        if !container_config::agent_shares_credential_file(
+        if !container_config::agent_shares_credential_file_with_plugins(
             session_config,
             &self.tool,
             Some(command),
+            self.launch_plugins(),
         ) {
             return Ok(false);
         }
@@ -1413,8 +1420,14 @@ impl Instance {
     pub fn sandbox_login_request(&self) -> Option<SandboxLoginRequired> {
         let profile = self.effective_profile();
         let session_command = Some(self.command.as_str()).filter(|c| !c.is_empty());
-        let target =
-            container_config::login_target_with_command(&profile, &self.tool, session_command)?;
+        let session =
+            crate::session::config::profile_config::resolve_config_or_warn(&profile).session;
+        let target = container_config::login_target_with_plugins(
+            &session,
+            &self.tool,
+            session_command,
+            self.launch_plugins(),
+        )?;
         Some(self.login_required(&target))
     }
 
@@ -1463,18 +1476,12 @@ impl Instance {
         // shared credential mount, so gating on its file would hold the session for a login
         // the sandbox never reads. Only the env route below follows the repository too,
         // because the launch reads profile and repository for its adapter's allowlist.
-        let target = match repo_session {
-            Some(_) => container_config::login_target_with_session(
-                &config.profile.session,
-                &self.tool,
-                Some(&self.command),
-            ),
-            None => container_config::login_target_with_command(
-                &profile,
-                &self.tool,
-                Some(&self.command),
-            ),
-        }?;
+        let target = container_config::login_target_with_plugins(
+            &config.profile.session,
+            &self.tool,
+            Some(&self.command),
+            self.launch_plugins(),
+        )?;
         let gate = container_config::login_gate(
             mode,
             containers::get_container_runtime().kind,
@@ -1542,7 +1549,14 @@ impl Instance {
                     &resolved
                 }
             };
-            env = crate::acp::launch_env::effective_launch_env(agent, session, &env, request_env);
+            let registry = crate::acp::AgentRegistry::with_snapshot(&self.launch_plugins());
+            env = crate::acp::launch_env::effective_launch_env_in(
+                &registry,
+                agent,
+                session,
+                &env,
+                request_env,
+            );
         }
         LaunchAuth::from_env(&env)
     }
@@ -1674,6 +1688,7 @@ impl Instance {
             None
         };
 
+        let plugins = self.launch_plugins();
         container_config::build_container_config(
             &self.project_path,
             sandbox,
@@ -1682,7 +1697,8 @@ impl Instance {
                 Some(&self.get_tool_command()),
             )
             .with_selected_agent(selected_agent.as_deref())
-            .with_credential_fold(fold),
+            .with_credential_fold(fold)
+            .with_plugins(&plugins),
             container_config::SandboxYolo {
                 enabled: self.is_yolo_mode(),
             },

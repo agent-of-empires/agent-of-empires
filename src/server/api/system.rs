@@ -163,27 +163,21 @@ fn unavailable_agent_infos<'a>(
     listed: impl IntoIterator<Item = &'a str>,
 ) -> Vec<AgentInfo> {
     let listed: std::collections::HashSet<&str> = listed.into_iter().collect();
-    featured
-        .provided_agents()
-        .filter(|tool| !listed.contains(tool))
-        .filter_map(|tool| {
-            let availability =
-                crate::plugin::agent_integration::agent_availability(registry, featured, tool);
-            let (
-                Some(install_hint),
-                crate::plugin::agent_integration::AgentAvailability::Unavailable {
-                    plugin_id, ..
-                },
-            ) = (availability.install_hint(), availability)
-            else {
-                return None;
-            };
-            Some(AgentInfo {
+    crate::plugin::agent_integration::missing_plugin_agents(registry, featured)
+        .into_iter()
+        .filter(|offer| !listed.contains(offer.agent.as_str()))
+        .map(|offer| {
+            let crate::plugin::agent_integration::AgentPluginOffer {
+                plugin_id,
+                agent: tool,
+                install_command: install_hint,
+            } = offer;
+            AgentInfo {
                 kind: "plugin".to_string(),
-                name: tool.to_string(),
-                display_name: tool.to_string(),
+                name: tool.clone(),
+                display_name: tool.clone(),
                 icon: None,
-                binary: tool.to_string(),
+                binary: tool,
                 host_only: false,
                 always_yolo: false,
                 acp_always_yolo: false,
@@ -204,7 +198,7 @@ fn unavailable_agent_infos<'a>(
                     install_hint,
                 }),
                 default: false,
-            })
+            }
         })
         .collect()
 }
@@ -411,7 +405,8 @@ pub async fn list_agents(
         let agent_detect_as = &config.session.agent_detect_as;
         let tools = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
         let available = tools.available_list();
-        let acp_registry = crate::acp::AgentRegistry::with_defaults();
+        let registry = crate::plugin::registry();
+        let acp_registry = crate::acp::AgentRegistry::with_snapshot(&registry);
         // Global config, not `config` above: the allowlist is an operator
         // control and a profile override must not widen it (#3241).
         let policy = crate::acp::agent_policy::AgentPolicy::load();
@@ -446,7 +441,6 @@ pub async fn list_agents(
                 }
             })
             .collect::<Vec<_>>();
-        let registry = crate::plugin::registry();
         let plugin_agents = crate::plugin::agent_integration::catalog(
             &registry,
             crate::agents::builtin_tool_names(),
@@ -549,8 +543,14 @@ pub async fn list_agents(
         };
         for agent in agents.iter_mut() {
             if agent.acp_capable {
-                agent.acp_installed =
-                    adapter_installed(&agent.name, &config, &host_environment, &|| false);
+                agent.acp_installed = adapter_installed(
+                    &agent.name,
+                    &config,
+                    &host_environment,
+                    &|| false,
+                    &registry,
+                    &acp_registry,
+                );
                 if !agent.acp_installed {
                     let spec = acp_registry
                         .paired_agent(&agent.name)
@@ -566,6 +566,8 @@ pub async fn list_agents(
                 create_config.as_ref().unwrap_or(&config),
                 create_environment.as_deref().unwrap_or(&host_environment),
                 &hooks_apply,
+                &registry,
+                &acp_registry,
             );
         }
         // After the adapter checks, so a held agent stays unready for a structured create too.

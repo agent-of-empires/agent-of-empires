@@ -1049,7 +1049,7 @@ impl Instance {
             return std::borrow::Cow::Owned(command.clone());
         }
         std::borrow::Cow::Borrowed(
-            crate::agents::get_agent(&self.tool)
+            crate::agents::get_agent_with_snapshot(&self.tool, &self.launch_plugins())
                 .or_else(|| {
                     crate::plugin::bundled_agents::definitions()
                         .find(|agent| agent.name == self.tool)
@@ -1084,7 +1084,7 @@ impl Instance {
         self.declared_agent()
             .and_then(|declared| declared.contribution().command.clone())
             .or_else(|| {
-                crate::agents::get_agent(&self.tool)
+                crate::agents::get_agent_with_snapshot(&self.tool, &self.launch_plugins())
                     .or_else(|| {
                         crate::plugin::bundled_agents::definitions()
                             .find(|agent| agent.name == self.tool)
@@ -1566,7 +1566,9 @@ impl Instance {
         {
             return self.build_declared_launch_in(declared, stores, execution, unpinned, expected);
         }
-        if execution.is_none() && crate::agents::get_agent(&self.tool).is_none() {
+        if execution.is_none()
+            && crate::agents::get_agent_with_snapshot(&self.tool, &self.launch_plugins()).is_none()
+        {
             let config = crate::session::config::repo_config::resolve_config_with_repo(
                 &self.effective_profile(),
                 std::path::Path::new(&self.project_path),
@@ -1578,7 +1580,7 @@ impl Instance {
                 .is_some_and(|command| !command.trim().is_empty())
             {
                 let declared = crate::plugin::agent_integration::declared_agent(
-                    crate::plugin::registry(),
+                    self.launch_plugins(),
                     &self.tool,
                     config
                         .session

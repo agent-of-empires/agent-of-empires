@@ -317,7 +317,7 @@ mod tests {
             &[],
             None,
             PromptOrigin::Dashboard,
-            std::process::Command::spawn,
+            |command| command.spawn().map_err(anyhow::Error::new),
         );
         tmux(&["set-hook", "-gu", "after-new-session"]);
         created.unwrap();

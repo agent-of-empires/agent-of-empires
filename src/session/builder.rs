@@ -41,7 +41,7 @@ pub fn apply_agent_launch_config(
     }
 
     let command = match command_override {
-        "" => session.resolve_tool_command(&instance.tool),
+        "" => session.resolve_tool_command_with_plugins(&instance.tool, instance.launch_plugins()),
         set => set.to_string(),
     };
     if !command.is_empty() {
@@ -680,6 +680,7 @@ pub fn build_instance(
         existing_titles,
         existing_branches,
         profile,
+        None,
     )?
     .provision()
     .map_err(|failure| {
@@ -752,9 +753,12 @@ pub fn plan_instance(
     existing_titles: &[&str],
     existing_branches: &[&str],
     profile: &str,
+    plugins: Option<std::sync::Arc<crate::plugin::PluginRegistry>>,
 ) -> Result<InstancePlan> {
+    let launch_plugins = plugins.clone().unwrap_or_else(crate::plugin::registry);
     // Host-only agents cannot run in a sandbox or use worktrees.
-    let is_host_only = crate::agents::get_agent(&params.tool).is_some_and(|a| a.host_only);
+    let is_host_only = crate::agents::get_agent_with_snapshot(&params.tool, &launch_plugins)
+        .is_some_and(|a| a.host_only);
     if is_host_only && params.sandbox {
         bail!(
             "{} can only run on the host, not in a sandbox.",
@@ -805,9 +809,11 @@ pub fn plan_instance(
         .agent_command_override
         .get(&params.tool)
         .is_some_and(|command| !command.trim().is_empty());
-    if !overridden && crate::agents::get_agent(&params.tool).is_none() {
+    if !overridden
+        && crate::agents::get_agent_with_snapshot(&params.tool, &launch_plugins).is_none()
+    {
         let declared = crate::plugin::agent_integration::declared_agent(
-            crate::plugin::registry(),
+            launch_plugins.clone(),
             &params.tool,
             config
                 .session
@@ -1094,6 +1100,9 @@ pub fn plan_instance(
     }
 
     let mut instance = Instance::new(&final_title, &final_path);
+    if let Some(plugins) = plugins {
+        instance.bind_initial_plugins(plugins);
+    }
     if let Some(id) = params.session_id.clone() {
         instance.id = id;
     }
@@ -1112,12 +1121,12 @@ pub fn plan_instance(
         .get(&params.tool)
         .cloned()
         .unwrap_or_default();
-    instance.command = crate::agents::get_agent(&params.tool)
+    instance.command = crate::agents::get_agent_with_snapshot(&params.tool, &launch_plugins)
         .filter(|a| a.set_default_command)
         .map(|a| a.binary.to_string())
         .unwrap_or_default();
-    if let Some(notice) =
-        crate::agents::get_agent(&params.tool).and_then(crate::agents::AgentDef::lifecycle_notice)
+    if let Some(notice) = crate::agents::get_agent_with_snapshot(&params.tool, &launch_plugins)
+        .and_then(crate::agents::AgentDef::lifecycle_notice)
     {
         warnings.push(format!("{} is {notice}", params.tool));
         tracing::warn!(target: "session.builder", "agent '{}' is {notice}", params.tool);
@@ -1131,7 +1140,9 @@ pub fn plan_instance(
         &params.command_override,
         Some(params.yolo_mode),
     );
-    if instance.command.trim().is_empty() && crate::agents::get_agent(&params.tool).is_none() {
+    if instance.command.trim().is_empty()
+        && crate::agents::get_agent_with_snapshot(&params.tool, &launch_plugins).is_none()
+    {
         bail!(
             "No launch command resolved for custom agent '{}'. Config may have changed since validation.",
             params.tool
@@ -1370,16 +1381,20 @@ pub mod structured {
     /// Mirrors the server create path's capability re-validation; deliberately
     /// NOT the configured-default fallback (`pick_acp_agent_name`), which
     /// would make every tool look capable.
-    pub fn tool_acp_capable(tool: &str, config: &crate::session::Config) -> bool {
-        crate::acp::agent_registry::AgentRegistry::with_defaults()
-            .for_tool(tool)
-            .is_some()
+    pub fn tool_acp_capable(
+        tool: &str,
+        config: &crate::session::Config,
+        registry: &crate::acp::AgentRegistry,
+    ) -> bool {
+        registry.for_tool(tool).is_some()
             || config
                 .session
                 .agent_acp_cmd
                 .get(tool)
                 .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(tool, cmd).is_ok())
-            || crate::acp::inherited_acp_base(tool, &config.session.agent_detect_as).is_some()
+            || registry
+                .inherited_base(tool, &config.session.agent_detect_as)
+                .is_some()
     }
 
     /// Why a structured-view choice is refused before anything is provisioned.
@@ -1401,6 +1416,8 @@ pub mod structured {
     /// The session a structured-view choice is checked for.
     pub struct StructuredChoice<'a> {
         pub tool: &'a str,
+        /// The plugin registry whose launch inputs this choice accepts.
+        pub plugins: &'a std::sync::Arc<crate::plugin::PluginRegistry>,
         /// An explicit ACP agent overriding `tool`, as the web create's `agent_name`.
         pub agent_name: Option<&'a str>,
         /// The session's own command, as the web create's `command_override`;
@@ -1453,12 +1470,14 @@ pub mod structured {
     pub fn validate_structured_choice(
         choice: &StructuredChoice<'_>,
         config: &crate::session::Config,
+        registry: &crate::acp::AgentRegistry,
     ) -> Result<(), StructuredChoiceError> {
         validate_structured_choice_with(
             choice,
             config,
             &crate::session::environment::resolve_host_environment_pairs(&config.environment),
             std::env::var_os("PATH").as_deref(),
+            registry,
         )
     }
 
@@ -1469,12 +1488,13 @@ pub mod structured {
         config: &crate::session::Config,
         host_environment: &[(String, String)],
         inherited_path: Option<&std::ffi::OsStr>,
+        registry: &crate::acp::AgentRegistry,
     ) -> Result<(), StructuredChoiceError> {
         let agent = choice
             .agent_name
             .filter(|name| !name.is_empty())
             .unwrap_or(choice.tool);
-        if !tool_acp_capable(agent, config) {
+        if !tool_acp_capable(agent, config, registry) {
             return Err(StructuredChoiceError::NotCapable(format!(
                 "tool `{agent}` is not ACP-capable: it has no agent registry entry and no \
                  [session.agent_acp_cmd] command. Run `aoe acp doctor` to see configured \
@@ -1484,7 +1504,7 @@ pub mod structured {
         if choice.sandboxed {
             return Ok(());
         }
-        let spec = launched_adapter(choice, agent, config)?;
+        let spec = launched_adapter(choice, agent, config, registry)?;
         let command = spec.command.as_str();
         if adapter_reachable_with(
             &spec,
@@ -1514,12 +1534,12 @@ pub mod structured {
         choice: &StructuredChoice<'_>,
         agent: &str,
         config: &crate::session::Config,
+        registry: &crate::acp::AgentRegistry,
     ) -> Result<crate::acp::AgentSpec, StructuredChoiceError> {
         // Check the adapter a spawn runs: the picker's key, which `agent_acp_cmd` and
         // `agent_detect_as` can resolve to a different row than the tool's own name.
-        let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
         let picked = crate::acp::pick_acp_agent_name(
-            &registry,
+            registry,
             &config.session,
             &config.acp,
             choice.tool,
@@ -1540,7 +1560,9 @@ pub mod structured {
         // The spawn runs the session's command in place of an adapter that is the
         // agent's own CLI, so check what it will launch.
         let command = match choice.command_override.trim() {
-            "" => config.session.resolve_tool_command(choice.tool),
+            "" => config
+                .session
+                .resolve_tool_command_with_plugins(choice.tool, choice.plugins.clone()),
             command => command.to_string(),
         };
         if let Some(ovr) = crate::acp::supervisor::command_override_for_spawn(choice.tool, &command)
@@ -1566,9 +1588,12 @@ pub mod structured {
         config: &crate::session::Config,
         host_environment: &[(String, String)],
         preparation_hooks: &dyn Fn() -> bool,
+        plugins: &std::sync::Arc<crate::plugin::PluginRegistry>,
+        registry: &crate::acp::AgentRegistry,
     ) -> bool {
         let choice = StructuredChoice {
             tool: agent,
+            plugins,
             agent_name: None,
             command_override: "",
             sandboxed: false,
@@ -1580,6 +1605,7 @@ pub mod structured {
             config,
             host_environment,
             std::env::var_os("PATH").as_deref(),
+            registry,
         )
         .is_ok()
     }
@@ -1683,7 +1709,8 @@ pub mod structured {
             &instance.source_profile,
             instance.repo_config_path(),
         );
-        if !tool_acp_capable(&instance.tool, &config) {
+        let registry = crate::acp::AgentRegistry::with_snapshot(&instance.launch_plugins());
+        if !tool_acp_capable(&instance.tool, &config, &registry) {
             tracing::warn!(
                 target: "session.create",
                 session = %instance.id,
@@ -2047,8 +2074,11 @@ mod tests {
             .and_set("CODEX_PATH", tmp.path().join("codex"));
         let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
         let _fixed = crate::acp::acp_client::skip_fixed_search_dirs();
+        let plugins = crate::plugin::registry();
+        let registry = crate::acp::AgentRegistry::with_snapshot(&plugins);
         let choice = structured::StructuredChoice {
             tool: "codex",
+            plugins: &plugins,
             agent_name: None,
             command_override: "",
             sandboxed: false,
@@ -2058,7 +2088,8 @@ mod tests {
         for inherit in [true, false] {
             let mut config = crate::session::Config::default();
             config.session.inherit_host_environment = inherit;
-            let got = structured::validate_structured_choice_with(&choice, &config, &[], None);
+            let got =
+                structured::validate_structured_choice_with(&choice, &config, &[], None, &registry);
             assert_eq!(got.is_ok(), inherit, "inherit {inherit}: {got:?}");
         }
     }

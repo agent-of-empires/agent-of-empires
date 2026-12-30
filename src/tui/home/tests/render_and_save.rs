@@ -149,3 +149,34 @@ fn test_shift_n_carries_the_selected_sessions_agent_but_not_its_yolo() {
         );
     }
 }
+
+#[test]
+#[serial]
+fn a_launch_that_changed_after_the_form_was_accepted_creates_nothing() {
+    let mut env = create_test_env_empty();
+    let project = tempfile::tempdir().unwrap();
+    let path = project.path().display().to_string();
+    let mut dialog = crate::tui::dialogs::NewSessionDialog::new(
+        AvailableTools::with_tools(&["claude"]),
+        Vec::new(),
+        "test",
+        vec!["test".to_string()],
+    );
+    dialog.set_path(path);
+    dialog.focus_title();
+    let submitted = dialog.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let crate::tui::dialogs::DialogResult::Submit(data) = submitted else {
+        panic!("the form did not submit");
+    };
+    env.view.new_dialog = Some(dialog);
+    // What a follow-up prompt leaves time for.
+    crate::session::config::update_config(|config| {
+        let args = &mut config.session.agent_extra_args;
+        args.insert("claude".into(), "--new".into());
+    })
+    .unwrap();
+
+    env.view.request_creation(data, None, None, false);
+
+    assert!(env.view.new_dialog.is_some() && env.view.creating_stub_id.is_none());
+}

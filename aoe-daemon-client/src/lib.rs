@@ -328,6 +328,7 @@ fn public_creation_failure(body: &str, local_owner: bool) -> String {
             | "create_outcome_unknown"
             | "creation_cancelled"
             | "creation_trust_changed"
+            | "plugins_changed"
             | "agent_unavailable"
             | "default_agent_unresolved"
     );

@@ -610,7 +610,7 @@ impl Session {
             container_env,
             scope,
             crate::daemon::PromptOrigin::Unknown,
-            std::process::Command::spawn,
+            |command| command.spawn().map_err(anyhow::Error::new),
         )
     }
 
@@ -627,7 +627,7 @@ impl Session {
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
         client: crate::daemon::PromptOrigin,
-        spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<std::process::Child>,
+        spawn: impl FnOnce(&mut std::process::Command) -> Result<std::process::Child>,
     ) -> Result<Option<crate::session::LegacyToolObservation>> {
         if self.exists_live() {
             return Ok(None);

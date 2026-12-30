@@ -1592,6 +1592,7 @@ impl Instance {
                 Some(&self.get_tool_command()),
                 &config.session,
                 &self.id,
+                self.launch_plugins(),
             )?;
         let mut environment = crate::session::environment::docker_exec_environment(
             sandbox,
@@ -2009,13 +2010,27 @@ impl Instance {
     pub(super) fn execution_agent(&self) -> Result<&'static AgentDef<'static>> {
         let config =
             crate::session::config::profile_config::resolve_config(&self.effective_profile())?;
-        Self::execution_agent_for(&self.tool, &self.get_tool_command(), &config.session)
+        Self::execution_agent_for_plugins(
+            &self.tool,
+            &self.get_tool_command(),
+            &config.session,
+            self.launch_plugins(),
+        )
     }
 
     pub(crate) fn execution_agent_for(
         tool: &str,
         command: &str,
         config: &crate::session::config::SessionConfig,
+    ) -> Result<&'static AgentDef<'static>> {
+        Self::execution_agent_for_plugins(tool, command, config, crate::plugin::registry())
+    }
+
+    pub(crate) fn execution_agent_for_plugins(
+        tool: &str,
+        command: &str,
+        config: &crate::session::config::SessionConfig,
+        plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
     ) -> Result<&'static AgentDef<'static>> {
         if Self::contains_active_shell_syntax(command) {
             return Err(anyhow::anyhow!(
@@ -2045,7 +2060,7 @@ impl Instance {
         let own_declaration = (direct.is_none() && declared.is_none())
             .then(|| {
                 crate::plugin::agent_integration::declared_agent(
-                    crate::plugin::registry(),
+                    plugins,
                     tool,
                     config
                         .custom_agents
@@ -2180,7 +2195,8 @@ impl Instance {
             &self.effective_profile(),
             self.repo_config_path(),
         )?;
-        if crate::agents::get_agent(&self.tool).is_none()
+        let plugins = self.launch_plugins();
+        if crate::agents::get_agent_with_snapshot(&self.tool, &plugins).is_none()
             && !config
                 .session
                 .agent_command_override
@@ -2188,7 +2204,7 @@ impl Instance {
                 .is_some_and(|command| !command.trim().is_empty())
         {
             if let Some(declared) = crate::plugin::agent_integration::declared_agent(
-                crate::plugin::registry(),
+                plugins.clone(),
                 &self.tool,
                 config
                     .session
@@ -2225,8 +2241,12 @@ impl Instance {
                 }
             }
         }
-        let agent =
-            Self::execution_agent_for(&self.tool, &self.get_tool_command(), &config.session)?;
+        let agent = Self::execution_agent_for_plugins(
+            &self.tool,
+            &self.get_tool_command(),
+            &config.session,
+            plugins,
+        )?;
         self.resolve_native_execution_for(target, &config, agent, NativeAgent::Builtin(agent), None)
     }
 
@@ -2249,7 +2269,7 @@ impl Instance {
             return Ok(None);
         }
         let Some(declared) = crate::plugin::agent_integration::host_terminal_takeover(
-            crate::plugin::registry(),
+            self.launch_plugins(),
             &self.tool,
         ) else {
             return Ok(None);

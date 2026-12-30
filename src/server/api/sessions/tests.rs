@@ -5070,14 +5070,24 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
             "agent_name": "claude-acct", "view": "structured",
         }))
     };
-    let refusal = create::resolve_canonical_fork_seed(&state, &body("test"), &parent_id)
-        .await
-        .unwrap_err();
+    let refusal = create::resolve_canonical_fork_seed(
+        &state,
+        &body("test"),
+        &parent_id,
+        crate::plugin::registry(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refusal.status(), StatusCode::CONFLICT);
     assert_refusal_body(refusal, "fork_unsupported").await;
-    let seed = create::resolve_canonical_fork_seed(&state, &body("work"), &parent_id)
-        .await
-        .unwrap();
+    let seed = create::resolve_canonical_fork_seed(
+        &state,
+        &body("work"),
+        &parent_id,
+        crate::plugin::registry(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         seed,
         crate::session::ForkSeed::Structured {
@@ -7129,12 +7139,14 @@ fn session_tool_identity_is_profile_scoped_and_ignores_repo_custom_agents() {
         assert!(!validate_session_tool_identity(
             "work-agent",
             "default",
-            project.path()
+            project.path(),
+            &crate::plugin::registry()
         ));
         assert!(validate_session_tool_identity(
             "work-agent",
             "work",
-            project.path()
+            project.path(),
+            &crate::plugin::registry()
         ));
     }
     {
@@ -7167,13 +7179,15 @@ fn session_tool_identity_is_profile_scoped_and_ignores_repo_custom_agents() {
         assert!(validate_session_tool_identity(
             "my-agent",
             "default",
-            project.path()
+            project.path(),
+            &crate::plugin::registry()
         ));
         // A repo-defined one does not exist as far as AoE is concerned (#3154).
         assert!(!validate_session_tool_identity(
             "repo-agent",
             "default",
-            project.path()
+            project.path(),
+            &crate::plugin::registry()
         ));
     }
 }
@@ -14067,9 +14081,10 @@ async fn cli_fork_inherits_a_custom_identity_instead_of_its_builtin_token() {
     let body = create_body_from_json(serde_json::json!({
         "path": project.path(), "tool": "", "profile": "test", "cli": {"fork_source": source.id},
     }));
-    let (body, _) = super::cli_create::resolve_cli_creation(&state, body, "test")
-        .await
-        .unwrap();
+    let (body, _) =
+        super::cli_create::resolve_cli_creation(&state, body, "test", crate::plugin::registry())
+            .await
+            .unwrap();
     assert_eq!(body.tool, "claude-personal");
 }
 
@@ -17388,4 +17403,24 @@ async fn hiding_a_session_or_a_group_is_stored_and_published() -> anyhow::Result
         assert_eq!(published, (hidden, group), "{case}");
     }
     Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_create_under_replaced_plugins_is_refused() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    let state = crate::server::test_support::build_test_app_state(Vec::new());
+    let body = serde_json::json!({
+        "path": "", "tool": "zzunknown", "scratch": true,
+        "plugin_revision": crate::server::api::plugins::plugin_revision(&state),
+    });
+    // The current revision passes on to the next refusal, so nothing is provisioned.
+    let (status, current) = post_create(&state, body.clone()).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{current}");
+
+    crate::plugin::reload_registry();
+    let (status, code, replaced) = post_create_raw(&state, body).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{replaced}");
+    assert_eq!(code.as_deref(), Some("plugins_changed"), "{replaced}");
 }

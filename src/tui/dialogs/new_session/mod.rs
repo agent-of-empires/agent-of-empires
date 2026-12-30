@@ -7,7 +7,9 @@ mod render;
 #[cfg(test)]
 mod tests;
 
+use crate::plugin::PluginRegistry;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::sync::Arc;
 use std::time::Instant;
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
@@ -132,6 +134,8 @@ pub struct PromptOrigin {
 #[derive(Clone)]
 #[cfg_attr(test, derive(Default))]
 pub struct NewSessionData {
+    /// The Daemon's plugin revision this was accepted under, stamped at the first send.
+    pub plugin_revision: Option<String>,
     pub profile: String,
     pub title: String,
     pub path: String,
@@ -213,7 +217,56 @@ impl From<NewSessionData> for crate::session::builder::InstanceParams {
     }
 }
 
+/// Everything a confirmation stands for, with empty fields resolved as the Daemon does.
+#[derive(PartialEq)]
+struct EffectiveLaunch {
+    tool: String,
+    /// Yolo, sandbox, fork leaving it, worktree, workspace, structured view.
+    toggles: [bool; 6],
+    weaker: [bool; 4],
+    command: String,
+    args: String,
+    sandbox: Option<(String, Vec<String>)>,
+    /// What the agent's plugin declares for a Terminal launch.
+    declared: Option<Declared>,
+    /// The structured view adapter that would be spawned.
+    adapter: Option<Adapter>,
+}
+
+/// The command, launch, hooks, trust and, when sandboxed, mounts a plugin declares for an agent.
+type Declared = (
+    Option<String>,
+    Option<aoe_plugin_api::agent_integration::AgentLaunchDeclaration>,
+    Option<aoe_plugin_api::agent_integration::AgentHooksDeclaration>,
+    Option<aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
+    Option<Vec<aoe_plugin_api::agent_integration::AgentSandboxMount>>,
+);
+
+/// The spawned agent, its command, and the whole plugin row the Daemon launches it from.
+type Adapter = (
+    String,
+    Result<Option<crate::acp::AgentSpec>, String>,
+    Option<crate::acp::resolved_agent::ResolvedAcpAgent>,
+);
+
+/// The config values last prefilled. A field still holding its one follows a refresh.
+#[derive(Default)]
+struct Prefill {
+    command: String,
+    extra_args: String,
+    image: String,
+    workspace: bool,
+}
+
+fn follow(input: &mut Input, prefill: &mut String, next: String) {
+    if input.value() == prefill.as_str() && *prefill != next {
+        *input = Input::new(next.clone());
+        *prefill = next;
+    }
+}
+
 pub struct NewSessionDialog {
+    prefill: Prefill,
     pub(super) profile: String,
     pub(super) available_profiles: Vec<String>,
     /// Short descriptions in lockstep with `available_profiles`, shown as
@@ -227,12 +280,16 @@ pub struct NewSessionDialog {
     pub(super) focused_field: usize,
     /// More options is unfolded, showing the rows after it.
     pub(super) more_options: bool,
+    /// The rows as last drawn.
+    drawn_fields: Option<FieldIndices>,
     /// The fold the user picked here, which the next dialog opens with.
     more_options_choice: Option<bool>,
     /// The agent last launched from this dialog, preselected unless the project names its own.
     last_tool: Option<String>,
     tools: AvailableTools,
     pub(super) available_tools: Vec<String>,
+    /// Featured agents whose plugin is not installed; shown, never selectable.
+    pub(super) missing_plugin_agents: Vec<crate::plugin::agent_integration::AgentPluginOffer>,
     /// Set by a direct tool choice, so a later path pick keeps the user's choice.
     pub(super) tool_dirty: bool,
     pub(super) worktree_enabled: bool,
@@ -344,6 +401,22 @@ pub struct NewSessionDialog {
     fork_source_sandboxed: Option<String>,
     /// Inline confirm for that, with the Yes/No selection.
     pub(super) confirm_host_fork: Option<bool>,
+    /// What would have launched when the user was last asked, or submitted.
+    confirmed_launch: Option<EffectiveLaunch>,
+    /// The plugin registry the form was last built from, which a reload replaces before the
+    /// form hears of it.
+    form_registry: Arc<PluginRegistry>,
+    /// The ACP agent the Daemon gives a Structured fork from its source.
+    fork_agent_name: Option<String>,
+    /// The protections the user asked for or was shown: sandbox, worktree, Yolo off,
+    /// Structured view. Only the user's own input lowers one.
+    pub(super) wanted: [bool; 4],
+    /// Of `wanted`, what the picked agent forces off and so is not asked about.
+    accepted: [bool; 4],
+    /// The picked agent a refresh no longer found: still listed, refused on submit.
+    pub(super) unavailable_agent: Option<String>,
+    /// The path at the last refresh, which may not reseed the agent.
+    tool_held_path: Option<String>,
     /// Skips the path canonicalize/exists checks on submit: the server
     /// provisions the scratch directory. Mutually exclusive with worktree mode.
     pub(super) scratch: bool,
@@ -509,7 +582,11 @@ fn starts_structured_in_tui(config: &crate::session::Config, tool: &str) -> bool
 fn compute_structured_capable(tool: &str, config: &crate::session::Config) -> bool {
     // Shared with `session_switch_view_target`.
     config.acp.structured_view.is_offered()
-        && crate::session::builder::structured::tool_acp_capable(tool, config)
+        && crate::session::builder::structured::tool_acp_capable(
+            tool,
+            config,
+            &crate::acp::AgentRegistry::with_defaults(),
+        )
 }
 
 /// Build label/value pairs for non-default inherited sandbox settings.
@@ -623,6 +700,37 @@ impl FieldIndices {
     }
 }
 
+/// The rows that offer the plugins for missing agents: whole offers only, up to `max_rows`.
+pub(super) fn missing_agent_rows<'a>(
+    offers: impl IntoIterator<Item = &'a crate::plugin::agent_integration::AgentPluginOffer>,
+    width: usize,
+    max_rows: usize,
+) -> Vec<String> {
+    let mut rows = Vec::new();
+    for offer in offers {
+        let wrapped = super::info::wrap_to_width(
+            &format!("  {}: needs {}", offer.agent, offer.install_command),
+            width,
+        );
+        if rows.len() + wrapped.len() > max_rows {
+            break;
+        }
+        rows.extend(wrapped);
+    }
+    rows
+}
+
+pub(super) fn missing_plugin_agents() -> Vec<crate::plugin::agent_integration::AgentPluginOffer> {
+    crate::plugin::featured::FeaturedIndex::load()
+        .map(|featured| {
+            crate::plugin::agent_integration::missing_plugin_agents(
+                &crate::plugin::registry(),
+                &featured,
+            )
+        })
+        .unwrap_or_default()
+}
+
 impl NewSessionDialog {
     pub fn new(
         tools: AvailableTools,
@@ -731,6 +839,12 @@ impl NewSessionDialog {
             .collect();
 
         let mut dialog = Self {
+            prefill: Prefill {
+                command: command_override_value.clone(),
+                extra_args: extra_args_value.clone(),
+                image: config.sandbox.effective_image(),
+                workspace: config.worktree.workspace_by_default,
+            },
             profile: profile.to_string(),
             available_profiles,
             profile_descriptions,
@@ -742,9 +856,11 @@ impl NewSessionDialog {
             focused_field: 0,
             more_options: app_state.new_session_more_options.unwrap_or(false),
             more_options_choice: None,
+            drawn_fields: None,
             last_tool,
             tools,
             available_tools,
+            missing_plugin_agents: missing_plugin_agents(),
             existing_groups,
             group_picker: ListPicker::new("Select Group"),
             branch_picker: ListPicker::new("Select Branch"),
@@ -815,6 +931,13 @@ impl NewSessionDialog {
             fork_leaves_sandbox: false,
             fork_source_sandboxed: None,
             confirm_host_fork: None,
+            confirmed_launch: None,
+            form_registry: crate::plugin::registry(),
+            fork_agent_name: None,
+            wanted: Default::default(),
+            accepted: Default::default(),
+            unavailable_agent: None,
+            tool_held_path: None,
             scratch: false,
             fork_seed: None,
             suggested_title: String::new(),
@@ -836,6 +959,8 @@ impl NewSessionDialog {
             dialog.worktree_enabled = false;
         }
         dialog.apply_structured_default();
+        dialog.reset_yolo();
+        dialog.wanted = dialog.protections();
         dialog
     }
 
@@ -847,6 +972,7 @@ impl NewSessionDialog {
             let config = self.resolve_config_for_path(self.selected_profile());
             self.refresh_path_agent_config(&config);
         }
+        self.wanted = self.protections();
     }
 
     /// Leaves the path empty and focused until the user picks a project.
@@ -892,7 +1018,11 @@ impl NewSessionDialog {
                 self.sandbox_dirty = true;
             }
         }
-        self.yolo_mode = yolo || self.yolo_mode;
+        if yolo {
+            self.yolo_mode = true;
+            self.yolo_choice = Some(true);
+        }
+        self.wanted = self.protections();
     }
 
     /// Prefill the extra repos of a worktree Session; they are sent only while worktree mode is on.
@@ -921,6 +1051,8 @@ impl NewSessionDialog {
             self.seed_defaults_for_path();
         }
         self.apply_structured_default();
+        self.reset_yolo();
+        self.wanted = self.protections();
     }
 
     /// Call after [`Self::set_fork_from`] for a sandboxed source whose sandbox the fork keeps.
@@ -929,12 +1061,16 @@ impl NewSessionDialog {
         self.leave_worktree_off_for_terminal_fork();
         // Without a runtime the Sandbox row is hidden, so a Terminal view fork could never
         // be turned back to the host.
-        if self.terminal_fork() && !self.docker_available {
-            return;
+        if !self.terminal_fork() || self.docker_available {
+            self.fork_leaves_sandbox = false;
+            self.sandbox_dirty = true;
+            self.set_sandbox_enabled(true);
         }
-        self.fork_leaves_sandbox = false;
-        self.sandbox_dirty = true;
-        self.set_sandbox_enabled(true);
+        self.wanted = self.protections();
+    }
+
+    pub fn set_fork_agent_name(&mut self, agent_name: Option<String>) {
+        self.fork_agent_name = agent_name;
     }
 
     /// The conversation belongs to the source's folder, so the Daemon refuses this fork in a
@@ -972,6 +1108,283 @@ impl NewSessionDialog {
         )
     }
 
+    /// Takes a fresh detection while open, keeping the picked agent and what was typed for it.
+    /// True when what was last confirmed would now launch differently, so it is stale.
+    pub(crate) fn refresh_available_tools(&mut self, tools: AvailableTools) -> bool {
+        let shown = std::mem::replace(&mut self.form_registry, crate::plugin::registry());
+        // The registry already changed, so only the drawn layout knows the focused row.
+        let before = self.drawn_fields.take();
+        let before = before.unwrap_or_else(|| self.field_indices());
+        let selected = self.selected_tool().to_string();
+        let profile = self.selected_profile().to_string();
+        let config = self.resolve_config_for_path(&profile);
+        let mut available = tools.for_session(&config.session).into_list();
+        // A refresh never switches agent: a vanished one stays where it was.
+        self.unavailable_agent =
+            (!selected.is_empty() && !available.contains(&selected)).then(|| selected.clone());
+        if let Some(gone) = &self.unavailable_agent {
+            available.insert(self.tool_index.min(available.len()), gone.clone());
+        }
+        self.available_tools = available;
+        self.tools = tools;
+        self.missing_plugin_agents = missing_plugin_agents();
+        if let Some(index) = self.available_tools.iter().position(|t| *t == selected) {
+            self.tool_index = index;
+            // Held only over a path already applied, or for a vanished agent.
+            let path = path_key(self.path.value());
+            let hold = self.unavailable_agent.is_some()
+                || self.overrides_resolved_for.as_ref() == Some(&path);
+            self.tool_held_path = hold.then_some(path);
+            self.reload_tool_view(&config, &selected);
+            if self.unavailable_agent.is_none() {
+                let session = &config.session;
+                let args = session.agent_extra_args.get(&selected).cloned();
+                follow(
+                    &mut self.extra_args,
+                    &mut self.prefill.extra_args,
+                    args.unwrap_or_default(),
+                );
+                follow(
+                    &mut self.command_override,
+                    &mut self.prefill.command,
+                    session.resolve_tool_command(&selected),
+                );
+            }
+        } else {
+            // Nothing was picked yet.
+            self.tool_index = 0;
+            self.reload_tool_config();
+            self.seed_defaults_for_path();
+            self.drop_host_only_toggles();
+        }
+        follow(
+            &mut self.sandbox_image,
+            &mut self.prefill.image,
+            config.sandbox.effective_image(),
+        );
+        if self.workspace == self.prefill.workspace {
+            self.workspace = config.worktree.workspace_by_default;
+            self.prefill.workspace = self.workspace;
+        }
+        self.yolo_mode_default = config.session.yolo_mode_default;
+        self.reset_yolo();
+        self.follow_focus(&before);
+        self.restore_wanted_toggles();
+        if self.wanted[2] && !self.selected_tool_always_yolo() {
+            self.yolo_mode = false;
+        }
+        if self.wanted[3] && self.structured_capable {
+            self.structured_enabled = true;
+        }
+        let forced = self.forced();
+        self.accepted = std::array::from_fn(|i| self.accepted[i] && forced[i]);
+        let changed = self.confirmed_launch.is_some() && self.unavailable_agent.is_some()
+            || self.launch_moved(&shown);
+        if changed {
+            self.confirmed_launch = None;
+            if self.confirm_create_dir.take().is_some() | self.confirm_host_fork.take().is_some() {
+                self.interrupt_submit();
+            }
+        }
+        changed
+    }
+
+    /// The protections of what would launch now, in the order of `wanted`.
+    fn protections(&self) -> [bool; 4] {
+        let host_only = self.selected_tool_host_only();
+        [
+            // A Terminal view fork's sandbox can be turned off; a Structured one's cannot.
+            self.structured_fork() && self.fork_source_sandboxed.is_some()
+                || self.sandbox_enabled && (!host_only || self.sandbox_required),
+            self.worktree_enabled && !self.scratch && !host_only,
+            !(self.effective_yolo() || self.selected_tool_always_yolo()),
+            self.structured_enabled && self.structured_capable,
+        ]
+    }
+
+    /// Where the launch protects less than the user asked for.
+    pub(super) fn weaker(&self) -> [bool; 4] {
+        let launch = self.protections();
+        std::array::from_fn(|i| self.wanted[i] && !launch[i] && !self.accepted[i])
+    }
+
+    /// Opens the question for a weaker launch. Every submit passes here.
+    fn asks_about_weaker(&mut self) -> bool {
+        // Covers every prompt from here on, and whatever HomeView asks about the data.
+        self.confirmed_launch = Some(self.effective_launch());
+        let asks = self.weaker() != [false; 4];
+        if asks {
+            self.confirm_host_fork = Some(false);
+        }
+        asks
+    }
+
+    /// What the selected agent keeps off whatever the toggles say, in the order of `wanted`.
+    fn forced(&self) -> [bool; 4] {
+        let host_only = self.selected_tool_host_only();
+        [
+            host_only,
+            host_only,
+            self.selected_tool_always_yolo(),
+            !self.structured_capable,
+        ]
+    }
+
+    /// Records what the user's input changed. A change the agent forced is not theirs.
+    fn note_input(&mut self, before: [bool; 4]) {
+        let (after, forced) = (self.protections(), self.forced());
+        self.wanted =
+            std::array::from_fn(|i| after[i] || self.wanted[i] && (forced[i] || !before[i]));
+    }
+
+    /// Puts back a sandbox or worktree an agent had forced off.
+    fn restore_wanted_toggles(&mut self) {
+        if self.selected_tool_host_only() {
+            return;
+        }
+        if self.wanted[0] && !self.sandbox_enabled && !self.structured_fork() {
+            // A typed environment is still here, and loading the defaults would drop it.
+            if self.extra_env_overridden {
+                self.sandbox_enabled = true;
+            } else {
+                self.set_sandbox_enabled(true);
+            }
+        }
+        self.worktree_enabled |= self.wanted[1] && !self.scratch;
+    }
+
+    /// Whether a create would now launch something the form did not show or the user did not
+    /// accept. HomeView asks this where every creation passes.
+    pub(crate) fn launch_is_stale(&self) -> bool {
+        self.launch_moved(&self.form_registry)
+    }
+
+    /// `shown` is the registry the form was built from when the launch was accepted.
+    fn launch_moved(&self, shown: &Arc<PluginRegistry>) -> bool {
+        self.confirmed_launch.as_ref().is_some_and(|confirmed| {
+            let now = crate::plugin::registry();
+            let moved = !Arc::ptr_eq(shown, &now) && {
+                let config = self.resolve_config_for_path(self.selected_profile());
+                self.plugin_rows(&config, shown) != self.plugin_rows(&config, &now)
+            };
+            moved || *confirmed != self.effective_launch()
+        })
+    }
+
+    /// The part of the launch that `plugins` decides.
+    fn plugin_rows(
+        &self,
+        config: &crate::session::Config,
+        plugins: &Arc<PluginRegistry>,
+    ) -> (Option<Declared>, Option<Adapter>) {
+        let structured = self.structured_enabled && self.structured_capable;
+        // A sandbox container reads the declaration in either view.
+        (
+            (!structured || self.sandbox_enabled)
+                .then(|| self.declared_rows(plugins))
+                .flatten(),
+            structured.then(|| self.adapter(config, plugins)),
+        )
+    }
+
+    fn declared_rows(&self, plugins: &Arc<PluginRegistry>) -> Option<Declared> {
+        let agent = self.declared_agent_in(plugins.clone())?;
+        let entry = agent.contribution();
+        Some((
+            entry.command.clone(),
+            entry.launch.clone(),
+            entry.hooks.clone(),
+            entry.trust.clone(),
+            (self.sandbox_enabled
+                && crate::session::config::container_config::sandbox_mounts_apply(entry))
+            .then(|| entry.sandbox_mounts.clone()),
+        ))
+    }
+
+    /// The structured view adapter `plugins` would spawn.
+    fn adapter(&self, config: &crate::session::Config, plugins: &PluginRegistry) -> Adapter {
+        let session = &config.session;
+        let registry = crate::acp::agent_registry::AgentRegistry::with_snapshot(plugins);
+        let picked = crate::acp::pick_acp_agent_name(
+            &registry,
+            session,
+            &config.acp,
+            self.selected_tool(),
+            self.fork_agent_name.as_deref(),
+        );
+        let spec = registry
+            .resolve_spec(&picked, session)
+            .map(|spec| spec.map(|spec| spec.spec));
+        let row = registry.launched_row(&picked, session).cloned();
+        (picked, spec, row)
+    }
+
+    fn effective_launch(&self) -> EffectiveLaunch {
+        let config = self.resolve_config_for_path(self.selected_profile());
+        let session = &config.session;
+        let tool = self.selected_tool().to_string();
+        let structured = self.structured_enabled && self.structured_capable;
+        let or = |typed: &Input, default: String| match typed.value().trim() {
+            "" => default,
+            typed => typed.to_string(),
+        };
+        let sandbox = self.sandbox_enabled.then(|| {
+            let env = if self.extra_env_overridden {
+                &self.extra_env
+            } else {
+                &config.sandbox.environment
+            };
+            (
+                or(&self.sandbox_image, config.sandbox.effective_image()),
+                env.clone(),
+            )
+        });
+        let (declared, adapter) = self.plugin_rows(&config, &crate::plugin::registry());
+        EffectiveLaunch {
+            weaker: self.weaker(),
+            toggles: [
+                self.effective_yolo(),
+                self.sandbox_enabled,
+                self.fork_leaves_sandbox,
+                self.worktree_enabled,
+                self.worktree_enabled && self.workspace_effective(),
+                structured,
+            ],
+            command: or(&self.command_override, session.launch_command_for(&tool)),
+            args: or(
+                &self.extra_args,
+                session
+                    .agent_extra_args
+                    .get(&tool)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+            sandbox,
+            declared,
+            adapter,
+            tool,
+        }
+    }
+
+    /// An agent refresh drops whatever waited on an answer, so it is asked again.
+    pub(crate) fn interrupt_submit(&mut self) {
+        let gone = self.unavailable_agent.as_deref() == Some(self.selected_tool());
+        let retry = if gone {
+            ""
+        } else {
+            " Press Enter to try again."
+        };
+        self.refuse_submit(format!(
+            "The agent setup changed, so no session was created.{retry}"
+        ));
+    }
+
+    /// Keep the entered values and allow another submit after the refusal.
+    pub(crate) fn refuse_submit(&mut self, reason: impl Into<String>) {
+        self.waiting_message = None;
+        self.error_message = Some(reason.into());
+    }
+
     /// Preselect a tool by name. No-op when the tool is not available.
     pub fn set_tool(&mut self, tool: &str) {
         if let Some(index) = self.available_tools.iter().position(|t| t == tool) {
@@ -979,14 +1392,31 @@ impl NewSessionDialog {
         }
     }
 
+    /// Opens a fork on its source agent. A missing one is listed and refused, never replaced.
+    pub fn set_source_tool(&mut self, tool: &str) {
+        if !self.available_tools.iter().any(|t| t == tool) {
+            self.available_tools.push(tool.to_string());
+            self.unavailable_agent = Some(tool.to_string());
+        }
+        self.set_tool(tool);
+    }
+
     /// Choose a tool the caller owns, so later path picks leave it alone. Yolo starts over
     /// from the default for a different tool.
     fn pick_tool(&mut self, index: usize) {
         self.tool_dirty = true;
-        if self.switches_tool(index) {
+        let switches = self.switches_tool(index);
+        if switches {
             self.yolo_choice = None;
         }
         self.select_tool_index(index);
+        if switches {
+            // Picking an agent accepts what it launches with. What it forces off stays
+            // recorded, so passing through it does not lower the next one.
+            let launch = self.protections();
+            self.accepted = self.forced();
+            self.wanted = std::array::from_fn(|i| launch[i] || self.wanted[i] && self.accepted[i]);
+        }
     }
 
     /// Whether selecting `index` changes the tool. A structured fork runs its parent's agent:
@@ -1002,13 +1432,20 @@ impl NewSessionDialog {
             return;
         }
         self.tool_index = index;
+        self.accepted = Default::default();
+        self.drop_host_only_toggles();
+        self.reload_tool_config();
+        self.reset_yolo();
+        self.restore_wanted_toggles();
+    }
+
+    /// A host-only agent hides the sandbox and worktree rows, so neither may stay on.
+    fn drop_host_only_toggles(&mut self) {
         if self.selected_tool_host_only() {
             self.sandbox_enabled = self.sandbox_required;
             self.worktree_enabled = false;
             self.worktree_branch.reset();
         }
-        self.reload_tool_config();
-        self.reset_yolo();
     }
 
     fn reset_yolo(&mut self) {
@@ -1073,6 +1510,7 @@ impl NewSessionDialog {
             self.set_sandbox_enabled(true);
             self.sandbox_dirty = true;
         }
+        self.wanted = self.protections();
     }
 
     fn toggle_sandbox(&mut self) {
@@ -1238,7 +1676,9 @@ impl NewSessionDialog {
         let ProjectOverridesLookup::Known(overrides) = self.resolve_overrides(&profile) else {
             return;
         };
-        if !self.tool_dirty {
+        let path = path_key(self.path.value());
+        self.tool_held_path.take_if(|held| *held != path);
+        if !self.tool_dirty && self.tool_held_path.is_none() {
             // Falls back the way construction does, rather than keeping the agent of the project
             // this path replaced.
             let index = self.default_tool_index(
@@ -1407,6 +1847,13 @@ impl NewSessionDialog {
     }
 
     fn selected_declared_agent(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        self.declared_agent_in(crate::plugin::registry())
+    }
+
+    fn declared_agent_in(
+        &self,
+        plugins: Arc<PluginRegistry>,
+    ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         let tool = self.selected_tool();
         if self
             .agent_command_override
@@ -1416,7 +1863,7 @@ impl NewSessionDialog {
             return None;
         }
         crate::plugin::agent_integration::declared_agent(
-            crate::plugin::registry(),
+            plugins,
             tool,
             self.custom_agents
                 .iter()
@@ -1562,6 +2009,8 @@ impl NewSessionDialog {
         let before = self.field_indices();
         self.error_message = None;
         self.confirm_create_dir = None;
+        self.unavailable_agent = None;
+        self.tool_held_path = None;
         let profile = self.selected_profile().to_string();
         self.profile = profile.clone();
         let config = self.resolve_config_for_path(&profile);
@@ -1612,6 +2061,8 @@ impl NewSessionDialog {
         }
 
         self.sandbox_image = Input::new(config.sandbox.effective_image());
+        self.prefill.image = config.sandbox.effective_image();
+        self.prefill.workspace = config.worktree.workspace_by_default;
 
         if self.sandbox_enabled {
             self.extra_env = config.sandbox.environment.clone();
@@ -1623,20 +2074,13 @@ impl NewSessionDialog {
         self.extra_env_overridden = false;
 
         let selected_tool = self.selected_tool().to_string();
-        self.extra_args = Input::new(
-            config
-                .session
-                .agent_extra_args
-                .get(&selected_tool)
-                .cloned()
-                .unwrap_or_default(),
-        );
-        self.command_override = Input::new(config.session.resolve_tool_command(&selected_tool));
+        self.prefill_tool_config(&config, &selected_tool);
         self.structured_capable =
             !self.terminal_fork() && compute_structured_capable(&selected_tool, &config);
         // Each Agent can carry its own default view, so switch tools switches it.
         self.structured_default = starts_structured_in_tui(&config, &selected_tool);
         self.apply_structured_default();
+        self.reset_yolo();
         self.tool_config_mode = false;
         self.tool_config_focused_field = 0;
 
@@ -1673,9 +2117,11 @@ impl NewSessionDialog {
             focused_field: 0,
             more_options: false,
             more_options_choice: None,
+            drawn_fields: None,
             last_tool: None,
             tools: listed,
             available_tools: tools,
+            missing_plugin_agents: Vec::new(),
             existing_groups: Vec::new(),
             group_picker: ListPicker::new("Select Group"),
             branch_picker: ListPicker::new("Select Branch"),
@@ -1745,7 +2191,15 @@ impl NewSessionDialog {
             confirm_create_dir: None,
             fork_leaves_sandbox: false,
             fork_source_sandboxed: None,
+            prefill: Prefill::default(),
             confirm_host_fork: None,
+            confirmed_launch: None,
+            form_registry: crate::plugin::registry(),
+            fork_agent_name: None,
+            wanted: Default::default(),
+            accepted: Default::default(),
+            unavailable_agent: None,
+            tool_held_path: None,
             scratch: false,
             fork_seed: None,
             suggested_title: String::new(),
@@ -1778,9 +2232,11 @@ impl NewSessionDialog {
             focused_field: 0,
             more_options: false,
             more_options_choice: None,
+            drawn_fields: None,
             last_tool: None,
             tools: AvailableTools::with_tools(&tools),
             available_tools: tools.iter().map(|s| s.to_string()).collect(),
+            missing_plugin_agents: Vec::new(),
             existing_groups: Vec::new(),
             group_picker: ListPicker::new("Select Group"),
             branch_picker: ListPicker::new("Select Branch"),
@@ -1850,7 +2306,15 @@ impl NewSessionDialog {
             confirm_create_dir: None,
             fork_leaves_sandbox: false,
             fork_source_sandboxed: None,
+            prefill: Prefill::default(),
             confirm_host_fork: None,
+            confirmed_launch: None,
+            form_registry: crate::plugin::registry(),
+            fork_agent_name: None,
+            wanted: Default::default(),
+            accepted: Default::default(),
+            unavailable_agent: None,
+            tool_held_path: None,
             scratch: false,
             fork_seed: None,
             suggested_title: String::new(),
@@ -1881,6 +2345,15 @@ impl NewSessionDialog {
     /// Picker, then config overlay, then main form. Rows act as Space or Enter
     /// would; text fields only take focus. `None` when nothing was hit.
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<DialogResult<NewSessionData>> {
+        let (asked, before) = (self.asking(), self.protections());
+        let result = self.click(col, row);
+        if !asked && !self.asking() {
+            self.note_input(before);
+        }
+        result
+    }
+
+    fn click(&mut self, col: u16, row: u16) -> Option<DialogResult<NewSessionData>> {
         if self.show_help {
             self.show_help = false;
             return Some(DialogResult::Continue);
@@ -1943,6 +2416,10 @@ impl NewSessionDialog {
         if let Some(yes) = super::hit(&self.confirm_create_rects, col, row) {
             let key = if yes { 'y' } else { 'n' };
             return Some(self.handle_key(KeyEvent::from(KeyCode::Char(key))));
+        }
+
+        if self.asking() {
+            return Some(DialogResult::Continue);
         }
 
         let mut hit_field = super::hit(&self.focusable_rects, col, row)?;
@@ -2080,6 +2557,27 @@ impl NewSessionDialog {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<NewSessionData> {
+        let (asked, before) = (self.asking(), self.protections());
+        let result = self.key_press(key);
+        // What a submit reseeds is not the user's, so a question's keys record nothing.
+        if !asked && !self.asking() {
+            self.note_input(before);
+        }
+        // Back on the form with nothing waiting, so no accepted launch is left to go stale.
+        if matches!(result, DialogResult::Continue)
+            && !self.asking()
+            && self.waiting_message.is_none()
+        {
+            self.confirmed_launch = None;
+        }
+        result
+    }
+
+    fn asking(&self) -> bool {
+        self.confirm_create_dir.is_some() || self.confirm_host_fork.is_some()
+    }
+
+    fn key_press(&mut self, key: KeyEvent) -> DialogResult<NewSessionData> {
         if self.show_help {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
                 self.show_help = false;
@@ -2129,6 +2627,17 @@ impl NewSessionDialog {
         }
         if self.confirm_host_fork.is_some() {
             return match confirm_answer(&mut self.confirm_host_fork, key) {
+                Some(true) if self.weaker() != [false; 4] => {
+                    self.wanted = self.protections();
+                    self.drop_host_only_toggles();
+                    if self.structured_fork() && self.fork_leaves_sandbox {
+                        self.confirm_host_fork = Some(false);
+                        self.confirmed_launch = Some(self.effective_launch());
+                        DialogResult::Continue
+                    } else {
+                        self.check_path_and_submit()
+                    }
+                }
                 Some(true) => self.check_path_and_submit(),
                 _ => DialogResult::Continue,
             };
@@ -2254,15 +2763,14 @@ impl NewSessionDialog {
             }
             KeyCode::Enter => {
                 self.error_message = None;
-                if self.available_tools.is_empty() {
-                    self.error_message = Some(super::no_agent_error(self.selected_profile()));
-                    if fields.profile != FieldIndices::ABSENT {
-                        self.focused_field = fields.profile;
-                    }
-                    return DialogResult::Continue;
-                }
                 if self.focused_field == self.path_field() {
+                    let before = self.protections();
                     self.seed_defaults_for_path();
+                    // What the project's own defaults lower is the user's pick of it.
+                    self.note_input(before);
+                }
+                if self.refuses_agent() {
+                    return DialogResult::Continue;
                 }
                 if self.path_required && !self.scratch && self.path.value().trim().is_empty() {
                     self.error_message = Some("Pick a project path before starting.".into());
@@ -2270,11 +2778,16 @@ impl NewSessionDialog {
                     return DialogResult::Continue;
                 }
                 if self.structured_fork() {
-                    if self.submission_blocked_by_unresolved_overrides() {
+                    if self.submission_blocked_by_unresolved_overrides()
+                        // Never a question whose yes is then refused.
+                        || (self.fork_leaves_sandbox || self.weaker() != [false; 4])
+                            && !self.validate_structured()
+                    {
                         return DialogResult::Continue;
                     }
-                    if self.fork_leaves_sandbox {
+                    if self.fork_leaves_sandbox && self.weaker() == [false; 4] {
                         self.confirm_host_fork = Some(false);
+                        self.confirmed_launch = Some(self.effective_launch());
                         return DialogResult::Continue;
                     }
                 }
@@ -2950,18 +3463,22 @@ impl NewSessionDialog {
         let profile = self.selected_profile().to_string();
         let config = self.resolve_config_for_path(&profile);
         let tool = self.selected_tool().to_string();
-        self.extra_args = Input::new(
-            config
-                .session
-                .agent_extra_args
-                .get(&tool)
-                .cloned()
-                .unwrap_or_default(),
-        );
-        self.command_override = Input::new(config.session.resolve_tool_command(&tool));
-        self.structured_capable =
-            !self.terminal_fork() && compute_structured_capable(&tool, &config);
-        self.structured_default = starts_structured_in_tui(&config, &tool);
+        self.prefill_tool_config(&config, &tool);
+        self.reload_tool_view(&config, &tool);
+    }
+
+    fn prefill_tool_config(&mut self, config: &crate::session::Config, tool: &str) {
+        let args = config.session.agent_extra_args.get(tool).cloned();
+        self.prefill.extra_args = args.unwrap_or_default();
+        self.prefill.command = config.session.resolve_tool_command(tool);
+        self.extra_args = Input::new(self.prefill.extra_args.clone());
+        self.command_override = Input::new(self.prefill.command.clone());
+    }
+
+    /// What follows from the agent alone, leaving the typed Ctrl+P fields.
+    fn reload_tool_view(&mut self, config: &crate::session::Config, tool: &str) {
+        self.structured_capable = !self.terminal_fork() && compute_structured_capable(tool, config);
+        self.structured_default = starts_structured_in_tui(config, tool);
         self.agent_acp_cmd = config.session.agent_acp_cmd.clone();
         self.agent_detect_as = config.session.agent_detect_as.clone();
         self.custom_agents = config.session.custom_agents.clone();
@@ -3051,9 +3568,11 @@ impl NewSessionDialog {
         let profile = self.selected_profile().to_string();
         let config = self.resolve_config_for_path(&profile);
         let path = path_input::expand_tilde(self.path.value().trim());
+        let registry = crate::acp::AgentRegistry::with_snapshot(&self.form_registry);
         let choice = crate::session::builder::structured::StructuredChoice {
             tool: self.selected_tool(),
-            agent_name: None,
+            plugins: &self.form_registry,
+            agent_name: self.fork_agent_name.as_deref(),
             command_override: self.command_override.value(),
             sandboxed: self.sandbox_enabled,
             // A worktree or scratch session launches in a directory created later.
@@ -3070,12 +3589,41 @@ impl NewSessionDialog {
                 )
             },
         };
-        if let Err(e) =
-            crate::session::builder::structured::validate_structured_choice(&choice, &config)
-        {
+        if let Err(e) = crate::session::builder::structured::validate_structured_choice(
+            &choice, &config, &registry,
+        ) {
             self.error_message = Some(e.to_string());
             self.reveal(|fields| fields.structured);
             return false;
+        }
+        true
+    }
+
+    /// Refuses a form with no agent, or whose picked agent a refresh no longer found.
+    fn refuses_agent(&mut self) -> bool {
+        let gone = self.unavailable_agent.as_deref() == Some(self.selected_tool());
+        if !gone && !self.available_tools.is_empty() {
+            return false;
+        }
+        let others = self.available_tools.len() > 1 && self.fork_seed.is_none();
+        self.error_message = Some(if gone {
+            let next = if others {
+                "Pick another agent, or set it up again."
+            } else {
+                "Set it up again to create the session."
+            };
+            format!("{} is not available any more. {next}", self.selected_tool())
+        } else {
+            super::no_agent_error(self.selected_profile())
+        });
+        let fields = self.field_indices();
+        let row = if gone && others {
+            fields.tool
+        } else {
+            fields.profile
+        };
+        if row != FieldIndices::ABSENT {
+            self.focused_field = row;
         }
         true
     }
@@ -3100,6 +3648,7 @@ impl NewSessionDialog {
         let takes_source_sandbox = self.takes_source_sandbox();
         let own_sandbox = self.sandbox_enabled && !takes_source_sandbox;
         DialogResult::Submit(NewSessionData {
+            plugin_revision: None,
             profile: self.selected_profile().to_string(),
             title: final_title,
             title_typed,
@@ -3155,6 +3704,10 @@ impl NewSessionDialog {
     }
 
     fn check_path_and_submit(&mut self) -> DialogResult<NewSessionData> {
+        // Before the question: a retried lookup can reseed the toggles.
+        if self.submission_blocked_by_unresolved_overrides() || self.asks_about_weaker() {
+            return DialogResult::Continue;
+        }
         // The server provisions the scratch dir, so no path check.
         if !self.scratch {
             let path_str = self.path.value().trim().to_string();
@@ -3164,7 +3717,7 @@ impl NewSessionDialog {
                 return DialogResult::Continue;
             }
         }
-        if !self.validate_structured() || self.submission_blocked_by_unresolved_overrides() {
+        if !self.validate_structured() {
             return DialogResult::Continue;
         }
         self.build_submit_result()
@@ -3182,7 +3735,11 @@ impl NewSessionDialog {
     }
 
     fn try_create_dir_and_submit(&mut self) -> DialogResult<NewSessionData> {
-        if !self.validate_structured() || self.submission_blocked_by_unresolved_overrides() {
+        if self.refuses_agent()
+            || !self.validate_structured()
+            || self.submission_blocked_by_unresolved_overrides()
+            || self.asks_about_weaker()
+        {
             return DialogResult::Continue;
         }
         let path_str = self.path.value().trim().to_string();

@@ -140,16 +140,23 @@ impl HomeView {
                     Err(error) => {
                         tracing::warn!(target: "tui.home", %error, "companion extension decision failed");
                         if pending.installed {
+                            let next = if pending.stale {
+                                ""
+                            } else {
+                                " Session creation continues."
+                            };
                             self.info_dialog = Some(InfoDialog::sized_to_fit(
                                 "Companion extension not installed",
-                                &format!(
-                                    "{error}\n\nSome files may have changed already. Session creation continues."
-                                ),
+                                &format!("{error}\n\nSome files may have changed already.{next}"),
                             ));
                         }
                     }
                 }
-                self.continue_creation_after_extension(pending.data);
+                if !pending.stale {
+                    self.continue_creation_after_extension(pending.data);
+                } else if let Some(dialog) = &mut self.new_dialog {
+                    dialog.interrupt_submit();
+                }
             }
         }
         changed
