@@ -664,10 +664,17 @@ pub struct WorkflowAgents {
     pub completed: std::collections::HashSet<String>,
 }
 
+/// A claimed run's launching call and the agents it has listed.
+#[derive(Debug, Clone, Default)]
+pub struct ProxyRun {
+    pub tool_call_id: Option<String>,
+    pub agents: WorkflowAgents,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct OpenProxyWork {
     pub tasks: Vec<String>,
-    pub runs: Vec<(String, WorkflowAgents)>,
+    pub runs: Vec<(String, ProxyRun)>,
 }
 
 /// A Claude `Workflow` run, from its launch result.

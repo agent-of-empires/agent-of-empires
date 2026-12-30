@@ -146,9 +146,9 @@ impl AoeIngress {
         }
         if self.handles(Primitive::WorkflowRun) {
             let mut runs = self.run_agents();
-            for (id, agents) in open.runs {
+            for (id, run) in open.runs {
                 if lease(LeaseNamespace::WorkflowRun, &id) {
-                    runs.insert(id, agents);
+                    runs.insert(id, run.agents);
                 }
             }
         }
@@ -534,6 +534,7 @@ fn detach_unreported(agents: &WorkflowAgents) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::state::ProxyRun;
     use agent_client_protocol::v1::schema::{SessionNotification, ToolCall, ToolCallUpdate};
     use serde_json::json;
 
@@ -819,9 +820,12 @@ mod tests {
             tasks: vec!["t".into()],
             runs: vec![(
                 "r".into(),
-                WorkflowAgents {
-                    launched: ids(&["done", "open"]),
-                    completed: ids(&["done"]),
+                ProxyRun {
+                    agents: WorkflowAgents {
+                        launched: ids(&["done", "open"]),
+                        completed: ids(&["done"]),
+                    },
+                    ..Default::default()
                 },
             )],
         };

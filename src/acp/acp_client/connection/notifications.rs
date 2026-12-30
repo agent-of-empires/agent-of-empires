@@ -2130,6 +2130,7 @@ mod tests {
         event_rx: mpsc::Receiver<Event>,
         state: crate::acp::state::AcpState,
         seq: u64,
+        log: Vec<Event>,
     }
 
     impl Claimed {
@@ -2144,14 +2145,19 @@ mod tests {
                 event_rx,
                 state: Default::default(),
                 seq: 0,
+                log: Vec::new(),
             }
         }
 
         async fn frame(&mut self, call: &str, aoe: serde_json::Value) -> Vec<Event> {
-            let update: SessionUpdate = serde_json::from_value(serde_json::json!({
+            self.update(serde_json::json!({
                 "sessionUpdate": "tool_call_update", "toolCallId": call, "_meta": {"aoe": aoe},
             }))
-            .unwrap();
+            .await
+        }
+
+        async fn update(&mut self, update: serde_json::Value) -> Vec<Event> {
+            let update: SessionUpdate = serde_json::from_value(update).unwrap();
             let admitted = Admitted {
                 notification: SessionNotification::new("native", update),
                 from_child: false,
@@ -2167,6 +2173,7 @@ mod tests {
         fn fold(&mut self, events: Vec<Event>) {
             for event in events {
                 self.seq += 1;
+                self.log.push(event.clone());
                 self.state.apply_event(self.seq, event).unwrap();
             }
         }
@@ -2252,6 +2259,53 @@ mod tests {
                     ["a2", "judge", "r1", "verdict", "c2", "completed", "ok"],
                 ]),
                 "{when}: {wire}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claimed_run_keeps_its_launching_call_on_a_renewal_without_one() {
+        for case in [
+            "renewed",
+            "renewed after a lapse",
+            "renewed after a reattach",
+        ] {
+            let mut proxy = Claimed::new();
+            let mut launch = run_started("k1", "running");
+            launch["workflow_run"]["agents"] = serde_json::json!([]);
+            proxy.frame("c2", launch).await;
+            if case == "renewed after a lapse" {
+                let lapsed = proxy.shared.aoe.lapsed_events(now_ms() + 2 * 3_600_000);
+                proxy.fold(lapsed);
+            }
+            if case == "renewed after a reattach" {
+                let store = crate::acp::event_store::EventStore::temporary_for_test(100).unwrap();
+                store.test_record_all("s", &proxy.log);
+                let state = std::mem::take(&mut proxy.state);
+                let seq = proxy.seq;
+                proxy = Claimed::new();
+                (proxy.state, proxy.seq) = (state, seq);
+                let open = store.open_proxy_work("s");
+                proxy.shared.aoe.seed_open_work(open, now_ms());
+            }
+            let renewal = run_started("k2", "running");
+            proxy
+                .update(serde_json::json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "still going"},
+                    "_meta": {"aoe": renewal},
+                }))
+                .await;
+            let wire = proxy.wire();
+            assert_eq!(
+                rows(&wire["workflow_runs"], &["tool_call_id", "finished"]),
+                serde_json::json!([["c2", false]]),
+                "{case}: {wire}"
+            );
+            assert_eq!(
+                rows(&wire["background_agents"], &["agent_id", "tool_call_id"]),
+                serde_json::json!([["a1", "c2"], ["a2", "c2"]]),
+                "{case}: {wire}"
             );
         }
     }

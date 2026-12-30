@@ -9,8 +9,8 @@ use super::{
 };
 use crate::acp::approvals::{Approval, Nonce};
 use crate::acp::state::{
-    BackgroundTaskLaunch, Event, MonitorTask, OpenProxyWork, Plan, SubagentRecord, TurnIdentity,
-    WorkflowAgents,
+    BackgroundTaskLaunch, Event, MonitorTask, OpenProxyWork, Plan, ProxyRun, SubagentRecord,
+    TurnIdentity, WorkflowAgents,
 };
 use crate::events;
 use crate::time::Timestamp;
@@ -825,7 +825,11 @@ impl EventStore {
         .into_iter()
         .map(|run_id| {
             let agents = workflow_agents(&conn, session_id, &run_id, false);
-            (run_id, agents)
+            let run = ProxyRun {
+                tool_call_id: None,
+                agents,
+            };
+            (run_id, run)
         })
         .collect();
         OpenProxyWork { tasks, runs }
