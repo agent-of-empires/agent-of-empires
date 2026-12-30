@@ -984,6 +984,7 @@ mod tests {
     async fn a_start_on_another_endpoint_leaves_the_old_container_there() {
         const OLD: &str = "fake://old";
         const HERE: &str = "fake://here";
+        const ALIAS: &str = "fake://alias";
         const ASIDE: &str = "set aside";
         // Set aside, with a container "new" under the usual name.
         const BOTH: &str = "set aside next to another";
@@ -991,7 +992,7 @@ mod tests {
         type Pin = Option<(&'static str, &'static str)>;
         type Case = (&'static str, Pin, Pin, Pin, usize, bool, Pin);
         #[rustfmt::skip]
-        let cases: [Case; 12] = [
+        let cases: [Case; 13] = [
             ("moved", Some((OLD, "old")), None, None, 0, false, Some((OLD, "old"))),
             ("gone here", Some((HERE, "old")), None, None, 0, false, None),
             ("other address of one engine", Some((OLD, "old")), None, Some((HERE, "old")), 0, true, None),
@@ -1003,6 +1004,8 @@ mod tests {
             ("recreate again, no start between", Some((OLD, "old")), Some((HERE, "left")), Some((HERE, "left")), 2, false, Some((OLD, "old"))),
             ("recreated through another address", Some((OLD, "new")), Some((HERE, "gone")), Some((HERE, "new")), 0, true, None),
             ("start next to a set-aside one", Some((HERE, "new")), Some((HERE, "left")), Some((BOTH, "left")), 0, true, Some((HERE, "left"))),
+            // Both addresses reach the construction runtime's one resource store.
+            ("start through an alias next to a set-aside one", Some((HERE, "new")), Some((ALIAS, "left")), Some((BOTH, "left")), 0, true, Some((ALIAS, "left"))),
             ("recreate next to a set-aside one", Some((OLD, "new")), Some((OLD, "left")), Some((BOTH, "left")), 1, true, Some((OLD, "left"))),
         ];
         for (case, pinned, left, here, recreates, reused, left_after) in cases {
@@ -1027,16 +1030,17 @@ mod tests {
             instance.left_sandbox_pins = left.map(pin).into_iter().collect();
             let sandbox = instance.sandbox_info.as_mut().unwrap();
             sandbox.container_id = pinned.map(|(_, id)| id.to_owned());
+            let active_name = sandbox.container_name.clone();
+            let parked_name = format!("tool-deadbeef0000-{active_name}");
             if let Some((at, id)) = here {
-                let aside = if at == ASIDE || at == BOTH {
-                    "old-"
-                } else {
-                    ""
+                let name = match at {
+                    ASIDE => format!("old-{active_name}"),
+                    BOTH => parked_name.clone(),
+                    _ => active_name.clone(),
                 };
-                let name = format!("{aside}{}", sandbox.container_name);
                 seed_running_resource(runtime.path(), id, &name);
                 if at == BOTH {
-                    seed_running_resource(runtime.path(), "new", &sandbox.container_name);
+                    seed_running_resource(runtime.path(), "new", &active_name);
                 }
             }
             let (state, store) = native(&instance).await;
@@ -1079,13 +1083,31 @@ mod tests {
             );
             let warning = row.left_container_warning();
             assert_eq!(warning.is_some(), left_after.is_some(), "{case}");
-            // The address of the session's container is never one to go back to.
-            let now = row.sandbox_pin.as_ref().map(|pin| &*pin.runtime.endpoint);
-            let named = warning.zip(left_after);
-            assert!(
-                named.is_none_or(|(text, (at, _))| text.contains(at) != (now == Some(at))),
-                "{case}"
-            );
+            if both {
+                let text = warning.as_deref().unwrap();
+                assert!(
+                    text.contains(&format!("\"{parked_name}\"")),
+                    "{case}: {text}"
+                );
+                assert!(
+                    !text.contains(&format!("\"{active_name}\"")),
+                    "{case}: {text}"
+                );
+                assert!(
+                    !text.contains(&format!("named {active_name}")),
+                    "{case}: {text}"
+                );
+                assert!(!text.contains("To go back"), "{case}: {text}");
+                assert!(!text.contains(ALIAS), "{case}: {text}");
+            } else {
+                // The address of the session's container is never one to go back to.
+                let now = row.sandbox_pin.as_ref().map(|pin| &*pin.runtime.endpoint);
+                let named = warning.zip(left_after);
+                assert!(
+                    named.is_none_or(|(text, (at, _))| text.contains(at) != (now == Some(at))),
+                    "{case}"
+                );
+            }
         }
     }
 

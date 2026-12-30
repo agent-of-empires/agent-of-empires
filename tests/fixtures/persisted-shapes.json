@@ -1200,6 +1200,12 @@
       },
       "sandbox_pin": {
         "container_id": "string",
+        "parked_for_warning": [
+          {
+            "id": "string",
+            "name": "string"
+          }
+        ],
         "runtime": {
           "cwd": "string",
           "endpoint": "string",

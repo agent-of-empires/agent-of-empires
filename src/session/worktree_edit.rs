@@ -1179,6 +1179,7 @@ mod tests {
                         options: vec![option.into()],
                     },
                 ),
+                parked_for_warning: Vec::new(),
             };
             if key == "SSH_AUTH_SOCK" {
                 pin.runtime.cwd = root.path().join("gone");

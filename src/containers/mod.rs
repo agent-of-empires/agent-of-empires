@@ -497,6 +497,7 @@ fn reconcile_pin(
         runtime,
         container_id: id.to_owned(),
         store,
+        parked_for_warning: Vec::new(),
     };
     match (current.filter(|pin| pin.container_id == id), fresh) {
         (Some(pin), Some((runtime, store))) if runtime.same_endpoint(&pin.runtime) => {

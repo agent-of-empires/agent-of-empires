@@ -237,6 +237,7 @@ pub(crate) fn instance() -> Value {
         "sandbox_pin": {
             "runtime": crate::containers::persisted_sample(),
             "container_id": "cid",
+            "parked_for_warning": [{"id": "parked-cid", "name": "old-aoe-sandbox-00000000"}],
             "store": {
                 "graph_root": "/graph", "run_root": "/run", "driver": "overlay",
                 "options": ["overlay.mountopt=nodev"],

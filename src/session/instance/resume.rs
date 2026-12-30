@@ -1,6 +1,7 @@
 //! Restart and resume: attest targets before teardown, probe resumed panes,
 //! and start fresh on the next attempt after a failed resume.
 
+use super::container::LeftContainerCheck;
 use super::*;
 use crate::containers::aside::{plainly, Aside, NOT_STOPPED};
 
@@ -1591,7 +1592,12 @@ impl Instance {
         // the next restart clears it, also when no start can use it. A switch replaces it, as
         // any other.
         let recreate = old_container == OldContainer::Discard;
-        if self.forget_left_container_here(storage, &container, recreate)? && recreate {
+        let check = if recreate {
+            LeftContainerCheck::Recreate
+        } else {
+            LeftContainerCheck::Replace
+        };
+        if self.forget_left_container_here(storage, &container, check)? && recreate {
             return Ok(false);
         }
         if let OldContainer::Replace { built_for } = old_container {

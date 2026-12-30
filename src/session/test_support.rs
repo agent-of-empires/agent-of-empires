@@ -172,6 +172,7 @@ pub fn fake_sandbox_pin(
         },
         container_id: container_id.into(),
         store: None,
+        parked_for_warning: Vec::new(),
     };
     (pin, calls)
 }

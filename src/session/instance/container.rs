@@ -37,11 +37,19 @@
 //!   with their owners, not scrubbed.
 //! - Hook errors are [`BeforeStartHookError`]: fixed words, never the command or output.
 
+use super::types::ParkedSandboxContainer;
 use super::*;
 use crate::containers::aside::{plainly, Aside, NOT_STOPPED};
 use crate::containers::error::DockerError;
 use crate::session::sandbox_login::LaunchAuth;
 use crate::session::{SessionStore, Storage};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LeftContainerCheck {
+    Start,
+    Replace,
+    Recreate,
+}
 
 const UNCHECKED_CONTAINERS: &str =
     "AoE could not check which container this session has, so it removed none. Check that the \
@@ -631,7 +639,8 @@ impl Instance {
                 left.container_id != now.container_id && !left.runtime.same_endpoint(&now.runtime)
             };
             (self.left_sandbox_pins).retain(|left| left.container_id != now.container_id);
-            if let Some(before) = before.filter(elsewhere) {
+            if let Some(mut before) = before.filter(elsewhere) {
+                before.parked_for_warning.clear();
                 self.left_sandbox_pins.push(before);
                 self.left_container_count += 1;
             }
@@ -649,7 +658,9 @@ impl Instance {
         store: &dyn SessionStore,
         container: &containers::DockerContainer,
     ) {
-        if let Err(error) = self.forget_left_container_here(store, container, false) {
+        if let Err(error) =
+            self.forget_left_container_here(store, container, LeftContainerCheck::Start)
+        {
             tracing::warn!(target: "containers.runtime", session = %self.id, error = %format_args!("{error:#}"),
                 "could not check for a left sandbox container");
         }
@@ -657,14 +668,21 @@ impl Instance {
 
     /// Forgets the container that an earlier start left on the configured endpoint, or that
     /// `container` is, under any of its names, when another address of that engine reached it.
-    /// One set aside next to another stays listed, and `refuse_parked` makes that an error.
+    /// One set aside next to another stays listed, and Recreate refuses that case.
     /// Whether Recreate has to leave the containers alone.
     pub(super) fn forget_left_container_here(
         &mut self,
         store: &dyn SessionStore,
         container: &containers::DockerContainer,
-        refuse_parked: bool,
+        check: LeftContainerCheck,
     ) -> Result<bool> {
+        let mut warning_pin = self
+            .sandbox_pin
+            .as_mut()
+            .filter(|_| check == LeftContainerCheck::Start);
+        if let Some(pin) = &mut warning_pin {
+            pin.parked_for_warning.clear();
+        }
         if self.left_sandbox_pins.is_empty() {
             return Ok(false);
         }
@@ -675,8 +693,21 @@ impl Instance {
                      container. Check that the engine is running, then try again.",
                 )?;
         let (usual, asides) = container.every_container().context(UNCHECKED_CONTAINERS)?;
+        // The usual name must resolve to the new pin. Only protected asides survive settlement.
+        if let Some(pin) = warning_pin.filter(|pin| usual.as_ref() == Some(&pin.container_id)) {
+            pin.parked_for_warning.extend(
+                asides
+                    .iter()
+                    .filter(|(_, id)| container.keep.contains(id))
+                    .map(|(name, id)| ParkedSandboxContainer {
+                        id: id.clone(),
+                        name: name.clone(),
+                    }),
+            );
+        }
         let parked = self.parked_left_container(&asides);
-        if let (true, Some(_), Some(name)) = (refuse_parked, &usual, parked) {
+        let recreate = check == LeftContainerCheck::Recreate;
+        if let (true, Some(_), Some(name)) = (recreate, &usual, parked) {
             return Err(two_kept_containers(&container.name, name));
         }
         // A set-aside one stays listed until it has the usual name again.
@@ -686,7 +717,7 @@ impl Instance {
         };
         if self.left_sandbox_pins.iter().all(stays) {
             // Recreate must not remove the set-aside one: the start may take it back.
-            return Ok(refuse_parked && parked.is_some());
+            return Ok(recreate && parked.is_some());
         }
         self.left_sandbox_pins.retain(stays);
         store.update(|rows, _| {
@@ -723,19 +754,29 @@ impl Instance {
 
     /// What to tell the user while this session has left containers.
     pub fn left_container_warning(&self) -> Option<String> {
-        // One on the address the session is on is set aside next to its container.
         let now = self.sandbox_pin.as_ref();
-        let places: Vec<_> = (self.left_sandbox_pins.iter())
-            .filter(|left| !now.is_some_and(|now| left.runtime.same_endpoint(&now.runtime)))
-            .map(|left| {
+        let mut places = Vec::new();
+        let mut parked = Vec::new();
+        let mut unnamed_here = false;
+        for left in &self.left_sandbox_pins {
+            let observed = now.and_then(|now| {
+                now.parked_for_warning
+                    .iter()
+                    .find(|parked| parked.id == left.container_id)
+            });
+            if let Some(observed) = observed {
+                parked.push(format!("\"{}\"", observed.name));
+            } else if now.is_some_and(|now| left.runtime.same_endpoint(&now.runtime)) {
+                unnamed_here = true;
+            } else {
                 let local = left.runtime.endpoint.starts_with("local://");
-                format!(
+                places.push(format!(
                     "{}{}",
                     if local { "local " } else { "" },
                     left.runtime.place()
-                )
-            })
-            .collect();
+                ));
+            }
+        }
         let name = DockerContainer::generate_name(&self.id);
         let elsewhere = match places.as_slice() {
             [] => None,
@@ -753,11 +794,25 @@ impl Instance {
                  {again} again, then restart this session. If you don't need it, remove it there."
             )
         });
-        let set_aside = (places.len() < self.left_sandbox_pins.len()).then(|| {
+        let set_aside = match parked.as_slice() {
+            [] if !unnamed_here => None,
+            [] => Some(format!("under a name that ends in {name}")),
+            _ => Some(format!(
+                "under the name{} {}",
+                if parked.len() == 1 { "" } else { "s" },
+                parked.join(" and ")
+            )),
+        }
+        .map(|names| {
+            let (container, they, them) = if parked.len() > 1 {
+                ("earlier sandbox containers", "They hold", "them")
+            } else {
+                ("an earlier sandbox container", "It holds", "it")
+            };
             format!(
-                "AoE kept an earlier sandbox container of this session next to the one it uses \
-                 now, under a name that ends in {name}. It holds any files saved outside the \
-                 mounted folders. If you don't need it, remove it, then restart this session."
+                "AoE kept {container} of this session next to the one it uses now, {names}. \
+                 {they} any files saved outside the mounted folders. If you don't need {them}, \
+                 remove {them}, then restart this session."
             )
         });
         match (elsewhere, set_aside) {
