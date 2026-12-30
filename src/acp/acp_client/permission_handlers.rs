@@ -28,7 +28,7 @@ use super::pending::{
 };
 use super::plan::approval_plan_text;
 use super::tool_context::{permission_raw_input_with_context, ToolContextCache};
-use super::tool_output::{full_prompt, preview_optional_args, tool_kind_str};
+use super::tool_output::{clean_tool_name, full_prompt, preview_optional_args, tool_kind_str};
 
 /// A kind we cannot map back is dropped rather than guessed at, so no client
 /// offers a button whose meaning is unknown. Previews come from the envelopes on
@@ -219,8 +219,13 @@ pub(super) async fn handle_permission_request(
         )
     };
     let args_preview = preview_optional_args(enriched_raw_input.as_ref());
-    let tool_presentation =
-        agent_profiles::tool_presentation(presentations, &title, enriched_raw_input.as_ref());
+    let tool_name = clean_tool_name(request.tool_call.fields.name.as_deref());
+    let tool_presentation = agent_profiles::tool_presentation(
+        presentations,
+        &title,
+        tool_name.as_deref(),
+        enriched_raw_input.as_ref(),
+    );
     let tool_call = ToolCall {
         prompt: enriched_raw_input.as_ref().and_then(full_prompt),
         id: request.tool_call.tool_call_id.0.to_string(),
@@ -239,6 +244,7 @@ pub(super) async fn handle_permission_request(
             .then(|| profile.parent_tool_use_id_from_meta(&request.tool_call.meta))
             .flatten(),
         memory_recall: None,
+        tool_name,
         tool_presentation,
         diffs: Vec::new(),
     };
@@ -248,10 +254,12 @@ pub(super) async fn handle_permission_request(
         let title = request.tool_call.fields.title.clone();
         let args_preview = Some(tool_call.args_preview.clone()).filter(|a| !a.trim().is_empty());
         let parent_tool_call_id = tool_call.parent_tool_call_id.clone();
+        let tool_name = tool_call.tool_name.clone();
         let tool_presentation = tool_call.tool_presentation.clone();
         (title.is_some()
             || args_preview.is_some()
             || parent_tool_call_id.is_some()
+            || tool_name.is_some()
             || tool_presentation.is_some())
         .then(|| Event::ToolCallUpdated {
             tool_call_id: tool_call_id.clone(),
@@ -261,6 +269,7 @@ pub(super) async fn handle_permission_request(
             started_at: None,
             diffs: None,
             parent_tool_call_id,
+            tool_name,
             tool_presentation,
         })
     } else {

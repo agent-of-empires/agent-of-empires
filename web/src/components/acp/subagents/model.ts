@@ -107,8 +107,8 @@ function firstLine(text: string): string {
 
 function inlineTool({ tool, result }: ToolCardProps, taskDone: boolean, profile?: AgentProfile): ActivityTool {
   const args = parseJsonObject(tool.args_preview);
-  // The wire name survives the retitle that makes `name` the command or path.
-  const raw = (args && pickStr(args, "_aoe_raw_tool_name")) || tool.raw_name || tool.name;
+  // The first title survives the retitle that makes `name` the command or path.
+  const raw = tool.tool_name || (args && pickStr(args, "_aoe_raw_tool_name")) || tool.raw_name || tool.name;
   const mcp = classifyMcp({ ...tool, name: raw }, profile);
   const name = mcp.isMcp ? `${humanizeServer(mcp.server)} ${humanizeVerb(mcp.verb)}` : raw;
   const target = args && pickStr(args, ...TARGET_KEYS);

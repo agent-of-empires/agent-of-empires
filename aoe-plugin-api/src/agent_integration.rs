@@ -356,8 +356,8 @@ pub struct AgentProfileDeclaration {
     pub mcp_title_separator: Option<String>,
     pub card_aliases: AgentCardAliasesDeclaration,
     pub special_titles: AgentSpecialTitlesDeclaration,
-    /// Card headers keyed by exact tool title, used when a tool call carries no
-    /// `_meta.aoe.tool_presentation`. Requires API 74.
+    /// Card headers keyed by exact tool title or, from API 75, ACP tool name, used when a
+    /// tool call carries no `_meta.aoe.tool_presentation`. Requires API 74.
     pub tool_presentations: BTreeMap<String, AgentToolPresentationDeclaration>,
     /// Matched in the browser, so it must also avoid nested quantifiers.
     pub memory_path_regex: Option<String>,

@@ -245,6 +245,7 @@ fn trash_retained_transcript_is_read_only() {
                 started_at: agent_of_empires::time::Timestamp::now(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_name: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
             },

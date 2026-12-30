@@ -59,10 +59,10 @@ function titledByItsQuestion(tool: ToolCall, name: string): boolean {
 export function classifyMcp(tool: ToolCall, profile?: AgentProfile | null): McpHit | NotMcp {
   const name = nameOf(tool);
   const prefixes = profile?.mcp_prefixes ?? DEFAULT_MCP_PREFIXES;
-  for (const prefix of prefixes) {
-    const hit = parseMcpName(name, prefix);
-    if (hit) {
-      return { isMcp: true, server: hit.server, verb: hit.verb };
+  for (const candidate of [tool.tool_name, name]) {
+    for (const prefix of prefixes) {
+      const hit = candidate ? parseMcpName(candidate, prefix) : null;
+      if (hit) return { isMcp: true, server: hit.server, verb: hit.verb };
     }
   }
   // Built-in tools carry a concrete kind and their own titles; an MCP call is `other`, as is a question call.

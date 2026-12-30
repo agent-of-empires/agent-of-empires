@@ -24,7 +24,7 @@ use super::raw_input::{
     monitor_task_started_from_value, wakeup_event_from_raw, BackgroundResourceCue,
 };
 use super::tool_output::{
-    extract_diffs_from_content, extract_memory_recall, extract_tool_content_text,
+    clean_tool_name, extract_diffs_from_content, extract_memory_recall, extract_tool_content_text,
     extract_tool_output_blocks, full_prompt, preview_args, preview_optional_args, raw_event,
     tool_kind_str, write_diff_from_meta,
 };
@@ -581,6 +581,7 @@ fn checklist_events(entries: Vec<PlanEntry>, plan_id: Option<String>) -> Vec<Eve
                 started_at: now,
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_name: None,
                 tool_presentation: Some(crate::acp::state::ToolPresentation {
                     role: Some(aoe_meta::ToolRole::TodoList),
                     synthesized: true,
@@ -710,6 +711,7 @@ pub(super) fn map_update_to_events(
                 None => None,
             };
             let diffs = extract_diffs_from_content(&tc.content);
+            let tool_name = clean_tool_name(tc.name.as_deref());
             let tool_call = ToolCall {
                 id: tc.tool_call_id.0.to_string(),
                 name: tc.title.clone(),
@@ -727,9 +729,11 @@ pub(super) fn map_update_to_events(
                         agent_profiles::tool_presentation(
                             presentations,
                             &tc.title,
+                            tool_name.as_deref(),
                             tc.raw_input.as_ref(),
                         )
                     }),
+                tool_name,
                 diffs,
             };
             let mut events = vec![Event::ToolCallStarted { tool_call }];
@@ -832,17 +836,24 @@ pub(super) fn map_update_to_events(
                 .flatten()
                 .unwrap_or_default();
             let new_title = update.fields.title.clone();
+            let new_tool_name = clean_tool_name(update.fields.name.as_deref());
             let new_presentation = new_title
                 .as_deref()
                 .zip(update.fields.raw_input.as_ref())
                 .and_then(|(title, raw)| {
-                    agent_profiles::tool_presentation(presentations, title, Some(raw))
+                    agent_profiles::tool_presentation(
+                        presentations,
+                        title,
+                        new_tool_name.as_deref(),
+                        Some(raw),
+                    )
                 });
             let mut events: Vec<Event> = Vec::new();
             if new_title.is_some()
                 || new_args_preview.is_some()
                 || in_progress
                 || new_diffs.is_some()
+                || new_tool_name.is_some()
             {
                 events.push(Event::ToolCallUpdated {
                     tool_call_id: id.clone(),
@@ -852,6 +863,7 @@ pub(super) fn map_update_to_events(
                     started_at: in_progress.then(crate::time::Timestamp::now),
                     diffs: new_diffs,
                     parent_tool_call_id: None,
+                    tool_name: new_tool_name,
                     tool_presentation: new_presentation,
                 });
             }
@@ -2271,6 +2283,57 @@ mod tests {
         let state = crate::acp::acp_client::SessionState::default();
         state.pin_presentations(Some(&agent_profiles::Execution::default()));
         assert!(state.tool_presentations.get().is_none());
+    }
+
+    #[test]
+    fn tool_name_is_carried_and_finds_a_declared_header() {
+        let cache = crate::acp::acp_client::tool_context::ToolContextCache::default();
+        let table = &agent_profiles::CLAUDE.execution.tool_presentations;
+        let mut model = crate::acp::transcript::TranscriptModel::new();
+        let mut start = AcpToolCall::new("tc-5", "Remove a schedule");
+        start.name = Some("Cron\u{7}Delete".into());
+        let updates = [
+            SessionUpdate::ToolCall(start),
+            tool_update(
+                "tc-5",
+                ToolCallUpdateFields::new()
+                    .title("Remove the nightly schedule")
+                    .raw_input(json!({"id": "nightly"})),
+            ),
+        ];
+        for (seq, update) in (1..).zip(updates) {
+            let restored = restore_presentation(&cache, table, &update);
+            let mut events =
+                map_update_to_events(update, &agent_profiles::CLAUDE, Handled::default(), table);
+            apply_restored_presentation(&mut events, restored);
+            assert_eq!(events.len(), 1, "{events:?}");
+            model.apply_event(seq, &events[0]);
+        }
+        let tool = model.rows().iter().find_map(|r| r.tool.as_ref()).unwrap();
+        assert_eq!(tool.name, "Remove the nightly schedule");
+        assert_eq!(tool.tool_name.as_deref(), Some("CronDelete"));
+        let header = tool.tool_presentation.as_ref().expect("header");
+        assert_eq!(header.primary.as_deref(), Some("nightly"));
+        let mut rename = ToolCallUpdateFields::new();
+        rename.name = Some("CronList".into());
+        let update = tool_update("tc-5", rename);
+        let restored = restore_presentation(&cache, table, &update);
+        let mut events =
+            map_update_to_events(update, &agent_profiles::CLAUDE, Handled::default(), table);
+        apply_restored_presentation(&mut events, restored);
+        model.apply_event(3, &events[0]);
+        let renamed = model.rows().iter().find_map(|r| r.tool.as_ref()).unwrap();
+        assert_eq!(renamed.tool_name.as_deref(), Some("CronList"));
+        assert_eq!(
+            renamed.tool_presentation.as_ref().unwrap().label.as_deref(),
+            Some("cron schedules")
+        );
+        // The title wins when both are declared.
+        let both = agent_profiles::tool_presentation(table, "CronList", Some("CronDelete"), None);
+        assert_eq!(
+            both.and_then(|h| h.label).as_deref(),
+            Some("cron schedules")
+        );
     }
 
     #[test]

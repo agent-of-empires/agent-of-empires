@@ -5914,6 +5914,7 @@ time.sleep(60)
         let header = crate::acp::agent_profiles::tool_presentation(
             pinned,
             "Deploy",
+            None,
             Some(&serde_json::json!({"target": "prod"})),
         )
         .expect("declared header");
@@ -8609,6 +8610,7 @@ time.sleep(60)
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_name: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
             },

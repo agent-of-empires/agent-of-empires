@@ -468,6 +468,13 @@ function pickStartedAt(args: Record<string, unknown> | undefined, argsText: stri
   return null;
 }
 
+function pickToolName(args: Record<string, unknown> | undefined, argsText: string | undefined): string | undefined {
+  for (const o of [args, argsText ? parseJsonObject(argsText) : null]) {
+    if (typeof o?._aoe_tool_name === "string") return o._aoe_tool_name;
+  }
+  return undefined;
+}
+
 function pickPrompt(args: Record<string, unknown> | undefined, argsText: string | undefined): string | undefined {
   for (const o of [args, argsText ? parseJsonObject(argsText) : null]) {
     if (typeof o?._aoe_prompt === "string") return o._aoe_prompt;
@@ -502,6 +509,7 @@ function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kin
   const tool: ToolCall = {
     id: part.toolCallId,
     name: prettifyToolName(part.toolName, part.args),
+    tool_name: pickToolName(part.args, part.argsText),
     kind: part.toolName,
     args_preview: part.argsText ?? safeStringify(part.args ?? null),
     started_at: pickStartedAt(part.args, part.argsText) ?? fallbackAt,

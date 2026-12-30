@@ -8450,6 +8450,7 @@ mod open_file {
             started_at: crate::time::Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_name: None,
             tool_presentation: None,
             diffs: Vec::new(),
         };
@@ -11329,6 +11330,7 @@ async fn list_sessions_projects_pending_approvals_only_for_running_workers() {
             started_at: crate::time::Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_name: None,
             tool_presentation: None,
             diffs: Vec::new(),
         },

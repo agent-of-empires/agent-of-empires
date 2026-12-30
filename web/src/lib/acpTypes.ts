@@ -23,8 +23,11 @@ export interface Plan {
 
 export interface ToolCall {
   id: string;
+  /** The ACP `title`: display text, often a sentence or the command. */
   name: string;
-  /** Wire tool identity from `ToolCallStarted`; never retitled, so classification can key on it. */
+  /** The ACP `name`: which tool ran. Absent when the agent does not send it. */
+  tool_name?: string | null;
+  /** The first title the call had; never retitled, so classification can fall back to it. */
   raw_name?: string;
   /** ACP ToolKind, lowercased. */
   kind: string;
@@ -439,6 +442,7 @@ export type AcpEvent =
         diffs?: DiffPreview[] | null;
         /** Adopted only while the call has no parent yet. */
         parent_tool_call_id?: string | null;
+        tool_name?: string | null;
         tool_presentation?: ToolPresentation | null;
       };
     }
@@ -2661,6 +2665,7 @@ function mergeToolStart(prev: ToolCall, incoming: ToolCall): ToolCall {
     ...prev,
     ...incoming,
     name: incoming.name.length > 0 ? incoming.name : prev.name,
+    tool_name: incoming.tool_name ?? prev.tool_name,
     raw_name: incoming.raw_name && incoming.raw_name.length > 0 ? incoming.raw_name : prev.raw_name,
     kind: incoming.kind && incoming.kind !== "other" ? incoming.kind : prev.kind,
     args_preview: incoming.args_preview.trim().length > 0 ? incoming.args_preview : prev.args_preview,

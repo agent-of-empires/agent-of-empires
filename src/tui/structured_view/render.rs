@@ -4406,6 +4406,7 @@ mod tests {
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id: parent.map(Into::into),
                 memory_recall: None,
+                tool_name: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
             },
@@ -4425,6 +4426,7 @@ mod tests {
             started_at: crate::time::Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_name: None,
             tool_presentation: None,
             diffs: vec![crate::acp::state::DiffPreview {
                 path: format!("src/f{n}.rs"),
@@ -4679,6 +4681,7 @@ mod tests {
                         started_at: crate::time::Timestamp::now(),
                         parent_tool_call_id: None,
                         memory_recall: None,
+                        tool_name: None,
                         tool_presentation: None,
                         diffs: if edit {
                             vec![crate::acp::state::DiffPreview {

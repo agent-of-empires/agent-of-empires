@@ -41,18 +41,22 @@ pub struct SpecialTitles {
     pub workflow_names: Vec<String>,
 }
 
-/// Card headers by exact tool title.
+/// Card headers by exact tool title or tool name.
 pub type ToolPresentations = BTreeMap<String, AgentToolPresentationDeclaration>;
 
-/// The header `presentations` declares for `title`: the primary text is the first template
-/// that fully resolves, else the first string among `primary_args`, else the fallback.
+/// The header `presentations` declares for `title`, else for `tool_name`: the primary text is
+/// the first template that fully resolves, else the first string among `primary_args`, else
+/// the fallback.
 /// Core's and a plugin's tables both go through here.
 pub fn tool_presentation(
     presentations: &ToolPresentations,
     title: &str,
+    tool_name: Option<&str>,
     raw_input: Option<&serde_json::Value>,
 ) -> Option<crate::acp::state::ToolPresentation> {
-    let decl = presentations.get(title)?;
+    let decl = presentations
+        .get(title)
+        .or_else(|| presentations.get(tool_name?))?;
     let clean = |text: &str, max: usize| -> String {
         text.chars().filter(|c| !c.is_control()).take(max).collect()
     };
@@ -1169,11 +1173,11 @@ mod tests {
         ];
         let table = &CLAUDE.execution.tool_presentations;
         for (title, input, primary, chips) in cases {
-            let got = tool_presentation(table, title, Some(&input)).expect(title);
+            let got = tool_presentation(table, title, None, Some(&input)).expect(title);
             assert_eq!(got.primary.as_deref(), Some(primary), "{title} {input}");
             assert_eq!(got.chips, chips, "{title} {input}");
         }
-        let wakeup = tool_presentation(table, "ScheduleWakeup", None).unwrap();
+        let wakeup = tool_presentation(table, "ScheduleWakeup", None, None).unwrap();
         assert_eq!(wakeup.omit_args, ["prompt"]);
     }
 

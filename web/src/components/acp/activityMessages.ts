@@ -293,7 +293,8 @@ class AssistantBuilder {
     if (tool.name) argsObj._aoe_title = tool.name;
     if (tool.started_at) argsObj._aoe_started_at = tool.started_at;
     if (tool.parent_tool_call_id) argsObj._aoe_parent_tool_call_id = tool.parent_tool_call_id;
-    // The wire name survives later retitles, so subagent launches stay recognisable.
+    if (tool.tool_name) argsObj._aoe_tool_name = tool.tool_name;
+    // The first title survives later retitles, so subagent launches stay recognisable.
     if (tool.raw_name) argsObj._aoe_raw_tool_name = tool.raw_name;
     if (tool.memory_recall) argsObj._aoe_memory_recall = tool.memory_recall;
     if (tool.tool_presentation) argsObj._aoe_tool_presentation = tool.tool_presentation;
@@ -362,11 +363,18 @@ function argString(argsText: string, key: string): string | null {
 
 function isTodoWriteArgsText(argsText: string, todosEnabled: boolean, kind: string, profile: AgentProfile): boolean {
   const name = parseJsonObject(argsText)?._aoe_title;
-  const mcpCall = { id: "", name: typeof name === "string" ? name : "", kind, args_preview: argsText, started_at: "" };
+  const mcpCall = {
+    id: "",
+    name: typeof name === "string" ? name : "",
+    tool_name: argString(argsText, "_aoe_tool_name"),
+    kind,
+    args_preview: argsText,
+    started_at: "",
+  };
   if (classifyMcp(mcpCall, profile).isMcp) return false;
   const role = pickToolPresentation(null, argsText)?.role;
   if (role === "todo_list" && kind === "other") return hasTodoArrayArgsText(argsText);
-  if (role || !todosEnabled) return false;
+  if ((role && role !== "todo_list") || !todosEnabled) return false;
   const title = parseJsonObject(argsText)?._aoe_title;
   return (typeof title === "string" && title.startsWith("Update TODOs")) || hasTodoArrayArgsText(argsText);
 }
@@ -413,7 +421,11 @@ function collapseSubagents(parts: DraftPart[], routedChildren: ToolPart[], profi
       out.push(subagentPart(p, [], true));
     } else if (childrenByParent.has(p.toolCallId)) {
       out.push(subagentPart(p, childrenByParent.get(p.toolCallId)!));
-    } else if (profile.subagent_tool_names.includes(argString(p.argsText, "_aoe_raw_tool_name") ?? "")) {
+    } else if (
+      ["_aoe_tool_name", "_aoe_raw_tool_name"].some((key) =>
+        profile.subagent_tool_names.includes(argString(p.argsText, key) ?? ""),
+      )
+    ) {
       out.push(subagentPart(p, []));
     } else {
       out.push(p);

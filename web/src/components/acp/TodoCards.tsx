@@ -40,7 +40,7 @@ export function classifyTodoWrite(
   const role = tool.tool_presentation?.role;
   // A different explicit role outranks the profile's opt-in.
   const isTodoRole = role === "todo_list" && tool.kind === "other";
-  if (!isTodoRole && (role || !profile.todos)) return { isTodoWrite: false };
+  if (!isTodoRole && ((role && role !== "todo_list") || !profile.todos)) return { isTodoWrite: false };
   const args = parseJsonObject(tool.args_preview);
   if (!Array.isArray(args?.todos)) return { isTodoWrite: false };
   const todos = todoItemsFromArgs(args).map((entry) => ({

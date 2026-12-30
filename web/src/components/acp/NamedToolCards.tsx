@@ -5,22 +5,7 @@
 import { useMemo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import {
-  Activity,
-  Brain,
-  Calendar,
-  CalendarPlus,
-  CalendarX,
-  Clock,
-  Plug,
-  Search,
-  Send,
-  Sparkles,
-  Square,
-  Workflow,
-  Wrench,
-  type LucideIcon,
-} from "lucide-react";
+import { Brain, Plug, Sparkles, Workflow, Wrench } from "lucide-react";
 
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { parseJsonObject, pickStr } from "../../lib/acpArgs";
@@ -193,7 +178,8 @@ export function classifyWorkflow(tool: ToolCall, profile: AgentProfile): boolean
   const role = tool.tool_presentation?.role;
   if (role) return role === "workflow";
   const args = parseJsonObject(tool.args_preview);
-  // A permission start can retitle the call; the wire name survives.
+  if (tool.tool_name && profile.special_titles.workflow_names.includes(tool.tool_name)) return true;
+  // A permission start can retitle the call; the first title survives.
   const title = (
     pickStr(args, "_aoe_raw_tool_name") ??
     tool.raw_name ??
@@ -432,29 +418,15 @@ export function MemoryRecallCard({ tool, result }: ToolCardProps) {
   );
 }
 
-const PRESENTATION_ICONS: Record<string, LucideIcon> = {
-  activity: Activity,
-  brain: Brain,
-  calendar: Calendar,
-  "calendar-plus": CalendarPlus,
-  "calendar-x": CalendarX,
-  clock: Clock,
-  plug: Plug,
-  search: Search,
-  send: Send,
-  sparkles: Sparkles,
-  square: Square,
-  workflow: Workflow,
-};
-
 /** A generic header the agent or its profile described, for tools no dedicated card covers. */
 export function PresentedToolCard({ tool, result }: ToolCardProps) {
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
   const args = useToolArgs(tool);
   const output = result?.text ?? "";
-  const { icon, label, primary, chips, omit_args: omit } = tool.tool_presentation ?? {};
-  const Icon = (icon && Object.hasOwn(PRESENTATION_ICONS, icon) ? PRESENTATION_ICONS[icon] : undefined) ?? Wrench;
+  const header = tool.tool_presentation;
+  const omit = header?.omit_args;
+  const named = !header?.label && tool.tool_name && tool.tool_name !== tool.name;
   const hasRawInput = args
     ? Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && !omit?.includes(k))
     : Boolean(tool.args_preview);
@@ -462,15 +434,11 @@ export function PresentedToolCard({ tool, result }: ToolCardProps) {
 
   return (
     <CardChrome
+      header={header}
       status={status}
-      icon={<Icon className={ICON} />}
-      label={label ?? tool.name}
-      primary={primary}
-      meta={chips?.map((chip, i) => (
-        <span key={`${i}-${chip}`} className={TABULAR_META}>
-          {chip}
-        </span>
-      ))}
+      icon={<Wrench className={ICON} />}
+      label={tool.tool_name ?? tool.name}
+      primary={named ? tool.name : undefined}
       expanded={open}
       onToggle={hasBody ? () => setOpen((v) => !v) : undefined}
       startedAt={tool.started_at}

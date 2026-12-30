@@ -1617,6 +1617,7 @@ mod tests {
                     started_at: crate::time::Timestamp::now(),
                     diffs: Vec::new(),
                     memory_recall: None,
+                    tool_name: None,
                     tool_presentation: None,
                     parent_tool_call_id: None,
                 },

@@ -985,6 +985,7 @@ impl TranscriptModel {
                 started_at,
                 diffs,
                 parent_tool_call_id,
+                tool_name,
                 tool_presentation,
             } => {
                 let parent = parent_tool_call_id.as_deref();
@@ -997,6 +998,7 @@ impl TranscriptModel {
                         prompt: prompt.as_deref(),
                         // A non-empty diff list replaces wholesale; none or empty keeps earlier diffs.
                         diffs: diffs.as_deref().filter(|d| !d.is_empty()),
+                        tool_name: tool_name.as_deref(),
                         presentation: tool_presentation.as_ref(),
                     },
                     *started_at,
@@ -1332,6 +1334,9 @@ impl TranscriptModel {
             if let Some(diffs) = update.diffs {
                 tool.diffs = diffs.to_vec();
             }
+            if let Some(tool_name) = update.tool_name {
+                tool.tool_name = Some(tool_name.to_string());
+            }
             tool.tool_presentation =
                 ToolPresentation::merged(update.presentation, tool.tool_presentation.as_ref());
         }
@@ -1369,6 +1374,7 @@ impl TranscriptModel {
             started_at,
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_name: update.tool_name.map(str::to_string),
             tool_presentation: update.presentation.cloned(),
             diffs: update.diffs.map(<[_]>::to_vec).unwrap_or_default(),
         };
@@ -1714,6 +1720,10 @@ pub(crate) fn merge_tool_start(prev: &ToolCall, incoming: &ToolCall) -> ToolCall
             .memory_recall
             .clone()
             .or_else(|| prev.memory_recall.clone()),
+        tool_name: incoming
+            .tool_name
+            .clone()
+            .or_else(|| prev.tool_name.clone()),
         tool_presentation: ToolPresentation::merged(
             incoming.tool_presentation.as_ref(),
             prev.tool_presentation.as_ref(),
@@ -1799,6 +1809,7 @@ fn placeholder_start(row: &TranscriptRow) -> Option<TranscriptRow> {
         started_at: row.at,
         parent_tool_call_id: None,
         memory_recall: None,
+        tool_name: None,
         tool_presentation: None,
         diffs: Vec::new(),
     }))
@@ -1851,6 +1862,9 @@ pub fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<Transcr
         // The placeholder carries the completion time, which would zero the duration.
         let mut merged = merge_tool_start(prev_tool, start);
         merged.started_at = start.started_at;
+        if prev_tool.tool_name.is_some() {
+            merged.tool_name.clone_from(&prev_tool.tool_name);
+        }
         // The newer header wins; the older page's start is the earlier frame.
         merged.tool_presentation = ToolPresentation::merged(
             prev_tool.tool_presentation.as_ref(),
@@ -1950,6 +1964,7 @@ struct ToolUpdate<'a> {
     args_preview: Option<&'a str>,
     prompt: Option<&'a str>,
     diffs: Option<&'a [DiffPreview]>,
+    tool_name: Option<&'a str>,
     presentation: Option<&'a ToolPresentation>,
 }
 
@@ -1975,6 +1990,7 @@ mod tests {
             started_at: at(100),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_name: None,
             tool_presentation: None,
             diffs: Vec::new(),
         }
@@ -2198,6 +2214,7 @@ mod tests {
             started_at: None,
             diffs,
             parent_tool_call_id: None,
+            tool_name: None,
             tool_presentation: None,
         }
     }
@@ -2213,6 +2230,7 @@ mod tests {
             started_at: None,
             diffs: None,
             parent_tool_call_id: Some("p1".into()),
+            tool_name: None,
             tool_presentation: None,
         };
         let deltas = m.apply_event(1, &event);
@@ -2438,6 +2456,7 @@ mod tests {
                 started_at: None,
                 diffs: None,
                 parent_tool_call_id: None,
+                tool_name: None,
                 tool_presentation: None,
             }),
             vec![

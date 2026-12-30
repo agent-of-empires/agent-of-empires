@@ -58,6 +58,7 @@ export function isAcpBookkeepingKey(key: string): boolean {
     key === "_aoe_title" ||
     key === "_aoe_started_at" ||
     key === "_aoe_parent_tool_call_id" ||
+    key === "_aoe_tool_name" ||
     key === "_aoe_raw_tool_name" ||
     key === "_aoe_diffs" ||
     key === "_aoe_tool_presentation" ||
@@ -205,7 +206,12 @@ export function CardChrome({
       >
         <StatusDot status={status} neutral={showNeutral} />
         <span className="text-text-dim">{icon}</span>
-        <span className="text-[11px] md:text-meta uppercase tracking-wider text-text-dim">{label}</span>
+        <span
+          title={label}
+          className="max-w-1/2 shrink-0 truncate text-[11px] md:text-meta uppercase tracking-wider text-text-dim"
+        >
+          {label}
+        </span>
         <span className="min-w-0 flex-1 truncate font-mono text-xs md:text-meta text-text-secondary">{primary}</span>
         {meta}
         {showToolDurations && startedAt && <DurationLabel startedAt={startedAt} endedAt={endedAt} />}

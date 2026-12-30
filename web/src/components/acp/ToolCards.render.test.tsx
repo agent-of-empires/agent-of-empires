@@ -224,22 +224,76 @@ describe("ToolCard headers", () => {
       ["cron schedules", "list active schedules"],
       [],
     ],
-    // Only an "other" call draws a header; dedicated kinds keep their cards.
     [
       "presentation header on an execute call",
       makeToolCall({ name: "Run", kind: "execute", tool_presentation: { label: "deploy", primary: "prod" } }),
       undefined,
       {},
-      [],
-      ["deploy"],
+      ["deploy", "prod"],
+      ["bash", "Run"],
     ],
     [
-      "presentation header on an edit call",
-      makeToolCall({ name: "Edit", kind: "edit", tool_presentation: { label: "deploy", primary: "prod" } }),
+      "presentation header on a kind without a card",
+      makeToolCall({ name: "a to b", kind: "move", tool_presentation: { label: "rename" } }),
       undefined,
       {},
+      ["rename"],
+      ["move"],
+    ],
+    [
+      "edit header",
+      { ...fixtures.edit, tool_presentation: { label: "deploy" } },
+      undefined,
+      {},
+      ["deploy", "/tmp/main.rs"],
       [],
-      ["deploy"],
+    ],
+    // Without a header, the tool name shows when the kind's card cannot say what ran.
+    [
+      "execute call without a command",
+      makeToolCall({ name: "[js] 1+1", tool_name: "eval", kind: "execute", args_preview: args({ code: "1+1" }) }),
+      undefined,
+      {},
+      ["eval", "[js] 1+1"],
+      ["bash", "$"],
+    ],
+    [
+      "fetch call without a URL",
+      makeToolCall({ name: "Rust news", tool_name: "web_search", kind: "fetch", args_preview: args({ query: "x" }) }),
+      undefined,
+      {},
+      ["web_search", "Rust news"],
+      ["fetch"],
+    ],
+    [
+      "named execute call with a command",
+      makeToolCall({ name: "List files", tool_name: "Bash", kind: "execute", args_preview: args({ command: "ls" }) }),
+      undefined,
+      {},
+      ["bash", "ls"],
+      ["Bash"],
+    ],
+    [
+      "MCP call known only by its tool name",
+      makeToolCall({ name: "Look up the issue", tool_name: "mcp__sentry__find_issues", kind: "other" }),
+      undefined,
+      {},
+      ["MCP · Sentry", "Find issues"],
+      [],
+    ],
+    // Claude names its todo call TodoWrite, so a declared role reaches a "think" call.
+    [
+      "todo_list role on a think call under a todos profile",
+      makeToolCall({
+        name: "Update TODOs: Step one",
+        kind: "think",
+        args_preview: args({ todos: [{ content: "Step one", status: "pending" }] }),
+        tool_presentation: { role: "todo_list" },
+      }),
+      undefined,
+      { toolKey: "claude" },
+      ["todos", "Step one"],
+      [],
     ],
     [
       "workflow role on an edit call",
@@ -315,6 +369,22 @@ describe("ToolCard headers", () => {
     for (const s of contains) expect(text()).toContain(s);
     for (const s of excludes) expect(text()).not.toContain(s);
   });
+});
+
+it("keeps the command and path a header replaces in the expanded body", () => {
+  const header = { label: "deploy", primary: "prod" };
+  const calls: [ToolCall, string][] = [
+    [makeToolCall({ kind: "execute", args_preview: args({ command: "rg secret" }), tool_presentation: header }), "rg"],
+    [makeToolCall({ kind: "delete", args_preview: args({ path: "/tmp/gone.rs" }), tool_presentation: header }), "gone"],
+    [makeToolCall({ kind: "execute", args_preview: args({ code: "1+1" }), tool_presentation: header }), "1+1"],
+  ];
+  for (const [tool, own] of calls) {
+    const { text, toggle, unmount } = renderCard(tool);
+    expect(text()).not.toContain(own);
+    toggle();
+    expect(text()).toContain(own);
+    unmount();
+  }
 });
 
 describe("presentation icon", () => {

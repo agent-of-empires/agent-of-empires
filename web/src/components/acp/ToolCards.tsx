@@ -6,6 +6,7 @@ import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import type { AgentProfile, CardKind } from "../../lib/agentProfile";
 import { classifyMcp } from "../../lib/mcpClassify";
+import { parseJsonObject } from "../../lib/acpArgs";
 import { classifyMemory } from "../../lib/memoryClassify";
 import { reclassifyBash } from "../../lib/toolReclassify";
 import {
@@ -31,7 +32,7 @@ import {
 import { useSubagentFor } from "./backgroundAgentsContext";
 import { SubagentCard } from "./GroupToolCards";
 import { classifyTodoWrite, TodoUpdateCard } from "./TodoCards";
-import { statusFor, toolOutput, WithheldReply } from "./ToolCardChrome";
+import { isAcpBookkeepingKey, statusFor, WithheldReply } from "./ToolCardChrome";
 import { ToolIdProvider } from "./ToolExpansion";
 import { ToolOutputMedia } from "./ToolOutputMedia";
 
@@ -49,21 +50,27 @@ export function ToolCard({ tool, result: sent, nested }: Props) {
   const delegated = hasRecord && !nested && !classifyWorkflow(tool, profile);
   // The daemon's sentence is not output: a card would count its lines or list it as a match.
   // A sub-agent card shows it as the report.
-  const withheld = sent?.outputRedacted === true;
-  const result = withheld ? { ...sent, text: delegated ? sent.text : "", output: undefined } : sent;
+  const withheld = sent?.outputRedacted === true && !delegated;
+  const result = withheld ? { ...sent, text: "" } : sent;
   const card = delegated ? (
     <SubagentCard tool={tool} result={result} children={[]} />
   ) : (
     renderToolCard(tool, result, profile)
   );
-  // SubagentCard owns both running and completed media for delegated calls.
-  const output = delegated ? undefined : toolOutput(tool, result);
-  // Keep the card mounted when partial media disappears on completion.
+  // The read card shows its own output media inside its body.
+  const content =
+    result?.output?.length && card.type !== ReadToolCard ? (
+      <>
+        {card}
+        <ToolOutputMedia blocks={result.output} />
+      </>
+    ) : (
+      card
+    );
   return (
     <ToolIdProvider id={tool.id}>
-      {card}
-      {output?.length && (!result || card.type !== ReadToolCard) ? <ToolOutputMedia blocks={output} /> : null}
-      {withheld && !delegated && <WithheldReply result={sent} />}
+      {content}
+      {withheld && <WithheldReply result={sent} />}
     </ToolIdProvider>
   );
 }
@@ -93,6 +100,7 @@ function renderToolCard(tool: ToolCall, result: ActivityRow | undefined, profile
   if (todos.isTodoWrite) return <TodoUpdateCard tool={tool} result={result} todos={todos.todos} />;
   if (classifyWorkflow(tool, profile)) return <WorkflowToolCard tool={tool} result={result} />;
   if (tool.kind === "other" && tool.tool_presentation) return <PresentedToolCard tool={tool} result={result} />;
+  if (tool.tool_name && lacksTarget(tool)) return <GenericToolCard tool={tool} result={result} />;
   const { kind, provenance } = reclassifyBash(tool);
   const effectiveKind = resolveEffectiveKind(tool, kind, profile);
   if (effectiveKind === "search") return <SearchToolCard tool={tool} result={result} provenance={provenance} />;
@@ -101,6 +109,21 @@ function renderToolCard(tool: ToolCall, result: ActivityRow | undefined, profile
 }
 
 const KNOWN_KINDS: ReadonlySet<string> = new Set(["execute", "read", "edit", "delete", "search", "fetch", "think"]);
+
+/** Input that says what an `execute` or `fetch` call ran, and input that only qualifies it. */
+const KIND_INPUT: Record<string, { target: string[]; context: string[] }> = {
+  execute: { target: ["command", "cmd", "args"], context: ["cwd", "description", "timeout"] },
+  fetch: { target: ["url", "uri", "endpoint"], context: [] },
+};
+
+/** Whether a call has input its kind's card cannot show: an `execute` with no command, a `fetch` with
+ *  no URL. */
+function lacksTarget(tool: ToolCall): boolean {
+  const input = Object.hasOwn(KIND_INPUT, tool.kind) ? KIND_INPUT[tool.kind] : undefined;
+  if (!input) return false;
+  const keys = Object.keys(parseJsonObject(tool.args_preview) ?? {}).filter((k) => !isAcpBookkeepingKey(k));
+  return keys.some((k) => !input.context.includes(k)) && !keys.some((k) => input.target.includes(k));
+}
 
 /** Trust a concrete ACP kind; otherwise map the tool name through the profile's
  *  aliases (codex `shell`, gemini `run_shell_command`, ...). */

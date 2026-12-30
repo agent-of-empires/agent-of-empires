@@ -10,6 +10,17 @@ pub(super) fn raw_event<T: serde::Serialize>(value: &T) -> Event {
     }
 }
 
+/// The ACP `name` of a call, without control characters and at most 128 characters long.
+pub(super) fn clean_tool_name(name: Option<&str>) -> Option<String> {
+    let name: String = name?
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
 /// Drives the per-tool renderer dispatch on the web side.
 pub(super) fn tool_kind_str(kind: &agent_client_protocol::v1::schema::ToolKind) -> String {
     use agent_client_protocol::v1::schema::ToolKind;
