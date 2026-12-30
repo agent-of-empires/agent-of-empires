@@ -424,7 +424,9 @@ impl ControlStateCache {
 }
 
 fn parse_checkpoint(stored: &StoredCheckpoint) -> Option<AcpState> {
-    (stored.fold_version == FOLD_VERSION)
+    // Released v6 has identical fold semantics; its only missing state field
+    // is BackgroundTaskRecord::label, which deserializes as None.
+    (stored.fold_version == 6 || stored.fold_version == FOLD_VERSION)
         .then(|| AcpState::from_checkpoint(&stored.state_json).ok())
         .flatten()
 }
@@ -520,7 +522,11 @@ fn try_fold_cold(
                 let final_agent = replay.switched_to.as_deref().unwrap_or(&state.agent.0);
                 if since <= replay.head && !replay.pruned && (since == 0 || final_agent == agent.0) {
                     state.model = model;
-                    return fold_pages(&replay, state, since, mark);
+                    let mut cold = fold_pages(&replay, state, since, mark)?;
+                    // Migrate only after the entire tail was successfully read,
+                    // including at head. Keep the usable checkpoint until replaced.
+                    cold.write |= stored.fold_version != FOLD_VERSION;
+                    return Ok(cold);
                 }
             }
             tracing::debug!(target: "acp.control_fold", session = %session_id, checkpoint = stored.last_seq, head = replay.head, "unusable control checkpoint");
@@ -688,7 +694,7 @@ mod tests {
     #[test]
     fn a_checkpoint_past_the_retention_cutoff_is_not_resumed() {
         const CAP: usize = 20;
-        for cap in [0, CAP] {
+        for (cap, fold_version) in [(0, FOLD_VERSION), (CAP, FOLD_VERSION), (0, 6), (CAP, 6)] {
             let store = EventStore::temporary_for_test(cap).unwrap();
             let claude = || AgentName("claude".into());
             store.record("s-1", 1, &prompt("go")).unwrap();
@@ -702,6 +708,12 @@ mod tests {
                 &CheckpointGate::default(),
             );
             assert_eq!(store.load_checkpoint("s-1").unwrap().last_seq, 2);
+            store
+                .hold_writer()
+                .execute_batch(&format!(
+                    "UPDATE acp_control_checkpoint SET fold_version = {fold_version}"
+                ))
+                .unwrap();
             let resolved = Event::ApprovalResolved {
                 nonce: crate::acp::approvals::Nonce("n-1".into()),
                 decision: crate::acp::approvals::ApprovalDecision::Allow,
@@ -972,6 +984,115 @@ mod tests {
         );
     }
 
+    /// Released checkpoints retain control fields whose source rows the capped
+    /// log has already lost. Admission must not depend on replaying those rows.
+    #[test]
+    fn released_v6_checkpoint_survives_capped_history_and_is_upgraded() {
+        use serde_json::json;
+
+        // Compare all persisted fields, including off-wire state, except replay time.
+        let checkpoint = |state: &AcpState| {
+            let mut state = state.clone();
+            state.updated_at = crate::time::Timestamp::default();
+            state.to_checkpoint().unwrap()
+        };
+        for tail_count in [0, 1] {
+            let store = EventStore::temporary_for_test(20).unwrap();
+            let mut expected = seed();
+            let event = |value| serde_json::from_value::<Event>(value).unwrap();
+            let events = [
+                prompt("go"),
+                event(json!({"PlanUpdated": {"plan": {
+                "plan_id": "retained-plan", "version": 1, "steps": [{
+                    "id": "step-1", "title": "Keep the displayed plan", "status": "Pending"
+                }]}}})),
+                event(json!({"ConfigOptionsUpdated": {"options": [{
+                    "id": "effort", "name": "Effort", "category": "thought_level",
+                    "current_value": "high", "options": []
+                }]}})),
+                event(json!({"TodoListUpdated": {"todos": [{
+                    "id": "todo-1", "text": "Keep the checkpoint", "completed": false
+                }]}})),
+                event(json!({"UsageUpdated": {"usage": {"used": 123, "size": 1000}}})),
+                event(json!({"BackgroundTaskStarted": {
+                    "task_id": "task-1", "description": "sleep 60"}})),
+            ];
+            for (seq, event) in (1..).zip(events) {
+                store.record("s-1", seq, &event).unwrap();
+                expected.apply_event(seq, event).unwrap();
+            }
+            const SNAPSHOT_SEQ: u64 = 46;
+            for seq in 7..=SNAPSHOT_SEQ {
+                let event = chunk("x");
+                store.record("s-1", seq, &event).unwrap();
+                expected.apply_event(seq, event).unwrap();
+            }
+            // Record before checkpoint persistence: no pruning happens after it.
+            if tail_count == 1 {
+                store
+                    .record("s-1", SNAPSHOT_SEQ + 1, &stopped("end_turn"))
+                    .unwrap();
+            }
+            let retained: Vec<_> = store
+                .replay_from("s-1", 0)
+                .into_iter()
+                .filter_map(|(seq, _)| (seq <= SNAPSHOT_SEQ).then_some(seq))
+                .collect();
+            for seq in 2..=5 {
+                assert!(!retained.contains(&seq), "source row {seq} was pruned");
+            }
+            assert!(store.load_checkpoint("s-1").is_none());
+
+            // Persist only after pruning, using the released shape without label.
+            let mut released: serde_json::Value =
+                serde_json::from_str(&expected.to_checkpoint().unwrap()).unwrap();
+            let task = &mut released["state"]["background_tasks"][0];
+            task.as_object_mut().unwrap().remove("label");
+            store.write_checkpoint(
+                "s-1",
+                SNAPSHOT_SEQ,
+                expected.sidebar_status(),
+                &released.to_string(),
+            );
+            store
+                .hold_writer()
+                .execute_batch("UPDATE acp_control_checkpoint SET fold_version = 6")
+                .unwrap();
+            let head = SNAPSHOT_SEQ + tail_count;
+            let (mut projected, since, tail) = checkpoint_through(&store, "s-1", head)
+                .expect("released checkpoint admitted for read-only projection");
+            assert_eq!(since, SNAPSHOT_SEQ);
+            assert_eq!(tail.len() as u64, tail_count);
+            assert_eq!(checkpoint(&projected), checkpoint(&expected));
+            assert_eq!(store.load_checkpoint("s-1").unwrap().fold_version, 6);
+            for (seq, event) in tail {
+                expected.apply_event(seq, event.clone()).unwrap();
+                projected.apply_event(seq, event).unwrap();
+            }
+            let (fold, _) = hydrate(
+                &store,
+                "s-1",
+                AgentName("claude".into()),
+                None,
+                None,
+                &CheckpointGate::default(),
+            );
+            assert_eq!(fold.last_seq, head);
+            assert_eq!(fold.state.background_tasks[0].command, "sleep 60");
+            assert_eq!(fold.state.background_tasks[0].label, None);
+            let expected_json = checkpoint(&expected);
+            assert_eq!(checkpoint(&projected), expected_json);
+            assert_eq!(checkpoint(&fold.state), expected_json);
+            let rewritten = store.load_checkpoint("s-1").unwrap();
+            assert_eq!(rewritten.last_seq, head);
+            assert_eq!(rewritten.fold_version, FOLD_VERSION);
+            assert_eq!(
+                checkpoint(&AcpState::from_checkpoint(&rewritten.state_json).unwrap()),
+                expected_json
+            );
+        }
+    }
+
     #[test]
     fn hydrate_resumes_from_a_checkpoint_and_replays_everything_without_a_usable_one() {
         let store = EventStore::temporary_for_test(0).unwrap();
@@ -1032,6 +1153,14 @@ mod tests {
             (
                 "another fold version",
                 "UPDATE acp_control_checkpoint SET fold_version = fold_version + 1",
+            ),
+            (
+                "incompatible version 7",
+                "UPDATE acp_control_checkpoint SET fold_version = 7",
+            ),
+            (
+                "incompatible version 8",
+                "UPDATE acp_control_checkpoint SET fold_version = 8",
             ),
             (
                 "ahead of the log",

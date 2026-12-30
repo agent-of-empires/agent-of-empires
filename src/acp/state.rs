@@ -1034,10 +1034,9 @@ pub struct AcpState {
     pub updated_at: Timestamp,
 }
 
-/// Version of a persisted fold checkpoint. Bump it whenever `apply_event`
-/// semantics or `AcpState`'s fields change: a checkpoint from another version
-/// is discarded and the log replayed from the start. Bump it too when
-/// `AcpState::sidebar_status` changes, since boot trusts the stored status.
+/// Persisted fold version. Bump when `apply_event`, `AcpState` fields or
+/// `sidebar_status` change. Other versions require full replay unless explicitly
+/// admitted as compatible by `control_cache`; boot trusts only this version.
 pub const FOLD_VERSION: u32 = 9;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
