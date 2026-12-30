@@ -661,11 +661,49 @@ struct Cursor {
     skipping_line: bool,
 }
 
+#[derive(Default)]
+struct TranscriptScan {
+    cursor: Cursor,
+    reader: Option<(std::fs::File, Vec<u8>)>,
+}
+
+impl TranscriptScan {
+    fn read_chunk(&mut self, path: &Path) -> std::io::Result<usize> {
+        if self.reader.is_none() {
+            let mut file = std::fs::File::open(path)?;
+            file.seek(SeekFrom::Start(self.cursor.offset))?;
+            self.reader = Some((file, vec![0; READ_CHUNK_BYTES]));
+        }
+        let (file, buf) = self.reader.as_mut().expect("transcript reader is open");
+        let read = file.read(buf)?;
+        if read == 0 {
+            self.reader = None;
+            if std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0) < self.cursor.offset {
+                self.cursor = Cursor::default();
+            }
+        } else {
+            self.cursor.offset += read as u64;
+        }
+        Ok(read)
+    }
+
+    fn scan_chunk(&mut self, read: usize, task_id: &str, tool_call_id: &str) -> Scan {
+        if read == 0 {
+            return Scan::Pending;
+        }
+        let (_, buf) = self
+            .reader
+            .as_ref()
+            .expect("chunk came from the open reader");
+        scan_chunk(&mut self.cursor, &buf[..read], task_id, tool_call_id)
+            .map_or(Scan::More, Scan::Ended)
+    }
+}
+
 enum Scan {
     Ended(TaskEnd),
-    /// Nothing ended the task yet.
+    More,
     Pending,
-    /// The transcript cannot be read any more.
     Gone,
 }
 
@@ -734,18 +772,25 @@ impl TaskTailer {
             TailerStart::Live => size.saturating_sub(LIVE_LOOKBACK_BYTES),
             TailerStart::Resumed => 0,
         };
-        let mut cursor = Cursor {
-            offset,
-            carry: Vec::new(),
-            // Starting inside the file lands mid-line.
-            skipping_line: offset > 0,
+        let mut scanner = TranscriptScan {
+            cursor: Cursor {
+                offset,
+                // Starting inside the file lands mid-line.
+                skipping_line: offset > 0,
+                ..Cursor::default()
+            },
+            ..TranscriptScan::default()
         };
         let mut watched = true;
         loop {
             self.event_tx.upgrade()?;
-            match scan(Arc::clone(&path), &mut cursor, owner).await {
+            match scan(Arc::clone(&path), &mut scanner, owner).await {
                 Ok(Scan::Ended(at)) => return Some(at),
                 Ok(Scan::Gone) => return None,
+                Ok(Scan::More) => {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 Ok(Scan::Pending) => {}
                 Err(error) if error.is::<crate::process::worker_registry::RegistryBusy>() => {
                     tokio::time::sleep(FALLBACK_POLL).await;
@@ -768,65 +813,30 @@ impl TaskTailer {
 
 async fn scan(
     path: Arc<PathBuf>,
-    cursor: &mut Cursor,
+    scanner: &mut TranscriptScan,
     owner: &TaskReadOwner,
 ) -> anyhow::Result<Scan> {
     let access = owner.clone();
-    let mut owned = std::mem::take(cursor);
+    let mut owned = std::mem::take(scanner);
     let (result, updated) = tokio::task::spawn_blocking(move || {
-        let result = access.effect(|| {
+        let result = (|| {
             let tool_call = access
                 .owner
                 .tool_call_id
                 .as_deref()
                 .ok_or(crate::acp::establishment::EstablishmentRefusal::Unconfirmed)?;
-            Ok(scan_file(
-                path.as_ref(),
-                &mut owned,
-                &access.task_id,
-                tool_call,
-            ))
-        });
+            // Requalify each read. Parsing a captured chunk needs no control exclusions.
+            let read = access.effect(|| Ok(owned.read_chunk(path.as_ref())))?;
+            Ok(match read {
+                Ok(read) => owned.scan_chunk(read, &access.task_id, tool_call),
+                Err(_) => Scan::Gone,
+            })
+        })();
         (result, owned)
     })
     .await?;
-    *cursor = updated;
+    *scanner = updated;
     result
-}
-
-fn scan_file(path: &Path, cursor: &mut Cursor, task_id: &str, tool_call_id: &str) -> Scan {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return Scan::Gone;
-    };
-    if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
-        return Scan::Gone;
-    }
-    let mut buf = vec![0u8; READ_CHUNK_BYTES];
-    let mut read_any = false;
-    loop {
-        let read = match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(_) => return Scan::Gone,
-        };
-        read_any = true;
-        cursor.offset += read as u64;
-        if let Some(end) = scan_chunk(cursor, &buf[..read], task_id, tool_call_id) {
-            return Scan::Ended(end);
-        }
-    }
-    if !read_any {
-        // Truncated or rewritten under us: start over.
-        let len = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-        if len < cursor.offset {
-            *cursor = Cursor {
-                offset: 0,
-                carry: Vec::new(),
-                skipping_line: false,
-            };
-        }
-    }
-    Scan::Pending
 }
 
 /// How the task ended, if a line completed by `chunk` is its terminal notification.
@@ -1073,16 +1083,8 @@ mod tests {
         (dir, path)
     }
 
-    fn start_of_transcript() -> Cursor {
-        Cursor {
-            offset: 0,
-            carry: Vec::new(),
-            skipping_line: false,
-        }
-    }
-
     #[test]
-    fn a_notification_straddling_a_chunk_boundary_is_found() {
+    fn catch_up_releases_its_read_budget_before_a_split_notification() {
         // The line starts 50 bytes before the boundary and runs past it.
         let mut contents = "x".repeat(READ_CHUNK_BYTES - 51);
         contents.push('\n');
@@ -1090,14 +1092,16 @@ mod tests {
         contents.push_str("{\"type\":\"user\"}\n");
         let (_dir, path) = write_transcript(&contents);
 
-        let mut cursor = start_of_transcript();
+        let mut scanner = TranscriptScan::default();
+        let first = scanner.read_chunk(&path).unwrap();
         assert!(matches!(
-            scan_file(&path, &mut cursor, "t-1", "toolu_1"),
+            scanner.scan_chunk(first, "t-1", "toolu_1"),
+            Scan::More
+        ));
+        let next = scanner.read_chunk(&path).unwrap();
+        assert!(matches!(
+            scanner.scan_chunk(next, "t-1", "toolu_1"),
             Scan::Ended(_)
         ));
-        assert!(
-            cursor.offset > READ_CHUNK_BYTES as u64,
-            "the second chunk was needed"
-        );
     }
 }
