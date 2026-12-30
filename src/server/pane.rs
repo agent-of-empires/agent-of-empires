@@ -1297,6 +1297,10 @@ mod tests {
     )> {
         let name = crate::tmux::ToolSession::generate_name(&row.id, &row.title, "probe");
         let guard = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        let _diag = crate::test_diag::on_panic(
+            "a prepared tool retirement",
+            crate::tmux::test_helpers::server_state,
+        );
         let tool = crate::tmux::ToolSession::new(&row.id, &row.title, "probe");
         tool.create_with_size("/tmp", "sleep 600", None, "default", &row.id, "probe")?;
         let panes = crate::tmux::batch_pane_metadata()?;
@@ -1539,7 +1543,7 @@ mod tests {
                 {
                     break pid;
                 }
-                anyhow::ensure!(
+                assert!(
                     std::time::Instant::now() < deadline,
                     "child never reached its barrier"
                 );
@@ -1747,7 +1751,7 @@ mod tests {
             .args(["kill-session", "-t", tool.session_name()])
             .status()?
             .success());
-        crate::tmux::utils::kill_ancillary_sessions_for_id(&row.id)?;
+        crate::tmux::utils::kill_ancillary_sessions_for_id(&row.id).unwrap();
         assert!(original.all_exited()?);
         assert!(!crate::tmux::ToolSession::has_pending_retirement(
             &row.id, "probe"
@@ -1808,7 +1812,9 @@ mod tests {
             .status()?
             .success());
         crate::tmux::test_helpers::settle_server();
-        let (_, created) = row.start_tool_with_size_in("probe", None, &store, None, None, false)?;
+        let (_, created) = row
+            .start_tool_with_size_in("probe", None, &store, None, None, false)
+            .unwrap();
         assert!(created);
         assert!(original.all_exited()?);
         assert!(!crate::tmux::ToolSession::has_pending_retirement(

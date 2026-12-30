@@ -69,10 +69,14 @@ pub fn server_state() -> String {
 }
 
 pub fn pane_field(target: &str, format: &str) -> String {
-    let output = crate::tmux::tmux_command()
-        .args(["display-message", "-t", target, "-p", format])
-        .output()
-        .expect("tmux display-message");
+    let output = crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_command().args([
+        "display-message",
+        "-t",
+        target,
+        "-p",
+        format,
+    ]))
+    .expect("tmux display-message");
     assert!(
         output.status.success(),
         "tmux probe for {target} failed: {}",
