@@ -190,16 +190,17 @@ pub(super) struct SuggestionsSettings {
     worker: Worker<Request, Response>,
     busy: bool,
     reload: bool,
-    last_attempt: Instant,
+    last_completed: Instant,
+    writing: bool,
     mutated: bool,
-    refused_while_busy: bool,
     data: Option<Snapshot>,
     error: Option<String>,
     selected: Item,
-    kind: usize,
+    kind: Option<String>,
+    /// First displayed content line, including wrapped kind rows.
     scroll: usize,
     /// Where the last frame drew each item, kinds before their row.
-    hits: Vec<(Rect, Item, Option<usize>)>,
+    hits: Vec<(Rect, Item, Option<String>)>,
     dismissed: bool,
 }
 
@@ -210,13 +211,13 @@ impl SuggestionsSettings {
             worker: worker(),
             busy: false,
             reload: true,
-            last_attempt: Instant::now(),
+            last_completed: Instant::now(),
+            writing: false,
             mutated: false,
-            refused_while_busy: false,
             data: None,
             error: None,
             selected: Item::Homepage,
-            kind: 0,
+            kind: None,
             scroll: 0,
             hits: Vec::new(),
             dismissed: false,
@@ -230,8 +231,8 @@ impl SuggestionsSettings {
             self.profile = profile.into();
             self.data = None;
             self.error = None;
-            self.refused_while_busy = false;
             self.selected = Item::Homepage;
+            self.kind = None;
             self.hits.clear();
             self.reload = true;
         }
@@ -245,32 +246,35 @@ impl SuggestionsSettings {
         let mut changed = false;
         match self.worker.try_recv() {
             Ok(response) => {
-                self.busy = false;
                 changed = true;
                 self.mutated |= response.saved;
                 if response.profile == self.profile {
                     match response.result {
                         Ok(snapshot) => {
                             self.data = Some(snapshot);
-                            if !self.refused_while_busy {
-                                self.error = response.notice;
-                            }
+                            self.error = response.notice;
                             if !self.items().contains(&self.selected) {
                                 self.selected = Item::Homepage;
                             }
+                            self.normalize_kind();
                         }
                         Err(error) => self.error = Some(error),
                     }
                 }
+                self.last_completed = Instant::now();
+                self.busy = false;
+                self.writing = false;
             }
             Err(TryRecvError::Disconnected) if self.busy => {
-                self.busy = false;
                 self.error = Some("Suggestion settings stopped. Reopen Settings.".into());
+                self.last_completed = Instant::now();
+                self.busy = false;
+                self.writing = false;
                 changed = true;
             }
             _ => {}
         }
-        if (self.reload || self.last_attempt.elapsed() >= RELOAD_EVERY) && !self.busy {
+        if (self.reload || self.last_completed.elapsed() >= RELOAD_EVERY) && !self.busy {
             self.reload = false;
             self.send(None);
             changed = true;
@@ -282,9 +286,14 @@ impl SuggestionsSettings {
         std::mem::take(&mut self.mutated)
     }
 
+    /// A change remains pending until its outcome has been handled by the pane.
+    pub(super) fn write_pending(&self) -> bool {
+        self.writing
+    }
+
     fn send(&mut self, change: Option<Change>) {
         self.busy = true;
-        self.last_attempt = Instant::now();
+        self.writing = change.is_some();
         self.worker.request(Request {
             profile: self.profile.clone(),
             daemon: self.data.as_ref().and_then(|d| d.daemon.clone()),
@@ -381,11 +390,51 @@ impl SuggestionsSettings {
         }
     }
 
+    fn normalize_kind(&mut self) {
+        let source = match &self.selected {
+            Item::Kinds(id) => self.provider(id).and_then(|(_, provider)| {
+                provider
+                    .sources
+                    .iter()
+                    .find(|source| Some(source.criterion.as_str()) == self.kind.as_deref())
+                    .or_else(|| provider.sources.first())
+                    .map(|source| source.criterion.as_str())
+            }),
+            _ => None,
+        };
+        if source != self.kind.as_deref() {
+            self.kind = source.map(str::to_owned);
+        }
+    }
+
     fn select(&mut self, item: Item) {
         if self.selected != item {
             self.selected = item;
-            self.kind = 0;
+            self.kind = None;
+            self.normalize_kind();
         }
+    }
+
+    fn move_kind(&mut self, back: bool) {
+        let Item::Kinds(id) = &self.selected else {
+            return;
+        };
+        self.kind = self.provider(id).and_then(|(_, provider)| {
+            let at = provider
+                .sources
+                .iter()
+                .position(|source| Some(source.criterion.as_str()) == self.kind.as_deref())
+                .unwrap_or(0);
+            let next = if back {
+                at.saturating_sub(1)
+            } else {
+                (at + 1).min(provider.sources.len().saturating_sub(1))
+            };
+            provider
+                .sources
+                .get(next)
+                .map(|source| source.criterion.clone())
+        });
     }
 
     fn move_row(&mut self, up: bool) {
@@ -403,12 +452,10 @@ impl SuggestionsSettings {
 
     fn change(&mut self, mut change: Change) {
         if self.busy {
-            self.refused_while_busy = true;
             self.error =
                 Some("A request is still running. Wait for it to finish, then try again.".into());
             return;
         }
-        self.refused_while_busy = false;
         self.error = None;
         if let Change::Prefs(body) | Change::Source(body) = &mut change {
             body["expected_profile"] = self.profile.clone().into();
@@ -472,10 +519,11 @@ impl SuggestionsSettings {
                 _ => return,
             },
             Item::Kinds(id) => {
-                let Some(source) = self
-                    .provider(id)
-                    .and_then(|(_, p)| p.sources.get(self.kind))
-                else {
+                let Some(source) = self.provider(id).and_then(|(_, p)| {
+                    p.sources
+                        .iter()
+                        .find(|source| Some(source.criterion.as_str()) == self.kind.as_deref())
+                }) else {
                     return;
                 };
                 Change::Source(json!({
@@ -497,24 +545,18 @@ impl SuggestionsSettings {
             KeyCode::Up | KeyCode::Char('k') => self.move_row(true),
             KeyCode::Down | KeyCode::Char('j') => self.move_row(false),
             KeyCode::Left | KeyCode::Char('h') => match self.selected {
-                Item::Kinds(_) => self.kind = self.kind.saturating_sub(1),
+                Item::Kinds(_) => self.move_kind(true),
                 Item::Refresh => self.step_interval(true),
                 _ => return false,
             },
             KeyCode::Right | KeyCode::Char('l') => match &self.selected {
-                Item::Kinds(id) => {
-                    let last = self
-                        .provider(id)
-                        .map_or(0, |(_, p)| p.sources.len().saturating_sub(1));
-                    self.kind = (self.kind + 1).min(last);
-                }
+                Item::Kinds(_) => self.move_kind(false),
                 Item::Refresh => self.step_interval(false),
                 _ => {}
             },
             KeyCode::Enter => self.activate(false),
             KeyCode::Char(' ') => self.activate(true),
             KeyCode::Char('r') => {
-                self.refused_while_busy = false;
                 self.error = None;
                 self.reload = true;
             }
@@ -531,7 +573,7 @@ impl SuggestionsSettings {
         self.select(item);
         match kind {
             Some(kind) => {
-                self.kind = kind;
+                self.kind = Some(kind);
                 self.activate(true);
             }
             None if !matches!(self.selected, Item::Kinds(_) | Item::Refresh) => self.activate(true),
@@ -583,21 +625,21 @@ impl SuggestionsSettings {
         }
     }
 
-    /// Kind checkboxes, wrapped whole, as `(column, line, index, text)`.
-    fn kinds(&self, id: &str, width: u16, focused: bool) -> Vec<(u16, u16, usize, String)> {
+    /// Kind checkboxes, wrapped whole, as `(column, line, criterion, text)`.
+    fn kinds(&self, id: &str, width: u16, focused: bool) -> Vec<(u16, u16, &str, String)> {
         let Some((_, provider)) = self.provider(id) else {
             return Vec::new();
         };
         let selected = focused && matches!(&self.selected, Item::Kinds(s) if s == id);
-        let (mut x, mut y) = (KIND_INDENT, 0);
+        let indent = KIND_INDENT.min(width.saturating_sub(1));
+        let (mut x, mut y) = (indent, 0);
         provider
             .sources
             .iter()
-            .enumerate()
-            .map(|(i, source)| {
+            .map(|source| {
                 let text = format!(
                     "{}[{}] {}",
-                    if selected && i == self.kind {
+                    if selected && Some(source.criterion.as_str()) == self.kind.as_deref() {
                         "›"
                     } else {
                         " "
@@ -605,12 +647,12 @@ impl SuggestionsSettings {
                     if source.enabled { "x" } else { " " },
                     plain_line(&source.label)
                 );
-                let cells = (rendered_width(&text) as u16).min(width);
-                if x > KIND_INDENT && x + cells > width {
-                    (x, y) = (KIND_INDENT, y + 1);
+                let cells = (rendered_width(&text) as u16).min(width.saturating_sub(indent));
+                if x > indent && x.saturating_add(cells) > width {
+                    (x, y) = (indent, y + 1);
                 }
-                let at = (x, y, i, text);
-                x += cells + 1;
+                let at = (x, y, source.criterion.as_str(), text);
+                x = x.saturating_add(cells).saturating_add(1);
                 at
             })
             .collect()
@@ -680,46 +722,78 @@ impl SuggestionsSettings {
                 body + u16::from(Some(n) == first_provider)
             })
             .collect();
+        let viewport = usize::from(inner.bottom() - top);
+        if viewport == 0 || inner.width == 0 {
+            return;
+        }
         let selected = items.iter().position(|i| *i == self.selected).unwrap_or(0);
-        self.scroll = self.scroll.min(selected);
-        while self.scroll < selected
-            && rows[self.scroll..=selected].iter().sum::<u16>() > inner.bottom() - top
-        {
-            self.scroll += 1;
+        let start = rows
+            .iter()
+            .take(selected)
+            .map(|&rows| usize::from(rows))
+            .sum::<usize>()
+            + usize::from(Some(selected) == first_provider);
+        let (target, selected_height) = match &self.selected {
+            Item::Kinds(id) => {
+                let line = self
+                    .kinds(id, inner.width, focused)
+                    .into_iter()
+                    .find(|kind| Some(kind.2) == self.kind.as_deref())
+                    .map_or(0, |kind| usize::from(kind.1));
+                (start + line, 1)
+            }
+            _ => {
+                let body = rows.get(selected).copied().unwrap_or(1)
+                    - u16::from(Some(selected) == first_provider);
+                (start, usize::from(body).min(viewport))
+            }
+        };
+        self.scroll = self.scroll.min(target);
+        if target + selected_height > self.scroll + viewport {
+            self.scroll = target + selected_height - viewport;
         }
 
-        let mut y = top;
-        for (n, item) in items.into_iter().enumerate().skip(self.scroll) {
-            if Some(n) == first_provider && y < inner.bottom() {
+        let mut offset = 0;
+        let mut hits = std::mem::take(&mut self.hits);
+        for (n, item) in items.into_iter().enumerate() {
+            let heading = usize::from(Some(n) == first_provider);
+            if heading != 0 && (self.scroll..self.scroll + viewport).contains(&offset) {
                 draw(
                     frame,
                     "Providers",
                     dimmed,
-                    Rect::new(inner.x, y, inner.width, 1),
+                    Rect::new(inner.x, top + (offset - self.scroll) as u16, inner.width, 1),
                 );
-                y += 1;
             }
-            if y >= inner.bottom() {
-                break;
+            let body_start = offset + heading;
+            offset += usize::from(rows[n]);
+            let visible_start = body_start.max(self.scroll);
+            let visible_end = offset.min(self.scroll + viewport);
+            if visible_start >= visible_end {
+                continue;
             }
-            let shown = (rows[n] - u16::from(Some(n) == first_provider)).min(inner.bottom() - y);
+            let clipped = (visible_start - body_start) as u16;
+            let shown = (visible_end - visible_start) as u16;
+            let y = top + (visible_start - self.scroll) as u16;
             let area = Rect::new(inner.x, y, inner.width, shown);
             let current = focused && item == self.selected;
             if let Item::Kinds(id) = &item {
-                draw(frame, "    Show:", dimmed, Rect { height: 1, ..area });
-                for (x, line, i, text) in self.kinds(id, inner.width, focused) {
-                    if line >= shown {
-                        break;
+                if clipped == 0 {
+                    draw(frame, "    Show:", dimmed, Rect { height: 1, ..area });
+                }
+                for (x, line, criterion, text) in self.kinds(id, inner.width, focused) {
+                    if line < clipped || line >= clipped + shown {
+                        continue;
                     }
                     let cells = (rendered_width(&text) as u16).min(inner.width.saturating_sub(x));
-                    let chip = Rect::new(inner.x + x, y + line, cells, 1);
-                    let style = if current && i == self.kind {
+                    let chip = Rect::new(inner.x + x, y + line - clipped, cells, 1);
+                    let style = if current && Some(criterion) == self.kind.as_deref() {
                         Style::default().fg(theme.text).bg(theme.selection)
                     } else {
                         Style::default().fg(theme.text)
                     };
                     frame.render_widget(Paragraph::new(text).style(style), chip);
-                    self.hits.push((chip, item.clone(), Some(i)));
+                    hits.push((chip, item.clone(), Some(criterion.to_owned())));
                 }
             } else {
                 let errored = matches!(&item, Item::Provider(id)
@@ -729,16 +803,17 @@ impl SuggestionsSettings {
                     style = style.bg(theme.selection);
                 }
                 let marker = if current { "› " } else { "  " };
-                draw(
-                    frame,
-                    &format!("{marker}{}", self.label(&item)),
-                    style,
+                frame.render_widget(
+                    Paragraph::new(format!("{marker}{}", self.label(&item)))
+                        .wrap(Wrap { trim: false })
+                        .scroll((clipped, 0))
+                        .style(style),
                     area,
                 );
             }
-            self.hits.push((area, item, None));
-            y += shown;
+            hits.push((area, item, None));
         }
+        self.hits = hits;
     }
 }
 
@@ -746,7 +821,7 @@ impl SuggestionsSettings {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
-    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::mpsc::{channel, Receiver, Sender};
     use std::time::{Duration, Instant};
 
     type Sent = Receiver<(Option<String>, Option<Change>)>;
@@ -773,7 +848,7 @@ mod tests {
                 notice: None,
             }
         });
-        (pane.busy, pane.data) = (false, Some(snapshot));
+        (pane.busy, pane.writing, pane.data) = (false, false, Some(snapshot));
         (pane, rx)
     }
 
@@ -781,6 +856,43 @@ mod tests {
         let (daemon, change) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(daemon.as_deref(), Some("http://first"));
         change.unwrap()
+    }
+
+    /// Hold a real worker between request receipt and response publication.
+    fn gate(pane: &mut SuggestionsSettings) -> (Sent, Sender<Response>) {
+        let (sent_tx, sent_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        pane.worker = Worker::spawn("gated-suggestion-settings", move |request: Request| {
+            let _ = sent_tx.send((request.daemon, request.change));
+            release_rx.recv().unwrap_or_else(|_| Response {
+                profile: request.profile,
+                saved: false,
+                result: Err("Test worker closed".into()),
+                notice: None,
+            })
+        });
+        (sent_rx, release_tx)
+    }
+
+    fn complete(pane: &mut SuggestionsSettings) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pane.tick() {
+            assert!(Instant::now() < deadline, "worker did not return");
+            std::thread::yield_now();
+        }
+    }
+
+    fn ready_snapshot(pane: &mut SuggestionsSettings, snapshot: Snapshot) {
+        pane.worker = Worker::seeded_for_test(
+            "updated-suggestion-settings",
+            Response {
+                profile: pane.profile.clone(),
+                saved: false,
+                result: Ok(snapshot),
+                notice: None,
+            },
+        );
+        pane.busy = true;
     }
 
     #[test]
@@ -840,19 +952,346 @@ mod tests {
         terminal
             .draw(|frame| pane.render(frame, frame.area(), &Theme::default(), true))
             .unwrap();
-        let chip = |kind| pane.hits.iter().find(|h| h.2 == Some(kind)).unwrap().0;
-        let (first, second) = (chip(0), chip(1));
+        let chip = |kind| {
+            pane.hits
+                .iter()
+                .find(|h| h.2.as_deref() == Some(kind))
+                .unwrap()
+                .0
+        };
+        let (first, second) = (chip("review"), chip("ci"));
         assert!(second.y > first.y, "the second kind wraps");
 
         assert!(pane.handle_click(second.x + 2, second.y));
         assert!(matches!(sent(&rx), Change::Source(body) if body["criterion"] == "ci"));
 
+        complete(&mut pane);
+        assert_eq!(pane.error.as_deref(), Some("Refused"));
+        assert!(!pane.write_pending());
+        assert!(!pane.data.unwrap().providers[0].sources[1].enabled);
+    }
+
+    #[test]
+    fn a_slow_read_leaves_an_edit_window_unless_reload_was_explicitly_requested() {
+        for explicit_reload in [false, true] {
+            let (mut pane, _) = pane();
+            let (requests, release) = gate(&mut pane);
+            pane.last_completed = Instant::now() - RELOAD_EVERY;
+            assert!(pane.tick());
+            assert!(requests
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .1
+                .is_none());
+            assert!(
+                !pane.write_pending(),
+                "reads do not lock Settings navigation"
+            );
+            // The deadline is already expired while the worker is held at its gate.
+            assert!(!pane.tick());
+            if explicit_reload {
+                pane.reload();
+            }
+            let snapshot = pane.data.take().unwrap();
+            release
+                .send(Response {
+                    profile: pane.profile.clone(),
+                    saved: false,
+                    result: Ok(snapshot),
+                    notice: None,
+                })
+                .unwrap();
+            complete(&mut pane);
+            assert_eq!(pane.busy, explicit_reload);
+            if explicit_reload {
+                assert!(requests
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .1
+                    .is_none());
+                release
+                    .send(Response {
+                        profile: pane.profile.clone(),
+                        saved: false,
+                        result: Err("Refused".into()),
+                        notice: None,
+                    })
+                    .unwrap();
+                complete(&mut pane);
+            }
+            assert!(!pane.tick());
+            assert!(
+                requests.try_recv().is_err(),
+                "no immediate periodic read after completion"
+            );
+            pane.activate(true);
+            assert!(matches!(sent(&requests), Change::Prefs(_)));
+            release
+                .send(Response {
+                    profile: pane.profile.clone(),
+                    saved: false,
+                    result: Err("Refused".into()),
+                    notice: None,
+                })
+                .unwrap();
+            complete(&mut pane);
+            pane.last_completed = Instant::now() - RELOAD_EVERY;
+            assert!(pane.tick());
+            assert!(requests
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .1
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn completed_writes_replace_busy_refusals_with_their_own_notice_or_clear_it() {
+        for notice in [
+            None,
+            Some("The plugin is not running, so the fix did not start."),
+        ] {
+            let (mut pane, _) = pane();
+            let (requests, release) = gate(&mut pane);
+            pane.change(Change::Fix("github".into()));
+            assert!(matches!(sent(&requests), Change::Fix(_)));
+            assert!(pane.write_pending());
+            pane.activate(true);
+            assert!(pane.error.as_deref().unwrap().contains("still running"));
+            let snapshot = pane.data.take().unwrap();
+            release
+                .send(Response {
+                    profile: pane.profile.clone(),
+                    saved: true,
+                    result: Ok(snapshot),
+                    notice: notice.map(str::to_owned),
+                })
+                .unwrap();
+            assert!(
+                pane.write_pending(),
+                "publication alone must not release the owner"
+            );
+            complete(&mut pane);
+            assert_eq!(pane.error.as_deref(), notice);
+            assert!(!pane.write_pending());
+            assert!(pane.take_mutated());
+            assert!(!pane.hint().contains("wait"));
+        }
+    }
+
+    #[test]
+    fn kind_identity_survives_reload_reordering_and_has_a_valid_removal_fallback() {
+        let (mut pane, _) = pane();
+        pane.select(Item::Kinds("github".into()));
+        pane.move_kind(false);
+        assert_eq!(pane.kind.as_deref(), Some("ci"));
+        let mut snapshot = pane.data.take().unwrap();
+        snapshot.providers[0].sources.swap(0, 1);
+        ready_snapshot(&mut pane, snapshot);
+        pane.tick();
+        assert_eq!(pane.kind.as_deref(), Some("ci"));
+        let (requests, release) = gate(&mut pane);
+        pane.activate(true);
+        assert!(matches!(sent(&requests), Change::Source(body) if body["criterion"] == "ci"));
+        let mut snapshot = pane.data.take().unwrap();
+        snapshot.providers[0]
+            .sources
+            .retain(|source| source.criterion != "ci");
+        release
+            .send(Response {
+                profile: pane.profile.clone(),
+                saved: true,
+                result: Ok(snapshot),
+                notice: None,
+            })
+            .unwrap();
+        complete(&mut pane);
+        assert_eq!(pane.kind.as_deref(), Some("review"));
+        pane.activate(true);
+        assert!(matches!(sent(&requests), Change::Source(body) if body["criterion"] == "review"));
+        let mut snapshot = pane.data.take().unwrap();
+        snapshot.providers[0].sources.clear();
+        release
+            .send(Response {
+                profile: pane.profile.clone(),
+                saved: true,
+                result: Ok(snapshot),
+                notice: None,
+            })
+            .unwrap();
+        complete(&mut pane);
+        assert_eq!(pane.selected, Item::Homepage);
+        assert!(pane.kind.is_none());
+    }
+
+    #[test]
+    fn a_tall_kind_group_scrolls_to_the_selected_chip_and_clips_mouse_targets() {
+        let (mut pane, rx) = pane();
+        pane.data.as_mut().unwrap().providers[0].sources = serde_json::from_value(json!((0..20)
+            .map(|i| json!({"criterion": format!("kind-{i}"), "label": format!("Kind number {i}")}))
+            .collect::<Vec<_>>()))
+        .unwrap();
+        pane.select(Item::Kinds("github".into()));
+        for _ in 1..20 {
+            pane.move_kind(false);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(32, 10)).unwrap();
+        terminal
+            .draw(|frame| pane.render(frame, frame.area(), &Theme::default(), true))
+            .unwrap();
+        let chip = pane
+            .hits
+            .iter()
+            .find(|hit| hit.2.as_deref() == Some("kind-19"))
+            .unwrap()
+            .0;
+        assert_eq!(terminal.backend().buffer()[(chip.x, chip.y)].symbol(), "›");
+        assert!(pane.scroll > 0);
+        assert!(pane
+            .hits
+            .iter()
+            .all(|hit| hit.0.y >= 1 && hit.0.bottom() <= 9));
+        assert!(!pane
+            .hits
+            .iter()
+            .any(|hit| hit.2.as_deref() == Some("kind-0")));
+        assert!(pane.handle_click(chip.x, chip.y));
+        assert!(matches!(sent(&rx), Change::Source(body) if body["criterion"] == "kind-19"));
+        for _ in 1..20 {
+            pane.move_kind(true);
+        }
+        terminal
+            .draw(|frame| pane.render(frame, frame.area(), &Theme::default(), true))
+            .unwrap();
+        let chip = pane
+            .hits
+            .iter()
+            .find(|hit| hit.2.as_deref() == Some("kind-0"))
+            .unwrap()
+            .0;
+        assert_eq!(terminal.backend().buffer()[(chip.x, chip.y)].symbol(), "›");
+        assert!(!pane
+            .hits
+            .iter()
+            .any(|hit| hit.2.as_deref() == Some("kind-19")));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn settings_keeps_a_pending_write_owner_and_consumes_its_refusal_before_closing() {
+        use crate::tui::settings::{
+            test_util, SettingsAction, SettingsCategory, SettingsFocus, SettingsScope,
+        };
+        let (_temp, _guard, mut view) = test_util::fresh_view();
+        let (mut pane, _) = pane();
+        pane.profile = view.profile.clone();
+        let (requests, release) = gate(&mut pane);
+        pane.activate(true);
+        sent(&requests);
+        view.suggestions = pane;
+        view.scope = SettingsScope::Profile;
+        view.rebuild_categories_for_scope();
+        view.select_category(SettingsCategory::SUGGESTIONS);
+        view.focus = SettingsFocus::Fields;
+        let profile = view.profile.clone();
+        for code in [KeyCode::Char('q'), KeyCode::Char('}'), KeyCode::Char(']')] {
+            assert!(matches!(
+                view.handle_key(KeyEvent::new(code, KeyModifiers::NONE)),
+                SettingsAction::Continue
+            ));
+            assert_eq!(view.profile, profile);
+            assert_eq!(view.scope, SettingsScope::Profile);
+            assert_eq!(view.current_category(), SettingsCategory::SUGGESTIONS);
+            assert!(view.suggestions.write_pending());
+        }
+        view.scope_tab_rects = vec![(SettingsScope::Global, Rect::new(0, 0, 1, 1))];
+        view.handle_click(0, 0);
+        assert_eq!(view.scope, SettingsScope::Profile);
+        assert!(view.suggestions.write_pending());
+        release
+            .send(Response {
+                profile,
+                saved: false,
+                result: Err("Refused".into()),
+                notice: None,
+            })
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while pane.busy && Instant::now() < deadline {
-            pane.tick();
+        while view.suggestions.write_pending() {
+            assert!(Instant::now() < deadline, "write did not return");
+            view.tick_status();
             std::thread::yield_now();
         }
-        assert_eq!(pane.error.as_deref(), Some("Refused"));
-        assert!(!pane.data.unwrap().providers[0].sources[1].enabled);
+        assert_eq!(view.suggestions.error.as_deref(), Some("Refused"));
+        assert!(
+            view.error_message.is_none(),
+            "the transient outer wait is cleared"
+        );
+        assert!(matches!(
+            view.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+            SettingsAction::Close
+        ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn open_search_tracks_provider_reorders_and_refuses_a_removed_provider_jump() {
+        use crate::tui::settings::{test_util, SettingsCategory, SettingsScope};
+        let (_temp, _guard, mut view) = test_util::fresh_view();
+        let (mut pane, _) = pane();
+        pane.profile = view.profile.clone();
+        view.suggestions = pane;
+        view.scope = SettingsScope::Profile;
+        view.rebuild_categories_for_scope();
+        view.open_search();
+        view.search_selected = view
+            .search_hits
+            .iter()
+            .position(|hit| hit.field_ident == "provider:github")
+            .unwrap();
+        let mut snapshot = view.suggestions.data.as_ref().unwrap().clone();
+        snapshot.providers.swap(0, 1);
+        ready_snapshot(&mut view.suggestions, snapshot);
+        view.tick_status();
+        assert_eq!(
+            view.search_hits[view.search_selected].field_ident,
+            "provider:github"
+        );
+        let category = view.current_category();
+        let mut snapshot = view.suggestions.data.as_ref().unwrap().clone();
+        snapshot
+            .providers
+            .retain(|provider| provider.id != "github");
+        ready_snapshot(&mut view.suggestions, snapshot);
+        view.suggestions.tick();
+        // Enter may race ahead of the next Settings tick; the jump must refresh first.
+        view.jump_to_selected_search_hit();
+        assert!(view.search_input.is_some());
+        assert_eq!(view.current_category(), category);
+        assert_eq!(view.search_selected, 0);
+        assert!(!view
+            .search_hits
+            .iter()
+            .any(|hit| hit.field_ident == "provider:github"));
+        assert_ne!(view.suggestions.selected, Item::Provider("linear".into()));
+        assert_ne!(view.current_category(), SettingsCategory::SUGGESTIONS);
+        view.search_selected = view
+            .search_hits
+            .iter()
+            .position(|hit| hit.field_ident == "provider:linear")
+            .unwrap();
+        let mut snapshot = view.suggestions.data.as_ref().unwrap().clone();
+        snapshot.providers.clear();
+        ready_snapshot(&mut view.suggestions, snapshot);
+        view.tick_status();
+        assert!(view.search_input.is_some());
+        assert!(!view
+            .categories
+            .iter()
+            .any(|row| row.as_tab() == Some(SettingsCategory::SUGGESTIONS)));
+        assert!(!view
+            .search_hits
+            .iter()
+            .any(|hit| hit.category == SettingsCategory::SUGGESTIONS));
     }
 }

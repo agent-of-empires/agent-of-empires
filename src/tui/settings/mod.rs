@@ -287,6 +287,7 @@ pub struct SettingsView {
     pub(super) open_plugin: Option<String>,
 
     suggestions: suggestions::SuggestionsSettings,
+    suggestions_waiting: bool,
 }
 
 impl SettingsView {
@@ -369,6 +370,7 @@ impl SettingsView {
             plugin_manager: crate::tui::dialogs::PluginManagerDialog::embedded(),
             open_plugin: None,
             suggestions: suggestions::SuggestionsSettings::new(profile),
+            suggestions_waiting: false,
         };
 
         // 0 is the leading section divider; land on the first real Tab.
@@ -1201,6 +1203,10 @@ impl SettingsView {
         // marker) never lags a keypress behind.
         let available = self.suggestions.available();
         let suggestions_changed = self.suggestions.tick();
+        if self.suggestions_waiting && !self.suggestions.write_pending() {
+            self.suggestions_waiting = false;
+            self.error_message = None;
+        }
         if available != self.suggestions.available() {
             self.rebuild_categories_for_scope();
             self.rebuild_fields();
@@ -1209,6 +1215,9 @@ impl SettingsView {
         if plugin_changed && self.plugin_manager.take_mutated() {
             self.resync_after_plugin_mutation();
             self.suggestions.reload();
+        }
+        if self.search_input.is_some() && (suggestions_changed || plugin_changed) {
+            self.refresh_search_hits();
         }
         let toast_changed = match self.success_message_expires_at {
             Some(expires_at) if std::time::Instant::now() >= expires_at => {
@@ -1221,13 +1230,24 @@ impl SettingsView {
         plugin_changed || toast_changed || suggestions_changed
     }
 
+    /// Keep the owner and selected Profile until the write's outcome is consumed.
+    pub(super) fn guard_suggestion_write(&mut self) -> bool {
+        if !self.suggestions.write_pending() {
+            return false;
+        }
+        self.suggestions_waiting = true;
+        self.error_message =
+            Some("Wait for the suggestion change to finish. Its result will appear here.".into());
+        true
+    }
+
     pub(in crate::tui) fn take_suggestions_change(&mut self) -> bool {
         self.suggestions.take_mutated()
     }
 
     /// Whether to leave for the dismissed list, which shows the Profile Home does.
     pub(in crate::tui) fn take_dismissed(&mut self, home_profile: Option<&str>) -> bool {
-        if !self.suggestions.take_dismissed() {
+        if self.suggestions.write_pending() || !self.suggestions.take_dismissed() {
             return false;
         }
         if self.has_changes {
@@ -1350,15 +1370,44 @@ impl SettingsView {
         }
     }
 
+    /// Preserve identity when a background provider update reorders the hits.
+    /// False when the selected target disappeared; Enter must show the new list first.
+    pub(super) fn refresh_search_hits(&mut self) -> bool {
+        self.search_hit_rows.clear();
+        let selected = self
+            .search_hits
+            .get(self.search_selected)
+            .map(|hit| (hit.category, hit.plugin_id.clone(), hit.field_ident.clone()));
+        self.recompute_search_hits();
+        let Some((category, plugin, ident)) = selected else {
+            return true;
+        };
+        if let Some(index) = self.search_hits.iter().position(|hit| {
+            hit.category == category && hit.plugin_id == plugin && hit.field_ident == ident
+        }) {
+            self.search_selected = index;
+            true
+        } else {
+            self.search_selected = 0;
+            false
+        }
+    }
+
     /// Jump to the currently-selected search hit: switch to its
     /// category, rebuild fields for the new category, position the
     /// field cursor on the matching key, and close the popup.
     /// No-op when the hit list is empty (Enter on a query with no
     /// matches stays in search so the user can correct the query).
     pub(super) fn jump_to_selected_search_hit(&mut self) {
+        if self.search_input.is_some() && !self.refresh_search_hits() {
+            return;
+        }
         let Some(hit) = self.search_hits.get(self.search_selected).cloned() else {
             return;
         };
+        if !self.categories.contains(&CategoryRow::Tab(hit.category)) {
+            return;
+        }
         self.select_category(hit.category);
         if hit.category == SettingsCategory::SUGGESTIONS {
             self.rebuild_fields();
