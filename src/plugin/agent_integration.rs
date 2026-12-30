@@ -663,33 +663,26 @@ impl DeclaredAgent {
             bundled.unwrap_or(crate::agents::ManagedArgv::EMPTY),
             &floor,
         );
-        definition.managed_argv = Some(merged.table(&table));
+        let effective_argv = merged.table(&table);
+        definition.managed_argv = Some(effective_argv);
         // A declared startup-turn table replaces the bundled one. Without one, a launch
-        // that uses OMP's argv grammar keeps the bundled OMP tables, with its own
-        // managed-argv arities merged in.
-        let declared_argv = entry
-            .launch
-            .as_ref()
-            .and_then(|launch| launch.managed_argv.as_ref());
+        // that uses OMP's argv grammar keeps the bundled OMP tables. Either way, the
+        // effective managed-argv arities are merged in so validation and stripping read
+        // options such as `-m` the same way.
         let declared_turns = entry
             .launch
             .as_ref()
             .and_then(|launch| launch.startup_turns.as_ref());
-        let inherited_turns = match declared_turns {
-            None if grammar == Some(crate::agents::SessionCaptureBackend::Omp) => argv_source
-                .and_then(|agent| agent.startup_turns)
-                .map(|fallback| {
-                    let declared_selectors: Vec<&str> = declared_argv
-                        .map_or_else(Vec::new, |argv| {
-                            argv.selector_flags.iter().map(String::as_str).collect()
-                        });
-                    let selectors = union(&floor, &declared_selectors);
-                    MergedStartupTurns::inherited(fallback, declared_argv, &selectors)
-                }),
+        let base_turns = match declared_turns {
+            Some(_) => definition.startup_turns,
+            None if grammar == Some(crate::agents::SessionCaptureBackend::Omp) => {
+                argv_source.and_then(|agent| agent.startup_turns)
+            }
             _ => None,
         };
-        if let Some(inherited_turns) = &inherited_turns {
-            definition.startup_turns = Some(inherited_turns.table());
+        let merged_turns = base_turns.map(|base| MergedStartupTurns::merged(base, effective_argv));
+        if let Some(turns) = &merged_turns {
+            definition.startup_turns = Some(turns.table());
         }
         Some(use_agent(&definition))
     }
@@ -857,36 +850,27 @@ struct MergedStartupTurns<'a> {
 }
 
 impl<'a> MergedStartupTurns<'a> {
-    fn inherited(
-        fallback: crate::agents::StartupTurns<'static>,
-        managed: Option<&'a aoe_plugin_api::agent_integration::ManagedArgvDeclaration>,
-        selectors: &[&str],
+    fn merged(
+        base: crate::agents::StartupTurns<'a>,
+        managed: crate::agents::ManagedArgv<'a>,
     ) -> Self {
-        let mut value_options: Vec<&'a str> = fallback.value_options.to_vec();
-        let mut optional_value_options: Vec<&'a str> = fallback.optional_value_options.to_vec();
-        let mut switches: Vec<&'a str> = fallback.switches.to_vec();
+        let mut value_options: Vec<&'a str> = base.value_options.to_vec();
+        let mut optional_value_options: Vec<&'a str> = base.optional_value_options.to_vec();
+        let mut switches: Vec<&'a str> = base.switches.to_vec();
         let push_unique = |list: &mut Vec<&'a str>, flag: &'a str| {
             if !list.contains(&flag) {
                 list.push(flag);
             }
         };
-        if let Some(managed) = managed {
-            for flag in managed.value_options.iter().map(String::as_str) {
-                if selectors.contains(&flag) {
-                    continue;
-                }
-                switches.retain(|listed| *listed != flag);
-                optional_value_options.retain(|listed| *listed != flag);
-                push_unique(&mut value_options, flag);
-            }
-            for flag in managed.switches.iter().map(String::as_str) {
-                if selectors.contains(&flag) {
-                    continue;
-                }
-                value_options.retain(|listed| *listed != flag);
-                optional_value_options.retain(|listed| *listed != flag);
-                push_unique(&mut switches, flag);
-            }
+        for flag in managed.value_options.iter().copied() {
+            switches.retain(|listed| *listed != flag);
+            optional_value_options.retain(|listed| *listed != flag);
+            push_unique(&mut value_options, flag);
+        }
+        for flag in managed.switches.iter().copied() {
+            value_options.retain(|listed| *listed != flag);
+            optional_value_options.retain(|listed| *listed != flag);
+            push_unique(&mut switches, flag);
         }
         Self {
             value_options,
@@ -7018,12 +7002,15 @@ switches = ["--verbose", "--session"]
         for (tool, launch, model, t_option, yolo, custom) in [
             ("omp", "", true, false, true, false),
             ("omp", managed, true, true, true, true),
-            ("omp", declared, false, false, false, true),
+            ("omp", declared, true, false, true, true),
             ("my-omp", omp_capture, true, false, true, false),
+            ("my-helper", declared, true, false, true, true),
         ] {
             let (values, switches) = tables(tool, launch);
             for (expected, list, flag) in [
                 (model, &values, "--model"),
+                (model, &values, "-m"),
+                (true, &values, "--agent"),
                 (t_option, &values, "-t"),
                 (yolo, &switches, "--yolo"),
                 (custom, &switches, "--custom"),

@@ -90,7 +90,7 @@ describe("agentIntegrationDetails", () => {
       "Session selectors, which pick the conversation instead of AoE: --continue",
       "Disables AoE session hooks: --bare, --setting-sources without user",
       "resume: flags --continue / --new",
-      "capture: omp (host pane_scoped, sandbox unsupported)",
+      "capture: omp (deprecated) (host pane_scoped, sandbox unsupported)",
       "host only",
       "install: install \\u{202e}now",
       "detection: native_only",

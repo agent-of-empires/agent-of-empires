@@ -174,8 +174,9 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
       );
     }
     if (launch.capture) {
+      const deprecated = launch.capture.backend === "omp" ? " (deprecated)" : "";
       details.push(
-        `capture: ${launch.capture.backend} (host ${launch.capture.host}, sandbox ${launch.capture.sandbox})`,
+        `capture: ${launch.capture.backend}${deprecated} (host ${launch.capture.host}, sandbox ${launch.capture.sandbox})`,
       );
     }
     if (launch.host_only) details.push("host only");

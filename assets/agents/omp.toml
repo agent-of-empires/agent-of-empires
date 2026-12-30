@@ -43,6 +43,7 @@ value_options = [
     "--api-key",
     "--system-prompt",
     "--append-system-prompt",
+    "--agent",
     "--provider-session-id",
     "--prompt-cache-key",
     "--models",
