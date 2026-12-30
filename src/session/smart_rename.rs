@@ -579,15 +579,18 @@ pub async fn run_oneshot(
     let (argv, launch_cwd) = (argv.to_vec(), cwd.to_string());
     let (owner, profile) = (session_id.to_string(), profile.to_string());
     let prepared = tokio::task::spawn_blocking(move || {
-        // Resolved once from the launch cwd; the capability probe, the scope check and the spawn
-        // all use this program.
+        let ambient_path = std::env::var_os("PATH");
+        // Resolved once from the launch cwd; the scope check and the spawn use this program.
         let program = host
-            .then(|| resolve_host_program(&argv[0], std::env::var_os("PATH"), &launch_cwd))
+            .then(|| resolve_host_program(&argv[0], ambient_path.clone(), &launch_cwd))
             .flatten();
-        let mut argv = with_standalone(argv, || {
-            program.as_deref().is_some_and(|program| {
-                agents::opencode_supports_standalone(program, Path::new(&launch_cwd))
-            })
+        let mut argv = with_standalone(argv, |program, path_override| {
+            host && oneshot_standalone_supported(
+                program,
+                path_override,
+                ambient_path.as_deref(),
+                &launch_cwd,
+            )
         });
         let scope = scope_if_startable(scope_id, program.as_deref(), |id| {
             crate::process::systemd::scope_prefix_for(id, &owner, &profile)
@@ -612,6 +615,22 @@ fn resolve_host_program(
     cwd: &str,
 ) -> Option<PathBuf> {
     which::which_in(program, path, cwd).ok()
+}
+
+/// Whether the OpenCode executable `program` names, resolved from `launch_cwd` in the wrapper's
+/// PATH override or AoE's PATH, advertises `--standalone`.
+fn oneshot_standalone_supported(
+    program: &str,
+    path_override: Option<&str>,
+    ambient_path: Option<&std::ffi::OsStr>,
+    launch_cwd: &str,
+) -> bool {
+    let path = path_override
+        .map(std::ffi::OsString::from)
+        .or_else(|| ambient_path.map(std::ffi::OsStr::to_os_string));
+    resolve_host_program(program, path, launch_cwd).is_some_and(|program| {
+        agents::opencode_supports_standalone(&program, Path::new(launch_cwd))
+    })
 }
 
 /// A scope for a host run of the resolved `program`. None for a container run (`docker exec`
@@ -731,8 +750,13 @@ async fn exec_oneshot(
 }
 
 /// opencode 2.x `run` starts the shared background service unless it runs `--standalone`; that
-/// service would outlive the one-shot.
-fn with_standalone(mut argv: Vec<String>, supported: impl FnOnce() -> bool) -> Vec<String> {
+/// service would outlive the one-shot. `supported` receives the executable the one-shot actually
+/// runs (the inner OpenCode inside a declared takeover's shell wrapper) and any wrapper PATH
+/// override.
+fn with_standalone(
+    mut argv: Vec<String>,
+    supported: impl FnOnce(&str, Option<&str>) -> bool,
+) -> Vec<String> {
     let Some(opencode) = agents::native_definition("opencode") else {
         return argv;
     };
@@ -741,7 +765,7 @@ fn with_standalone(mut argv: Vec<String>, supported: impl FnOnce() -> bool) -> V
         .is_some_and(|program| program == opencode.binary)
         && argv.get(1).map(String::as_str) == opencode.oneshot_flag;
     if is_direct_run {
-        if supported() {
+        if supported(&argv[0], None) {
             argv.insert(2, "--standalone".to_string());
         }
         return argv;
@@ -759,15 +783,19 @@ fn with_standalone(mut argv: Vec<String>, supported: impl FnOnce() -> bool) -> V
         return argv;
     }
     let mut program = 2;
+    let mut path = None;
     while words
         .get(program)
         .is_some_and(|word| word.split_once('=').is_some_and(|(key, _)| !key.is_empty()))
     {
+        if let Some(("PATH", value)) = words[program].split_once('=') {
+            path = Some(value.to_string());
+        }
         program += 1;
     }
     let is_wrapped_run = words.get(program).map(String::as_str) == Some(opencode.binary)
         && words.get(program + 1).map(String::as_str) == opencode.oneshot_flag;
-    if is_wrapped_run && supported() {
+    if is_wrapped_run && supported(&words[program], path.as_deref()) {
         words.insert(program + 2, "--standalone".to_string());
         argv[2] = shell_words::join(words.iter());
     }
@@ -2643,7 +2671,7 @@ claude = "repo-wrapper"
     }
 
     #[test]
-    fn standalone_is_added_only_to_a_supported_opencode_run() {
+    fn standalone_probes_the_program_the_one_shot_runs() {
         let opencode = strings(&["opencode", "run", "-m", "x", "prompt"]);
         let with = strings(&["opencode", "run", "--standalone", "-m", "x", "prompt"]);
         let wrapped = strings(&["/bin/sh", "-c", "exec env opencode run -m x prompt"]);
@@ -2652,36 +2680,99 @@ claude = "repo-wrapper"
             "-c",
             "exec env opencode run --standalone -m x prompt",
         ]);
+        let wrapped_path = strings(&[
+            "/bin/sh",
+            "-c",
+            "exec env PATH=bin opencode run -m x prompt",
+        ]);
+        let wrapped_path_with = strings(&[
+            "/bin/sh",
+            "-c",
+            "exec env 'PATH=bin' opencode run --standalone -m x prompt",
+        ]);
         let cases = [
-            (opencode.clone(), true, with),
-            (opencode.clone(), false, opencode),
+            (opencode.clone(), Some(("opencode", None)), true, with),
+            (opencode.clone(), Some(("opencode", None)), false, opencode),
             (
                 strings(&["claude", "-p", "x"]),
+                None,
                 true,
                 strings(&["claude", "-p", "x"]),
             ),
             (
                 strings(&["docker", "exec", "c", "opencode", "run", "x"]),
+                None,
                 true,
                 strings(&["docker", "exec", "c", "opencode", "run", "x"]),
             ),
-            (wrapped.clone(), true, wrapped_with),
-            (wrapped.clone(), false, wrapped),
+            (
+                wrapped.clone(),
+                Some(("opencode", None)),
+                true,
+                wrapped_with,
+            ),
+            (wrapped.clone(), Some(("opencode", None)), false, wrapped),
+            (
+                wrapped_path.clone(),
+                Some(("opencode", Some("bin"))),
+                true,
+                wrapped_path_with,
+            ),
         ];
-        for (argv, supported, want) in cases {
-            let asked = std::cell::Cell::new(false);
-            let got = with_standalone(argv.clone(), || {
-                asked.set(true);
+        for (argv, expected_probe, supported, want) in cases {
+            let probed = std::cell::RefCell::new(None);
+            let got = with_standalone(argv.clone(), |program, path| {
+                *probed.borrow_mut() = Some((program.to_string(), path.map(str::to_string)));
                 supported
             });
             assert_eq!(got, want, "{argv:?}");
-            // Only an opencode `run` pays for the capability probe.
+            // Only an opencode `run` pays for the capability probe, and a shell wrapper
+            // probes the inner opencode, never /bin/sh.
             assert_eq!(
-                asked.get(),
-                argv[0] == "opencode" || argv[0] == "/bin/sh",
+                probed
+                    .borrow()
+                    .as_ref()
+                    .map(|(program, path)| (program.as_str(), path.as_deref())),
+                expected_probe,
                 "{argv:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrapped_one_shot_probes_inner_opencode_from_the_launch_cwd() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let project = tempfile::tempdir().unwrap();
+        let bin = project.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let write_help = |help: &str| {
+            let tool = bin.join("opencode");
+            std::fs::write(&tool, format!("#!/bin/sh\necho '{help}'\n")).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let cwd = project.path().to_string_lossy().into_owned();
+        let wrapped = strings(&[
+            "/bin/sh",
+            "-c",
+            "exec env PATH=bin opencode run -m x prompt",
+        ]);
+        let probe = |argv| {
+            with_standalone(argv, |program, path| {
+                oneshot_standalone_supported(program, path, None, &cwd)
+            })
+        };
+        write_help("--auto --session --standalone");
+        assert_eq!(
+            probe(wrapped.clone()),
+            strings(&[
+                "/bin/sh",
+                "-c",
+                "exec env 'PATH=bin' opencode run --standalone -m x prompt",
+            ])
+        );
+        write_help("--auto --session");
+        assert_eq!(probe(wrapped.clone()), wrapped);
     }
 
     fn fake_prefix() -> crate::process::systemd::ScopePrefix {
