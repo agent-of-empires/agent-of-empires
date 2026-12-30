@@ -1352,7 +1352,7 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
                 Status::Running | Status::Waiting | Status::Error
             ) =>
             {
-                folded_sidebar_status(&state.session_service, &id).await
+                folded_boot_status(&state, &id).await
             }
             Some(head) if head.last_seq == head.head_seq && head.sidebar_status.is_some() => {
                 head.sidebar_status
@@ -1361,7 +1361,7 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
                 if head.last_seq < head.head_seq
                     && head.head_seq - head.last_seq <= CHECKPOINT_INTERVAL =>
             {
-                folded_sidebar_status(&state.session_service, &id).await
+                folded_boot_status(&state, &id).await
             }
             _ => {
                 deferred.push((id, boot_row));
@@ -1373,7 +1373,9 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
         };
         let mut instances = state.instances.write().await;
         if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-            apply_status_seed(inst, projected, &state.status_tx);
+            if let Some(prev) = commit_status_seed(inst, projected) {
+                publish_boot_seed(&state.status_tx, inst, prev);
+            }
         }
     }
     // No worker runs yet, so these heads are the logs this daemon did not see.
@@ -1406,6 +1408,16 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
         crate::task_util::PanicPolicy::Log,
         seed_deferred_statuses(state, ids),
     )
+}
+
+/// Leave an inline boot fold checkpointed at its head for the next cold boot.
+async fn folded_boot_status(state: &AppState, id: &str) -> Option<Status> {
+    let projected = folded_sidebar_status(&state.session_service, id).await?;
+    let store = Arc::clone(&state.acp_event_store);
+    let cache = Arc::clone(&state.acp_control_cache);
+    let id = id.to_owned();
+    let _ = tokio::task::spawn_blocking(move || cache.checkpoint_if_behind(&store, &id)).await;
+    Some(projected)
 }
 
 /// Concurrent folds of sessions with no usable checkpoint.
@@ -3802,6 +3814,46 @@ mod tests {
             }
         }
         assert_eq!(rows_read, [0, 0]);
+    }
+
+    #[tokio::test]
+    async fn boot_checkpoints_a_handshake_tail_once_after_a_stopped_turn() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        use crate::acp::state::{Event, ModeInfo};
+        let inst = stopped_structured_instance();
+        let id = inst.id.clone();
+        let state = test_support::build_test_app_state(vec![inst]);
+        let store = &state.acp_event_store;
+        store.record(&id, 1, &prompt("go")).unwrap();
+        store.record(&id, 2, &stopped("end_turn")).unwrap();
+        state.session_service.fold_control_state(&id).await;
+        assert_eq!(store.load_checkpoint(&id).unwrap().last_seq, 2);
+
+        let tail = [
+            Event::AcpSessionAssigned {
+                acp_session_id: "resumed-session".into(),
+            },
+            Event::ModesAvailable {
+                current_mode_id: "default".into(),
+                modes: vec![ModeInfo {
+                    id: "default".into(),
+                    name: "Default".into(),
+                    description: None,
+                }],
+            },
+        ];
+        for (seq, event) in (3..).zip(tail) {
+            store.record(&id, seq, &event).unwrap();
+        }
+        for expected_reads in [2, 0] {
+            state.acp_control_cache.forget(&id);
+            let before = store.rows_read();
+            seed_acp_statuses(state.clone()).await.await.unwrap();
+            assert_eq!(store.rows_read() - before, expected_reads);
+            assert_eq!(store.load_checkpoint(&id).unwrap().last_seq, 4);
+            assert_eq!(state.instances.read().await[0].status, Status::Stopped);
+            assert_eq!(state.acp_control_cache.is_hydrated(&id), expected_reads > 0);
+        }
     }
 
     #[tokio::test]
