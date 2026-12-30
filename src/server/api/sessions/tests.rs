@@ -5310,12 +5310,20 @@ async fn create_judges_a_cross_profile_fork_by_the_checkout_it_plans() {
     assert_both_fork_routes(&state, &repo, wrapper(serde_json::json!({})), false).await;
 }
 
-#[tokio::test]
-#[serial_test::serial]
-async fn create_resolves_a_forks_folder_from_the_checkout_it_plans() {
-    let _home = crate::session::test_support::isolate_app_dir();
+fn set_on_create(profile: &str, command: &str) {
+    let dir = crate::session::get_profile_dir(profile).unwrap();
+    let config = dir.join("config.toml");
+    let mut edited: toml::Table =
+        toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    let hooks = toml::Table::from_iter([("on_create".into(), vec![command].into())]);
+    edited.insert("hooks".into(), hooks.into());
+    std::fs::write(config, toml::to_string(&edited).unwrap()).unwrap();
+}
+
+/// A repository whose committed `store` links to `../shared`, the folder the "work" profile uses,
+/// and the folder its checkouts go to.
+fn repo_beside_a_shared_folder() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
-    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     let git = |args: &[&str]| crate::git::test_support::run_git(temp.path(), args);
@@ -5329,9 +5337,17 @@ async fn create_resolves_a_forks_folder_from_the_checkout_it_plans() {
     let checkouts = temp.path().join("repo-worktrees");
     let recorded = checkouts.join("shared");
     std::fs::create_dir_all(&recorded).unwrap();
-    save_claude_folder_profile("apart", "/apart", serde_json::json!({}));
     save_claude_folder_profile("work", recorded.to_str().unwrap(), serde_json::json!({}));
-    let mut made = 0;
+    (temp, repo, checkouts)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn create_resolves_a_forks_relative_folder_from_the_checkout_it_plans() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let (_temp, repo, checkouts) = repo_beside_a_shared_folder();
+    save_claude_folder_profile("apart", "/apart", serde_json::json!({}));
     let cases = [
         ("beside", "../shared", true),
         ("above", "../../shared", false),
@@ -5339,25 +5355,18 @@ async fn create_resolves_a_forks_folder_from_the_checkout_it_plans() {
         ("linked-inside", "link/../../shared", false),
         ("linked-beside", "link/../../../shared", true),
         ("link-to-shared", "store", true),
+        ("made-by-a-hook", "made/../../shared", true),
     ];
     for (profile, dir, _) in cases {
         save_claude_folder_profile(profile, dir, serde_json::json!({}));
     }
-    let alias = temp.path().join("alias");
-    std::os::unix::fs::symlink(&checkouts, &alias).unwrap();
-    let aliased = [
-        ("fork_from", FORK_PARENT_ACP_ID),
-        ("fork_session_id", "parent"),
-    ];
-    for (field, _) in aliased {
-        let store = alias.join(field).join("store");
-        save_claude_folder_profile(field, store.to_str().unwrap(), serde_json::json!({}));
-    }
+    set_on_create("made-by-a-hook", "mkdir made");
     let mut unfit = fork_parent_in_work();
     (unfit.id, unfit.source_profile) = ("a-apart".into(), "apart".into());
     let mut fits = fork_parent_in_work();
     fits.mcp_toggles = [("kept".into(), false)].into();
     let state = state_in_work(vec![unfit, fits]).await;
+    let mut made = 0;
     for (profile, _, allowed) in cases {
         let extra = serde_json::json!({
             "profile": profile, "worktree_enabled": true, "create_new_branch": true,
@@ -5367,23 +5376,48 @@ async fn create_resolves_a_forks_folder_from_the_checkout_it_plans() {
         let left = std::fs::read_dir(&checkouts).unwrap().count() - 1;
         assert_eq!(left, made, "{profile} left a checkout behind");
     }
-    for (field, source) in aliased {
-        let request = serde_json::json!({
-            "path": repo, "tool": "claude", "view": "structured", "profile": field,
-            "worktree_branch": field, "create_new_branch": true, field: source,
-        });
-        let (status, _, body) = post_create_raw(&state, request).await;
-        assert_eq!(
-            status,
-            StatusCode::CREATED,
-            "{field} through an alias: {body}"
-        );
-        made += 1;
-    }
     let rows = state.instances.read().await;
     let forks: Vec<_> = rows.iter().filter(|r| r.worktree_info.is_some()).collect();
     assert_eq!(forks.len(), made);
     assert!(forks.iter().all(|r| r.mcp_toggles.contains_key("kept")));
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn create_sees_a_planned_checkout_through_links_to_it() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let (temp, repo, checkouts) = repo_beside_a_shared_folder();
+    let link = |target: &std::path::Path, name: &str| {
+        let link = temp.path().join(name);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        link
+    };
+    let alias = link(&checkouts, "alias");
+    let planned = |branch: &str| link(&checkouts.join(branch), &format!("to-{branch}"));
+    let cases = [
+        ("alias-a", "fork_from", alias.join("alias-a")),
+        ("alias-b", "fork_session_id", alias.join("alias-b")),
+        ("planned-a", "fork_from", planned("planned-a")),
+        ("planned-b", "fork_session_id", planned("planned-b")),
+    ];
+    for (name, _, checkout) in &cases {
+        let store = checkout.join("store");
+        save_claude_folder_profile(name, store.to_str().unwrap(), serde_json::json!({}));
+    }
+    let state = state_in_work(vec![fork_parent_in_work()]).await;
+    for (name, field, _) in cases {
+        let mut request = serde_json::json!({
+            "path": repo, "tool": "claude", "view": "structured", "profile": name,
+            "worktree_branch": name, "create_new_branch": true,
+        });
+        request[field] = match field {
+            "fork_from" => FORK_PARENT_ACP_ID.into(),
+            _ => "parent".into(),
+        };
+        let (status, _, body) = post_create_raw(&state, request).await;
+        assert_eq!(status, StatusCode::CREATED, "{name}: {body}");
+    }
 }
 
 #[tokio::test]
@@ -5403,17 +5437,7 @@ async fn create_refuses_a_fork_whose_profile_changes_folder_during_setup() {
     std::fs::rename(config("test"), &changed).unwrap();
     let edit = format!("cp '{}' '{}'", changed.display(), config("test").display());
     save_claude_folder_profile("test", "/a", serde_json::json!({}));
-    let mut edited: toml::Table =
-        toml::from_str(&std::fs::read_to_string(config("test")).unwrap()).unwrap();
-    edited.insert(
-        "hooks".into(),
-        toml::Value::Table(
-            [("on_create".into(), vec![edit].into())]
-                .into_iter()
-                .collect(),
-        ),
-    );
-    std::fs::write(config("test"), toml::to_string(&edited).unwrap()).unwrap();
+    set_on_create("test", &edit);
     let state = state_in_work(vec![fork_parent_in_work()]).await;
     let project = tempfile::tempdir().unwrap();
     fork_into_profile(&state, project.path(), "test", StatusCode::BAD_REQUEST).await;

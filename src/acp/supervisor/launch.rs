@@ -2270,7 +2270,7 @@ pub(crate) fn host_claude_config_dir(
         .map(PathBuf::from);
     let dir = crate::session::capture::claude_home_under(home.as_deref(), ambient.as_deref())
         .map_err(|_| UnsettledFolder::Launch)?;
-    let identity = crate::session::capture::store::identity;
+    use crate::session::capture::{canonicalize_or_raw, store::identity};
     // `identity` can't step out of a checkout that isn't created yet.
     let mut base = identity(cwd);
     let mut rest = dir.components().peekable();
@@ -2280,14 +2280,18 @@ pub(crate) fn host_claude_config_dir(
         }
     }
     base.extend(rest);
-    let through_links = base.ancestors().find_map(|known| {
-        let rest = base.strip_prefix(known).ok()?;
-        Some(known.canonicalize().ok()?.join(rest))
-    });
-    if !cwd.exists() && through_links.is_some_and(|dir| dir.starts_with(identity(cwd))) {
+    if cwd.exists() {
+        return Ok(identity(&base));
+    }
+    // A later `..` can leave the checkout again, so every step of the path counts.
+    let checkout = canonicalize_or_raw(cwd);
+    if base
+        .ancestors()
+        .any(|step| canonicalize_or_raw(step).starts_with(&checkout))
+    {
         return Err(UnsettledFolder::Checkout);
     }
-    Ok(identity(&base))
+    Ok(canonicalize_or_raw(&base))
 }
 
 /// The `agent_config_dir` entry a launch of `target` under `tool` reads: the tool's own, or the

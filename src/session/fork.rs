@@ -1336,7 +1336,7 @@ mod tests {
     }
 
     fn parent_in_a() -> crate::session::Instance {
-        let mut parent = crate::session::Instance::new("parent", "/usr");
+        let mut parent = crate::session::Instance::new("parent", "/dev");
         parent.tool = "claude".into();
         parent.source_profile = "a".into();
         parent
@@ -1347,7 +1347,7 @@ mod tests {
     }
 
     fn side(profile: &str, tool: &str, agent_name: Option<&str>) -> crate::session::Instance {
-        let mut child = crate::session::Instance::new("child", "/usr");
+        let mut child = crate::session::Instance::new("child", "/dev");
         child.source_profile = profile.into();
         child.tool = tool.into();
         child.agent_name = agent_name.map(Into::into);
@@ -1491,7 +1491,7 @@ mod tests {
     #[serial_test::serial]
     fn a_structured_fork_resolves_a_relative_folder_where_it_will_run() {
         let _home = crate::session::test_support::isolate_app_dir();
-        let (inside, relative) = (claude_dir_env("/usr/store"), claude_dir_env("store"));
+        let (inside, relative) = (claude_dir_env("/dev/store"), claude_dir_env("store"));
         let here = &side("b", "claude", None);
         let elsewhere = &at(here, "/bin");
         assert_forks_from_profile_a(&[

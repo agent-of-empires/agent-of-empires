@@ -722,15 +722,15 @@ pub(crate) async fn spawn_structured_session(
         let mut settled_toggles = None;
         if provision_error.is_none() && checks_fork {
             // The checkout exists now, so it tells which of several fits.
-            let several = fitting_parents.len() > 1;
-            fitting_parents.retain(|parent| {
+            let fits = |parent: &Instance| {
                 structured_fork_profile_compatible(parent, &instance) == Some(true)
-            });
-            match fitting_parents.first() {
-                Some(parent) => {
-                    settled_toggles = several.then(|| parent.mcp_toggles.clone());
-                }
-                None => validation_error = Some(ForkProfileMismatch.into()),
+            };
+            if fitting_parents.iter().any(fits) {
+                let several = fitting_parents.len() > 1;
+                fitting_parents.retain(fits);
+                settled_toggles = several.then(|| fitting_parents[0].mcp_toggles.clone());
+            } else if hook_plan.on_create().is_empty() {
+                validation_error = Some(ForkProfileMismatch.into());
             }
         }
 
@@ -881,12 +881,28 @@ pub(crate) async fn spawn_structured_session(
                     })
                 })
                 .and_then(|()| creation_guard.check().map_err(anyhow::Error::from))
-                // The profile may have changed since the check above.
+                // The hooks may have made the folder or changed the profile.
                 .and_then(|()| {
-                    let fits = !checks_fork || fitting_parents.first().is_some_and(|parent| {
-                        structured_fork_profile_compatible(parent, &instance) == Some(true)
-                    });
-                    anyhow::ensure!(fits, ForkProfileMismatch);
+                    if !checks_fork {
+                        return Ok(());
+                    }
+                    let parent = fitting_parents
+                        .iter()
+                        .find(|parent| {
+                            structured_fork_profile_compatible(parent, &instance) == Some(true)
+                        })
+                        .ok_or(ForkProfileMismatch)?;
+                    if instance.mcp_toggles != parent.mcp_toggles {
+                        store.update(|rows, _| {
+                            let row = rows.iter_mut().find(|row| row.id == instance.id)
+                                .ok_or(crate::session::LifecycleReservationError::Superseded)?;
+                            anyhow::ensure!(row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
+                                crate::session::LifecycleReservationError::Superseded);
+                            row.mcp_toggles = parent.mcp_toggles.clone();
+                            Ok(())
+                        })?;
+                        instance.mcp_toggles = parent.mcp_toggles.clone();
+                    }
                     Ok(())
                 }),
         };
