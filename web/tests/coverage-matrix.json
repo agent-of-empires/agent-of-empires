@@ -6755,7 +6755,7 @@
         "web/src/components/acp/messageMarkdown.ts",
         "web/src/components/acp/MessageCopyMenu.tsx"
       ],
-      "notes": "An image in an agent message draws in place between the texts. Without its bytes it is a link, or a placeholder when the link is missing or unsafe."
+      "notes": "An image in an agent message draws in place between the texts. Without its bytes it loads from its link, becomes a link to click when that fails, or a placeholder when the link is missing or unsafe."
     },
     {
       "id": "acp.story.edit-card-diff-scroll",

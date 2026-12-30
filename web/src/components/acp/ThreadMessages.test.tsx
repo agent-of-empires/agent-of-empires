@@ -90,11 +90,12 @@ describe("AssistantMessage images", () => {
     expect(after & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it("links an image that came without bytes, and copies a message that is only that image", () => {
+  it("links an image the browser could not load, and copies a message that is only that image", () => {
     const uri = "https://example.com/a.png";
     const { container, getByRole } = render(
       <Harness messages={activityToThreadMessages([image("m1", { uri })], false)} />,
     );
+    fireEvent.error(getByRole("img", { name: "image (image/png)" }));
     expect(container.querySelector("img")).toBeNull();
     expect(getByRole("link", { name: "image (image/png)" }).getAttribute("href")).toBe(uri);
     fireEvent.click(getByRole("button", { name: "Copy message as markdown" }));

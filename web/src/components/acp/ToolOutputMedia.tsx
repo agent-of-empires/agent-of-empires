@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { FileDown, Image as ImageIcon, Link as LinkIcon, Music } from "lucide-react";
 
 import type { ToolOutputBlock } from "../../lib/acpTypes";
@@ -27,6 +27,7 @@ export function ToolOutputMedia({ blocks, bare }: { blocks: ToolOutputBlock[]; b
 
 const dataUri = (mimeType: string, data: string) => `data:${mimeType};base64,${data}`;
 const ICON = "h-3.5 w-3.5";
+const IMAGE = "max-h-80 max-w-full rounded border border-surface-700 object-contain";
 
 function MediaPlaceholder({ icon, label }: { icon: ReactNode; label: string }) {
   return (
@@ -54,6 +55,16 @@ function LinkRow({ icon, label, ...anchor }: { icon: ReactNode; label: string } 
   );
 }
 
+/** Tries every web image, so the dashboard's content policy alone decides which
+ *  hosts load. One it blocks, or that fails to load, becomes a link. */
+function UriImage({ uri, label }: { uri: string; label: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return <LinkRow href={uri} target="_blank" rel="noreferrer" icon={<ImageIcon className={ICON} />} label={label} />;
+  }
+  return <ExpandableImage src={uri} alt={label} className={IMAGE} onError={() => setFailed(true)} />;
+}
+
 export function ToolOutputBlockView({ block }: { block: ToolOutputBlock }) {
   switch (block.kind) {
     case "text":
@@ -61,19 +72,11 @@ export function ToolOutputBlockView({ block }: { block: ToolOutputBlock }) {
     case "image": {
       const label = `image (${block.mime_type})`;
       if (block.data) {
-        return (
-          <ExpandableImage
-            src={dataUri(block.mime_type, block.data)}
-            alt={label}
-            className="max-h-80 max-w-full rounded border border-surface-700 object-contain"
-          />
-        );
+        return <ExpandableImage src={dataUri(block.mime_type, block.data)} alt={label} className={IMAGE} />;
       }
-      const icon = <ImageIcon className={ICON} />;
-      // A link, since the dashboard's content policy blocks images from other hosts.
-      const href = block.uri ? safeUri(block.uri, SAFE_MEDIA_SCHEMES) : null;
-      if (!href) return <MediaPlaceholder icon={icon} label={label} />;
-      return <LinkRow href={href} target="_blank" rel="noreferrer" icon={icon} label={label} />;
+      const uri = block.uri ? safeUri(block.uri, SAFE_MEDIA_SCHEMES) : null;
+      if (!uri) return <MediaPlaceholder icon={<ImageIcon className={ICON} />} label={label} />;
+      return <UriImage key={uri} uri={uri} label={label} />;
     }
     case "audio":
       if (!block.data) {

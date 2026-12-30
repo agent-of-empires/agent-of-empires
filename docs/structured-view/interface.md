@@ -77,7 +77,7 @@ Tool calls render per kind rather than as one generic line: an edit or write sho
 
 When a tool returns images, audio, or resources they render inline on the card (a textual placeholder in the TUI), and anything that cannot be shown degrades to a labelled placeholder rather than being dropped.
 
-An image the agent puts in its own message shows in the dashboard at its place in the text; click it to enlarge. The TUI and `aoe acp history` show `[image image/png]` instead. An image over about 3 MB is not kept: the dashboard shows its `http` or `https` link when the agent sent one, and a placeholder otherwise.
+An image the agent puts in its own message shows in the dashboard at its place in the text; click it to enlarge. The TUI and `aoe acp history` show `[image image/png]` instead. An image over about 3 MB is not kept: the dashboard uses its `http` or `https` link when the agent sent one, and shows a placeholder otherwise. An image that has only a link, in a message or on a tool card, shows in place when it comes from the dashboard's own address or a GitHub address the dashboard allows. From anywhere else, it is a link to click.
 
 In the dashboard, links in transcript messages open in a new tab. Local `path:line` references are the exception: clicking one opens that file in the in-app viewer and keeps you on the session. On a phone, the file takes the conversation's place until you close it. A path outside the session's repo is plain text in a message, unless it is an [artifact](../structured-view.md#agent-artifacts); when the agent read or changed that file, its tool card opens it.
 

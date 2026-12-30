@@ -18,6 +18,7 @@ export function ExpandableImage({
   className,
   wrapperClassName = "",
   onLoad,
+  onError,
   caption,
 }: {
   src: string;
@@ -25,6 +26,7 @@ export function ExpandableImage({
   className?: string;
   wrapperClassName?: string;
   onLoad?: (image: HTMLImageElement) => void;
+  onError?: () => void;
   /** Shown in full under the expanded image, for text the thumbnail truncates. */
   caption?: string;
 }) {
@@ -59,7 +61,13 @@ export function ExpandableImage({
         className={`block max-w-full cursor-zoom-in ${wrapperClassName}`}
         onClick={() => setOpen(true)}
       >
-        <img className={className} src={src} alt={alt ?? ""} onLoad={(e) => onLoad?.(e.currentTarget)} />
+        <img
+          className={className}
+          src={src}
+          alt={alt ?? ""}
+          onLoad={(e) => onLoad?.(e.currentTarget)}
+          onError={onError}
+        />
       </button>
       {open &&
         createPortal(
