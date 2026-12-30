@@ -25,9 +25,9 @@ import AppPublisher from '../../components/AppPublisher.astro';
       <h2>What stays on your device</h2>
       <ul>
         <li>The app keeps your list of servers, their colors, what you allowed each of them, its own settings, and how much speech one server turned into text for others.</li>
-        <li>Each server's page keeps its sign-in, its settings, copies of conversations, drafts and files you did not send, as in a browser. Old copies are cleared from time to time. "Sign out" in the dashboard's menu, there with a passphrase, ends the sign-in and clears most copies while the server can be reached.</li>
+        <li>Each server's page keeps its sign-in, its settings, copies of conversations, drafts and files you did not send, as in a browser. Old copies are cleared from time to time. "Sign out" in the dashboard's menu, there with a passphrase, ends the sign-in to aoe and clears most copies while the server can be reached.</li>
         <li>For notifications, the app keeps keys, names, addresses and the icon's number in a store of Apple's system.</li>
-        <li>Removing a server clears what its page keeps, also messages you have not sent. That can fail, and a sign-in that several servers share can stay. <a href="/app/support/#remove">What to do then</a>. Apple's web view can still remember its address.</li>
+        <li>Removing a server clears what its page keeps, also messages you have not sent. That can fail; see <a href="/app/support/#remove">what to do then</a>. A sign-in to a service in front of aoe can stay, even if no other server uses it, and Apple's web view can still remember the address.</li>
       </ul>
 
       <h2>What goes to your server</h2>
@@ -68,11 +68,11 @@ import AppPublisher from '../../components/AppPublisher.astro';
 
       <h2>What goes to Expo and Apple</h2>
       <p>
-        <strong>Updates.</strong> The app asks Expo, a service for app makers, for updates, also when iOS starts it in the
-        background. Expo gets a random number for this installation, your internet address, versions of the app and your system,
-        which updates ran or failed, and the error text after a breakdown. Nothing filters that text, but the app puts
-        nothing about your servers or messages into it on purpose. You can't switch this off. Expo counts from it how much the
-        app is used. We see these counts and use them only for the app itself, not for ads.
+        <strong>Updates.</strong> The app asks Expo, a service for app makers, for updates. Expo gets a random number for
+        this installation, your internet address, versions of the app and your system, which updates ran or failed, and
+        the error text after a breakdown. Nothing filters that text, but the app puts nothing about your servers or
+        messages into it on purpose. You can't switch this off. Expo counts from it how much the app is used. We see these
+        counts and use them only for the app itself, not for ads.
       </p>
       <p>
         <strong>Notifications.</strong> Only if you turn them on, Expo also gets a second random number, the app's id and Apple's
@@ -81,9 +81,11 @@ import AppPublisher from '../../components/AppPublisher.astro';
         is encrypted for your device; they see its address, a neutral text and technical values.
       </p>
       <p>
-        To delete this from your server, but not from Expo, turn notifications off in its dashboard or sign out there, while it can be reached.
-        Your device's settings, or deleting the app, are not enough. By <a href="https://expo.dev/privacy">its privacy policy</a>, Expo keeps data only as long
-        as reasonably necessary for its purposes and protects it with reasonable security measures.
+        To delete this from your server, but not from Expo, turn notifications off in its dashboard or sign out there,
+        while it can be reached. Do this before you remove the server from the app, or it can go on sending alerts without
+        their text. Your device's settings, or deleting the app, are not enough. By <a href="https://expo.dev/privacy">its
+        privacy policy</a>, Expo keeps data only as long as reasonably necessary for its purposes and protects it with
+        reasonable security measures.
       </p>
 
       <h2>Other websites and usage counts</h2>

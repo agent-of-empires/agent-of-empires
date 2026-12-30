@@ -47,12 +47,20 @@ import AppPublisher from '../../components/AppPublisher.astro';
       <h2 id="remove">Switch, rename or remove a server</h2>
       <p>
         Tap the name of the server you are on to open the list. <strong>Manage servers</strong> lets you rename and remove
-        them. Removing one also clears its sign-in to aoe on this device, and messages you have not sent there are lost.
+        them.
       </p>
       <p>
-        Clearing the sign-in can fail, and test versions before 6.0 can keep it. If the app warns you, or to be sure, end the
-        sign-in on the server too. With a passphrase, open its dashboard in a browser and revoke the device under Settings,
-        Devices &amp; passkeys. With only a token, give the server a new one. On its computer:
+        If a server sends you notifications, turn them off in its dashboard before you remove it, while it can be reached.
+        Otherwise alerts without their text can still arrive.
+      </p>
+      <p>
+        From version 6.0 on, removing a server also clears its sign-in to aoe on this device, and messages you have not sent
+        there are lost. Test versions before 6.0 can keep both on the device.
+      </p>
+      <p>
+        Clearing can fail. If the app warns you, after a test version, or to be sure, end the sign-in on the server too. With
+        a passphrase, open its dashboard in a browser and revoke the device under Settings, Devices &amp; passkeys. That also
+        ends its notifications. With only a token, give the server a new one. On its computer:
       </p>
       <ol>
         <li>Run <code>aoe url</code> and note the token, the part after <code>token=</code>.</li>
