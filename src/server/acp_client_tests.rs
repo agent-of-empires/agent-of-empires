@@ -70,6 +70,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
                 output: output.clone(),
                 completed_at,
                 async_subagent: false,
+                output_redacted: false,
             },
             &crate::acp::event_sender::EventMetadata::history(),
         )
@@ -145,6 +146,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
             output: actual_output,
             completed_at: actual_time,
             async_subagent,
+            ..
         } = &*replay.frames[0].event
         else {
             panic!("expected completed tool");
@@ -198,6 +200,7 @@ async fn retained_replay_preserves_reducer_state_across_pages() {
         output: Vec::new(),
         completed_at: at,
         async_subagent: false,
+        output_redacted: false,
     };
     let events = [
         Event::AgentMessageChunk {

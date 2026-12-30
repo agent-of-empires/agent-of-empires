@@ -162,7 +162,7 @@ pub(super) struct Shared {
     turns_opened: AtomicU64,
     pub(super) cancel_deadline: Arc<std::sync::Mutex<Option<crate::acp::acp_client::CancelGrace>>>,
     pub(super) turn_error: std::sync::Mutex<Option<TurnError>>,
-    proxy_sign_in: std::sync::Mutex<Option<(u64, Arc<NativeRequestContext>)>>,
+    proxy_sign_in: std::sync::Mutex<Option<(u64, crate::acp::state::NativeEventOrigin)>>,
     #[cfg(any(test, debug_assertions))]
     pub(super) cancel_send_gate: Arc<tokio::sync::RwLock<()>>,
     /// Scoped to one turn; see `AgentMessageDedup` (#2281).
@@ -462,7 +462,7 @@ impl Shared {
             return;
         }
         if let Some(observation) = self.connection_state.take_unreported_loss() {
-            self.qualify_proxy_sign_in_on_loss().await;
+            self.qualify_proxy_sign_in_on_loss();
             self.pending_responders.lock().await.clear();
             if observation.source != crate::acp::state::AcpConnectionSource::Control {
                 self.terminal_claim.claim();
@@ -492,25 +492,20 @@ impl Shared {
         }
     }
 
-    pub(super) async fn qualify_proxy_sign_in_on_loss(&self) {
-        let captured = self.proxy_sign_in.lock().unwrap().take();
-        let Some((epoch, scope)) = captured else {
-            return;
-        };
-        let _ = super::command_loop::current_effect_wait(
-            Some(&scope),
-            true,
-            &self.connection_state,
-            || {
-                if self.prompt_epoch.load(Ordering::Acquire) == epoch
-                    && scope.origin() == self.connection_state.observed_native_origin()
+    pub(super) fn qualify_proxy_sign_in_on_loss(&self) {
+        if self
+            .proxy_sign_in
+            .lock()
+            .unwrap()
+            .take()
+            .is_some_and(|(epoch, origin)| {
+                self.prompt_epoch.load(Ordering::Acquire) == epoch
+                    && Some(origin) == self.connection_state.observed_native_origin()
                     && !self.connection_state.is_stopping()
-                {
-                    self.connection_state.record_proxy_sign_in_on_loss();
-                }
-            },
-        )
-        .await;
+            })
+        {
+            self.connection_state.record_proxy_sign_in_on_loss();
+        }
     }
 
     pub(super) async fn emit_lifecycle(
@@ -1808,12 +1803,16 @@ impl Shared {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|window| window.id == Some(window_id) && window.origin == origin),
+                .is_some_and(|window| {
+                    window.id == Some(window_id)
+                        && window.origin == origin
+                        && window.epoch == frame.epoch
+                }),
             _ => false,
         };
         if matches_turn {
-            *self.proxy_sign_in.lock().unwrap() = (error.kind == TurnErrorKind::AuthRequired)
-                .then(|| (frame.epoch, Arc::clone(scope)));
+            *self.proxy_sign_in.lock().unwrap() =
+                (error.kind == TurnErrorKind::AuthRequired).then_some((frame.epoch, origin));
         }
     }
 

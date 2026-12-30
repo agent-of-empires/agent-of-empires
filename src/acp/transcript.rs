@@ -70,6 +70,9 @@ pub struct TranscriptRow {
     /// A `tool_complete` row that launched an async sub-agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub async_subagent: bool,
+    /// A `tool_complete` row whose output the agent withheld; `text` says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_redacted: bool,
     /// A `message` or `thinking` row that opens a new agent message, so a
     /// client keeps it apart from the previous one's text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -927,6 +930,7 @@ impl TranscriptModel {
                 output,
                 completed_at,
                 async_subagent,
+                output_redacted,
             } => {
                 if self.elicitation_tool_ids.remove(tool_call_id) {
                     self.finish_tool(tool_call_id);
@@ -947,6 +951,10 @@ impl TranscriptModel {
                 row.at = *completed_at;
                 row.output = output.clone();
                 row.async_subagent = *async_subagent;
+                row.output_redacted = *output_redacted;
+                if *output_redacted {
+                    row.text = WITHHELD_OUTPUT.to_string();
+                }
                 deltas.push(self.append(row));
                 deltas
             }
@@ -1603,6 +1611,10 @@ pub fn project_transcript_clear_boundaries(rows: &mut [TranscriptRow]) {
         rows[start..=index].rotate_right(1);
     }
 }
+
+/// Stands in for an output the agent withheld.
+const WITHHELD_OUTPUT: &str = "The agent did not share this reply.";
+
 impl TranscriptRow {
     fn new(id: String, group_id: String, kind: TranscriptRowKind, text: String) -> Self {
         Self {
@@ -1625,6 +1637,7 @@ impl TranscriptRow {
             diff_comments: None,
             elicitation_answers: Vec::new(),
             async_subagent: false,
+            output_redacted: false,
             message_start: false,
             unprompted_turn: None,
             imported: false,
@@ -2143,7 +2156,32 @@ mod tests {
             output: Vec::new(),
             completed_at: at(200),
             async_subagent: false,
+            output_redacted: false,
         }
+    }
+
+    #[test]
+    fn a_withheld_completion_wins_over_buffered_output() {
+        let mut m = TranscriptModel::new();
+        m.apply_event(1, &started(tool("t", "consult")));
+        let content = Event::ToolCallContent {
+            tool_call_id: "t".into(),
+            content: "placeholder".into(),
+        };
+        m.apply_event(2, &content);
+        let mut done = completed("t", false, "");
+        if let Event::ToolCallCompleted {
+            output_redacted, ..
+        } = &mut done
+        {
+            *output_redacted = true;
+        }
+        m.apply_event(3, &done);
+        let row = m.rows().last().unwrap();
+        assert_eq!(
+            (row.output_redacted, row.text.as_str()),
+            (true, WITHHELD_OUTPUT)
+        );
     }
 
     fn updated(
@@ -3133,6 +3171,7 @@ native_subject:None,
                 output: Vec::new(),
                 completed_at: at(200),
                 async_subagent: true,
+                output_redacted: false,
             },
         );
         assert!(row(&m, "done-task-1").async_subagent);

@@ -17,6 +17,7 @@ import {
   nativeInputAvailable,
   canDecideRequest,
   canSubmitPromptIntent,
+  PROMPT_ORIGIN_HEADERS,
   SANDBOX_LOGIN_REQUIRED_CODE,
   type AcpAttachment,
   type AcpState,
@@ -143,9 +144,6 @@ function acpUrl(sessionId: string, path: string): string {
 function jsonPost(body: unknown, headers: Record<string, string> = {}): RequestInit {
   return { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) };
 }
-
-/** Self-identifies the dashboard to the daemon, which records it as the prompt's origin. */
-const PROMPT_ORIGIN_HEADERS = { "X-Aoe-Prompt-Origin": "dashboard" };
 
 async function safeText(res: Response, limit = 200): Promise<string> {
   try {

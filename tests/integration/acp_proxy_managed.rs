@@ -346,7 +346,6 @@ async fn a_proxy_exit_after_a_reported_sign_in_ends_as_the_sign_in_error() {
                 entry.event.native_subject() == Some(subject)
                     && entry.metadata.scope == EventScope::SessionCurrent
                     && entry.metadata.native_origin == Some(origin)
-                    && entry.metadata.availability_denial
             };
             let lost = events.iter().find(|entry| {
                 matches!(
@@ -358,6 +357,7 @@ async fn a_proxy_exit_after_a_reported_sign_in_ends_as_the_sign_in_error() {
                         ..
                     }
                 ) && qualified(entry)
+                    && entry.metadata.availability_denial
             });
             let sign_in = events.iter().find(|entry| {
                 matches!(

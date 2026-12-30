@@ -31,7 +31,7 @@ import {
 import { useSubagentFor } from "./backgroundAgentsContext";
 import { SubagentCard } from "./GroupToolCards";
 import { classifyTodoWrite, TodoUpdateCard } from "./TodoCards";
-import { statusFor, toolOutput } from "./ToolCardChrome";
+import { statusFor, toolOutput, WithheldReply } from "./ToolCardChrome";
 import { ToolIdProvider } from "./ToolExpansion";
 import { ToolOutputMedia } from "./ToolOutputMedia";
 
@@ -42,17 +42,22 @@ interface Props {
   nested?: boolean;
 }
 
-export function ToolCard({ tool, result, nested }: Props) {
+export function ToolCard({ tool, result: sent, nested }: Props) {
   const profile = useAgentProfile();
   // A child's launch card, however the transcript folded it, shows its roster state.
   const hasRecord = useSubagentFor(tool.id) !== undefined;
   const delegated = hasRecord && !nested && !classifyWorkflow(tool, profile);
+  // The daemon's sentence is not output: a card would count its lines or list it as a match.
+  // A sub-agent card shows it as the report.
+  const withheld = sent?.outputRedacted === true;
+  const result = withheld ? { ...sent, text: delegated ? sent.text : "", output: undefined } : sent;
   const card = delegated ? (
     <SubagentCard tool={tool} result={result} children={[]} />
   ) : (
     renderToolCard(tool, result, profile)
   );
-  const output = toolOutput(tool, result);
+  // SubagentCard owns both running and completed media for delegated calls.
+  const output = delegated ? undefined : toolOutput(tool, result);
   // Completed Read media stays inside its card. Nonterminal output has no completion card.
   const content =
     output?.length && (!result || card.type !== ReadToolCard) ? (
@@ -63,7 +68,12 @@ export function ToolCard({ tool, result, nested }: Props) {
     ) : (
       card
     );
-  return <ToolIdProvider id={tool.id}>{content}</ToolIdProvider>;
+  return (
+    <ToolIdProvider id={tool.id}>
+      {content}
+      {withheld && !delegated && <WithheldReply result={sent} />}
+    </ToolIdProvider>
+  );
 }
 
 const KIND_CARDS: Record<string, (props: { tool: ToolCall; result?: ActivityRow }) => ReactNode> = {

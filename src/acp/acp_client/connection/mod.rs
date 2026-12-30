@@ -1553,7 +1553,7 @@ pub(super) async fn run_connection_task<W, R>(
     if let Err(e) = &result {
         if !shutdown.is_cancelled() && !cancellation.is_cancelled() {
             if connection_state.loss().is_some() {
-                shared.qualify_proxy_sign_in_on_loss().await;
+                shared.qualify_proxy_sign_in_on_loss();
             }
             if ready_tx.lock().await.is_none()
                 && !connection_state

@@ -835,6 +835,7 @@ mod retained_tests {
                     output: Vec::new(),
                     completed_at: at,
                     async_subagent: false,
+                    output_redacted: false,
                 },
                 &crate::acp::event_sender::EventMetadata::history(),
             )
@@ -1031,6 +1032,7 @@ mod retained_tests {
                 output: Vec::new(),
                 completed_at: at,
                 async_subagent: false,
+                output_redacted: false,
             },
             &crate::acp::event_sender::EventMetadata::history(),
         );
@@ -1193,6 +1195,7 @@ mod retained_tests {
                         output: blocks,
                         completed_at: at,
                         async_subagent: false,
+                        output_redacted: false,
                     },
                     &crate::acp::event_sender::EventMetadata::history(),
                 );
@@ -1334,6 +1337,7 @@ mod retained_tests {
                         output: blocks.clone(),
                         completed_at: crate::time::Timestamp::now(),
                         async_subagent: false,
+                        output_redacted: false,
                     },
                     &crate::acp::event_sender::EventMetadata::history(),
                 );

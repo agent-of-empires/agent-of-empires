@@ -25,6 +25,12 @@ import { useToolDisplayMode } from "./ToolDisplayMode";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
 import { WrapBar, WrapLines, WrapToggle, useWrapState } from "./WrapToggle";
 
+/** The daemon's sentence for a reply the agent did not share. */
+export function WithheldReply({ result }: { result?: ActivityRow }) {
+  if (!result?.outputRedacted) return null;
+  return <p className="px-3 pb-1 text-meta italic text-text-secondary">{result.text}</p>;
+}
+
 export interface ToolCardProps {
   tool: ToolCall;
   result?: ActivityRow;
