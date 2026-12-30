@@ -1294,11 +1294,23 @@ impl Instance {
             || (!self.is_structured()
                 && self.declared_agent().is_some_and(|agent| {
                     agent
-                        .contribution()
-                        .launch
-                        .as_ref()
-                        .and_then(|launch| launch.yolo.as_ref())
-                        .is_some_and(crate::plugin::agent_integration::yolo_always_on)
+                        .with_definition(|definition| {
+                            let Some(yolo) = definition.yolo.as_ref() else {
+                                return false;
+                            };
+                            let generation = if definition.spans_agent_generations {
+                                self.host_agent_command(definition, None).map_or(
+                                    crate::agents::AgentGeneration::Unknown,
+                                    |command| {
+                                        crate::agents::agent_generation_for(definition, &command)
+                                    },
+                                )
+                            } else {
+                                crate::agents::AgentGeneration::Current
+                            };
+                            yolo.always_on_in(generation)
+                        })
+                        .unwrap_or(false)
                 }))
     }
 

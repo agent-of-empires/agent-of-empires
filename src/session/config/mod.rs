@@ -1526,12 +1526,14 @@ pub struct SessionConfig {
         summary = "When you restart or reopen a Terminal view Session, pick up its last conversation. Turn off to start fresh."
     )]
     pub auto_resume_on_restart: bool,
-    /// Reliable OpenCode resume was removed. To resume OpenCode sessions, install the OpenCode plugin and its extension.
-    /// Makes resuming OpenCode reliable, but adds about two seconds to each new launch.
+    /// Pre-assign OpenCode's session id before launch so AoE knows the exact
+    /// native identity before the first prompt. AoE creates the session through
+    /// a short-lived `opencode serve` call. This avoids guessing from the shared
+    /// SQLite store, at the cost of about two seconds on each new host launch.
     /// Off by default. Sandboxed OpenCode automatic capture is unsupported.
     #[serde(default)]
     #[setting(
-        label = "Reliable OpenCode resume was removed. To resume OpenCode sessions, install the OpenCode plugin and its extension.",
+        label = "Reliable OpenCode resume",
         widget = "toggle",
         category = "Agents",
         advanced,

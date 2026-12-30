@@ -89,6 +89,19 @@ impl<'a> YoloMode<'a> {
             YoloMode::CliFlag(_) | YoloMode::EnvVar(..) => false,
         }
     }
+
+    /// Whether the installed generation always runs in Yolo mode. When the
+    /// generation is unknown, only two always-on arms prove it.
+    pub fn always_on_in(&self, generation: AgentGeneration) -> bool {
+        match self {
+            YoloMode::EitherGeneration { legacy, current } => match generation {
+                AgentGeneration::Legacy => legacy.always_on(),
+                AgentGeneration::Current => current.always_on(),
+                AgentGeneration::Unknown => legacy.always_on() && current.always_on(),
+            },
+            mode => mode.always_on(),
+        }
+    }
 }
 
 /// Whether the built-in agent `name` always runs in Yolo mode. False for
@@ -1824,7 +1837,10 @@ pub fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
         .chain(before_kimi)
         .chain(crate::plugin::bundled_agents::definition("antigravity"))
         .chain(remaining)
-        .chain(bundled.filter(|agent| agent.name != "antigravity"))
+        .chain(bundled.filter(|agent| {
+            agent.name != "antigravity"
+                && !builtins.iter().any(|builtin| builtin.name == agent.name)
+        }))
 }
 
 /// Whether `agent` is a native definition, not one built from a plugin declaration.

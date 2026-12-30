@@ -621,11 +621,11 @@ pub fn exec_post_login_opencode_yolo() -> anyhow::Result<()> {
         .as_deref()
         .filter(|tool| !tool.is_empty())
         .unwrap_or("agent");
+    command.args(&payload.argv[program_at + 1..]);
     let Some(yolo) = payload.yolo.as_ref() else {
         eprintln!("{tool} has no declared approval mechanism; YOLO was not applied");
         return Err(platform::exec_command(&mut command).into());
     };
-    command.args(&payload.argv[program_at + 1..]);
     let legacy_help_flag = yolo
         .legacy_help_flag()
         .unwrap_or(crate::agents::LEGACY_GENERATION_MARKER);

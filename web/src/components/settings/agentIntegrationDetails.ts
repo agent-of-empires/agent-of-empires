@@ -97,9 +97,6 @@ function profileDetails(profile: PluginAgentProfile): string[] {
   return details;
 }
 
-/** Disclosure lines for one declaration. `sandboxReportDir` is the container
- *  path the daemon reads a sandboxed provider's reports from, so the text here
- *  cannot drift from where the host actually looks. */
 function formatYolo(yolo: PluginAgentYolo): string {
   switch (yolo.kind) {
     case "flag":
@@ -113,6 +110,9 @@ function formatYolo(yolo: PluginAgentYolo): string {
   }
 }
 
+/** Disclosure lines for one declaration. `sandboxReportDir` is the container
+ *  path the daemon reads a sandboxed provider's reports from, so the text here
+ *  cannot drift from where the host actually looks. */
 export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxReportDir: string): string[] {
   const details: string[] = [];
   const launch = agent.launch;

@@ -2056,19 +2056,8 @@ impl Instance {
             &super::execution::AgentLaunchContext::host(agent, host_command.as_ref());
         let fork_mints_child =
             prepared_fork_mints_child(agent, &self.resume_intent, launch_context);
-        let fork_child_capturable = agent.is_some_and(|agent| {
-            let generation = launch_context.generation();
-            // The fork child is capturable when the installed generation supports
-            // it. Legacy agents (1.x) mint a child id but have no capture path to
-            // record it; current agents (2.x+) with the extension sidecar will
-            // publish it via the sidecar if the user has the extension installed.
-            if agent.spans_agent_generations && generation == crate::agents::AgentGeneration::Legacy
-            {
-                false
-            } else {
-                agent.captures_minted_child_in(false)
-            }
-        });
+        let fork_child_capturable =
+            agent.is_some_and(|agent| agent.captures_minted_child_in(false));
         let yolo = self
             .is_yolo_mode()
             .then(|| {
