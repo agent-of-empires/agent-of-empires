@@ -10,7 +10,7 @@ use crate::acp::aoe_meta::{
 use crate::acp::background_agent::preview;
 use crate::acp::state::{
     BackgroundAgentStatus, BackgroundTaskStatus, Event, IntegrationLostReason, OpenProxyWork,
-    WorkflowAgents, WorkflowRef,
+    ProxyRun, WorkflowAgents, WorkflowRef,
 };
 use crate::acp::workflow_journal::{completed, detached};
 use crate::time::Timestamp;
@@ -42,6 +42,8 @@ pub(super) struct Lifecycle {
     pub(super) run_open: bool,
     /// The call the update belongs to, which is the id a `monitor` on it ends by.
     pub(super) tool_call_id: Option<String>,
+    /// The call that launched its `workflow_run`.
+    pub(super) run_tool_call_id: Option<String>,
     /// Launches and ends of the agents its `workflow_run` lists.
     pub(super) agent_events: Vec<Event>,
 }
@@ -106,9 +108,9 @@ pub(super) struct AoeIngress {
     /// Orders lifecycle events with the lapse that closes them, so a stale
     /// `Finished` cannot land after the `Started` of a renewal.
     pub(super) lifecycle_gate: tokio::sync::Mutex<()>,
-    /// The agents each run has listed. A lapse keeps them, so a late renewal
-    /// reopens none and a later reported end still replaces `Detached`.
-    run_agents: Mutex<HashMap<String, WorkflowAgents>>,
+    /// A lapse keeps these, so a late renewal reopens no agent and a later
+    /// reported end still replaces `Detached`.
+    run_agents: Mutex<HashMap<String, ProxyRun>>,
 }
 
 impl AoeIngress {
@@ -148,7 +150,7 @@ impl AoeIngress {
             let mut runs = self.run_agents();
             for (id, run) in open.runs {
                 if lease(LeaseNamespace::WorkflowRun, &id) {
-                    runs.insert(id, run.agents);
+                    runs.insert(id, run);
                 }
             }
         }
@@ -316,16 +318,17 @@ impl AoeIngress {
                             _ => None,
                         }
                         .map(|id| id.0.to_string());
-                        let agent_events = envelope
+                        let (run_tool_call_id, agent_events) = envelope
                             .workflow_run
                             .as_ref()
-                            .map(|run| self.agent_events(run, tool_call_id.as_deref()))
+                            .map(|run| self.agent_events(run, run_open, tool_call_id.as_deref()))
                             .unwrap_or_default();
                         lifecycle = Some(Lifecycle {
                             envelope,
                             task_open,
                             run_open,
                             tool_call_id,
+                            run_tool_call_id,
                             agent_events,
                         });
                     }
@@ -360,7 +363,13 @@ impl AoeIngress {
         self.finish_events(self.leases.drain_expired(now_ms))
     }
 
-    fn agent_events(&self, run: &WorkflowRun, tool_call_id: Option<&str>) -> Vec<Event> {
+    /// Also returns the run's launching call, which a renewal need not carry.
+    fn agent_events(
+        &self,
+        run: &WorkflowRun,
+        run_open: bool,
+        frame_call: Option<&str>,
+    ) -> (Option<String>, Vec<Event>) {
         let name = run
             .progress
             .as_ref()
@@ -368,13 +377,22 @@ impl AoeIngress {
             .filter(|label| !label.is_empty())
             .unwrap_or("Workflow");
         let mut runs = self.run_agents();
-        let known = runs.entry(run.id.clone()).or_default();
+        let entry = runs.entry(run.id.clone()).or_default();
+        let remembered = entry.tool_call_id.take();
+        let frame_call = frame_call.map(str::to_string);
+        entry.tool_call_id = if run_open {
+            remembered.or(frame_call)
+        } else {
+            frame_call.or(remembered)
+        };
+        let call = entry.tool_call_id.clone();
+        let known = &mut entry.agents;
         let mut events = Vec::new();
         for agent in run.agents.iter().flatten() {
             if known.launched.insert(agent.id.clone()) {
                 events.push(Event::BackgroundAgentLaunched {
                     agent_id: agent.id.clone(),
-                    tool_call_id: tool_call_id.unwrap_or(&run.id).to_string(),
+                    tool_call_id: call.clone().unwrap_or_else(|| run.id.clone()),
                     description: preview(&agent.name),
                     prompt: String::new(),
                     model: String::new(),
@@ -403,10 +421,10 @@ impl AoeIngress {
             events.extend(detach_unreported(known));
             runs.remove(&run.id);
         }
-        events
+        (call, events)
     }
 
-    fn run_agents(&self) -> std::sync::MutexGuard<'_, HashMap<String, WorkflowAgents>> {
+    fn run_agents(&self) -> std::sync::MutexGuard<'_, HashMap<String, ProxyRun>> {
         self.run_agents
             .lock()
             .expect("aoe run agents mutex poisoned")
@@ -431,7 +449,8 @@ impl AoeIngress {
                     ended_at: None,
                 }),
                 LeaseNamespace::WorkflowRun => {
-                    events.extend(runs.get(&id).into_iter().flat_map(detach_unreported));
+                    let agents = runs.get(&id).map(|run| &run.agents);
+                    events.extend(agents.into_iter().flat_map(detach_unreported));
                     events.push(Event::WorkflowRunFinished {
                         run_id: id,
                         status: Some(BackgroundTaskStatus::Stopped),

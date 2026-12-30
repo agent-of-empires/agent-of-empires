@@ -172,7 +172,8 @@ const ARMED_MONITOR_TASKS_SQL: &str =
      ORDER BY started.seq ASC";
 
 const UNRESOLVED_WORKFLOW_RUNS_SQL: &str =
-    "SELECT json_extract(started.event_json, '$.WorkflowRunStarted.run_id')
+    "SELECT json_extract(started.event_json, '$.WorkflowRunStarted.run_id'),
+            json_extract(started.event_json, '$.WorkflowRunStarted.tool_call_id')
      FROM acp_events AS started
      WHERE started.session_id = ?1
        AND started.discriminant = 'WorkflowRunStarted'
@@ -816,22 +817,33 @@ impl EventStore {
             .filter(|launch| launch.workflow.is_none())
             .map(|launch| launch.task_id)
             .collect();
-        let runs = query_strings(
-            &conn,
-            UNRESOLVED_WORKFLOW_RUNS_SQL,
-            "open_proxy_work",
+        let what = "open_proxy_work";
+        let open_runs = logged(
+            conn.prepare_cached(UNRESOLVED_WORKFLOW_RUNS_SQL),
+            what,
             session_id,
         )
-        .into_iter()
-        .map(|run_id| {
-            let agents = workflow_agents(&conn, session_id, &run_id, false);
-            let run = ProxyRun {
-                tool_call_id: None,
-                agents,
-            };
-            (run_id, run)
+        .and_then(|mut statement| {
+            let rows = statement.query_map(params![session_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get(1)?))
+            });
+            logged(rows, what, session_id).map(|rows| {
+                rows.filter_map(|row| logged(row, what, session_id))
+                    .collect::<Vec<_>>()
+            })
         })
-        .collect();
+        .unwrap_or_default();
+        let runs = open_runs
+            .into_iter()
+            .map(|(run_id, tool_call_id)| {
+                let agents = workflow_agents(&conn, session_id, &run_id, false);
+                let run = ProxyRun {
+                    tool_call_id,
+                    agents,
+                };
+                (run_id, run)
+            })
+            .collect();
         OpenProxyWork { tasks, runs }
     }
 

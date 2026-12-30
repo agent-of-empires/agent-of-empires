@@ -71,7 +71,7 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
                 if !lifecycle.run_open {
                     events.push(Event::WorkflowRunStarted {
                         run_id: run_id.clone(),
-                        tool_call_id: lifecycle.tool_call_id.clone(),
+                        tool_call_id: lifecycle.run_tool_call_id.clone(),
                         started_at: Some(crate::time::Timestamp::now()),
                     });
                 }
@@ -1919,6 +1919,7 @@ mod tests {
             task_open,
             run_open,
             tool_call_id: None,
+            run_tool_call_id: None,
             agent_events: Vec::new(),
         }
     }
