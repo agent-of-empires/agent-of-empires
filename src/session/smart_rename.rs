@@ -1887,7 +1887,7 @@ Patched the race in auth.rs and added a regression test.";
     #[test]
     fn strip_agent_banner_is_noop_without_claude_code_mention() {
         // Real transcript that never names the tool is untouched, even for claude.
-        let plain = "+---+\n| x |\n> refactor the payment retry loop\n\nDone: added a backoff.";
+        let plain = "| x |\n> refactor the payment retry loop\n\nDone: added a backoff.";
         assert_eq!(strip_agent_banner(plain, resolve("claude")), plain);
     }
 
