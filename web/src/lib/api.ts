@@ -1165,6 +1165,7 @@ export interface PluginAgentProfile {
   use_agent_wording?: boolean | null;
   sign_in?: { command: string; api_key_env: string; sandbox_command?: string | null } | null;
   startup_error_hints?: { match: string; title: string; body: string; docs_url?: string | null }[];
+  startup_banner?: { gate?: string | null; lines: string[] } | null;
 }
 
 export interface PluginAcpDeclaration {
