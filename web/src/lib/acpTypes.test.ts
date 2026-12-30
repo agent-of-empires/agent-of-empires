@@ -6,6 +6,7 @@ import {
   applyReducedState,
   emptyAcpState,
   isVisiblyBusy,
+  MAX_FINISHED_BACKGROUND_TASKS,
   normaliseTurnState,
   type AcpEvent,
   type AcpState,
@@ -416,13 +417,38 @@ describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
 
       s = fold(s, finished("a"), finished("zzz"), progress("a", 3));
       expect(openIds(s)).toEqual(["b", "c"]);
-      expect(s.lifecycleRuns[0]).toMatchObject({ finished: true, status: "failed", progress: { completed: 2 } });
+      expect(s.lifecycleRuns.find((r) => r.runId === "a")).toMatchObject({
+        finished: true,
+        status: "failed",
+        progress: { completed: 2 },
+      });
       expect(isVisiblyBusy(fold(s, finished("b"), finished("c")))).toBe(false);
 
       // A reused run id replaces its finished row.
       s = fold(s, started("a"));
       expect(ids(s)).toEqual(["b", "c", "a"]);
       expect(openIds(s)).toEqual(["b", "c", "a"]);
+    });
+
+    it("keeps the latest finish after 20 later-started runs, without evicting open runs", () => {
+      let s = fold(emptyAcpState(), started("a"), progress("a", 1), started("open-first"));
+      for (let i = 1; i <= MAX_FINISHED_BACKGROUND_TASKS; i++) {
+        s = fold(s, started(`b${i}`), finished(`b${i}`));
+      }
+      s = fold(s, started("open-second"), finished("a"));
+      expect(s.lifecycleRuns).toHaveLength(MAX_FINISHED_BACKGROUND_TASKS + 2);
+      expect(openIds(s)).toEqual(["open-first", "open-second"]);
+      expect(ids(s)).not.toContain("b1");
+      expect(s.lifecycleRuns[1]!.runId).toBe("b2");
+      expect(s.lifecycleRuns.at(-1)).toMatchObject({
+        runId: "a",
+        finished: true,
+        status: "failed",
+        progress: { label: "step", completed: 1, total: 3 },
+      });
+      const before = s.lifecycleRuns;
+      s = fold(s, finished("unknown"), { WorkflowRunFinished: { run_id: "b2", status: "completed" } });
+      expect(s.lifecycleRuns).toEqual(before);
     });
   });
 

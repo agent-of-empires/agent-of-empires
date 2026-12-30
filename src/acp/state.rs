@@ -993,8 +993,8 @@ pub struct AcpState {
     pub background_tasks: Vec<BackgroundTaskRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflow_runs: Vec<WorkflowRunRecord>,
-    /// Workflow runs reported through `_meta.aoe`, not a Claude `Workflow`,
-    /// open and recently finished, oldest first.
+    /// Workflow runs reported through `_meta.aoe`, not a Claude `Workflow`.
+    /// Open runs keep start order; retained finished runs keep completion order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifecycle_runs: Vec<LifecycleRunRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1040,7 +1040,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 7;
+pub const FOLD_VERSION: u32 = 8;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -2133,13 +2133,15 @@ impl AcpState {
                 }
             }
             Event::WorkflowRunFinished { run_id, status } => {
-                if let Some(run) = self
+                if let Some(index) = self
                     .lifecycle_runs
-                    .iter_mut()
-                    .find(|r| r.run_id == run_id && !r.finished)
+                    .iter()
+                    .position(|r| r.run_id == run_id && !r.finished)
                 {
+                    let mut run = self.lifecycle_runs.remove(index);
                     run.finished = true;
                     run.status = status;
+                    self.lifecycle_runs.push(run);
                     let finished = self.lifecycle_runs.iter().filter(|r| r.finished).count();
                     let mut excess = finished.saturating_sub(MAX_FINISHED_BACKGROUND_TASKS);
                     self.lifecycle_runs.retain(|r| {
@@ -3771,14 +3773,46 @@ mod tests {
         s.apply_event(s.last_seq + 1, started("a")).unwrap();
         assert_eq!(view(&s), [("a".into(), false, None)], "a reused id");
 
-        for i in 0..MAX_FINISHED_BACKGROUND_TASKS + 1 {
-            for event in [started(&i.to_string()), finished(&i.to_string())] {
+        s.apply_event(s.last_seq + 1, started("open-first"))
+            .unwrap();
+        for i in 1..=MAX_FINISHED_BACKGROUND_TASKS {
+            let id = format!("b{i}");
+            for event in [started(&id), finished(&id)] {
                 s.apply_event(s.last_seq + 1, event).unwrap();
             }
         }
-        assert_eq!(s.lifecycle_runs.len(), MAX_FINISHED_BACKGROUND_TASKS + 1);
-        assert_eq!(s.lifecycle_runs[0].run_id, "a", "open runs are not evicted");
-        assert_eq!(s.lifecycle_runs[1].run_id, "1", "the oldest finished is");
+        s.apply_event(s.last_seq + 1, started("open-second"))
+            .unwrap();
+        s.apply_event(s.last_seq + 1, finished("a")).unwrap();
+        assert_eq!(s.lifecycle_runs.len(), MAX_FINISHED_BACKGROUND_TASKS + 2);
+        assert_eq!(s.lifecycle_runs[1].run_id, "b2", "b1 finished first");
+        let open: Vec<_> = s
+            .lifecycle_runs
+            .iter()
+            .filter(|r| !r.finished)
+            .map(|r| r.run_id.as_str())
+            .collect();
+        assert_eq!(open, ["open-first", "open-second"]);
+        let last = s.lifecycle_runs.last().unwrap();
+        assert_eq!(
+            (&*last.run_id, last.finished, last.status),
+            ("a", true, Some(BackgroundTaskStatus::Failed))
+        );
+        let before = view(&s);
+        for event in [
+            finished("unknown"),
+            Event::WorkflowRunFinished {
+                run_id: "b2".into(),
+                status: Some(BackgroundTaskStatus::Completed),
+            },
+        ] {
+            s.apply_event(s.last_seq + 1, event).unwrap();
+        }
+        assert_eq!(
+            view(&s),
+            before,
+            "unknown and duplicate finishes do nothing"
+        );
     }
 
     #[test]

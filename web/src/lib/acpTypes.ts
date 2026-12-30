@@ -2077,12 +2077,14 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
   }
   if ("WorkflowRunFinished" in event) {
     const { run_id: runId, status } = event.WorkflowRunFinished;
-    let drop = -MAX_FINISHED_BACKGROUND_TASKS;
-    const runs = next.lifecycleRuns.map((r) => {
-      const ended = r.runId === runId && !r.finished ? { ...r, finished: true, status: status ?? null } : r;
-      if (ended.finished) drop++;
-      return ended;
+    const run = next.lifecycleRuns.find((r) => r.runId === runId && !r.finished);
+    if (!run) return next;
+    let drop = 1 - MAX_FINISHED_BACKGROUND_TASKS;
+    const runs = next.lifecycleRuns.filter((r) => {
+      if (r.finished) drop++;
+      return r !== run;
     });
+    runs.push({ ...run, finished: true, status: status ?? null });
     next.lifecycleRuns = drop > 0 ? runs.filter((r) => !(r.finished && drop-- > 0)) : runs;
     return next;
   }
