@@ -1488,18 +1488,34 @@ impl DaemonClient {
 
     pub async fn plan_prune_history(
         &self,
-        _body: &PruneHistoryBody,
-        _epoch: &str,
+        body: &PruneHistoryBody,
+        epoch: &str,
     ) -> Result<PruneHistoryPlan, DaemonClientError> {
-        Err(DaemonClientError::Transport)
+        let request = self
+            .http
+            .post(self.prune_history_url("plan")?)
+            .json(body)
+            .timeout(MAINTENANCE_PREVIEW_TIMEOUT);
+        self.request_committed_outcome(request, epoch).await
     }
 
     pub async fn apply_prune_history(
         &self,
-        _body: &PruneHistoryBody,
-        _epoch: &str,
+        body: &PruneHistoryBody,
+        epoch: &str,
     ) -> Result<PruneHistoryOutcome, DaemonClientError> {
-        Err(DaemonClientError::Transport)
+        let request = self
+            .http
+            .post(self.prune_history_url("apply")?)
+            .json(body)
+            .timeout(EMPTY_TRASH_TIMEOUT);
+        self.request_committed_outcome(request, epoch).await
+    }
+
+    fn prune_history_url(&self, step: &str) -> Result<Url, DaemonClientError> {
+        self.sessions_url
+            .join(&format!("acp/prune/{step}"))
+            .map_err(|_| DaemonClientError::Transport)
     }
 
     pub async fn plan_orphan_sessions(

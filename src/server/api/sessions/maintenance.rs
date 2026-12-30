@@ -6,7 +6,7 @@ use crate::daemon::{ApiErrorCode, RuntimeHealth};
 use crate::server::{api::api_error_with_code_header, AppState};
 use crate::session::Storage;
 
-pub(super) fn local_caller(
+pub(in crate::server::api) fn local_caller(
     headers: &axum::http::HeaderMap,
     principal: Option<axum::Extension<crate::server::principal::Principal>>,
 ) -> Result<crate::server::orphan_session_cleanup::Caller, Response> {

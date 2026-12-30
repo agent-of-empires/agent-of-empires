@@ -139,6 +139,7 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe acp doctor`↴](#aoe-acp-doctor)
 * [`aoe acp agents`↴](#aoe-acp-agents)
 * [`aoe acp lint-stream`↴](#aoe-acp-lint-stream)
+* [`aoe acp prune`↴](#aoe-acp-prune)
 * [`aoe acp stop`↴](#aoe-acp-stop)
 * [`aoe acp recover`↴](#aoe-acp-recover)
 * [`aoe acp kill`↴](#aoe-acp-kill)
@@ -2201,6 +2202,7 @@ Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...)
 * `doctor` — Verify the structured view can start: Node runtime, configured agents, provider auth (claude auth login)
 * `agents` — List configured agents (claude, pi, etc.)
 * `lint-stream` — Check a recorded agent-to-client NDJSON stream (one JSON-RPC frame per line) against the `_meta.aoe` primitive contract. Exits 1 on any finding, so a plugin can run it in CI
+* `prune` — Delete structured view history recorded before a date, then shrink the file. Each session keeps its last 1,000 events
 * `stop` — Stop an agent worker and settle its owned native processes. Unlike `aoe serve --stop`, this ends the worker rather than detaching
 * `recover` — Retire unprovable worker ownership after external shutdown confirmation
 * `kill` — Stop a Worker without a grace period through the selected Daemon
@@ -2257,6 +2259,19 @@ Check a recorded agent-to-client NDJSON stream (one JSON-RPC frame per line) aga
 
 * `--json` — Emit findings as JSON instead of a human report
 * `--require-hello` — Fail a stream with no `_meta.aoe.proxy` hello
+
+
+
+## `aoe acp prune`
+
+Delete structured view history recorded before a date, then shrink the file. Each session keeps its last 1,000 events
+
+**Usage:** `aoe acp prune [OPTIONS] --before <DATE>`
+
+###### **Options:**
+
+* `--before <DATE>` — Delete events recorded before local midnight starting this date (YYYY-MM-DD). It goes by when AoE recorded an event, so an imported conversation counts from its import
+* `--yes` — Delete without asking
 
 
 

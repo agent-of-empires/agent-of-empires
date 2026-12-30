@@ -6,11 +6,16 @@ use clap::Subcommand;
 use crate::acp::agent_policy::AgentPolicy;
 use crate::acp::agent_registry::AgentRegistry;
 use crate::acp::command_lookup::{command_present, doctor_environment, find_in_path};
+use crate::acp::event_store::store_bytes;
 use crate::acp::install_hints::install_hint_for;
 use crate::acp::node;
 use crate::acp::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
 use crate::acp::version_probe::{core_pins, AcpLaunches, CorePins, PathLaunch};
 use crate::agents::registry_lifecycle;
+use crate::daemon::{
+    DaemonClientError, PruneHistoryBody, PruneHistoryOutcome, PruneHistoryPlan, PruneHistoryResult,
+};
+use crate::migrations::progress::format_bytes;
 
 #[derive(Subcommand)]
 pub enum AcpCommands {
@@ -55,6 +60,8 @@ pub enum AcpCommands {
     /// Each session keeps its last 1,000 events.
     Prune {
         /// Delete events recorded before local midnight starting this date (YYYY-MM-DD).
+        /// It goes by when AoE recorded an event, so an imported conversation counts
+        /// from its import.
         #[arg(long, value_name = "DATE")]
         before: String,
         /// Delete without asking.
@@ -344,13 +351,127 @@ pub async fn run(profile: &str, command: AcpCommands) -> Result<()> {
 }
 
 /// Epoch milliseconds of the local midnight that starts `date`, in the zone of `now`.
-fn prune_before_ms(_date: &str, _now: &jiff::ZonedDateTime) -> Result<i64> {
-    anyhow::bail!("not implemented")
+fn prune_before_ms(date: &str, now: &jiff::ZonedDateTime) -> Result<i64> {
+    let midnight = jiff::civil::Date::strptime("%Y-%m-%d", date)
+        .and_then(|day| day.to_zoned_datetime(now.time_zone().clone()))
+        .map_err(|_| {
+            anyhow::anyhow!("`{date}` is not a date. Use YYYY-MM-DD, for example 2026-01-31.")
+        })?;
+    anyhow::ensure!(
+        midnight.timestamp() <= now.timestamp(),
+        "{date} is in the future. Pick today or an earlier date."
+    );
+    Ok(midnight.timestamp().as_millisecond())
 }
 
-async fn prune(before: &str, _yes: bool) -> Result<()> {
-    prune_before_ms(before, &jiff::ZonedDateTime::now())?;
-    anyhow::bail!("not implemented")
+async fn prune(before: &str, yes: bool) -> Result<()> {
+    let before_ms = prune_before_ms(before, &jiff::ZonedDateTime::now())?;
+    let (daemon, info) =
+        super::maintenance_daemon("history pruning", |info| info.cli_acp_prune).await?;
+    let body = PruneHistoryBody { before_ms };
+    let plan = daemon
+        .plan_prune_history(&body, &info.epoch)
+        .await
+        .map_err(prune_plan_error)?;
+    let Some((warning, question)) = prune_question(&plan, before) else {
+        println!("There is nothing to delete before {before}.");
+        return Ok(());
+    };
+    println!("{warning}");
+    if !yes
+        && !super::plugin::confirm(
+            question,
+            "Nothing was deleted. AoE can't ask here because this is not a terminal; re-run with --yes to go ahead.",
+        )?
+    {
+        println!("Nothing was deleted.");
+        return Ok(());
+    }
+    let outcome = daemon
+        .apply_prune_history(&body, &info.epoch)
+        .await
+        .map_err(prune_apply_error)?;
+    report_prune(&outcome)
+}
+
+fn counted(count: u64, noun: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{plural}")
+}
+
+/// Above what the write-ahead log of a healthy store may hold.
+const WORTH_SHRINKING: u64 = 32 * 1024 * 1024;
+
+fn prune_question(plan: &PruneHistoryPlan, before: &str) -> Option<(String, &'static str)> {
+    let size = format_bytes(plan.store_bytes);
+    if plan.events > 0 {
+        let warning = format!(
+            "This deletes about {} in {}, recorded before {before}.\n\
+             Each session keeps its last 1,000 events.\n\
+             The history file is {size} now. This can't be undone.\n\
+             The structured view pauses in every session while the file shrinks.",
+            counted(plan.events, "event"),
+            counted(plan.sessions, "session"),
+        );
+        return Some((warning, "Delete this history?"));
+    }
+    if plan.unused_bytes < (plan.store_bytes / 10).max(WORTH_SHRINKING) {
+        return None;
+    }
+    let warning = format!(
+        "There is no history to delete before {before}, but the history file can shrink by about {}.\n\
+         It is {size} now. The structured view pauses in every session while it shrinks.",
+        format_bytes(plan.unused_bytes),
+    );
+    Some((warning, "Shrink the file?"))
+}
+
+fn report_prune(outcome: &PruneHistoryOutcome) -> Result<()> {
+    let events = counted(outcome.events, "event");
+    let deleted = match outcome.events {
+        0 => String::new(),
+        _ => format!("Deleted {events}. "),
+    };
+    match outcome.result {
+        PruneHistoryResult::Shrunk => {
+            println!(
+                "{deleted}The history file went from {} to {}.",
+                format_bytes(outcome.bytes_before),
+                format_bytes(outcome.bytes_after),
+            );
+            Ok(())
+        }
+        PruneHistoryResult::NotShrunk => anyhow::bail!(
+            "{deleted}The history file could not be shrunk. There may not be enough free disk space, or something is still reading it. Run the command again."
+        ),
+        PruneHistoryResult::DeleteFailed => anyhow::bail!(
+            "Deleted {events}, then stopped on an error. The rest is untouched, and running the command again is safe. See the Daemon's log for the cause."
+        ),
+    }
+}
+
+fn prune_plan_error(error: DaemonClientError) -> anyhow::Error {
+    let failed = match &error {
+        DaemonClientError::Timeout => true,
+        DaemonClientError::Status { status, .. } => status.is_server_error(),
+        _ => false,
+    };
+    if failed {
+        anyhow::anyhow!(
+            "AoE could not check how much history can be deleted. Nothing was deleted. Check the Daemon's log, then run the command again."
+        )
+    } else {
+        anyhow::anyhow!("{}", super::terminal_text(&error.to_string()))
+    }
+}
+
+fn prune_apply_error(error: DaemonClientError) -> anyhow::Error {
+    if super::maintenance_outcome_uncertain(&error) {
+        return anyhow::anyhow!("{}", super::terminal_text(&error.to_string())).context(
+            "The result is unknown: history may or may not have been deleted. Running the command again is safe.",
+        );
+    }
+    super::maintenance_apply_error(error)
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -358,7 +479,24 @@ struct DoctorReport {
     node: NodeStatus,
     agents: Vec<AgentDoctorEntry>,
     plugin_adapters: Vec<PluginAdapterEntry>,
+    event_store: EventStoreSize,
     overall: &'static str,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct EventStoreSize {
+    bytes: u64,
+    large: bool,
+}
+
+const LARGE_EVENT_STORE: u64 = 1024 * 1024 * 1024;
+
+fn event_store_size(app_dir: Option<&std::path::Path>) -> EventStoreSize {
+    let bytes = app_dir.map_or(0, |dir| store_bytes(&dir.join("acp_events.db")));
+    EventStoreSize {
+        bytes,
+        large: bytes >= LARGE_EVENT_STORE,
+    }
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -963,6 +1101,7 @@ async fn doctor(
         node: node_status,
         agents: agent_entries,
         plugin_adapters,
+        event_store: event_store_size(app_dir.as_deref()),
         overall,
     };
 
@@ -1035,6 +1174,13 @@ async fn doctor(
             };
             println!("{mark} {}  {}  ({state})", a.plugin_id, a.binary);
         }
+    }
+    if report.event_store.large {
+        println!();
+        println!(
+            "[-- ] Structured view history is {}. To delete old history, run `aoe acp prune --before <YYYY-MM-DD>`.",
+            format_bytes(report.event_store.bytes)
+        );
     }
     println!();
     println!("Overall: {}", overall);
