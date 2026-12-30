@@ -1304,9 +1304,26 @@ async fn cancel_grace_escalates_local_and_adopted_turns_after_pane_closes() {
     use crate::acp::establishment::{
         AcpEstablishment, EstablishmentDispatch, EstablishmentRefusal, EstablishmentTarget,
     };
+    use crate::acp::runner_lifecycle::Lease;
     use crate::acp::state::AgentName;
-    use crate::process::worker_registry::RegistryBusy;
+    use crate::acp::supervisor::drain::{
+        AdoptedRestartFlockObservation, ADOPTED_RESTART_FLOCK_OBSERVER,
+    };
+    use crate::process::worker_registry::{self, RegistryBusy};
     use crate::session::Storage;
+
+    struct ClearAdoptedRestartObservation<'a>(&'a Lease);
+    impl Drop for ClearAdoptedRestartObservation<'_> {
+        fn drop(&mut self) {
+            let mut observer = ADOPTED_RESTART_FLOCK_OBSERVER.lock().unwrap();
+            if observer
+                .as_ref()
+                .is_some_and(|entry| &entry.lease == self.0)
+            {
+                observer.take();
+            }
+        }
+    }
 
     for (adopted, named) in [(false, false), (false, true), (true, false), (true, true)] {
         with_managed(|scope| {
@@ -1415,6 +1432,21 @@ async fn cancel_grace_escalates_local_and_adopted_turns_after_pane_closes() {
             );
             let id = runner.client.id.clone();
             let mut frames = scope.bind_external_launch(&id, config);
+            let adopted_restart = if adopted && named {
+                let (before_lock, release, entered) = scope.gate();
+                let (contended, observed) = oneshot::channel();
+                let lease = &runner.client.lease;
+                let mut observer = ADOPTED_RESTART_FLOCK_OBSERVER.lock().unwrap();
+                assert!(observer.is_none());
+                *observer = Some(AdoptedRestartFlockObservation {
+                    lease: lease.clone(),
+                    before_lock,
+                    contended,
+                });
+                Some((release, entered, observed, ClearAdoptedRestartObservation(lease)))
+            } else {
+                None
+            };
 
             // The peer never completed the prompt. Expire the original grace
             // only after the pane closure has committed.
@@ -1431,6 +1463,31 @@ async fn cancel_grace_escalates_local_and_adopted_turns_after_pane_closes() {
                 .await
                 .expect("the original SDK task closed after the durable Stop")
                 .unwrap();
+
+            if let Some((release, entered, observed, _observer)) = adopted_restart {
+                // Drain has proved this adopted exit; the flock cannot block
+                // the Native Cancel, terminal publication, or runner exit.
+                bounded(entered).await.expect("adopted exit reached restart decision");
+                let registry = worker_registry::registry_lock_until(&id, Instant::now() + BOUND)
+                    .await
+                    .expect("hold the exact session's registry flock");
+                assert!(release.release());
+                bounded(observed).await.expect("restart decision saw the busy flock");
+                let supervisor = &scope.state.acp_supervisor;
+                assert_eq!(supervisor.current_lease(&id).as_ref(), Some(&runner.client.lease));
+                assert!(supervisor.is_running(&id).await);
+                assert!(replacement_peer.requests().is_empty());
+                drop(registry);
+
+                // Do not let the reconciler's reaper retire the old handle or
+                // independently requeue the retained Load.
+                bounded(async {
+                    while supervisor.is_running(&id).await {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await;
+            }
             let storage = Storage::open_unwatched("test").unwrap();
             let row = || {
                 storage

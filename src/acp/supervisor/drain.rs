@@ -50,6 +50,18 @@ pub static DEFERRED_REGISTRY_OBSERVED: std::sync::Mutex<Option<tokio::sync::ones
     std::sync::Mutex::new(None);
 
 #[cfg(any(test, debug_assertions))]
+pub struct AdoptedRestartFlockObservation {
+    pub lease: Lease,
+    pub before_lock: crate::acp::acp_client::SdkTestGate,
+    pub contended: tokio::sync::oneshot::Sender<()>,
+}
+
+#[cfg(any(test, debug_assertions))]
+pub static ADOPTED_RESTART_FLOCK_OBSERVER: std::sync::Mutex<
+    Option<AdoptedRestartFlockObservation>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(any(test, debug_assertions))]
 pub struct PublicationFlockObservation {
     pub session_id: String,
     pub message: &'static str,
@@ -2312,15 +2324,57 @@ impl<S: BroadcastSink> Drain<S> {
         escalated_exit: Option<EscalatedExit>,
     ) -> (Self, Option<SpawnConfig>) {
         let session_id = &self.session_id;
-        match restart_decision(
-            &self.workers,
-            &self.lifecycle,
-            session_id,
-            lease,
-            escalated_exit,
-        )
-        .await
-        {
+        #[cfg(any(test, debug_assertions))]
+        let mut contended = {
+            let observation = if matches!(escalated_exit, Some(EscalatedExit::Attached(_))) {
+                let mut observer = lock_recover(&ADOPTED_RESTART_FLOCK_OBSERVER);
+                if observer
+                    .as_ref()
+                    .is_some_and(|observer| observer.lease == *lease)
+                {
+                    observer.take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(AdoptedRestartFlockObservation {
+                before_lock: (entered, release),
+                contended,
+                ..
+            }) = observation
+            {
+                let _ = entered.send(());
+                let _ = release.await;
+                Some(contended)
+            } else {
+                None
+            }
+        };
+        let decision = loop {
+            match try_restart_decision(
+                &self.workers,
+                &self.lifecycle,
+                session_id,
+                lease,
+                escalated_exit,
+            )
+            .await
+            {
+                Ok(decision) => break decision,
+                Err(worker_registry::RegistryBusy) => {
+                    #[cfg(any(test, debug_assertions))]
+                    if let Some(entered) = contended.take() {
+                        let _ = entered.send(());
+                    }
+                    if !self.wait_for_registry(lease).await {
+                        return (self, None);
+                    }
+                }
+            }
+        };
+        match decision {
             RestartDecision::Respawn(config) => {
                 info!(
                     target: "acp.supervisor",
@@ -3469,13 +3523,13 @@ pub(super) async fn probe_sandbox_container(name: String) -> ContainerState {
     }
 }
 
-async fn restart_decision(
+async fn try_restart_decision(
     workers: &Workers,
     lifecycle: &std::sync::Mutex<LifecycleTable>,
     session_id: &str,
     lease: &Lease,
     escalated_exit: Option<EscalatedExit>,
-) -> RestartDecision {
+) -> Result<RestartDecision, worker_registry::RegistryBusy> {
     let mut guard = workers.lock().await;
     let Some(handle) = guard.get_mut(session_id) else {
         debug!(
@@ -3483,44 +3537,51 @@ async fn restart_decision(
             session = %session_id,
             "restart_decision: worker entry gone (shutdown / delete)"
         );
-        return RestartDecision::Gone;
+        return Ok(RestartDecision::Gone);
     };
     let lifecycle = lock_recover(lifecycle);
     if handle.lease != *lease || lifecycle.current_lease(session_id).as_ref() != Some(lease) {
-        return RestartDecision::Gone;
+        return Ok(RestartDecision::Gone);
     }
     let runner_managed = matches!(
         handle.kind,
         WorkerKind::Runner { .. } | WorkerKind::Attached
     );
     if runner_managed {
-        let Ok(Some(registry)) = worker_registry::try_registry_lock(session_id) else {
-            return RestartDecision::Fenced;
-        };
         let identity = lifecycle
             .running(session_id)
             .and_then(|(_, identity)| identity);
+        let adopted_exit = match escalated_exit {
+            Some(EscalatedExit::Attached(owner)) => {
+                if identity != Some(owner) || !matches!(handle.kind, WorkerKind::Attached) {
+                    return Ok(RestartDecision::Gone);
+                }
+                Some(owner)
+            }
+            _ => None,
+        };
+        let registry = match worker_registry::try_registry_lock(session_id) {
+            Ok(Some(registry)) => registry,
+            Ok(None) if adopted_exit.is_some() => return Err(worker_registry::RegistryBusy),
+            _ => return Ok(RestartDecision::Fenced),
+        };
         match super::launch::claimed_stop_for_lease(&registry, lease, identity) {
-            Ok(Some(_)) => return RestartDecision::UserStopped,
-            Err(_) => return RestartDecision::Fenced,
+            Ok(Some(_)) => return Ok(RestartDecision::UserStopped),
+            Err(_) => return Ok(RestartDecision::Fenced),
             Ok(None) => {}
         }
         match registry.record() {
-            Ok(Some(_)) => {}
+            Ok(Some(record)) if adopted_exit.is_none_or(|owner| owner.owns_record(&record)) => {}
             Ok(None)
                 if matches!(
                     (identity, escalated_exit, &handle.kind),
                     (Some(owner), Some(EscalatedExit::Child(exited)), WorkerKind::Runner { .. })
                         if owner == exited && lease.admission().is_some()
-                ) || matches!(
-                    (identity, escalated_exit, &handle.kind),
-                    (Some(owner), Some(EscalatedExit::Attached(exited)), WorkerKind::Attached)
-                        if owner == exited
-                ) =>
+                ) || adopted_exit.is_some() =>
             {
                 // Resume still revalidates the saved choice under native exclusion.
             }
-            _ => return RestartDecision::Fenced,
+            _ => return Ok(RestartDecision::Fenced),
         }
     }
     let now = Instant::now();
@@ -3540,7 +3601,7 @@ async fn restart_decision(
         pruned_old_entries = pruned,
         "restart_decision: tallied recent crashes"
     );
-    match &handle.kind {
+    Ok(match &handle.kind {
         _ if count > MAX_RESPAWNS_IN_WINDOW => RestartDecision::BudgetBurned,
         WorkerKind::Runner { spawn_config } => RestartDecision::Respawn(spawn_config.clone()),
         // Attached: the previous daemon owned the runner and there is no spawn
@@ -3550,7 +3611,7 @@ async fn restart_decision(
         // In-proc test fixture with no subprocess to respawn.
         #[cfg(any(test, debug_assertions))]
         WorkerKind::Stdio => RestartDecision::BudgetBurned,
-    }
+    })
 }
 
 /// Fence only the runner belonging to the ended connection.
@@ -5029,20 +5090,22 @@ mod tests {
         for i in 0..MAX_RESPAWNS_IN_WINDOW {
             assert!(
                 matches!(
-                    restart_decision(&sup.workers, &sup.lifecycle, "s-1", &first_lease, None).await,
-                    RestartDecision::Respawn(_)
+                    try_restart_decision(&sup.workers, &sup.lifecycle, "s-1", &first_lease, None)
+                        .await,
+                    Ok(RestartDecision::Respawn(_))
                 ),
                 "decision #{i} should be Respawn",
             );
         }
         assert!(matches!(
-            restart_decision(&sup.workers, &sup.lifecycle, "s-1", &first_lease, None).await,
-            RestartDecision::BudgetBurned
+            try_restart_decision(&sup.workers, &sup.lifecycle, "s-1", &first_lease, None).await,
+            Ok(RestartDecision::BudgetBurned)
         ));
         let decision =
-            restart_decision(&sup.workers, &sup.lifecycle, "s-stop", &stopped_lease, None).await;
+            try_restart_decision(&sup.workers, &sup.lifecycle, "s-stop", &stopped_lease, None)
+                .await;
         assert!(
-            matches!(decision, RestartDecision::Fenced),
+            matches!(decision, Ok(RestartDecision::Fenced)),
             "missing ownership is not a user-stop receipt: {decision:?}"
         );
     }
