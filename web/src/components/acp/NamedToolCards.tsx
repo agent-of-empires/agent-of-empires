@@ -37,7 +37,6 @@ import { ProvenanceBadge } from "../ProvenanceBadge";
 import {
   isActiveAgent,
   useBackgroundAgentsFor,
-  useBackgroundTasksContext,
   useOpenBackgroundAgentsPane,
   useWorkflowRun,
   workflowPhases,
@@ -212,7 +211,7 @@ function lastEnd(agents: { endedAt: string | null }[]): string | undefined {
 }
 
 /** Claude's `Workflow` returns at once while the run goes on, so the card
- *  follows the run's background task and agents, not the call. */
+ *  follows the run and its agents, not the call. */
 export function WorkflowToolCard({ tool, result }: ToolCardProps) {
   const callStatus = statusFor(result);
   const run = useWorkflowRun(tool.id);
@@ -220,7 +219,7 @@ export function WorkflowToolCard({ tool, result }: ToolCardProps) {
   const openPane = useOpenBackgroundAgentsPane();
   const args = useToolArgs(tool);
   const script = pickStr(args, "script");
-  const live = workflowRunning(run, useBackgroundTasksContext(), agents);
+  const live = workflowRunning(run, agents);
   const running = agents.filter(isActiveAgent).length;
   const status = callStatus === "ok" && live ? "running" : callStatus;
   const [open, setOpen] = useToolCardExpansion(status);

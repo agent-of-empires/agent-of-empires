@@ -13,9 +13,11 @@ import {
   useWorkflowRuns,
 } from "../../hooks/useAcpSession";
 import {
+  MAX_FINISHED_BACKGROUND_TASKS,
   shellTasks,
   type BackgroundAgent,
   type BackgroundAgentStatus,
+  type BackgroundTaskStatus,
   type LifecycleRun,
   type SubagentRecord,
 } from "../../lib/acpTypes";
@@ -137,7 +139,21 @@ function PanelBody({ sessionId, readOnly, focus, onShowThread }: Omit<PanelProps
     [sessionId, agents, subagents, readOnly],
   );
 
-  if (agents.length === 0 && shells.length === 0 && lifecycleRuns.length === 0) {
+  // A run with agents lists as their group instead of a row of its own.
+  const grouped = new Set(agents.map((a) => a.workflow?.run_id));
+  const openRuns = lifecycleRuns.filter((r) => !grouped.has(r.runId)).map((run) => ({ key: run.runId, run }));
+  const endedRuns = Object.entries(workflowRuns)
+    .filter(([, r]) => r.claimed && r.finished && !grouped.has(r.taskId))
+    .sort(([, a], [, b]) => (b.endedAt ?? "").localeCompare(a.endedAt ?? ""))
+    .slice(0, MAX_FINISHED_BACKGROUND_TASKS)
+    .map(([key, r]) => ({
+      key,
+      run: { runId: r.taskId, progress: { label: r.name } },
+      status: r.status ?? "completed",
+    }));
+  const runCount = openRuns.length + endedRuns.length;
+
+  if (agents.length === 0 && shells.length === 0 && runCount === 0) {
     return (
       <div className="flex h-full items-center justify-center px-4 text-center text-[13px] md:text-body leading-normal text-text-secondary">
         No background work yet. Async <span className="font-mono">Task</span> sub-agents,{" "}
@@ -171,14 +187,23 @@ function PanelBody({ sessionId, readOnly, focus, onShowThread }: Omit<PanelProps
   const live = (entry: Entry) =>
     entry.kind === "agent"
       ? isActiveAgent(entry.agent)
-      : workflowRunning(workflowRuns[entry.agents[0]!.toolCallId], backgroundTasks, entry.agents);
+      : workflowRunning(workflowRuns[entry.agents[0]!.toolCallId], entry.agents);
   const all = showAgents ? entries(sorted, agents) : [];
   const shellsBy = (finished: boolean) =>
     showShells ? shells.filter((s) => (s.status !== "running") === finished).reverse() : [];
-  const runs = showAgents ? lifecycleRuns : [];
-  const groups = [
-    { label: "Running", runs, shells: shellsBy(false), entries: all.filter(live) },
-    { label: "Recent", runs: [], shells: shellsBy(true), entries: all.filter((e) => !live(e)) },
+  const groups: {
+    label: string;
+    runs: { key: string; run: LifecycleRun; status?: BackgroundTaskStatus }[];
+    shells: typeof shells;
+    entries: Entry[];
+  }[] = [
+    { label: "Running", runs: showAgents ? openRuns : [], shells: shellsBy(false), entries: all.filter(live) },
+    {
+      label: "Recent",
+      runs: showAgents ? endedRuns : [],
+      shells: shellsBy(true),
+      entries: all.filter((e) => !live(e)),
+    },
   ];
   const opened = shells.find((s) => s.taskId === openShell);
   const chip = (value: Kind, label: string) => (
@@ -196,7 +221,7 @@ function PanelBody({ sessionId, readOnly, focus, onShowThread }: Omit<PanelProps
   return (
     <div className="flex h-full flex-col overflow-y-auto">
       <div className="flex flex-wrap items-center gap-2 border-b border-surface-700/50 px-3 py-1.5">
-        <span className={CAPTION_INLINE}>Background · {agents.length + shells.length + lifecycleRuns.length}</span>
+        <span className={CAPTION_INLINE}>Background · {agents.length + shells.length + runCount}</span>
         <span className="flex flex-1 items-center gap-0.5" role="group" aria-label="Filter background work">
           {agents.length > 0 &&
             shells.length > 0 && [
@@ -215,7 +240,7 @@ function PanelBody({ sessionId, readOnly, focus, onShowThread }: Omit<PanelProps
                 {group.label} · {group.runs.length + group.shells.length + group.entries.length}
               </div>
               {group.runs.map((r) => (
-                <LifecycleRunRow key={r.runId} run={r} />
+                <LifecycleRunRow key={r.key} run={r.run} status={r.status} />
               ))}
               {group.shells.map((s) => (
                 <ShellRow key={s.taskId} shell={s} onOpen={setOpenShell} />
@@ -238,6 +263,7 @@ function PanelBody({ sessionId, readOnly, focus, onShowThread }: Omit<PanelProps
                     sessionId={stopSession}
                     subagents={subagents}
                     live={live(entry)}
+                    status={workflowRuns[entry.agents[0]!.toolCallId]?.status}
                   />
                 ),
               )}
@@ -341,24 +367,27 @@ function AgentDetailView({
 }
 
 /** A `_meta.aoe` workflow run: its label (else run id) and progress when the agent reports it. */
-function LifecycleRunRow({ run }: { run: LifecycleRun }) {
+function LifecycleRunRow({ run, status }: { run: LifecycleRun; status?: BackgroundTaskStatus }) {
   const { label, completed, total } = run.progress ?? {};
   const count = completed == null ? null : total == null ? `${completed}` : `${completed}/${total}`;
   const percent = completed != null && total ? Math.min(100, Math.round((completed / total) * 100)) : null;
   return (
     <div className="border-b border-surface-800 px-3 py-2">
       <div className="flex items-center gap-2">
-        <StatusDot status="running" />
+        <StatusDot status={RUN_DOT[status ?? "running"]} />
         <Workflow className="h-3.5 w-3.5 shrink-0 text-text-dim" />
         <span className="min-w-0 flex-1 truncate text-xs md:text-meta text-text-secondary" title={label || run.runId}>
           {label || run.runId}
         </span>
         {count && <span className="shrink-0 text-[11px] md:text-meta tabular-nums text-text-dim">{count}</span>}
+        {status && <RunOutcome status={status} />}
       </div>
-      <span className="sr-only" role="status" aria-live="polite">
-        {label || run.runId}
-        {count ? ` ${count}` : ""}
-      </span>
+      {!status && (
+        <span className="sr-only" role="status" aria-live="polite">
+          {label || run.runId}
+          {count ? ` ${count}` : ""}
+        </span>
+      )}
       {percent != null && (
         <div
           role="progressbar"
@@ -379,6 +408,7 @@ function WorkflowGroup({
   name,
   agents,
   live,
+  status,
   onSelect,
   sessionId,
   subagents,
@@ -386,6 +416,7 @@ function WorkflowGroup({
   name: string;
   agents: BackgroundAgent[];
   live: boolean;
+  status?: BackgroundTaskStatus;
   onSelect: (id: string) => void;
   sessionId: string | null;
   subagents: SubagentRecord[];
@@ -399,12 +430,13 @@ function WorkflowGroup({
         onClick={() => setOpen((v) => !v)}
         className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-surface-800"
       >
-        <StatusDot status={live ? "running" : "completed"} />
+        <StatusDot status={status ? RUN_DOT[status] : live ? "running" : "completed"} />
         <Workflow className="h-3.5 w-3.5 shrink-0 text-text-dim" />
         <span className="min-w-0 flex-1 truncate text-xs md:text-meta text-text-secondary">{name}</span>
         <span className="shrink-0 text-[11px] md:text-meta tabular-nums text-text-dim">
           {done} of {agents.length} done
         </span>
+        {status && status !== "completed" && <RunOutcome status={status} />}
         <ChevronDown
           className={`h-3.5 w-3.5 shrink-0 text-text-dim transition-transform ${open ? "rotate-180" : ""}`}
         />
@@ -469,6 +501,21 @@ function AgentRow({
         <div className="truncate px-3 pb-1.5 pl-9 text-meta text-text-secondary">{agent.lastText}</div>
       )}
     </div>
+  );
+}
+
+const RUN_DOT: Record<BackgroundTaskStatus, BackgroundAgentStatus> = {
+  running: "running",
+  completed: "completed",
+  failed: "error",
+  stopped: "stopped",
+  killed: "stopped",
+};
+
+function RunOutcome({ status }: { status: BackgroundTaskStatus }) {
+  const tone = status === "failed" ? "text-status-error" : "text-text-dim";
+  return (
+    <span className={`shrink-0 text-[11px] md:text-meta ${tone}`}>{status === "completed" ? "done" : status}</span>
   );
 }
 

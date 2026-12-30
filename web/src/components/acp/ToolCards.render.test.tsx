@@ -876,14 +876,6 @@ describe("WorkflowToolCard", () => {
   const script = "export const meta = { name: 'drafts' }\nawait agent('x')";
   const tool = makeToolCall({ id: "toolu_wf", name: "Workflow", kind: "other", args_preview: args({ script }) });
   const launched = makeCompletion({ text: "Workflow launched in background. Task ID: wfx" });
-  const task = {
-    taskId: "wfx",
-    command: "issue-drafts",
-    status: "running",
-    exitCode: null,
-    startedAt: null,
-    endedAt: null,
-  } as const;
   const member = (agentId: string, phase: string, status: BackgroundAgent["status"]): BackgroundAgent => ({
     agentId,
     toolCallId: "toolu_wf",
@@ -907,7 +899,6 @@ describe("WorkflowToolCard", () => {
     const value = {
       agents: [member("d1", "Draft", "completed"), member("v1", "Verify", "running")],
       workflowRuns: { toolu_wf: { taskId: "wfx", name: "issue-drafts", summary: "Draft five issues" } },
-      backgroundTasks: [task],
       openPane,
     };
     const { container, getByText } = render(

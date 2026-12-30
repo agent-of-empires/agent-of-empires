@@ -553,9 +553,9 @@ export type AcpEvent =
         ended_at?: string | null;
       };
     }
-  | { WorkflowRunStarted: { run_id: string; started_at?: string | null } }
+  | { WorkflowRunStarted: { run_id: string; tool_call_id?: string | null; started_at?: string | null } }
   | { WorkflowRunProgress: { run_id: string; progress: WorkflowProgress } }
-  | { WorkflowRunFinished: { run_id: string } }
+  | { WorkflowRunFinished: { run_id: string; status?: BackgroundTaskStatus | null; ended_at?: string | null } }
   | { PromptRejected: { reason: string; text: string; attachments?: PromptAttachmentRefWire[] } }
   | { PromptHandoffFailed: FailedHandoff }
   | { AgentSwitched: { from: string; to: string; reason: string } }
@@ -690,6 +690,8 @@ export interface ReducedState {
     summary?: string | null;
     finished?: boolean;
     ended_at?: string | null;
+    status?: BackgroundTaskStatus | null;
+    claimed?: boolean;
   }[];
 }
 
@@ -991,13 +993,15 @@ export function shellTasks(tasks: BackgroundTask[]): BackgroundTask[] {
 }
 
 export interface WorkflowRun {
-  /** The run's background task, live until the run ends. */
+  /** The run's background task, or a claimed run's id. */
   taskId: string;
   name: string;
   summary: string | null;
-  /** Set by its task's finish, or by a later start reusing the task id. */
   finished?: boolean;
   endedAt?: string | null;
+  status?: BackgroundTaskStatus;
+  /** Reported through `_meta.aoe`, so no background task ends it. */
+  claimed?: boolean;
 }
 
 /** Wire mirror of the Rust `BackgroundAgentRecord`; unset optionals are omitted. */
@@ -2044,9 +2048,15 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     return next;
   }
   if ("WorkflowRunStarted" in event) {
-    const { run_id: runId } = event.WorkflowRunStarted;
+    const { run_id: runId, tool_call_id: toolCallId } = event.WorkflowRunStarted;
     if (!next.lifecycleRuns.some((r) => r.runId === runId)) {
       next.lifecycleRuns = [...next.lifecycleRuns, { runId, progress: null }];
+    }
+    if (toolCallId) {
+      next.workflowRuns = {
+        ...next.workflowRuns,
+        [toolCallId]: { taskId: runId, name: runId, summary: null, claimed: true },
+      };
     }
     return next;
   }
@@ -2055,11 +2065,19 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     next.lifecycleRuns = next.lifecycleRuns.some((r) => r.runId === runId)
       ? next.lifecycleRuns.map((r) => (r.runId === runId ? { ...r, progress } : r))
       : [...next.lifecycleRuns, { runId, progress }];
+    if (progress.label) {
+      next.workflowRuns = updateClaimedRun(next.workflowRuns, runId, { name: progress.label });
+    }
     return next;
   }
   if ("WorkflowRunFinished" in event) {
-    const { run_id: runId } = event.WorkflowRunFinished;
+    const { run_id: runId, status, ended_at: endedAt } = event.WorkflowRunFinished;
     next.lifecycleRuns = next.lifecycleRuns.filter((r) => r.runId !== runId);
+    next.workflowRuns = updateClaimedRun(next.workflowRuns, runId, {
+      finished: true,
+      status: status ?? "completed",
+      endedAt: endedAt ?? null,
+    });
     return next;
   }
   // Remaining events carry no client control state.
@@ -2087,8 +2105,20 @@ function closeWorkflowRun(
   taskId: string,
   endedAt: string | null,
 ): Record<string, WorkflowRun> {
-  const key = Object.keys(runs).find((k) => runs[k]!.taskId === taskId && !runs[k]!.finished);
+  const key = Object.keys(runs).find((k) => runs[k]!.taskId === taskId && !runs[k]!.finished && !runs[k]!.claimed);
   return key ? { ...runs, [key]: { ...runs[key]!, finished: true, endedAt } } : runs;
+}
+
+function updateClaimedRun(
+  runs: Record<string, WorkflowRun>,
+  runId: string,
+  patch: Partial<WorkflowRun>,
+): Record<string, WorkflowRun> {
+  let next = runs;
+  for (const [key, run] of Object.entries(runs)) {
+    if (run.claimed && run.taskId === runId) next = { ...next, [key]: { ...run, ...patch } };
+  }
+  return next;
 }
 
 function endRestart(next: AcpState): void {
@@ -2234,7 +2264,7 @@ export function applyReducedState(
       reduced.background_tasks ?? [],
       seq !== undefined && seq < state.lastSeq,
     ),
-    workflowRuns: restoreWorkflowRuns(state.workflowRuns, reduced.workflow_runs ?? []),
+    workflowRuns: restoreWorkflowRuns(state.workflowRuns, reduced.workflow_runs ?? [], snapshotIsNewer),
     lifecycleRuns: (reduced.lifecycle_runs ?? []).map((r) => ({ runId: r.run_id, progress: r.progress ?? null })),
     subagents,
     backgroundAgents: holds("background_agents")
@@ -2273,25 +2303,33 @@ function restoreBackgroundTasks(
   });
 }
 
-/** The replay window can miss a run's launch or finish. Adopts runs it
- *  lacks and finishes it missed, never reopening a run it closed. */
+/** The replay window can miss a run's launch or finish. Only a current snapshot
+ *  reopens, restates or renames a claimed run. */
 function restoreWorkflowRuns(
   runs: Record<string, WorkflowRun>,
   records: NonNullable<ReducedState["workflow_runs"]>,
+  snapshotIsNewer: boolean,
 ): Record<string, WorkflowRun> {
   let next = runs;
   for (const record of records) {
     const local = runs[record.tool_call_id];
-    if (local && (local.finished || !record.finished)) continue;
+    if (local) {
+      const closes = !!record.finished && !local.finished;
+      const current = snapshotIsNewer && local.claimed;
+      const restates = current && local.finished && (!record.finished || record.status !== local.status);
+      const renames = current && local.name === local.taskId && record.name !== local.name;
+      if (!closes && !restates && !renames) continue;
+    }
     next = next === runs ? { ...runs } : next;
     next[record.tool_call_id] = {
-      ...local,
       taskId: record.task_id,
       name: record.name,
       summary: local?.summary ?? record.summary ?? null,
+      ...(record.claimed && { claimed: true }),
       ...(record.finished && {
         finished: true,
         endedAt: record.ended_at ?? null,
+        status: record.status ?? undefined,
       }),
     };
   }
