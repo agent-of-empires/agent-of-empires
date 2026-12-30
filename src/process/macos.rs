@@ -17,6 +17,7 @@ pub(super) fn prepare_to_fork() {
     unsafe extern "C" {
         safe fn notify_is_valid_token(token: libc::c_int) -> bool;
     }
+    // Sets up first and only then looks at the token: seen on macOS 27 and in Libnotify-348.100.7.
     notify_is_valid_token(-1);
 }
 
