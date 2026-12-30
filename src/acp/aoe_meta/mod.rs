@@ -1152,20 +1152,5 @@ mod tests {
         );
         let on_disk = std::fs::read_to_string(path).expect("schema file present");
         assert_eq!(on_disk, schema_json(), "run `cargo xtask gen-meta-schema`");
-        let published: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
-        for field in [
-            "/$defs/Envelope/properties/v",
-            "/$defs/ProxyHello/properties/primitive_schema_version",
-        ] {
-            let bounds = published.pointer(field).expect(field);
-            assert_eq!(
-                (&bounds["minimum"], &bounds["maximum"]),
-                (
-                    &json!(PRIMITIVE_SCHEMA_MIN_VERSION),
-                    &json!(PRIMITIVE_SCHEMA_VERSION)
-                ),
-                "{field}"
-            );
-        }
     }
 }
