@@ -115,8 +115,9 @@ pub fn commit_trash_relocation(
     }
     row.project_path = relocation.new_project_path.clone();
     row.pre_trash_project_path = relocation.pre_trash_project_path.clone();
-    // A worktree moves to the trash folder only once no container was found for it.
-    if row.pre_trash_project_path.is_some() {
+    // A move made after its endpoint said there is no container leaves no pin. One recovered
+    // from disk was asked nothing, so it keeps the pin for Restore and Purge.
+    if row.pre_trash_project_path.is_some() && !relocation.holds_sandbox_pin {
         row.forget_sandbox_pin();
     }
     row.release_lifecycle_reservation_if_owned(LifecycleOperation::Trash, generation);
@@ -139,6 +140,7 @@ mod tests {
         crate::session::trash::TrashRelocation {
             new_project_path: "/tmp/.aoe-trash/session".to_string(),
             pre_trash_project_path: Some("/tmp/worktree".to_string()),
+            holds_sandbox_pin: false,
         }
     }
 
