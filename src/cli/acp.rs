@@ -2006,6 +2006,7 @@ mod tests {
         let other = as_daemon(&paths[1], None);
         let exported = as_daemon(&paths[0], Some("GEMINI_API_KEY"));
         let data_home = as_daemon(&paths[0], Some("XDG_DATA_HOME"));
+        let home = as_daemon(&paths[0], Some("HOME"));
         let silent = AcpLaunches::default();
         let relative = std::env::join_paths([dir.path(), "node_modules/.bin".as_ref()]).unwrap();
         let relative = &as_daemon(&relative, None).path_tools[&row.id];
@@ -2020,6 +2021,7 @@ mod tests {
             ("same wrapper, another helper", Some(&other), false),
             ("daemon's variable", Some(&exported), false),
             ("daemon's data folder", Some(&data_home), false),
+            ("daemon's home", Some(&home), false),
             ("no answer", Some(&silent), false),
         ] {
             let VersionCheck {
