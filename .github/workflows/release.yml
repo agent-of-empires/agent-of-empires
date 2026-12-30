@@ -145,7 +145,15 @@ jobs:
             found
           ' CHANGELOG.md > release-notes.md
           if ! grep -q '[^[:space:]]' release-notes.md; then
-            echo "No user-facing changes." > release-notes.md
+            case "$VERSION" in
+              nightly-*|*-nightly.*)
+                echo "No user-facing changes." > release-notes.md
+                ;;
+              *)
+                echo "::error::CHANGELOG.md has no notes for ## [${VERSION#v}]. Add this version's release notes before publishing."
+                exit 1
+                ;;
+            esac
           fi
           cat release-notes.md
 
@@ -305,13 +313,20 @@ jobs:
           ref: ${{ env.RELEASE_REF }}
           persist-credentials: false
 
+      - uses: ./.github/actions/rust-toolchain
+        if: env.CLAWHUB_TOKEN != ''
+
+      - name: Check skill before publishing
+        if: env.CLAWHUB_TOKEN != ''
+        run: cargo xtask check-skill
+
       - uses: oven-sh/setup-bun@v2.2.0
         if: env.CLAWHUB_TOKEN != ''
 
       - name: Install clawhub CLI
         if: env.CLAWHUB_TOKEN != ''
         run: |
-          bun install -g clawhub
+          bun install -g clawhub@0.28.3
 
       - name: Publish skill
         if: env.CLAWHUB_TOKEN != ''

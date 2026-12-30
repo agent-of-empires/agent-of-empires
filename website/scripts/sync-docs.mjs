@@ -11,6 +11,7 @@
 import { readFileSync, writeFileSync, mkdirSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
+import { rewriteLinks } from "./sync-docs-links.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..", "..");
@@ -328,67 +329,6 @@ const URL_MAP = Object.fromEntries(PAGES.map((p) => [p.source, pageUrl(p.dest)])
 // Website URL → raw markdown copy, so llms.txt readers stay on markdown.
 const MD_URL_MAP = Object.fromEntries(PAGES.map((p) => [pageUrl(p.dest), `/${p.dest}`]));
 
-const GITHUB_BASE =
-  "https://github.com/agent-of-empires/agent-of-empires/blob/main/";
-
-function rewriteLinks(content, sourceDir) {
-  // Rewrite markdown links to .md files: [text](target.md) or [text](target.md#anchor)
-  content = content.replace(
-    /\]\(([^)]+\.md(?:#[^)]*)?)\)/g,
-    (_match, link) => {
-      if (link.startsWith("http://") || link.startsWith("https://")) {
-        return `](${link})`;
-      }
-      const hashIdx = link.indexOf("#");
-      const targetFile = hashIdx >= 0 ? link.slice(0, hashIdx) : link;
-      const anchor = hashIdx >= 0 ? link.slice(hashIdx) : "";
-      const resolved = join(sourceDir, targetFile)
-        .replace(/\\/g, "/")
-        .replace(/^\.\//, "");
-      const websiteUrl = URL_MAP[resolved];
-      if (websiteUrl) {
-        return `](${websiteUrl}${anchor})`;
-      }
-      return `](${GITHUB_BASE}${resolved}${anchor})`;
-    }
-  );
-
-  // Rewrite HTML href links to .md or .html files (e.g., <a href="installation.html">)
-  content = content.replace(
-    /href="([^"]+\.(?:md|html)(?:#[^"]*)?)"/g,
-    (_match, link) => {
-      if (link.startsWith("http://") || link.startsWith("https://")) {
-        return `href="${link}"`;
-      }
-      const hashIdx = link.indexOf("#");
-      const targetFile = hashIdx >= 0 ? link.slice(0, hashIdx) : link;
-      const anchor = hashIdx >= 0 ? link.slice(hashIdx) : "";
-      // Normalize .html to .md for lookup
-      const targetMd = targetFile.replace(/\.html$/, ".md");
-      const resolved = join(sourceDir, targetMd)
-        .replace(/\\/g, "/")
-        .replace(/^\.\//, "");
-      const websiteUrl = URL_MAP[resolved];
-      if (websiteUrl) {
-        return `href="${websiteUrl}${anchor}"`;
-      }
-      return _match;
-    }
-  );
-
-  // Rewrite relative image/asset paths to absolute (/assets/...).
-  // The build copies docs/assets/* to website/public/assets/. Both
-  // `assets/foo.png` (used by root-level docs like docs/index.md) and
-  // `../assets/foo.png` (used by guides at docs/guides/foo.md) map to
-  // the same place, so normalize both to `/assets/`. This catches
-  // markdown links, markdown images (![alt](..) contains ](..)), and
-  // HTML-less references alike. `(?:\.\.\/)*` handles any depth of
-  // parent-directory hops so deeper-nested docs future-proof through.
-  content = content.replace(/\]\((?:\.\.\/)*assets\//g, "](/assets/");
-
-  return content;
-}
-
 function computeLayoutPath(dest) {
   // Layout is at website/src/layouts/Docs.astro.
   // A page at website/src/pages/guides/foo.md needs ../../layouts/Docs.astro
@@ -415,9 +355,7 @@ for (const page of PAGES) {
   // Strip the leading # Title line (first non-empty line starting with #)
   content = content.replace(/^# .+\n\n?/, "");
 
-  // Rewrite links
-  const sourceDir = dirname(page.source);
-  content = rewriteLinks(content, sourceDir);
+  content = rewriteLinks(content, page.source, ROOT, URL_MAP);
 
   // Prepend Astro frontmatter
   const layout = computeLayoutPath(page.dest);
