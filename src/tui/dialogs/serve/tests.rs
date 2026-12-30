@@ -1790,7 +1790,7 @@ fn c_or_a_click_copies_the_link_only_while_its_row_shows() {
     let submitter = jobs.with_handler(move |job, _, _| match job {
         Job::Copy(label, value) => {
             let _ = to_clipboard.send(value);
-            JobResult::Copied(label)
+            JobResult::CopyFeedback(format!("{label}: Copied"))
         }
         _ => JobResult::Failed("only a copy was expected".to_owned()),
     });
@@ -1813,7 +1813,10 @@ fn c_or_a_click_copies_the_link_only_while_its_row_shows() {
                 None => assert!(view.handle_click(col + 8, row).is_none()),
             }
             wait_for_at(&mut view, Instant::now(), |view| view.copied.is_some());
-            assert_eq!(view.copied.take().map(|(label, _)| label), Some("Link"));
+            assert_eq!(
+                view.copied.take().map(|(message, _)| message),
+                Some("Link: Copied".to_owned())
+            );
             assert_eq!(clipboard.try_recv().as_deref(), Ok(link), "{pressed:?}");
         }
     }
