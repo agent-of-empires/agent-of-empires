@@ -22,7 +22,8 @@ use crate::session::{Instance, PluginCreateIdempotency, ScheduledPrompt};
 
 mod scheduled_prompts;
 pub(crate) use scheduled_prompts::{
-    has_due_prompt, ScheduledPromptAction, ScheduledPromptError, DEFERRED_RATE_LIMIT_REPLAY,
+    due_prompts, has_due_prompt, ScheduledPromptAction, ScheduledPromptError,
+    DEFERRED_RATE_LIMIT_REPLAY,
 };
 
 /// A create currently being built for a `(plugin_id, idempotency_key)` scope.

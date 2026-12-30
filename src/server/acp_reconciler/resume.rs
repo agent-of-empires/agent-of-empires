@@ -8,6 +8,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::{is_resumable, query_flushed, AppState, ResumeOutcome};
+use crate::acp::acp_client::AcpError;
 use crate::acp::supervisor::{
     command_override_for_spawn, BroadcastSink, ResumeKind, ResumeReservation,
     ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError,
@@ -168,7 +169,11 @@ fn refused_admission(id: &str, what: &str, error: SupervisorError) -> ResumeOutc
     }
 }
 
-pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> ResumeOutcome {
+pub(super) async fn resume_one(
+    state: Arc<AppState>,
+    target: ResumeTarget,
+    initialize_retry_owed: bool,
+) -> ResumeOutcome {
     let id = target.id.clone();
     let in_flight_turn = target.in_flight_turn;
 
@@ -367,6 +372,12 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
     .await
     {
         Ok(req) => req,
+        Err(PrepFailure::Reported) if initialize_retry_owed => {
+            return ResumeOutcome::InitializeRetry {
+                lifecycle_generation: target.lifecycle_generation,
+                owed: false,
+            };
+        }
         Err(PrepFailure::Reported | PrepFailure::Cancelled) => return ResumeOutcome::SpawnFinished,
         Err(PrepFailure::Raced) => return ResumeOutcome::Retry,
     };
@@ -380,9 +391,23 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
             }
         }
         Err(SupervisorError::TeardownPending(_)) => return ResumeOutcome::Retry,
+        Err(SupervisorError::Acp(AcpError::InitializeTimedOut(_))) if !initialize_retry_owed => {
+            return ResumeOutcome::InitializeRetry {
+                lifecycle_generation: target.lifecycle_generation,
+                owed: true,
+            };
+        }
         // The supervisor already parked the session; a startup error would bury it.
-        Err(SupervisorError::Acp(crate::acp::acp_client::AcpError::RateLimited(_))) | Ok(()) => {}
-        Err(e) => report_spawn_failure(&state.session_service, &target, &agent, &e).await,
+        Err(SupervisorError::Acp(AcpError::RateLimited(_))) | Ok(()) => {}
+        Err(e) => {
+            report_spawn_failure(&state.session_service, &target, &agent, &e).await;
+            if initialize_retry_owed {
+                return ResumeOutcome::InitializeRetry {
+                    lifecycle_generation: target.lifecycle_generation,
+                    owed: false,
+                };
+            }
+        }
     }
     ResumeOutcome::SpawnFinished
 }
@@ -1182,7 +1207,7 @@ mod tests {
         ));
         state.instances.write().await[0].archive();
 
-        let outcome = resume_one(Arc::clone(&state), target).await;
+        let outcome = resume_one(Arc::clone(&state), target, false).await;
         assert!(matches!(outcome, ResumeOutcome::Retry));
         assert_eq!(
             state.acp_supervisor.worker_state(id).await,

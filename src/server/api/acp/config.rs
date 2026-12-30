@@ -296,7 +296,7 @@ mod tests {
     #[derive(Default)]
     struct ReconcilerTick {
         attempted: std::collections::HashSet<String>,
-        respawn_history: std::collections::HashMap<String, Vec<std::time::Instant>>,
+        respawn_history: crate::server::acp_reconciler::RespawnHistory,
         parked: std::collections::HashSet<String>,
         capacity_deferred: std::collections::HashSet<String>,
         stop_notified: std::collections::HashSet<String>,

@@ -1388,6 +1388,7 @@ fn is_proxy_failure(err: &AcpError) -> bool {
             matches!(error.detail, StartupErrorDetail::InvalidProxyHello { .. })
         }
         AcpError::Spawn(_)
+        | AcpError::InitializeTimedOut(_)
         | AcpError::AuthRequired(_)
         | AcpError::Transport(_)
         | AcpError::Protocol(_)

@@ -62,12 +62,19 @@ pub(crate) enum ScheduledPromptError {
     NotPersisted,
 }
 
-fn next_due(prompts: &[ScheduledPrompt], now: Timestamp) -> Option<&ScheduledPrompt> {
+pub(crate) fn due_prompts(
+    prompts: &[ScheduledPrompt],
+    now: Timestamp,
+) -> impl Iterator<Item = (Timestamp, &ScheduledPrompt)> {
     prompts
         .iter()
         .filter(|prompt| !prompt.delivery_started)
         .filter_map(|prompt| Some((prompt.due_at?, prompt)))
-        .filter(|(due_at, _)| *due_at <= now)
+        .filter(move |(due_at, _)| *due_at <= now)
+}
+
+fn next_due(prompts: &[ScheduledPrompt], now: Timestamp) -> Option<&ScheduledPrompt> {
+    due_prompts(prompts, now)
         .min_by_key(|(due_at, _)| *due_at)
         .map(|(_, prompt)| prompt)
 }
