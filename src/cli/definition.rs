@@ -401,7 +401,7 @@ pub fn command_name(command: &Commands) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
 
     #[test]
     fn explicit_daemon_endpoint_rejects_empty_overrides() {

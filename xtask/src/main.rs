@@ -5,6 +5,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+#[cfg(test)]
+#[path = "../../src/plugin_docs_tests.rs"]
+mod plugin_docs_tests;
+
+#[cfg(test)]
+#[test]
+fn plugin_api_documented_manifests_are_valid_and_current() {
+    plugin_docs_tests::assert_plugin_api_docs(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/plugin-api.md"),
+    );
+}
+
 #[derive(Parser)]
 #[command(name = "xtask")]
 #[command(about = "Development tasks for agent-of-empires")]
