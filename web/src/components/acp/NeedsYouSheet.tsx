@@ -82,6 +82,7 @@ export function NeedsYouSheet(props: Props) {
         ref={dialogRef}
         role="dialog"
         aria-modal={open}
+        data-needs-you
         aria-label={`${current.label}: ${current.title}`}
         tabIndex={-1}
         onKeyDown={onKeyDown}

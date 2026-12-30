@@ -484,6 +484,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::mint_plugin_page_ticket),
         )
         .route(
+            "/api/plugins/{id}/pages/{page_id}/search",
+            get(api::search_plugin_page),
+        )
+        .route(
             "/api/plugins/{id}/pages/{page_id}/terminal",
             post(api::open_plugin_page_terminal).layer(read_only.clone()),
         )

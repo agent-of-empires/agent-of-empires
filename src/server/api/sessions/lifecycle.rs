@@ -4420,7 +4420,7 @@ pub(super) async fn failover_account_swap_with(
     after_restart: impl std::future::Future<Output = ()>,
 ) -> Result<(), FailoverError> {
     let claim = Arc::new(FailoverClaim::default());
-    let response = prepare_agent_session_inner(
+    let response = Box::pin(prepare_agent_session_inner(
         state.clone(),
         id.to_owned(),
         Ok(None),
@@ -4438,7 +4438,7 @@ pub(super) async fn failover_account_swap_with(
         },
         Some(claim.clone()),
         None,
-    )
+    ))
     .await;
     after_restart.await;
     let status = response.status();
@@ -4571,7 +4571,7 @@ pub(crate) async fn recovery_restart(
     id: String,
     expected_generation: u64,
 ) -> axum::response::Response {
-    prepare_agent_session_inner(
+    Box::pin(prepare_agent_session_inner(
         state,
         id,
         Ok(None),
@@ -4585,7 +4585,7 @@ pub(crate) async fn recovery_restart(
         RestartOrigin::StartupRecovery,
         None,
         None,
-    )
+    ))
     .await
 }
 
@@ -5957,6 +5957,14 @@ async fn prepare_agent_session_inner(
                 crate::server::api::api_error_with_code_header(
                     ApiErrorCode::StartFailed,
                     carry_failure_message(&state, &id).await,
+                )
+            } else if let Some(refusal) =
+                error.downcast_ref::<crate::session::conversation_carry::ForkCopyRefusal>()
+            {
+                tracing::warn!(target: "http.api.sessions", session = %id, error = %format_args!("{error:#}"), "could not copy the forked conversation");
+                crate::server::api::api_error_with_code_header(
+                    ApiErrorCode::StartFailed,
+                    refusal.to_string(),
                 )
             } else if error.is::<crate::session::NativeStoreUnavailable>()
                 || error.is::<crate::session::LaunchFinalizationPending>()
