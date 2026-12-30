@@ -2239,7 +2239,9 @@ claude = "repo-wrapper"
     #[serial_test::serial]
     fn terminal_rename_strips_the_own_agents_banner_before_the_aliased_ones() {
         use crate::session::{Instance, Storage};
-        use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
+        use crate::tmux::test_helpers::{
+            only_pane_id, wait_for_pane_command, wait_for_pane_text, TmuxTestSession,
+        };
         crate::tmux::test_helpers::require_tmux!();
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::update_config(|config| config.session.smart_rename_agent = "claude".into())
@@ -2261,7 +2263,9 @@ claude = "repo-wrapper"
             let _guard = TmuxTestSession::from_name(session.name());
             let pane = format!("printf '%s\\n' '{banner}' 'fix the login redirect'; exec cat");
             session.create("/tmp", Some(&pane), "default").unwrap();
-            wait_for_pane_command(&only_pane_id(session.name()), "cat");
+            let pane_id = only_pane_id(session.name());
+            wait_for_pane_command(&pane_id, "cat");
+            wait_for_pane_text(&pane_id, "fix the login redirect");
             crate::tmux::refresh_session_cache();
             let storage = Storage::new_unwatched("default").unwrap();
             storage
