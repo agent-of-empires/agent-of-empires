@@ -1444,11 +1444,9 @@ fn lock_screen_question(
         // A URL elicitation has nothing to answer from the lock screen.
         return None;
     };
-    // AskUserQuestion pairs every selectable question with a free-text `_custom` box, so the
-    // form has two fields for the common case. Count only the selectable ones.
-    let mut selectable = questions
-        .iter()
-        .filter(|field| !is_custom_companion(field, questions));
+    // AskUserQuestion pairs every selectable question with an "Other" box, so the form has
+    // two fields for the common case. Count only the selectable ones.
+    let mut selectable = questions.iter().filter(|field| field.other_for.is_none());
     let question = selectable.next()?;
     if selectable.next().is_some() {
         return None;
@@ -1535,27 +1533,6 @@ fn question_actions(
         });
     }
     actions
-}
-
-/// The optional `question_N_custom` free-text box the form parser pairs with `question_N`.
-/// A required or non-empty defaulted one is another answer the dashboard would submit.
-fn is_custom_companion(
-    field: &crate::acp::elicitations::ElicitationQuestion,
-    all: &[crate::acp::elicitations::ElicitationQuestion],
-) -> bool {
-    use crate::acp::elicitations::ElicitationFieldKind;
-    field.kind == ElicitationFieldKind::FreeText
-        && !field.required
-        && field.default.as_ref().is_none_or(|value| {
-            matches!(
-                value,
-                crate::acp::elicitations::AnswerValue::Text(text) if text.trim().is_empty()
-            )
-        })
-        && field
-            .field_key
-            .strip_suffix("_custom")
-            .is_some_and(|base| all.iter().any(|other| other.field_key == base))
 }
 
 /// A button submits the full answer, so its label must fit without hiding any of it.
@@ -3842,6 +3819,7 @@ mod tests {
             minimum: None,
             maximum: None,
             default: None,
+            other_for: None,
         }
     }
 
@@ -3909,13 +3887,14 @@ mod tests {
     }
 
     #[test]
-    fn question_buttons_ignore_only_an_empty_paired_custom_box() {
+    fn question_buttons_ignore_only_a_paired_other_box() {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         // AskUserQuestion pairs every selectable question with an optional free-text box.
         let mut companion = question("question_0_custom", ElicitationFieldKind::FreeText, &[]);
         companion.required = false;
+        companion.other_for = Some("question_0".into());
         let mut form = elicitation(vec![
             question(
                 "question_0",
@@ -3944,12 +3923,9 @@ mod tests {
             })
         );
 
-        // The dashboard submits a non-empty default with the selected answer, so this form
-        // cannot be answered by signing only the select field.
+        // Unpaired, the box is a question of its own that the button would leave out.
         if let ElicitationKind::Form { questions } = &mut form.kind {
-            questions[1].default = Some(crate::acp::elicitations::AnswerValue::Text(
-                "Use this account too".into(),
-            ));
+            questions[1].other_for = None;
         }
         assert!(
             question_actions(&state, "s1", &form, &subscription("https://p/a"), true).is_empty()
@@ -4121,27 +4097,6 @@ mod tests {
         );
         // One option without a value means no buttons: showing only the other hides a choice.
         assert!(actions.is_empty());
-    }
-
-    #[test]
-    fn a_required_custom_box_is_a_question_of_its_own() {
-        let dir = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir();
-        let state = action_test_state(dir.path(), |_| {});
-        let mut companion = question("question_0_custom", ElicitationFieldKind::FreeText, &[]);
-        companion.required = true;
-        let form = elicitation(vec![
-            question(
-                "question_0",
-                ElicitationFieldKind::SingleSelect,
-                &["Staging", "Prod"],
-            ),
-            companion,
-        ]);
-        // Answering only the select would leave the required box empty, so no button may.
-        assert!(
-            question_actions(&state, "s1", &form, &subscription("https://p/a"), true).is_empty()
-        );
     }
 
     #[tokio::test]

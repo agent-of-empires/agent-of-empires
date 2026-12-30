@@ -299,6 +299,9 @@ pub struct AgentProfile {
     /// Shortest silent-orphan grace, for an agent that can work for minutes without reporting
     /// anything. Zero leaves the configured grace alone. Never sent to clients.
     pub silent_orphan_grace_floor: Duration,
+    /// Tool updates carry `rawOutput.details.async`, the state of a background job the agent
+    /// holds `session/prompt` open for. Never sent to clients.
+    pub reports_background_jobs: bool,
     /// Core has reviewed the agent's mode taxonomy. Read only through
     /// [`SessionProfile::reviewed`], which also requires a trusted provenance.
     taxonomy_reviewed: bool,
@@ -479,6 +482,7 @@ impl AgentProfile {
             fullscreen_probe: None,
             startup_banner: None,
             silent_orphan_grace_floor: Duration::ZERO,
+            reports_background_jobs: false,
             taxonomy_reviewed: false,
         }
     }
@@ -840,6 +844,9 @@ pub static OMP: CoreProfile = LazyLock::new(|| {
         // `omp acp` replaces a header or `env` value that is exactly an environment variable
         // name with that variable's value; `Bearer ${NAME}` stays literal.
         p.mcp_env_refs = Some(crate::acp::mcp_rewrite::McpEnvRefs::WholeValue);
+        // A model call can send nothing for a while; the longest timed took 201s (#8459).
+        p.silent_orphan_grace_floor = Duration::from_secs(300);
+        p.reports_background_jobs = true;
     })
 });
 

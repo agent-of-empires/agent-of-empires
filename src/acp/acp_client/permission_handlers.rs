@@ -6,13 +6,12 @@ use crate::acp::aoe_meta::{Handled, Primitive};
 use crate::acp::approvals::{
     is_choice_list, ApprovalDecision, ApprovalOption, ApprovalOptionKind, Nonce,
 };
-use crate::acp::elicitations::{parse_elicitation, ElicitationOutcome};
+use crate::acp::elicitations::{parse_elicitation, ElicitationOutcome, ElicitationRequest};
 use crate::acp::permissions::build_approval_for_input;
 use crate::acp::state::{Event, ToolCall};
 use agent_client_protocol::v1::schema::{
-    CreateElicitationRequest, CreateElicitationResponse, ElicitationAction, PermissionOptionKind,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome,
+    CreateElicitationResponse, ElicitationAction, PermissionOptionKind, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
 };
 
 use tokio::sync::{mpsc, oneshot, RwLockReadGuard};
@@ -397,7 +396,7 @@ pub(super) async fn handle_permission_request(
 /// `elicitation.url`. Mirrors `handle_permission_request`. A cancel and an
 /// unparseable form schema or unsafe URL both fall back to a graceful response so the agent's turn never hangs.
 pub(super) async fn handle_elicitation_request(
-    request: CreateElicitationRequest,
+    request: ElicitationRequest,
     event_tx: mpsc::Sender<Event>,
     pending: PendingResponders,
     admission: Option<RwLockReadGuard<'_, ()>>,
@@ -733,7 +732,9 @@ mod tests {
 
     #[tokio::test]
     async fn unsafe_url_elicitation_cancels_with_a_notice_and_no_url() {
-        use agent_client_protocol::v1::schema::{ElicitationSessionScope, ElicitationUrlMode};
+        use agent_client_protocol::v1::schema::{
+            CreateElicitationRequest, ElicitationSessionScope, ElicitationUrlMode,
+        };
         use std::collections::HashMap;
         use std::sync::Arc;
         use tokio::sync::Mutex;
@@ -743,6 +744,10 @@ mod tests {
             ElicitationUrlMode::new(ElicitationSessionScope::new("s-url"), "el-1", secret),
             "sign in",
         );
+        let request = ElicitationRequest {
+            request,
+            field_order: Vec::new(),
+        };
         let (event_tx, mut event_rx) = mpsc::channel(4);
         let pending: PendingResponders = Arc::new(Mutex::new(HashMap::new()));
         let response = handle_elicitation_request(request, event_tx, pending, None)

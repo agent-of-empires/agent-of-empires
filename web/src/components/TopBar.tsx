@@ -405,7 +405,7 @@ export function TopBar({
         <SandboxPullChip />
         {isDevBuild && (
           <span
-            className={`font-mono text-[11px] md:text-meta px-1.5 py-0.5 rounded-full bg-status-warning/15 text-status-warning ring-1 ring-status-warning/30 ${
+            className={`font-mono text-[11px] md:text-meta px-1.5 py-0.5 rounded-full bg-status-warning/15 text-status-warning-text ring-1 ring-status-warning/30 ${
               phoneFloat ? "max-md:hidden" : ""
             }`}
             title="Debug build (cfg!(debug_assertions)); distinguishes the dev instance from a concurrent release build. See issue #1055."

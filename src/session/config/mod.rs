@@ -667,9 +667,11 @@ pub struct AcpConfig {
     /// It covers an adapter that finishes streaming but never sends
     /// `PromptResponse` (agentclientprotocol/claude-agent-acp#688). Default
     /// 120s; `0` disables it, and other values clamp up to 120 so a typo
-    /// cannot. Claude gets at least 480s and Codex 300s, since both can work
+    /// cannot. Claude gets at least 480s, Codex and omp 300s, since they can work
     /// for minutes without reporting anything. A turn that launched an async
-    /// agent gets at least 30 minutes. See #1240, #1360, #7378.
+    /// agent gets at least 30 minutes. So does a running omp background job,
+    /// until it ends or has not reported for 30 minutes. See #1240, #1360,
+    /// #7378, #8459.
     #[serde(default = "default_silent_orphan_grace_secs")]
     #[setting(
         label = "Cancel a stuck reply after",
@@ -678,7 +680,7 @@ pub struct AcpConfig {
         zero = "off",
         min = 0,
         advanced,
-        summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on. Claude gets at least 480 seconds and Codex 300."
+        summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on. Claude gets at least 480 seconds, Codex and omp 300."
     )]
     pub silent_orphan_grace_secs: u32,
     /// Auto-stop idle acp workers: seconds of inactivity (no acp events, no

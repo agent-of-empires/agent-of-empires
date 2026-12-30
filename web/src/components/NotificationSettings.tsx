@@ -180,7 +180,7 @@ function HealthRow({ health }: { health: PushHealth }) {
     "permission-denied": deniedGuidance(),
   }[health as string];
   if (!message) return null;
-  return <p className="mt-2 text-sm text-status-warning">{message}</p>;
+  return <p className="mt-2 text-sm text-status-warning-text">{message}</p>;
 }
 
 function InstallHelp({ hint }: { hint: "ios" | "other" }) {

@@ -188,14 +188,18 @@ pub(crate) fn sandbox_launch_record(
     }
 }
 
+/// An executable `sh` script at `path`.
+#[cfg(unix)]
+pub fn write_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// Writes an executable stub named `name` into `dir`, for a structured create to find
 /// on hosts without the real ACP adapter (CI runners). It speaks no ACP.
 pub fn write_stub_adapter(dir: &Path, name: &str) {
-    use std::os::unix::fs::PermissionsExt as _;
-    let stub = dir.join(name);
-    std::fs::write(&stub, "#!/bin/sh\n").expect("write stub adapter");
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
-        .expect("make stub adapter executable");
+    write_script(&dir.join(name), "");
 }
 
 /// Puts a stub `claude` CLI on the configured `environment` PATH, ahead of the

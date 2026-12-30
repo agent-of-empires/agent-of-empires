@@ -165,9 +165,24 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
             : `flags ${launch.resume.existing} / ${launch.resume.new_session}`;
       details.push(`resume: ${resume}`);
     }
-    if (launch.capture) {
+    if (launch.startup_turns) {
+      const turns = launch.startup_turns;
+      const tables: string[] = [];
+      for (const [label, list] of [
+        ["value options", turns.value_options],
+        ["optional value options", turns.optional_value_options],
+        ["switches", turns.switches],
+      ] as const) {
+        if (list?.length) tables.push(`${label}: ${list.map(displayAgentText).join(", ")}`);
+      }
       details.push(
-        `capture: ${launch.capture.backend} (host ${launch.capture.host}, sandbox ${launch.capture.sandbox})`,
+        tables.length > 0 ? `startup turns: ${tables.join("; ")}` : "startup turns: positional words are turns",
+      );
+    }
+    if (launch.capture) {
+      const deprecated = launch.capture.backend === "omp" ? " (deprecated)" : "";
+      details.push(
+        `capture: ${launch.capture.backend}${deprecated} (host ${launch.capture.host}, sandbox ${launch.capture.sandbox})`,
       );
     }
     if (launch.host_only) details.push("host only");
