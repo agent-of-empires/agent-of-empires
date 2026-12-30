@@ -206,7 +206,7 @@ struct StructuredForkSource {
     workspace: Option<crate::session::WorkspaceInfo>,
 }
 
-fn named_fork_id(id: &Option<String>) -> Option<String> {
+fn non_blank(id: &Option<String>) -> Option<String> {
     id.as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -216,10 +216,7 @@ fn named_fork_id(id: &Option<String>) -> Option<String> {
 fn refuse_own_sandbox_settings(body: &CreateSessionBody) -> Result<(), axum::response::Response> {
     let own: Vec<&str> = [
         ("`sandbox: false`", body.sandbox == Some(false)),
-        (
-            "a sandbox image",
-            named_fork_id(&body.sandbox_image).is_some(),
-        ),
+        ("a sandbox image", non_blank(&body.sandbox_image).is_some()),
         ("extra env", !body.extra_env.is_empty()),
         ("hook env", !body.hook_env.is_empty()),
     ]
@@ -267,34 +264,37 @@ async fn sandboxed_terminal_fork_source(
     if body.sandbox != Some(true) {
         return Ok(None);
     }
-    let source = if let Some(id) = named_fork_id(&body.fork_session_id) {
+    let source_id = non_blank(&body.fork_session_id);
+    let parent_id = non_blank(&body.fork_from);
+    let rows = if let Some(id) = &source_id {
         let rows = state.instances.read().await;
-        rows.iter().find(|row| row.id == id).cloned()
-    } else if let Some(parent_id) = named_fork_id(&body.fork_from) {
+        rows.iter().filter(|row| row.id == *id).cloned().collect()
+    } else if parent_id.is_some() {
         let profile = body
             .profile
             .clone()
             .unwrap_or_else(|| state.served_profile().to_string());
-        let parents = stored_fork_parents(state, profile).await?;
-        fork_parent(&parent_id, false, &parents).cloned()
+        stored_fork_parents(state, profile).await?
     } else {
-        None
-    };
-    let Some(source) = source.filter(|row| {
-        row.is_sandboxed() && crate::session::fork::named_conversation_execution(row).is_some()
-    }) else {
         return Ok(None);
     };
-    let sandbox = (&source).into();
     let (tool, path) = (body.tool.clone(), body.path.clone());
     let new_folder = body.scratch || create_body_uses_worktree(body);
     let checked = tokio::task::spawn_blocking(move || {
-        crate::session::conversation_carry::terminal_fork_source_refusal(
-            &source,
+        let source = match &parent_id {
+            Some(parent) if source_id.is_none() => fork_parent(parent, false, &rows),
+            _ => rows.first(),
+        }
+        .filter(|row| {
+            row.is_sandboxed() && crate::session::fork::named_conversation_execution(row).is_some()
+        })?;
+        let refusal = crate::session::conversation_carry::terminal_fork_source_refusal(
+            source,
             &tool,
             std::path::Path::new(&path),
             new_folder,
-        )
+        );
+        Some(refusal.map(|()| super::cli_create::InheritedSandbox::from(source)))
     })
     .await
     .map_err(|error| {
@@ -305,7 +305,17 @@ async fn sandboxed_terminal_fork_source(
             "Internal server error",
         )
     })?;
-    checked.map_err(|reason| api_error(StatusCode::BAD_REQUEST, "fork_unsupported", reason))?;
+    let sandbox = match checked {
+        None => return Ok(None),
+        Some(Err(reason)) => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "fork_unsupported",
+                reason,
+            ))
+        }
+        Some(Ok(sandbox)) => sandbox,
+    };
     if body.cli.is_none() {
         refuse_own_sandbox_settings(body)?;
     }
@@ -326,7 +336,7 @@ async fn sandboxed_fork_source(
         return sandboxed_terminal_fork_source(state, body).await;
     }
     let parent_id = fork_from_id(body).map(str::to_owned);
-    let source_id = named_fork_id(&body.fork_session_id);
+    let source_id = non_blank(&body.fork_session_id);
     let mut rows: Vec<Instance> = state
         .instances
         .read()
@@ -2097,6 +2107,15 @@ pub(crate) async fn create_session_with(
         .claim_creation_profile(body.profile.as_deref().unwrap_or(&default_profile));
     drop(namespace);
 
+    // Before the fork source is looked up: opening an unknown profile's store creates it.
+    if let Some(resp) = body
+        .profile
+        .as_deref()
+        .and_then(crate::server::api::unknown_profile_response)
+    {
+        return resp;
+    }
+
     let sandboxed_source = match sandboxed_fork_source(&state, &body).await {
         Ok(source) => source.and_then(|source| {
             let inherited = source.sandbox;
@@ -2213,14 +2232,6 @@ pub(crate) async fn create_session_with(
             return api_error(StatusCode::BAD_REQUEST, "validation_failed", msg);
         }
     }
-    if let Some(resp) = body
-        .profile
-        .as_deref()
-        .and_then(crate::server::api::unknown_profile_response)
-    {
-        return resp;
-    }
-
     if let Some(origin) = body.suggestion.clone() {
         let host = state.plugin_host.clone();
         let published = tokio::task::spawn_blocking(move || {
@@ -3180,6 +3191,10 @@ pub(super) fn public_create_session_error(e: &anyhow::Error) -> (&'static str, S
         return ("fork_unsupported", refused.to_string());
     }
     if let Some(refused) = e.downcast_ref::<crate::session::fork::ForkHostSourceIntoSandbox>() {
+        return ("fork_unsupported", refused.to_string());
+    }
+    if let Some(refused) = e.downcast_ref::<crate::session::fork::ForkUnrecordedSourceIntoSandbox>()
+    {
         return ("fork_unsupported", refused.to_string());
     }
     if let Some(refused) = e.downcast_ref::<crate::session::conversation_carry::ForkCopyRefusal>() {

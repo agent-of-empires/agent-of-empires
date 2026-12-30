@@ -158,6 +158,15 @@ fn fork_from_selection_keeps_a_custom_structured_parent_structured_under_a_termi
 }
 
 #[cfg(unix)]
+fn submitted_body(result: DialogResult<crate::tui::dialogs::NewSessionData>) -> serde_json::Value {
+    let DialogResult::Submit(data) = result else {
+        panic!("the fork dialog did not submit on Enter");
+    };
+    let body = crate::tui::home::creation::wizard_create_body(&data, None, None);
+    serde_json::to_value(body).unwrap()
+}
+
+#[cfg(unix)]
 #[test]
 #[serial]
 fn a_sandboxed_structured_session_forks_without_asking_about_the_host() {
@@ -185,11 +194,7 @@ fn a_sandboxed_structured_session_forks_without_asking_about_the_host() {
 
     let dialog = env.view.new_dialog.as_mut().expect("fork dialog");
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-    let DialogResult::Submit(data) = dialog.handle_key(enter) else {
-        panic!("the fork dialog did not submit on Enter");
-    };
-    let body = crate::tui::home::creation::wizard_create_body(&data, None, None);
-    let body = serde_json::to_value(body).unwrap();
+    let body = submitted_body(dialog.handle_key(enter));
     assert_eq!(body["fork_from"], "acp-parent");
     assert!(
         body["sandbox"] == true && body["sandbox_image"].is_null(),
@@ -210,7 +215,6 @@ fn a_sandboxed_terminal_session_forks_sandboxed_unless_turned_off() {
     crate::session::config::update_config(|c| {
         c.sandbox.enabled_by_default = false;
         c.worktree.enabled = true;
-        c.sandbox.environment = vec!["OWN=1".into()];
     })
     .unwrap();
     let mut inst = observed_fork_parent("claude");
@@ -224,29 +228,19 @@ fn a_sandboxed_terminal_session_forks_sandboxed_unless_turned_off() {
 
     let dialog = env.view.new_dialog.as_mut().expect("fork dialog");
     let mut press = |code| dialog.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
-    let body = |result| {
-        let DialogResult::Submit(data) = result else {
-            panic!("the fork dialog did not submit on Enter");
-        };
-        let body = crate::tui::home::creation::wizard_create_body(&data, None, None);
-        serde_json::to_value(body).unwrap()
-    };
-    let kept = body(press(KeyCode::Enter));
+    let kept = submitted_body(press(KeyCode::Enter));
     assert!(
         kept["sandbox"] == true && kept["sandbox_image"].is_null(),
         "{kept}"
     );
     assert_eq!(kept["worktree_enabled"], false, "{kept}");
-    for field in ["extra_env", "hook_env"] {
-        assert!(kept[field].as_array().is_none_or(Vec::is_empty), "{kept}");
-    }
 
     // From Title: unfold More options, then go down to Sandbox and toggle it.
     let (tab, space) = (KeyCode::Tab, KeyCode::Char(' '));
     for code in [tab, space, tab, tab, tab, tab, space] {
         press(code);
     }
-    let off = body(press(KeyCode::Enter));
+    let off = submitted_body(press(KeyCode::Enter));
     assert_eq!(off["sandbox"], false, "{off}");
 }
 

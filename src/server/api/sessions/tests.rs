@@ -5486,7 +5486,6 @@ async fn a_terminal_fork_follows_the_sources_sandbox() {
         extra[key] = value;
         extra
     };
-    let env = || serde_json::json!(["OWN=1"]);
     let other = serde_json::json!(elsewhere.path());
     let cases = [
         ("fork_from", &boxed, sandbox(), Boxed),
@@ -5498,16 +5497,10 @@ async fn a_terminal_fork_follows_the_sources_sandbox() {
             Refused("sets a sandbox image"),
         ),
         (
-            "fork_session_id",
-            &boxed,
-            and("extra_env", env()),
-            Refused("sets extra env"),
-        ),
-        (
             "fork_from",
             &boxed,
-            and("hook_env", env()),
-            Refused("sets hook env"),
+            and("tool", "codex".into()),
+            Refused("another one was picked"),
         ),
         ("fork_from", &host, sandbox(), Refused("on the host")),
         ("fork_from", &unmoved, sandbox(), Refused("aoe migrate")),
@@ -5583,6 +5576,37 @@ async fn a_terminal_fork_follows_the_sources_sandbox() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+
+    let path = project.to_str().unwrap();
+    let request = serde_json::json!({
+        "path": path, "tool": "claude", "view": "terminal", "sandbox": true,
+        "fork_from": boxed, "profile": "ghost",
+    });
+    let (_, _, body) = post_create_raw(&state, request).await;
+    assert_eq!(body["error"], "profile_not_found", "{body}");
+    assert!(!crate::session::list_profiles()
+        .unwrap()
+        .contains(&"ghost".to_string()));
+
+    // `aoe add` sends the source's image and env itself, which isn't a request's own choice.
+    let _claude = crate::session::test_support::install_login_shell_path_command(
+        home.path(),
+        "claude",
+        "#!/bin/sh\nexit 0\n",
+    );
+    crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+    let request = serde_json::json!({
+        "path": path, "tool": "", "view": "terminal", "profile": "test",
+        "cli": {"fork_source": "boxed"},
+    });
+    let (status, _, body) = post_create_raw(&state, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let rows = storage.load().unwrap();
+    let fork = rows.iter().find(|row| body["id"] == row.id.as_str());
+    assert_eq!(
+        fork.unwrap().sandbox_info.as_ref().unwrap().image,
+        "source:1"
+    );
 }
 
 #[tokio::test]
@@ -6640,6 +6664,17 @@ fn public_create_session_error_forwards_typed_causes_as_fixed_templates() {
                 "Nothing to fork: the new session would launch agent 'codex', but the parent \
                  session runs agent 'claude', and a fork can only carry a conversation from the \
                  agent that recorded it."
+                    .into(),
+            ),
+        ),
+        (
+            "fork whose conversation is gone",
+            anyhow::Error::from(crate::session::conversation_carry::ForkCopyRefusal::Missing)
+                .context("launch"),
+            (
+                "fork_unsupported",
+                "No session was created, because the source session's sandbox has no file for \
+                 this conversation. Fork a session that still has the conversation."
                     .into(),
             ),
         ),

@@ -2,6 +2,7 @@
 //! carries.
 
 use crate::agents::{native_definition, AgentDef, ForkStrategy};
+use crate::session::capture::store::transcript_layout;
 use crate::session::ConversationProvenance;
 use aoe_plugin_api::agent_integration::AgentStoreDeclaration;
 
@@ -449,13 +450,7 @@ fn forks_into_sandbox(def: &AgentDef<'_>) -> bool {
     def.session_support
         .and_then(|support| support.capture)
         .is_some_and(|capture| capture.backend == crate::agents::SessionCaptureBackend::PrimeAgent)
-        || names_conversation_file(def)
-}
-
-fn names_conversation_file(def: &AgentDef<'_>) -> bool {
-    def.native_store
-        .and_then(AgentStoreDeclaration::transcript_layout)
-        .is_some()
+        || transcript_layout(def.name).is_some()
 }
 
 /// What `source` records for the conversation it would fork, when its agent names that
@@ -470,8 +465,8 @@ pub fn named_conversation_execution(
         .binding()?
         .execution
         .as_ref()?;
-    native_definition(&execution.agent)
-        .is_some_and(names_conversation_file)
+    transcript_layout(&execution.agent)
+        .is_some()
         .then_some(execution)
 }
 
@@ -580,6 +575,16 @@ pub struct ForkIntoSandboxUnsupported {
 )]
 pub struct ForkHostSourceIntoSandbox;
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Nothing to fork: the new session would run in a sandbox, but AoE has no record of where the \
+     source session keeps its {agent} conversation, so it can't copy it. Start the source session, \
+     send it a message, then fork again."
+)]
+pub struct ForkUnrecordedSourceIntoSandbox {
+    pub agent: String,
+}
+
 /// Hold a fork child to the parent's identity when the parent is an
 /// unattributed id, which the launch cannot identity-check. `launched` is the
 /// agent the child's own command and profile actually resolve to, not the
@@ -623,13 +628,16 @@ pub(crate) fn apply_terminal_fork_seed(
             .and_then(native_definition)
             .filter(|def| forks_into_sandbox(def))
         else {
-            let agent = unattributed_parent_agent.or(recorded).unwrap_or("unknown");
-            return Err(ForkIntoSandboxUnsupported {
-                agent: agent.to_owned(),
+            let agent = unattributed_parent_agent
+                .or(recorded)
+                .unwrap_or("unknown")
+                .to_owned();
+            if recorded.is_none() && transcript_layout(&agent).is_some() {
+                return Err(ForkUnrecordedSourceIntoSandbox { agent }.into());
             }
-            .into());
+            return Err(ForkIntoSandboxUnsupported { agent }.into());
         };
-        if source_image.is_none() && names_conversation_file(def) {
+        if source_image.is_none() && transcript_layout(def.name).is_some() {
             return Err(ForkHostSourceIntoSandbox.into());
         }
     }
@@ -650,11 +658,11 @@ pub(crate) fn apply_terminal_fork_seed(
     };
     instance.resume_binding = Some(parent);
     instance.source_profile = profile.to_string();
-    use crate::session::conversation_carry::{carry_fork_parent, carry_sandboxed_fork_parent};
-    match source_image {
-        Some(image) => carry_sandboxed_fork_parent(instance, image),
-        None => carry_fork_parent(instance),
+    // A sandboxed source is copied later: by provisioning for a host child, by its launch otherwise.
+    if source_image.is_some() {
+        return Ok(());
     }
+    crate::session::conversation_carry::carry_fork_parent(instance)
 }
 
 /// Decide whether the terminal session `source` can be forked, and produce its one-shot seed.
@@ -1117,6 +1125,8 @@ mod tests {
                     error.contains("sandbox") && error.contains(agent),
                     "{error}"
                 );
+                let unrecorded = error.contains("no record of where");
+                assert_eq!(unrecorded, agent == "claude", "{error}");
                 assert_eq!(child.resume_binding, None, "{agent}");
             } else {
                 result.expect(agent);
