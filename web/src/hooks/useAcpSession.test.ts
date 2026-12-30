@@ -70,8 +70,9 @@ beforeEach(() => {
 
 afterEach(() => {
   Reflect.deleteProperty(document, "visibilityState");
-  vi.useRealTimers();
+  // Globals first: one stubbed under fake timers restores to a fake, which useRealTimers then replaces.
   vi.unstubAllGlobals();
+  vi.useRealTimers();
   clearAcpCache();
 });
 
@@ -363,7 +364,7 @@ describe("live message batching (#8578)", () => {
       () => vi.advanceTimersByTime(FLUSH_FALLBACK_MS),
       () => vi.stubGlobal("requestAnimationFrame", () => 0),
     ],
-  ])("applies buffered rows %s, and before a later snapshot", async (_when, elapse, hide?: () => void) => {
+  ])("applies buffered chunks %s, and before a later snapshot", async (_when, elapse, hide?: () => void) => {
     vi.useFakeTimers();
     hide?.();
     const hook = await openSession("sess-batch");
@@ -375,21 +376,36 @@ describe("live message batching (#8578)", () => {
     expect(ids(hook)).toEqual(["a", "b"]);
 
     lastSocket().deliver(delta("c", 3));
-    lastSocket().deliver({ kind: "transcript_snapshot", seq: 4, rows: [row("c"), row("d")] });
+    lastSocket().deliver({ kind: "transcript_snapshot", seq: 4, rows: [row("d")] });
     expect(ids(hook)).toEqual(["a", "b", "c", "d"]);
   });
 
-  it("never applies a buffered row to the Session switched to", async () => {
+  // A turn end folded together with the next prompt would never render, and the queue re-list waits for it.
+  it("applies anything but a chunk at once, after the chunks waiting before it", async () => {
     vi.useFakeTimers();
-    const hook = renderHook((id: string) => useAcpSession(id), {
+    const hook = await openSession("sess-batch-turn");
+    const frame = (seq: number, event: object | string) => ({ session_id: "sess-batch-turn", seq, event });
+
+    lastSocket().deliver(frame(1, { UserPromptSent: { text: "go" } }));
+    expect(hook.result.current.state.turnActive).toBe(true);
+    lastSocket().deliver(delta("a", 2));
+    lastSocket().deliver(frame(3, { Stopped: { reason: "end_turn" } }));
+    expect(ids(hook)).toEqual(["a"]);
+    expect(hook.result.current.state.turnActive).toBe(false);
+  });
+
+  it("drops a buffered chunk when the Session is left", async () => {
+    vi.useFakeTimers();
+    const hook = renderHook((id: string | null) => useAcpSession(id), {
       wrapper: profileWrapper,
-      initialProps: "sess-batch-a",
+      initialProps: "sess-batch-a" as string | null,
     });
     await flushAsync();
     lastSocket().open();
 
     lastSocket().deliver(delta("a", 1));
-    hook.rerender("sess-batch-b");
+    // No Session follows, so no `hydrate` replaces the state a late flush would write to.
+    hook.rerender(null);
     await flushAsync();
     act(() => void vi.advanceTimersByTime(FLUSH_FALLBACK_MS));
     expect(ids(hook)).toEqual([]);

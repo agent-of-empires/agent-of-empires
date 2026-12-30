@@ -809,16 +809,11 @@ describe("a batch of live actions (#8578)", () => {
 
   it("ends at the state the actions reach one at a time", () => {
     const held = { ...empty(), activity: [row("thought-0"), row("old", "message")] };
-    const done: ActivityRow = { ...row("done-1", "tool_complete"), toolCallId: "t1" };
     const actions: Action[] = [
-      ...chunks(1, 4),
+      ...chunks(1, 3),
       append(row("thought-0")), // a replay overlap
-      append(done),
+      append(row("msg-3", "message")),
       ...chunks(4, 6),
-      { kind: "transcript_patch", row: { ...row("thought-4"), text: "patched" } },
-      { kind: "transcript_remove", id: "old" },
-      append(row("thought-6")),
-      { kind: "frame", frame: { session_id: "s", seq: 6, event: { Stopped: { reason: "end_turn" } } } },
     ];
 
     const batched = run(held, { kind: "batch", actions });
@@ -826,14 +821,12 @@ describe("a batch of live actions (#8578)", () => {
     expect(batched).toEqual(run(held, ...actions));
     expect(batched.activity.map((r) => r.id)).toEqual([
       "thought-0",
+      "old",
       "thought-1",
       "thought-2",
-      "thought-3",
-      "start-t1",
-      "done-1",
+      "msg-3",
       "thought-4",
       "thought-5",
-      "thought-6",
     ]);
   });
 

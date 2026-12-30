@@ -10,7 +10,6 @@ import {
   mergeServerRows,
   mergeSnapshotRows,
   handoffKey,
-  isChunkRow,
   isLabelled,
   putBackKey,
   labelFailedHandoff,
@@ -52,7 +51,7 @@ export type Action =
   | { kind: "prepend"; rows: ActivityRow[]; oldestSeq: number }
   | { kind: "handshake"; frames: AcpFrame[] }
   | { kind: "transcript_snapshot"; rows: ActivityRow[]; keepExisting?: boolean }
-  /** Live socket actions that arrived within one frame, oldest first. */
+  /** Streamed chunk actions and the control snapshots behind them, oldest first: only the appends touch `activity`. */
   | { kind: "batch"; actions: Action[] }
   | { kind: "transcript_append"; row: ActivityRow }
   | { kind: "transcript_patch"; row: ActivityRow }
@@ -344,33 +343,15 @@ function labelFailedHandoffs(state: AcpState, received: FailedHandoff[]): AcpSta
   return activity === state.activity ? state : settleLabels(pruneOptimisticRows({ ...state, activity }));
 }
 
-/** True for the actions a chunk brings besides its row: none of them reads or writes `activity`. */
-function leavesActivity(action: Action): boolean {
-  if (action.kind === "reduced_state") return true;
-  if (action.kind !== "frame") return false;
-  const { event } = action.frame;
-  return typeof event === "object" && ("AgentMessageChunk" in event || "AgentThoughtChunk" in event);
-}
-
-/** Folds `actions` in order, merging each run of chunk rows once: a merge per row re-reads every row held. */
+/** Merges the batch's rows once: a merge per row re-reads every row held. */
 function applyBatch(state: AcpState, actions: readonly Action[]): AcpState {
   let next = state;
-  let rows: ActivityRow[] = [];
-  const mergeRows = () => {
-    if (rows.length === 0) return;
-    next = withServerRows(next, mergeServerRows(next.activity, rows));
-    rows = [];
-  };
+  const rows: ActivityRow[] = [];
   for (const action of actions) {
-    if (action.kind === "transcript_append" && isChunkRow(action.row)) {
-      rows.push(action.row);
-      continue;
-    }
-    if (!leavesActivity(action)) mergeRows();
-    next = reducer(next, action);
+    if (action.kind === "transcript_append") rows.push(action.row);
+    else next = reducer(next, action);
   }
-  mergeRows();
-  return next;
+  return rows.length === 0 ? next : withServerRows(next, mergeServerRows(next.activity, rows));
 }
 
 export function reducer(state: AcpState, action: Action): AcpState {

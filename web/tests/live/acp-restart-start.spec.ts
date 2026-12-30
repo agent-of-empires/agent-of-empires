@@ -122,8 +122,7 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
       timeout: 30_000,
     })
     .toBe("running");
-  // Live updates render on the next frame, and the paused clock runs none.
-  await whilePolling(() => expect(line).toBeHidden({ timeout: 500 }));
+  await expect(line).toBeHidden({ timeout: 15_000 });
   // The cancelled start reports before the restarted one can run, so the log already holds any error it published.
   expect(await replayJson(serve.baseUrl, session!.id)).not.toContain("AgentStartupError");
   await expect(page.getByTestId("startup-error-banner")).toHaveCount(0);

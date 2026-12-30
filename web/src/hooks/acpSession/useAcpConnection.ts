@@ -89,7 +89,7 @@ export function useAcpConnection(
   sessionId: string | null,
   sessionIdRef: RefObject<string | null>,
   state: AcpState,
-  { dispatch, enqueue, flush, drop }: ActionBuffer,
+  { dispatch, receive, flush, drop }: ActionBuffer,
 ) {
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [reconnecting, setReconnecting] = useState(false);
@@ -334,15 +334,10 @@ export function useAcpConnection(
     const gated = (action: Action, seq?: number) => {
       if (seq !== undefined && seq <= rowsWatermark) return;
       if (recovering) held.push({ action, seq });
-      else enqueue(action);
+      else receive(action);
     };
 
-    // The dial's first `reduced_state` applies at once: `snapshotSeen` vouches for the state on screen.
     let snapshotApplied = false;
-    const forgetSnapshot = () => {
-      snapshotApplied = false;
-      setSnapshotSeen(false);
-    };
 
     // Held live actions replay in order once recovery ends, with the held snapshot merged around the tail first.
     // `boundBase` marks a bounded reset: rows the tail failed to replace are stale, so they go before the snapshot.
@@ -379,7 +374,7 @@ export function useAcpConnection(
         // The committed tail already holds every row up to its head, so replaying an older delta would reorder it.
         queued.forEach(({ action, seq }) => {
           if (seq !== undefined && seq <= rowsWatermark) return;
-          enqueue(action);
+          receive(action);
         });
         flush();
       };
@@ -400,7 +395,8 @@ export function useAcpConnection(
         case "heartbeat":
           return;
         case "lagged":
-          forgetSnapshot();
+          snapshotApplied = false;
+          setSnapshotSeen(false);
           dispatch({
             kind: "lagged",
             skipped: (data as { skipped?: number }).skipped ?? 0,
@@ -425,19 +421,16 @@ export function useAcpConnection(
           };
           if (!reduced) return;
           lastActivityRef.current = Date.now();
-          const action: Action = {
+          setSnapshotSeen(true);
+          receive({
             kind: "reduced_state",
             state: reduced,
             unchanged: unchanged ?? [],
             seq,
-          };
-          if (snapshotApplied) {
-            enqueue(action);
-            return;
-          }
+          });
+          // `snapshotSeen` vouches for the state on screen, so the first one cannot wait behind a chunk.
+          if (!snapshotApplied) flush();
           snapshotApplied = true;
-          setSnapshotSeen(true);
-          dispatch(action);
           return;
         }
         case "transcript_snapshot": {
@@ -504,7 +497,8 @@ export function useAcpConnection(
       const myGen = dialGenRef.current;
       const isCurrentDial = () => !cancelled && dialGenRef.current === myGen;
       setStatus("connecting");
-      forgetSnapshot();
+      snapshotApplied = false;
+      setSnapshotSeen(false);
       void (async () => {
         // Replay is best effort and the socket's `since=` covers the gap, so a hung fetch must not block the dial.
         // On timeout the replay is aborted so a late snapshot cannot overwrite rows the socket has since updated.
@@ -555,13 +549,13 @@ export function useAcpConnection(
         ws.onerror = () => {
           if (!isCurrentDial()) return;
           setStatus("error");
-          forgetSnapshot();
+          setSnapshotSeen(false);
         };
         ws.onclose = () => {
           clearTimeout(handshakeTimer);
           if (!isCurrentDial()) return;
           setStatus("closed");
-          forgetSnapshot();
+          setSnapshotSeen(false);
           wsRef.current = null;
           scheduleReconnect();
         };
@@ -619,7 +613,7 @@ export function useAcpConnection(
       wsRef.current = null;
       connectRef.current = null;
     };
-  }, [sessionId, dispatch, enqueue, flush, drop, clearRetryTimers, lastSeqRef, oldestSeqRef]);
+  }, [sessionId, dispatch, receive, flush, drop, clearRetryTimers, lastSeqRef, oldestSeqRef]);
 
   const manualReconnect = useCallback(() => {
     setReconnecting(false);
