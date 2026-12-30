@@ -655,6 +655,7 @@ impl Session {
                 .filter(|pending| pending.respond_to.is_some())
                 .map(|pending| pending.deadline);
 
+            let mut _carried_turn = None;
             let next = if shared.connection_state.loss().is_some()
                 || self.pending_reset.is_some()
                 || shared.adopted_turn_active.load(Ordering::Acquire)
@@ -663,14 +664,14 @@ impl Session {
             } else if !shared.carried_prompts.is_empty() {
                 let correlation = crate::acp::establishment::NativeOperationCorrelation::new(None);
                 let scope = self.carried_scope(correlation).await?;
-                shared
-                    .carried_prompts
-                    .pop_front()
-                    .map(|input| QueuedPrompt {
+                shared.carried_prompts.begin_front().map(|(input, turn)| {
+                    _carried_turn = Some(turn);
+                    QueuedPrompt {
                         input,
                         scope,
                         correlation: Some(correlation),
-                    })
+                    }
+                })
             } else {
                 self.pending_prompts.pop_front()
             };

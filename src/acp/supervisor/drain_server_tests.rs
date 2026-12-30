@@ -66,6 +66,7 @@ async fn dead_runner_replacement_commits_its_own_retained_load_receipt() {
             else {
                 panic!("original did not establish the retained conversation")
             };
+            let predecessor = scope.capture_crash_predecessor(&original);
             let old_owner = original.actual().connected_runner().unwrap();
             let native = scope.original_native_proof(&original.lease);
             let native = CapturedProcess::capture(native.pid, &native.birth)
@@ -167,7 +168,7 @@ async fn dead_runner_replacement_commits_its_own_retained_load_receipt() {
             assert_eq!(replacement.lease, lease);
             replacement.ready().await;
             let receipt = scope
-                .observe_crash_replacement(&original, &replacement)
+                .observe_crash_replacement(&original, &predecessor, &replacement)
                 .await;
             assert_eq!(receipt.owner, replacement_owner);
             assert_eq!(receipt.attempt.as_ref(), attempt.as_ref());

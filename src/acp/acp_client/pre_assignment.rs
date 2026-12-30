@@ -107,8 +107,17 @@ pub struct CarriedPrompts(std::sync::Arc<Mutex<CarriedState>>);
 #[derive(Debug, Default)]
 struct CarriedState {
     prompts: Vec<PromptInput>,
+    dispatching: usize,
     /// Set by a stop; later prompts are dropped instead of carried.
     closed: bool,
+}
+
+pub(crate) struct CarriedTurn<'a>(&'a Mutex<CarriedState>);
+
+impl Drop for CarriedTurn<'_> {
+    fn drop(&mut self) {
+        self.0.lock().expect("carried prompts mutex").dispatching -= 1;
+    }
 }
 
 impl CarriedPrompts {
@@ -142,11 +151,19 @@ impl CarriedPrompts {
         std::mem::take(&mut self.0.lock().expect("carried prompts mutex").prompts)
     }
 
-    /// The oldest prompt, left in the list until the worker takes it so a
-    /// stop or a second restart still sees it.
-    pub(crate) fn pop_front(&self) -> Option<PromptInput> {
+    /// Claim occupancy with the pop; the popped payload must never be carried again.
+    pub(crate) fn begin_front(&self) -> Option<(PromptInput, CarriedTurn<'_>)> {
         let mut state = self.0.lock().expect("carried prompts mutex");
-        (!state.prompts.is_empty()).then(|| state.prompts.remove(0))
+        if state.prompts.is_empty() {
+            return None;
+        }
+        state.dispatching += 1;
+        Some((state.prompts.remove(0), CarriedTurn(&self.0)))
+    }
+
+    pub(crate) fn has_work(&self) -> bool {
+        let state = self.0.lock().expect("carried prompts mutex");
+        state.dispatching != 0 || !state.prompts.is_empty()
     }
 
     pub(crate) fn is_empty(&self) -> bool {

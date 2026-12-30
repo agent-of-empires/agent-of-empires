@@ -514,6 +514,200 @@ async fn initial_host_intent_obeys_applied_and_stop_before_native_issue() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn queued_follow_up_waits_for_the_carried_prompt_after_two_fresh_restarts() {
+    use crate::acp::establishment::{
+        EstablishmentExpected, EstablishmentRecoveryAction, EstablishmentRecoveryRequest,
+    };
+    use crate::server::api::acp::worker::{restart_acp, SpawnAcpRequest};
+    use crate::server::api::queue::{queue_enqueue, EnqueueRequest};
+    use crate::server::managed::with_managed;
+    use serde_json::json;
+
+    const CARRIED: &str = "Typed during the stalled start.";
+    const QUEUED: &str = "Follow up after the stalled start.";
+    const QUEUE_ID: &str = "stalled-start-follow-up";
+
+    with_managed(|scope| {
+        Box::pin(async move {
+            let mut live = PendingInitialSession::new(scope, "stalled-queue-follow-up").await;
+            live.submit(0, CARRIED).await;
+            let state = live.state.clone();
+            let id = live.client.id.clone();
+            let service = &state.session_service;
+            let storage = crate::session::Storage::open_reference("test").unwrap();
+            let load_row = || {
+                storage
+                    .load_instances_complete()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .unwrap()
+            };
+            let (gate, release, entered) = scope.gate();
+            let mut gate = Some(gate);
+            for generation in 1..=2 {
+                let row = load_row();
+                let revision = EstablishmentExpected::capture(&row, &storage)
+                    .unwrap()
+                    .revision()
+                    .unwrap();
+                if generation == 2 {
+                    scope.configure_sdk(crate::acp::acp_client::SdkTestOptions {
+                        prompt_admission: gate.take(),
+                        ..Default::default()
+                    });
+                }
+                let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+                let (config, native) = scope.native_peer(
+                    row.project_path.into(),
+                    "claude",
+                    "claude",
+                    move |request| match request["method"].as_str().unwrap() {
+                        "initialize" => Some(json!({
+                            "jsonrpc": "2.0", "id": request["id"],
+                            "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}
+                        })),
+                        "session/new" | "session/prompt" => {
+                            sent.send(request.clone()).unwrap();
+                            None
+                        }
+                        method => panic!("unexpected Native method: {method}"),
+                    },
+                );
+                let events = scope.bind_external_launch(&id, config);
+                let response = restart_acp(
+                    State(state.clone()),
+                    Path(id.clone()),
+                    Ok(Json(SpawnAcpRequest {
+                        agent: None,
+                        model: None,
+                        recovery: Some(EstablishmentRecoveryRequest {
+                            revision,
+                            action: EstablishmentRecoveryAction::Fresh,
+                        }),
+                        additional_dirs: Vec::new(),
+                        provider_env: Vec::new(),
+                    })),
+                )
+                .await
+                .into_response();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "{}",
+                    body_text(response).await
+                );
+                assert_eq!(live.native.requests(), ["initialize", "session/new"]);
+                let client = scope.observe_external_resume(id.clone(), events).await;
+                assert_ne!(
+                    client.lease.spawned_runner(),
+                    live.client.lease.spawned_runner()
+                );
+                let new_request = tokio::time::timeout(Duration::from_secs(10), requests.recv())
+                    .await
+                    .expect("replacement issues Native New")
+                    .unwrap();
+                assert_eq!(new_request["method"], "session/new");
+                live = PendingInitialSession {
+                    client,
+                    native,
+                    state: state.clone(),
+                    requests,
+                    new_request,
+                    sid: format!("stalled-queue-fresh-{generation}"),
+                };
+
+                if generation == 1 {
+                    let response = queue_enqueue(
+                        State(state.clone()),
+                        Path(id.clone()),
+                        axum::http::HeaderMap::new(),
+                        Ok(Json(EnqueueRequest {
+                            id: QUEUE_ID.into(),
+                            text: QUEUED.into(),
+                            origin_device: None,
+                            attachments: Vec::new(),
+                        })),
+                    )
+                    .await
+                    .into_response();
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::OK,
+                        "{}",
+                        body_text(response).await
+                    );
+                }
+            }
+
+            let assert_queued = || {
+                let row = load_row();
+                assert!(matches!(row.queued_prompts.as_slice(), [queued]
+                    if queued.id == QUEUE_ID && queued.text == QUEUED));
+                assert!(row.prompt_receipts.is_none());
+            };
+            assert_queued();
+            live.release_new().await;
+            tokio::time::timeout(Duration::from_secs(10), entered)
+                .await
+                .expect("carried prompt leaves the carrier before admission")
+                .unwrap();
+            assert!(service
+                .fold_control_state(&id)
+                .await
+                .unwrap()
+                .accepts_queue_drain());
+
+            // The carrier is empty, but the actor has not published the carried turn's admission.
+            service.drain_queued_prompts_once(&id).await;
+            assert_queued();
+            assert_eq!(live.native.requests(), ["initialize", "session/new"]);
+            assert!(!state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .unwrap()
+                .iter()
+                .any(|entry| matches!(entry.event.as_ref(), Event::UserPromptSent { text, .. }
+                    if text == QUEUED)));
+
+            release.release();
+            let carried = live.next_request("session/prompt").await;
+            assert_eq!(carried["params"]["sessionId"], live.sid);
+            assert_eq!(carried["params"]["prompt"][0]["text"], CARRIED);
+            service.drain_queued_prompts_once(&id).await;
+            assert_queued();
+            assert_eq!(
+                live.native.requests(),
+                ["initialize", "session/new", "session/prompt"]
+            );
+
+            live.finish(&carried).await;
+            live.client.test_flush_commands().await;
+            service.drain_queued_prompts_once(&id).await;
+            let queued = live.next_request("session/prompt").await;
+            assert_eq!(queued["params"]["sessionId"], live.sid);
+            assert_eq!(queued["params"]["prompt"][0]["text"], QUEUED);
+            live.finish(&queued).await;
+            live.client.test_flush_commands().await;
+            let delivered = load_row();
+            assert!(delivered.queued_prompts.is_empty());
+            assert!(delivered
+                .prompt_receipts
+                .iter()
+                .flat_map(|receipts| receipts.values().copied())
+                .eq([crate::acp::dispatch::PromptReceipt::Delivered]));
+            assert_eq!(
+                live.native.requests(),
+                ["initialize", "session/new", "session/prompt", "session/prompt"]
+            );
+            live.client.shutdown().await.unwrap();
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn first_message_stop_keeps_its_exact_prompt_after_a_pane_closes() {
     use crate::acp::event_sender::EventScope;
     use crate::acp::protocol::AcpPromptObservation;
@@ -532,6 +726,7 @@ async fn first_message_stop_keeps_its_exact_prompt_after_a_pane_closes() {
             let prompt = live.next_request("session/prompt").await;
             assert_eq!(prompt["params"]["sessionId"], live.sid);
             assert_eq!(prompt["params"]["prompt"][0]["text"], "original first message");
+            let predecessor = scope.capture_crash_predecessor(&live.client);
             let actual = live.client.actual();
             let owner = actual.connected_runner().unwrap();
             let original = store
@@ -647,7 +842,8 @@ async fn first_message_stop_keeps_its_exact_prompt_after_a_pane_closes() {
             assert_eq!(replacement.lease.epoch(), next_epoch);
             replacement.ready().await;
             let receipt = scope
-                .observe_crash_replacement(&live.client, &replacement).await;
+                .observe_crash_replacement(&live.client, &predecessor, &replacement)
+                .await;
             assert_eq!(receipt.session_id(), Some(live.sid.as_str()));
             assert_eq!(live.native.requests(), ["initialize", "session/new", "session/prompt", "session/cancel"]);
             assert_eq!(replacement_peer.requests(), ["initialize", "session/load"]);

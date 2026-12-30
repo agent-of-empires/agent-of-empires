@@ -1313,7 +1313,7 @@ async fn cancel_grace_escalates_local_and_adopted_turns_after_pane_closes() {
         Box::pin(async move {
             let mut runner = Runner::new(scope).await;
             let original = runner.start("cancel ignored across pane closure").await;
-            let physical = runner.client.lease.clone();
+            let predecessor = scope.capture_crash_predecessor(&runner.client);
             if adopted {
                 runner = runner.adopt(scope, &original).await;
             }
@@ -1516,7 +1516,7 @@ async fn cancel_grace_escalates_local_and_adopted_turns_after_pane_closes() {
                         Some(_) => "replacement",
                         None => "none",
                     },
-                    physical.owned_child_wait_pending(),
+                    predecessor.physical.owned_child_wait_pending(),
                     replacement_peer.requests(),
                 );
             });
@@ -1524,7 +1524,7 @@ async fn cancel_grace_escalates_local_and_adopted_turns_after_pane_closes() {
             assert_eq!(replacement.lease, lease);
             replacement.ready().await;
             let receipt = scope
-                .observe_crash_replacement_from(&runner.client, &physical, &replacement)
+                .observe_crash_replacement(&runner.client, &predecessor, &replacement)
                 .await;
             assert_eq!(receipt.attempt.as_ref(), attempt.as_ref());
             assert_eq!(

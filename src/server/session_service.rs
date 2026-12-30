@@ -2640,6 +2640,13 @@ impl SessionService {
                     );
                     return Err(SendTurnError::AgentChanged);
                 }
+                // The carried prompt's original transcript entry can precede this launch's
+                // idle fold. Keep durable rows queued while the actor still owns that prompt.
+                if (!prompt_ids.is_empty() || scheduled_prompt_id.is_some())
+                    && client.has_carried_work()
+                {
+                    return Err(SendTurnError::WorkerNotReady);
+                }
                 receiver = Some((client, receiving, epoch));
                 Some(cut)
             }

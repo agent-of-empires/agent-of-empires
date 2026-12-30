@@ -1413,10 +1413,22 @@ mod tests {
 
                     // A fresh observation can stop this worker once the race is gone.
                     supervisor.flush_session_events(id).await.unwrap();
-                    supervisor
-                        .shutdown_for_reload(id, observe(), supervisor.mcp_revision())
-                        .await
-                        .unwrap_or_else(|error| panic!("{since:?}: fresh stop failed: {error}"));
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        loop {
+                            match supervisor
+                                .shutdown_for_reload(id, observe(), supervisor.mcp_revision())
+                                .await
+                            {
+                                Err(error) if error.is_registry_busy() => {
+                                    tokio::task::yield_now().await;
+                                }
+                                Ok(()) => break,
+                                Err(error) => panic!("{since:?}: fresh stop failed: {error}"),
+                            }
+                        }
+                    })
+                    .await
+                    .expect("fresh stop can acquire the exact session fences");
                     assert!(supervisor.running_lease(id).is_none(), "{since:?}");
                     assert!(McpStamp::reload_held(id), "{since:?}");
                 }

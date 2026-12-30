@@ -71,6 +71,13 @@ pub struct ManagedClient {
     drain: tokio::task::AbortHandle,
 }
 
+#[cfg(unix)]
+pub(crate) struct CrashPredecessor {
+    pub(crate) physical: Lease,
+    receipt: Arc<crate::acp::establishment::NativeEstablishmentReceipt>,
+    applied: Arc<crate::acp::establishment::EstablishmentPostimage>,
+}
+
 impl Deref for ManagedClient {
     type Target = AcpClient;
     fn deref(&self) -> &Self::Target {
@@ -2458,33 +2465,52 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         self.installed(id, events).await
     }
 
-    /// Observe a completed crash replacement without replaying Stop against its predecessor.
+    /// Freeze the physical launch's proof before adoption or retirement can change its projection.
+    #[cfg(unix)]
+    pub(crate) fn capture_crash_predecessor(&self, original: &ManagedClient) -> CrashPredecessor {
+        let physical = original.lease.clone();
+        let projection = original
+            .client
+            .establishment_projection()
+            .expect("original projection");
+        let receipt = projection.receipt_snapshot().expect("original receipt");
+        let applied = projection.applied().expect("original Applied");
+        assert_eq!(receipt.attempt.session_id, original.id);
+        assert_eq!(receipt.attempt.producer, Some(physical.producer_id()));
+        assert_eq!(physical.spawned_runner(), Some(receipt.owner));
+        assert_eq!(original.client.connected_runner(), Some(receipt.owner));
+        assert_eq!(applied.attempt_id, receipt.attempt.id);
+        original
+            .state
+            .acp_event_store
+            .establishment_seal(&receipt)
+            .expect("durable seal for the original's exact receipt");
+        CrashPredecessor {
+            physical,
+            receipt,
+            applied,
+        }
+    }
+
+    /// Observe a completed replacement without replaying Stop against its predecessor.
+    /// The adopting lease owns control; the original launcher owns the Child.
     #[cfg(unix)]
     pub(crate) async fn observe_crash_replacement(
         &self,
         original: &ManagedClient,
-        replacement: &ManagedClient,
-    ) -> Arc<crate::acp::establishment::NativeEstablishmentReceipt> {
-        self.observe_crash_replacement_from(original, &original.lease, replacement)
-            .await
-    }
-
-    /// The adopting lease owns control; the original launcher owns the Child.
-    #[cfg(unix)]
-    pub(crate) async fn observe_crash_replacement_from(
-        &self,
-        original: &ManagedClient,
-        physical: &Lease,
+        predecessor: &CrashPredecessor,
         replacement: &ManagedClient,
     ) -> Arc<crate::acp::establishment::NativeEstablishmentReceipt> {
         use crate::acp::establishment::EstablishmentTarget;
 
+        let physical = &predecessor.physical;
         let retirement = &original.retirement;
         let _operation = retirement.operation.lock().await;
         assert!(Arc::ptr_eq(&original.supervisor, &replacement.supervisor));
         assert_eq!(original.id, replacement.id);
         assert_ne!(original.lease, replacement.lease);
-        let owner = original.lease.spawned_runner().expect("original runner");
+        let owner = predecessor.receipt.owner;
+        assert_eq!(original.lease.spawned_runner(), Some(owner));
         assert_eq!(retirement.target.identity, Some(owner));
         assert_eq!(physical.session_id(), original.id);
         assert_eq!(physical.spawned_runner(), Some(owner));
@@ -2520,29 +2546,23 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         let retired = original.lease.retirement();
         assert!(retirement.prepared.get().is_none());
         assert!(!original.lease.stop_completion_pending());
-        if physical == &original.lease {
-            assert!(retired.binding_checkpoint().is_none());
-            assert!(!retired.binding_checkpoint_delegated());
-        } else {
-            let attached = retired
-                .establishment_projection()
-                .expect("the attached controller retained the Native projection");
-            assert!(!attached.retirement_checkpoint_pending());
+        let previous = &predecessor.applied;
+        let checkpoint = retired.binding_checkpoint();
+        if let Some(checkpoint) = &checkpoint {
+            assert_eq!(checkpoint.source.authority, previous.choice.authority);
         }
-        let previous = physical
-            .retirement()
-            .establishment_projection()
-            .expect("the original launcher retained its projection");
-        let previous_receipt = previous.receipt_snapshot().expect("original receipt");
-        assert_eq!(
-            previous_receipt.attempt.producer,
-            Some(physical.producer_id())
-        );
-        assert_eq!(previous_receipt.owner, owner);
-        let previous = previous
-            .applied()
-            .expect("the predecessor already applied its original result");
-        assert_eq!(previous.attempt_id, previous_receipt.attempt.id);
+        if checkpoint.is_some()
+            || retired.binding_checkpoint_delegated()
+            || physical != &original.lease
+        {
+            // Acknowledgment settles the projection but can leave the old checkpoint attached
+            // to this retained lease. Its presence does not imply unanswered retirement debt.
+            let retired_projection = retired
+                .establishment_projection()
+                .expect("the retiring controller retained the Native projection");
+            assert!(!retired_projection.retirement_checkpoint_pending());
+            assert!(!retired_projection.has_unsettled_completion());
+        }
 
         let projection = replacement.client.establishment_projection().unwrap();
         let receipt = projection.receipt_snapshot().expect("replacement receipt");
@@ -2580,8 +2600,23 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             .acp_event_store
             .establishment_seal(&receipt)
             .expect("durable seal for the replacement's exact receipt");
+        assert!(!original
+            .supervisor
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retirement_ack_required(&original.lease));
+        assert!(replacement
+            .lease
+            .retirement()
+            .binding_checkpoint()
+            .is_none());
+        assert!(!replacement
+            .lease
+            .retirement()
+            .binding_checkpoint_delegated());
 
-        // The successor's receipt proves the old lease has no outstanding retirement debt.
+        // The successor is current and the old controller has no outstanding retirement debt.
         retirement
             .completed
             .store(true, std::sync::atomic::Ordering::Release);

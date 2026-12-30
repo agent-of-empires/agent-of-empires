@@ -4140,7 +4140,7 @@ mod tests {
                 // The command loop pops the carrier without the lifecycle lock.
                 let carrier = lease.carried_prompts().unwrap();
                 *sup.carrier_snapshot_hook.lock().unwrap() = Some(Box::new(move || {
-                    carrier.pop_front();
+                    let _ = carrier.begin_front();
                 }));
             }
             let restart = sup.try_begin_restart_with_reason(id).await.unwrap();

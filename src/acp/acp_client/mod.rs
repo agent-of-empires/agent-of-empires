@@ -1985,6 +1985,10 @@ impl AcpClient {
         sent
     }
 
+    pub(crate) fn has_carried_work(&self) -> bool {
+        self.carried_prompts.has_work()
+    }
+
     /// Prompts accepted before this client's session was assigned, in order,
     /// and whether it was already assigned. Each prompt is delivered by the
     /// replacement or skipped by this client's own command loop, never both.
