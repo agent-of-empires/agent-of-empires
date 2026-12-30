@@ -25,7 +25,11 @@ impl<S: Send + Sync> FromRequestParts<S> for ConnectionPeer {
     }
 }
 
-pub(super) struct OwnerUnixListener(pub tokio::net::UnixListener);
+pub(super) struct OwnerUnixListener {
+    listener: tokio::net::UnixListener,
+    #[cfg(test)]
+    next_peer_uid: Option<u32>,
+}
 
 fn owner_peer(uid: u32) -> Option<ConnectionPeer> {
     (uid == nix::unistd::geteuid().as_raw()).then_some(ConnectionPeer::UnixOwner { uid })
@@ -37,9 +41,11 @@ impl axum::serve::Listener for OwnerUnixListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            match self.0.accept().await {
+            match self.listener.accept().await {
                 Ok((stream, _)) => {
                     let uid = crate::process::unix_peer_uid(&stream);
+                    #[cfg(test)]
+                    let uid = uid.map(|uid| self.next_peer_uid.take().unwrap_or(uid));
                     if let Some(peer) = uid.ok().and_then(owner_peer) {
                         return (stream, peer);
                     }
@@ -50,7 +56,7 @@ impl axum::serve::Listener for OwnerUnixListener {
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.0.local_addr()?;
+        self.listener.local_addr()?;
         Ok(ConnectionPeer::UnixOwner {
             uid: nix::unistd::geteuid().as_raw(),
         })
@@ -149,7 +155,12 @@ pub(super) async fn bind_private(
         _identity: identity,
     };
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok((OwnerUnixListener(listener), lease))
+    let listener = OwnerUnixListener {
+        listener,
+        #[cfg(test)]
+        next_peer_uid: None,
+    };
+    Ok((listener, lease))
 }
 
 #[cfg(test)]
@@ -157,8 +168,11 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn accept_admits_a_same_uid_peer_as_owner() {
+    async fn accept_refuses_a_foreign_uid_then_admits_the_owner() {
         use axum::serve::Listener as _;
+        use tokio::io::AsyncReadExt as _;
+        use tokio::net::UnixStream;
+
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary
             .path()
@@ -166,14 +180,22 @@ mod tests {
             .unwrap()
             .join("daemon/api.sock");
         let (mut listener, _lease) = bind_private(&path).await.unwrap();
-        let _client = tokio::net::UnixStream::connect(&path).await.unwrap();
-        let (_stream, peer) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
-                .await
-                .expect("accept must admit a same-UID peer");
         let owner = nix::unistd::geteuid().as_raw();
+        listener.next_peer_uid = Some(owner.wrapping_add(1));
+        let mut foreign = UnixStream::connect(&path).await.unwrap();
+
+        let connect_after_refusal = async {
+            assert_eq!(foreign.read(&mut [0]).await.unwrap(), 0);
+            UnixStream::connect(&path).await.unwrap()
+        };
+        // Keep the accepted stream alive: accepting the first peer must not cause its EOF.
+        let ((_stream, peer), _owner_client) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(listener.accept(), connect_after_refusal)
+            })
+            .await
+            .expect("accept must close the foreign peer and admit the next owner peer");
         assert!(matches!(peer, ConnectionPeer::UnixOwner { uid } if uid == owner));
-        assert!(owner_peer(owner.wrapping_add(1)).is_none(), "another user");
     }
 
     #[tokio::test]
