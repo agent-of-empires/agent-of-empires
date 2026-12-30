@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use aoe_plugin_api::agent_integration::{AgentStoreDeclaration, TranscriptCwd, TranscriptLayout};
+use aoe_plugin_api::agent_integration::{AgentStoreDeclaration, TranscriptLayout};
 
 use crate::session::anchored_fs::missing_or_hostile;
 use crate::session::AnchoredDir;
@@ -40,49 +40,16 @@ pub fn encode_claude_project_path(project_path: &str) -> String {
         .collect()
 }
 
-/// The path `layout` names when neither the cwd directory nor the file name is a
-/// wildcard. A layout with `*` needs [`transcript_lookup`] or [`transcripts_by_id`].
 pub fn transcript_path(
     layout: TranscriptLayout,
     store: &Path,
     agent_cwd: &str,
     session_id: &str,
-) -> Option<PathBuf> {
-    let cwd = match layout.cwd {
-        TranscriptCwd::Flattened => encode_claude_project_path(agent_cwd),
-        TranscriptCwd::Any => return None,
-    };
-    let pattern = transcript_name(layout, session_id).ok()?;
-    if pattern.contains('*') {
-        return None;
-    }
-    Some(store.join(layout.directory).join(cwd).join(pattern))
-}
-
-pub(crate) fn wildcard_matches(pattern: &str, text: &str) -> bool {
-    let (pattern, text) = (pattern.as_bytes(), text.as_bytes());
-    let (mut p, mut t) = (0, 0);
-    let (mut star, mut mark) = (None, 0);
-    while t < text.len() {
-        if p < pattern.len() && pattern[p] == b'*' {
-            star = Some(p);
-            p += 1;
-            mark = t;
-        } else if p < pattern.len() && pattern[p] == text[t] {
-            p += 1;
-            t += 1;
-        } else if let Some(star) = star {
-            p = star + 1;
-            mark += 1;
-            t = mark;
-        } else {
-            return false;
-        }
-    }
-    while p < pattern.len() && pattern[p] == b'*' {
-        p += 1;
-    }
-    p == pattern.len()
+) -> PathBuf {
+    store
+        .join(layout.directory)
+        .join(encode_claude_project_path(agent_cwd))
+        .join(format!("{session_id}{}", layout.suffix))
 }
 
 /// Whether the transcript is a file. Only a lookup that reports it missing is `Some(false)`;
@@ -94,71 +61,11 @@ pub fn transcript_lookup(
     agent_cwd: &str,
     session_id: &str,
 ) -> Option<bool> {
-    let pattern = transcript_name(layout, session_id).ok()?;
-    let directory = store.join(layout.directory);
-    let mut unknown = false;
-    let cwd_dirs: Vec<PathBuf> = match layout.cwd {
-        TranscriptCwd::Flattened => vec![directory.join(encode_claude_project_path(agent_cwd))],
-        TranscriptCwd::Any => match std::fs::read_dir(&directory) {
-            Ok(entries) => {
-                let mut dirs = Vec::new();
-                for entry in entries {
-                    let Ok(entry) = entry else {
-                        unknown = true;
-                        continue;
-                    };
-                    let path = entry.path();
-                    match std::fs::metadata(&path) {
-                        Ok(metadata) if metadata.is_dir() => dirs.push(path),
-                        Ok(_) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(_) => unknown = true,
-                    }
-                }
-                dirs
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
-            Err(_) => return None,
-        },
-    };
-    let wildcard = pattern.contains('*');
-    for dir in cwd_dirs {
-        if wildcard {
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    unknown = true;
-                    continue;
-                }
-            };
-            for entry in entries {
-                let Ok(entry) = entry else {
-                    unknown = true;
-                    continue;
-                };
-                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                if !wildcard_matches(&pattern, &name) {
-                    continue;
-                }
-                match entry.metadata() {
-                    Ok(metadata) if metadata.is_file() => return Some(true),
-                    Ok(_) => {}
-                    Err(_) => unknown = true,
-                }
-            }
-        } else {
-            match std::fs::metadata(dir.join(&pattern)) {
-                Ok(metadata) if metadata.is_file() => return Some(true),
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => unknown = true,
-            }
-        }
+    match std::fs::metadata(transcript_path(layout, store, agent_cwd, session_id)) {
+        Ok(metadata) => Some(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
     }
-    (!unknown).then_some(false)
 }
 
 /// [`transcript_lookup`] in the store a host launch of `agent` resolves; `None` when the
@@ -196,13 +103,13 @@ pub fn host_store(agent: &str, declared: Option<&Path>, host_env: &[String]) -> 
     Ok(resolve(store, &inputs, |path| Ok(path.to_path_buf()))?.dir)
 }
 
-/// The file name pattern `layout` gives `session_id`, with `*` wildcards.
+/// The file name `layout` gives `session_id`.
 pub fn transcript_name(layout: TranscriptLayout, session_id: &str) -> Result<String> {
     anyhow::ensure!(
         super::is_valid_session_id(session_id),
         "invalid conversation id {session_id:?}"
     );
-    Ok(format!("{}{}{}", layout.prefix, session_id, layout.suffix))
+    Ok(format!("{session_id}{}", layout.suffix))
 }
 
 /// Each working directory's path to a transcript, and what is there, as
@@ -246,8 +153,8 @@ pub fn transcripts_by_id(
     if root.directory_modified(projects)?.is_none() {
         return Ok((Vec::new(), false));
     }
-    let encoded_dirs = root.read_dir_complete(projects, PROJECT_DIR_SCAN_MAX)?;
-    let mut capped = encoded_dirs.len() == PROJECT_DIR_SCAN_MAX;
+    let encoded_dirs = root.read_dir(projects, PROJECT_DIR_SCAN_MAX)?;
+    let capped = encoded_dirs.len() == PROJECT_DIR_SCAN_MAX;
     if capped {
         tracing::warn!(
             target: "session.store",
@@ -257,41 +164,14 @@ pub fn transcripts_by_id(
              beyond it will not be carried"
         );
     }
-    let mut found = Vec::new();
-    for encoded in encoded_dirs {
-        let directory = projects.join(&encoded);
-        if !leaf.contains('*') {
-            let relative = directory.join(&leaf);
+    let found = encoded_dirs
+        .into_iter()
+        .map(|encoded| {
+            let relative = projects.join(encoded).join(&leaf);
             let lookup = root.regular_lookup(&relative);
-            found.push((relative, lookup));
-            continue;
-        }
-        let files = match root.read_dir_complete(&directory, PROJECT_DIR_SCAN_MAX) {
-            Ok(files) => files,
-            Err(error) if missing_or_hostile(&error) => continue,
-            Err(error) => {
-                found.push((
-                    directory.clone(),
-                    Err(error.context(format!("listing {}", directory.display()))),
-                ));
-                continue;
-            }
-        };
-        if files.len() == PROJECT_DIR_SCAN_MAX {
-            capped = true;
-        }
-        for file in files {
-            let Some(name) = file.to_str() else {
-                continue;
-            };
-            if !wildcard_matches(&leaf, name) {
-                continue;
-            }
-            let relative = directory.join(&file);
-            let lookup = root.regular_lookup(&relative);
-            found.push((relative, lookup));
-        }
-    }
+            (relative, lookup)
+        })
+        .collect();
     Ok((found, capped))
 }
 
@@ -483,62 +363,7 @@ mod tests {
             assert_eq!(store.config_dir_env, "CLAUDE_CONFIG_DIR");
             assert_eq!(store.default_dir, ".claude");
             let layout = transcript_layout(name).expect("bundled Claude declares a layout");
-            assert_eq!(
-                (layout.directory, layout.cwd, layout.prefix, layout.suffix),
-                ("projects", TranscriptCwd::Flattened, "", ".jsonl")
-            );
+            assert_eq!((layout.directory, layout.suffix), ("projects", ".jsonl"));
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_bucket_that_cannot_be_inspected_is_unknown_not_absent() {
-        let layout = TranscriptLayout {
-            directory: "sessions",
-            cwd: TranscriptCwd::Any,
-            prefix: "*_",
-            suffix: ".jsonl",
-        };
-        let store = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(store.path().join("sessions")).unwrap();
-        std::os::unix::fs::symlink("bucket", store.path().join("sessions/bucket")).unwrap();
-        assert_eq!(
-            transcript_lookup(layout, store.path(), "/work", "sid"),
-            None
-        );
-    }
-
-    #[test]
-    fn a_bucket_layout_looks_up_and_lists_a_prefixed_transcript() {
-        let layout = TranscriptLayout {
-            directory: "sessions",
-            cwd: TranscriptCwd::Any,
-            prefix: "*_",
-            suffix: ".jsonl",
-        };
-        let store = tempfile::tempdir().unwrap();
-        let bucket = store.path().join("sessions/--work--");
-        std::fs::create_dir_all(&bucket).unwrap();
-        let file = bucket.join("2026-01-02T03-04-05-678Z_sid.jsonl");
-        std::fs::write(&file, "{}").unwrap();
-        assert_eq!(
-            transcript_lookup(layout, store.path(), "/work", "sid"),
-            Some(true)
-        );
-        assert_eq!(
-            transcript_lookup(layout, store.path(), "/work", "other"),
-            Some(false)
-        );
-        let anchored = AnchoredDir::open(store.path()).unwrap();
-        let (found, capped) = transcripts_by_id(layout, &anchored, "sid").unwrap();
-        assert!(!capped);
-        let (files, unknown) = regular_transcripts(found);
-        assert!(unknown.is_none());
-        assert_eq!(
-            files,
-            [PathBuf::from(
-                "sessions/--work--/2026-01-02T03-04-05-678Z_sid.jsonl"
-            )]
-        );
     }
 }

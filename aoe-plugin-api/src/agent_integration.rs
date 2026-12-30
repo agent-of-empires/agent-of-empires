@@ -82,11 +82,9 @@ pub struct AgentStoreDeclaration {
     #[serde(default = "pin_per_conversation_default")]
     pub pin_per_conversation: bool,
     /// Requires API 75: where one conversation sits in the store, as
-    /// `<dir>/{cwd|*}/<prefix>{id}<suffix>`. `{cwd}` is the agent's working
-    /// directory with every character other than ASCII alphanumerics and `-`
-    /// replaced by `-`; `*` matches any one directory there, such as a bucket.
-    /// `*` in the file name matches any run of characters. A sandboxed
-    /// Structured view fork copies this file into the new session's store.
+    /// `<dir>/{cwd}/{id}<suffix>`. `{cwd}` is the agent's working directory with
+    /// every character other than ASCII alphanumerics and `-` replaced by `-`.
+    /// A sandboxed Structured view fork copies this file into the new session's store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
 }
@@ -94,54 +92,14 @@ pub struct AgentStoreDeclaration {
 /// The parts of [`AgentStoreDeclaration::transcript`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranscriptLayout<'a> {
-    /// Literal directory under the store root before the cwd directory.
     pub directory: &'a str,
-    /// Whether the cwd directory is `{cwd}` or `*`.
-    pub cwd: TranscriptCwd,
-    /// Literal text before `{id}` in the file name, with `*` wildcards.
-    pub prefix: &'a str,
-    /// Literal text after `{id}` in the file name, with `*` wildcards.
     pub suffix: &'a str,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TranscriptCwd {
-    /// `{cwd}`: the working directory with non-alphanumerics (except `-`) replaced by `-`.
-    Flattened,
-    /// `*`: any one directory name, such as a per-cwd bucket.
-    Any,
 }
 
 impl AgentStoreDeclaration {
     pub fn transcript_layout(&self) -> Option<TranscriptLayout<'_>> {
-        let (directories, file) = self.transcript.as_deref()?.rsplit_once('/')?;
-        let (directory, cwd) = directories
-            .rsplit_once('/')
-            .map_or((None, directories), |(dir, cwd)| (Some(dir), cwd));
-        let directory = directory.filter(|directory| !directory.is_empty())?;
-        if directory.contains(['{', '}', '*']) {
-            return None;
-        }
-        let cwd = match cwd {
-            "{cwd}" => TranscriptCwd::Flattened,
-            "*" => TranscriptCwd::Any,
-            _ => return None,
-        };
-        let (prefix, suffix) = file.split_once("{id}")?;
-        if suffix.contains("{id}")
-            || prefix.contains(['{', '}'])
-            || suffix.contains(['{', '}'])
-            || prefix.contains('/')
-            || suffix.contains('/')
-        {
-            return None;
-        }
-        Some(TranscriptLayout {
-            directory,
-            cwd,
-            prefix,
-            suffix,
-        })
+        let (directory, suffix) = self.transcript.as_deref()?.split_once("/{cwd}/{id}")?;
+        Some(TranscriptLayout { directory, suffix })
     }
 }
 

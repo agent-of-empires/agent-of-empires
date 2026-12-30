@@ -115,12 +115,6 @@ pub fn reject_omp_secret_args(extra_args: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn omp_turns() -> StartupTurnOptions {
-        let agent = crate::plugin::bundled_agents::definition("omp").expect("bundled OMP fallback");
-        assert!(agent.startup_turns.is_some());
-        StartupTurnOptions::from_agent(agent)
-    }
-
     /// A declared value option owns its next word, so a capture flag shape there is a value,
     /// while the same words with no declaration still refuse.
     #[test]
@@ -135,18 +129,5 @@ mod tests {
                 .is_err()
         );
         assert!(OmpCliCaptureOptions::parse("-t x --no-session", &declared).is_err());
-    }
-
-    #[test]
-    fn bundled_omp_declaration_reads_its_store_flags() {
-        let options =
-            OmpCliCaptureOptions::parse("--profile p --session-dir /s --cwd /w", &omp_turns())
-                .unwrap();
-        assert_eq!(options.profile.as_deref(), Some("p"));
-        assert_eq!(
-            options.session_dir.as_deref(),
-            Some(std::path::Path::new("/s"))
-        );
-        assert_eq!(options.cwd.as_deref(), Some(std::path::Path::new("/w")));
     }
 }

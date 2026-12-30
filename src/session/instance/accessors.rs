@@ -1498,14 +1498,13 @@ impl Instance {
         let [store] = execution.stores.as_slice() else {
             return None;
         };
-        let layout = crate::session::capture::store::transcript_layout(&execution.agent)?;
-        crate::session::capture::store::transcript_lookup(
-            layout,
+        crate::session::capture::store::transcript_path(
+            crate::session::capture::store::transcript_layout(&execution.agent)?,
             store,
             &execution.cwd.to_string_lossy(),
             sid,
         )
-        .is_some_and(|is_file| is_file)
+        .is_file()
         .then_some(execution)
     }
 

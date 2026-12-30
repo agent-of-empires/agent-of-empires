@@ -31,7 +31,6 @@ use crate::session::anchored_fs::missing_or_hostile;
 use crate::session::capture::is_valid_session_id;
 use crate::session::capture::store::{
     host_store, regular_transcripts, transcript_layout, transcript_name, transcripts_by_id,
-    wildcard_matches,
 };
 use crate::session::config::container_config;
 use crate::session::config::profile_config::resolve_config_or_warn;
@@ -59,14 +58,11 @@ best= odd=
 if [ ! -L "$base" ]; then
   for dir in "$base"/* "$base"/.[!.]* "$base"/..?*; do
     [ -L "$dir" ] && continue
-    set -- "$dir"/$leaf
-    case $leaf in '*'*) set -- "$@" "$dir"/.$leaf ;; esac
-    for file in "$@"; do
-      if [ -L "$file" ]; then odd=1; continue; fi
-      [ -e "$file" ] || continue
-      if [ ! -f "$file" ]; then odd=1; continue; fi
-      if [ -z "$best" ] || [ "$file" -nt "$best" ]; then best=$file; fi
-    done
+    file=$dir/$leaf
+    if [ -L "$file" ]; then odd=1; continue; fi
+    [ -e "$file" ] || continue
+    if [ ! -f "$file" ]; then odd=1; continue; fi
+    if [ -z "$best" ] || [ "$file" -nt "$best" ]; then best=$file; fi
   done
 fi
 if [ -z "$best" ]; then
@@ -437,7 +433,6 @@ fn a_sidecar_takeover_of_claude_carries_account_swaps() {
     let at = |root: &str| {
         let cwd = cwd.to_string_lossy();
         crate::session::capture::store::transcript_path(layout, &home.join(root), &cwd, "sid")
-            .unwrap()
     };
     std::fs::create_dir_all(at("source").parent().unwrap()).unwrap();
     std::fs::write(at("source"), "sid").unwrap();
@@ -527,8 +522,7 @@ fn a_takeover_of_claude_hands_a_structured_row_back_to_its_store() {
         &source,
         &cwd.to_string_lossy(),
         sid,
-    )
-    .unwrap();
+    );
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, "conversation\n").unwrap();
     let mut instance = Instance::new("handoff", project.to_str().unwrap());
@@ -564,7 +558,6 @@ fn another_agent_with_a_declared_store_carries_its_conversation() {
     let at = |root: &str| {
         let cwd = cwd.to_string_lossy();
         crate::session::capture::store::transcript_path(layout, &home.join(root), &cwd, "sid-a")
-            .unwrap()
     };
     std::fs::create_dir_all(at("source").parent().unwrap()).unwrap();
     std::fs::write(at("source"), "thread\n").unwrap();
@@ -603,8 +596,7 @@ fn a_carry_to_an_unfit_destination_writes_nothing() {
     let temp = tempfile::tempdir().unwrap();
     let (source, target) = (temp.path().join("source"), temp.path().join("target"));
     let layout = transcript_layout("claude").unwrap();
-    let path =
-        crate::session::capture::store::transcript_path(layout, &source, "/w", "sid").unwrap();
+    let path = crate::session::capture::store::transcript_path(layout, &source, "/w", "sid");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "x\n").unwrap();
     let execution = |agent: &str, store: &Path| ExecutionBinding {
@@ -1246,12 +1238,7 @@ fn relocate_known_bindings(
         // the binding carries the physical host cwd while the agent wrote
         // the transcript under the container's cwd namespace, so a
         // cwd-derived path would miss the very file the store holds.
-        let (found, capped) = transcripts_by_id(layout, &source, &binding.session_id)?;
-        anyhow::ensure!(
-            !capped,
-            "could not carry conversation {}: the transcript scan stopped at the cap",
-            binding.session_id
-        );
+        let (found, _) = transcripts_by_id(layout, &source, &binding.session_id)?;
         let (relatives, unknown) = regular_transcripts(found);
         if let Some(error) = unknown {
             return Err(error);
@@ -1465,11 +1452,7 @@ fn read_directly(
         }
         root => root?,
     };
-    let (found, capped) = transcripts_by_id(layout, &root, session_id)?;
-    anyhow::ensure!(
-        !capped,
-        "the transcript of {session_id} may lie beyond the scanned directories"
-    );
+    let (found, _) = transcripts_by_id(layout, &root, session_id)?;
     let mut newest: Option<(std::time::SystemTime, PathBuf, File)> = None;
     let mut irregular = false;
     for (relative, lookup) in found {
@@ -1589,19 +1572,9 @@ fn read_through_helper(
         .next()
         .map(|reported| Path::new(OsStr::from_bytes(reported)))
         .filter(|path| {
-            let named = path
-                .file_name()
-                .and_then(OsStr::to_str)
-                .is_some_and(|name| {
-                    if leaf.contains('*') {
-                        wildcard_matches(&leaf, name)
-                    } else {
-                        name == leaf
-                    }
-                });
             path.components()
                 .all(|part| matches!(part, Component::Normal(_)))
-                && named
+                && path.file_name() == Some(OsStr::new(&leaf))
                 && path.parent().and_then(Path::parent) == Some(folder)
         })
         .context("the fork helper reported no path the layout names")?

@@ -3359,8 +3359,9 @@ pub(super) fn validate_managed_arguments(
             || (index == 0 && agent.launch_subcommand == Some(word.as_str()))
         {
         } else if !word.starts_with('-')
-            && index + 1 == words.len()
-            && matches!(backend, Some(Backend::Claude | Backend::Codex))
+            && (agent.startup_turns.is_some()
+                || (index + 1 == words.len()
+                    && matches!(backend, Some(Backend::Claude | Backend::Codex))))
         {
             if argv.forbidden_subcommands.contains(&word.as_str()) {
                 return Err(name_refused_selector(
@@ -5706,6 +5707,43 @@ sandbox = "unsupported"
                 "{arguments}"
             );
         }
+    }
+
+    #[test]
+    fn a_declared_startup_turn_admits_bare_words_but_still_refuses_forbidden_subcommands() {
+        let agent = declared_fixture(
+            "example-helper",
+            r#"
+id = "acme.turns"
+name = "Turns"
+version = "1.0.0"
+api_version = 75
+[[agent_integrations]]
+tool = "example-helper"
+command = "example-helper"
+[agent_integrations.launch.startup_turns]
+switches = ["--yolo"]
+[agent_integrations.launch.managed_argv]
+value_options = ["--model"]
+forbidden_subcommands = ["resume"]
+"#,
+        );
+        agent
+            .with_definition(|agent| {
+                for (arguments, allowed) in [
+                    ("'hello' --model sonnet", true),
+                    ("--model sonnet 'hello'", true),
+                    ("resume", false),
+                ] {
+                    let words = shell_words::split(arguments).unwrap();
+                    assert_eq!(
+                        validate_managed_arguments(agent, &words).is_ok(),
+                        allowed,
+                        "{arguments}"
+                    );
+                }
+            })
+            .unwrap();
     }
 
     #[test]

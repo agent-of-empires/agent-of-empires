@@ -1,6 +1,6 @@
 use aoe_plugin_api::{
-    agent_integration::TranscriptCwd, lucide_icon_name_ok, screenshot_path_ok, ManifestError,
-    PluginManifest, RuntimeSpec, SettingType, UiSlot,
+    lucide_icon_name_ok, screenshot_path_ok, ManifestError, PluginManifest, RuntimeSpec,
+    SettingType, UiSlot,
 };
 
 fn manifest(api_version: u32, body: &str) -> String {
@@ -175,17 +175,7 @@ fn store_transcript_needs_api_75_and_one_shape() {
     let parsed = parse(75, &body("a/b/{cwd}/{id}.jsonl"));
     let store = parsed.agent_integrations[0].store.as_ref().unwrap();
     let layout = store.transcript_layout().unwrap();
-    assert_eq!(
-        (layout.directory, layout.cwd, layout.prefix, layout.suffix),
-        ("a/b", TranscriptCwd::Flattened, "", ".jsonl")
-    );
-    let parsed = parse(75, &body("sessions/*/*_{id}.jsonl"));
-    let store = parsed.agent_integrations[0].store.as_ref().unwrap();
-    let layout = store.transcript_layout().unwrap();
-    assert_eq!(
-        (layout.directory, layout.cwd, layout.prefix, layout.suffix),
-        ("sessions", TranscriptCwd::Any, "*_", ".jsonl")
-    );
+    assert_eq!((layout.directory, layout.suffix), ("a/b", ".jsonl"));
     let errors = invalid(74, &body("projects/{cwd}/{id}.jsonl"));
     let want = "store.transcript requires api_version >= 75";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
@@ -197,7 +187,6 @@ fn store_transcript_needs_api_75_and_one_shape() {
         "projects/{cwd}/{id}.{cwd}",
         "../projects/{cwd}/{id}.jsonl",
         "{cwd}/x/{cwd}/{id}.jsonl",
-        "sessions/*/{id}.a b",
     ] {
         let errors = invalid(75, &body(transcript));
         assert!(

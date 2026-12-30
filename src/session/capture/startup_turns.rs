@@ -12,25 +12,14 @@ pub struct StartupTurnOptions {
     pub optional_value_options: Vec<String>,
 }
 
-impl StartupTurnOptions {
-    /// The options of a declaration, or the empty table when it declares none.
-    pub fn from_agent(agent: &crate::agents::AgentDef<'_>) -> Self {
-        agent.startup_turns.map_or_else(Self::default, Self::from)
-    }
-
-    pub fn from_declared(turns: crate::agents::StartupTurns<'_>) -> Self {
+impl From<crate::agents::StartupTurns<'_>> for StartupTurnOptions {
+    fn from(turns: crate::agents::StartupTurns<'_>) -> Self {
         let owned = |list: &[&str]| list.iter().map(|flag| (*flag).to_owned()).collect();
         Self {
             switches: owned(turns.switches),
             value_options: owned(turns.value_options),
             optional_value_options: owned(turns.optional_value_options),
         }
-    }
-}
-
-impl From<crate::agents::StartupTurns<'_>> for StartupTurnOptions {
-    fn from(turns: crate::agents::StartupTurns<'_>) -> Self {
-        Self::from_declared(turns)
     }
 }
 
@@ -433,7 +422,7 @@ pub(crate) fn flag_takes_value(
         return next.is_some();
     }
     if lists(&declared.optional_value_options) {
-        return next.is_some_and(|value| !value.starts_with('-'));
+        return next.is_some_and(|value| !value.starts_with('-') && !value.is_empty());
     }
     let Some(next) = next else {
         return false;
@@ -477,10 +466,10 @@ pub(crate) fn inspect_shell_syntax(input: &str) -> anyhow::Result<Vec<ShellWordI
                 } else if byte == b'"' {
                     quote = None;
                 } else if matches!(byte, b'$' | b'`') {
-                    anyhow::bail!("OMP extra_args contains opaque shell syntax");
+                    anyhow::bail!("extra_args contains opaque shell syntax");
                 }
             }
-            Some(_) => anyhow::bail!("OMP extra_args contains opaque shell syntax"),
+            Some(_) => anyhow::bail!("extra_args contains opaque shell syntax"),
             None => match byte {
                 b' ' | b'\t' => {
                     if in_word {
@@ -507,7 +496,7 @@ pub(crate) fn inspect_shell_syntax(input: &str) -> anyhow::Result<Vec<ShellWordI
                     in_word = true;
                 }
                 b'$' | b'`' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' | b'#' | b'\n'
-                | b'\r' => anyhow::bail!("OMP extra_args contains opaque shell syntax"),
+                | b'\r' => anyhow::bail!("extra_args contains opaque shell syntax"),
                 _ => in_word = true,
             },
         }
@@ -531,7 +520,7 @@ mod tests {
 
     fn omp() -> StartupTurnOptions {
         let agent = crate::plugin::bundled_agents::definition("omp").expect("bundled OMP fallback");
-        StartupTurnOptions::from_agent(agent)
+        StartupTurnOptions::from(agent.startup_turns.expect("bundled OMP startup turns"))
     }
 
     #[test]
@@ -562,6 +551,18 @@ mod tests {
         assert_eq!(
             strip_startup_prompt("omp -t config 'hi'", "omp", None, &declared).as_deref(),
             Some("omp -t config")
+        );
+    }
+
+    #[test]
+    fn an_optional_value_option_does_not_take_an_empty_word() {
+        let declared = StartupTurnOptions {
+            optional_value_options: vec!["--resume".into()],
+            ..StartupTurnOptions::default()
+        };
+        assert_eq!(
+            strip_startup_prompt("agent --resume ''", "agent", None, &declared).as_deref(),
+            Some("agent --resume")
         );
     }
 
