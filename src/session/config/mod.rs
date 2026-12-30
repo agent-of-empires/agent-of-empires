@@ -2877,7 +2877,7 @@ pub struct WebConfig {
     #[setting(
         label = "Key bar",
         widget = "select",
-        options = "always:Always,keyboard:Only with keyboard",
+        options = "always:Always:Show the key row even when the keyboard is closed,keyboard:Only with keyboard:Show the key row while the keyboard is open",
         web_only,
         web_tab = "terminal",
         global_only,

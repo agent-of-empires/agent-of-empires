@@ -87,3 +87,37 @@ test("search jumps to a field on another tab, highlights it, and opens its Advan
   await expect(page.getByRole("heading", { name: "Defaults", level: 2 })).toBeVisible();
   await expect(page.locator('[data-settings-field="acp.silent_orphan_grace_secs"]')).toBeVisible();
 });
+
+test("terminal limit search highlights the available control", async ({ page }) => {
+  await installMocks(page);
+  await page.goto("/settings/web-terminal");
+
+  const keep = page.getByRole("switch", { name: "Keep terminals open" });
+  await expect(keep).toBeVisible();
+
+  const target = page.locator('[data-settings-anchor="terminal-limit"]');
+  const limit = page.getByRole("spinbutton", { name: "Keep up to" });
+
+  if (await keep.isChecked()) await keep.click();
+
+  const jump = async () => {
+    await page.getByPlaceholder("Search settings...").fill("Keep up to");
+    await page.getByTestId("settings-search-hit-row-terminal-limit").click();
+    await expect(target).toHaveCount(1);
+    await expect(target).toHaveClass(/animate-settings-highlight/);
+  };
+
+  await expect(keep).not.toBeChecked();
+  await jump();
+  await expect(target.getByRole("switch")).toBeVisible();
+  await expect(keep).not.toBeChecked();
+  await expect(limit).toHaveCount(0);
+
+  await keep.click();
+  await expect(keep).toBeChecked();
+  await expect(limit).toBeVisible();
+
+  await jump();
+  await expect(target.getByRole("spinbutton")).toBeVisible();
+  await expect(keep).toBeChecked();
+});

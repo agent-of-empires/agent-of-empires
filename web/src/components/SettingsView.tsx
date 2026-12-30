@@ -1018,16 +1018,20 @@ export function SettingsView({
       case "web-terminal":
         return (
           <div className="space-y-6">
-            <TerminalSettings />
-            <SchemaSection
-              {...common}
-              title="Every browser"
-              description="Saved by AoE, so each browser you use shows the same."
-              section="web"
-              values={web}
-              onlyFields={fieldsOnTab(schema, "web", "web-terminal")}
-              loaded={!!settings}
-              guard={schemaGuard()}
+            <TerminalSettings
+              renderPhoneKeys={(rows) => (
+                <SchemaSection
+                  {...common}
+                  title="Phone keys"
+                  description="The keys and joystick above the phone keyboard."
+                  section="web"
+                  values={web}
+                  onlyFields={fieldsOnTab(schema, "web", "web-terminal")}
+                  loaded={!!settings}
+                  guard={schemaGuard()}
+                  afterRows={rows}
+                />
+              )}
             />
           </div>
         );

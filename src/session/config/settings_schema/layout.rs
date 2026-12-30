@@ -273,7 +273,7 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
         pages: &[
             SettingsPage {
                 blurb: Some("How the terminal in the Web dashboard looks and types."),
-                intro: Some("How the terminal in this dashboard looks and types."),
+                intro: Some("How the terminal in the Web dashboard looks and types."),
                 keywords: &["font", "terminal"],
                 replaces: &["terminal"],
                 web_notice: Some(
