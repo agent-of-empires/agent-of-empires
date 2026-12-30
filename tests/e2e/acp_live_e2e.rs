@@ -2,7 +2,6 @@
 //! (`web/tests/helpers/fakeAcpAgent.mjs`), whose `permission_request` entries
 //! gate the turn until the client decides.
 
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -235,38 +234,42 @@ headers = {{ Authorization = "Bearer bundle-token" }}
 "#,
         remote.display()
     );
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind bundle server");
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .expect("bind bundle server");
     let url = format!("http://{}/bundle", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("bundle fetch");
-        assert!(stream.read(&mut [0; 4096]).expect("read bundle request") > 0);
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bundle}",
-            bundle.len()
-        )
-        .expect("serve bundle");
+    // Dropping the runtime also closes the fixture if daemon startup panics.
+    rt.spawn(async move {
+        let app = axum::Router::new().route(
+            "/bundle",
+            axum::routing::get(move || std::future::ready(bundle.clone())),
+        );
+        axum::serve(listener, app).await.expect("serve bundle");
     });
+    h.remove_env("AOE_SERVE_PASSPHRASE");
     h.set_env("AOE_CITYHALL_MODE", "1");
     h.set_env("AOE_CITYHALL_BUNDLE_URL", url);
     let port = h.start_daemon();
 
     // CityHall derives the project and the structured view itself.
     let compose = || -> String {
-        tokio::runtime::Runtime::new()
-            .expect("tokio runtime")
-            .block_on(async {
-                let response = reqwest::Client::new()
-                    .post(format!("http://127.0.0.1:{port}/api/sessions"))
-                    .json(&serde_json::json!({ "path": "", "tool": "fake-agent" }))
-                    .send()
-                    .await
-                    .expect("POST /api/sessions");
-                let status = response.status();
-                let body: serde_json::Value = response.json().await.expect("create response");
-                assert_eq!(status, reqwest::StatusCode::CREATED, "{body}");
-                body["id"].as_str().expect("session id").to_string()
-            })
+        rt.block_on(async {
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("loopback client")
+                .post(format!("http://127.0.0.1:{port}/api/sessions"))
+                .json(&serde_json::json!({ "path": "", "tool": "fake-agent" }))
+                .send()
+                .await
+                .expect("POST /api/sessions");
+            let status = response.status();
+            let body: serde_json::Value = response.json().await.expect("create response");
+            assert_eq!(status, reqwest::StatusCode::CREATED, "{body}");
+            body["id"].as_str().expect("session id").to_string()
+        })
     };
     let provisioned = |servers: &[serde_json::Value]| {
         servers.iter().find(|s| s["name"] == "bundle-docs").cloned()
