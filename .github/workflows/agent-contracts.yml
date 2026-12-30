@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       latest:
-        description: Also report drift in latest upstream connectors
+        description: Report latest upstream drift instead of checking shipped pins
         type: boolean
         default: false
   workflow_call:
@@ -22,6 +22,7 @@ permissions:
 jobs:
   contracts:
     name: Pinned connectors and runtimes
+    if: '!inputs.latest'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -48,6 +49,7 @@ jobs:
           sudo mkswap /mnt/aoe-swapfile
           sudo swapon /mnt/aoe-swapfile
       - name: Install real agent CLIs
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           version="$(sed -nE 's/^RUN npm install -g opencode-ai@([0-9.]+)$/\1/p' docker/Dockerfile)"
@@ -65,19 +67,63 @@ jobs:
                       agent_contract_sandbox_opencode_version_is_attested; do
             cargo nextest run --locked --lib --run-ignored only --no-tests=fail --no-capture -E "test($test)"
           done
-      # Latest versions diagnose upstream drift; shipped pins above are the gate.
-      - name: Check latest upstream connectors
-        id: latest
-        if: inputs.latest
+
+  latest:
+    name: Latest upstream drift (advisory)
+    if: inputs.latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: $/.github/actions/rust-toolchain
+      - uses: taiki-e/install-action@v2.91.1
+        with:
+          tool: cargo-nextest
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
+      - uses: actions/setup-node@v7.2.0
+        timeout-minutes: 8
+        with:
+          node-version: '22'
+      - name: Add swap
+        run: |
+          sudo fallocate -l 8G /mnt/aoe-swapfile
+          sudo chmod 600 /mnt/aoe-swapfile
+          sudo mkswap /mnt/aoe-swapfile
+          sudo swapon /mnt/aoe-swapfile
+      - name: Build contract tests
+        run: >-
+          cargo nextest run --locked --lib --run-ignored only --no-run
+          -E 'test(agent_contract_latest_)'
+      # Independent installs and tests keep one broken upstream from hiding the other.
+      - name: Check latest Claude connector
+        id: claude
+        timeout-minutes: 5
         continue-on-error: true
         run: |
           set -euo pipefail
-          prefix="$RUNNER_TEMP/latest-connectors"
+          prefix="$RUNNER_TEMP/latest-claude"
           npm install --prefix "$prefix" --no-audit --no-fund \
-            @agentclientprotocol/claude-agent-acp@latest opencode-ai@latest
+            @anthropic-ai/claude-code @agentclientprotocol/claude-agent-acp@latest
+          export PATH="$prefix/node_modules/.bin:$PATH"
           export AOE_TEST_LATEST_ACP_DIR="$prefix/node_modules/.bin"
           cargo nextest run --locked --lib --run-ignored only --no-tests=fail --no-capture \
-            -E 'test(agent_contract_latest_connectors_initialize)'
+            -E 'test(agent_contract_latest_claude_initialize)'
+      - name: Check latest OpenCode connector
+        id: opencode
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/latest-opencode"
+          npm install --prefix "$prefix" --no-audit --no-fund opencode-ai@latest
+          export AOE_TEST_LATEST_ACP_DIR="$prefix/node_modules/.bin"
+          cargo nextest run --locked --lib --run-ignored only --no-tests=fail --no-capture \
+            -E 'test(agent_contract_latest_opencode_initialize)'
       - name: Report upstream drift
-        if: steps.latest.outcome == 'failure'
-        run: echo '::warning::Latest upstream connector check failed. The pinned contracts are unaffected; inspect the latest connector step.'
+        if: steps.claude.outcome == 'failure' || steps.opencode.outcome == 'failure'
+        run: echo '::warning::Latest upstream connector check failed. The pinned contracts are unaffected; inspect the latest connector steps.'

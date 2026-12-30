@@ -11,6 +11,8 @@ mod close;
 mod commands;
 mod config_options;
 mod connection;
+#[cfg(all(test, unix))]
+mod contract_tests;
 mod control;
 mod delete;
 mod errors;
@@ -25,8 +27,6 @@ mod plan;
 mod pre_assignment;
 mod rate_limit;
 mod raw_input;
-#[cfg(all(test, unix))]
-mod real_contract_tests;
 #[cfg(test)]
 mod recovery_tests;
 mod reset;

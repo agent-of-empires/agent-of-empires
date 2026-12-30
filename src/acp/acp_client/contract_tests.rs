@@ -27,7 +27,7 @@ impl ContractEnvironment {
         node.path = std::path::absolute(&node.path).unwrap();
         let cli_environment: Vec<_> = binaries
             .iter()
-            .filter_map(|binary| AdapterRef::Core(*binary).agent_cli())
+            .filter_map(|binary| AdapterRef::Core(binary).agent_cli())
             .map(|cli| {
                 let path = super::find_agent_binary(&cli.binary)
                     .unwrap_or_else(|| panic!("install {} before running contracts", cli.binary));
@@ -169,10 +169,7 @@ async fn agent_contract_pinned_connectors_initialize() {
     }
 }
 
-#[tokio::test]
-#[serial_test::serial]
-#[ignore = "requires npm and network; run cargo test agent_contract_latest_connectors_initialize -- --ignored"]
-async fn agent_contract_latest_connectors_initialize() {
+fn latest_connector_command(binary: &str) -> PathBuf {
     let bin_dir = PathBuf::from(
         std::env::var_os("AOE_TEST_LATEST_ACP_DIR")
             .expect("AOE_TEST_LATEST_ACP_DIR must name the installed node_modules/.bin directory"),
@@ -181,11 +178,25 @@ async fn agent_contract_latest_connectors_initialize() {
         bin_dir.is_absolute(),
         "AOE_TEST_LATEST_ACP_DIR must be absolute"
     );
+    bin_dir.join(binary)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+#[ignore = "requires npm and network; run cargo test agent_contract_latest_claude_initialize -- --ignored"]
+async fn agent_contract_latest_claude_initialize() {
+    let command = latest_connector_command("claude-agent-acp");
     let environment = ContractEnvironment::new(&["claude-agent-acp"]);
-    for (binary, args) in [("claude-agent-acp", vec![]), ("opencode", vec!["acp"])] {
-        let command = bin_dir.join(binary);
-        environment
-            .initialize(command.to_str().unwrap(), &args)
-            .await;
-    }
+    environment.initialize(command.to_str().unwrap(), &[]).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+#[ignore = "requires npm and network; run cargo test agent_contract_latest_opencode_initialize -- --ignored"]
+async fn agent_contract_latest_opencode_initialize() {
+    let command = latest_connector_command("opencode");
+    let environment = ContractEnvironment::new(&[]);
+    environment
+        .initialize(command.to_str().unwrap(), &["acp"])
+        .await;
 }

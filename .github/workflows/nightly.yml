@@ -95,6 +95,13 @@ jobs:
     uses: ./.github/workflows/agent-contracts.yml
     with:
       ref: ${{ github.sha }}
+
+  # Separate from publication's dependencies, even a timed-out upstream cannot hold a release.
+  agent-drift:
+    if: github.repository == 'agent-of-empires/agent-of-empires'
+    uses: ./.github/workflows/agent-contracts.yml
+    with:
+      ref: ${{ github.sha }}
       latest: true
 
   # CI tests debug builds; the shipped binary is a release-profile build, where
