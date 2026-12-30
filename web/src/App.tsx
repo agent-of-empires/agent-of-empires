@@ -73,7 +73,7 @@ import { SCRATCH_GROUP_ID } from "./hooks/useRepoGroups";
 import { useSendFailures } from "./hooks/app/useSendFailures";
 import { useSidebarModel } from "./hooks/app/useSidebarModel";
 import { PluginUiProvider, usePluginPages, usePluginUiEntries } from "./lib/pluginUiContext";
-import { buildPluginPageActions, pluginPagePath } from "./lib/pluginPages";
+import { buildPluginPageActions, buildPluginSearchGroups, pluginPagePath } from "./lib/pluginPages";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
@@ -414,6 +414,7 @@ import { TipsModal } from "./components/TipsModal";
 import { useTips, shouldAutoPopTips } from "./hooks/useTips";
 import type { CommandAction } from "./components/command-palette/types";
 import { useConversationSearch } from "./hooks/useConversationSearch";
+import { usePluginSearch } from "./hooks/usePluginSearch";
 import { BannerStack } from "./components/BannerStack";
 import { useAboutWatch } from "./hooks/useAboutWatch";
 import { SandboxImageProvider } from "./components/SandboxImageProvider";
@@ -2957,6 +2958,11 @@ function AppContent({
   // declared above (near showPalette) so the keyboard handlers can clear it
   // on close/toggle; consumed here.
   const { results: conversationHits, loading: conversationSearching } = useConversationSearch(paletteQuery);
+  const { answers: pluginAnswers, loading: pluginsSearching } = usePluginSearch(
+    paletteQuery,
+    focusMode ? null : pluginPages,
+  );
+  const pluginSearchGroups = useMemo(() => buildPluginSearchGroups(pluginAnswers), [pluginAnswers]);
   const conversationActions = useMemo(
     () =>
       focusMode
@@ -4138,6 +4144,8 @@ function AppContent({
                 ]}
                 onSearchChange={setPaletteQuery}
                 searching={conversationSearching}
+                plugins={pluginSearchGroups}
+                pluginsSearching={pluginsSearching}
               />
 
               {pluginLinkPicker}

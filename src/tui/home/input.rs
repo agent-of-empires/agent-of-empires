@@ -23,8 +23,8 @@ use crate::tui::dialogs::{
     DeleteDialogConfig, DialogResult, GroupDeleteOptions, GroupDeleteOptionsDialog,
     HooksInstallDialog, InfoDialog, NewSessionData, NewSessionDialog, NoAgentsAction,
     PaletteAction, PaletteCommand, PaletteGroup, Pick, PluginLinkOption, ProfilePickerAction,
-    ProjectsDialog, RenameDialog, RenameMode, RepoTrustAction, RestartDialog, Surface, TipsDialog,
-    TipsOutcome, UnifiedDeleteDialog, WorktreeNameDialog,
+    ProjectsDialog, RenameDialog, RenameMode, RepoTrustAction, RestartDialog, SearchPage, Surface,
+    TipsDialog, TipsOutcome, UnifiedDeleteDialog, WorktreeNameDialog,
 };
 use crate::tui::dialogs::{DashboardLaunch, ServeAction, ServeView};
 use crate::tui::diff::{DiffAction, DiffView};
@@ -1594,7 +1594,7 @@ impl HomeView {
             "restart_plugin_view" => {
                 if let Some(page) = self.pending_page_restart.take() {
                     self.exit_live_send_if_active();
-                    self.open_plugin_view(&page, PageIntent::Live, true);
+                    self.open_plugin_view(&page, PageIntent::Live, true, None);
                 }
                 None
             }
@@ -5112,6 +5112,38 @@ impl HomeView {
         }
 
         self.command_palette = Some(CommandPaletteDialog::new(entries));
+        self.update_palette_pages();
+    }
+
+    /// Tell the palette which pages can be searched now. True when that changed.
+    pub(super) fn update_palette_pages(&mut self) -> bool {
+        let Some(palette) = &mut self.command_palette else {
+            return false;
+        };
+        let snapshot = &self.plugin_ui.snapshot;
+        let pages = (snapshot.pages.iter())
+            .filter(|page| page.search && !page.hidden)
+            .map(|page| SearchPage {
+                plugin_id: page.plugin_id.clone(),
+                id: page.id.clone(),
+                title: page.title.clone(),
+                worker: page.search_worker.clone(),
+            })
+            .collect();
+        palette.set_search_pages(pages)
+    }
+
+    /// Ask the plugins once the typing pauses, and show what they answered. True when the palette
+    /// changed.
+    pub fn tick_palette_search(&mut self, now: std::time::Instant) -> bool {
+        let Some(palette) = &mut self.command_palette else {
+            return false;
+        };
+        if let Some(query) = palette.take_due_search(now) {
+            let answers = (self.session_feed).search_plugin_pages(palette.search_pages(), &query);
+            palette.await_answers(answers);
+        }
+        palette.apply_answers()
     }
 
     /// Apply a palette pick: `Key` re-enters the action dispatch with the synthesized
@@ -5184,6 +5216,10 @@ impl HomeView {
             }
             PaletteAction::OpenHomeTerminal => {
                 self.open_home_terminal();
+                None
+            }
+            PaletteAction::OpenPageLink { page, link } => {
+                self.open_page_link(&page, &link);
                 None
             }
             PaletteAction::PluginCommand { fqid, .. } => {

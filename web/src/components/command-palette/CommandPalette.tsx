@@ -1,9 +1,10 @@
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Command, defaultFilter } from "cmdk";
+import { ArrowRight } from "lucide-react";
 import { StatusGlyph } from "../StatusGlyph";
 import { CheatOverlay } from "./CheatOverlay";
-import { GROUP_ORDER, TAB_ORDER, type PaletteTab } from "./groups";
-import type { CommandAction, CommandActionGroup } from "./types";
+import { GROUPS_AFTER_PLUGINS, GROUPS_BEFORE_PLUGINS, type BuiltInGroup, type PaletteTab } from "./groups";
+import type { CommandAction, CommandActionGroup, PluginSearchGroup } from "./types";
 import { Marked } from "./Marked";
 import { matchCheat, type CheatEffect } from "../../lib/cheats";
 import { shortAge } from "../../lib/shortAge";
@@ -17,25 +18,35 @@ const KBD =
 // MENU_ITEM's rows, as cmdk items: cmdk marks the highlighted one with data-selected.
 const ITEM = "flex gap-2 px-3 py-1.5 min-h-9 max-md:py-2 max-md:min-h-11 rounded-lg md:text-body max-md:text-[15px]";
 
-// The cmdk item value; the pre-filter and <Command.Item> must use the same string.
-function actionValue(a: CommandAction): string {
-  return `${a.id} ${[a.title, a.subtitle ?? "", ...(a.keywords ?? [])].join(" ")}`;
+function actionText(a: CommandAction): string {
+  return [a.title, a.subtitle ?? "", ...(a.keywords ?? [])].join(" ");
+}
+
+// What a row is found by.
+function haystack(a: CommandAction): string {
+  return `${a.id} ${actionText(a)}`;
 }
 
 // Short queries scatter-match across id and keywords at ~0.15; real hits score ~0.9.
 const MIN_SCORE = 0.3;
 
-// Shared by the group pre-filter and <Command filter>. Conversation hits were
-// matched server-side by content, so they are always kept.
-function scoreValue(value: string, search: string): number {
-  if (value.startsWith("conversation:")) return 1;
-  if (!search) return 1;
-  const score = defaultFilter!(value, search) ?? 0;
-  return score >= MIN_SCORE ? score : 0;
+// Hits that a plugin's group shows before its "All" row.
+const PLUGIN_HITS_SHOWN = 3;
+
+/** How well a row fits. Conversations matched by content on the server, so their hits are always kept. */
+function score(action: CommandAction, search: string): number {
+  if (!search || action.group === "Conversations") return 1;
+  const fit = defaultFilter!(haystack(action), search) ?? 0;
+  return fit >= MIN_SCORE ? fit : 0;
 }
 
-function matches(a: CommandAction, search: string): boolean {
-  return scoreValue(actionValue(a), search) > 0;
+/** The rows that fit, best first; equal ones keep their order. */
+function matching(actions: CommandAction[], search: string): CommandAction[] {
+  return actions
+    .map((action) => ({ action, fit: score(action, search) }))
+    .filter(({ fit }) => fit > 0)
+    .sort((a, b) => b.fit - a.fit)
+    .map(({ action }) => action);
 }
 
 /** The title with the row's state at its end, and the lines under it. A phone puts the subtitle and the facts on lines
@@ -46,17 +57,18 @@ function RowText({ action, words }: { action: CommandAction; words: RegExp | nul
   return (
     <span className="min-w-0 flex-1">
       <span className="flex min-w-0 items-baseline gap-x-2 max-md:flex-wrap">
-        <span className="truncate max-md:flex-1">
+        {/* On a wide row both grow from nothing up to their text: a long one gets what a short one leaves. */}
+        <span className="flex-1 truncate md:max-w-max">
           <Marked text={title} words={words} />
         </span>
         {subtitle && (
-          <span className="truncate text-meta text-text-secondary md:max-w-1/2 md:shrink-0 max-md:order-last max-md:basis-full">
+          <span className="truncate text-meta text-text-secondary md:max-w-max md:flex-1 max-md:order-last max-md:basis-full">
             <Marked text={subtitle} words={words} />
           </span>
         )}
         {state && (
           <span className={`ml-auto shrink-0 text-meta ${state.className ?? "text-text-muted"}`}>
-            {age ? `${state.text} · ${age}` : state.text}
+            {[state.text, age].filter(Boolean).join(" · ")}
           </span>
         )}
         {shortcut && <kbd className={`${KBD} ml-auto shrink-0 max-md:hidden`}>{shortcut}</kbd>}
@@ -79,14 +91,71 @@ interface Props {
   actions: CommandAction[];
   /** Receives the search text so the host can run a conversation-content search. */
   onSearchChange?: (query: string) => void;
+  /** The conversation search is still out. */
   searching?: boolean;
+  plugins?: PluginSearchGroup[];
+  /** A plugin has not answered the current text yet. */
+  pluginsSearching?: boolean;
 }
 
-export function CommandPalette({ open, onClose, actions, onSearchChange, searching }: Props) {
+interface Section {
+  id: CommandActionGroup;
+  title: string;
+  items: CommandAction[];
+  plugin?: PluginSearchGroup;
+}
+
+const NO_PLUGINS: PluginSearchGroup[] = [];
+
+/** With results of a plugin, what lacks a typed word and only has the letters scattered goes below them. So do settings
+ *  whose title lacks one: they have many keywords. */
+function rankSections(sections: Section[], search: string): Section[] {
+  if (!sections.some(({ plugin, items }) => plugin && items.length > 0)) return sections;
+  const typed = search.trim().toLowerCase().split(/\s+/);
+  const isNamed = (text: string) => typed.every((word) => text.toLowerCase().includes(word));
+  const split = sections.flatMap((section) => {
+    if (section.id !== "Settings") return section;
+    const named = section.items.filter((action) => isNamed(action.title));
+    const rest = section.items.filter((action) => !named.includes(action));
+    if (named.length === 0 || rest.length === 0) return section;
+    return [
+      { ...section, items: named },
+      { ...section, title: "More settings", items: rest },
+    ];
+  });
+  const rank = ({ id, items, plugin }: Section) => {
+    if (plugin) return plugin.stale ? 3 : 1;
+    if (id === "Conversations") return 2;
+    if (!items.some((action) => isNamed(actionText(action)))) return 4;
+    return id !== "Settings" || isNamed(items[0]!.title) ? 0 : 2;
+  };
+  return split.sort((a, b) => rank(a) - rank(b));
+}
+
+export function CommandPalette({
+  open,
+  onClose,
+  actions,
+  onSearchChange,
+  searching,
+  plugins = NO_PLUGINS,
+  pluginsSearching = false,
+}: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const [search, setSearch] = useState("");
   const [activeTab, setActiveTab] = useState<PaletteTab>("All");
+  const [selected, setSelected] = useState("");
+  // The user has moved the highlight; until then it goes to the top row.
+  const [moved, setMoved] = useState(false);
+  const [lastTop, setLastTop] = useState<string | null>(null);
+  // cmdk also highlights rows by itself; only what it does while handling a key or the pointer is the user's.
+  const userEvent = useRef(false);
+  const highlightTop = () => {
+    setMoved(false);
+    setLastTop(null);
+  };
   // `id` is the overlay key, so retyping the same cheat replays it.
   const [cheat, setCheat] = useState<{ effect: CheatEffect; id: number } | null>(null);
 
@@ -101,6 +170,7 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
       return;
     }
     setSearch(value);
+    highlightTop();
     onSearchChange?.(value);
   };
 
@@ -134,6 +204,7 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
       setSearch("");
       setCheat(null);
       setActiveTab("All");
+      highlightTop();
     }
   }
 
@@ -141,32 +212,60 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
   const clearCheat = useCallback(() => setCheat(null), []);
 
   // Only rows that survive the filter, so tabs and the count match what renders.
-  const grouped = useMemo(() => {
-    const map = new Map<CommandActionGroup, CommandAction[]>();
-    for (const g of GROUP_ORDER) map.set(g, []);
-    for (const a of actions) {
-      const arr = map.get(a.group);
-      if (arr && matches(a, search)) arr.push(a);
-    }
-    return map;
-  }, [actions, search]);
+  const sections = useMemo(() => {
+    const builtIn = (id: BuiltInGroup): Section => ({
+      id,
+      title: id,
+      items: matching(
+        actions.filter((action) => action.group === id),
+        search,
+      ),
+    });
+    return [
+      ...GROUPS_BEFORE_PLUGINS.map(builtIn),
+      ...plugins
+        .filter((plugin) => plugin.failed || plugin.actions.length > 0)
+        .map((plugin): Section => ({ id: plugin.id, title: plugin.title, items: plugin.actions, plugin })),
+      ...GROUPS_AFTER_PLUGINS.map(builtIn),
+    ];
+  }, [actions, plugins, search]);
 
+  /** A tab names the plugin too when another group could be meant. */
+  const tabTitle = ({ title, plugin }: Pick<Section, "title" | "plugin">) => {
+    const titles = [...GROUPS_BEFORE_PLUGINS, ...GROUPS_AFTER_PLUGINS, "All", ...plugins.map((other) => other.title)];
+    const same = titles.filter((other) => other.toLowerCase() === title.toLowerCase());
+    return plugin && same.length > 1 ? `${title} · ${plugin.pluginId}` : title;
+  };
+
+  const ranked = useMemo(() => rankSections(sections, search), [sections, search]);
   // Conversations stays reachable while its content search is in flight.
   const tabs = useMemo(
-    () =>
-      TAB_ORDER.filter(
-        (t) => t === "All" || (grouped.get(t)?.length ?? 0) > 0 || (t === "Conversations" && !!searching),
-      ),
-    [grouped, searching],
+    () => [
+      { id: "All" as PaletteTab, title: "All", plugin: undefined },
+      ...sections.filter(({ id, items }) => items.length > 0 || (id === "Conversations" && !!searching)),
+    ],
+    [sections, searching],
   );
 
-  if (activeTab !== "All" && !tabs.includes(activeTab)) setActiveTab("All");
+  if (activeTab !== "All" && !tabs.some((tab) => tab.id === activeTab)) setActiveTab("All");
 
-  const visibleGroups = activeTab === "All" ? GROUP_ORDER : [activeTab];
-  const visibleCount = visibleGroups.reduce((n, g) => n + (grouped.get(g)?.length ?? 0), 0);
+  const visibleSections = activeTab === "All" ? ranked : sections.filter((section) => section.id === activeTab);
+  // An old result on top leaves nothing highlighted, so Enter waits for the answer.
+  const topSection = visibleSections.find(({ items }) => items.length > 0);
+  const top = topSection && !topSection.plugin?.stale ? topSection.items[0]!.id : "";
+  // A result the user may be about to open keeps the highlight when a plugin answers above it.
+  const isResult = ({ id, plugin }: Section) => (plugin ? !plugin.stale : id === "Conversations");
+  const keepsHit =
+    !!lastTop && visibleSections.some((section) => isResult(section) && section.items[0]?.id === selected);
+  if (top !== lastTop) {
+    setLastTop(top);
+    if (!moved && !keepsHit) setSelected(top);
+  }
+  const visibleCount = visibleSections.reduce((n, { items, plugin }) => n + (plugin?.total ?? items.length), 0);
+  const failed = visibleSections.some((section) => section.plugin?.failed);
 
   const words = useMemo(() => wordPattern(search), [search]);
-  const nothing = visibleCount === 0 && !searching;
+  const nothing = visibleCount === 0 && !searching && !pluginsSearching && !failed;
 
   if (!open) return null;
 
@@ -175,14 +274,21 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
     queueMicrotask(() => action.perform());
   };
 
+  const showTab = (id: PaletteTab) => {
+    setActiveTab(id);
+    highlightTop();
+    if (listRef.current) listRef.current.scrollTop = 0;
+  };
+
   const cycleTab = (dir: 1 | -1) => {
     if (tabs.length < 3) return;
-    const i = tabs.indexOf(activeTab);
+    const i = tabs.findIndex((tab) => tab.id === activeTab);
     const next = tabs[(i + dir + tabs.length) % tabs.length];
-    if (next) setActiveTab(next);
+    if (next) showTab(next.id);
   };
 
   const onKeyDown = (e: ReactKeyboardEvent) => {
+    userEvent.current = false;
     if (e.key !== "Tab") return;
     e.preventDefault();
     cycleTab(e.shiftKey ? -1 : 1);
@@ -195,13 +301,21 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
       aria-label="Command palette"
       className={`fixed inset-0 z-[60] flex items-start justify-center ${BACKDROP} animate-fade-in pt-[15vh] max-md:pt-[max(12px,env(safe-area-inset-top))] px-3`}
       onClick={onClose}
+      onKeyDownCapture={() => (userEvent.current = true)}
       onKeyDown={onKeyDown}
       data-testid="command-palette-backdrop"
     >
       <Command
         label="Command palette"
         loop
-        filter={(value, searchText) => scoreValue(value, searchText)}
+        // Filtered and sorted above: cmdk sorts by moving nodes, which rows that arrive later end up out of order in.
+        shouldFilter={false}
+        value={selected}
+        onValueChange={(value) => {
+          if (!userEvent.current) return;
+          setMoved(true);
+          setSelected(value);
+        }}
         className={`${DIALOG} w-full max-w-[600px] overflow-hidden animate-slide-up`}
         onClick={(e) => e.stopPropagation()}
       >
@@ -238,18 +352,18 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
           >
             {tabs.map((tab) => (
               <button
-                key={tab}
+                key={tab.id}
                 type="button"
                 role="tab"
-                aria-selected={activeTab === tab}
-                onClick={() => setActiveTab(tab)}
+                aria-selected={activeTab === tab.id}
+                onClick={() => showTab(tab.id)}
                 className={`shrink-0 px-2.5 py-1 max-md:py-2 rounded-md text-meta font-medium transition-colors ${
-                  activeTab === tab
+                  activeTab === tab.id
                     ? "bg-surface-700 text-text-bright"
                     : "text-text-muted hover:text-text-primary hover:bg-surface-700/50"
                 }`}
               >
-                {tab}
+                {tabTitle(tab)}
               </button>
             ))}
             <span className="flex-1" />
@@ -257,19 +371,36 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
           </div>
         )}
 
-        <Command.List className="max-h-[50vh] max-md:max-h-[50dvh] overflow-y-auto p-1">
+        <Command.List
+          ref={listRef}
+          onPointerMoveCapture={() => (userEvent.current = true)}
+          onPointerMove={() => (userEvent.current = false)}
+          className="max-h-[50vh] max-md:max-h-[50dvh] overflow-y-auto p-1"
+        >
           <Command.Empty className="px-4 py-8 text-center text-sm text-text-muted">
-            Nothing matches “{search.trim()}”
+            {pluginsSearching ? "Searching…" : `Nothing matches “${search.trim()}”`}
           </Command.Empty>
 
-          {visibleGroups.map((groupName) => {
-            const items = grouped.get(groupName) ?? [];
-            const showSpinner = groupName === "Conversations" && !!searching;
-            if (items.length === 0 && !showSpinner) return null;
+          {visibleSections.map(({ id, title, items, plugin }) => {
+            const showSpinner = id === "Conversations" && !!searching;
+            if (items.length === 0 && !showSpinner && !plugin) return null;
+            const inTab = activeTab !== "All";
+            const shown = plugin && !inTab ? items.slice(0, PLUGIN_HITS_SHOWN) : items;
             return (
               <Command.Group
-                key={groupName}
-                heading={groupName}
+                key={`${id} ${title}`}
+                heading={
+                  plugin ? (
+                    <span className="flex">
+                      <span className="min-w-[5ch] shrink-[999] truncate">{title}</span>
+                      <span className="overflow-hidden text-ellipsis whitespace-pre font-normal normal-case tracking-normal">
+                        {` · ${plugin.pluginId}`}
+                      </span>
+                    </span>
+                  ) : (
+                    title
+                  )
+                }
                 // MENU_HEADING, applied to cmdk's own heading element.
                 className="mb-1 [&_[cmdk-group-heading]]:px-3 [&_[cmdk-group-heading]]:pt-2 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:text-[11px] md:[&_[cmdk-group-heading]]:text-meta [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[0.06em] [&_[cmdk-group-heading]]:text-text-dim"
               >
@@ -283,12 +414,13 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
                     <span>Searching conversations…</span>
                   </Command.Item>
                 )}
-                {items.map((action) => (
+                {shown.map((action) => (
                   <Command.Item
                     key={action.id}
-                    value={actionValue(action)}
+                    value={action.id}
+                    disabled={plugin?.stale}
                     onSelect={() => run(action)}
-                    className={`${ITEM} cursor-pointer text-text-secondary data-[selected=true]:bg-surface-700/60 data-[selected=true]:text-text-primary`}
+                    className={`${ITEM} cursor-pointer data-[disabled=true]:cursor-default text-text-secondary data-[selected=true]:bg-surface-700/60 data-[selected=true]:text-text-primary`}
                   >
                     {action.status && (
                       <span className="font-mono text-text-muted w-4 shrink-0 text-center leading-5 max-md:leading-6">
@@ -306,6 +438,29 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
                     <RowText action={action} words={words} />
                   </Command.Item>
                 ))}
+                {plugin && !inTab && plugin.total > shown.length && (
+                  <Command.Item
+                    value={`${id}:all`}
+                    disabled={plugin.stale}
+                    onSelect={() => showTab(id)}
+                    // The palette stays open, so the field keeps the focus.
+                    onMouseDown={(e) => e.preventDefault()}
+                    className={`${ITEM} cursor-pointer data-[disabled=true]:cursor-default items-center text-text-secondary data-[selected=true]:bg-surface-700/60 data-[selected=true]:text-text-primary`}
+                  >
+                    <ArrowRight className="size-4 shrink-0 text-text-muted" />
+                    All {plugin.total} on {title}
+                  </Command.Item>
+                )}
+                {plugin && inTab && plugin.total > shown.length && (
+                  <p className="px-3 py-2 text-meta text-text-muted">
+                    The first {shown.length} of {plugin.total}
+                  </p>
+                )}
+                {plugin?.failed && (
+                  <Command.Item value={`${id}:failed`} disabled className={`${ITEM} items-center text-text-muted`}>
+                    No answer from {title}. Change the text to ask again.
+                  </Command.Item>
+                )}
               </Command.Group>
             );
           })}
