@@ -845,7 +845,7 @@ fn moving_between_repos_that_map_the_agent_differently_refreshes_its_lock_and_vi
         }),
     ];
     let locked = |d: &NewSessionDialog| d.field_indices().yolo == FieldIndices::ABSENT;
-    // Leaving the `pi` lock must drop the forced Yolo, not submit it.
+    // The `pi` lock is shown, never submitted.
     for (from, to, to_locked) in [(&pi, &claude, false), (&claude, &pi, true)] {
         for (name, arrive) in arrivals {
             let mut dialog = NewSessionDialog::new_with_tools(vec!["wrap"], TEST_PATH.to_string());
@@ -865,9 +865,8 @@ fn moving_between_repos_that_map_the_agent_differently_refreshes_its_lock_and_vi
                 "{name} to_locked={to_locked}"
             );
             assert_eq!(locked(&dialog), lock, "{name} to_locked={to_locked}");
-            assert_eq!(
-                submitted(dialog.build_submit_result()).yolo_mode,
-                lock,
+            assert!(
+                !submitted(dialog.build_submit_result()).yolo_mode,
                 "{name} to_locked={to_locked}"
             );
         }
@@ -1690,7 +1689,8 @@ fn an_opted_out_yolo_survives_the_agent_the_form_picks() {
     opt_out(&mut dialog);
     structured(&mut dialog);
     assert_eq!(dialog.field_indices().yolo, FieldIndices::ABSENT, "locked");
-    assert_eq!(yolo(&dialog), (true, true), "the lock");
+    assert!(dialog.effective_yolo(), "the lock is shown");
+    assert_eq!(yolo(&dialog), (false, false), "and not submitted");
     structured(&mut dialog);
     assert_eq!(yolo(&dialog), (false, false), "the lock lifted");
 

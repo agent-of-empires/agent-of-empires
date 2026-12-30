@@ -91,6 +91,21 @@ impl<'a> YoloMode<'a> {
     }
 }
 
+/// Whether a Session never prompts because of the agent it runs now, whatever Yolo choice it
+/// saved. `detect_as` is a custom agent's base, which only a terminal launch is sure to run.
+pub fn session_always_yolo(
+    structured: bool,
+    tool: &str,
+    agent_name: Option<&str>,
+    detect_as: &str,
+) -> bool {
+    let agent = agent_name.filter(|_| structured).unwrap_or(tool);
+    match get_agent(agent) {
+        Some(_) => is_always_yolo(agent),
+        None => !structured && is_always_yolo(detect_as),
+    }
+}
+
 /// Whether the built-in agent `name` always runs in Yolo mode. False for
 /// unknown and custom agents.
 pub fn is_always_yolo(name: &str) -> bool {

@@ -1289,19 +1289,28 @@ impl Instance {
         }
     }
 
+    /// The chosen Yolo mode, or an agent that never prompts. Only the choice is saved, so the
+    /// latter ends with a switch to another agent.
     pub fn is_yolo_mode(&self) -> bool {
-        self.yolo_mode
-            || (!self.is_structured()
-                && self.declared_agent().is_some_and(|agent| {
-                    matches!(
-                        agent
-                            .contribution()
-                            .launch
-                            .as_ref()
-                            .and_then(|launch| launch.yolo.as_ref()),
-                        Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always)
-                    )
-                }))
+        self.yolo_mode || self.agent_always_yolo()
+    }
+
+    fn agent_always_yolo(&self) -> bool {
+        // A plugin's launch declaration decides its own terminal launch.
+        if let Some(agent) = self.declared_agent().filter(|_| !self.is_structured()) {
+            if let Some(launch) = agent.contribution().launch.as_ref() {
+                return matches!(
+                    launch.yolo,
+                    Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always)
+                );
+            }
+        }
+        crate::agents::session_always_yolo(
+            self.is_structured(),
+            &self.tool,
+            self.agent_name.as_deref(),
+            &self.detect_as,
+        )
     }
 
     /// True when this session renders in the structured (ACP) view. Rows

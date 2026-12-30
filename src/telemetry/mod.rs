@@ -236,7 +236,7 @@ fn aggregate_instances(instances: &[Instance]) -> InstanceMetrics {
         if inst.sandbox_info.as_ref().is_some_and(|s| s.enabled) {
             sandboxed += 1;
         }
-        if inst.yolo_mode {
+        if inst.is_yolo_mode() {
             yolo += 1;
         }
 
