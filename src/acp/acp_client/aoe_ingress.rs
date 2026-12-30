@@ -5,7 +5,7 @@ use super::session_identity::Admitted;
 use crate::acp::aoe_meta::lease::{derived_op, LeaseNamespace, LeaseTable, LeaseTableFull};
 use crate::acp::aoe_meta::ordering::{Arrival, ArrivalOrder};
 use crate::acp::aoe_meta::{self, Envelope, Handled, Primitive};
-use crate::acp::state::{Event, IntegrationLostReason};
+use crate::acp::state::{Event, IntegrationLostReason, OpenProxyWork};
 use agent_client_protocol::v1::schema::SessionUpdate;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -115,6 +115,8 @@ impl AoeIngress {
         *self.order.lock().expect("aoe ordering mutex poisoned") = ArrivalOrder::default();
         finished
     }
+
+    pub(super) fn seed_open_work(&self, open: OpenProxyWork, now_ms: i64) {}
 
     /// Whether this connection's agent sent a valid hello.
     pub(super) fn is_proxied(&self) -> bool {
@@ -386,6 +388,7 @@ fn finish_events(open: Vec<(LeaseNamespace, String)>) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::state::WorkflowAgents;
     use agent_client_protocol::v1::schema::{SessionNotification, ToolCall, ToolCallUpdate};
     use serde_json::json;
 
@@ -654,11 +657,39 @@ mod tests {
             .map(|e| match e {
                 Event::BackgroundTaskFinished { task_id, .. } => format!("task:{task_id}"),
                 Event::WorkflowRunFinished { run_id } => format!("run:{run_id}"),
+                Event::BackgroundAgentCompleted {
+                    agent_id, status, ..
+                } => format!("agent:{agent_id}:{status:?}"),
                 _ => panic!("unexpected event"),
             })
             .collect();
         out.sort();
         out
+    }
+
+    #[test]
+    fn seeded_work_the_proxy_never_mentions_again_ends_within_an_hour() {
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
+        let open = || OpenProxyWork {
+            tasks: vec!["t".into()],
+            runs: vec![(
+                "r".into(),
+                WorkflowAgents {
+                    launched: ids(&["done", "open"]),
+                    completed: ids(&["done"]),
+                },
+            )],
+        };
+        let hour = aoe_meta::MAX_LEASE_TTL_MS as i64;
+        let both = [Primitive::BackgroundTask, Primitive::WorkflowRun];
+        let all_ended = ["agent:open:Detached", "run:r", "task:t"];
+        for (claimed, want) in [(&both[..], &all_ended[..]), (&[], &[])] {
+            let i = AoeIngress::default();
+            i.begin_connection(true, claimed.iter().copied().collect());
+            i.seed_open_work(open(), 0);
+            assert!(i.lapsed_events(hour - 1).is_empty(), "{claimed:?}");
+            assert_eq!(finished_ids(&i.lapsed_events(hour)), want, "{claimed:?}");
+        }
     }
 
     #[test]

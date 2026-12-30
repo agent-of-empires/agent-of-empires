@@ -664,6 +664,12 @@ pub struct WorkflowAgents {
     pub completed: std::collections::HashSet<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct OpenProxyWork {
+    pub tasks: Vec<String>,
+    pub runs: Vec<(String, WorkflowAgents)>,
+}
+
 /// A Claude `Workflow` run, from its launch result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowLaunch {
