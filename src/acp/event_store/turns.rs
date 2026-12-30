@@ -233,12 +233,7 @@ const ACTIVE_SUBAGENTS_SQL: &str = "WITH g AS (
      FROM g JOIN acp_events e ON e.session_id = ?1 AND e.seq = g.last
      WHERE json_extract(e.event_json, '$.SubagentUpdated.subagent.state')
            IN ('running', 'requires_action')
-       AND json_extract(e.event_json, '$.SubagentUpdated.subagent.parent_session_id') =
-           (SELECT json_extract(event_json, '$.AcpSessionAssigned.acp_session_id')
-            FROM acp_events
-            WHERE session_id = ?1
-              AND discriminant = 'AcpSessionAssigned'
-            ORDER BY seq DESC LIMIT 1)
+       AND json_extract(e.event_json, '$.SubagentUpdated.subagent.parent_session_id') = ?2
      ORDER BY g.first ASC";
 
 /// Every subagent the log holds after the last `AgentSwitched`.
@@ -689,22 +684,29 @@ impl EventStore {
         .collect()
     }
 
-    /// The session's working subagents, oldest first, for the session list.
-    pub fn active_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
-        query_strings(
-            &self.conn(),
-            ACTIVE_SUBAGENTS_SQL,
-            "active_subagents",
-            session_id,
-        )
-        .iter()
-        .filter_map(
-            |json| match decode_logged(json, session_id, "active_subagents")? {
+    /// The live native session's working children, oldest first, for the session list.
+    pub fn active_subagents(
+        &self,
+        session_id: &str,
+        native_parent_id: &str,
+    ) -> Vec<SubagentRecord> {
+        let conn = self.conn();
+        let what = "active_subagents";
+        let Some(mut stmt) = logged(conn.prepare(ACTIVE_SUBAGENTS_SQL), what, session_id) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map(params![session_id, native_parent_id], |row| {
+            row.get::<_, String>(0)
+        });
+        let Some(rows) = logged(rows, what, session_id) else {
+            return Vec::new();
+        };
+        rows.filter_map(|row| row.ok())
+            .filter_map(|json| match decode_logged(&json, session_id, what)? {
                 Event::SubagentUpdated { subagent, .. } => Some(subagent),
                 _ => None,
-            },
-        )
-        .collect()
+            })
+            .collect()
     }
 
     /// Every subagent the log holds, so a `session/load` replay leaves them as logged.
@@ -1502,13 +1504,9 @@ mod tests {
             grandchild("h", "unlogged"),
             child("b", SubagentState::Idle),
             child("a", SubagentState::RequiresAction),
-            // A `session/load` publishes its children before the assignment.
-            Event::AcpSessionAssigned {
-                acp_session_id: "root".into(),
-            },
         ]);
         record_from(&store, "s", 1, events);
-        let active = store.active_subagents("s");
+        let active = store.active_subagents("s", "root");
         let got: Vec<_> = active.iter().map(|c| c.session_id.as_str()).collect();
         assert_eq!(got, ["a", "c"]);
         assert_eq!(active[0].state, SubagentState::RequiresAction);
