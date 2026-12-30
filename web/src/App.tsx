@@ -2359,11 +2359,12 @@ function AppContent({
   const sheetClosedFor = useRef<string | null>(null);
   const clearTreeFocus = useCallback(() => setTreeFocusPath(null), []);
 
-  // Each change of the open file, its own row showing it again, and each main tab switch counts as an opening.
+  // Each change of the open file or of the main tab shown, and the open file's own row showing it again, counts as
+  // an opening.
   const [openings] = useState(openingGate);
   useEffect(() => {
     openings.opened();
-  }, [openings, selectedFile]);
+  }, [openings, selectedFile, agentTabFor]);
 
   // The `/file` viewer resolves tree paths against the session root.
   const handleOpenProjectFile = useCallback(
@@ -3282,14 +3283,8 @@ function AppContent({
                   <MainViewTabs
                     filePath={selectedFilePath}
                     fileShown={fileShown}
-                    onShowAgent={() => {
-                      openings.opened();
-                      setAgentTabFor(selectedFile);
-                    }}
-                    onShowFile={() => {
-                      openings.opened();
-                      setAgentTabFor(null);
-                    }}
+                    onShowAgent={() => setAgentTabFor(selectedFile)}
+                    onShowFile={() => setAgentTabFor(null)}
                     onCloseFile={handleCloseFile}
                   />
                 )}

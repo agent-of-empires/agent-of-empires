@@ -249,42 +249,60 @@ test("a new file does not replace a file opened from another tab while the Daemo
   await expect.poll(() => read).toEqual(["later.rs"]);
 });
 
-test("a new file does not replace the file whose main tab was picked while the Daemon created it", async ({ page }) => {
-  await mockTerminalApis(page);
-  await openPanelsByDefault(page);
-  await page.setViewportSize({ width: 1280, height: 720 });
-  await page.addInitScript(() =>
-    window.localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true })),
-  );
-  await page.route("**/api/sessions/*/files?*", (r) =>
-    r.fulfill({ json: { entries: [{ name: "a.rs", kind: "file" }], truncated: false } }),
-  );
-  await page.route("**/api/sessions/*/file?*", (r) =>
-    r.fulfill({ json: { content: "", version: "v1", is_binary: false, truncated: false } }),
-  );
-  const created = Promise.withResolvers<void>();
-  await page.route("**/api/sessions/*/files", async (r) => {
-    if (r.request().method() !== "POST") return r.fallback();
-    await created.promise;
-    await r.fulfill({ status: 204 });
+// Shown by a tab click, or the Agent by its shortcut, the main area is not the late file's to take.
+for (const [way, before, after] of [
+  [
+    "a tab click",
+    (page: Page) => page.getByTestId("main-view-tab-agent").click(),
+    (page: Page) => page.getByTestId("main-view-tab-file").click(),
+  ],
+  [
+    "the Agent shortcut",
+    async () => {},
+    async (page: Page) => {
+      await page.keyboard.press("ControlOrMeta+Backquote");
+      await page.keyboard.press("ControlOrMeta+Backquote");
+      await expect(page.getByTestId("main-view-tab-agent")).toHaveAttribute("aria-selected", "true");
+    },
+  ],
+] as const) {
+  test(`a new file does not take the main area back after ${way} while the Daemon created it`, async ({ page }) => {
+    await mockTerminalApis(page);
+    await openPanelsByDefault(page);
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.addInitScript(() =>
+      window.localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true })),
+    );
+    await page.route("**/api/sessions/*/files?*", (r) =>
+      r.fulfill({ json: { entries: [{ name: "a.rs", kind: "file" }], truncated: false } }),
+    );
+    await page.route("**/api/sessions/*/file?*", (r) =>
+      r.fulfill({ json: { content: "", version: "v1", is_binary: false, truncated: false } }),
+    );
+    const created = Promise.withResolvers<void>();
+    await page.route("**/api/sessions/*/files", async (r) => {
+      if (r.request().method() !== "POST") return r.fallback();
+      await created.promise;
+      await r.fulfill({ status: 204 });
+    });
+
+    await page.goto("/session/pinch-test");
+    await page.getByTestId("pane-menu-toggle").click();
+    await page.getByTestId("pane-toggle-files").click();
+    const read = filesRead(page);
+    await page.getByRole("button", { name: "a.rs", exact: true }).click();
+    await before(page);
+    await newFile(page, "new.rs");
+    await after(page);
+
+    const answered = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/files"));
+    created.resolve();
+    await answered;
+    await newFile(page, "later.rs");
+    await expect(page.getByTestId("main-view-tabs")).toContainText("later.rs");
+    await expect.poll(() => read).toEqual(["a.rs", "later.rs"]);
   });
-
-  await page.goto("/session/pinch-test");
-  await page.getByTestId("pane-menu-toggle").click();
-  await page.getByTestId("pane-toggle-files").click();
-  const read = filesRead(page);
-  await page.getByRole("button", { name: "a.rs", exact: true }).click();
-  await page.getByTestId("main-view-tab-agent").click();
-  await newFile(page, "new.rs");
-  await page.getByTestId("main-view-tab-file").click();
-
-  const answered = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/files"));
-  created.resolve();
-  await answered;
-  await newFile(page, "later.rs");
-  await expect(page.getByTestId("main-view-tabs")).toContainText("later.rs");
-  await expect.poll(() => read).toEqual(["a.rs", "later.rs"]);
-});
+}
 
 test("a new file that lands after a Session switch does not open in the new Session", async ({ page }) => {
   await mockTerminalApis(page);
