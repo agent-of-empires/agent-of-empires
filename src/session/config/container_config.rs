@@ -1531,12 +1531,17 @@ fn credential_candidates(
 /// reads an empty file as no credential, so a copy [`sync_shared_credential`]
 /// already folded in cannot come back as a candidate. Runs before every create
 /// and start, since the runtime needs the mountpoint each time it applies the
-/// mounts.
-pub(crate) fn place_shadowed_credential_mountpoints(config: &ContainerConfig) {
+/// mounts. Only the launch's planned stores may be changed; a user directory
+/// with the same `sandbox-v2/<id>` shape is not a managed store.
+pub(crate) fn place_shadowed_credential_mountpoints(
+    config: &ContainerConfig,
+    planned: &[crate::migrations::v033_isolate_sandbox_content::ContentRoot],
+) {
     let volume_at = |target: &Path| {
         config
             .volumes
             .iter()
+            .rev()
             .find(|volume| Path::new(&volume.container_path) == target)
     };
     for container_path in &config.shared_credential_mounts {
@@ -7102,10 +7107,42 @@ mod tests {
         for (dir, emptied) in [(&store, true), (&host, false)] {
             let copy = dir.join(".credentials.json");
             fs::write(&copy, credential(1)).unwrap();
-            place_shadowed_credential_mountpoints(&config_for(dir));
+            place_shadowed_credential_mountpoints(&config_for(dir), &planned);
             let kept = fs::read_to_string(&copy).unwrap() == credential(1);
             assert_eq!(!kept, emptied, "{}", dir.display());
         }
+
+        // The name alone grants no authority over a user-supplied config bind.
+        let user_dir = home
+            .path()
+            .join("user-config")
+            .join(SANDBOX_PRIVATE_SUBDIR)
+            .join("aaaaaaaaaaaaaaaa");
+        fs::create_dir_all(&user_dir).unwrap();
+        let user_copy = user_dir.join(".credentials.json");
+        fs::write(store.join(".credentials.json"), credential(1)).unwrap();
+        let mut user_config = config_for(&store);
+        user_config.volumes.push(VolumeMount {
+            host_path: user_dir.to_string_lossy().into_owned(),
+            container_path: "/root/.claude".to_string(),
+            read_only: false,
+        });
+        place_shadowed_credential_mountpoints(&user_config, &planned);
+        assert!(!user_copy.exists());
+        fs::write(&user_copy, credential(1)).unwrap();
+        place_shadowed_credential_mountpoints(&user_config, &planned);
+        assert_eq!(fs::read_to_string(&user_copy).unwrap(), credential(1));
+        fs::remove_file(&user_copy).unwrap();
+        fs::create_dir(&user_copy).unwrap();
+        let private = user_copy.join("private");
+        fs::write(&private, "private contents").unwrap();
+        place_shadowed_credential_mountpoints(&user_config, &planned);
+        assert!(fs::symlink_metadata(&user_copy).unwrap().is_dir());
+        assert_eq!(fs::read_to_string(&private).unwrap(), "private contents");
+        assert_eq!(
+            fs::read_to_string(store.join(".credentials.json")).unwrap(),
+            credential(1)
+        );
 
         let copy = store.join(".credentials.json");
         let explicit = root.join("explicit.json");
@@ -7113,11 +7150,11 @@ mod tests {
         fs::write(&copy, credential(1)).unwrap();
         let mut overridden = config_for(&store);
         overridden.volumes[0].host_path = explicit.to_string_lossy().into_owned();
-        place_shadowed_credential_mountpoints(&overridden);
+        place_shadowed_credential_mountpoints(&overridden, &planned);
         assert_eq!(fs::read_to_string(&copy).unwrap(), credential(1));
         // A first create still needs the mountpoint under that bind.
         fs::remove_file(&copy).unwrap();
-        place_shadowed_credential_mountpoints(&overridden);
+        place_shadowed_credential_mountpoints(&overridden, &planned);
         assert_eq!(fs::read_to_string(&copy).unwrap(), "");
 
         // The copy stays while the fold has not put its login into the shared file.
@@ -7131,7 +7168,7 @@ mod tests {
         ] {
             fs::write(&shared, unfolded).unwrap();
             fs::write(&copy, &copy_content).unwrap();
-            place_shadowed_credential_mountpoints(&config_for(&store));
+            place_shadowed_credential_mountpoints(&config_for(&store), &planned);
             assert_eq!(
                 fs::read_to_string(&copy).unwrap(),
                 copy_content,
@@ -7146,15 +7183,22 @@ mod tests {
         fs::write(&outside, "token").unwrap();
         fs::remove_file(&copy).unwrap();
         std::os::unix::fs::symlink(&outside, &copy).unwrap();
-        place_shadowed_credential_mountpoints(&config_for(&store));
+        place_shadowed_credential_mountpoints(&config_for(&store), &planned);
         assert!(fs::symlink_metadata(&copy).unwrap().is_file());
         assert_eq!(fs::read_to_string(&outside).unwrap(), "token");
 
         // As is a directory left by a runtime that got that far.
         fs::remove_file(&copy).unwrap();
         fs::create_dir(&copy).unwrap();
-        place_shadowed_credential_mountpoints(&config_for(&store));
+        place_shadowed_credential_mountpoints(&config_for(&store), &planned);
         assert!(fs::symlink_metadata(&copy).unwrap().is_file());
+
+        let alias = home.path().join("config-alias");
+        std::os::unix::fs::symlink(&host, &alias).unwrap();
+        let alias_store = alias.join(SANDBOX_PRIVATE_SUBDIR).join("aaaaaaaaaaaaaaaa");
+        fs::remove_file(&copy).unwrap();
+        place_shadowed_credential_mountpoints(&config_for(&alias_store), &planned);
+        assert!(copy.is_file());
     }
 
     /// The `[sandbox]` run-policy fields flow from user config into the

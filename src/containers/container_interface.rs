@@ -273,7 +273,10 @@ impl ContainerConfig {
             let (Some(wanted), Some(actual)) = (source(&self.volumes), source(attached)) else {
                 return false;
             };
-            crate::session::config::container_config::same_credential_source(&actual, &wanted)
+            crate::session::config::container_config::same_credential_source(
+                std::path::Path::new(&actual.host_path),
+                std::path::Path::new(&wanted.host_path),
+            )
         })
     }
 

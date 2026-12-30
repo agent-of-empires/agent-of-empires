@@ -685,6 +685,7 @@ impl Instance {
         // or a defaulted config would remove a valid container. A failed reload
         // still permits reuse, never removal.
         let mut wrong_tool = false;
+        let mut reuse_reload_error = None;
         if container.exists()? {
             admitted = false;
             let reloaded = self.try_reconcile_from_store(store);
@@ -711,6 +712,7 @@ impl Instance {
                     error = %format_args!("{error:#}"),
                     "failed to reload disk state before reusing the sandbox container; using in-memory value"
                 );
+                reuse_reload_error = Some(error);
             }
         }
         // A reload above may have replaced the tool; it is planned from the
@@ -726,6 +728,13 @@ impl Instance {
         let declaration = planned.declaration.clone();
         let selection = container_config::ContainerAgentSelection::for_launch(&declaration);
         let command = selection.command.unwrap_or_default();
+        let credential_stores = container_config::sandbox_content_roots(
+            selection.tool,
+            selection.command,
+            &profile_config.session,
+            &dirs::home_dir().context("cannot resolve the home directory for the sandbox store")?,
+            &self.id,
+        )?;
         // Before admission, which may already add an agent's files to the store.
         if !admitted {
             self.check_config_dirs(&declaration, profile_config)?;
@@ -877,6 +886,11 @@ impl Instance {
             // mounts only the store, whose copy the come-up no longer
             // refreshes.
             if obsolete || container.shared_credential_mounts_match(&config)? == Some(false) {
+                if let Some(error) = reuse_reload_error {
+                    return Err(error.context(
+                        "cannot confirm the session before removing its sandbox container",
+                    ));
+                }
                 if acp_workspace_guard {
                     self.ensure_config_mounts_project(&config)?;
                 }
@@ -984,7 +998,7 @@ impl Instance {
         );
         checkpoint()?;
         container.remove_stranded_named_ignore_volumes(&self.id, &stranded);
-        container_config::place_shadowed_credential_mountpoints(&config);
+        container_config::place_shadowed_credential_mountpoints(&config, &credential_stores);
         checkpoint()?;
         // Held across create so the inode cannot be freed and reused meanwhile.
         let root_before = Self::open_workspace_root(&config);
@@ -3499,6 +3513,7 @@ mod tests {
         let calls_path = temp.path().join("runtime-calls");
         let label_path = temp.path().join("tool-label");
         let removed_path = temp.path().join("removed");
+        let mounts_path = temp.path().join("mounts");
         // A stopped container carrying the tool label read from `label_path`.
         // Removal makes it absent; every other call fails, so the launch stops
         // before tmux.
@@ -3508,10 +3523,11 @@ mod tests {
              if [ \"$1\" = image ]; then exit 0; fi\n\
              if [ \"$1\" = container ] && [ \"$2\" = inspect ]; then\n\
              if [ -e '{removed}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
-             if [ \"$#\" -eq 3 ]; then echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]'; exit 0; fi\n\
+             if [ \"$#\" -eq 3 ]; then cat '{mounts}'; exit 0; fi\n\
              case \"$*\" in\n\
              *agent-tool*) cat '{label}' ;;\n\
              *sandbox-store-generation*) echo 2 ;;\n\
+             *shared-credential-mounts*) echo /root/.claude/.credentials.json ;;\n\
              *State.Running*) echo false ;;\n\
              esac\n\
              exit 0\n\
@@ -3520,8 +3536,9 @@ mod tests {
             calls = calls_path.display(),
             removed = removed_path.display(),
             label = label_path.display(),
+            mounts = mounts_path.display(),
         );
-        for binary in ["docker", "podman", "container"] {
+        for binary in ["docker", "podman", "container", "security"] {
             let path = bin.join(binary);
             std::fs::write(&path, &script).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3561,6 +3578,10 @@ mod tests {
             (("codex", ""), "", Disk::Absent, 0, Some(".codex")),
             (("codex", ""), "claude", Disk::Corrupt, 0, None),
             (("codex", ""), "codex", Disk::Corrupt, 0, Some(".codex")),
+            // Its label matches, but its changed credential source requires a
+            // replacement, which a failed reload must not remove.
+            (("claude", ""), "claude", Disk::Corrupt, 0, Some(".claude")),
+            (("claude", ""), "claude", Disk::Absent, 1, Some(".claude")),
             (
                 ("claude", ""),
                 "claude",
@@ -3603,6 +3624,17 @@ mod tests {
                 let _ = std::fs::remove_dir_all(temp.path().join(root).join("sandbox-v2"));
             }
             std::fs::write(&label_path, built_for).unwrap();
+            let credential_source = if tool == "claude" {
+                temp.path().join("previous-credential.json")
+            } else {
+                temp.path().join(".claude/sandbox-v2/.credentials.json")
+            };
+            let inspected = serde_json::json!([{
+                "Id": "fake", "State": {"Running": false},
+                "Mounts": [{"Type": "bind", "Source": credential_source,
+                            "Destination": "/root/.claude/.credentials.json", "RW": true}]
+            }]);
+            std::fs::write(&mounts_path, inspected.to_string()).unwrap();
             let mut instance = Instance::new("tool label", project.to_str().unwrap());
             instance.tool = tool.to_string();
             instance.detect_as = detect_as.to_string();
@@ -3659,7 +3691,7 @@ mod tests {
             let calls = std::fs::read_to_string(&calls_path).unwrap_or_default();
             let removals = calls
                 .lines()
-                .filter(|line| line.starts_with("rm -f") && line.ends_with(&container))
+                .filter(|line| line.starts_with("rm ") && line.ends_with(&container))
                 .count();
             let case = format!("{tool}/{detect_as} built_for={built_for:?}: {error:#}\n{calls}");
             assert_eq!(removals, expected_removals, "{case}");
