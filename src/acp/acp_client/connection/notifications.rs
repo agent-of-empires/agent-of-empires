@@ -444,8 +444,7 @@ impl Shared {
         *ended_ms != 0 && now_ms() - ended_ms < LATE_ECHO_GRACE_MS && text.text.trim() == prompt
     }
 
-    /// What a session response offers. An agent can report its options in an update alone, which is
-    /// read before the response.
+    /// The channels of a session response, or of the updates before it if it has no options.
     pub(super) fn channels(
         &self,
         modes: Option<&SessionModeState>,

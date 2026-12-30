@@ -373,6 +373,9 @@ export function reducer(state: AcpState, action: Action): AcpState {
         ...emptyAcpState(),
         optimisticRows: state.optimisticRows.filter((r) => r.notSent || r.unconfirmed),
         dismissedLabels: state.dismissedLabels,
+        configOptionSwitchFailed: joinFailures(
+          openFailures(state.configOptionSwitchFailed).filter((failure) => failure.dismissed),
+        ),
         queuedPrompts: state.queuedPrompts.filter((q) => q.pending),
         // Their DELETEs are still in flight, and edits stay refused until each settles.
         unresolvedRemovals: state.unresolvedRemovals,

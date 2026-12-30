@@ -154,7 +154,9 @@ export interface ConfigOptionSwitchFailure {
 
 /** Every failure still open, newest first. */
 export function openFailures(failure: ConfigOptionSwitchFailure | null | undefined): ConfigOptionSwitchFailure[] {
-  return failure ? [failure, ...(failure.earlier ?? [])] : [];
+  if (!failure) return [];
+  const { earlier = [], ...newest } = failure;
+  return [newest, ...earlier];
 }
 
 export function joinFailures([newest, ...earlier]: ConfigOptionSwitchFailure[]): ConfigOptionSwitchFailure | null {

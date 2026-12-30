@@ -9,7 +9,7 @@ use crate::acp::transcript::LOAD_FAILED_PREFIX;
 use agent_client_protocol::v1::schema::{
     ForkSessionRequest, ForkSessionResponse, InitializeResponse, LoadSessionRequest,
     LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse, SessionConfigId,
-    SessionId,
+    SessionConfigOption, SessionId, SessionModeState,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, JsonRpcRequest};
@@ -584,6 +584,19 @@ impl Session {
         result
     }
 
+    /// What a new session offers. A runner sends the reply ahead of the updates that came before
+    /// it, and they can have the options that the reply lacks.
+    async fn offered(
+        &self,
+        modes: Option<&SessionModeState>,
+        options: Option<Vec<SessionConfigOption>>,
+    ) -> SessionChannels {
+        if let (None, Some(control)) = (&options, self.control.as_ref()) {
+            control.session_replayed().await;
+        }
+        self.shared.channels(modes, options)
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "Fork and replay decisions use separate caller-supplied capabilities and history"
@@ -630,7 +643,7 @@ impl Session {
                         "session/fork succeeded, captured forked acp_session_id"
                     );
                     let options = resp.config_options.clone();
-                    self.channels = self.shared.channels(resp.modes.as_ref(), options);
+                    self.channels = self.offered(resp.modes.as_ref(), options).await;
                     if let Some(modes) = resp.modes.as_ref() {
                         self.shared.emit(modes_available_event(modes)).await;
                     }
@@ -713,7 +726,7 @@ impl Session {
                         "session/load succeeded; suppressing post-load history replay"
                     );
                     let options = resp.config_options.clone();
-                    self.channels = self.shared.channels(resp.modes.as_ref(), options);
+                    self.channels = self.offered(resp.modes.as_ref(), options).await;
                     self.shared.pre_assignment.mark_assigned();
                     self.shared
                         .emit(Event::AcpSessionAssigned {
@@ -793,7 +806,7 @@ impl Session {
             "session/new succeeded, captured acp_session_id"
         );
         let options = new_session.config_options.clone();
-        self.channels = self.shared.channels(new_session.modes.as_ref(), options);
+        self.channels = self.offered(new_session.modes.as_ref(), options).await;
         if let Some(modes) = &new_session.modes {
             self.shared.emit(modes_available_event(modes)).await;
         }

@@ -746,15 +746,21 @@ pub fn is_record_executing(rec: &WorkerRecord) -> bool {
     same_birth && executing
 }
 
+/// Whether the record's runner has surely exited. A lookup that fails proves nothing.
+pub fn has_exited(rec: &WorkerRecord) -> bool {
+    let replaced = rec.runner_identity.as_ref().is_some_and(|expected| {
+        crate::process::process_birth_identity(rec.pid)
+            .is_ok_and(|actual| actual.as_ref() != Some(expected))
+    });
+    replaced || crate::process::process_executing(rec.pid).is_ok_and(|executing| !executing)
+}
+
 /// A scope from an earlier boot is gone, and asking systemd about it could fail.
 fn exited_this_boot(rec: &WorkerRecord) -> bool {
     let Some(expected) = &rec.runner_identity else {
         return false;
     };
-    crate::process::boot_id().as_ref() == Some(&expected.boot_id)
-        && (crate::process::process_birth_identity(rec.pid)
-            .is_ok_and(|actual| actual.as_ref() != Some(expected))
-            || crate::process::process_executing(rec.pid).is_ok_and(|executing| !executing))
+    crate::process::boot_id().as_ref() == Some(&expected.boot_id) && has_exited(rec)
 }
 
 fn expected_socket(rec: &WorkerRecord) -> std::path::PathBuf {

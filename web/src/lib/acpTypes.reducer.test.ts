@@ -129,10 +129,12 @@ describe("applyReducedState (Tier 1.2)", () => {
     let state = applyReducedState(emptyAcpState(), both);
     expect(shown(state)).toEqual(["effort", "model"]);
     state = reducer(state, { kind: "dismiss_config_option_switch_failed" });
-    state = applyReducedState(state, both);
+    // The state is rebuilt once the daemon has dropped the events after its cursor.
+    state = applyReducedState(reducer(state, { kind: "reset" }), both);
     expect(shown(state)).toEqual([]);
-    state = ev(state, 5, { ConfigOptionSwitchFailed: refused("model", "new") });
+    for (const seq of [4, 5]) state = ev(state, seq, { ConfigOptionSwitchFailed: refused("model", "new") });
     expect(shown(state)).toEqual(["model"]);
+    expect(state.configOptionSwitchFailed?.earlier?.[0]).not.toHaveProperty("earlier");
     // A snapshot from before that refusal doesn't take it back; a later one without it does.
     expect(shown(applyReducedState(state, reducedState(), [], 4))).toEqual(["model"]);
     expect(applyReducedState(state, reducedState(), [], 5).configOptionSwitchFailed).toBeNull();

@@ -190,15 +190,10 @@ async fn next_worker_takes_picks(state: &Arc<AppState>, id: &str) -> bool {
 }
 
 async fn no_runner_left(id: &str) -> bool {
-    use crate::process::worker_registry::{is_record_executing, load_strict};
+    use crate::process::worker_registry::{has_exited, load_strict};
     let id = id.to_string();
-    tokio::task::spawn_blocking(move || match load_strict(&id) {
-        Ok(None) => true,
-        // A process that can't be identified may be the runner.
-        Ok(Some(left)) => {
-            crate::process::process_birth_identity(left.pid).is_ok() && !is_record_executing(&left)
-        }
-        Err(_) => false,
+    tokio::task::spawn_blocking(move || {
+        load_strict(&id).is_ok_and(|left| left.is_none_or(|record| has_exited(&record)))
     })
     .await
     .unwrap_or(false)
