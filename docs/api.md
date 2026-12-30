@@ -872,6 +872,46 @@ Nothing is written when a request is refused with a `4xx` status. A `500` or
 `503` can come after the move was written in full or in part, so read the
 Groups again before retrying.
 
+## GET /api/sessions/summary
+
+A read-only summary of live sessions from the same published runtime snapshot as
+`GET /api/sessions`. Archived and trashed sessions are always excluded; there
+are no query parameters. CityHall mode includes only structured sessions, just
+like its sessions list.
+
+```json
+{
+  "statuses": {"Running": 2, "Waiting": 1},
+  "pending_approvals": 1,
+  "last_activity": "2026-12-30T10:00:00+00:00",
+  "last_error": null,
+  "incomplete": false
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `statuses` | Counts by the observed PascalCase status names, such as `Running`, `Waiting` and `Stopped`. A missing key means zero. |
+| `pending_approvals` | Total projected pending approvals that can still be settled, not leftover requests from stopped workers. |
+| `last_activity` | Greatest `last_accessed_at` among the live sessions, as an RFC3339 timestamp or `null` when none has one. This is user interaction (viewing or messaging), not agent output. Timestamps are compared by instant, including their offsets. |
+| `last_error` | Non-null error from the most recently accessed live session that has one, cut to the first 200 Unicode characters without an ellipsis. Sessions without an access timestamp sort before dated sessions; ties keep the first row in canonical order. `null` when no live session has an error. |
+| `incomplete` | `true` when the published runtime health is not healthy. Counts and activity may reflect incomplete data; do not infer deletion or complete absence from them. |
+
+An empty live set returns `{"statuses":{},"pending_approvals":0,"last_activity":null,"last_error":null,"incomplete":false}`
+when runtime health is healthy. Health still determines `incomplete` when empty.
+The response carries `aoe-runtime-epoch` and `aoe-runtime-revision` for its
+snapshot and `Cache-Control: private, no-cache`.
+
+The normal [authentication](#authentication) rules apply, including in
+CityHall mode: use `Authorization: Bearer <token>` on a token-authenticated
+Daemon. A passphrase-gated Daemon also requires its login session and device
+binding; a bearer token does not bypass that wall. Session-scoped MCP and
+plugin credentials do not authenticate this REST endpoint.
+
+CityHall permits `GET /api/sessions/status/ws` for prompt status updates, but a
+slow poll of this summary is still needed: approvals and user activity can
+change without a status move. The WebSocket does not send summary frames.
+
 ## GET /api/sessions
 
 List sessions. Returns every session by default, including trashed and
