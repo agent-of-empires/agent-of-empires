@@ -9,7 +9,8 @@ use super::{
 };
 use crate::acp::approvals::{Approval, Nonce};
 use crate::acp::state::{
-    BackgroundTaskLaunch, Event, MonitorTask, Plan, SubagentRecord, TurnIdentity, WorkflowAgents,
+    BackgroundTaskLaunch, Event, MonitorTask, OpenProxyWork, Plan, SubagentRecord, TurnIdentity,
+    WorkflowAgents,
 };
 use crate::events;
 use crate::time::Timestamp;
@@ -247,8 +248,13 @@ const LOGGED_SUBAGENT_IDS_SQL: &str = "SELECT DISTINCT
                              AND discriminant = 'AgentSwitched'), 0)";
 
 /// The agents of workflow run `run_id` the log has launched, and those of
-/// them it has completed.
-fn workflow_agents(conn: &rusqlite::Connection, session_id: &str, run_id: &str) -> WorkflowAgents {
+/// them it has completed, a `Detached` one only if `detached_completes`.
+fn workflow_agents(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    run_id: &str,
+    detached_completes: bool,
+) -> WorkflowAgents {
     let what = "workflow_agents";
     let ids = |sql: &str| -> std::collections::HashSet<String> {
         let Some(mut stmt) = logged(conn.prepare_cached(sql), what, session_id) else {
@@ -264,6 +270,11 @@ fn workflow_agents(conn: &rusqlite::Connection, session_id: &str, run_id: &str) 
          WHERE session_id = ?1
            AND discriminant = 'BackgroundAgentLaunched'
            AND json_extract(event_json, '$.BackgroundAgentLaunched.workflow.run_id') = ?2";
+    let reported = if detached_completes {
+        ""
+    } else {
+        "AND json_extract(event_json, '$.BackgroundAgentCompleted.status') IS NOT 'detached'"
+    };
     WorkflowAgents {
         launched: ids(LAUNCHED),
         completed: ids(&format!(
@@ -271,7 +282,8 @@ fn workflow_agents(conn: &rusqlite::Connection, session_id: &str, run_id: &str) 
              FROM acp_events
              WHERE session_id = ?1
                AND discriminant = 'BackgroundAgentCompleted'
-               AND json_extract(event_json, '$.BackgroundAgentCompleted.agent_id') IN ({LAUNCHED})"
+               AND json_extract(event_json, '$.BackgroundAgentCompleted.agent_id') IN ({LAUNCHED})
+               {reported}"
         )),
     }
 }
@@ -790,10 +802,33 @@ impl EventStore {
         ));
         for launch in &mut launches {
             if let Some(workflow) = &launch.workflow {
-                launch.workflow_agents = workflow_agents(&conn, session_id, &workflow.run_id);
+                launch.workflow_agents = workflow_agents(&conn, session_id, &workflow.run_id, true);
             }
         }
         launches
+    }
+
+    /// The open tasks and runs a proxy may own: no monitors, no core workflows.
+    pub fn open_proxy_work(&self, session_id: &str) -> OpenProxyWork {
+        let conn = self.conn();
+        let tasks = task_launches(&conn, UNRESOLVED_BACKGROUND_TASKS_SQL, false, session_id)
+            .into_iter()
+            .filter(|launch| launch.workflow.is_none())
+            .map(|launch| launch.task_id)
+            .collect();
+        let runs = query_strings(
+            &conn,
+            UNRESOLVED_WORKFLOW_RUNS_SQL,
+            "open_proxy_work",
+            session_id,
+        )
+        .into_iter()
+        .map(|run_id| {
+            let agents = workflow_agents(&conn, session_id, &run_id, false);
+            (run_id, agents)
+        })
+        .collect();
+        OpenProxyWork { tasks, runs }
     }
 
     /// The same rows as [`Self::unresolved_background_agent_ids`], carrying

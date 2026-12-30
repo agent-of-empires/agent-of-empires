@@ -26,6 +26,8 @@ struct Frame {
     /// Whether its lease may be taken: live, not replayed history. Decided on
     /// arrival, as a held frame is released after the load ends.
     admit_leases: bool,
+    /// Replayed at the session commit, not by a `session/load`.
+    replayed: bool,
     /// The prompt epoch when the frame arrived, not when it is released.
     epoch: u64,
     /// The last turn a report on this frame may count for, taken on arrival too.
@@ -49,8 +51,8 @@ pub(super) struct Delivered {
     pub(super) local_prompt_signals: bool,
     pub(super) epoch: u64,
     pub(super) turn: u64,
-    /// Set when its lifecycle primitives may be applied: live, not replayed
-    /// history, and the lease they derive was taken.
+    /// Set when its lifecycle primitives may be applied: live, with the lease
+    /// they derive taken, or a replayed end of work still open.
     pub(super) lifecycle: Option<Lifecycle>,
     /// `ephemeral: true`: only its signals are read, the update never reaches the reducer.
     pub(super) ephemeral: bool,
@@ -130,7 +132,27 @@ impl AoeIngress {
         finished
     }
 
-    pub(super) fn seed_open_work(&self, open: OpenProxyWork, now_ms: i64) {}
+    /// Leases the claimed work the log left open, so it ends within the longest
+    /// ttl even if the proxy never mentions it again.
+    pub(super) fn seed_open_work(&self, open: OpenProxyWork, now_ms: i64) {
+        let lease = |namespace, id: &str| {
+            let op = derived_op(id, RunState::Started, Some(aoe_meta::MAX_LEASE_TTL_MS));
+            self.leases.apply_all(&[(namespace, op)], now_ms).is_ok()
+        };
+        if self.handles(Primitive::BackgroundTask) {
+            for id in &open.tasks {
+                lease(LeaseNamespace::BackgroundTask, id);
+            }
+        }
+        if self.handles(Primitive::WorkflowRun) {
+            let mut runs = self.run_agents();
+            for (id, agents) in open.runs {
+                if lease(LeaseNamespace::WorkflowRun, &id) {
+                    runs.insert(id, agents);
+                }
+            }
+        }
+    }
 
     /// Whether this connection's agent sent a valid hello.
     pub(super) fn is_proxied(&self) -> bool {
@@ -243,10 +265,12 @@ impl AoeIngress {
             key: envelope.as_ref().map(|e| e.key.as_str()),
             after_adapter_sequence: envelope.as_ref().and_then(|e| e.after_adapter_sequence),
         };
+        let loading = self.loading_history.load(Ordering::Relaxed);
         let frame = Frame {
             admitted,
             local_prompt_signals,
-            admit_leases: local_prompt_signals && !self.loading_history.load(Ordering::Relaxed),
+            admit_leases: local_prompt_signals && !loading,
+            replayed: !local_prompt_signals && !loading,
             epoch,
             turn,
             envelope: envelope.clone(),
@@ -278,7 +302,12 @@ impl AoeIngress {
         let mut deliver = Vec::with_capacity(released.len());
         for frame in released {
             let mut lifecycle = None;
-            if let Some(envelope) = frame.envelope.clone().filter(|_| frame.admit_leases) {
+            let envelope = match &frame.envelope {
+                Some(envelope) if frame.admit_leases => Some(envelope.clone()),
+                Some(envelope) if frame.replayed && proxied => self.open_ends(envelope),
+                _ => None,
+            };
+            if let Some(envelope) = envelope {
                 match self.apply_leases(&envelope, now_ms) {
                     Ok((task_open, run_open)) => {
                         let tool_call_id = match &frame.admitted.notification.update {
@@ -413,6 +442,28 @@ impl AoeIngress {
             }
         }
         events
+    }
+
+    /// All a replayed frame may do: end a task or run still open.
+    fn open_ends(&self, envelope: &Envelope) -> Option<Envelope> {
+        let open = |namespace, id: &str, state| {
+            state == RunState::Ended && self.leases.is_open(namespace, id)
+        };
+        let ends = Envelope {
+            lease: None,
+            wakeup: None,
+            monitor: None,
+            background_task: envelope
+                .background_task
+                .clone()
+                .filter(|t| open(LeaseNamespace::BackgroundTask, &t.id, t.state)),
+            workflow_run: envelope
+                .workflow_run
+                .clone()
+                .filter(|r| open(LeaseNamespace::WorkflowRun, &r.id, r.state)),
+            ..envelope.clone()
+        };
+        (ends.background_task.is_some() || ends.workflow_run.is_some()).then_some(ends)
     }
 
     /// The explicit lease and the task leases a background task or workflow run

@@ -10,7 +10,7 @@ use super::delete::DeleteSessionOutcome;
 use super::reset::ResetSessionOutcome;
 use super::turns::CancelOutcome;
 use super::AcpError;
-use crate::acp::state::TurnIdentity;
+use crate::acp::state::{OpenProxyWork, TurnIdentity};
 
 /// A user prompt as `send_prompt` built it (#1000): the blocks the agent
 /// receives, and refs to the stored attachments among them, which a refusal
@@ -168,5 +168,7 @@ pub(super) enum ConnectMode {
         /// Confirmation deadline for recovery of the same verified runner.
         /// Once confirmed, replay and silence belong to the runner's live turn.
         live_recovery: Option<tokio::time::Instant>,
+        /// The claimed work the log left open.
+        open_work: OpenProxyWork,
     },
 }

@@ -72,7 +72,7 @@ A lease first acquired on a frame that carries `wakeup` is wakeup-only: it cover
 
 ## Lifecycle primitives
 
-Read on any update kind, and forbidden together with `ephemeral: true`. Replayed history emits none of them and takes no lease from them.
+Read on any update kind, and forbidden together with `ephemeral: true`. Replayed history emits none of them and takes no lease from them, except that an `ended` a runner replays still ends a `background_task` or `workflow_run` that is open.
 
 - `background_task: {id, state: started|ended, ttl_ms, status, exit_code, description}`: emits `BackgroundTaskStarted` or `BackgroundTaskFinished`. It is listed in the panel's shells group by its `description`, such as the command, or by its id without one, and keeps the session `Running` until it ends. Send `description` on `started` and repeat it on renewals. On `ended`, the optional `status` (`completed`, `failed`, `stopped` or `killed`) and integer `exit_code` record how it finished; without a `status` it folds as `completed`.
 - `workflow_run: {id, state: started|ended, ttl_ms, progress: {label, completed, total}, status, agents}`: emits `WorkflowRunStarted`, `WorkflowRunProgress` and `WorkflowRunFinished`. Open runs keep the session `Running` and clear on `ended`, a conversation reset or a clear. `ended` may carry a `status`, with the values of `background_task`. `agents` is a list of at most 256 `{id, name, phase, state: running|completed|failed|stopped, result}`, where `id` is unique in the session and `phase` and `result` are optional. A frame updates the agents it lists, by id; one it leaves out is unchanged.

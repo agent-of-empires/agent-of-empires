@@ -899,6 +899,7 @@ impl<S: BroadcastSink> Drain<S> {
             if attempt == 1 && !self.admit_reattach(lease).await {
                 return None;
             }
+            let open_work = self.sink.open_proxy_work(session_id);
             let resume_by = tokio::time::Instant::now() + CONTROL_REATTACH_DEADLINE;
             let attempt_result = tokio::time::timeout_at(
                 resume_by,
@@ -907,6 +908,7 @@ impl<S: BroadcastSink> Drain<S> {
                     loss.turn_in_flight,
                     resume_by,
                     lease.clone(),
+                    open_work,
                 ),
             )
             .await
@@ -4823,6 +4825,7 @@ exit 0
             false,
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -5310,6 +5313,7 @@ exit 0
             false,
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();

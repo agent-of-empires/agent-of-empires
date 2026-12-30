@@ -1304,6 +1304,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             None
         };
 
+        let open_work = self.sink.open_proxy_work(&session_id);
         let client = await_resume(
             reservation.cancellation(),
             AcpClient::attach(
@@ -1323,6 +1324,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 record.degraded.is_some(),
                 record.adapter_compat.clone(),
                 Some(&pinned.execution),
+                open_work,
             ),
         )
         .await;

@@ -492,7 +492,11 @@ impl Shared {
             if !frame.admitted.from_child
                 && frame.epoch == self.prompt_epoch.load(Ordering::Relaxed)
             {
-                if let Some(lifecycle) = &frame.lifecycle {
+                if let Some(lifecycle) = frame
+                    .lifecycle
+                    .as_ref()
+                    .filter(|_| frame.local_prompt_signals)
+                {
                     self.capture_limits(&lifecycle.envelope, meta, Some(frame.turn));
                 } else if let Some(envelope) =
                     self.adopted_backlog_envelope(&frame.admitted, frame.local_prompt_signals)
@@ -888,6 +892,14 @@ impl Shared {
             return;
         }
         for task in tasks {
+            let claimable = match (&task.monitor, &task.workflow) {
+                (Some(_), _) => None,
+                (None, Some(_)) => Some(Primitive::WorkflowRun),
+                (None, None) => Some(Primitive::BackgroundTask),
+            };
+            if claimable.is_some_and(|primitive| self.aoe.handles(primitive)) {
+                continue;
+            }
             spawn_task_tailer(
                 task,
                 session_id.to_string(),
