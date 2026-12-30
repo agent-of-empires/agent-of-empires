@@ -1288,6 +1288,14 @@ pub(super) fn inherited_env_digest(mut inherited: Vec<(String, AcpEnv)>) -> Opti
 }
 
 /// A literal in double quotes, so a value holding `, ` can't read as two.
+fn quoted_list(values: &[String]) -> String {
+    values
+        .iter()
+        .map(|value| quoted(value))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn quoted(value: &str) -> String {
     format!(
         "\"{}\"",
@@ -1983,12 +1991,7 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
         lines.push(format!(
             "    free-text options (highlighted by {}): {}",
             quoted(&options.selected),
-            options
-                .labels
-                .iter()
-                .map(|label| quoted(label))
-                .collect::<Vec<_>>()
-                .join(", ")
+            quoted_list(&options.labels)
         ));
     }
     if let Some(sign_in) = &profile.sign_in {
@@ -2033,12 +2036,7 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
             .unwrap_or_default();
         lines.push(format!(
             "    startup banner lines dropped before auto-naming{when}: {}",
-            banner
-                .lines
-                .iter()
-                .map(|line| quoted(line))
-                .collect::<Vec<_>>()
-                .join(", ")
+            quoted_list(&banner.lines)
         ));
     }
     if profile.declares_execution() {
@@ -6277,21 +6275,25 @@ api_version = 36
         )
     }
 
+    pub(crate) fn loaded_plugin(manifest: &str, enabled: bool) -> super::super::LoadedPlugin {
+        super::super::LoadedPlugin {
+            manifest: toml::from_str(manifest).unwrap(),
+            enabled,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: super::super::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }
+    }
+
     pub(crate) fn test_registry(
         plugins: &[(String, bool)],
     ) -> std::sync::Arc<super::super::PluginRegistry> {
         let loaded = plugins
             .iter()
-            .map(|(manifest, enabled)| super::super::LoadedPlugin {
-                manifest: toml::from_str(manifest).unwrap(),
-                enabled: *enabled,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: super::super::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            })
+            .map(|(manifest, enabled)| loaded_plugin(manifest, *enabled))
             .collect();
         std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(loaded))
     }

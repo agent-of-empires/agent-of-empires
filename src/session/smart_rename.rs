@@ -1004,14 +1004,8 @@ fn capture_terminal_context(tmux: &crate::tmux::Session, profile: &AgentProfile)
     Some(head_tail(trimmed, CONTEXT_HEAD_BYTES, CONTEXT_TAIL_BYTES))
 }
 
-/// CLI agents print a startup banner (a welcome box plus "getting started"
-/// tips) on launch. It dominates the pane head, so a first-turn capture ends up
-/// summarizing the banner instead of the task (Claude Code -> "claude code
-/// getting started"). Best-effort: for a profile that declares banner patterns,
-/// drop the leading run of banner lines. It only acts when the profile's gate,
-/// if any, matches, and falls back to the original text if stripping would leave
-/// nothing substantive, so it can never make the capture worse. The `INSTRUCTION`
-/// prose is the backstop for banners this misses or for other agents.
+/// Drops the profile's startup banner from the head of a capture, so the title is about the
+/// task. Keeps the capture whole when too little would remain.
 fn strip_agent_banner(text: &str, profile: &AgentProfile) -> String {
     let banner = profile.startup_banner.as_ref();
     let Some(matcher) = banner.and_then(|banner| banner.matcher().ok()) else {
@@ -1820,13 +1814,17 @@ Patched the race in auth.rs and added a regression test.";
         assert!(stripped.contains("Patched the race in auth.rs"));
     }
 
-    fn strip_with_plugin(id: &str, tool: &str, profile: &str, text: &str) -> String {
-        let manifest = format!(
+    fn banner_manifest(id: &str, tool: &str, profile: &str) -> String {
+        format!(
             "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 75\n\n\
              [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n\
              [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
              [agent_integrations.profile]\n{profile}"
-        );
+        )
+    }
+
+    fn strip_with_plugin(id: &str, tool: &str, profile: &str, text: &str) -> String {
+        let manifest = banner_manifest(id, tool, profile);
         aoe_plugin_api::PluginManifest::from_toml_str(&manifest).expect("valid manifest");
         let registry = crate::plugin::agent_integration::tests::test_registry(&[(manifest, true)]);
         let resolved = crate::acp::agent_profiles::resolve_for(registry, tool, std::iter::empty());
@@ -1834,8 +1832,9 @@ Patched the race in auth.rs and added a regression test.";
     }
 
     fn core_banner_declaration() -> String {
-        let lines = serde_json::json!(crate::acp::agent_profiles::CLAUDE_BANNER_PATTERNS);
-        format!("startup_banner = {{ gate = \"claude code\", lines = {lines} }}\n")
+        let banner = resolve("claude").startup_banner.as_ref().unwrap();
+        let banner = toml::Value::try_from(banner).unwrap();
+        format!("startup_banner = {banner}\n")
     }
 
     #[test]
@@ -1888,7 +1887,7 @@ Patched the race in auth.rs and added a regression test.";
     #[test]
     fn strip_agent_banner_is_noop_without_claude_code_mention() {
         // Real transcript that never names the tool is untouched, even for claude.
-        let plain = "> refactor the payment retry loop\n\nDone: added a backoff and a test.";
+        let plain = "+---+\n| x |\n> refactor the payment retry loop\n\nDone: added a backoff.";
         assert_eq!(strip_agent_banner(plain, resolve("claude")), plain);
     }
 
@@ -2242,6 +2241,46 @@ claude = "repo-wrapper"
         let work = prepare_terminal_rename("default", &id, true).unwrap();
         crate::hooks::cleanup_hook_status_dir(&id);
         assert!(work.is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_rename_strips_the_own_agents_banner_before_the_aliased_ones() {
+        use crate::session::{Instance, Storage};
+        use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
+        crate::tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::update_config(|config| config.session.smart_rename_agent = "claude".into())
+            .unwrap();
+        let manifest = banner_manifest(
+            "acme.new",
+            "fresh",
+            "startup_banner = { lines = [\"^acme ready\"] }\n",
+        );
+        let plugin = crate::plugin::agent_integration::tests::loaded_plugin(&manifest, true);
+        let _registry = crate::plugin::install_test_registry(vec![plugin]);
+        for (tool, banner) in [("fresh", "ACME Ready"), ("wrapper", "Claude Code v2.1.216")] {
+            let mut inst = Instance::new("Vikings", "/tmp");
+            inst.tool = tool.into();
+            inst.detect_as = "claude".into();
+            inst.view = crate::session::View::Terminal;
+            let id = inst.id.clone();
+            let session = inst.tmux_session().unwrap();
+            let _guard = TmuxTestSession::from_name(session.name());
+            let pane = format!("printf '%s\\n' '{banner}' 'fix the login redirect'; exec cat");
+            session.create("/tmp", Some(&pane), "default").unwrap();
+            wait_for_pane_command(&only_pane_id(session.name()), "cat");
+            crate::tmux::refresh_session_cache();
+            let storage = Storage::new_unwatched("default").unwrap();
+            storage
+                .update(|rows, _| {
+                    rows.push(inst);
+                    Ok(())
+                })
+                .unwrap();
+            let work = prepare_terminal_rename("default", &id, true).unwrap();
+            assert_eq!(work.unwrap().baseline, "fix the login redirect", "{tool}");
+        }
     }
 
     #[test]

@@ -1379,6 +1379,14 @@ fn agent_profile_startup_banner_needs_api_75_and_is_bounded() {
     let ok = with("{ lines = [\"^[│╭]\"] }");
     parse(75, &ok);
     parse(75, &with(&lines(32)));
+    parse(
+        75,
+        &with(&format!("{{ lines = [\"{}\"] }}", "a".repeat(256))),
+    );
+    let unset =
+        serde_json::to_value(aoe_plugin_api::agent_integration::AgentProfileDeclaration::default())
+            .unwrap();
+    assert!(unset.get("startup_banner").is_none());
     let errors = invalid(74, &ok);
     let want = "startup_banner requires api_version >= 75";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");

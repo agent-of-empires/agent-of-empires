@@ -1405,7 +1405,8 @@ fn validate_agent_profile(
     use crate::agent_integration::{
         AGENT_FREE_TEXT_LABELS_MAX, AGENT_FREE_TEXT_SELECTED_MAX, AGENT_MCP_TITLE_SEPARATOR_MAX,
         AGENT_PROFILE_ALIASES_MAX, AGENT_PROFILE_ALIAS_MAX, AGENT_PROFILE_LIST_MAX,
-        AGENT_PROFILE_MODE_ID_MAX, AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_STRING_MAX,
+        AGENT_PROFILE_MODE_ID_MAX, AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_REGEX_SIZE_MAX,
+        AGENT_PROFILE_STRING_MAX,
     };
     const AGENT_PROFILE_REGEX_QUANTIFIER_MAX: usize = 2;
     let cards = &profile.card_aliases;
@@ -1516,7 +1517,7 @@ fn validate_agent_profile(
             && pattern.is_ascii()
             && pattern.chars().all(declaration_character_ok)
             && regex::RegexBuilder::new(pattern)
-                .size_limit(1 << 20)
+                .size_limit(AGENT_PROFILE_REGEX_SIZE_MAX)
                 .build()
                 .is_ok();
         check(

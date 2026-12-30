@@ -729,7 +729,7 @@ arch. Open the agent log below for the verbatim adapter error.";
 /// Line patterns of the Claude Code startup banner: a box whose borders and
 /// edges are box-drawing glyphs and whose logo is block elements, the notices
 /// printed under it, and numbered tips.
-pub(crate) const CLAUDE_BANNER_PATTERNS: &[&str] = &[
+const CLAUDE_BANNER_PATTERNS: &[&str] = &[
     // Blank, or only box-drawing (U+2500..=U+257F) and block-element (U+2580..=U+259F) glyphs.
     r"^[\s\x{2500}-\x{259F}]*$",
     r"^\s*[\x{2500}-\x{259F}|]",
