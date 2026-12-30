@@ -467,11 +467,7 @@ mod tests {
             .unwrap();
         let name = crate::tmux::Session::generate_name(&instance.id, &instance.title);
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
-        assert!(crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", &name, "/bin/sh",])
-            .status()
-            .unwrap()
-            .success());
+        crate::tmux::test_helpers::create_session(&name, &["/bin/sh"]);
         let pane = crate::tmux::test_helpers::only_pane_id(&name);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {

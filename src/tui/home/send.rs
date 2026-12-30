@@ -530,7 +530,7 @@ mod permission_response_tokens_tests {
 mod deliver_to_live_pane_tests {
     use super::*;
     use crate::tmux::test_helpers::{
-        on_input_checked, on_text_typed, only_pane_id, split_pane, TmuxTestSession,
+        create_session, on_input_checked, on_text_typed, only_pane_id, split_pane, TmuxTestSession,
     };
 
     fn pane_shows(pane: &str, text: &str) -> bool {
@@ -577,19 +577,6 @@ mod deliver_to_live_pane_tests {
             .collect()
     }
 
-    fn start_cat(session: &TmuxTestSession) {
-        let mut args: Vec<String> = ["new-session", "-d", "-s", session.name(), "sh", "-c"]
-            .map(String::from)
-            .into();
-        args.push("exec cat".into());
-        crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
-        assert!(crate::tmux::tmux_command()
-            .args(args)
-            .status()
-            .unwrap()
-            .success());
-    }
-
     fn wait_for(case: &str, what: &str, done: impl Fn() -> bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !done() {
@@ -605,7 +592,7 @@ mod deliver_to_live_pane_tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let _registry = crate::server::test_support::install_blocked_marker_plugin();
         let session = TmuxTestSession::new("blocked_send");
-        start_cat(&session);
+        create_session(session.name(), &["sh", "-c", "exec cat"]);
         let pane = split_pane(
             session.name(),
             "stty -echo; echo 'ask anything'; echo 'Reached the concurrent session limit'; \
@@ -642,7 +629,7 @@ mod deliver_to_live_pane_tests {
     fn recovered_send_uses_the_receipt_pane_instead_of_the_default_target() {
         crate::tmux::test_helpers::require_tmux!();
         let session = TmuxTestSession::new("recovered_send");
-        start_cat(&session);
+        create_session(session.name(), &["sh", "-c", "exec cat"]);
         let first = only_pane_id(session.name());
         let pinned = split_pane(session.name(), "exec cat");
         crate::tmux::test_helpers::wait_for_pane_command(&pinned, "cat");
@@ -713,9 +700,9 @@ mod deliver_to_live_pane_tests {
             ("moved-before-enter", Then::MoveBeforeEnter),
         ] {
             let session = TmuxTestSession::new("tui_send");
-            start_cat(&session);
+            create_session(session.name(), &["sh", "-c", "exec cat"]);
             let other = TmuxTestSession::new("tui_send_other");
-            start_cat(&other);
+            create_session(other.name(), &["sh", "-c", "exec cat"]);
             let first = only_pane_id(session.name());
             let checked = split_pane(session.name(), "exec cat");
             let dir = tempfile::tempdir().unwrap();

@@ -1814,7 +1814,8 @@ mod tests {
     #[serial]
     fn managed_resume_refusal_preserves_the_live_pane_and_capture_generation() {
         use crate::tmux::test_helpers::{
-            only_pane_id, pane_field, tmux_available, wait_for_pane_command, TmuxTestSession,
+            create_session, only_pane_id, pane_field, tmux_available, wait_for_pane_command,
+            TmuxTestSession,
         };
         if !tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
@@ -1899,12 +1900,7 @@ mod tests {
             .unwrap();
         let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
         let _pane = TmuxTestSession::from_name(&name);
-        assert!(crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", &name, "exec sleep 60"])
-            .output()
-            .unwrap()
-            .status
-            .success());
+        create_session(&name, &["exec sleep 60"]);
         let pane = only_pane_id(&name);
         wait_for_pane_command(&pane, "sleep");
         let process = pane_field(&pane, "#{pane_pid}");
@@ -1980,7 +1976,7 @@ mod tests {
             install_agent_plugin, install_login_shell_path_command, isolate_app_dir_at,
         };
         use crate::tmux::test_helpers::{
-            only_pane_id, pane_field, wait_for_pane_command, TmuxTestSession,
+            create_session, only_pane_id, pane_field, wait_for_pane_command, TmuxTestSession,
         };
 
         crate::tmux::test_helpers::require_tmux!();
@@ -2025,12 +2021,7 @@ command = "prime-agent"
 
         let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
         let _pane = TmuxTestSession::from_name(&name);
-        assert!(crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", &name, "exec sleep 60"])
-            .output()
-            .unwrap()
-            .status
-            .success());
+        create_session(&name, &["exec sleep 60"]);
         let pane = only_pane_id(&name);
         wait_for_pane_command(&pane, "sleep");
         let pid = pane_field(&pane, "#{pane_pid}");
@@ -2703,9 +2694,7 @@ command = "prime-agent"
                 .unwrap();
 
             let tmux_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-            let _ = crate::tmux::tmux_command()
-                .args(["kill-session", "-t", &tmux_name])
-                .output();
+            drop(crate::tmux::test_helpers::TmuxTestSession::from_name(&tmux_name));
             let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(tmux_name);
             let outcome = inst.start_with_resume_fallback(None, true, ResumeAttemptPolicy::Allow);
 
@@ -3173,9 +3162,9 @@ command = "prime-agent"
             .unwrap();
 
         let tmux_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &tmux_name])
-            .output();
+        drop(crate::tmux::test_helpers::TmuxTestSession::from_name(
+            &tmux_name,
+        ));
 
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(tmux_name.clone());
         let observed = std::rc::Rc::new(std::cell::Cell::new(false));

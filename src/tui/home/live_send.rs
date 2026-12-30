@@ -3641,19 +3641,14 @@ mod tests {
     #[serial_test::serial]
     fn pinned_preview_keeps_the_last_frame_on_timeout_and_clears_a_missing_pane() {
         use crate::tmux::test_helpers::{
-            only_pane_id, require_tmux, settle_server, split_pane, wait_for_pane_command,
+            create_session, only_pane_id, require_tmux, split_pane, wait_for_pane_command,
             TmuxTestSession,
         };
         use crate::tmux::TmuxCommandDeadline;
 
         require_tmux!();
-        settle_server();
         let fixture = TmuxTestSession::new("aoe_test_pin_preview");
-        assert!(crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", fixture.name(), "cat"])
-            .status()
-            .unwrap()
-            .success());
+        create_session(fixture.name(), &["cat"]);
         let first = only_pane_id(fixture.name());
         let pane = split_pane(fixture.name(), "echo preview-marker; exec cat");
         wait_for_pane_command(&pane, "cat");
@@ -3683,16 +3678,15 @@ mod tests {
     #[serial_test::serial]
     fn a_pane_that_is_a_shell_never_counts_as_replaced() {
         use crate::tmux::test_helpers::{
-            only_pane_id, require_tmux, settle_server, TmuxTestSession,
+            create_session, only_pane_id, require_tmux, TmuxTestSession,
         };
         require_tmux!();
-        settle_server();
         let tmux = |args: &[&str]| {
             let status = crate::tmux::tmux_command().args(args).status().unwrap();
             assert!(status.success(), "{args:?}");
         };
         let shell = TmuxTestSession::new("aoe_test_live_shell");
-        tmux(&["new-session", "-d", "-s", shell.name(), "sh"]);
+        create_session(shell.name(), &["sh"]);
         let pane = only_pane_id(shell.name());
         let session = crate::tmux::Session::from_name(shell.name());
         let receipt = session.observe_input_pane(&pane).unwrap();
@@ -3718,18 +3712,13 @@ mod tests {
     #[serial_test::serial]
     fn recovered_live_send_worker_keeps_every_input_on_the_receipt_pane() {
         use crate::tmux::test_helpers::{
-            only_pane_id, require_tmux, settle_server, split_pane, wait_for_pane_command,
+            create_session, only_pane_id, require_tmux, split_pane, wait_for_pane_command,
             TmuxTestSession,
         };
         require_tmux!();
-        settle_server();
         let fixture = TmuxTestSession::new("aoe_test_live_pin");
         let name = fixture.name();
-        assert!(crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", name, "cat"])
-            .status()
-            .unwrap()
-            .success());
+        create_session(name, &["cat"]);
         let first = only_pane_id(name);
         let pinned = split_pane(name, "exec cat");
         wait_for_pane_command(&first, "cat");
@@ -3880,29 +3869,15 @@ mod tests {
     }
 
     fn create_live_send_fixture(name: &str) -> crate::tmux::Session {
-        let mut args: Vec<String> = [
-            "new-session",
-            "-d",
-            "-s",
+        crate::tmux::test_helpers::create_session(
             name,
-            "-x",
-            "80",
-            "-y",
-            "24",
-            r#"/bin/sh -c 'stty -echo; printf "INPUT-READY\n"; IFS= read -r line; printf "INPUT-ACK:%s\n" "$line"; exec sleep 30'"#,
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        crate::tmux::utils::append_pane_base_index_args(&mut args, name);
-        let output = crate::tmux::tmux_command()
-            .args(&args)
-            .output()
-            .expect("tmux new-session");
-        assert!(
-            output.status.success(),
-            "create live-send fixture: {}",
-            String::from_utf8_lossy(&output.stderr)
+            &[
+                "-x",
+                "80",
+                "-y",
+                "24",
+                r#"/bin/sh -c 'stty -echo; printf "INPUT-READY\n"; IFS= read -r line; printf "INPUT-ACK:%s\n" "$line"; exec sleep 30'"#,
+            ],
         );
         let target = format!("{name}:^.0");
         wait_until(

@@ -1202,7 +1202,7 @@ fn check_recovery_handoff(replacement: Option<&str>) {
     use crate::daemon::{RuntimeCursor, TerminalTarget, TerminalTargetStatus};
     use crate::session::{PaneObservation, PanePresence};
     use crate::tmux::test_helpers::{
-        only_pane_id, require_tmux, settle_server, wait_for_pane_command, wait_for_pane_shell,
+        create_session, only_pane_id, require_tmux, wait_for_pane_command, wait_for_pane_shell,
         TmuxTestSession,
     };
     use crate::tui::home::live_send::LiveSendTarget;
@@ -1214,16 +1214,7 @@ fn check_recovery_handoff(replacement: Option<&str>) {
     env.view.select_session_by_id(&id);
     let session = TmuxTestSession::new("aoe_recovery_receipt");
     let name = session.name();
-    let mut launch = ["new-session", "-d", "-s", name, "cat"]
-        .map(String::from)
-        .to_vec();
-    crate::tmux::utils::append_pane_base_index_args(&mut launch, name);
-    settle_server();
-    assert!(crate::tmux::tmux_command()
-        .args(launch)
-        .status()
-        .unwrap()
-        .success());
+    create_session(name, &["cat"]);
     let pane = only_pane_id(name);
     wait_for_pane_command(&pane, "cat");
     let identity = crate::tmux::test_helpers::observe_test_agent(name, &pane);

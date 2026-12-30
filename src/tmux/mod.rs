@@ -6267,11 +6267,7 @@ pub(crate) mod tests {
         let guard = SessionCacheGuard::capture();
         let primary = test_helpers::TmuxTestSession::new(&format!("{TERMINAL_PREFIX}exact_probe"));
         let sibling = test_helpers::TmuxTestSession::from_name(format!("{}_t1", primary.name()));
-        let created = tmux_command()
-            .args(["new-session", "-d", "-s", sibling.name(), "sleep 60"])
-            .output()
-            .expect("tmux new-session");
-        assert!(created.status.success());
+        test_helpers::create_session(sibling.name(), &["sleep 60"]);
         guard.force_present(&[]);
         assert!(session_exists(sibling.name()));
         assert!(
@@ -6730,11 +6726,7 @@ exit 1
         }
         let guard = SessionCacheGuard::capture();
         let session = test_helpers::TmuxTestSession::new(&format!("{SESSION_PREFIX}display_probe"));
-        let created = tmux_command()
-            .args(["new-session", "-d", "-s", session.name(), "sleep 60"])
-            .output()
-            .expect("tmux new-session");
-        assert!(created.status.success());
+        test_helpers::create_session(session.name(), &["sleep 60"]);
 
         guard.force_present(&[]);
         assert!(
@@ -6766,11 +6758,7 @@ exit 1
         let start_guard = TmuxTestSession::from_name(start_name.clone());
         let peer_guard = TmuxTestSession::from_name(peer_name.clone());
         let final_guard = TmuxTestSession::from_name(final_name.clone());
-        let created = tmux_command()
-            .args(["new-session", "-d", "-s", start_guard.name(), "sleep 60"])
-            .output()
-            .expect("tmux new-session");
-        assert!(created.status.success());
+        test_helpers::create_session(start_guard.name(), &["sleep 60"]);
         refresh_session_cache();
 
         // A sibling process renames the live pane without refreshing this
@@ -6797,11 +6785,7 @@ exit 1
         let final_name = Session::generate_name(ID, "Fix detach hint");
         let start_guard = TmuxTestSession::from_name(start_name.clone());
         let final_guard = TmuxTestSession::from_name(final_name.clone());
-        let created = tmux_command()
-            .args(["new-session", "-d", "-s", start_guard.name(), "sleep 60"])
-            .output()
-            .expect("tmux new-session");
-        assert!(created.status.success());
+        test_helpers::create_session(start_guard.name(), &["sleep 60"]);
         // Seed the option the way `apply_status_bar` does at session start.
         let seeded = tmux_command()
             .args(["set-option", "-t", &start_name, "@aoe_title", "Britons"])
@@ -6835,18 +6819,10 @@ exit 1
         // Keep the isolated tmux server alive after the target is killed, so
         // the assertion distinguishes an absent session from a vanished server.
         let dummy_guard = TmuxTestSession::new("aoe_test_rekey_dummy");
-        let dummy_created = tmux_command()
-            .args(["new-session", "-d", "-s", dummy_guard.name(), "sleep 60"])
-            .output()
-            .expect("dummy tmux new-session");
-        assert!(dummy_created.status.success());
+        test_helpers::create_session(dummy_guard.name(), &["sleep 60"]);
         let name = Session::generate_name(ID, "Final rename");
         let guard = TmuxTestSession::from_name(name.clone());
-        let created = tmux_command()
-            .args(["new-session", "-d", "-s", guard.name(), "sleep 60"])
-            .output()
-            .expect("tmux new-session");
-        assert!(created.status.success());
+        test_helpers::create_session(guard.name(), &["sleep 60"]);
         // Populate a positive cache entry, then remove the target without
         // refreshing it. The authoritative refresh inside `rekey_session` must
         // classify the vanished pane as `Ok(false)`, keeping API/TUI callers

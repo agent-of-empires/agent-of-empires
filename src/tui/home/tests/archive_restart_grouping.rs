@@ -719,13 +719,7 @@ fn tui_send_refuses_a_shelved_live_pane() {
             let inst = env.view.instance_at(0).clone();
             env.view.mutate_instance(&inst.id, shelve);
             let pane = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-            let created = crate::tmux::tmux_command()
-                .args(["new-session", "-d", "-s", &pane, "sleep", "60"])
-                .status();
-            assert!(
-                created.map(|s| s.success()).unwrap_or(false),
-                "tmux new-session failed"
-            );
+            crate::tmux::test_helpers::create_session(&pane, &["sleep", "60"]);
             crate::tmux::refresh_session_cache();
 
             // The branch submits a message through the daemon feed and starts
@@ -759,7 +753,6 @@ fn tui_send_refuses_a_shelved_live_pane() {
             let _ = crate::tmux::tmux_command()
                 .args(["kill-session", "-t", &pane])
                 .output();
-            crate::tmux::test_helpers::settle_server();
             assert!(
                 env.view
                     .get_instance(&inst.id)

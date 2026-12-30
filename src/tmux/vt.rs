@@ -4349,6 +4349,7 @@ mod tests {
             crate::test_require::skip_or_fail("tmux not available");
             return;
         }
+        use crate::tmux::test_helpers::create_session;
         // Also keeps the server up across the kill so the recreated pane gets a new id.
         let other = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_vt_other");
         let shared = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_vt_shared");
@@ -4366,14 +4367,6 @@ mod tests {
             );
             String::from_utf8_lossy(&output.stdout).into_owned()
         };
-        let create = |name: &str| {
-            let mut args: Vec<String> = ["new-session", "-d", "-s", name, "cat"]
-                .iter()
-                .map(|arg| arg.to_string())
-                .collect();
-            crate::tmux::utils::append_pane_base_index_args(&mut args, name);
-            tmux(&args.iter().map(String::as_str).collect::<Vec<_>>());
-        };
         let link_into_guard = |source: &str| {
             tmux(&[
                 "link-window",
@@ -4385,13 +4378,13 @@ mod tests {
             ]);
         };
         let capture = |pane: &str| tmux(&["capture-pane", "-p", "-t", pane]);
-        create(other.name());
-        create(shared.name());
-        create(guard.name());
+        create_session(other.name(), &["cat"]);
+        create_session(shared.name(), &["cat"]);
+        create_session(guard.name(), &["cat"]);
         link_into_guard(other.name());
         let dead_pane = crate::tmux::test_helpers::only_pane_id(&format!("={}:^", guard.name()));
         tmux(&["kill-session", "-t", guard.name()]);
-        create(guard.name());
+        create_session(guard.name(), &["cat"]);
         let live_pane = crate::tmux::test_helpers::only_pane_id(guard.name());
         assert_ne!(dead_pane, live_pane);
         let other_pane = crate::tmux::test_helpers::only_pane_id(other.name());
@@ -4804,27 +4797,7 @@ mod tests {
         let script = format!(
             r"printf '\033[1mbold\033[0m see \033]8;;{url}\033\\{url}\033]8;;\033\\ done\n'; sleep 30"
         );
-        let out = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                guard.name(),
-                "-x",
-                "20",
-                "-y",
-                "6",
-                &script,
-                ";",
-                "set-option",
-                "-t",
-                guard.name(),
-                "pane-base-index",
-                "0",
-            ])
-            .output()
-            .expect("tmux new-session");
-        assert!(out.status.success());
+        crate::tmux::test_helpers::create_session(guard.name(), &["-x", "20", "-y", "6", &script]);
         let target = crate::tmux::test_helpers::only_pane_id(guard.name());
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let link = |text: &str| format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\");
@@ -5023,16 +4996,7 @@ mod tests {
             return;
         }
         let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_osc52_replaced");
-        let mut args: Vec<String> = ["new-session", "-d", "-s", guard.name(), "cat"]
-            .iter()
-            .map(|arg| arg.to_string())
-            .collect();
-        crate::tmux::utils::append_pane_base_index_args(&mut args, guard.name());
-        let created = crate::tmux::tmux_command()
-            .args(&args)
-            .output()
-            .expect("tmux new-session");
-        assert!(created.status.success());
+        crate::tmux::test_helpers::create_session(guard.name(), &["cat"]);
         let pane = crate::tmux::test_helpers::only_pane_id(guard.name());
         let show = |format: &str| {
             let output = crate::tmux::tmux_command()

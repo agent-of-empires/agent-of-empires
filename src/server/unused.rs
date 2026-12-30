@@ -341,7 +341,7 @@ mod tests {
     async fn decides_in_the_save_that_archives() -> anyhow::Result<()> {
         use super::super::api::sessions::archive_unused;
         use crate::session::{acquire_storage_flock, get_profile_dir, STORAGE_LOCK_FILENAME};
-        use crate::tmux::test_helpers::{tmux_available, TmuxTestSession};
+        use crate::tmux::test_helpers::{create_session, tmux_available, TmuxTestSession};
         let _home = crate::session::test_support::isolate_app_dir();
         if !tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
@@ -376,8 +376,7 @@ mod tests {
         until(|| state.publication.try_read().is_err()).await?;
         let name = format!("{}side_{}", crate::tmux::TERMINAL_PREFIX, &ids[0][..8]);
         let shell = TmuxTestSession::from_name(name);
-        let open = ["new-session", "-d", "-s", shell.name()];
-        assert!(crate::tmux::tmux_command().args(open).status()?.success());
+        create_session(shell.name(), &[]);
         drop(open_view(&state, &ids[1]));
         drop(held);
         assert_eq!(waiting.await?, ids[3..]);

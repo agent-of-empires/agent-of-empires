@@ -2262,7 +2262,7 @@ async fn guarded_start_refuses_another_profile_view_or_epoch_without_effect() ->
 #[tokio::test]
 #[serial_test::serial]
 async fn terminal_start_repairs_stale_running_status_and_reuses_the_pane() -> anyhow::Result<()> {
-    use crate::tmux::test_helpers::{pane_field, settle_server, TmuxTestSession};
+    use crate::tmux::test_helpers::{pane_field, TmuxTestSession};
 
     if !crate::tmux::is_tmux_available() {
         crate::test_require::skip_or_fail("tmux not available");
@@ -2278,7 +2278,6 @@ async fn terminal_start_repairs_stale_running_status_and_reuses_the_pane() -> an
     let name = crate::tmux::Session::generate_name(&id, &row.title);
     let pane = TmuxTestSession::from_name(name);
     let (state, storage) = terminal_start_fixture(row).await?;
-    settle_server();
     assert!(crate::tmux::unique_agent_session_name(&id)?.is_none());
 
     let mut headers = HeaderMap::new();
@@ -2343,8 +2342,7 @@ async fn terminal_start_repairs_stale_running_status_and_reuses_the_pane() -> an
 #[serial_test::serial]
 async fn terminal_start_refuses_an_unproven_agent_pane_without_effect() -> anyhow::Result<()> {
     use crate::tmux::test_helpers::{
-        only_pane_id, pane_field, settle_server, wait_for_pane_command, wait_for_pane_shell,
-        TmuxTestSession,
+        only_pane_id, pane_field, wait_for_pane_command, wait_for_pane_shell, TmuxTestSession,
     };
 
     if !crate::tmux::is_tmux_available() {
@@ -2361,20 +2359,7 @@ async fn terminal_start_refuses_an_unproven_agent_pane_without_effect() -> anyho
     let generation = row.lifecycle_generation;
     let name = crate::tmux::Session::generate_name(&id, &row.title);
     let pane = TmuxTestSession::from_name(name);
-    settle_server();
-    let mut args = [
-        "new-session",
-        "-d",
-        "-s",
-        pane.name(),
-        "sh",
-        "-c",
-        "exec sh",
-    ]
-    .map(String::from)
-    .to_vec();
-    crate::tmux::utils::append_pane_base_index_args(&mut args, pane.name());
-    assert!(crate::tmux::tmux_command().args(args).status()?.success());
+    crate::tmux::test_helpers::create_session(pane.name(), &["sh", "-c", "exec sh"]);
     let pane_id = only_pane_id(pane.name());
     wait_for_pane_shell(&pane_id);
     assert!(crate::tmux::tmux_command()
@@ -2453,7 +2438,7 @@ mod restored_shell_recovery {
     use super::*;
     use crate::session::test_support::AppDirGuard;
     use crate::tmux::test_helpers::{
-        only_pane_id, pane_field, settle_server, wait_for_pane_shell, TmuxTestSession,
+        only_pane_id, pane_field, wait_for_pane_shell, TmuxTestSession,
     };
     use anyhow::Context;
 
@@ -2513,8 +2498,7 @@ mod restored_shell_recovery {
             ));
             let name = target.name();
             row.title = "Renamed after shell restoration".into();
-            settle_server();
-            tmux(&["new-session", "-d", "-s", name])?;
+            crate::tmux::test_helpers::create_session(name, &[]);
             let original = only_pane_id(name);
             tmux(&["set-option", "-t", name, "default-shell", "/bin/sh"])?;
             tmux(&["set-option", "-t", name, "default-command", command])?;
@@ -2648,11 +2632,8 @@ mod restored_shell_recovery {
         let destination = captured.destination();
 
         for shell in [true, false] {
-            let mut args = vec!["new-session", "-d", "-s", &destination];
-            if !shell {
-                args.extend(["sleep", "60"]);
-            }
-            tmux(&args)?;
+            let command: &[&str] = if shell { &[] } else { &["sleep", "60"] };
+            crate::tmux::test_helpers::create_session(&destination, command);
             let foreign_pane = only_pane_id(&destination);
             let foreign = TmuxTestSession::from_name(pane_field(&foreign_pane, "#{session_id}"));
             if shell {
@@ -2671,7 +2652,7 @@ mod restored_shell_recovery {
         );
 
         let neighbor_name = format!("{destination}-other");
-        tmux(&["new-session", "-d", "-s", &neighbor_name])?;
+        crate::tmux::test_helpers::create_session(&neighbor_name, &[]);
         let neighbor_pane = only_pane_id(&neighbor_name);
         let _neighbor = TmuxTestSession::from_name(pane_field(&neighbor_pane, "#{session_id}"));
         let _aside = TmuxTestSession::from_name(pane_field(&fixture.pane, "#{session_id}"));
@@ -2944,7 +2925,7 @@ mod restored_shell_recovery {
 #[serial_test::serial]
 async fn terminal_start_shares_the_launch_reservation_with_start_and_restart() -> anyhow::Result<()>
 {
-    use crate::tmux::test_helpers::{pane_field, settle_server, TmuxTestSession};
+    use crate::tmux::test_helpers::{pane_field, TmuxTestSession};
     use lifecycle::launch_hook_gate::{arm, Stage};
 
     if !crate::tmux::is_tmux_available() {
@@ -2966,7 +2947,6 @@ async fn terminal_start_shares_the_launch_reservation_with_start_and_restart() -
         let name = crate::tmux::Session::generate_name(&id, &row.title);
         let pane = TmuxTestSession::from_name(name);
         let (state, storage) = terminal_start_fixture(row).await?;
-        settle_server();
         let call = |restart: bool| {
             let state = state.clone();
             let id = id.clone();
@@ -6808,22 +6788,7 @@ async fn set_worktree_name_refuses_busy_pane_despite_idle_cache() -> anyhow::Res
     let id = row.id.clone();
     let name = crate::tmux::Session::generate_name(&id, &row.title);
     let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
-    let mut args = [
-        "new-session",
-        "-d",
-        "-s",
-        &name,
-        "printf 'agent-busy\\n'; sleep 300",
-    ]
-    .map(str::to_owned)
-    .to_vec();
-    crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
-    let output = crate::tmux::tmux_command().args(args).output()?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::tmux::test_helpers::create_session(&name, &["printf 'agent-busy\\n'; sleep 300"]);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let captured = crate::tmux::tmux_command()
@@ -8469,20 +8434,9 @@ async fn assert_send_delivers_captured_snippet(peer_committed: bool) {
     let pane = crate::tmux::Session::generate_name(&id, &inst.title);
     let received = project.path().join("received");
     let reader = "exec cat > received";
-    let created = crate::tmux::tmux_command()
-        .args([
-            "new-session",
-            "-d",
-            "-s",
-            &pane,
-            "-c",
-            project.path().to_str().unwrap(),
-            reader,
-        ])
-        .status();
-    assert!(
-        created.map(|status| status.success()).unwrap_or(false),
-        "tmux new-session failed"
+    crate::tmux::test_helpers::create_session(
+        &pane,
+        &["-c", project.path().to_str().unwrap(), reader],
     );
     let _pane_guard = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.clone());
     let pane_id = crate::tmux::test_helpers::only_pane_id(&pane);
@@ -8564,13 +8518,7 @@ async fn send_refuses_a_live_pane_a_peer_shelved() {
             })
             .unwrap();
         let pane = crate::tmux::Session::generate_name(&id, &inst.title);
-        let created = crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", &pane, "sleep", "60"])
-            .status();
-        assert!(
-            created.map(|s| s.success()).unwrap_or(false),
-            "tmux new-session failed"
-        );
+        crate::tmux::test_helpers::create_session(&pane, &["sleep", "60"]);
         crate::tmux::refresh_session_cache();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
 
@@ -8587,7 +8535,6 @@ async fn send_refuses_a_live_pane_a_peer_shelved() {
         let _ = crate::tmux::tmux_command()
             .args(["kill-session", "-t", &pane])
             .output();
-        crate::tmux::test_helpers::settle_server();
         assert_eq!(response.status(), want, "stored_row={stored_row}");
         if stored_row {
             assert!(storage.load().unwrap()[0].is_archived());

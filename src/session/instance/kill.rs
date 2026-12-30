@@ -804,7 +804,7 @@ mod tests {
     #[serial_test::serial]
     fn a_sandboxed_restart_stops_its_launch_in_the_container() {
         use crate::tmux::test_helpers::{
-            only_pane_id, pane_field, tmux_available, TmuxTestSession,
+            create_session, only_pane_id, pane_field, tmux_available, TmuxTestSession,
         };
 
         let bin = tempfile::tempdir().unwrap();
@@ -845,15 +845,7 @@ mod tests {
                         .status
                         .success());
                 };
-                tmux_ok(&[
-                    "-f",
-                    "/dev/null",
-                    "new-session",
-                    "-d",
-                    "-s",
-                    &session,
-                    "exec /bin/sleep 60",
-                ]);
+                create_session(&session, &["exec /bin/sleep 60"]);
                 let pane = only_pane_id(&session);
                 tmux_ok(&["set-option", "-t", &session, "remain-on-exit", "on"]);
                 tmux_ok(&["respawn-pane", "-k", "-t", &pane, "exit 17"]);
@@ -973,15 +965,7 @@ mod tests {
                 .unwrap();
             let name = crate::tmux::Session::generate_name(&cached.id, &cached.title);
             let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
-            let created = crate::tmux::tmux_command()
-                .args(["new-session", "-d", "-s", &name, "sleep 60"])
-                .output()
-                .unwrap();
-            assert!(
-                created.status.success(),
-                "{}",
-                String::from_utf8_lossy(&created.stderr)
-            );
+            crate::tmux::test_helpers::create_session(&name, &["sleep 60"]);
             crate::tmux::refresh_session_cache();
             match operation {
                 "kill_all" => cached.kill_all_tmux_sessions(),
@@ -1078,11 +1062,7 @@ mod tests {
                 .unwrap();
             let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
             let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
-            assert!(crate::tmux::tmux_command()
-                .args(["new-session", "-d", "-s", &name, "sleep 60"])
-                .status()
-                .unwrap()
-                .success());
+            crate::tmux::test_helpers::create_session(&name, &["sleep 60"]);
             crate::tmux::refresh_session_cache();
             let result = match operation {
                 "kill_clean" => inst.kill_clean_in(&storage).map(|_| ()),
@@ -1147,26 +1127,9 @@ mod tests {
             })
             .unwrap();
         let created_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &created_name])
-            .output();
-        let created = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                &created_name,
-                "-x",
-                "80",
-                "-y",
-                "24",
-                "sleep",
-                "60",
-            ])
-            .status();
-        assert!(
-            created.map(|s| s.success()).unwrap_or(false),
-            "tmux new-session failed"
+        crate::tmux::test_helpers::create_session(
+            &created_name,
+            &["-x", "80", "-y", "24", "sleep", "60"],
         );
         crate::tmux::refresh_session_cache();
 
@@ -1512,23 +1475,7 @@ mod tests {
         let _agent = crate::tmux::test_helpers::TmuxTestSession::from_name(agent.clone());
         let _terminal = crate::tmux::test_helpers::TmuxTestSession::from_name(terminal.clone());
         for name in [&agent, &terminal] {
-            let output = crate::tmux::tmux_command()
-                .args([
-                    "-f",
-                    "/dev/null",
-                    "new-session",
-                    "-d",
-                    "-s",
-                    name,
-                    "sleep 60",
-                ])
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            crate::tmux::test_helpers::create_session(name, &["sleep 60"]);
         }
         let shim = temp.path().join("tmux");
         std::fs::write(

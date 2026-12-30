@@ -586,7 +586,7 @@ impl ContainerTerminalSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tmux::test_helpers::TmuxTestSession;
+    use crate::tmux::test_helpers::{create_session, TmuxTestSession};
     use crate::tmux::Session;
 
     fn tmux_available() -> bool {
@@ -599,11 +599,7 @@ mod tests {
 
     fn aoe_test_running_server() -> TmuxTestSession {
         let server = TmuxTestSession::new("aoe_test_env_server");
-        let status = crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", server.name(), "sleep 60"])
-            .status()
-            .expect("start tmux server");
-        assert!(status.success());
+        create_session(server.name(), &["sleep 60"]);
         server
     }
 

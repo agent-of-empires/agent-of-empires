@@ -41,11 +41,14 @@ mod profile_management;
 mod profile_selection_scope;
 mod recovery_hook_timeout;
 mod repo_config;
+#[cfg(debug_assertions)]
 mod session_id_acquisition;
 mod status_detection;
 #[cfg(debug_assertions)]
 mod storage_concurrency;
+#[cfg(debug_assertions)]
 mod terminal_smart_rename;
+#[cfg(debug_assertions)]
 mod tmux_reachability;
 #[cfg(debug_assertions)]
 mod tmux_send_keys;

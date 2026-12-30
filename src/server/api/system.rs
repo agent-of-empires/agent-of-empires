@@ -3861,7 +3861,9 @@ mod tests {
             seed_instances_on_disk_for_test,
         };
         use crate::session::{Instance, Status, View};
-        use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
+        use crate::tmux::test_helpers::{
+            create_session, only_pane_id, wait_for_pane_command, TmuxTestSession,
+        };
         use anyhow::Context as _;
         use axum::extract::Path;
         use std::time::Duration;
@@ -3932,19 +3934,7 @@ mod tests {
         );
         refresh_canonical_metadata_for_test(&state).await;
         let pane = TmuxTestSession::from_name(crate::tmux::Session::generate_name(&b.id, &b.title));
-        let mut args = [
-            "new-session",
-            "-d",
-            "-s",
-            pane.name(),
-            "-c",
-            dir,
-            "exec cat > received",
-        ]
-        .map(String::from)
-        .to_vec();
-        crate::tmux::utils::append_pane_base_index_args(&mut args, pane.name());
-        assert!(crate::tmux::tmux_command().args(args).status()?.success());
+        create_session(pane.name(), &["-c", dir, "exec cat > received"]);
         wait_for_pane_command(&only_pane_id(pane.name()), "cat");
         crate::tmux::refresh_session_cache();
 

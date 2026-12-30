@@ -1415,7 +1415,7 @@ mod tests {
     #[serial_test::serial]
     async fn native_tool_stop_recovers_prepared_and_proven_debt_without_coarse_owner_or_replacement_effect(
     ) -> anyhow::Result<()> {
-        use crate::tmux::test_helpers::{pane_field, TmuxTestSession};
+        use crate::tmux::test_helpers::{create_session, pane_field, TmuxTestSession};
         struct CohortCleanup {
             root: Option<crate::process::CapturedProcessTree>,
             descendant: Option<crate::process::CapturedProcessTree>,
@@ -1475,10 +1475,7 @@ mod tests {
             config.tools.remove("probe");
         })?;
         let sentinel = TmuxTestSession::new("native_retirement_census");
-        assert!(crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", sentinel.name(), "sleep 600"])
-            .status()?
-            .success());
+        create_session(sentinel.name(), &["sleep 600"]);
         let sentinel_id = pane_field(sentinel.name(), "#{session_id}");
         for after_proof in [false, true] {
             let mut row = crate::session::Instance::new("native interrupted stop", "/tmp");
@@ -1595,10 +1592,7 @@ mod tests {
                 );
             }
             assert!(!live_session_ids(&sentinel_id)?.contains(&original_id));
-            assert!(crate::tmux::tmux_command()
-                .args(["new-session", "-d", "-s", tool.session_name(), "sleep 600"])
-                .status()?
-                .success());
+            create_session(tool.session_name(), &["sleep 600"]);
             let replacement_id = pane_field(tool.session_name(), "#{session_id}");
             let replacement = crate::process::CapturedProcessTree::capture(
                 pane_field(tool.session_name(), "#{pane_pid}").parse()?,
@@ -1658,17 +1652,12 @@ mod tests {
                 vec![row.clone()],
             );
             let (tool, _guard, original) = prepare_tool_retirement(&row)?;
-            assert!(crate::tmux::tmux_command()
-                .args(["kill-session", "-t", tool.session_name()])
-                .status()?
-                .success());
-            crate::tmux::test_helpers::settle_server();
+            drop(crate::tmux::test_helpers::TmuxTestSession::from_name(
+                tool.session_name(),
+            ));
             let replacement_proof = if replacement {
                 if legacy_replacement {
-                    assert!(crate::tmux::tmux_command()
-                        .args(["new-session", "-d", "-s", tool.session_name(), "sleep 600",])
-                        .status()?
-                        .success());
+                    crate::tmux::test_helpers::create_session(tool.session_name(), &["sleep 600"]);
                 } else {
                     tool.create_with_size("/tmp", "sleep 600", None, "default", &row.id, "probe")?;
                 }
@@ -1792,11 +1781,9 @@ mod tests {
         assert!(crate::tmux::ToolSession::has_pending_retirement(
             &row.id, "probe"
         )?);
-        assert!(crate::tmux::tmux_command()
-            .args(["kill-session", "-t", tool.session_name()])
-            .status()?
-            .success());
-        crate::tmux::test_helpers::settle_server();
+        drop(crate::tmux::test_helpers::TmuxTestSession::from_name(
+            tool.session_name(),
+        ));
         let (_, created) = row.start_tool_with_size_in("probe", None, &store, None, None, false)?;
         assert!(created);
         assert!(original.all_exited()?);

@@ -2263,23 +2263,7 @@ esac
                 .map(|name| TmuxTestSession::from_name(name.clone()))
                 .collect();
             for session in &sessions {
-                let output = crate::tmux::tmux_command()
-                    .args([
-                        "-f",
-                        "/dev/null",
-                        "new-session",
-                        "-d",
-                        "-s",
-                        session.name(),
-                        "sleep 120",
-                    ])
-                    .output()
-                    .unwrap();
-                assert!(
-                    output.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
+                crate::tmux::test_helpers::create_session(session.name(), &["sleep 120"]);
             }
             let marker = serde_json::to_string(&(id, "old-tool")).unwrap();
             let tool_session_id = crate::tmux::test_helpers::pane_field(&owned[3], "#{session_id}");

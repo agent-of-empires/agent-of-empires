@@ -100,9 +100,10 @@ Tests must be deterministic, isolated from user state, and clean up resources.
 CI runs the non-e2e suites with `cargo nextest run`, one process per test, so
 every test must pass when run alone. nextest skips doctests; write examples
 that need checking as unit tests.
-Tmux sockets isolate servers, not user configuration. Fixtures targeting `^.0`
-must use managed session creation or reuse `append_pane_base_index_args` from
-`src/tmux/utils.rs`.
+Tmux sockets isolate servers, not user configuration. Tests create tmux sessions
+with `create_session` from `src/tmux/test_helpers.rs`, never with `new-session`
+directly: it retries while the server exits after the last session's kill, and
+pins `pane-base-index` so `^.0` works.
 
 ### When a test is worth having
 

@@ -3662,7 +3662,7 @@ preassign = true
     #[serial_test::serial]
     fn direct_start_refusal_releases_only_its_launch_and_allows_immediate_retry() {
         use crate::tmux::test_helpers::{
-            only_pane_id, pane_field, wait_for_pane_dead, TmuxTestSession,
+            create_session, only_pane_id, pane_field, wait_for_pane_dead, TmuxTestSession,
         };
         crate::tmux::test_helpers::require_tmux!();
         for superseded in [false, true] {
@@ -3698,20 +3698,7 @@ preassign = true
                 .unwrap();
             let name = instance.tmux_session().unwrap().name().to_owned();
             let _pane = TmuxTestSession::from_name(&name);
-            assert!(crate::tmux::tmux_command()
-                .args([
-                    "-f",
-                    "/dev/null",
-                    "new-session",
-                    "-d",
-                    "-s",
-                    &name,
-                    "exec /bin/sleep 60"
-                ])
-                .output()
-                .unwrap()
-                .status
-                .success());
+            create_session(&name, &["exec /bin/sleep 60"]);
             let corpse = only_pane_id(&name);
             assert!(crate::tmux::tmux_command()
                 .args(["set-option", "-t", &name, "remain-on-exit", "on"])
@@ -3842,7 +3829,7 @@ preassign = true
         }
         use crate::session::instance::test_helpers::{seed_claude_transcript, tool_instance};
         use crate::tmux::test_helpers::{
-            only_pane_id, pane_field, tmux_available, TmuxTestSession,
+            create_session, only_pane_id, pane_field, tmux_available, TmuxTestSession,
         };
         if !tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
@@ -3897,20 +3884,7 @@ preassign = true
             .unwrap();
         let name = instance.tmux_session().unwrap().name().to_owned();
         let _pane = TmuxTestSession::from_name(&name);
-        assert!(crate::tmux::tmux_command()
-            .args([
-                "-f",
-                "/dev/null",
-                "new-session",
-                "-d",
-                "-s",
-                &name,
-                "exec /bin/sleep 60",
-            ])
-            .output()
-            .unwrap()
-            .status
-            .success());
+        create_session(&name, &["exec /bin/sleep 60"]);
         let pane = only_pane_id(&name);
         assert!(crate::tmux::tmux_command()
             .args(["set-option", "-t", &name, "remain-on-exit", "on",])
@@ -4441,10 +4415,7 @@ else:
         assert!(!pane.exists());
 
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.name());
-        let created = crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", pane.name(), "sleep", "60"])
-            .status();
-        assert!(created.unwrap().success());
+        crate::tmux::test_helpers::create_session(pane.name(), &["sleep", "60"]);
         crate::tmux::refresh_session_cache();
         inst.start().unwrap();
     }

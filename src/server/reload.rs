@@ -2682,29 +2682,9 @@ mod tests {
 
         let session_name = crate::tmux::Session::generate_name(&id, &prior.title);
         let _kill = crate::tmux::test_helpers::TmuxTestSession::from_name(session_name.clone());
-        let mut args = [
-            "new-session",
-            "-d",
-            "-s",
+        crate::tmux::test_helpers::create_session(
             &session_name,
-            "-x",
-            "120",
-            "-y",
-            "40",
-            "printf 'turn over\n'; sleep 300",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        crate::tmux::utils::append_pane_base_index_args(&mut args, &session_name);
-        let created = crate::tmux::tmux_command()
-            .args(&args)
-            .output()
-            .expect("spawn tmux");
-        assert!(
-            created.status.success(),
-            "tmux new-session failed: {}",
-            String::from_utf8_lossy(&created.stderr)
+            &["-x", "120", "-y", "40", "printf 'turn over\n'; sleep 300"],
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {

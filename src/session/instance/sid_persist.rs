@@ -1125,40 +1125,9 @@ mod tests {
 
     mod publish_captured_sid {
         use super::*;
+        use crate::tmux::test_helpers::{create_session, TmuxTestSession};
 
         const PEER_SID: &str = "019342aa-2222-7eee-8fff-aaaabbbbcccc";
-
-        struct TmuxSession(String);
-
-        impl TmuxSession {
-            fn create(id: &str, title: &str) -> Self {
-                Self::create_named(crate::tmux::Session::generate_name(id, title))
-            }
-
-            fn create_named(name: String) -> Self {
-                let _ = crate::tmux::tmux_command()
-                    .args(["kill-session", "-t", &name])
-                    .output();
-                let status = crate::tmux::tmux_command()
-                    .args(["new-session", "-d", "-s", &name])
-                    .status()
-                    .expect("failed to spawn tmux");
-                assert!(status.success(), "tmux new-session failed for {}", name);
-                Self(name)
-            }
-
-            fn name(&self) -> &str {
-                &self.0
-            }
-        }
-
-        impl Drop for TmuxSession {
-            fn drop(&mut self) {
-                let _ = crate::tmux::tmux_command()
-                    .args(["kill-session", "-t", &self.0])
-                    .output();
-            }
-        }
 
         fn no_tmux() -> bool {
             let missing = crate::tmux::tmux_command().arg("-V").output().is_err();
@@ -1344,7 +1313,11 @@ mod tests {
                     }
                     None => drop(Storage::new_unwatched(profile).unwrap()),
                 }
-                let tmux = TmuxSession::create(&inst.id, &inst.title);
+                let tmux = TmuxTestSession::from_name(crate::tmux::Session::generate_name(
+                    &inst.id,
+                    &inst.title,
+                ));
+                create_session(tmux.name(), &[]);
                 if let Some(value) = preset {
                     crate::tmux::env::set_hidden_env(
                         tmux.name(),

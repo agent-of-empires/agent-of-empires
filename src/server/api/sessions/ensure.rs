@@ -1365,20 +1365,7 @@ mod tests {
         let mut instance = Instance::new("foreground-proof", "/tmp");
         let name = crate::tmux::Session::generate_name(&instance.id, &instance.title);
         let pane = TmuxTestSession::from_name(name);
-        let mut args = [
-            "new-session",
-            "-d",
-            "-s",
-            pane.name(),
-            "sh",
-            "-c",
-            "exec sh",
-        ]
-        .map(String::from)
-        .to_vec();
-        crate::tmux::utils::append_pane_base_index_args(&mut args, pane.name());
-        crate::tmux::test_helpers::settle_server();
-        assert!(crate::tmux::tmux_command().args(args).status()?.success());
+        crate::tmux::test_helpers::create_session(pane.name(), &["sh", "-c", "exec sh"]);
         let pane_id = only_pane_id(pane.name());
         wait_for_pane_shell(&pane_id);
 

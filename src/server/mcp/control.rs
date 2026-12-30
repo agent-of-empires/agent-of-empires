@@ -1550,7 +1550,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial]
     async fn a_create_prompt_refused_for_a_draft_names_its_code() {
-        use crate::tmux::test_helpers::{only_pane_id, TmuxTestSession, INPUT_BOX_SCRIPT};
+        use crate::tmux::test_helpers::{
+            create_session, only_pane_id, TmuxTestSession, INPUT_BOX_SCRIPT,
+        };
         if !crate::tmux::test_helpers::tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
             return;
@@ -1576,16 +1578,7 @@ mod tests {
                 vec![instance.clone()],
             );
             let session = instance.tmux_session().unwrap();
-            let mut args: Vec<String> = ["new-session", "-d", "-s", session.name(), "sh", "-c"]
-                .map(str::to_string)
-                .to_vec();
-            args.push(INPUT_BOX_SCRIPT.to_string());
-            crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
-            assert!(crate::tmux::tmux_command()
-                .args(&args)
-                .status()
-                .unwrap()
-                .success());
+            create_session(session.name(), &["sh", "-c", INPUT_BOX_SCRIPT]);
             let _cleanup = TmuxTestSession::from_name(session.name());
             let pane = only_pane_id(session.name());
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1639,7 +1632,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial]
     async fn a_create_prompt_refused_by_a_declared_dialog_names_agent_blocked() {
-        use crate::tmux::test_helpers::{only_pane_id, TmuxTestSession};
+        use crate::tmux::test_helpers::{create_session, only_pane_id, TmuxTestSession};
         if !crate::tmux::test_helpers::tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
             return;
@@ -1683,16 +1676,14 @@ blocked_markers = ["reached the concurrent session limit"]
             ["reached the concurrent session limit"]
         );
         let session = instance.tmux_session().unwrap();
-        let mut args: Vec<String> = ["new-session", "-d", "-s", session.name(), "sh", "-c"]
-            .map(str::to_string)
-            .to_vec();
-        args.push("echo 'You have reached the concurrent session limit.'; exec cat".to_string());
-        crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
-        assert!(crate::tmux::tmux_command()
-            .args(&args)
-            .status()
-            .unwrap()
-            .success());
+        create_session(
+            session.name(),
+            &[
+                "sh",
+                "-c",
+                "echo 'You have reached the concurrent session limit.'; exec cat",
+            ],
+        );
         let _cleanup = TmuxTestSession::from_name(session.name());
         let pane = only_pane_id(session.name());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1753,7 +1744,9 @@ blocked_markers = ["reached the concurrent session limit"]
     #[test]
     #[serial_test::serial]
     fn readiness_without_a_looked_up_pane_is_unreadable() {
-        use crate::tmux::test_helpers::{only_pane_id, TmuxTestSession, INPUT_BOX_SCRIPT};
+        use crate::tmux::test_helpers::{
+            create_session, only_pane_id, TmuxTestSession, INPUT_BOX_SCRIPT,
+        };
         if !crate::tmux::test_helpers::tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
             return;
@@ -1762,16 +1755,7 @@ blocked_markers = ["reached the concurrent session limit"]
         let mut instance = Instance::new("mcp-readiness", "/tmp/aoe-mcp-readiness");
         instance.source_profile = "default".into();
         let session = instance.tmux_session().unwrap();
-        let mut args: Vec<String> = ["new-session", "-d", "-s", session.name(), "sh", "-c"]
-            .map(str::to_string)
-            .to_vec();
-        args.push(INPUT_BOX_SCRIPT.to_string());
-        crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
-        assert!(crate::tmux::tmux_command()
-            .args(&args)
-            .status()
-            .unwrap()
-            .success());
+        create_session(session.name(), &["sh", "-c", INPUT_BOX_SCRIPT]);
         let _cleanup = TmuxTestSession::from_name(session.name());
         let pane = only_pane_id(session.name());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1804,7 +1788,9 @@ blocked_markers = ["reached the concurrent session limit"]
     #[test]
     #[serial_test::serial]
     fn readiness_reads_status_and_draft_from_one_capture() {
-        use crate::tmux::test_helpers::{only_pane_id, TmuxTestSession, INPUT_BOX_SCRIPT};
+        use crate::tmux::test_helpers::{
+            create_session, only_pane_id, TmuxTestSession, INPUT_BOX_SCRIPT,
+        };
         if !crate::tmux::test_helpers::tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
             return;
@@ -1855,16 +1841,7 @@ blocked_markers = ["reached the concurrent session limit"]
             instance.tool = tool.into();
             instance.source_profile = "default".into();
             let session = instance.tmux_session().unwrap();
-            let mut args: Vec<String> = ["new-session", "-d", "-s", session.name(), "sh", "-c"]
-                .map(str::to_string)
-                .to_vec();
-            args.push(INPUT_BOX_SCRIPT.to_string());
-            crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
-            assert!(crate::tmux::tmux_command()
-                .args(&args)
-                .status()
-                .unwrap()
-                .success());
+            create_session(session.name(), &["sh", "-c", INPUT_BOX_SCRIPT]);
             let _cleanup = TmuxTestSession::from_name(session.name());
             let pane = only_pane_id(session.name());
             let shows = |text: &str| {

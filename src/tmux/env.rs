@@ -386,7 +386,7 @@ mod tests {
             assert!(output.status.success(), "{args:?}: {output:?}");
             String::from_utf8_lossy(&output.stdout).into_owned()
         };
-        tmux(&["new-session", "-d", "-s", server.name(), "sleep 60"]);
+        crate::tmux::test_helpers::create_session(server.name(), &["sleep 60"]);
         for key in [keys[0], keys[2]] {
             tmux(&["set-environment", "-g", key, "made-up"]);
         }
