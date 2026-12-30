@@ -152,12 +152,15 @@ pub struct ControlLoss {
     /// Read from the validated hello when the loss is read, never at EOF,
     /// which can beat the hello's handoff.
     pub proxied: bool,
+    /// A typed sign-in report qualified for publication with this loss.
+    pub(crate) sign_in_reported: bool,
 }
 
 #[derive(Clone)]
 pub(super) struct ControlLossHandle {
     loss: Arc<std::sync::OnceLock<(Option<std::io::ErrorKind>, bool)>>,
     proxied: Arc<AtomicBool>,
+    connection_state: Arc<ConnectionState>,
 }
 
 impl ControlLossHandle {
@@ -171,6 +174,7 @@ impl ControlLossHandle {
             io_error,
             turn_in_flight,
             proxied: self.proxied(),
+            sign_in_reported: self.connection_state.proxy_sign_in_reported(),
         })
     }
 }
@@ -734,6 +738,7 @@ impl DaemonControlClient {
         ControlLossHandle {
             loss: Arc::clone(&self.loss),
             proxied: Arc::clone(&self.proxied),
+            connection_state: Arc::clone(&self.connection_state),
         }
     }
 

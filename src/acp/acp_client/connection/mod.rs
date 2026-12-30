@@ -71,6 +71,7 @@ pub struct ConnectionState {
     managed_initialize_received: AtomicBool,
     unavailable: OnceLock<AcpConnectionUnavailability>,
     reported: AtomicBool,
+    proxy_sign_in_reported: AtomicBool,
     usable: AtomicBool,
     bootstrap_finished: AtomicBool,
     ordered_loss: AtomicBool,
@@ -455,6 +456,14 @@ impl ConnectionState {
 
     pub(super) fn sdk_is_closing(&self) -> bool {
         self.sdk_closing.load(Ordering::Acquire)
+    }
+
+    pub(super) fn record_proxy_sign_in_on_loss(&self) {
+        self.proxy_sign_in_reported.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn proxy_sign_in_reported(&self) -> bool {
+        self.proxy_sign_in_reported.load(Ordering::Acquire)
     }
 
     pub async fn wait_unavailable(&self) -> AcpConnectionUnavailability {
@@ -1543,6 +1552,9 @@ pub(super) async fn run_connection_task<W, R>(
 
     if let Err(e) = &result {
         if !shutdown.is_cancelled() && !cancellation.is_cancelled() {
+            if connection_state.loss().is_some() {
+                shared.qualify_proxy_sign_in_on_loss().await;
+            }
             if ready_tx.lock().await.is_none()
                 && !connection_state
                     .loss()

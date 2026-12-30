@@ -1196,16 +1196,27 @@ impl<S: BroadcastSink> PublicationAuthority<S> {
             None,
         );
         if persisted && proxy_exited {
-            let notice = AcpEventData::from_host(Event::IntegrationLost {
-                reason: IntegrationLostReason::ProxyExited,
-            });
+            let (notice, subject) =
+                if loss.connection.proxy_sign_in_reported() && subject.context == origin.context {
+                    let mut notice = AcpEventData::from_history(proxy_sign_in_error(Some(subject)));
+                    notice.metadata.scope = EventScope::SessionCurrent;
+                    notice.metadata.native_origin = Some(origin);
+                    (notice, Some(subject))
+                } else {
+                    (
+                        AcpEventData::from_host(Event::IntegrationLost {
+                            reason: IntegrationLostReason::ProxyExited,
+                        }),
+                        None,
+                    )
+                };
             let seq = with_publication_seq(&self.next_seqs, &self.session_id, |seq| seq);
             self.sink.publish_replay_from_worker(
                 &self.session_id,
                 seq,
                 &notice,
                 lease.epoch(),
-                None,
+                subject,
                 None,
             );
         }
@@ -1946,8 +1957,12 @@ impl<S: BroadcastSink> Drain<S> {
     ) -> Self {
         let authority = self.publication_authority();
         let diagnostic = if loss.proxied && !self.restart_intended(lease.epoch()) {
-            Event::IntegrationLost {
-                reason: IntegrationLostReason::ProxyExited,
+            if loss.sign_in_reported {
+                proxy_sign_in_error(None)
+            } else {
+                Event::IntegrationLost {
+                    reason: IntegrationLostReason::ProxyExited,
+                }
             }
         } else {
             Event::startup_error("Agent connection failed: runner control channel closed")
@@ -3542,6 +3557,15 @@ async fn kill_wedged_runner(
     control.forget(identity);
 }
 
+fn proxy_sign_in_error(native_subject: Option<crate::acp::state::NativeEventSubject>) -> Event {
+    Event::AgentStartupError {
+        message: "Agent connection failed: Authentication required".into(),
+        cause: Some(StartupCause::AuthRequired),
+        scheduled_wake: false,
+        native_subject,
+    }
+}
+
 /// A respawn's view of a launch refusal.
 fn acp_error(error: SupervisorError) -> AcpError {
     match error {
@@ -3652,10 +3676,11 @@ mod tests {
     #[serial_test::serial]
     async fn unrecovered_control_loss_blames_only_a_verified_proxy() {
         let (_home, tmp) = isolate_home();
-        for (id, proxied, restarting, proxy_exited) in [
-            ("s-proxy-lost", true, false, true),
-            ("s-plain-lost", false, false, false),
-            ("s-proxy-restart", true, true, false),
+        for (id, proxied, restarting, sign_in_reported, proxy_exited) in [
+            ("s-proxy-lost", true, false, false, true),
+            ("s-plain-lost", false, false, false, false),
+            ("s-proxy-restart", true, true, false, false),
+            ("s-proxy-sign-in", true, false, true, false),
         ] {
             let sink = VecSink::new();
             let supervisor = Supervisor::new(sink.clone());
@@ -3677,6 +3702,7 @@ mod tests {
                         io_error: None,
                         turn_in_flight: false,
                         proxied,
+                        sign_in_reported,
                     },
                 )
                 .await;
@@ -3689,10 +3715,19 @@ mod tests {
                     }
                 )
             });
-            let startup = frames
-                .iter()
-                .any(|(_, _, event)| matches!(event, Event::AgentStartupError { .. }));
-            assert_eq!((lost, startup), (proxy_exited, !proxy_exited), "{id}");
+            let cause = frames.iter().find_map(|(_, _, event)| match event {
+                Event::AgentStartupError { cause, .. } => Some(cause.as_ref()),
+                _ => None,
+            });
+            assert_eq!(
+                (lost, cause),
+                (
+                    proxy_exited,
+                    (!proxy_exited)
+                        .then_some(sign_in_reported.then_some(&StartupCause::AuthRequired))
+                ),
+                "{id}"
+            );
         }
     }
 
@@ -4114,6 +4149,7 @@ mod tests {
                     io_error: None,
                     turn_in_flight: false,
                     proxied: false,
+                    sign_in_reported: false,
                 },
             )
             .await;

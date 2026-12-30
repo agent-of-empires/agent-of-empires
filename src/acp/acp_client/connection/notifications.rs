@@ -162,6 +162,7 @@ pub(super) struct Shared {
     turns_opened: AtomicU64,
     pub(super) cancel_deadline: Arc<std::sync::Mutex<Option<crate::acp::acp_client::CancelGrace>>>,
     pub(super) turn_error: std::sync::Mutex<Option<TurnError>>,
+    proxy_sign_in: std::sync::Mutex<Option<(u64, Arc<NativeRequestContext>)>>,
     #[cfg(any(test, debug_assertions))]
     pub(super) cancel_send_gate: Arc<tokio::sync::RwLock<()>>,
     /// Scoped to one turn; see `AgentMessageDedup` (#2281).
@@ -255,6 +256,7 @@ impl Shared {
             turns_opened: AtomicU64::new(0),
             cancel_deadline: state.cancel_deadline.clone(),
             turn_error: Default::default(),
+            proxy_sign_in: Default::default(),
             #[cfg(any(test, debug_assertions))]
             cancel_send_gate: state.cancel_send_gate.clone(),
             agent_msg_dedup: Default::default(),
@@ -442,7 +444,13 @@ impl Shared {
     ) -> Result<(), super::AcpError> {
         if self.direct_proxy_exited() {
             // A proved proxy exit must never trigger raw fallback.
-            Ok(())
+            if self.proxy_reported_sign_in() {
+                Err(super::AcpError::AuthRequired(
+                    "Authentication required".into(),
+                ))
+            } else {
+                Ok(())
+            }
         } else {
             Err(super::AcpError::ConnectionUnavailable(observation))
         }
@@ -454,6 +462,7 @@ impl Shared {
             return;
         }
         if let Some(observation) = self.connection_state.take_unreported_loss() {
+            self.qualify_proxy_sign_in_on_loss().await;
             self.pending_responders.lock().await.clear();
             if observation.source != crate::acp::state::AcpConnectionSource::Control {
                 self.terminal_claim.claim();
@@ -461,12 +470,19 @@ impl Shared {
                 self.between_prompt.deactivate();
             }
             if self.direct_proxy_exited() {
-                let _ = self
-                    .event_tx
-                    .send(Event::IntegrationLost {
+                let event = if self.proxy_reported_sign_in() {
+                    Event::AgentStartupError {
+                        message: "Agent connection failed: Authentication required".into(),
+                        cause: Some(crate::acp::state::StartupCause::AuthRequired),
+                        scheduled_wake: false,
+                        native_subject: None,
+                    }
+                } else {
+                    Event::IntegrationLost {
                         reason: crate::acp::state::IntegrationLostReason::ProxyExited,
-                    })
-                    .await;
+                    }
+                };
+                let _ = self.event_tx.send(event).await;
             } else {
                 let _ = self
                     .event_tx
@@ -474,6 +490,27 @@ impl Shared {
                     .await;
             }
         }
+    }
+
+    pub(super) async fn qualify_proxy_sign_in_on_loss(&self) {
+        let captured = self.proxy_sign_in.lock().unwrap().take();
+        let Some((epoch, scope)) = captured else {
+            return;
+        };
+        let _ = super::command_loop::current_effect_wait(
+            Some(&scope),
+            true,
+            &self.connection_state,
+            || {
+                if self.prompt_epoch.load(Ordering::Acquire) == epoch
+                    && scope.origin() == self.connection_state.observed_native_origin()
+                    && !self.connection_state.is_stopping()
+                {
+                    self.connection_state.record_proxy_sign_in_on_loss();
+                }
+            },
+        )
+        .await;
     }
 
     pub(super) async fn emit_lifecycle(
@@ -1660,6 +1697,13 @@ impl Shared {
                     ) {
                         continue;
                     }
+                    if let Some(error) = envelope
+                        .turn_error
+                        .as_ref()
+                        .filter(|_| self.aoe.handles(Primitive::TurnError))
+                    {
+                        self.capture_proxy_sign_in(&frame, error);
+                    }
                 }
             } else if let Some(lifecycle) = &frame.lifecycle {
                 if frame.epoch == self.prompt_epoch.load(Ordering::Relaxed)
@@ -1730,6 +1774,46 @@ impl Shared {
                 self.ingress.captured_notification_scope(),
             )
             .await;
+        }
+    }
+
+    fn capture_proxy_sign_in(
+        &self,
+        frame: &super::super::aoe_ingress::Delivered,
+        error: &TurnError,
+    ) {
+        let update = &frame.notification;
+        if !self.aoe.is_proxied()
+            || !frame.local_prompt_signals
+            || update.suppress_replay
+            || update.child_route.is_some()
+            || frame.epoch != self.prompt_epoch.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(scope) = &update.current_scope else {
+            return;
+        };
+        let Some(origin) = scope.origin() else {
+            return;
+        };
+        if update.original_source != Some(origin) {
+            return;
+        }
+        let matches_turn = match update.evidence.prompt_observation {
+            Some(AcpPromptObservation::NoWrittenPrompt) => self.turns.current().is_none(),
+            Some(AcpPromptObservation::Written { window_id }) => self
+                .connection_state
+                .native_prompt_window
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|window| window.id == Some(window_id) && window.origin == origin),
+            _ => false,
+        };
+        if matches_turn {
+            *self.proxy_sign_in.lock().unwrap() = (error.kind == TurnErrorKind::AuthRequired)
+                .then(|| (frame.epoch, Arc::clone(scope)));
         }
     }
 
@@ -2327,6 +2411,15 @@ impl Shared {
             )
     }
 
+    /// Whether the proxy sent a `turn_error` of kind `auth_required`; message text never counts.
+    pub(super) fn proxy_reported_sign_in(&self) -> bool {
+        self.turn_error
+            .lock()
+            .expect("turn error mutex poisoned")
+            .as_ref()
+            .is_some_and(|turn_error| turn_error.kind == TurnErrorKind::AuthRequired)
+    }
+
     /// Whether a failed prompt reports a missing login, naming it as one for text consumers.
     pub(super) fn mark_sign_in_failure(&self, error: &mut agent_client_protocol::Error) -> bool {
         let auth_required = self.prompt_needs_auth(error);
@@ -2790,6 +2883,45 @@ mod tests {
             ready_rx.await,
             Ok(Err(crate::acp::acp_client::AcpError::AuthRequired(_)))
         ));
+    }
+
+    /// A direct proxy's typed sign-in report takes precedence over its SDK exit.
+    #[tokio::test]
+    async fn a_proxy_exit_after_a_sign_in_report_is_a_sign_in_error() {
+        use crate::acp::event_sender::SdkEvent;
+        use crate::acp::state::{AcpConnectionCause, AcpConnectionSource, StartupCause};
+
+        for auth_required in [false, true] {
+            let (shared, mut events) = echo_shared(false);
+            shared
+                .aoe
+                .begin_connection(true, Handled::from_iter([Primitive::TurnError]));
+            if auth_required {
+                *shared.turn_error.lock().unwrap() = Some(TurnError {
+                    kind: TurnErrorKind::AuthRequired,
+                    message: None,
+                });
+            }
+            shared
+                .connection_state
+                .sdk_closing
+                .store(true, Ordering::Release);
+            shared
+                .connection_state
+                .observe(AcpConnectionSource::Sdk, AcpConnectionCause::ProtocolEnded);
+            shared.publish_connection_unavailable().await;
+            let SdkEvent::Data(data) = events.try_recv().unwrap() else {
+                panic!("direct proxy reports a user-facing event");
+            };
+            assert!(match data.event.as_ref() {
+                Event::AgentStartupError {
+                    cause: Some(StartupCause::AuthRequired),
+                    ..
+                } => auth_required,
+                Event::IntegrationLost { .. } => !auth_required,
+                _ => false,
+            });
+        }
     }
 
     /// A `turn_error` decides a missing login and a limit; without one, only a proxy that does

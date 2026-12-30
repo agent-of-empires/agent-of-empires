@@ -2494,17 +2494,21 @@ pub(crate) async fn create_session_with(
                 "Importing a session cannot use scratch, a worktree, extra repos, or a sandbox",
             );
         }
+        let import_cwd = body.path.trim();
         let listed = match crate::server::api::acp::importable_sessions(
             &state,
             &body.tool,
             validation_profile,
+            Some(crate::acp::session_listing::ImportLaunch {
+                project: import_cwd.into(),
+                command_override: body.command_override.clone(),
+            }),
         )
         .await
         {
             Ok(list) => list.sessions,
             Err(e) => return crate::server::api::acp::list_error_response(e),
         };
-        let import_cwd = body.path.trim();
         let Some(imported) = listed
             .into_iter()
             .find(|session| session.session_id == import_id && session.cwd == import_cwd)

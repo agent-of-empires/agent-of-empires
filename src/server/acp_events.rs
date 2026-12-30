@@ -4329,12 +4329,7 @@ mod tests {
         let id = inst.id.clone();
         let state = test_support::build_test_app_state(vec![inst]);
         let listener = tokio::spawn(acp_event_listener(state.clone()));
-        let event = Arc::new(Event::AgentStartupError {
-            message: "retained startup diagnostic".into(),
-            native_subject: None,
-            cause: None,
-            scheduled_wake: false,
-        });
+        let event = Arc::new(Event::auth_required("retained startup diagnostic"));
         let gate = assignment_listener_gate_for_test(&id, Some(8));
         for (seq, event) in [
             (7, event),
@@ -4365,8 +4360,73 @@ mod tests {
         gate.release.send(()).unwrap();
         gate.applied.await.unwrap();
         assert_eq!(state.acp_event_store.highest_seq(&id).unwrap(), 0);
+        let control = state.session_service.fold_control_state(&id).await.unwrap();
+        assert!(!control.sign_in_required);
         listener.abort();
         let _ = listener.await;
+    }
+
+    #[test]
+    fn qualified_sign_in_loss_survives_stop_and_waits_for_current_channel_ready() {
+        use crate::acp::state::{
+            AcpConnectionCause, AcpConnectionPhase, AcpConnectionSource,
+            AcpConnectionUnavailability, AcpState, NativeEventSubject, NativeSubjectEvent,
+            StartupCause,
+        };
+
+        // This fixture represents events after the publisher has checked the owner.
+        // The managed channel recovery tests exercise that check with the real actor.
+        let current = replay_fixture_metadata();
+        let origin = current.native_origin.unwrap();
+        let unavailable = AcpConnectionUnavailability {
+            source: AcpConnectionSource::Native,
+            cause: AcpConnectionCause::StdoutEof,
+            phase: AcpConnectionPhase::Established,
+        };
+        let lost = Event::AgentStartupError {
+            message: "Authentication required".into(),
+            cause: Some(StartupCause::AuthRequired),
+            scheduled_wake: false,
+            native_subject: Some(NativeEventSubject {
+                context: origin.context,
+                owner: origin.owner,
+                kind: NativeSubjectEvent::ChannelUnavailable(unavailable),
+            }),
+        };
+        let stopped = crate::acp::state::test_support::stopped("user_stopped");
+        let ready = Event::AcpSessionAssigned {
+            acp_session_id: "same-conversation".into(),
+            connection_ready: true,
+            native_subject: Some(NativeEventSubject {
+                context: origin.context,
+                owner: origin.owner,
+                kind: NativeSubjectEvent::ChannelReady,
+            }),
+        };
+        let mut fold = AcpState::default();
+        fold.apply_scoped_event(
+            1,
+            &lost,
+            &EventMetadata {
+                availability_denial: true,
+                ..current.clone()
+            },
+        )
+        .unwrap();
+        fold.apply_scoped_event(2, &stopped, &EventMetadata::host(&stopped))
+            .unwrap();
+        fold.apply_scoped_event(3, &ready, &EventMetadata::history())
+            .unwrap();
+        assert_eq!(fold.sidebar_status(), Status::Error);
+        assert!(fold.sign_in_required);
+        assert_eq!(fold.connection_unavailable, Some(unavailable));
+        assert!(!fold.turn_active);
+
+        fold.apply_scoped_event(4, &ready, &current).unwrap();
+        assert_eq!(fold.sidebar_status(), Status::Idle);
+        assert!(!fold.sign_in_required);
+        assert!(fold.connection_unavailable.is_none());
+        assert!(!fold.turn_active);
     }
 
     /// #5671: a Retry's `Starting` ignores the retired worker's trailing frames and moves on the

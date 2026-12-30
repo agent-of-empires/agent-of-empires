@@ -1,9 +1,10 @@
 //! Consolidated integration-test binary.
 //!
-//! Each previous `tests/<name>.rs` lives here as a submodule. Cargo links one
+//! Standalone integration suites live here as submodules. Cargo links one
 //! binary instead of one per file, which cuts test-build wall time
-//! substantially. New integration tests go here, not as loose files under
-//! `tests/`. Tests run as `cargo test --test integration [<module>::<test>]`.
+//! substantially. Tests run as `cargo test --test integration [<module>::<test>]`.
+//! Suites that need private managed ACP fixtures are registered by the library
+//! test hosts, not here.
 //!
 //! Environment writers use the default `#[serial]` key; all other tests use
 //! default `#[parallel]` so readers cannot overlap a writer. A fixture that

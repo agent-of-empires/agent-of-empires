@@ -1786,6 +1786,10 @@ pub struct AcpState {
     pub native_control_seq: u64,
     #[serde(default)]
     pub integration_lost: Option<IntegrationLostReason>,
+    /// A connection ended for want of a sign-in and no session was assigned since. Like
+    /// `integration_lost`, it outlives stops and keeps prompts off the dead worker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sign_in_required: bool,
     /// Full snapshot of the adapter's per-session selectors.
     #[serde(default)]
     pub config_options: Vec<ConfigOptionDescriptor>,
@@ -1856,7 +1860,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 7;
+pub const FOLD_VERSION: u32 = 8;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -1926,6 +1930,7 @@ impl AcpState {
             last_agent_switch: _,
             startup_error: _,
             integration_lost: _,
+            sign_in_required: _,
             operation_error: _,
             config_options: _,
             config_option_switch_failed: _,
@@ -3104,6 +3109,7 @@ impl AcpState {
                 self.connection_ready = false;
             }
             Event::AgentStartupError {
+                cause,
                 native_subject: Some(subject),
                 ..
             } => {
@@ -3111,6 +3117,8 @@ impl AcpState {
                     NativeSubjectEvent::ChannelUnavailable(unavailable) => {
                         self.connection_unavailable = Some(unavailable);
                         self.native_availability = Some((seq, *subject));
+                        self.sign_in_required |=
+                            cause.as_ref() == Some(&StartupCause::AuthRequired);
                     }
                     NativeSubjectEvent::AdmissionRefusal(refusal) => {
                         let unavailable = refusal.observation();
@@ -3139,11 +3147,12 @@ impl AcpState {
                 }
                 self.connection_ready = false;
             }
-            Event::AgentStartupError { .. } => {
+            Event::AgentStartupError { cause, .. } => {
                 self.turn_active = false;
                 self.clear_turn_token();
                 self.cancelling = false;
                 self.mark_connection_error();
+                self.sign_in_required |= cause.as_ref() == Some(&StartupCause::AuthRequired);
             }
             Event::CancelRequested { .. } => self.cancelling = true,
             Event::Stopped { reason, .. } => self.end_turn(reason),
@@ -3173,6 +3182,7 @@ impl AcpState {
                     self.native_availability = native_subject.map(|subject| (seq, subject));
                     self.startup_error = None;
                     self.integration_lost = None;
+                    self.sign_in_required = false;
                     self.rate_limit = None;
                     // A degraded worker re-asserts the notice after assignment.
                     let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
@@ -3550,13 +3560,17 @@ impl AcpState {
         // Only a new turn or a context change clears a failed prompt.
         if matches!(reason, "prompt_failed" | "prompt_rejected" | "aborted") {
             self.sidebar_phase = if self.integration_lost.is_some()
+                || self.sign_in_required
                 || self.sidebar_phase == SidebarPhase::PromptFailedDisconnected
             {
                 SidebarPhase::PromptFailedDisconnected
             } else {
                 SidebarPhase::PromptFailed
             };
-        } else if self.integration_lost.is_none() && !self.prompt_failed() {
+        } else if self.integration_lost.is_none()
+            && !self.prompt_failed()
+            && !(self.sign_in_required && self.sidebar_phase == SidebarPhase::Error)
+        {
             self.sidebar_phase = if reason == "session_reset_failed" {
                 SidebarPhase::Error
             } else {
