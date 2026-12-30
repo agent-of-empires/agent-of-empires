@@ -1834,18 +1834,60 @@ Patched the race in auth.rs and added a regression test.";
         assert!(stripped.contains("Patched the race in auth.rs"));
     }
 
+    fn strip_with_plugin(id: &str, tool: &str, profile: &str, text: &str) -> String {
+        let manifest = format!(
+            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 75\n\n\
+             [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n\
+             [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
+             [agent_integrations.profile]\n{profile}"
+        );
+        aoe_plugin_api::PluginManifest::from_toml_str(&manifest).expect("valid manifest");
+        let registry = crate::plugin::agent_integration::tests::test_registry(&[(manifest, true)]);
+        let resolved = crate::acp::agent_profiles::resolve_for(registry, tool, std::iter::empty());
+        strip_agent_banner(text, &resolved.profile)
+    }
+
+    fn core_banner_declaration() -> String {
+        let lines = serde_json::json!(crate::acp::agent_profiles::CLAUDE_BANNER_PATTERNS);
+        format!("startup_banner = {{ gate = \"claude code\", lines = {lines} }}\n")
+    }
+
     #[test]
-    fn strip_agent_banner_follows_the_profile_patterns_not_its_key() {
-        let mut bare = resolve("claude").clone();
-        bare.oneshot_gate = None;
-        bare.oneshot_strip_patterns = &[];
-        // The bare profile is matched first so a key-keyed cache would poison the core one.
+    fn strip_agent_banner_follows_a_plugin_declaration() {
+        let stripped = strip_with_plugin(
+            "acme.new",
+            "fresh",
+            &core_banner_declaration(),
+            CLAUDE_BANNER_TRANSCRIPT,
+        );
+        assert!(stripped
+            .trim_start()
+            .starts_with("> fix the flaky login redirect test"));
+        assert!(stripped.contains("Patched the race in auth.rs"));
+    }
+
+    #[test]
+    fn strip_agent_banner_takeover_keeps_the_core_banner_unless_it_declares_one() {
+        let inherited = strip_with_plugin(
+            "aoe.claude",
+            "claude",
+            "todos = true\n",
+            CLAUDE_BANNER_TRANSCRIPT,
+        );
+        assert!(inherited
+            .trim_start()
+            .starts_with("> fix the flaky login redirect test"));
+
+        let own = "startup_banner = { lines = [\"^acme ready\"] }\n";
+        let text = "ACME Ready\n> fix the flaky login redirect test";
         assert_eq!(
-            strip_agent_banner(CLAUDE_BANNER_TRANSCRIPT, &bare),
+            strip_with_plugin("aoe.claude", "claude", own, text),
+            "> fix the flaky login redirect test"
+        );
+        assert_eq!(
+            strip_with_plugin("aoe.claude", "claude", own, CLAUDE_BANNER_TRANSCRIPT),
             CLAUDE_BANNER_TRANSCRIPT
         );
-        let stripped = strip_agent_banner(CLAUDE_BANNER_TRANSCRIPT, resolve("claude"));
-        assert!(!stripped.contains("Welcome back"));
     }
 
     #[test]

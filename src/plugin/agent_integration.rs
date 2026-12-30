@@ -5807,12 +5807,16 @@ api_version = 36
             ),
             clear_aliases: vec!["/reset".into()],
             yolo_mode_id: Some("bypass".into()),
-            ..Default::default()
+            ..toml::from_str::<AgentProfileDeclaration>(
+                r#"startup_banner = { gate = "helper cli", lines = ["^\\s*[|]", "tips, news"] }"#,
+            )
+            .unwrap()
         });
         let lines = consent_lines("acme.helper", &integration);
         for expected in [
             "  profile: todos, skills",
             "    subagent tools: Task",
+            r#"    startup banner lines dropped before auto-naming (when the text matches "helper cli"): "^\\s*[|]", "tips, news""#,
             "    memory path regex (runs in the browser):",
             r#"    mcp title separator: ": ""#,
             r#"    free-text options (highlighted by ">"): "No, and tell me", "Say \"stop\"""#,
@@ -6257,7 +6261,9 @@ api_version = 36
         )
     }
 
-    fn test_registry(plugins: &[(String, bool)]) -> std::sync::Arc<super::super::PluginRegistry> {
+    pub(crate) fn test_registry(
+        plugins: &[(String, bool)],
+    ) -> std::sync::Arc<super::super::PluginRegistry> {
         let loaded = plugins
             .iter()
             .map(|(manifest, enabled)| super::super::LoadedPlugin {
@@ -6738,7 +6744,6 @@ switches = ["--verbose", "--session"]
         assert_eq!(profile.mcp_prefixes, ["mcp__"]);
         assert!(profile.native_config_agent.is_none());
         assert!(profile.mcp_env_refs.is_none());
-        assert!(profile.oneshot_gate.is_none() && profile.oneshot_strip_patterns.is_empty());
     }
 
     struct IsolatedRegistry {
