@@ -37,15 +37,13 @@ impl PressureBand {
 }
 
 /// Classify a memory sample into a pressure band. Headroom is always an input;
-/// PSI (Linux) and the macOS pressure level contribute only when present, so a
-/// platform that omits a signal never has it read as a false all-clear. The
-/// worst band across the present inputs wins.
+/// memory PSI (Linux) and the macOS pressure level contribute only when present,
+/// so a platform that omits a signal never has it read as a false all-clear. The
+/// worst band across the present inputs wins. Disk I/O pressure is not memory
+/// pressure and is left out.
 pub fn pressure_band(mem: &MemorySample) -> PressureBand {
     let mut band = band_from_headroom(mem.used_fraction());
     if let Some(v) = mem.psi_mem_some_avg10 {
-        band = band.max(band_from_psi(v));
-    }
-    if let Some(v) = mem.psi_io_some_avg10 {
         band = band.max(band_from_psi(v));
     }
     if let Some(level) = mem.macos_pressure_level {
@@ -87,7 +85,6 @@ pub struct MemorySample {
     pub total_bytes: u64,
     pub available_bytes: u64,
     pub psi_mem_some_avg10: Option<f32>,
-    pub psi_io_some_avg10: Option<f32>,
     pub macos_pressure_level: Option<u8>,
 }
 
@@ -529,5 +526,21 @@ mod tests {
                 processes.iter().map(|p| (p.pid, p)).collect();
             assert_eq!(roots.root_for(&inst, &by_pid), expected);
         }
+    }
+
+    #[test]
+    fn pressure_band_follows_memory_signals_only() {
+        let quiet = MemorySample {
+            total_bytes: 100,
+            available_bytes: 86,
+            psi_mem_some_avg10: Some(0.0),
+            macos_pressure_level: None,
+        };
+        assert_eq!(pressure_band(&quiet), PressureBand::Ok);
+        let stalled = MemorySample {
+            psi_mem_some_avg10: Some(25.0),
+            ..quiet
+        };
+        assert_eq!(pressure_band(&stalled), PressureBand::Critical);
     }
 }

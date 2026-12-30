@@ -69,7 +69,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.changes.result != 'success' || needs.changes.outputs.legs != '[]') }}
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-cargo-{1}-{2}/runner=8cpu-linux-x64/family=m8a+c8i+m8i/image=ubuntu26-full-x64/volume=80gb:250mbs/extras=s3-cache', github.run_id, matrix.leg, github.run_attempt) }}
-    timeout-minutes: ${{ matrix.leg == 'web-e2e' && (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 60 || 40 }}
+    timeout-minutes: ${{ (github.event.pull_request.head.repo.fork || (matrix.leg == 'web-e2e' && vars.RUNS_ON_DISABLED == 'true')) && 60 || 40 }}
     permissions:
       contents: read
       id-token: write
@@ -222,7 +222,8 @@ jobs:
           AOE_REQUIRE_LOCAL_NETWORK_TESTS: '1'
           E2E_THREADS: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && '3' || '6' }}
         run: |
-          cargo test -p agent-of-empires --features web --test e2e -- \
+          bash .github/scripts/with-test-user-manager.sh \
+            cargo test -p agent-of-empires --features web --test e2e -- \
             --test-threads="$E2E_THREADS" --skip live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect
       - name: Test VT revocation with tmux 3.8
         if: matrix.leg == 'web-e2e' && github.event_name != 'push'

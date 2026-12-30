@@ -966,6 +966,10 @@ pub struct AcpState {
     pub operation_error: Option<crate::session::OperationErrorEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration_lost: Option<IntegrationLostReason>,
+    /// A connection ended for want of a sign-in and no session was assigned since. Like
+    /// `integration_lost`, it outlives stops and keeps prompts off the dead worker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sign_in_required: bool,
     /// Full snapshot of the adapter's per-session selectors.
     #[serde(default)]
     pub config_options: Vec<ConfigOptionDescriptor>,
@@ -1031,7 +1035,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 5;
+pub const FOLD_VERSION: u32 = 6;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -1074,6 +1078,7 @@ impl AcpState {
             last_agent_switch: _,
             startup_error: _,
             integration_lost: _,
+            sign_in_required: _,
             operation_error: _,
             config_options: _,
             config_option_switch_failed: _,
@@ -1200,6 +1205,9 @@ pub enum Event {
         completed_at: Timestamp,
         #[serde(default)]
         async_subagent: bool,
+        /// The agent withheld the output, so `content` and `output` are empty.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        output_redacted: bool,
     },
     ToolCallContent {
         tool_call_id: String,
@@ -1864,11 +1872,12 @@ impl AcpState {
                 self.cancelling = false;
                 self.sidebar_phase = SidebarPhase::Error;
             }
-            Event::AgentStartupError { .. } => {
+            Event::AgentStartupError { cause, .. } => {
                 self.turn_active = false;
                 self.clear_turn_token();
                 self.cancelling = false;
                 self.mark_connection_error();
+                self.sign_in_required |= cause == Some(StartupCause::AuthRequired);
             }
             Event::CancelRequested { .. } => self.cancelling = true,
             Event::Stopped { reason, .. } => self.end_turn(&reason),
@@ -1888,6 +1897,7 @@ impl AcpState {
             Event::AcpSessionAssigned { .. } => {
                 self.startup_error = None;
                 self.integration_lost = None;
+                self.sign_in_required = false;
                 self.rate_limit = None;
                 // A degraded worker re-asserts the notice after assignment.
                 let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
@@ -2230,13 +2240,17 @@ impl AcpState {
         // Only a new turn or a context change clears a failed prompt.
         if matches!(reason, "prompt_failed" | "prompt_rejected") {
             self.sidebar_phase = if self.integration_lost.is_some()
+                || self.sign_in_required
                 || self.sidebar_phase == SidebarPhase::PromptFailedDisconnected
             {
                 SidebarPhase::PromptFailedDisconnected
             } else {
                 SidebarPhase::PromptFailed
             };
-        } else if self.integration_lost.is_none() && !self.prompt_failed() {
+        } else if self.integration_lost.is_none()
+            && !self.prompt_failed()
+            && !(self.sign_in_required && self.sidebar_phase == SidebarPhase::Error)
+        {
             self.sidebar_phase = if reason == "session_reset_failed" {
                 SidebarPhase::Error
             } else {
@@ -3383,6 +3397,7 @@ mod tests {
             output: Vec::new(),
             completed_at: Timestamp::now(),
             async_subagent: false,
+            output_redacted: false,
         };
         assert!(
             applied([compact_tool()]).compacting,

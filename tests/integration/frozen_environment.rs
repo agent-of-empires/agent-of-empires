@@ -145,7 +145,12 @@ printf '%s\0' "$OPENCODE_PERMISSION" "$EXPLICIT_KEY" "$AMBIENT_FROZEN_SECRET" "$
         let output = run_payload(
             directory.path(),
             json!({
-                "argv": argv, "cwd": directory.path(),
+                "argv": argv, "cwd": directory.path(), "tool": "opencode",
+                "yolo": {
+                    "kind": "either_generation",
+                    "legacy": {"kind": "env", "key": "OPENCODE_PERMISSION", "value": "{\"*\":\"allow\"}"},
+                    "current": {"kind": "flag", "flag": "--auto"},
+                },
                 "environment": [["DIALECT_HELP", help], ["DIALECT_STDERR", stderr], ["OPENCODE_PERMISSION", "user-policy"], ["EXPLICIT_KEY", "profile"]],
             }),
             "__opencode-yolo",
