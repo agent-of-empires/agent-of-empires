@@ -117,7 +117,7 @@ impl Reach {
 
     /// Whether the caller may list the approvals of, or answer them for, `id`: never itself
     /// and never a session it descends from. Beyond that tree it is no boundary: a peer can answer.
-    pub(super) fn administers(&self, instances: &[Instance], id: &str) -> bool {
+    pub(in crate::server) fn administers(&self, instances: &[Instance], id: &str) -> bool {
         id != self.caller
             && self.present(instances)
             && !in_tree(instances, id, &self.caller)

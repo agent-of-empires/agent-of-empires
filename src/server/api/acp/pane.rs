@@ -18,6 +18,8 @@ use aoe_plugin_api::agent_integration::{
 use crate::acp::protocol::ApprovalDecisionWire;
 use crate::daemon::PendingApproval;
 use crate::plugin::agent_integration::{self, PANE_NONCE_PREFIX};
+use crate::server::api::sessions::lock_sessions_for_write;
+use crate::server::mcp::reach::reach_for;
 use crate::server::AppState;
 use crate::session::{Instance, StartBlocked};
 
@@ -291,6 +293,8 @@ pub(crate) fn published(instance: &Instance, approvals: &PaneApprovals) -> Optio
 
 /// Why an answer never reached the broker.
 pub(crate) enum PaneDispatchError {
+    /// The scoped caller lost its authority over the Session while the answer waited.
+    OutOfScope,
     Blocked(StartBlocked),
     Task(tokio::task::JoinError),
 }
@@ -301,17 +305,31 @@ pub(crate) enum PaneDispatchError {
 /// Session's instance lock, held across the answer so a restart cannot swap the launch
 /// mid-delivery. A worker approval must not wait behind a same-Session adapter install,
 /// which holds that lock for up to 180 s while the native request's deadline is 15 s.
+///
+/// `scoped_caller` was admitted before any wait here, so its authority is checked again while
+/// its own lock and the target's are held.
 pub(crate) async fn answer(
     state: &Arc<AppState>,
     id: &str,
     nonce: &str,
     decision: ApprovalDecisionWire,
     option_id: Option<String>,
+    scoped_caller: Option<&str>,
 ) -> Result<PaneAnswer, PaneDispatchError> {
     if !nonce.starts_with(PANE_NONCE_PREFIX) {
         return Ok(PaneAnswer::NotPane);
     }
-    let instance_guard = state.instance_lock(id).await.lock_owned().await;
+    let guards = match scoped_caller {
+        Some(caller) => {
+            let held = lock_sessions_for_write(state, &[id, caller]).await;
+            let reach = reach_for(&state.instances, caller).await;
+            if !reach.administers(&state.instances.read().await, id) {
+                return Err(PaneDispatchError::OutOfScope);
+            }
+            (Some(held), None)
+        }
+        None => (None, Some(state.instance_lock(id).await.lock_owned().await)),
+    };
     let Some(instance) = crate::server::api::find_instance(state, id)
         .await
         .filter(|instance| !instance.is_structured())
@@ -324,7 +342,7 @@ pub(crate) async fn answer(
     let approvals = state.pane_approvals.clone();
     let nonce = nonce.to_string();
     let answer = tokio::task::spawn_blocking(move || {
-        let _instance_guard = instance_guard;
+        let _guards = guards;
         resolve(&instance, &approvals, &nonce, decision, option_id)
     })
     .await

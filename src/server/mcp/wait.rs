@@ -258,6 +258,7 @@ impl McpServer {
     async fn approve(
         &self,
         Parameters(params): Parameters<ApproveParams>,
+        context: RequestContext<RoleServer>,
     ) -> Result<Json<Approved>, CallToolResult> {
         if let Some(refusal) = read_only_refusal(&self.state) {
             return Err(refusal);
@@ -280,6 +281,7 @@ impl McpServer {
                 &params.nonce,
                 decision,
                 params.option_id,
+                scoped_caller_id(&context).as_deref(),
             )
             .await
             {
@@ -293,6 +295,10 @@ impl McpServer {
                 Ok(PaneAnswer::WakeFailed(message)) => {
                     Err(tool_error("approval_wake_failed", message))
                 }
+                Err(PaneDispatchError::OutOfScope) => Err(tool_error(
+                    "out_of_scope",
+                    "This session may no longer answer that session's approvals. Nothing was sent.",
+                )),
                 Err(PaneDispatchError::Blocked(blocked)) => {
                     Err(tool_error(blocked.code(), blocked.to_string()))
                 }

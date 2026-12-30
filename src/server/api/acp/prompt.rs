@@ -1122,8 +1122,15 @@ pub async fn resolve_approval(
         Err(rej) => return rej.into_response(),
     };
     // A pane runtime answers through its plugin transport.
-    match super::answer_pane_approval(&state, &id, &nonce_str, req.decision, req.option_id.clone())
-        .await
+    match super::answer_pane_approval(
+        &state,
+        &id,
+        &nonce_str,
+        req.decision,
+        req.option_id.clone(),
+        None,
+    )
+    .await
     {
         Ok(super::PaneAnswer::NotPane) => {}
         Ok(super::PaneAnswer::Answered) => return StatusCode::NO_CONTENT.into_response(),
@@ -1167,6 +1174,9 @@ pub async fn resolve_approval(
                 })),
             )
                 .into_response()
+        }
+        Err(super::PaneDispatchError::OutOfScope) => {
+            unreachable!("this route passes no scoped caller")
         }
         Err(super::PaneDispatchError::Blocked(blocked)) => {
             return crate::server::api::start_blocked_response(blocked)

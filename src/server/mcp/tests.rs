@@ -2343,6 +2343,46 @@ async fn pane_approvals_are_listed_and_settled_by_nonce() {
     assert_eq!(fixture.reply()["response"]["choice"], "allow");
 }
 
+/// A manager whose Session is reclaimed while its answer waits must not settle the approval.
+#[tokio::test]
+#[serial_test::serial]
+async fn pane_approval_rechecks_scoped_authority_after_the_lock() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = crate::server::api::PaneApprovalFixture::new();
+    fixture.start_pane();
+    let mut manager = structured_session("mcp-manager");
+    manager.mcp_access = crate::session::config::McpAccess::Tree;
+    let mut pane = fixture.state.instances.read().await[0].clone();
+    pane.parent_session_id = Some(manager.id.clone());
+    let (state, secret) = mcp_session_secret_state(vec![pane, manager], Some(TOKEN));
+    let app = test_support::build_router_for_test(state.clone());
+    let lock = state.instance_lock(&fixture.id).await;
+    let held = lock.clone().lock_owned().await;
+    let holders = std::sync::Arc::strong_count(&lock);
+
+    let args = json!({"session_id": fixture.id, "nonce": fixture.nonce, "decision": "allow"});
+    let approval =
+        tokio::spawn(
+            async move { scoped_call_as(&app, &secret, "mcp-manager", "approve", args).await },
+        );
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while std::sync::Arc::strong_count(&lock) == holders {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the approval waits for the Session's lock");
+    state.instances.write().await[0].reclaim_ownership();
+    drop(held);
+
+    let refused = approval.await.unwrap();
+    assert_eq!(error_code(&refused), Some("out_of_scope"), "{refused}");
+    assert!(!fixture.reply_path.exists(), "a refusal writes no reply");
+}
+
 /// A wait spanning a switch to Terminal view must use the pane's current approval source.
 #[tokio::test]
 #[serial_test::serial]
