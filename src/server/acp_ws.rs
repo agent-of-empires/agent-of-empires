@@ -2484,6 +2484,7 @@ mod tests {
                     output: Vec::new(),
                     completed_at: at,
                     async_subagent: false,
+                    output_redacted: false,
                 }
             } else {
                 Event::ThinkingEnded
@@ -2985,6 +2986,7 @@ mod tests {
                 output: Vec::new(),
                 completed_at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
                 async_subagent: false,
+                output_redacted: false,
             });
             record(chunk("a"));
             record(chunk("b"));
@@ -3080,6 +3082,7 @@ mod tests {
                 output: Vec::new(),
                 completed_at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
                 async_subagent: false,
+                output_redacted: false,
             },
             8 if turn.is_multiple_of(11) => Event::AgentSwitched {
                 from: "claude".into(),
@@ -4524,6 +4527,7 @@ mod tests {
                 output: Vec::new(),
                 completed_at: Timestamp::now(),
                 async_subagent: false,
+                output_redacted: false,
             });
         }
 

@@ -467,8 +467,18 @@ fn checklist_events(entries: Vec<PlanEntry>, plan_id: Option<String>) -> Vec<Eve
             output: Vec::new(),
             completed_at: now,
             async_subagent: false,
+            output_redacted: false,
         },
     ]
+}
+
+/// Whether this frame completes its call with an output the client never received. A
+/// failed call keeps its error text.
+fn output_redacted(
+    meta: &Option<agent_client_protocol::v1::schema::Meta>,
+    completed: bool,
+) -> bool {
+    completed && aoe_meta::envelope_of(meta).is_some_and(|e| e.output_redacted == Some(true))
 }
 
 /// Unmapped variants pass through as `RawAgentUpdate`. `profile` gates the
@@ -544,16 +554,22 @@ pub(super) fn map_update_to_events(
                     "subagent child tool_call linked to parent via _meta.claudeCode.parentToolUseId"
                 );
             }
+            let output_redacted = output_redacted(&tc.meta, tc.status == ToolCallStatus::Completed);
+            let shared_content = if output_redacted {
+                &[][..]
+            } else {
+                &tc.content[..]
+            };
             let memory_recall = match aoe.as_ref().and_then(|e| e.memory_recall.clone()) {
                 Some(m) => Some(MemoryRecall {
                     mode: m.mode,
                     paths: m.paths,
-                    synthesized_text: m.synthesized_text,
+                    synthesized_text: m.synthesized_text.filter(|_| !output_redacted),
                 }),
                 None if profile.supports_memory_recall_tool()
                     && !handled.contains(Primitive::MemoryRecall) =>
                 {
-                    extract_memory_recall(&tc.meta, &tc.locations, &tc.content)
+                    extract_memory_recall(&tc.meta, &tc.locations, shared_content)
                 }
                 None => None,
             };
@@ -589,14 +605,15 @@ pub(super) fn map_update_to_events(
                 events.push(Event::ToolCallCompleted {
                     tool_call_id: tc.tool_call_id.0.to_string(),
                     is_error: matches!(tc.status, ToolCallStatus::Failed),
-                    content: extract_tool_content_text(&tc.content),
-                    output: extract_tool_output_blocks(&tc.content),
+                    content: extract_tool_content_text(shared_content),
+                    output: extract_tool_output_blocks(shared_content),
                     completed_at: crate::time::Timestamp::now(),
                     async_subagent: tc.status == ToolCallStatus::Completed
                         && matches!(
                             detect_off_protocol_work_completed(&tc.content),
                             Some(OffProtocolWorkKind::AsyncAgent)
                         ),
+                    output_redacted,
                 });
             }
             if is_destructive(
@@ -637,10 +654,12 @@ pub(super) fn map_update_to_events(
                 Some(ToolCallStatus::InProgress) => (false, false, true),
                 _ => (false, false, false),
             };
+            let output_redacted = output_redacted(&update.meta, completed && !is_error);
             let content_text = update
                 .fields
                 .content
                 .as_ref()
+                .filter(|_| !output_redacted)
                 .map(|blocks| extract_tool_content_text(blocks))
                 .unwrap_or_default();
             // `Some` replaces the card's diffs, so frames without diff blocks
@@ -666,7 +685,7 @@ pub(super) fn map_update_to_events(
                 .as_ref()
                 .filter(|value| !value.is_null())
                 .map(preview_args);
-            let output_blocks = completed
+            let output_blocks = (completed && !output_redacted)
                 .then(|| {
                     update
                         .fields
@@ -714,6 +733,7 @@ pub(super) fn map_update_to_events(
                     output: output_blocks,
                     completed_at: crate::time::Timestamp::now(),
                     async_subagent,
+                    output_redacted,
                 });
             } else if !content_text.is_empty() {
                 events.push(Event::ToolCallContent {
@@ -931,6 +951,44 @@ mod tests {
             Handled::default(),
             &agent_profiles::CLAUDE.execution.tool_presentations,
         )
+    }
+
+    #[test]
+    fn a_withheld_recall_keeps_its_paths_but_not_its_text() {
+        let explicit = serde_json::json!({"mode": "synthesize", "paths": ["/m.md"], "synthesized_text": "text"});
+        for (primitive, marked) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut aoe = serde_json::json!({"v": 5, "key": "k", "output_redacted": marked});
+            if primitive {
+                aoe["memory_recall"] = explicit.clone();
+            }
+            let update = serde_json::from_value(serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "t", "title": "T", "status": "completed",
+                "locations": [{"path": "/m.md"}],
+                "content": [{"type": "content", "content": {"type": "text", "text": "text"}}],
+                "_meta": {"aoe": aoe, "claudeCode": {
+                    "toolName": "memory_recall", "toolResponse": {"mode": "synthesize"}
+                }},
+            }))
+            .unwrap();
+            let events = claude(update);
+            let Some(Event::ToolCallStarted { tool_call }) = events.first() else {
+                panic!("no start");
+            };
+            let recall = tool_call.memory_recall.as_ref().unwrap();
+            assert_eq!(
+                (
+                    recall.mode.as_str(),
+                    recall.paths.as_slice(),
+                    recall.synthesized_text.as_deref()
+                ),
+                (
+                    "synthesize",
+                    &["/m.md".to_string()][..],
+                    (!marked).then_some("text")
+                ),
+                "primitive={primitive} marked={marked}"
+            );
+        }
     }
 
     /// Claude's own parsing yields the event once; a proxy that claims the
@@ -1584,6 +1642,43 @@ mod tests {
                 ..
             }]
         ));
+
+        for (kind, status, marked, redacted, content, blocks) in [
+            ("tool_call_update", "completed", true, true, "", 0),
+            ("tool_call", "completed", true, true, "", 0),
+            ("tool_call_update", "completed", false, false, "text", 2),
+            ("tool_call_update", "failed", true, false, "text", 0),
+        ] {
+            let mut frame = serde_json::json!({
+                "sessionUpdate": kind, "toolCallId": "t", "title": "T", "status": status,
+                "content": [{"type": "content", "content": {"type": "text", "text": "text"}}],
+            });
+            if marked {
+                frame["_meta"] =
+                    serde_json::json!({"aoe": {"v": 5, "key": "k", "output_redacted": true}});
+            }
+            // Text alone lives in `content`; media makes the mapper retain both blocks.
+            if status == "completed" {
+                frame["content"].as_array_mut().unwrap().push(serde_json::json!({
+                    "type": "content", "content": {"type": "image", "mimeType": "image/png", "data": "AQ=="}
+                }));
+            }
+            let update = serde_json::from_value(frame).unwrap();
+            let Some(Event::ToolCallCompleted {
+                content: got,
+                output,
+                output_redacted,
+                ..
+            }) = claude(update).pop()
+            else {
+                panic!("{kind} {status}: no completion");
+            };
+            assert_eq!(
+                (output_redacted, got.as_str(), output.len()),
+                (redacted, content, blocks),
+                "{kind} {status} marked={marked}"
+            );
+        }
 
         // Launch metadata on an update becomes only a background-agent event.
         let mut meta = serde_json::Map::new();
