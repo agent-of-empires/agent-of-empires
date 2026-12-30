@@ -10,6 +10,7 @@ public class AoeMacModule: Module {
     // An earlier build has no such view (src/MacCamera.tsx).
     Constant("hasCamera") { true }
 
+    // The first view here is the one that JavaScript gets without a name.
     View(MacCameraView.self) {
       Events("onCameras", "onScanned", "onFailed")
       Prop("camera") { (view: MacCameraView, id: String?) in view.camera = id }

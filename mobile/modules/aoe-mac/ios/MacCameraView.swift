@@ -179,7 +179,10 @@ enum MacCameras {
   static func inOrder(_ cameras: [AVCaptureDevice]) -> [AVCaptureDevice] {
     let own = { (camera: AVCaptureDevice) in camera.deviceType == .builtInWideAngleCamera && !camera.isContinuityCamera }
     let place = { (camera: AVCaptureDevice) in camera.isContinuityCamera ? 2 : own(camera) ? 0 : 1 }
-    let one = onceEach(cameras.map { Entry(name: $0.localizedName, own: own($0), front: $0.position == .front) })
+    // Before iOS 17 an external camera calls itself built in as well, so two equal ones share a name.
+    let ownIsSure = if #available(iOS 17, *) { true } else { false }
+    let one = onceEach(
+      cameras.map { Entry(name: $0.localizedName, own: own($0), side: $0.position) }, ownIsSure: ownIsSure)
     return one.map { cameras[$0] }.enumerated()
       .sorted { (place($0.element), $0.offset) < (place($1.element), $1.offset) }.map(\.element)
   }
@@ -187,15 +190,18 @@ enum MacCameras {
   struct Entry {
     let name: String
     let own: Bool
-    let front: Bool
+    let side: AVCaptureDevice.Position
   }
 
   /// Which of them to list. A Mac offers an iPad app its own camera twice, as the one in front and the one at the back.
-  static func onceEach(_ all: [Entry]) -> [Int] {
+  /// The two have different ids. Unless `ownIsSure`, only such a pair counts as one camera.
+  static func onceEach(_ all: [Entry], ownIsSure: Bool) -> [Int] {
     all.indices.filter { i in
       guard all[i].own else { return true }
       let twins = all.indices.filter { all[$0].own && all[$0].name == all[i].name }
-      return i == (twins.first { all[$0].front } ?? twins[0])
+      let front = twins.first { all[$0].side == .front }
+      guard ownIsSure else { return all[i].side != .back || front == nil }
+      return i == front ?? twins[0]
     }
   }
 
