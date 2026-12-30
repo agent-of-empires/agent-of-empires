@@ -248,6 +248,7 @@ headers = {{ Authorization = "Bearer bundle-token" }}
         axum::serve(listener, app).await.expect("serve bundle");
     });
     h.remove_env("AOE_SERVE_PASSPHRASE");
+    h.remove_env("AOE_CITYHALL_BUNDLE_TOKEN");
     h.set_env("AOE_CITYHALL_MODE", "1");
     h.set_env("AOE_CITYHALL_BUNDLE_URL", url);
     let port = h.start_daemon();
