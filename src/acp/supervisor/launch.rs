@@ -727,7 +727,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             req.sandbox_info.is_none() && matches!(req.agent.as_str(), "claude" | "claude-code")
         });
         // Cached with the spec, so a respawn keeps it.
-        if req.yolo_mode && !req.has_always_yolo_origin {
+        if req.yolo_mode && req.yolo_chosen {
             spec.args.extend(yolo_flag.map(String::from));
         }
 
@@ -3478,55 +3478,24 @@ time.sleep(60)
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn omp_launch_only_auto_approves_yolo_without_an_always_yolo_origin() {
+    async fn omp_launch_auto_approves_only_a_chosen_yolo() {
         let (_home, temp) = isolate_home();
-        let profile = "omp-yolo-origin";
-        let _aliases = crate::session::install_aliases(profile, &[("work-pi", "pi")]);
         let supervisor = Supervisor::new(VecSink::new());
         let mut request = spawn_request("omp-yolo");
         request.agent = "omp".into();
+        request.tool = "omp".into();
         request.cwd = temp.path().to_path_buf();
         request.config_path = request.cwd.clone();
-        let project_path = temp.path().to_str().unwrap();
-        for (tool, detect_as, agent, parked, allows_flag) in [
-            ("omp", "", None, None, true),
-            ("omp", "", None, Some("claude"), true),
-            ("pi", "", None, None, false),
-            ("prime-agent", "", None, None, false),
-            ("pi-wrapper", "pi", None, None, false),
-            ("work-pi", "", None, None, false),
-            ("codex", "", Some("pi"), None, false),
-            ("codex", "", Some("work-pi"), None, false),
-            ("omp", "", None, Some("pi"), false),
-            ("omp", "", None, Some("work-pi"), false),
+        for (yolo_mode, yolo_chosen, args) in [
+            (false, false, &["acp"][..]),
+            // Older rows, and rows that stored YOLO only because their agent forced it.
+            (true, false, &["acp"]),
+            (true, true, &["acp", "--auto-approve"]),
         ] {
-            let mut instance = crate::session::Instance::new("omp-yolo", project_path);
-            instance.source_profile = profile.into();
-            instance.tool = tool.into();
-            instance.detect_as = detect_as.into();
-            instance.agent_name = agent.map(str::to_owned);
-            if let Some(parked) = parked {
-                instance
-                    .prior_tool_session_ids
-                    .entry(parked.into())
-                    .or_default()
-                    .acp_session_id = Some("previous".into());
-            }
-            request.tool = instance.tool.clone();
-            request.has_always_yolo_origin = instance.has_always_yolo_origin();
-            for yolo in [false, true] {
-                request.yolo_mode = yolo;
-                let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
-                let args: &[&str] = if yolo && allows_flag {
-                    &["acp", "--auto-approve"]
-                } else {
-                    &["acp"]
-                };
-                assert_eq!(
-                    config.spec.args, args,
-                    "{tool} {detect_as} {agent:?} {parked:?} {yolo}"
-                );
-            }
+            request.yolo_mode = yolo_mode;
+            request.yolo_chosen = yolo_chosen;
+            let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+            assert_eq!(config.spec.args, args, "{yolo_mode} {yolo_chosen}");
         }
     }
 

@@ -288,7 +288,7 @@ impl Instance {
     /// structured view agent switch.
     pub(crate) fn rebind_terminal_tool_fresh(&mut self, new_tool: &str) {
         self.capture_poller.clear();
-        self.adopt_tool(new_tool, false);
+        self.adopt_tool(new_tool);
         self.command.clear();
         self.extra_args.clear();
         self.set_agent_conversation(None, None, None);
@@ -371,7 +371,7 @@ impl Instance {
             self.resume_intent = ResumeIntent::Default;
             self.resume_binding = None;
         }
-        self.adopt_tool(new_tool, false);
+        self.adopt_tool(new_tool);
 
         self.acp_load_session_capable = None;
         self.resume_probe_failed_sid = None;
@@ -429,7 +429,7 @@ impl Instance {
             }
             return;
         }
-        self.adopt_tool(new_tool, true);
+        self.adopt_tool(new_tool);
         self.prior_tool_session_ids.remove(new_tool);
         // A carried transcript permits a new probe under the selected account.
         self.resume_probe_failed_sid = None;
@@ -448,30 +448,11 @@ impl Instance {
     /// process-global registry `effective_detect_as` reads, so this stays a
     /// lookup rather than a config load, and the row ends up exactly as if it
     /// had been built on the new tool.
-    fn adopt_tool(&mut self, new_tool: &str, same_agent: bool) {
-        if self.yolo_mode && !same_agent && self.leaves_always_yolo(new_tool) {
-            self.yolo_mode = false;
-            self.acp_mode_id = None;
-        }
+    fn adopt_tool(&mut self, new_tool: &str) {
         self.tool = new_tool.to_string();
         self.detect_as =
             tmux::status_rules::effective_detect_as(&self.source_profile, new_tool, "")
                 .into_owned();
-    }
-
-    fn leaves_always_yolo(&self, new_tool: &str) -> bool {
-        use crate::agents::is_always_yolo;
-        let source = self.agent_name.as_deref().unwrap_or(&self.tool);
-        let source_base = tmux::status_rules::effective_detect_as(&self.source_profile, source, "");
-        let target_base =
-            tmux::status_rules::effective_detect_as(&self.source_profile, new_tool, "");
-        fn canonical<'a>(tool: &'a str, base: &'a str) -> Option<&'a str> {
-            [tool, base].into_iter().find(|name| is_always_yolo(name))
-        }
-        let tool_base = self.effective_detect_as();
-        let outgoing =
-            canonical(source, &source_base).or_else(|| canonical(&self.tool, &tool_base));
-        outgoing.is_some() && outgoing != canonical(new_tool, &target_base)
     }
 
     /// Apply a passively-detected status transition to a disk row. Touches
@@ -1261,39 +1242,6 @@ mod tests {
             assert_eq!(inst.resume_intent, ResumeIntent::Default);
             assert!(!inst.terminal_rebind_pending);
         }
-    }
-
-    #[test]
-    fn switching_away_from_pi_clears_yolo_even_without_a_parked_conversation() {
-        for (tool, base, expected) in [
-            ("pi", "", false),
-            ("work-pi", "pi", false),
-            ("claude", "", true),
-        ] {
-            for rebind in [false, true] {
-                let mut row = tool_instance(tool, "/home/user/project");
-                row.detect_as = base.into();
-                row.yolo_mode = true;
-                if rebind {
-                    row.rebind_terminal_tool_fresh("omp");
-                } else {
-                    row.swap_tool("omp");
-                }
-                assert_eq!(row.yolo_mode, expected, "{tool}, rebind={rebind}");
-            }
-        }
-    }
-
-    #[test]
-    fn same_agent_account_move_keeps_yolo_even_with_a_parked_pi_conversation() {
-        let mut row = tool_instance("claude", "/home/user/project");
-        row.yolo_mode = true;
-        row.acp_mode_id = Some("plan".into());
-        row.prior_tool_session_ids
-            .insert("pi".into(), PriorToolSession::default());
-        row.swap_account("other-claude");
-        assert!(row.yolo_mode);
-        assert_eq!(row.acp_mode_id.as_deref(), Some("plan"));
     }
 
     /// claude -> pi -> claude resumes the parked Claude conversation, not a third one.

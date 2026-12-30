@@ -78,6 +78,7 @@ impl Instance {
             tool: "claude".to_string(),
             detect_as: String::new(),
             yolo_mode: false,
+            yolo_chosen: false,
             status: Status::Idle,
             created_at: Timestamp::now(),
             last_accessed_at: None,
@@ -176,7 +177,6 @@ impl Instance {
             launch_admission: None,
             before_start_minted_for_launch: false,
             terminal_destination_preflight: false,
-            suppress_launch_yolo: false,
             capture_started_at: None,
             unproven_native_birth_generation: None,
             native_birth_checkpoint: None,
@@ -286,26 +286,6 @@ impl Instance {
     /// The `agent_detect_as` alias that actually applies to this session.
     pub(super) fn effective_detect_as(&self) -> std::borrow::Cow<'_, str> {
         tmux::status_rules::effective_detect_as(&self.source_profile, &self.tool, &self.detect_as)
-    }
-
-    /// Whether the stored tool, ACP agent, or a parked conversation points to an always-Yolo agent.
-    pub fn has_always_yolo_origin(&self) -> bool {
-        use crate::agents::is_always_yolo;
-
-        is_always_yolo(&self.tool)
-            || is_always_yolo(&self.effective_detect_as())
-            || self
-                .agent_name
-                .iter()
-                .chain(self.prior_tool_session_ids.keys())
-                .any(|name| {
-                    is_always_yolo(name)
-                        || is_always_yolo(&tmux::status_rules::effective_detect_as(
-                            &self.source_profile,
-                            name,
-                            "",
-                        ))
-                })
     }
 
     /// Native execution identity; explicit targets never trust status aliases.
@@ -1311,21 +1291,22 @@ impl Instance {
     }
 
     pub fn is_yolo_mode(&self) -> bool {
-        if self.suppress_launch_yolo {
-            return false;
-        }
-        self.yolo_mode
-            || (!self.is_structured()
-                && self.declared_agent().is_some_and(|agent| {
-                    matches!(
-                        agent
-                            .contribution()
-                            .launch
-                            .as_ref()
-                            .and_then(|launch| launch.yolo.as_ref()),
-                        Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always)
-                    )
-                }))
+        self.yolo_mode || self.declares_always_yolo()
+    }
+
+    /// The plugin declaration behind this Terminal launch forces YOLO.
+    pub fn declares_always_yolo(&self) -> bool {
+        !self.is_structured()
+            && self.declared_agent().is_some_and(|agent| {
+                matches!(
+                    agent
+                        .contribution()
+                        .launch
+                        .as_ref()
+                        .and_then(|launch| launch.yolo.as_ref()),
+                    Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always)
+                )
+            })
     }
 
     /// True when this session renders in the structured (ACP) view. Rows

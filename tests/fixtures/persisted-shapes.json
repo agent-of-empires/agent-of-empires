@@ -1906,6 +1906,7 @@
         "main_repo_path": "string",
         "managed_by_aoe": "boolean"
       },
+      "yolo_chosen": "boolean",
       "yolo_mode": "boolean"
     },
     "WorkerRecord": {

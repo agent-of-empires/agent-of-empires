@@ -565,30 +565,20 @@ pub fn runs_always_yolo(
     agent_acp_cmd: &HashMap<String, String>,
     agent_detect_as: &HashMap<String, String>,
 ) -> bool {
-    always_yolo_base(agent, view, agent_acp_cmd, agent_detect_as).is_some()
-}
-
-/// The always-Yolo agent actually run by this tool, regardless of account spelling.
-pub fn always_yolo_base<'a>(
-    agent: &'a str,
-    view: crate::session::View,
-    agent_acp_cmd: &HashMap<String, String>,
-    agent_detect_as: &'a HashMap<String, String>,
-) -> Option<&'a str> {
     if crate::agents::get_agent(agent).is_some() {
-        return crate::agents::is_always_yolo(agent).then_some(agent);
-    }
-    let base = agent_detect_as.get(agent)?.as_str();
-    if !crate::agents::is_always_yolo(base) {
-        return None;
+        return crate::agents::is_always_yolo(agent);
     }
     match view {
-        crate::session::View::Terminal => Some(base),
+        crate::session::View::Terminal => agent_detect_as
+            .get(agent)
+            .is_some_and(|base| crate::agents::is_always_yolo(base)),
         crate::session::View::Structured => {
             let own_adapter = agent_acp_cmd
                 .get(agent)
                 .is_some_and(|cmd| AgentSpec::from_acp_cmd(agent, cmd).is_ok());
-            (!own_adapter && AgentRegistry::with_defaults().get(base).is_some()).then_some(base)
+            !own_adapter
+                && inherited_acp_base(agent, agent_detect_as)
+                    .is_some_and(|base| crate::agents::is_always_yolo(&base))
         }
     }
 }

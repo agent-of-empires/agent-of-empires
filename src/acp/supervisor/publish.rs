@@ -527,26 +527,6 @@ impl<S: BroadcastSink> Supervisor<S> {
         pins
     }
 
-    /// Outgoing always-Yolo adapter from the cached launch, even if an alias was reconfigured.
-    /// `None` means there is no cached launch, not that the adapter asks for approval.
-    pub async fn cached_always_yolo_base(&self, session_id: &str) -> Option<Option<String>> {
-        let workers = self.workers.lock().await;
-        let WorkerKind::Runner { spawn_config } = &workers.get(session_id)?.kind else {
-            return None;
-        };
-        let (_, native) =
-            super::agents::launch_keys(&spawn_config.agent_key, &spawn_config.wrapper_substitution);
-        Some(
-            (spawn_config.admitted.is_none()
-                && !spawn_config
-                    .execution
-                    .as_ref()
-                    .is_some_and(|execution| execution.own_command)
-                && crate::agents::is_always_yolo(native))
-            .then(|| native.to_owned()),
-        )
-    }
-
     /// The session's worker agent key; see `Self::worker_agent`.
     pub async fn worker_agent_key(&self, session_id: &str) -> Option<String> {
         #[cfg(any(test, debug_assertions))]

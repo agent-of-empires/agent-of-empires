@@ -745,6 +745,10 @@ pub struct Instance {
     pub detect_as: String,
     #[serde(default)]
     pub yolo_mode: bool,
+    /// YOLO was asked for, for an agent that does not always run in it. `yolo_mode` alone is
+    /// also `true` for one that does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub yolo_chosen: bool,
     #[serde(default)]
     pub status: Status,
     pub created_at: Timestamp,
@@ -1360,9 +1364,6 @@ pub struct Instance {
     /// it is left for retirement ([`container::DestinationContainerDeferred`]).
     #[serde(skip)]
     pub terminal_destination_preflight: bool,
-    /// A target sandbox is being prepared before the outgoing agent's YOLO is cleared on disk.
-    #[serde(skip)]
-    pub suppress_launch_yolo: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_started_at: Option<std::time::SystemTime>,

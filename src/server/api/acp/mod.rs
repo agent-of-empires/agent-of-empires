@@ -297,7 +297,7 @@ pub(crate) fn spawn_request_for(
         // resolve from the session's profile.
         source_profile: Some(instance.source_profile.clone()),
         yolo_mode: instance.yolo_mode,
-        has_always_yolo_origin: instance.has_always_yolo_origin(),
+        yolo_chosen: instance.yolo_chosen,
         acp_mode_id: instance.acp_mode_id.clone(),
         agent_command_override: crate::acp::supervisor::command_override_for_spawn(
             &instance.tool,

@@ -451,6 +451,8 @@ fn build_import_instance(
     let mut inst = Instance::new(&title, &s.cwd);
     inst.tool = "claude".to_string();
     crate::session::builder::apply_agent_launch_config(&mut inst, session_config, "", "", None);
+    // Claude asks for approval, so the profile's YOLO default is a choice.
+    inst.yolo_chosen = inst.yolo_mode;
     if !group.is_empty() {
         inst.group_path = group.to_string();
     }
@@ -805,7 +807,7 @@ mod import_tests {
             );
             assert_eq!(inst.extra_args, "--remote-control", "{view_structured}");
             assert_eq!(inst.command, "claude-wrapper", "{view_structured}");
-            assert!(inst.yolo_mode, "{view_structured}");
+            assert!(inst.yolo_mode && inst.yolo_chosen, "{view_structured}");
         }
     }
 

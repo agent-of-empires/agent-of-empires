@@ -159,6 +159,7 @@ pub(crate) fn instance() -> Value {
         "suggestion": {"provider_id": "p", "id": "i", "profile": "default", "source_url": "https://github.com/o/r/pull/42"},
     });
     row["launched_startup_turns"] = json!({"command": ["a"], "extra_args": ["b"]});
+    row["yolo_chosen"] = json!(true);
     let rest = json!({
         "unused_reset_at": when,
         "account_pinned": true,
