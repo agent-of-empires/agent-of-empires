@@ -2462,7 +2462,7 @@ async fn resume_structured_stop_inner(
     allow_explicit_stop: bool,
 ) -> Result<(Instance, Option<crate::acp::supervisor::ResumeReservation>), axum::response::Response>
 {
-    begin_structured_resume(
+    Box::pin(begin_structured_resume(
         state,
         expected,
         kind,
@@ -2475,7 +2475,7 @@ async fn resume_structured_stop_inner(
             validate_start_selection: false,
             restart_body: None,
         },
-    )
+    ))
     .await
     .map(|(row, reservation, _)| (row, reservation))
 }
@@ -6135,7 +6135,7 @@ async fn prepare_agent_session_inner(
         && (instance.status == Status::Stopped || instance.is_idle_dormant() || retry_active)
     {
         let establishment = prepared_retry.cloned().map(Arc::new);
-        (instance, resume_reservation, pending_resume) = match begin_structured_resume(
+        (instance, resume_reservation, pending_resume) = match Box::pin(begin_structured_resume(
             &state,
             instance,
             None,
@@ -6152,7 +6152,7 @@ async fn prepare_agent_session_inner(
                 validate_start_selection: preparation == AgentPreparation::Start,
                 restart_body: restart.clone(),
             },
-        )
+        ))
         .await
         {
             Ok(resumed) => resumed,

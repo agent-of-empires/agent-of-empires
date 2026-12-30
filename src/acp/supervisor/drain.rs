@@ -518,10 +518,8 @@ impl<S: BroadcastSink> Drain<S> {
                 }
                 return;
             };
-            match self
-                .respawn(&lease, config, probe, end.escalated_stop)
-                .await
-            {
+            // Keep the relaunch frame out of every drain, including ordinary attachment.
+            match Box::pin(self.respawn(&lease, config, probe, end.escalated_stop)).await {
                 Some((next_lease, next_inbound)) => {
                     #[cfg(any(test, debug_assertions))]
                     {
