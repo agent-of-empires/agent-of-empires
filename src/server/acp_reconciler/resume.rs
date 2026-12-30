@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use super::{is_resumable, query_flushed, AppState, InitializeRetry, ResumeOutcome};
+use super::{is_resumable, query_flushed, AppState, ResumeOutcome};
 use crate::acp::acp_client::AcpError;
 use crate::acp::supervisor::{
     command_override_for_spawn, BroadcastSink, ResumeKind, ResumeReservation,
@@ -370,6 +370,12 @@ pub(super) async fn resume_one(
     .await
     {
         Ok(req) => req,
+        Err(PrepFailure::Reported) if initialize_retry_owed => {
+            return ResumeOutcome::InitializeRetry {
+                lifecycle_generation: target.lifecycle_generation,
+                owed: false,
+            };
+        }
         Err(PrepFailure::Reported | PrepFailure::Cancelled) => return ResumeOutcome::SpawnFinished,
         Err(PrepFailure::Raced) => return ResumeOutcome::Retry,
     };
@@ -386,7 +392,7 @@ pub(super) async fn resume_one(
         Err(SupervisorError::Acp(AcpError::InitializeTimedOut(_))) if !initialize_retry_owed => {
             return ResumeOutcome::InitializeRetry {
                 lifecycle_generation: target.lifecycle_generation,
-                retry: InitializeRetry::Owed,
+                owed: true,
             };
         }
         // The supervisor already parked the session; a startup error would bury it.
@@ -396,7 +402,7 @@ pub(super) async fn resume_one(
             if initialize_retry_owed {
                 return ResumeOutcome::InitializeRetry {
                     lifecycle_generation: target.lifecycle_generation,
-                    retry: InitializeRetry::Exhausted,
+                    owed: false,
                 };
             }
         }

@@ -21,6 +21,7 @@ use crate::acp::event_store::EventStore;
 use crate::acp::state::StartupCause;
 use crate::daemon::AcpWorkerState;
 use crate::session::Instance;
+use crate::time::Timestamp;
 
 pub(crate) use idle::holds_worker;
 pub(crate) use rate_limit::MAX_SCHEDULED_WAKE_FAILURES;
@@ -155,7 +156,7 @@ enum ResumeOutcome {
     Attached,
     InitializeRetry {
         lifecycle_generation: u64,
-        retry: InitializeRetry,
+        owed: bool,
     },
     /// Attachment, retirement or launch prep lost a race; retry next tick unless parked.
     Retry,
@@ -173,10 +174,34 @@ enum ResumeOutcome {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InitializeRetry {
     Owed,
-    Exhausted,
+    Exhausted(PendingPrompts),
+}
+
+#[derive(Default)]
+struct PendingPrompts {
+    latest_queued_seq: Option<u64>,
+    due_schedules: HashSet<(String, Timestamp)>,
+}
+
+impl PendingPrompts {
+    fn for_session(inst: &Instance, now: Timestamp) -> Option<Self> {
+        let latest_queued_seq = inst.queued_prompts.iter().map(|prompt| prompt.seq).max();
+        let due_schedules: HashSet<_> =
+            crate::server::session_service::due_prompts(&inst.scheduled_prompts, now)
+                .map(|(due_at, prompt)| (prompt.id.clone(), due_at))
+                .collect();
+        (latest_queued_seq.is_some() || !due_schedules.is_empty()).then_some(Self {
+            latest_queued_seq,
+            due_schedules,
+        })
+    }
+
+    fn has_new_work(&self, exhausted: &Self) -> bool {
+        self.latest_queued_seq > exhausted.latest_queued_seq
+            || !self.due_schedules.is_subset(&exhausted.due_schedules)
+    }
 }
 
 #[derive(Default)]
@@ -371,11 +396,11 @@ pub async fn reconcile_acp_workers(
     };
 
     // Triaged sessions are excluded so an archive/snooze teardown is not undone (#1581).
-    let now = crate::time::Timestamp::now();
-    let (targets, with_queued_prompts, pending_not_stopped): (
+    let now = Timestamp::now();
+    let (targets, with_queued_prompts, mut pending_not_stopped): (
         Vec<ResumeTarget>,
         HashSet<String>,
-        HashSet<String>,
+        HashMap<String, PendingPrompts>,
     ) = {
         let instances = state.instances.read().await;
         // A rolled-back Retry's owner waits for its new worker's next frame, which a deleted row
@@ -398,12 +423,8 @@ pub async fn reconcile_acp_workers(
                 .collect(),
             instances
                 .iter()
-                .filter(|i| {
-                    i.status != crate::session::Status::Stopped
-                        && (!i.queued_prompts.is_empty()
-                            || crate::server::session_service::has_due_prompt(i, now))
-                })
-                .map(|i| i.id.clone())
+                .filter(|i| is_resumable(i) && i.status != crate::session::Status::Stopped)
+                .filter_map(|i| PendingPrompts::for_session(i, now).map(|work| (i.id.clone(), work)))
                 .collect(),
         )
     };
@@ -449,7 +470,7 @@ pub async fn reconcile_acp_workers(
             .iter()
             .map(|target| target.id.clone())
             .filter(|id| {
-                (!attempted.contains(id) || pending_not_stopped.contains(id))
+                (!attempted.contains(id) || pending_not_stopped.contains_key(id))
                     && !stop_notified.contains(id)
                     && !parked.contains(id)
                     && !login.is_held(id)
@@ -475,26 +496,31 @@ pub async fn reconcile_acp_workers(
     for mut target in targets {
         let id = target.id.clone();
         // An independent wake clears `attempted` and starts a new recovery.
-        let mut initialize_retry = match respawn_history.initialize_retries.get(&id).copied() {
-            Some((generation, retry))
-                if generation == target.lifecycle_generation
-                    && (retry == InitializeRetry::Owed || attempted.contains(&id)) =>
-            {
-                Some(retry)
-            }
-            Some(_) => {
-                respawn_history.initialize_retries.remove(&id);
-                attempted.remove(&id);
-                None
-            }
-            None => None,
-        };
+        if respawn_history
+            .initialize_retries
+            .get(&id)
+            .is_some_and(|(generation, retry)| {
+                *generation != target.lifecycle_generation
+                    || (matches!(retry, InitializeRetry::Exhausted(_)) && !attempted.contains(&id))
+            })
+        {
+            respawn_history.initialize_retries.remove(&id);
+            attempted.remove(&id);
+        }
+        let initialize_retry = respawn_history
+            .initialize_retries
+            .get(&id)
+            .map(|(_, retry)| retry);
+        let mut initialize_retry_owed = matches!(initialize_retry, Some(InitializeRetry::Owed));
         let worker_state = supervisor.worker_state(&id).await;
         if attempted.contains(&id) {
-            // A queued prompt normally re-arms a failed launch (#5200).
-            let retry_for_queue = initialize_retry != Some(InitializeRetry::Exhausted)
-                && pending_not_stopped.contains(&id)
-                && worker_state == AcpWorkerState::Absent;
+            // A queued or due prompt normally re-arms a failed launch (#5200).
+            let pending = pending_not_stopped.get(&id);
+            let retry_for_queue = worker_state == AcpWorkerState::Absent
+                && pending.is_some_and(|work| match initialize_retry {
+                    Some(InitializeRetry::Exhausted(exhausted)) => work.has_new_work(exhausted),
+                    _ => true,
+                });
             // A restart marker can land after the reaper ran: add-project (#3103)
             // writes it only once the moved workspace is durable.
             let restart_marker = worker_state != AcpWorkerState::Stopping
@@ -504,11 +530,10 @@ pub async fn reconcile_acp_workers(
             }
             if restart_marker {
                 forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
-                initialize_retry = None;
+                initialize_retry_owed = false;
                 restart_requested.insert(id.clone());
             }
         }
-        let initialize_retry_owed = initialize_retry == Some(InitializeRetry::Owed);
         match worker_state {
             AcpWorkerState::Running | AcpWorkerState::Resuming => {
                 // Already owned; a live worker is also the user's retry, so un-park.
@@ -685,12 +710,15 @@ pub async fn reconcile_acp_workers(
                 id,
                 ResumeOutcome::InitializeRetry {
                     lifecycle_generation,
-                    retry,
+                    owed,
                 },
             )) => {
-                if retry == InitializeRetry::Owed {
+                let retry = if owed {
                     attempted.remove(&id);
-                }
+                    InitializeRetry::Owed
+                } else {
+                    InitializeRetry::Exhausted(pending_not_stopped.remove(&id).unwrap_or_default())
+                };
                 respawn_history
                     .initialize_retries
                     .insert(id, (lifecycle_generation, retry));
@@ -1167,6 +1195,93 @@ mod tests {
             }
             assert_eq!(launches.load(Ordering::Relaxed), 2);
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn later_prompts_wake_an_exhausted_recovery() {
+        use std::sync::atomic::Ordering;
+
+        use crate::server::test_support as fixtures;
+
+        for scheduled in [false, true] {
+            let home = crate::session::test_support::isolate_app_dir();
+            let mut row = workerless_restart_row(home.path(), crate::session::Status::Idle);
+            row.queued_prompts.push(test_fixtures::queued_prompt());
+            if scheduled {
+                row.scheduled_prompts.push(crate::session::ScheduledPrompt {
+                    id: "later-schedule".into(),
+                    text: "Follow up".into(),
+                    due_at: Some(Timestamp::now() + crate::time::Duration::hours(1)),
+                    delivery_started: false,
+                    delivery_attempt: None,
+                });
+            }
+            let id = row.id.clone();
+            let generation = row.lifecycle_generation;
+            let (launcher, launches) = fixtures::counting_failing_launcher();
+            let state = fixtures::build_test_app_state_with_launcher(vec![row], launcher);
+            fixtures::seed_native_rows_for_test(&state).await;
+            let mut tick = Tick::default();
+            tick.respawn_history
+                .initialize_retries
+                .insert(id.clone(), (generation, InitializeRetry::Owed));
+
+            tick.run(&state).await;
+            tick.run(&state).await;
+            assert_eq!(launches.load(Ordering::Relaxed), 1);
+            assert_eq!(startup_errors(&state, &id), 1);
+
+            let mut rows = state.instances.write().await;
+            if scheduled {
+                rows[0].scheduled_prompts[0].due_at = Some(Timestamp::now());
+            } else {
+                rows[0].queued_prompts.push(crate::daemon::QueuedPromptEntry {
+                    id: "q-2".into(),
+                    seq: 2,
+                    ..test_fixtures::queued_prompt()
+                });
+            }
+            drop(rows);
+            fixtures::seed_native_rows_for_test(&state).await;
+
+            tick.run(&state).await;
+            assert_eq!(launches.load(Ordering::Relaxed), 2, "scheduled={scheduled}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_sandbox_prep_failure_spends_the_owed_retry() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::TempDir::new().unwrap();
+        let config = project.path().join(".agent-of-empires");
+        std::fs::create_dir(&config).unwrap();
+        std::fs::write(config.join("config.toml"), "not toml").unwrap();
+        let id = "s-retry-prep";
+        let mut row = test_fixtures::sandboxed_instance(
+            home.path(),
+            id,
+            &project.path().to_string_lossy(),
+            false,
+        );
+        row.queued_prompts.push(test_fixtures::queued_prompt());
+        let generation = row.lifecycle_generation;
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        let mut tick = Tick::default();
+        tick.respawn_history
+            .initialize_retries
+            .insert(id.into(), (generation, InitializeRetry::Owed));
+
+        tick.run(&state).await;
+        let (message, _, _) = state.acp_event_store.unassigned_startup_error(id).unwrap();
+        assert!(
+            message.contains("sandbox container ensure failed"),
+            "{message}"
+        );
+        tick.run(&state).await;
+        assert_eq!(startup_errors(&state, id), 1);
     }
 
     async fn restart_response(
