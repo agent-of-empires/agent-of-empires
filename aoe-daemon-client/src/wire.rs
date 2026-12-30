@@ -1228,6 +1228,7 @@ pub enum McpLoginUnusedReason {
     InvalidUrl,
     UrlChanged,
     ServerRemoved,
+    ProjectConfigUntrusted,
     #[serde(other)]
     Unknown,
 }
@@ -1241,8 +1242,6 @@ pub struct McpLoginSummary {
     pub resource_origin: String,
     pub needs_login: bool,
     pub expires_at: Option<u64>,
-    #[serde(default)]
-    pub unused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unused_reason: Option<McpLoginUnusedReason>,
 }

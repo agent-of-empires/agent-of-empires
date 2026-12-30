@@ -25,7 +25,8 @@ use crate::server::auth::{CallerAddress, CredentialFreeCaller};
 use crate::server::mcp_auth::{AttemptStatus, CallbackInput, Completed, LoginError, RedirectMode};
 use crate::server::mcp_probe::{Probe, ProbeReason};
 use crate::session::mcp::mcp_auth::{
-    login_url, LoginUsageCheck, McpAuthKey, McpAuthKeyError, McpAuthKeyId, McpLoginIneligible,
+    login_url, project_scope, LoginUsageCheck, McpAuthKey, McpAuthKeyError, McpAuthKeyId,
+    McpLoginIneligible,
 };
 use crate::session::mcp::mcp_auth_store::StoredLoginSummary;
 use crate::session::mcp::mcp_model::{self, McpProvenance, ResolvedMcpServer};
@@ -94,58 +95,27 @@ fn server_not_found(name: &str) -> Response {
     )
 }
 
-fn source_label(provenance: &McpProvenance) -> String {
-    match provenance {
-        McpProvenance::Global => "the global mcp.json".to_string(),
-        McpProvenance::Profile { name } if name.is_empty() => "the profile's mcp.json".to_string(),
-        McpProvenance::Profile { name } => format!("profile {}'s mcp.json", name.escape_debug()),
-        McpProvenance::ProjectLocal => "the project's .mcp.json".to_string(),
-        other => other.label(),
-    }
-}
-
 fn server_unsupported(
     name: &str,
     provenance: &McpProvenance,
     reason: &McpLoginIneligible,
 ) -> Response {
     let code = ApiErrorCode::McpServerUnsupported;
-    let escaped_name = name.escape_debug();
-    let source = source_label(provenance);
-    let message = match reason {
-        McpLoginIneligible::AuthorizationHeader(header) => {
-            if matches!(provenance, McpProvenance::Global) {
-                format!(
-                    "MCP server \"{escaped_name}\" in {source} has a static {header} header, so aoe cannot log in to it; remove it with `aoe mcp edit {escaped_name} --unset-header {header}`"
-                )
-            } else {
-                format!(
-                    "MCP server \"{escaped_name}\" in {source} has a static {header} header, so aoe cannot log in to it; remove that header from {source}"
-                )
-            }
-        }
-        McpLoginIneligible::Transport(transport) => format!(
-            "MCP server \"{escaped_name}\" in {source} uses {transport} transport; only http servers can log in"
-        ),
-        McpLoginIneligible::Url(McpAuthKeyError::UnsupportedScheme) => format!(
-            "MCP server \"{escaped_name}\" in {source} has a URL that does not use http or https; only http and https URLs can log in"
-        ),
-        McpLoginIneligible::Url(McpAuthKeyError::HasUserinfo) => format!(
-            "MCP server \"{escaped_name}\" in {source} has credentials in its URL; remove them from the URL to log in"
-        ),
-        McpLoginIneligible::Url(_) => {
-            format!("MCP server \"{escaped_name}\" in {source} does not have a valid URL")
-        }
-    };
     let mut payload = serde_json::json!({
         "error": code.as_str(),
-        "message": message,
+        "message": format!(
+            "MCP server \"{}\" has no login: only an http server without an Authorization header can log in",
+            name.escape_debug()
+        ),
         "provenance": provenance.label(),
         "reason": reason.reason_code(),
     });
     match reason {
-        McpLoginIneligible::AuthorizationHeader(header) => {
-            payload["header"] = serde_json::Value::String(header.clone());
+        McpLoginIneligible::AuthorizationHeader(headers) => {
+            if let Some(first) = headers.first() {
+                payload["header"] = serde_json::Value::String(first.clone());
+            }
+            payload["headers"] = serde_json::json!(headers);
         }
         McpLoginIneligible::Transport(transport) => {
             payload["transport"] = serde_json::Value::String((*transport).to_string());
@@ -686,15 +656,78 @@ fn summary(
         resource_origin: origin(login.key.resource()),
         needs_login: login.needs_login,
         expires_at: login.expires_at,
-        unused: unused_reason.is_some(),
         unused_reason,
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
 pub struct McpLoginListQuery {
     profile: Option<String>,
     project: Option<String>,
+    #[serde(default = "default_true")]
+    check_usage: bool,
+}
+
+const USAGE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn resolve_unused_reasons(
+    keys: Vec<McpAuthKey>,
+    project_root: Option<(String, std::path::PathBuf)>,
+    timeout: std::time::Duration,
+) -> Vec<Option<McpLoginUnusedReason>> {
+    let count = keys.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let results = Arc::new(std::sync::Mutex::new(vec![None; count]));
+    let writer = results.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let mut usage = match project_root {
+            Some((hash, root)) => LoginUsageCheck::for_project(hash, root),
+            None => LoginUsageCheck::default(),
+        };
+        let (local_indices, project_indices): (Vec<usize>, Vec<usize>) =
+            (0..count).partition(|&i| keys[i].provenance() != "project-local");
+        for i in local_indices {
+            let reason = usage.unused_reason(&keys[i]);
+            if let Ok(mut guard) = writer.lock() {
+                guard[i] = reason;
+            }
+        }
+        if !project_indices.is_empty() {
+            let wanted: std::collections::HashSet<&str> = project_indices
+                .iter()
+                .filter_map(|&i| keys[i].project_hash())
+                .collect();
+            usage.resolve_projects_for(&wanted);
+            for i in project_indices {
+                let reason = usage.unused_reason(&keys[i]);
+                if let Ok(mut guard) = writer.lock() {
+                    guard[i] = reason;
+                }
+            }
+        }
+    });
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(target: "http.api", error = %error, "checking MCP login usage did not finish");
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "http.api",
+                "checking MCP login usage timed out; returning partial status"
+            );
+        }
+    }
+    results
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_else(|_| vec![None; count])
 }
 
 pub async fn list_mcp_logins(
@@ -704,56 +737,65 @@ pub async fn list_mcp_logins(
     if let Some(response) = super::cityhall_block(&state) {
         return response;
     }
-    let label = match query.project {
+    let project_filter = match query.project {
         Some(path) => {
             let profile = query.profile;
             let resolved = state
                 .blocking_on_served_profile(move |served| {
                     let profile = non_empty(profile.unwrap_or_else(|| served.to_string()));
                     let project = registered_project(profile.as_deref(), &path)?;
-                    crate::session::mcp::mcp_auth::project_label_of(std::path::Path::new(
-                        &project.path,
-                    ))
-                    .map_err(|_| project_not_found())
+                    let (scope, root) = project_scope(std::path::Path::new(&project.path))
+                        .map_err(|_| project_not_found())?;
+                    Ok((scope.label().to_string(), scope.hash().to_string(), root))
                 })
                 .await;
             match resolved {
-                Ok(Ok(label)) => Some(label),
+                Ok(Ok(resolved)) => Some(resolved),
                 Ok(Err(response)) => return response,
                 Err(_) => return internal_error(),
             }
         }
         None => None,
     };
+    let label = project_filter.as_ref().map(|(label, _, _)| label.clone());
+    let project_root = project_filter.map(|(_, hash, root)| (hash, root));
     let manager = state.mcp_auth.clone();
-    match tokio::task::spawn_blocking(move || {
+    let logins = match tokio::task::spawn_blocking(move || {
         let logins = manager.logins()?;
-        let mut usage = LoginUsageCheck::default();
-        let summaries = logins
-            .into_iter()
-            .filter(|login| {
-                let provenance = login.key.provenance();
-                !provenance.starts_with("agent-native:")
-                    && !provenance.starts_with("kept-on-removal:")
-            })
-            .filter(|login| {
-                label
-                    .as_deref()
-                    .is_none_or(|label| login.key.project_label() == Some(label))
-            })
-            .map(|login| {
-                let unused_reason = usage.unused_reason(&login.key);
-                summary(login, unused_reason)
-            })
-            .collect();
-        Ok::<_, LoginError>(McpLoginList { logins: summaries })
+        Ok::<_, LoginError>(
+            logins
+                .into_iter()
+                .filter(|login| {
+                    let provenance = login.key.provenance();
+                    !provenance.starts_with("agent-native:")
+                        && !provenance.starts_with("kept-on-removal:")
+                })
+                .filter(|login| {
+                    label
+                        .as_deref()
+                        .is_none_or(|label| login.key.project_label() == Some(label))
+                })
+                .collect::<Vec<_>>(),
+        )
     })
     .await
     {
-        Ok(Ok(list)) => Json(list).into_response(),
-        Ok(Err(error)) => login_error(error),
-        Err(_) => internal_error(),
-    }
+        Ok(Ok(logins)) => logins,
+        Ok(Err(error)) => return login_error(error),
+        Err(_) => return internal_error(),
+    };
+    let reasons = if query.check_usage {
+        let keys = logins.iter().map(|login| login.key.clone()).collect();
+        resolve_unused_reasons(keys, project_root, USAGE_CHECK_TIMEOUT).await
+    } else {
+        vec![None; logins.len()]
+    };
+    let summaries = logins
+        .into_iter()
+        .zip(reasons)
+        .map(|(login, unused_reason)| summary(login, unused_reason))
+        .collect();
+    Json(McpLoginList { logins: summaries }).into_response()
 }
 
 pub async fn delete_mcp_login(
@@ -910,6 +952,54 @@ mod tests {
                 "{}",
                 session_config.display()
             );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn list_mcp_logins_skips_usage_checks_when_disabled() {
+        use crate::server::test_support;
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("XDG_CONFIG_HOME", dir.path().to_path_buf()),
+            ("HOME", dir.path().to_path_buf()),
+            ("USERPROFILE", dir.path().to_path_buf()),
+        ]);
+        let key = McpAuthKey::new(
+            &McpProvenance::Global,
+            None,
+            "docs",
+            "https://example.com/mcp",
+        )
+        .unwrap();
+        crate::acp::mcp_oauth_inject::test_support::log_in(
+            &crate::session::get_app_dir().unwrap(),
+            key,
+        );
+        let state = test_support::build_test_app_state_with_policy(
+            Vec::new(),
+            vec!["localhost".to_string()],
+            vec!["http://localhost:8080".to_string()],
+            None,
+        );
+        let app = test_support::build_router_for_test(state);
+        for (uri, want) in [
+            ("/api/mcp/auth", Some("server_removed")),
+            ("/api/mcp/auth?check_usage=false", None),
+        ] {
+            let req = axum::http::Request::builder()
+                .uri(uri)
+                .header("host", "localhost")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["logins"][0]["unused_reason"].as_str(), want, "{uri}");
         }
     }
 }

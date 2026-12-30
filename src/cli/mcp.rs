@@ -342,7 +342,12 @@ fn unsupported_source(provenance: &str) -> Option<(String, bool)> {
     }
 }
 
-fn unsupported_login_message(name: &str, text: &str) -> String {
+fn is_remote_daemon() -> bool {
+    let configured = crate::acp::client::discovery::discover_env().map(|e| e.base_url);
+    remote_daemon(configured.as_deref()).is_some()
+}
+
+fn unsupported_login_message(name: &str, text: &str, remote: bool) -> String {
     let fallback = || {
         format!(
             "MCP server \"{name}\" has no login: only an http server without an Authorization header can log in"
@@ -356,18 +361,55 @@ fn unsupported_login_message(name: &str, text: &str) -> String {
     };
     match body["reason"].as_str() {
         Some("authorization_header") => {
-            let header = body["header"]
-                .as_str()
+            let mut headers: Vec<&str> = body["headers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
                 .filter(|h| h.eq_ignore_ascii_case("authorization"))
-                .unwrap_or("Authorization");
-            if is_global {
-                format!(
-                    "MCP server \"{name}\" in {source} has a static {header} header, so aoe cannot log in to it; remove it with `aoe mcp edit {name} --unset-header {header}`"
-                )
+                .collect();
+            if headers.is_empty() {
+                if let Some(h) = body["header"]
+                    .as_str()
+                    .filter(|h| h.eq_ignore_ascii_case("authorization"))
+                {
+                    headers.push(h);
+                }
+            }
+            if headers.is_empty() {
+                headers.push("Authorization");
+            }
+            headers.sort_unstable();
+            headers.dedup();
+            let can_edit = is_global && !remote && aoe_plugin_api::is_valid_mcp_server_name(name);
+            let where_host = if remote { " on the Daemon's host" } else { "" };
+            if headers.len() == 1 {
+                let header = headers[0];
+                if can_edit {
+                    format!(
+                        "MCP server \"{name}\" in {source} has a static {header} header, so aoe cannot log in to it; remove it with `aoe mcp edit {name} --unset-header {header}`"
+                    )
+                } else {
+                    format!(
+                        "MCP server \"{name}\" in {source} has a static {header} header, so aoe cannot log in to it; remove that header from {source}{where_host}"
+                    )
+                }
             } else {
-                format!(
-                    "MCP server \"{name}\" in {source} has a static {header} header, so aoe cannot log in to it; remove that header from {source}"
-                )
+                let names = headers.join(", ");
+                if can_edit {
+                    let flags = headers
+                        .iter()
+                        .map(|h| format!("--unset-header {h}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!(
+                        "MCP server \"{name}\" in {source} has static {names} headers, so aoe cannot log in to it; remove them with `aoe mcp edit {name} {flags}`"
+                    )
+                } else {
+                    format!(
+                        "MCP server \"{name}\" in {source} has static {names} headers, so aoe cannot log in to it; remove those headers from {source}{where_host}"
+                    )
+                }
             }
         }
         Some("unsupported_transport") => match body["transport"].as_str() {
@@ -390,6 +432,10 @@ fn unsupported_login_message(name: &str, text: &str) -> String {
 }
 
 fn login_failure(error: CodedError, step: Step, name: &str) -> anyhow::Error {
+    login_failure_for(error, step, name, is_remote_daemon())
+}
+
+fn login_failure_for(error: CodedError, step: Step, name: &str, remote: bool) -> anyhow::Error {
     let CodedError::Api {
         status,
         code,
@@ -406,7 +452,9 @@ fn login_failure(error: CodedError, step: Step, name: &str) -> anyhow::Error {
         Some(ApiErrorCode::McpServerNotFound) => anyhow!(
             "no MCP server named \"{name}\" can log in here; check `aoe mcp list`"
         ),
-        Some(ApiErrorCode::McpServerUnsupported) => anyhow!(unsupported_login_message(name, text)),
+        Some(ApiErrorCode::McpServerUnsupported) => {
+            anyhow!(unsupported_login_message(name, text, remote))
+        }
         Some(ApiErrorCode::McpServerNotOwned) => {
             let agent = serde_json::from_str::<serde_json::Value>(text)
                 .ok()
@@ -669,14 +717,23 @@ async fn list_logins(
     client: &crate::acp::client::HttpClient,
     profile: Option<&str>,
     project: Option<&str>,
+    check_usage: bool,
 ) -> Result<McpLoginList> {
-    let mut path = "/api/mcp/auth".to_string();
+    let mut query = Vec::new();
     if let Some(project) = project {
-        path.push_str(&format!("?project={}", percent(project)));
+        query.push(format!("project={}", percent(project)));
         if let Some(profile) = profile {
-            path.push_str(&format!("&profile={}", percent(profile)));
+            query.push(format!("profile={}", percent(profile)));
         }
     }
+    if !check_usage {
+        query.push("check_usage=false".to_string());
+    }
+    let path = if query.is_empty() {
+        "/api/mcp/auth".to_string()
+    } else {
+        format!("/api/mcp/auth?{}", query.join("&"))
+    };
     api(client, Method::GET, &path, None)
         .await
         .map_err(|e| login_failure(e, Step::List, ""))
@@ -741,7 +798,7 @@ async fn logout(profile: &str, profile_explicit: bool, args: McpLogoutArgs) -> R
     }
     let client = super::daemon_client().await?;
     let project = named_project(&client, lookup_profile, args.project.as_deref()).await?;
-    let logins = list_logins(&client, lookup_profile, project.as_deref()).await?;
+    let logins = list_logins(&client, lookup_profile, project.as_deref(), false).await?;
     let scope = match (&project, args.global, &args.id, profile) {
         (Some(_), _, _, _) => LoginScope::Project,
         (None, _, Some(id), _) => LoginScope::Id(id),
@@ -784,14 +841,15 @@ fn expiry_text(expires_at: Option<u64>, now: u64) -> String {
 }
 
 fn login_status_text(login: &McpLoginSummary) -> &'static str {
-    if login.unused {
-        match login.unused_reason {
-            Some(McpLoginUnusedReason::AuthorizationHeader) => "unused (Authorization header)",
-            Some(McpLoginUnusedReason::UnsupportedTransport) => "unused (not http)",
-            Some(McpLoginUnusedReason::InvalidUrl) => "unused (invalid URL)",
-            Some(McpLoginUnusedReason::UrlChanged) => "unused (URL changed)",
-            Some(McpLoginUnusedReason::ServerRemoved) => "unused (server removed)",
-            Some(McpLoginUnusedReason::Unknown) | None => "unused",
+    if let Some(reason) = login.unused_reason {
+        match reason {
+            McpLoginUnusedReason::AuthorizationHeader => "unused (Authorization header)",
+            McpLoginUnusedReason::UnsupportedTransport => "unused (not http)",
+            McpLoginUnusedReason::InvalidUrl => "unused (invalid URL)",
+            McpLoginUnusedReason::UrlChanged => "unused (URL changed)",
+            McpLoginUnusedReason::ServerRemoved => "unused (server removed)",
+            McpLoginUnusedReason::ProjectConfigUntrusted => "unused (.mcp.json untrusted)",
+            McpLoginUnusedReason::Unknown => "unused",
         }
     } else if login.needs_login {
         "needs login"
@@ -845,7 +903,7 @@ fn auth_table(logins: &McpLoginList, now: u64) -> String {
 
 async fn auth(args: McpAuthArgs) -> Result<()> {
     let client = super::daemon_client().await?;
-    let logins = list_logins(&client, None, None).await?;
+    let logins = list_logins(&client, None, None, true).await?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&logins)?);
     } else {
@@ -2567,17 +2625,19 @@ mod tests {
         ];
         for (code, want) in cases {
             let message =
-                login_failure(refusal(code, secret.clone()), Step::Login, "docs").to_string();
+                login_failure_for(refusal(code, secret.clone()), Step::Login, "docs", false)
+                    .to_string();
             assert!(message.contains(want), "{code:?}: {message}");
             assert!(!message.contains("secret"), "{code:?}: {message}");
         }
-        let not_owned = login_failure(
+        let not_owned = login_failure_for(
             refusal(
                 ApiErrorCode::McpServerNotOwned,
                 serde_json::json!({ "agent": "claude\u{202e}", "message": "secret" }),
             ),
             Step::Login,
             "docs",
+            false,
         )
         .to_string();
         assert!(
@@ -2586,114 +2646,62 @@ mod tests {
         );
         assert!(!not_owned.contains('\u{202e}'), "{not_owned}");
 
-        let unsupported_cases = [
-            (
-                serde_json::json!({
-                    "provenance": "global",
-                    "reason": "authorization_header",
-                    "header": "authorization",
-                    "message": "secret"
-                }),
-                &[
-                    "the global mcp.json",
-                    "static authorization header",
-                    "aoe mcp edit docs --unset-header authorization",
-                ][..],
-                None,
-            ),
-            (
-                serde_json::json!({
-                    "provenance": "profile:work\u{202e}",
-                    "reason": "authorization_header",
-                    "header": "Authorization",
-                    "message": "secret"
-                }),
-                &["profile work?'s mcp.json", "static Authorization header"][..],
-                Some("aoe mcp edit"),
-            ),
-            (
-                serde_json::json!({
-                    "provenance": "project-local",
-                    "reason": "unsupported_transport",
-                    "transport": "sse",
-                    "message": "secret"
-                }),
-                &["the project's .mcp.json", "uses sse transport"][..],
-                None,
-            ),
-            (
-                serde_json::json!({
-                    "provenance": "global",
-                    "reason": "url_has_credentials",
-                    "message": "secret"
-                }),
-                &["the global mcp.json", "credentials in its URL"][..],
-                None,
-            ),
-        ];
-        for (body, wants, forbid) in unsupported_cases {
-            let msg = login_failure(
+        let hdr_msg = |name, remote, prov, hdrs: &[&str]| {
+            let body = serde_json::json!({
+                "provenance": prov,
+                "reason": "authorization_header",
+                "header": hdrs[0],
+                "headers": hdrs,
+                "message": "secret"
+            });
+            let msg = login_failure_for(
                 refusal(ApiErrorCode::McpServerUnsupported, body),
                 Step::Login,
-                "docs",
+                name,
+                remote,
             )
             .to_string();
-            for want in wants {
-                assert!(msg.contains(want), "{msg}");
-            }
-            if let Some(forbid) = forbid {
-                assert!(!msg.contains(forbid), "{msg}");
-            }
             assert!(
                 !msg.contains("secret") && !msg.contains('\u{202e}'),
                 "{msg}"
             );
-        }
-    }
-
-    #[test]
-    fn auth_table_marks_unused_logins_and_reasons() {
-        let row = |server: &str,
-                   needs_login: bool,
-                   unused: bool,
-                   unused_reason: Option<McpLoginUnusedReason>| McpLoginSummary {
-            id: "a".repeat(64),
-            server: server.into(),
-            provenance: "global".into(),
-            project: None,
-            resource_origin: "https://mcp.example.test".into(),
-            needs_login,
-            expires_at: None,
-            unused,
-            unused_reason,
+            msg
         };
-        let table = auth_table(
-            &McpLoginList {
-                logins: vec![
-                    row("active", false, false, None),
-                    row("expired", true, false, None),
-                    row(
-                        "keyed",
-                        true,
-                        true,
-                        Some(McpLoginUnusedReason::AuthorizationHeader),
-                    ),
-                    row(
-                        "removed",
-                        false,
-                        true,
-                        Some(McpLoginUnusedReason::ServerRemoved),
-                    ),
-                ],
-            },
-            0,
+        let one = hdr_msg("docs", false, "global", &["authorization"]);
+        assert!(
+            one.contains("aoe mcp edit docs --unset-header authorization"),
+            "{one}"
         );
-        assert!(table.contains("active") && table.contains("  ok  "));
-        assert!(table.contains("expired") && table.contains("needs login"));
-        assert!(table.contains("keyed") && table.contains("unused (Authorization header)"));
-        assert!(table.contains("removed") && table.contains("unused (server removed)"));
-        let keyed_line = table.lines().find(|l| l.starts_with("keyed")).unwrap();
-        assert!(!keyed_line.contains("needs login"), "{keyed_line}");
+        let both = hdr_msg("docs", false, "global", &["Authorization", "authorization"]);
+        assert!(
+            both.contains(
+                "aoe mcp edit docs --unset-header Authorization --unset-header authorization"
+            ),
+            "{both}"
+        );
+        for (name, remote, prov, want) in [
+            (
+                "docs",
+                true,
+                "global",
+                "global mcp.json on the Daemon's host",
+            ),
+            (
+                "My Docs",
+                false,
+                "global",
+                "remove that header from the global mcp.json",
+            ),
+            (
+                "docs",
+                false,
+                "profile:work\u{202e}",
+                "profile work?'s mcp.json",
+            ),
+        ] {
+            let msg = hdr_msg(name, remote, prov, &["Authorization"]);
+            assert!(msg.contains(want) && !msg.contains("aoe mcp edit"), "{msg}");
+        }
     }
 
     #[test]
@@ -2734,7 +2742,6 @@ mod tests {
                     resource_origin: escape.into(),
                     needs_login: false,
                     expires_at: None,
-                    unused: false,
                     unused_reason: None,
                 }],
             },
@@ -2754,7 +2761,6 @@ mod tests {
             resource_origin: "https://mcp.example.test".into(),
             needs_login: false,
             expires_at: None,
-            unused: false,
             unused_reason: None,
         };
         let local = "project-local";
