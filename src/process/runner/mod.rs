@@ -128,6 +128,9 @@ pub struct AcpRunnerArgs {
     /// Version dir of aoe's adapter install the agent runs from; leased for the run.
     #[arg(long)]
     pub adapter_version_dir: Option<PathBuf>,
+    /// The app dir of the Daemon. An argument, because the agent would inherit a variable.
+    #[arg(long)]
+    pub app_dir: Option<PathBuf>,
     /// Agent program + args after `--`.
     #[arg(last = true, required = true)]
     pub agent_argv: Vec<String>,
@@ -798,6 +801,7 @@ mod tests {
             execution: None,
             proxy_launch_config: None,
             adapter_version_dir: None,
+            app_dir: None,
             agent_argv: vec!["sh".into(), "-c".into(), "printf born > agent-born".into()],
         };
         let record = WorkerRecord::new(

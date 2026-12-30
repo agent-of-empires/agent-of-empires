@@ -57,8 +57,15 @@ impl Drop for Scratch {
 
 /// Spawn a runner with `cat` as the fake agent and wait until it has
 /// written its registry record. Returns the child and the record path.
-fn spawn_runner_and_wait_for_record(home: &Path, xdg: &Path, session_id: &str) -> (Child, PathBuf) {
-    let workers = app_dir(home, xdg).join("acp-workers");
+/// `given` is the app dir a Daemon hands over.
+fn spawn_runner_and_wait_for_record(
+    home: &Path,
+    xdg: &Path,
+    given: Option<&Path>,
+    session_id: &str,
+) -> (Child, PathBuf) {
+    let app = given.map_or_else(|| app_dir(home, xdg), Path::to_path_buf);
+    let workers = app.join("acp-workers");
     let socket = workers.join(format!("{session_id}.sock"));
     let record = workers.join(format!("{session_id}.json"));
 
@@ -74,9 +81,9 @@ fn spawn_runner_and_wait_for_record(home: &Path, xdg: &Path, session_id: &str) -
             "fake-agent",
             "--cwd",
             home.to_str().unwrap(),
-            "--",
-            "cat",
         ])
+        .args(given.map(|dir| format!("--app-dir={}", dir.display())))
+        .args(["--", "cat"])
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", xdg)
         // Shrink the watchdog poll so an orphan dies in well under a second.
@@ -169,7 +176,7 @@ fn orphaned_runner_self_terminates_when_record_deleted() {
 
     let scratch = Scratch::new("a");
     let (home, xdg) = (scratch.0.clone(), scratch.0.clone());
-    let (mut child, record) = spawn_runner_and_wait_for_record(&home, &xdg, "s1921");
+    let (mut child, record) = spawn_runner_and_wait_for_record(&home, &xdg, None, "s1921");
     let agent_pid = agent_pid_of(child.id());
 
     // It must stay alive while the record exists (the whole point of the
@@ -200,6 +207,28 @@ fn orphaned_runner_self_terminates_when_record_deleted() {
 
 #[test]
 #[serial_test::parallel]
+fn a_runner_stays_in_the_app_dir_its_daemon_hands_over() {
+    if cfg!(not(unix)) {
+        return;
+    }
+
+    let scratch = Scratch::new("c");
+    let home = &scratch.0;
+    // The one aoe would choose by itself.
+    let own = app_dir(home, home);
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("config.toml"), "").unwrap();
+
+    let given = home.join("given");
+    let (mut child, record) = spawn_runner_and_wait_for_record(home, home, Some(&given), "s8584");
+    assert!(!own.join("acp-workers").exists());
+
+    std::fs::remove_file(&record).unwrap();
+    assert_exits_within(&mut child, 15, "runner outlived its registry record");
+}
+
+#[test]
+#[serial_test::parallel]
 fn superseded_runner_exits_without_deleting_replacement_record() {
     if cfg!(not(unix)) {
         return;
@@ -207,7 +236,7 @@ fn superseded_runner_exits_without_deleting_replacement_record() {
 
     let scratch = Scratch::new("b");
     let (home, xdg) = (scratch.0.clone(), scratch.0.clone());
-    let (mut child, record) = spawn_runner_and_wait_for_record(&home, &xdg, "s1922");
+    let (mut child, record) = spawn_runner_and_wait_for_record(&home, &xdg, None, "s1922");
     let agent_pid = agent_pid_of(child.id());
 
     // Simulate a fresh runner taking over: rewrite the record so its `pid`

@@ -479,7 +479,19 @@ pub fn app_dir_exists() -> bool {
     get_app_dir_path().map(|p| p.exists()).unwrap_or(false)
 }
 
+static GIVEN_APP_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Makes this process use `dir`: a runner stays with the Daemon that started it, also when it
+/// would choose another dir by now. Call before anything asks for the app dir.
+pub fn use_app_dir(dir: PathBuf) {
+    let _ = GIVEN_APP_DIR.set(dir);
+}
+
 pub(crate) fn get_app_dir_path() -> Result<PathBuf> {
+    if let Some(dir) = GIVEN_APP_DIR.get() {
+        return Ok(dir.clone());
+    }
+
     #[cfg(target_os = "linux")]
     let dir = xdg_config_base()?.join(APP_DIR_NAME_XDG);
 
