@@ -378,17 +378,23 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// Whether somebody uses aoe in `dir`. A start alone writes none of these files.
+/// Whether somebody uses aoe in `dir`. A start alone writes none of these files. What can't be
+/// read inside an existing `dir` counts as there, or aoe would silently use the other one.
 #[cfg(any(target_os = "macos", test))]
 fn holds_install(dir: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let absent = |error: std::io::Error| matches!(error.kind(), NotFound | NotADirectory);
     let used = |dir: &Path| {
         ["config.toml", "sessions.json", "projects.json", "mcp.json"]
             .iter()
             // A link counts too: the dotfiles it points into may not be mounted yet.
-            .any(|file| dir.join(file).symlink_metadata().is_ok())
+            .any(|file| !dir.join(file).symlink_metadata().is_err_and(absent))
     };
-    let profiles = fs::read_dir(dir.join("profiles")).into_iter().flatten();
-    used(dir) || profiles.flatten().any(|profile| used(&profile.path()))
+    let in_profile = || match fs::read_dir(dir.join("profiles")) {
+        Ok(mut profiles) => profiles.any(|entry| entry.map_or(true, |entry| used(&entry.path()))),
+        Err(error) => !absent(error),
+    };
+    dir.exists() && (used(dir) || in_profile())
 }
 
 /// The macOS app dir, without ever moving data. The one that holds an install wins, and the XDG
@@ -439,7 +445,7 @@ pub fn warn_about_second_app_dir() {
         if holds_install(&xdg) && holds_install(&legacy) && !same_dir(&xdg, &legacy) {
             tracing::warn!(
                 target: "session.storage",
-                "Both {} and {} hold AoE data. This process uses {}; move the other one away.",
+                "Both {} and {} hold AoE data or can't be read. This process uses {}; keep only the one with your sessions.",
                 xdg.display(),
                 legacy.display(),
                 get_app_dir_path().unwrap_or(xdg.clone()).display()
@@ -1502,11 +1508,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_config_that_links_to_missing_dotfiles_still_counts_as_an_install() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("config.toml"))
-            .unwrap();
-        assert!(holds_install(tmp.path()));
+    fn a_dir_that_cannot_be_read_counts_as_an_install() {
+        for (link, target, holds) in [
+            // Dotfiles that are not mounted yet.
+            ("config.toml", "gone", true),
+            // Reading a link to itself fails, also for root.
+            ("profiles", "profiles", true),
+            ("profiles/main/sessions.json", "sessions.json", true),
+            // A file next to the profiles, such as `.DS_Store`.
+            ("profiles/.DS_Store", "/dev/null", false),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let link = tmp.path().join(link);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            assert_eq!(holds_install(tmp.path()), holds, "{link:?} -> {target}");
+            // Below an unreadable `~/.config` there is nothing to use.
+            assert!(!holds_install(&link.join("agent-of-empires")));
+        }
     }
 
     #[test]
