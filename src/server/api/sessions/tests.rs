@@ -5311,13 +5311,12 @@ async fn create_judges_a_cross_profile_fork_by_the_checkout_it_plans() {
 }
 
 fn set_on_create(profile: &str, command: &str) {
-    let dir = crate::session::get_profile_dir(profile).unwrap();
-    let config = dir.join("config.toml");
-    let mut edited: toml::Table =
-        toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
-    let hooks = toml::Table::from_iter([("on_create".into(), vec![command].into())]);
-    edited.insert("hooks".into(), hooks.into());
-    std::fs::write(config, toml::to_string(&edited).unwrap()).unwrap();
+    crate::session::update_profile_config(profile, |config| {
+        let hooks = serde_json::json!({ "on_create": [command] });
+        config.overrides.insert("hooks".into(), hooks);
+        Ok(())
+    })
+    .unwrap();
 }
 
 /// A repository whose committed `store` links to `../shared`, the folder the "work" profile uses,

@@ -719,19 +719,15 @@ pub(crate) async fn spawn_structured_session(
         };
 
         let checks_fork = instance.is_structured() && !fitting_parents.is_empty();
-        let mut settled_toggles = None;
-        if provision_error.is_none() && checks_fork {
-            // The checkout exists now, so it tells which of several fits.
-            let fits = |parent: &Instance| {
+        // The checkout exists now, and only a hook can still change the answer.
+        if provision_error.is_none()
+            && checks_fork
+            && hook_plan.on_create().is_empty()
+            && !fitting_parents.iter().any(|parent| {
                 structured_fork_profile_compatible(parent, &instance) == Some(true)
-            };
-            if fitting_parents.iter().any(fits) {
-                let several = fitting_parents.len() > 1;
-                fitting_parents.retain(fits);
-                settled_toggles = several.then(|| fitting_parents[0].mcp_toggles.clone());
-            } else if hook_plan.on_create().is_empty() {
-                validation_error = Some(ForkProfileMismatch.into());
-            }
+            })
+        {
+            validation_error = Some(ForkProfileMismatch.into());
         }
 
         let provisioning_failed = provision_error.is_some();
@@ -820,9 +816,6 @@ pub(crate) async fn spawn_structured_session(
                 row.agent_model = instance.agent_model.clone();
                 row.acp_effort = instance.acp_effort.clone();
                 row.fork_pending = instance.fork_pending.clone();
-                if let Some(toggles) = &settled_toggles {
-                    row.mcp_toggles = toggles.clone();
-                }
                 if row.resume_intent == instance.resume_intent {
                     row.resume_binding = instance.resume_binding.clone();
                 }

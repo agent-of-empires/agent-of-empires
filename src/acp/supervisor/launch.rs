@@ -2270,9 +2270,10 @@ pub(crate) fn host_claude_config_dir(
         .map(PathBuf::from);
     let dir = crate::session::capture::claude_home_under(home.as_deref(), ambient.as_deref())
         .map_err(|_| UnsettledFolder::Launch)?;
-    use crate::session::capture::{canonicalize_or_raw, store::identity};
-    // `identity` can't step out of a checkout that isn't created yet.
-    let mut base = identity(cwd);
+    use crate::session::capture::canonicalize_or_raw;
+    // The system can't step out of a checkout that isn't created yet.
+    let checkout = canonicalize_or_raw(cwd);
+    let mut base = checkout.clone();
     let mut rest = dir.components().peekable();
     while let Some(step) = rest.next_if(|c| matches!(c, Component::CurDir | Component::ParentDir)) {
         if step == Component::ParentDir {
@@ -2280,14 +2281,11 @@ pub(crate) fn host_claude_config_dir(
         }
     }
     base.extend(rest);
-    if cwd.exists() {
-        return Ok(identity(&base));
-    }
     // A later `..` can leave the checkout again, so every step of the path counts.
-    let checkout = canonicalize_or_raw(cwd);
-    if base
-        .ancestors()
-        .any(|step| canonicalize_or_raw(step).starts_with(&checkout))
+    if !cwd.exists()
+        && base
+            .ancestors()
+            .any(|step| canonicalize_or_raw(step).starts_with(&checkout))
     {
         return Err(UnsettledFolder::Checkout);
     }
