@@ -1673,12 +1673,12 @@ mod tests {
             };
             if matches!(outcome, ConstructorOutcome::SupervisorStop) {
                 // Physical Stop leaves the canonical binding commit to maintenance.
-                let lease = &original_client.as_ref().unwrap().lease;
-                let retirement_pending = || {
-                    state.acp_supervisor.retired_binding_targets().iter().any(
-                        |(session, target)| session == id && target.lease.as_ref() == Some(lease),
-                    )
-                };
+                let retirement_pending =
+                    || {
+                        state.acp_supervisor.retired_binding_targets().iter().any(
+                            |(session, target)| session == id && target.identity == Some(owner),
+                        )
+                    };
                 assert!(retirement_pending(), "the original actor owes a checkpoint");
                 let deadline = Duration::from_secs(5);
 
