@@ -12,6 +12,7 @@ import {
   MouseSensor,
   TouchSensor,
   closestCenter,
+  useDndContext,
   useSensor,
   useSensors,
   type Modifier,
@@ -81,7 +82,10 @@ function BarTab({
   className,
   ...props
 }: ComponentPropsWithRef<"button"> & { id: string; movable: boolean; tabRef: (el: HTMLButtonElement | null) => void }) {
-  const { listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id, disabled: !movable });
+  const { listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id,
+    disabled: { draggable: !movable, droppable: !movable },
+  });
   return (
     <button
       data-tab={id}
@@ -101,6 +105,12 @@ function BarTab({
       className={`${className} ${isDragging ? "relative bg-surface-800 ring-2 ring-inset ring-brand-500 shadow-lg" : ""}`}
     />
   );
+}
+
+/** Over the page's frame, which would otherwise keep the pointer to itself. */
+function DragCover() {
+  const { active } = useDndContext();
+  return active && <div aria-hidden="true" className="fixed inset-0 z-40 cursor-grabbing pointer-events-auto" />;
 }
 
 function MoreFace({ tabs }: { tabs: PageTab[] }) {
@@ -137,7 +147,6 @@ export function PageTabs({
   const measureRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef(new Map<string, HTMLButtonElement>());
   const moreRef = useRef<HTMLButtonElement>(null);
-  const [dragging, setDragging] = useState(false);
   // As the sidebar's rows: a finger that rests picks the tab up, one that moves at once is a swipe.
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 8 } }),
@@ -250,10 +259,7 @@ export function PageTabs({
         sensors={sensors}
         modifiers={[alongBar]}
         collisionDetection={closestCenter}
-        onDragStart={() => setDragging(true)}
-        onDragCancel={() => setDragging(false)}
         onDragEnd={({ active, over }) => {
-          setDragging(false);
           if (over && over.id !== active.id) onMove(String(active.id), String(over.id));
         }}
       >
@@ -297,8 +303,7 @@ export function PageTabs({
           </div>
           {hidden.length > 0 && <MoreTabs buttonRef={moreRef} tabs={hidden} onPick={pick} compact={compact} />}
         </div>
-        {/* Over the page's frame, which would otherwise keep the pointer to itself. */}
-        {dragging && <div aria-hidden="true" className="fixed inset-0 z-40 cursor-grabbing pointer-events-auto" />}
+        <DragCover />
       </DndContext>
     );
   }

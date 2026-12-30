@@ -29,9 +29,9 @@ const TABS = [
 // Sends its tabs once the host says it draws them, and lists the picks it hears.
 const fixture = (tabs: typeof TABS, selected: string | null) => `<!doctype html><p id="picks">picks:</p><script>
 const { port1, port2 } = new MessageChannel();
+const send = (list) => port1.postMessage({ aoeBridge: 1, id: 2, method: "header.tabs", params: list });
 port1.onmessage = ({ data }) => {
-  if (data.event === "context" && data.data.headerTabs)
-    port1.postMessage({ aoeBridge: 1, id: 2, method: "header.tabs", params: ${JSON.stringify({ tabs, selected })} });
+  if (data.event === "context" && data.data.headerTabs) send(${JSON.stringify({ tabs, selected })});
   if (data.event === "tabMoved") document.getElementById("picks").textContent += " " + data.data.id + ">" + data.data.to;
   if (data.event === "tab") document.getElementById("picks").textContent += " " + data.data.id;
 };
@@ -169,25 +169,88 @@ test("a movable tab is dragged to another one's place, with a mouse and with a f
   await expect(picks).toHaveText("picks: triage>build");
 
   // A tab that stays: neither it nor what is dropped on it moves.
-  [from, to] = [await at("All"), await at("Review desk")];
-  await page.mouse.move(from.x, from.y);
-  await page.mouse.down();
-  await page.mouse.move(to.x, to.y, { steps: 12 });
-  await page.mouse.up();
-  await expect(picks).toHaveText("picks: triage>build");
+  for (const [one, other] of [
+    ["All", "Review desk"],
+    ["Triage desk", "All"],
+  ] as const) {
+    [from, to] = [await at(one), await at(other)];
+    await page.mouse.move(from.x, from.y);
+    await page.mouse.down();
+    await page.mouse.move(to.x, to.y, { steps: 12 });
+    await page.mouse.up();
+    expect(await ids()).toEqual(["all", "triage", "build", "review", "docs", "release", "manage"]);
+    await expect(picks).toHaveText("picks: triage>build");
+  }
 
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
   const touch = (type: "touchStart" | "touchMove" | "touchEnd", x?: number) =>
     cdp.send("Input.dispatchTouchEvent", { type, touchPoints: x === undefined ? [] : [{ x, y: from.y }] });
   [from, to] = [await at("Triage desk"), await at("Build desk")];
-  for (const rests of [false, true]) {
-    await touch("touchStart", from.x);
-    // The hold itself is what is tested: a finger that moves before 150 ms swipes.
-    if (rests) await page.waitForTimeout(250);
-    for (let i = 1; i <= 10; i++) await touch("touchMove", from.x + ((to.x - from.x) * i) / 10);
-    await touch("touchEnd");
-    await expect(picks).toHaveText(rests ? "picks: triage>build triage>build" : "picks: triage>build");
-  }
+  // A finger that moves at once swipes. Its first move is in the task of its start, so the hold can't end before it.
+  await tab("Triage desk").evaluate(
+    async (el, [x, by, y]) => {
+      const send = (type: string, clientX: number) => {
+        const touch = new Touch({ identifier: 1, target: el, clientX, clientY: y! });
+        const touches = type === "touchend" ? [] : [touch];
+        el.dispatchEvent(new TouchEvent(type, { touches, changedTouches: [touch], bubbles: true, cancelable: true }));
+      };
+      send("touchstart", x!);
+      for (let i = 1; i <= 10; i++) {
+        send("touchmove", x! + (by! * i) / 10);
+        await new Promise(requestAnimationFrame);
+      }
+      send("touchend", x! + by!);
+    },
+    [from.x, to.x - from.x, from.y],
+  );
+  expect((await ids()).slice(0, 3)).toEqual(["all", "triage", "build"]);
+  await touch("touchStart", from.x);
+  await expect(tab("Triage desk")).toHaveClass(/shadow-lg/); // picked up
+  for (let i = 1; i <= 10; i++) await touch("touchMove", from.x + ((to.x - from.x) * i) / 10);
+  await touch("touchEnd");
+  await expect(picks).toHaveText("picks: triage>build triage>build");
   expect((await ids()).slice(0, 3)).toEqual(["all", "build", "triage"]);
+});
+
+test("a tab that the page takes away while it is dragged moves nothing, and the page gets the pointer back", async ({
+  page,
+}) => {
+  const movable = TABS.map((t) => ({ ...t, movable: !["all", "manage"].includes(t.id) }));
+  const { tablist, tab, picks } = await openDesks(
+    page,
+    { width: 1600, height: 700 },
+    "sidebar",
+    fixture(movable, "all"),
+  );
+  const ids = () => tablist.getByRole("tab").evaluateAll((all) => all.map((t) => (t as HTMLElement).dataset.tab));
+  const show = (tabs: object[]) =>
+    picks.evaluate(
+      (_, list) => (0, eval)(`send(${list})`), // the fixture's own
+      JSON.stringify({ tabs, selected: "all" }),
+    );
+  const pickUp = async (name: string, to: string) => {
+    const [from, on] = [(await tab(name).boundingBox())!, (await tab(to).boundingBox())!];
+    await page.mouse.move(from.x + from.width / 2, from.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(on.x + on.width / 2, on.y + 10, { steps: 12 });
+    await expect(tab(name)).toHaveClass(/shadow-lg/);
+  };
+  await pickUp("Build desk", "Documentation desk");
+  await show(movable.filter((t) => t.id !== "build"));
+  await expect(tab("Build desk")).toHaveCount(0);
+  await page.mouse.up();
+  expect(await ids()).toEqual(["all", "review", "docs", "triage", "release", "manage"]);
+  await expect(picks).toHaveText("picks:");
+
+  // One tab is a heading, which nothing is dragged in.
+  await pickUp("Review desk", "Triage desk");
+  await show([TABS[0]!]);
+  await expect(tablist).toHaveCount(0);
+  await page.mouse.up();
+  await show(movable);
+  await expect(tablist).toBeVisible();
+  await page.mouse.move(800, 400);
+  expect(await page.evaluate(() => document.elementFromPoint(800, 400)?.tagName)).toBe("IFRAME");
+  await expect(picks).toHaveText("picks:");
 });

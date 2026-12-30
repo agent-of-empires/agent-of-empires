@@ -32,6 +32,7 @@ import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/theme";
 import { feedDrawerSwipe, subscribeDrawerEngage } from "../../hooks/useDrawerSwipe";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
+import { useLatestRef } from "../../hooks/useLatestRef";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { setPluginPageTextFocused } from "../../lib/editingFocus";
@@ -382,17 +383,18 @@ export function PluginPageView({
 
   // The tabs the open channel asked for; closing it drops them.
   const [tabs, setTabs] = useState<PageTabList | null>(null);
+  const latestTabs = useLatestRef(tabs);
   const pickTab = (id: string) => {
     setMaximized(false);
     setTabs((list) => list && { ...list, selected: id });
     port.current?.postMessage(bridgePush("tab", { id }));
   };
   const moveTab = (id: string, to: string) => {
-    setTabs((list) => {
-      if (!list) return list;
-      const at = (tab: string) => list.tabs.findIndex((t) => t.id === tab);
-      return { ...list, tabs: arrayMove(list.tabs, at(id), at(to)) };
-    });
+    // The page can take a tab away while it is dragged, even the whole bar.
+    const list = latestTabs.current;
+    const at = (tab: string) => list?.tabs.findIndex((t) => t.id === tab && t.movable) ?? -1;
+    if (!list || at(id) < 0 || at(to) < 0) return;
+    setTabs({ ...list, tabs: arrayMove(list.tabs, at(id), at(to)) });
     port.current?.postMessage(bridgePush("tabMoved", { id, to }));
   };
 
