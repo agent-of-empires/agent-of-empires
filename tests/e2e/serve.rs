@@ -3203,6 +3203,129 @@ fn serve_tells_when_tmux_keeps_its_secrets() {
     h.run_cli_ok(&["serve", "--stop"]);
 }
 
+#[cfg(unix)]
+fn passphrase_terminal_output(h: &TuiTestHarness, args: &[&str]) -> String {
+    let output = h
+        .tmux()
+        .args(args)
+        .output()
+        .expect("query passphrase terminal");
+    assert!(
+        output.status.success(),
+        "tmux {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim_end()
+        .to_owned()
+}
+
+#[cfg(unix)]
+fn passphrase_terminal_echo(terminal: &std::fs::File) -> Result<bool, String> {
+    use std::os::fd::AsRawFd;
+
+    let mut attributes = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: tcgetattr initializes attributes on success; terminal owns a live PTY fd.
+    if unsafe { libc::tcgetattr(terminal.as_raw_fd(), attributes.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: the successful tcgetattr call initialized attributes.
+    Ok(unsafe { attributes.assume_init() }.c_lflag & libc::ECHO != 0)
+}
+
+#[cfg(unix)]
+fn start_passphrase_terminal(h: &TuiTestHarness, port: u16) -> std::fs::File {
+    use std::fmt::Write;
+
+    let port = port.to_string();
+    let cli = h.cli_command(&[
+        "serve",
+        "--port",
+        &port,
+        "--auth",
+        "token",
+        "--passphrase-stdin",
+        "--no-open",
+    ]);
+    // Reuse CLI isolation, including the browser sink and supervisor exclusions.
+    let mut launch = String::from("unset TMUX TMUX_PANE; ");
+    for (name, value) in cli.get_envs() {
+        let name = name.to_str().unwrap();
+        if let Some(value) = value {
+            write!(
+                launch,
+                "export {name}={}; ",
+                shell_words::quote(value.to_str().unwrap())
+            )
+            .unwrap();
+        } else {
+            write!(launch, "unset {name}; ").unwrap();
+        }
+    }
+    write!(
+        launch,
+        "{} {}; printf '%s' \"$?\" > {}; exec sleep 600",
+        shell_words::quote(cli.get_program().to_str().unwrap()),
+        shell_words::join(cli.get_args().map(|arg| arg.to_str().unwrap())),
+        shell_words::quote(h.home_path().join("prompt-exit").to_str().unwrap()),
+    )
+    .unwrap();
+    h.tmux_new_detached("passphrase", &launch);
+    let tty = passphrase_terminal_output(
+        h,
+        &["display-message", "-p", "-t", "passphrase", "#{pane_tty}"],
+    );
+    std::fs::File::open(tty).expect("open passphrase PTY for termios observation")
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn cli_serve_passphrase_stdin_prompts_without_terminal_echo() {
+    require_tmux!();
+    const PASSPHRASE: &str = "  terminal $'\"\\;&|<>% ! phrase  ";
+    let mut h = TuiTestHarness::new("serve_passphrase_terminal");
+    h.stop_daemon_on_drop();
+    h.run_cli_ok(&["hooks", "approve"]);
+    let port = pick_free_port();
+    let terminal = start_passphrase_terminal(&h, port);
+    let capture = || {
+        passphrase_terminal_output(
+            &h,
+            &["capture-pane", "-p", "-J", "-S", "-", "-t", "passphrase"],
+        )
+    };
+    wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+        // rpassword prints its prompt before changing termios: the prompt alone is not ready.
+        (capture().contains("Passphrase:") && !passphrase_terminal_echo(&terminal)?)
+            .then_some(())
+            .ok_or("passphrase prompt has not disabled terminal echo".into())
+    });
+    passphrase_terminal_output(&h, &["send-keys", "-t", "passphrase", "-l", PASSPHRASE]);
+    h.send_session_keys("passphrase", "Enter");
+    wait_until(Duration::from_secs(30), Duration::from_millis(20), || {
+        let status = std::fs::read_to_string(h.home_path().join("prompt-exit"))
+            .map_err(|error| format!("{error}: {}", capture()))?;
+        if status.is_empty() {
+            return Err("terminal serve has not written its exit status".into());
+        }
+        assert_eq!(status, "0", "terminal serve failed: {}", capture());
+        passphrase_terminal_echo(&terminal)?
+            .then_some(())
+            .ok_or("successful passphrase input did not restore terminal echo".into())
+    });
+    assert!(
+        wait_for_port(port, Duration::from_secs(10)),
+        "daemon did not bind"
+    );
+    assert_original_passphrase_login(&h, PASSPHRASE);
+    assert!(
+        !capture().contains(PASSPHRASE.trim()),
+        "terminal output exposed the passphrase"
+    );
+}
+
 /// TCP requires login; native clients use kernel-authenticated Unix sockets.
 #[test]
 #[parallel]
