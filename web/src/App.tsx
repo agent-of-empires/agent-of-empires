@@ -622,6 +622,9 @@ const SWITCH_VIEW_SURFACES_RETRIES = 2;
 
 const noop = (): void => {};
 
+/** Whether a dialog other than the right dock's sheet, which holds no draft, is on screen. */
+const dialogShown = () => shownModals().some((modal) => modal.getAttribute("data-testid") !== "right-dock-sheet");
+
 // "snooze" opens the picker, counted when a duration is picked; trash and restore are core.
 const SESSION_STATE_FEATURE: Partial<Record<SessionStateAction, FeatureUse>> = {
   pin: "pin_toggle",
@@ -876,7 +879,7 @@ function AppContent({
   // management, the wizard, and settings from one place. See #7.
   const caps = useMemo(() => getClientCapabilities(serverAbout), [serverAbout]);
   const serverDown = useServerDown();
-  const canAddProject = caps.canManageProjects && !caps.readOnly && !serverDown;
+  const canChangeProjects = caps.canManageProjects && !caps.readOnly && !serverDown;
 
   const sidebar = useSidebarModel({
     workspaces,
@@ -1166,6 +1169,12 @@ function AppContent({
   const tips = useTips();
   const { close: closeTips } = tips;
   const [showPalette, setShowPalette] = useState(false);
+  // Read before the palette mounts: a dialog already up keeps its draft, so the palette offers no second form.
+  const [dialogUnderPalette, setDialogUnderPalette] = useState(false);
+  const openPalette = useCallback(() => {
+    setDialogUnderPalette(dialogShown());
+    setShowPalette(true);
+  }, []);
   // Warm the palette chunk 2 s after mount so the first shortcut press opens it at once.
   useEffect(() => {
     const id = window.setTimeout(() => void loadCommandPalette().catch(() => {}), 2000);
@@ -2190,12 +2199,29 @@ function AppContent({
 
   const [projectForm, setProjectForm] = useState<{ editProject: ProjectInfo | null; profile: string } | null>(null);
   const handleAddProject = useCallback(() => {
-    // The palette closes before running the action; any remaining modal blocks registration.
-    if (shownModals().length > 0) return;
+    if (dialogShown()) return;
     const profile = requireProjectProfile();
-    if (profile) setProjectForm((current) => current ?? { editProject: null, profile });
-  }, [requireProjectProfile]);
-  const addProject = canAddProject ? handleAddProject : undefined;
+    if (!profile) return;
+    // Only the dock's sheet can still be a modal here. Flushed, so it hands focus back before the form mounts,
+    // and the launcher then takes it for the form to return to.
+    if (shownModals().length > 0) {
+      const launcher = document.activeElement;
+      flushSync(() => setDockCollapsed("right", true));
+      if (launcher instanceof HTMLElement) launcher.focus();
+    }
+    setProjectForm((current) => current ?? { editProject: null, profile });
+  }, [requireProjectProfile, setDockCollapsed]);
+  const addProject = canChangeProjects ? handleAddProject : undefined;
+  let projectSaveBlocked: string | undefined;
+  if (serverDown) {
+    projectSaveBlocked = "Disconnected. Your changes stay here, and you can save once the dashboard reconnects.";
+  } else if (!canChangeProjects) {
+    projectSaveBlocked = "This dashboard can no longer change projects, so this can't be saved.";
+  } else if (!projectsReady) {
+    projectSaveBlocked = "Saving is paused until the project list loads. Your changes stay here.";
+  } else if (projectForm && projectForm.profile !== projectProfile) {
+    projectSaveBlocked = `The dashboard is now on another profile. Your changes stay here, and you can save once it is back on "${projectForm.profile}".`;
+  }
   const handleEditProject = useCallback(
     (project: ProjectInfo) => {
       const profile = requireProjectProfile();
@@ -2719,7 +2745,8 @@ function AppContent({
         onSettings: () => (showSettings ? handleCloseSettings() : handleOpenSettings()),
         onPalette: () => {
           setPaletteQuery("");
-          setShowPalette((p) => !p);
+          if (showPalette) setShowPalette(false);
+          else openPalette();
         },
         onToggleSidebar: focusMode ? noop : () => setSidebarOpen((o) => !o),
         onToggleRightPanel: () => toggleRightDock(),
@@ -2749,6 +2776,7 @@ function AppContent({
         handleNewScratch,
         handleFocusSidebar,
         focusMode,
+        openPalette,
       ],
     ),
     // New session and scratch wait for the read-only answer, so a key before it would be dropped.
@@ -2921,7 +2949,7 @@ function AppContent({
     readOnly: caps.readOnly,
     onNewSession: handleNewSession,
     onNewScratch: handleNewScratch,
-    onAddProject: projectForm || showHelp || tips.isOpen || showAbout ? undefined : addProject,
+    onAddProject: dialogUnderPalette ? undefined : addProject,
     onSelectSession: handleSelectSession,
     onSessionStateAction: handleSessionStateAction,
     onToggleDiff: toggleDiff,
@@ -3705,7 +3733,7 @@ function AppContent({
       activeWorkspace={activeWorkspace}
       activeSession={activeSession ?? null}
       onToggleSidebar={handleToggleSidebar}
-      onOpenPalette={() => setShowPalette(true)}
+      onOpenPalette={openPalette}
       terminal={
         pageTerminals
           ? { open: homeTerminal.shown, onToggle: () => homeTerminal.toggle(), buttonRef: homeTerminal.toggleRef }
@@ -3851,7 +3879,7 @@ function AppContent({
                     }}
                     onRefresh={refreshSessions}
                     onCreateSession={handleCreateSession}
-                    onOpenPalette={() => setShowPalette(true)}
+                    onOpenPalette={openPalette}
                     onPinProject={projectsReady ? handlePinProject : undefined}
                     onUnpinProject={projectsReady ? handleUnpinProject : undefined}
                     onEditProjectSettings={handleEditProjectSettings}
@@ -4039,6 +4067,7 @@ function AppContent({
                 <ProjectFormModal
                   initial={projectForm.editProject}
                   profile={projectForm.profile}
+                  blocked={projectSaveBlocked}
                   onClose={() => setProjectForm(null)}
                   onSaved={() => refreshProjects()}
                 />

@@ -738,7 +738,7 @@ export function WorkspaceSidebar(props: Props) {
             // takes the focus first, and the palette's input then takes it over with the keyboard already up.
             <input
               ref={searchPrimerRef}
-              data-focus-primer
+              data-focus-primer="sidebar-search-pill"
               aria-hidden="true"
               tabIndex={-1}
               className="md:hidden fixed top-0 left-0 w-px h-px opacity-0 pointer-events-none text-[16px]"

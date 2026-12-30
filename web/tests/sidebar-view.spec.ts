@@ -316,18 +316,53 @@ test("the palette cannot replace an open project edit draft", async ({ page }) =
   await expect(branch).toHaveValue("draft-branch");
 });
 
-test("the palette leaves project registration unavailable while Help is open", async ({ page }) => {
+test("the palette leaves project registration out over another dialog's draft", async ({ page }) => {
   await open(page);
+  await page.locator(TOGGLE).click();
+  await page.getByRole("menuitem", { name: "+ New group…" }).click();
+  await expect(page.getByTestId("new-group-name")).toBeFocused();
+  await pressShortcut(page, "ControlOrMeta+k");
   const palette = page.getByRole("dialog", { name: "Command palette" });
-  const add = palette.getByRole("option", { name: "Add project", exact: true });
-  await pressShortcut(page, "ControlOrMeta+k");
-  await expect(add).toBeVisible();
-  await palette.getByRole("option", { name: "Show help" }).click();
-  const help = page.getByRole("dialog", { name: "Help", exact: true });
-  await expect(help).toBeVisible();
-  await pressShortcut(page, "ControlOrMeta+k");
   await expect(palette.getByRole("combobox")).toBeFocused();
-  await expect(add).toHaveCount(0);
+  await expect(palette.getByRole("option", { name: "Add project", exact: true })).toHaveCount(0);
+});
+
+test("an open project draft outlives a disconnect and a profile switch, and saves only when both are back", async ({
+  page,
+}) => {
+  let profile = "default";
+  let epoch = "mock-runtime";
+  let down = false;
+  await open(page, { sessions: [] });
+  // Registered after the sidebar mocks, whose own answers they replace.
+  await page.route("**/api/about", (route) => route.fulfill({ json: { read_only: false, profile } }));
+  await page.route(/\/api\/sessions(?:\?.*)?$/, (route) =>
+    down
+      ? route.fulfill({ status: 503, json: { error: "offline" } })
+      : route.fulfill({
+          headers: { "aoe-runtime-epoch": epoch, "aoe-runtime-revision": "1" },
+          json: { sessions: [], workspace_ordering: [] },
+        }),
+  );
+  await page.locator(TOGGLE).click();
+  await page.getByRole("menuitem", { name: "+ Add project…" }).click();
+  const form = page.getByRole("dialog", { name: "Add project" });
+  const path = form.getByRole("textbox", { name: "Path" });
+  const save = form.getByRole("button", { name: "Add", exact: true });
+  await path.fill("/tmp/draft");
+  await expect(save).toBeEnabled();
+
+  down = true;
+  await expect(form.getByRole("status")).toContainText("Disconnected", { timeout: 10_000 });
+  await expect(save).toBeDisabled();
+
+  [down, profile, epoch] = [false, "other", "second"];
+  await expect(form.getByRole("status")).toContainText('back on "default"', { timeout: 10_000 });
+  await expect(save).toBeDisabled();
+
+  [profile, epoch] = ["default", "third"];
+  await expect(save).toBeEnabled({ timeout: 10_000 });
+  await expect(path).toHaveValue("/tmp/draft");
 });
 
 test.describe("on a phone", () => {
@@ -344,6 +379,13 @@ test.describe("on a phone", () => {
     await expect(dialog).toBeFocused();
     await dialog.getByRole("button", { name: "Cancel" }).tap();
     await expect(toggle).toBeFocused();
+
+    const search = page.getByTestId("sidebar-search-pill");
+    await search.tap();
+    await page.getByRole("option", { name: "Add project", exact: true }).tap();
+    await expect(dialog).toBeFocused();
+    await dialog.getByRole("button", { name: "Cancel" }).tap();
+    await expect(search).toBeFocused();
   });
 });
 

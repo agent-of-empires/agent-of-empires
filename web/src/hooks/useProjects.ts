@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchAbout, fetchProjects } from "../lib/api";
+import { onDaemonChanged } from "../lib/connectionState";
 import type { ProjectInfo } from "../lib/types";
 
 const LOAD_DEADLINE_MS = 15000;
@@ -64,7 +65,13 @@ export function useProjects(): ProjectRegistry & { refresh: () => Promise<void> 
     };
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onFocus);
+    // A restarted Daemon may serve another profile, so no write starts until the registry is read again.
+    const offDaemonChanged = onDaemonChanged(() => {
+      setRegistry((current) => ({ ...current, ready: false }));
+      void load();
+    });
     return () => {
+      offDaemonChanged();
       requests.current++;
       if (reads.current) {
         clearTimeout(reads.current.deadline);

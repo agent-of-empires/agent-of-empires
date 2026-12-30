@@ -64,7 +64,7 @@ export function AgentPickerEssentials({ data, onChange, agents }: Props) {
               )}
               {agent.lifecycle?.state === "deprecated" && (
                 <span
-                  className="rounded-full px-1.5 py-px text-[10px] md:text-meta uppercase tracking-wide bg-status-warning/10 text-status-warning-text"
+                  className="rounded-full px-1.5 py-px text-[10px] md:text-meta uppercase tracking-wide bg-[color-mix(in_srgb,var(--color-status-warning)_10%,var(--color-surface-900))] text-status-warning-text"
                   data-testid={`wizard-agent-deprecated-badge-${agent.name}`}
                 >
                   Deprecated

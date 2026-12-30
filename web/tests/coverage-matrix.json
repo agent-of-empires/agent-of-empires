@@ -1104,7 +1104,8 @@
         "tests/plugin-settings.spec.ts",
         "tests/plugins-installed.spec.ts",
         "src/components/settings/__tests__/PluginsSettings.test.tsx",
-        "src/components/settings/installedPlugins.test.ts"
+        "src/components/settings/installedPlugins.test.ts",
+        "tests/warning-pills.spec.ts"
       ],
       "components": [
         "web/src/App.tsx",
@@ -2260,7 +2261,8 @@
         "src/components/session-wizard/__tests__/CreateFailureBox.test.tsx",
         "src/components/__tests__/Toasts.test.tsx",
         "src/hooks/__tests__/useWizardReopen.test.tsx",
-        "src/components/__tests__/DialogLoading.test.tsx"
+        "src/components/__tests__/DialogLoading.test.tsx",
+        "tests/warning-pills.spec.ts"
       ],
       "components": [
         "web/src/components/DirectoryBrowser.tsx",

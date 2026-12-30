@@ -3,7 +3,8 @@ import type { PluginUpdateStatus, PluginView } from "../../lib/api";
 /** A plugin's short status badge. */
 export const PILL = "rounded px-1.5 py-0.5 font-mono text-[11px] md:text-meta leading-4";
 const ACCENT = `${PILL} bg-accent-500/20 text-accent-500`;
-export const WARNING_PILL = `${PILL} bg-status-warning/15 text-status-warning-text`;
+// The tint is mixed into an opaque surface, so a hovered or raised card behind it can't lower the text's contrast.
+export const WARNING_PILL = `${PILL} bg-[color-mix(in_srgb,var(--color-status-warning)_15%,var(--color-surface-900))] text-status-warning-text`;
 
 /** A plugin's version, who vouches for it, and what waits on the user. */
 export function PluginBadges({ plugin, update }: { plugin: PluginView; update: PluginUpdateStatus | undefined }) {
