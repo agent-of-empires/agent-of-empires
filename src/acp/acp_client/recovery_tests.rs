@@ -1312,14 +1312,11 @@ async fn cancel_grace_escalates_local_and_adopted_turns_after_pane_closes() {
     use crate::process::worker_registry::{self, RegistryBusy};
     use crate::session::Storage;
 
-    struct ClearAdoptedRestartObservation<'a>(&'a Lease);
-    impl Drop for ClearAdoptedRestartObservation<'_> {
+    struct ClearAdoptedRestartObservation(Lease);
+    impl Drop for ClearAdoptedRestartObservation {
         fn drop(&mut self) {
             let mut observer = ADOPTED_RESTART_FLOCK_OBSERVER.lock().unwrap();
-            if observer
-                .as_ref()
-                .is_some_and(|entry| &entry.lease == self.0)
-            {
+            if observer.as_ref().is_some_and(|entry| entry.lease == self.0) {
                 observer.take();
             }
         }
@@ -1435,7 +1432,7 @@ async fn cancel_grace_escalates_local_and_adopted_turns_after_pane_closes() {
             let adopted_restart = if adopted && named {
                 let (before_lock, release, entered) = scope.gate();
                 let (contended, observed) = oneshot::channel();
-                let lease = &runner.client.lease;
+                let lease = runner.client.lease.clone();
                 let mut observer = ADOPTED_RESTART_FLOCK_OBSERVER.lock().unwrap();
                 assert!(observer.is_none());
                 *observer = Some(AdoptedRestartFlockObservation {
