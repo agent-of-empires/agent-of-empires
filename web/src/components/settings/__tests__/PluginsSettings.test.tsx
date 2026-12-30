@@ -493,7 +493,8 @@ describe("updates", () => {
     const manual = Promise.withResolvers<{ kind: "ok"; saved: false; updates: (typeof update)[] }>();
     api.fetchPluginUpdates.mockReturnValue(manual.promise);
     const plugins = [EXAMPLE];
-    const { result } = renderHook(() => usePluginUpdates(plugins, vi.fn(), vi.fn()));
+    const setError = vi.fn();
+    const { result } = renderHook(() => usePluginUpdates(plugins, setError, vi.fn()));
     await waitFor(() => expect(result.current.updates[EXAMPLE.id]?.available).toBe("2"));
 
     act(() => void result.current.check(plugins));
@@ -509,11 +510,13 @@ describe("updates", () => {
 
     // The late answer is not shown, but what the check saved is read.
     api.fetchCachedPluginUpdates.mockResolvedValue({ ...cached, updates: [{ ...update, available: "4" }] });
-    await act(async () => manual.resolve({ kind: "ok", saved: true, updates: [update] }));
+    const failed = { ...update, error: "offline" };
+    await act(async () => manual.resolve({ kind: "ok", saved: true, updates: [failed] }));
     await waitFor(() => expect(result.current.updates[EXAMPLE.id]?.available).toBe("4"));
+    expect(setError).toHaveBeenLastCalledWith(expect.stringContaining("Check again"));
   });
 
-  it("a failed check keeps the shared badge and says it failed", async () => {
+  it.each([true, false])("a failed check keeps the known badge and says it failed (saved: %s)", async (saved) => {
     const base = { id: "example.plugin", source: "gh:example/plugin", current: "abc1234" };
     api.fetchCachedPluginUpdates.mockResolvedValue({
       updates: [{ ...base, available: "def5678", needs_update: true, error: null }],
@@ -522,7 +525,7 @@ describe("updates", () => {
     });
     api.fetchPluginUpdates.mockResolvedValue({
       kind: "ok",
-      saved: true,
+      saved,
       updates: [{ ...base, available: null, needs_update: false, error: "offline" }],
     });
     renderWith();

@@ -21,7 +21,7 @@ import {
 import { onDaemonChanged, onServerDownChange } from "../../lib/connectionState";
 import { reportInfo } from "../../lib/toastBus";
 import { PLUGIN_UPDATES_CHANGED } from "../../hooks/usePluginUpdateNotice";
-import type { CheckedUpdate } from "./installedPlugins";
+import { updateFor, type CheckedUpdate } from "./installedPlugins";
 
 export interface PluginJobRef {
   id: string;
@@ -172,17 +172,25 @@ export function usePluginUpdates(
       if (asked !== subject.current) {
         // Too late to show as it is: read what the Daemon holds now.
         setRereads((n) => n + 1);
-        if (!res.saved) setError("Plugins or the Daemon changed during the check. Check again.");
+        if (!res.saved || res.updates.some((u) => u.error)) {
+          setError("Plugins or the Daemon changed during the check. Check again.");
+        }
         return;
       }
       const byId = new Map(shared?.updates.map((u) => [u.id, u]));
-      // A failed attempt keeps the shared badge and still says it failed.
-      const merged = res.updates.map((u) => {
-        const known = byId.get(u.id);
-        return known && u.error ? { ...known, error: u.error } : (known ?? u);
-      });
+      const at = Date.now();
       manualChecks.current += 1;
-      setLastCheck({ at: Date.now(), updates: checkedAgainst(merged, plugins) });
+      setLastCheck((last) => {
+        // A failed attempt keeps the known badge, saved or only on screen, and still says it failed.
+        const merged = res.updates.map((u) => {
+          const saved = byId.get(u.id);
+          if (!u.error) return saved ?? u;
+          const plugin = plugins.find((p) => p.id === u.id);
+          const known = saved ?? (plugin && updateFor(plugin, last?.updates[u.id]));
+          return known ? { ...known, error: u.error } : u;
+        });
+        return { at, updates: checkedAgainst(merged, plugins) };
+      });
       announceChange();
     } finally {
       setChecking(false);
