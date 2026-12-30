@@ -94,6 +94,8 @@ swift test --package-path modules/aoe-push   # opens a message made by aoe's Rus
 - On a Mac, macOS shows the app at about 77 percent. There the app draws everything larger by as much (`src/Sized.tsx`),
   and Cmd +, Cmd - and Cmd 0 change the size, as does View in the menu bar from macOS 26 on. A page gets no microphone
   from its web view there, so the app records for it (`modules/page-top/ios/PageSound.m`).
+- On a Mac the list of servers and what opens from it stand in the middle of the window (`src/MacPanel.tsx`), where Esc
+  closes them (`modules/aoe-mac/ios/EscapeView.swift`).
 - While the keyboard is open, `src/bridge.ts` makes room around the message box. It finds the box by names in the
   dashboard's code, and `src/app.test.ts` fails when one of them is gone from `web/src`.
 - `overrides` in `package.json` name newer versions of packages that only Expo's tools use while building, where the

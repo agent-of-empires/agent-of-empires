@@ -15,6 +15,11 @@ public class AoeMacModule: Module {
       Prop("camera") { (view: MacCameraView, id: String?) in view.camera = id }
     }
 
+    // Nor this one (src/MacPanel.tsx).
+    Constant("hasEscape") { true }
+
+    View(EscapeView.self) { Events("onEscape") }
+
     // macOS shows it in the bar of the app's window.
     AsyncFunction("setWindowTitle") { (title: String) in
       for scene in UIApplication.shared.connectedScenes { scene.title = title }

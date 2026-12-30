@@ -2,6 +2,7 @@ import { useState, type ReactNode, type RefObject } from "react";
 import { KeyboardAvoidingView, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { staysHere } from "./listLink.ts";
+import { Cover, Head } from "./MacPanel";
 import { onMac } from "./mac.ts";
 import type { Server } from "./servers.ts";
 import { describe, type ServerState } from "./sessions.ts";
@@ -27,7 +28,7 @@ const TITLE: Record<Panel, string> = {
 /** What was typed. */
 type AddTyped = (address: string, code: string, name: string, left: AbortSignal) => Promise<string | null>;
 
-/** The panels that fill the screen, and where their back button leads. */
+/** The panels that fill a phone's screen, and where their back button leads. */
 const BACK: Partial<Record<Panel, Panel>> = { settings: "list", speech: "settings", theme: "settings" };
 
 /** The app's one list of servers, in the look of the dashboard's own (web/src/components/ServerSwitcher.tsx). */
@@ -56,7 +57,8 @@ export function ServerSheet(props: {
   const styles = useStyles(makeStyles);
   const { panel, onPanel, servers, sharing, theming } = props;
   const back = panel && BACK[panel];
-  const close = () => onPanel(back ?? null);
+  const goBack = () => onPanel(back ?? null);
+  const close = () => onPanel(null);
   const several = servers.length > 1;
   const speechFrom = servers.find((s) => s.origin === sharing.from)?.name ?? "Each server's own";
   return (
@@ -66,151 +68,184 @@ export function ServerSheet(props: {
       animationType="fade"
       // iOS shows a modal upright only unless told otherwise.
       supportedOrientations={["portrait", "landscape"]}
-      onRequestClose={close}
+      onRequestClose={goBack}
     >
       <Sized>
-        <KeyboardAvoidingView behavior="padding" style={styles.screen}>
-          {!back && <Pressable accessible={false} style={styles.backdrop} onPress={close} />}
-          <SafeAreaView
-            style={back ? styles.full : styles.sheet}
-            edges={back ? ["top", "bottom", "left", "right"] : ["bottom", "left", "right"]}
-          >
-            <View style={styles.head}>
-              {back && (
-                <Pressable accessibilityRole="button" accessibilityLabel="Back" style={styles.back} onPress={close}>
-                  <Text style={styles.name}>‹</Text>
+        <Frame
+          title={panel ? TITLE[panel] : ""}
+          onBack={back ? goBack : undefined}
+          onClose={close}
+          entered={props.entered}
+        >
+          <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
+            {panel === "list" && (
+              <>
+                {servers.map((server) => (
+                  <ServerRow
+                    key={server.origin}
+                    server={server}
+                    state={props.states[server.origin] ?? { kind: "connecting" }}
+                    current={server.origin === props.open}
+                    onPress={() => props.onPick(server.origin)}
+                  />
+                ))}
+                <View style={styles.line} />
+                <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("add")}>
+                  <Text style={styles.icon}>+</Text>
+                  <Text style={styles.name}>Add server</Text>
                 </Pressable>
-              )}
-              <Text accessibilityRole="header" style={styles.title}>
-                {panel && TITLE[panel]}
-              </Text>
-              {!back && (
-                <Pressable accessibilityRole="button" accessibilityLabel="Close" style={styles.close} onPress={close}>
-                  <Text style={styles.detail}>✕</Text>
+                <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("manage")}>
+                  <Text style={styles.icon}>⋯</Text>
+                  <Text style={styles.name}>Manage servers</Text>
                 </Pressable>
-              )}
-            </View>
-            <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
-              {panel === "list" && (
-                <>
-                  {servers.map((server) => (
-                    <ServerRow
-                      key={server.origin}
-                      server={server}
-                      state={props.states[server.origin] ?? { kind: "connecting" }}
-                      current={server.origin === props.open}
-                      onPress={() => props.onPick(server.origin)}
-                    />
-                  ))}
-                  <View style={styles.line} />
-                  <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("add")}>
-                    <Text style={styles.icon}>+</Text>
-                    <Text style={styles.name}>Add server</Text>
-                  </Pressable>
-                  <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("manage")}>
-                    <Text style={styles.icon}>⋯</Text>
-                    <Text style={styles.name}>Manage servers</Text>
-                  </Pressable>
-                  <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("settings")}>
-                    <Text style={styles.icon}>☰</Text>
-                    <Label name="Settings">
-                      {several && (
-                        <Text style={styles.detail} numberOfLines={3}>
-                          Theme: {themeName(theming, servers)}
-                          {"\n"}Speech: {speechFrom}
-                        </Text>
-                      )}
-                    </Label>
-                    <Text style={styles.detail}>›</Text>
-                  </Pressable>
-                </>
-              )}
-              {panel === "settings" && (
-                <>
-                  <Text style={[styles.detail, styles.note]}>
-                    Kept on this phone. Browsers and other phones don't get them.
-                  </Text>
+                <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("settings")}>
+                  <Text style={styles.icon}>☰</Text>
+                  <Label name="Settings">
+                    {several && (
+                      <Text style={styles.detail} numberOfLines={3}>
+                        Theme: {themeName(theming, servers)}
+                        {"\n"}Speech: {speechFrom}
+                      </Text>
+                    )}
+                  </Label>
+                  <Text style={styles.detail}>›</Text>
+                </Pressable>
+              </>
+            )}
+            {panel === "settings" && (
+              <>
+                <Text style={[styles.detail, styles.note]}>
+                  Kept on this phone. Browsers and other phones don't get them.
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  style={[styles.row, styles.card]}
+                  onPress={() => onPanel("theme")}
+                >
+                  <Label name="Theme">
+                    <Text style={styles.detail} numberOfLines={2}>
+                      {themeName(theming, servers)}
+                    </Text>
+                  </Label>
+                  <Text style={styles.detail}>›</Text>
+                </Pressable>
+
+                {several && (
                   <Pressable
                     accessibilityRole="button"
                     style={[styles.row, styles.card]}
-                    onPress={() => onPanel("theme")}
+                    onPress={() => onPanel("speech")}
                   >
-                    <Label name="Theme">
+                    <Label name="Speech">
                       <Text style={styles.detail} numberOfLines={2}>
-                        {themeName(theming, servers)}
+                        {speechFrom}
+                        {sharing.on.length > 0 &&
+                          `, also on ${servers
+                            .filter((s) => sharing.on.includes(s.origin))
+                            .map((s) => s.name)
+                            .join(", ")}`}
                       </Text>
                     </Label>
                     <Text style={styles.detail}>›</Text>
                   </Pressable>
-
-                  {several && (
-                    <Pressable
-                      accessibilityRole="button"
-                      style={[styles.row, styles.card]}
-                      onPress={() => onPanel("speech")}
-                    >
-                      <Label name="Speech">
-                        <Text style={styles.detail} numberOfLines={2}>
-                          {speechFrom}
-                          {sharing.on.length > 0 &&
-                            `, also on ${servers
-                              .filter((s) => sharing.on.includes(s.origin))
-                              .map((s) => s.name)
-                              .join(", ")}`}
-                        </Text>
-                      </Label>
-                      <Text style={styles.detail}>›</Text>
-                    </Pressable>
-                  )}
-                </>
-              )}
-              {panel === "speech" && (
-                <SpeechSettings
-                  servers={servers}
-                  sharing={sharing}
-                  onSharing={props.onSharing}
-                  look={props.onLookAtSpeech}
-                />
-              )}
-              {panel === "theme" && (
-                <ThemeSettings
-                  servers={servers}
-                  theming={theming}
-                  look={props.look}
-                  onTheming={props.onTheming}
-                  list={props.onListThemes}
-                />
-              )}
-              {panel === "add" && <AddServer onAdd={props.onAdd} entered={props.entered} onScan={props.onScan} />}
-              {panel === "manage" && (
-                <>
-                  {servers.map((server) => (
-                    <ManagedServer
-                      key={server.origin}
-                      server={server}
-                      entered={props.entered}
-                      onRename={(name) => props.onRename(server.origin, name)}
-                      onRemove={() => props.onRemove(server)}
-                    />
-                  ))}
-                  <Text style={styles.detail}>Renaming changes it only on this device.</Text>
-                  <View style={styles.line} />
-                  <Pressable accessibilityRole="button" style={styles.row} onPress={props.onSend}>
-                    <Text style={styles.icon}>↗</Text>
-                    <Label name="Send this list to another device">
-                      <Text style={styles.detail}>
-                        Names and addresses only. You sign in there again.
-                        {servers.some(staysHere) && " Addresses that only work on this device are left out."}
-                      </Text>
-                    </Label>
-                  </Pressable>
-                </>
-              )}
-            </ScrollView>
-          </SafeAreaView>
-        </KeyboardAvoidingView>
+                )}
+              </>
+            )}
+            {panel === "speech" && (
+              <SpeechSettings
+                servers={servers}
+                sharing={sharing}
+                onSharing={props.onSharing}
+                look={props.onLookAtSpeech}
+              />
+            )}
+            {panel === "theme" && (
+              <ThemeSettings
+                servers={servers}
+                theming={theming}
+                look={props.look}
+                onTheming={props.onTheming}
+                list={props.onListThemes}
+              />
+            )}
+            {panel === "add" && <AddServer onAdd={props.onAdd} entered={props.entered} onScan={props.onScan} />}
+            {panel === "manage" && (
+              <>
+                {servers.map((server) => (
+                  <ManagedServer
+                    key={server.origin}
+                    server={server}
+                    entered={props.entered}
+                    onRename={(name) => props.onRename(server.origin, name)}
+                    onRemove={() => props.onRemove(server)}
+                  />
+                ))}
+                <Text style={styles.detail}>Renaming changes it only on this device.</Text>
+                <View style={styles.line} />
+                <Pressable accessibilityRole="button" style={styles.row} onPress={props.onSend}>
+                  <Text style={styles.icon}>↗</Text>
+                  <Label name="Send this list to another device">
+                    <Text style={styles.detail}>
+                      Names and addresses only. You sign in there again.
+                      {servers.some(staysHere) && " Addresses that only work on this device are left out."}
+                    </Text>
+                  </Label>
+                </Pressable>
+              </>
+            )}
+          </ScrollView>
+        </Frame>
       </Sized>
     </Modal>
+  );
+}
+
+/** What stands around a panel: on a Mac the middle of the window, else a sheet at the lower edge, or the whole screen
+ *  where it has a way back. */
+function Frame(props: {
+  title: string;
+  onBack?: () => void;
+  onClose: () => void;
+  entered: RefObject<number>;
+  children: ReactNode;
+}) {
+  const styles = useStyles(makeStyles);
+  const { title, onBack, onClose } = props;
+  if (onMac) {
+    return (
+      <Cover onClose={onClose} onBeside={() => props.entered.current === 0 && onClose()}>
+        <View style={styles.macHead}>
+          <Head title={title} onBack={onBack} onClose={onClose} />
+        </View>
+        {props.children}
+      </Cover>
+    );
+  }
+  return (
+    <KeyboardAvoidingView behavior="padding" style={styles.screen}>
+      {!onBack && <Pressable accessible={false} style={styles.backdrop} onPress={onClose} />}
+      <SafeAreaView
+        style={onBack ? styles.full : styles.sheet}
+        edges={onBack ? ["top", "bottom", "left", "right"] : ["bottom", "left", "right"]}
+      >
+        <View style={styles.head}>
+          {onBack && (
+            <Pressable accessibilityRole="button" accessibilityLabel="Back" style={styles.back} onPress={onBack}>
+              <Text style={styles.name}>‹</Text>
+            </Pressable>
+          )}
+          <Text accessibilityRole="header" style={styles.title}>
+            {title}
+          </Text>
+          {!onBack && (
+            <Pressable accessibilityRole="button" accessibilityLabel="Close" style={styles.close} onPress={onClose}>
+              <Text style={styles.detail}>✕</Text>
+            </Pressable>
+          )}
+        </View>
+        {props.children}
+      </SafeAreaView>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -406,6 +441,7 @@ const makeStyles = (colors: Colors) =>
       borderTopRightRadius: 24,
     },
     full: { flex: 1, backgroundColor: colors.surface },
+    macHead: { paddingHorizontal: 16, paddingTop: 16, paddingBottom: 4 },
     back: {
       width: 40,
       height: 40,
