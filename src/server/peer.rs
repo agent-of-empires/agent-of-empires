@@ -27,6 +27,10 @@ impl<S: Send + Sync> FromRequestParts<S> for ConnectionPeer {
 
 pub(super) struct OwnerUnixListener(pub tokio::net::UnixListener);
 
+fn owner_peer(uid: u32) -> Option<ConnectionPeer> {
+    (uid == nix::unistd::geteuid().as_raw()).then_some(ConnectionPeer::UnixOwner { uid })
+}
+
 impl axum::serve::Listener for OwnerUnixListener {
     type Io = tokio::net::UnixStream;
     type Addr = ConnectionPeer;
@@ -35,11 +39,9 @@ impl axum::serve::Listener for OwnerUnixListener {
         loop {
             match self.0.accept().await {
                 Ok((stream, _)) => {
-                    let Ok(uid) = crate::process::unix_peer_uid(&stream) else {
-                        continue;
-                    };
-                    if uid == nix::unistd::geteuid().as_raw() {
-                        return (stream, ConnectionPeer::UnixOwner { uid });
+                    let uid = crate::process::unix_peer_uid(&stream);
+                    if let Some(peer) = uid.ok().and_then(owner_peer) {
+                        return (stream, peer);
                     }
                 }
                 Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
@@ -171,6 +173,7 @@ mod tests {
                 .expect("accept must admit a same-UID peer");
         let owner = nix::unistd::geteuid().as_raw();
         assert!(matches!(peer, ConnectionPeer::UnixOwner { uid } if uid == owner));
+        assert!(owner_peer(owner.wrapping_add(1)).is_none(), "another user");
     }
 
     #[tokio::test]

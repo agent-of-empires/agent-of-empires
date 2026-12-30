@@ -5648,7 +5648,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn browse_filesystem_refuses_paths_that_resolve_outside_home() {
+    async fn browse_filesystem_stays_in_home_hides_dotdirs_and_caps_the_listing() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let (home, outside) = (root.join("home"), root.join("outside"));
@@ -5657,12 +5657,33 @@ mod tests {
         std::os::unix::fs::symlink(&outside, home.join("escape")).unwrap();
         let _home = crate::session::test_support::isolate_home(&home);
         let state = crate::server::test_support::build_test_app_state(Vec::new());
-        for path in [outside, home.join("escape")] {
+        for path in [outside, home.join("escape"), home.join("../outside")] {
             let (status, body) = browse(&state, &path, None, false).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{}", path.display());
             assert_eq!(body["message"], "Path is outside the home directory");
         }
-        let (status, _) = browse(&state, &home, None, false).await;
-        assert_eq!(status, StatusCode::OK);
+        for dir in [".secret", "a"] {
+            std::fs::create_dir(home.join(dir)).unwrap();
+        }
+        for (limit, show_hidden, expected, has_more) in [
+            (None, false, &["a", "escape"][..], false),
+            (
+                None,
+                true,
+                &[".config", ".secret", "a", "escape"][..],
+                false,
+            ),
+            (Some(1), false, &["a"][..], true),
+        ] {
+            let (status, body) = browse(&state, &home, limit, show_hidden).await;
+            assert_eq!(status, StatusCode::OK);
+            let entries = body["entries"].as_array().unwrap();
+            let names: Vec<_> = entries
+                .iter()
+                .map(|e| e["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, expected, "{limit:?} {show_hidden}");
+            assert_eq!(body["has_more"], has_more, "{limit:?} {show_hidden}");
+        }
     }
 }

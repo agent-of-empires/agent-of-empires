@@ -5123,6 +5123,8 @@ mod tests {
             "http://push.example/x",
             "https://127.0.0.1/x",
             "https://[::1]/x",
+            "https://10.0.0.1/x",
+            "https://[fd00::1]/x",
             "expo:https://push.example/x",
             "expo:ExponentPushToken[]",
             "expo:ExponentPushToken[a]/x",

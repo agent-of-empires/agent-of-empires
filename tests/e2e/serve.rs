@@ -2763,6 +2763,66 @@ fn cli_serve_disabled_web_replay_preserves_owner_and_credentials() {
     assert!(!log.contains(&token), "the log leaks the serve token");
 }
 
+/// Debug logging across a sign-in and a push sign-up records none of the secrets sent.
+#[test]
+#[parallel]
+fn serve_debug_log_keeps_sign_in_and_push_secrets_out() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
+    require_tmux!();
+    const CANARY: &str = "sk-ant-api03-canary0123456789abcdef";
+    let mut h = TuiTestHarness::new_in_tmp("serve_log_canary");
+    h.set_env("AOE_LOG_LEVEL", "debug");
+    h.stop_daemon_on_drop();
+    let port = h.start_daemon_with(&["--passphrase", CANARY]);
+    let (_, token) = loopback_serve_endpoint(&h).expect("serve endpoint");
+
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let binding = URL_SAFE_NO_PAD.encode([0x5Au8; 32]);
+        let post = |path: &str, body: serde_json::Value| {
+            let url = format!("http://127.0.0.1:{port}{path}");
+            client.post(url).bearer_auth(&token).json(&body)
+        };
+        let body = serde_json::json!({ "passphrase": CANARY, "device_binding_secret": binding });
+        let login = post("/api/login", body).send().await.expect("login");
+        assert_eq!(login.status(), reqwest::StatusCode::OK);
+        let cookie = login
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|value| value.to_str().ok()?.split(';').next())
+            .find(|cookie| cookie.starts_with("aoe_session="))
+            .expect("session cookie");
+        let body = serde_json::json!({
+            "endpoint": format!("https://fcm.googleapis.com/fcm/send/{CANARY}"),
+            "keys": { "p256dh": CANARY, "auth": CANARY },
+        });
+        let subscribed = post("/api/push/subscribe", body)
+            .header("cookie", cookie)
+            .header("x-aoe-device-binding", &binding)
+            .send()
+            .await
+            .expect("subscribe");
+        assert_eq!(subscribed.status(), reqwest::StatusCode::NO_CONTENT);
+    });
+
+    let debug_log = app_dir_in(h.home_path()).join("debug.log");
+    let log = wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        let log = std::fs::read_to_string(&debug_log).unwrap_or_default();
+        if log.contains("push subscription added") {
+            Ok(log)
+        } else {
+            Err(format!("no subscription log line yet: {log}"))
+        }
+    });
+    assert!(log.contains("Login attempt"), "login debug logging is off");
+    assert!(log.contains("passphrase login successful"));
+    assert!(!log.contains(CANARY), "the log leaks the canary");
+    assert!(!log.contains(&token), "the log leaks the serve token");
+}
+
 #[cfg(feature = "web")]
 #[test]
 #[parallel]

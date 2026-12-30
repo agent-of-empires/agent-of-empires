@@ -2081,15 +2081,25 @@ mod tests {
             })
         };
 
-        let res = post_json(&state, "/api/login", None, body("wrong")).await;
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(error_code(res).await, "unauthorized");
-
         let ip = IpAddr::from(PEER_IP);
-        state
-            .rate_limiter
-            .lock_for_test(ip, AuthBudget::Passphrase)
-            .await;
+        for count in 1..=5 {
+            if count > 1 {
+                state
+                    .rate_limiter
+                    .elapse_coalesce_window_for_test(ip, AuthBudget::Passphrase)
+                    .await;
+            }
+            let res = post_json(&state, "/api/login", None, body("wrong")).await;
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(error_code(res).await, "unauthorized");
+            assert_eq!(
+                state
+                    .rate_limiter
+                    .failure_count(ip, AuthBudget::Passphrase)
+                    .await,
+                count
+            );
+        }
         let res = post_json(&state, "/api/login", None, body("pw")).await;
         assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(retry_after(&res) > 0);
@@ -2112,19 +2122,23 @@ mod tests {
 
         let state = login_state();
         let id = session(&state.login_manager, &secret).await;
-        let res = elevate(state, id, "wrong").await;
+        let res = elevate(state.clone(), id, "wrong").await;
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(error_code(res).await, "unauthorized");
+        let ip = IpAddr::from(PEER_IP);
+        let failures = state.rate_limiter.failure_count(ip, AuthBudget::Passphrase);
+        assert_eq!(failures.await, 1);
 
         for session_lock in [false, true] {
             let state = login_state();
             let id = session(&state.login_manager, &secret).await;
             if session_lock {
+                // Coalesced on the IP budget, so only the session limit can lock here.
                 for _ in 0..MAX_ELEVATION_FAILURES {
-                    state.login_manager.record_elevation_failure(&id).await;
+                    let res = elevate(state.clone(), id.clone(), "wrong").await;
+                    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
                 }
             } else {
-                let ip = IpAddr::from(PEER_IP);
                 state
                     .rate_limiter
                     .lock_for_test(ip, AuthBudget::Passphrase)
