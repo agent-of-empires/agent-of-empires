@@ -15,6 +15,7 @@ use ratatui::widgets::*;
 use tokio::sync::oneshot;
 
 use super::{centered_rect, DialogResult};
+use crate::acp::client::{HttpClient, HttpError};
 use crate::plugin::changelog::{ChangelogEntry, UpdateChangelog};
 use crate::plugin::discover::{DiscoveryBadge, DiscoveryResult};
 use crate::plugin::install::{
@@ -97,6 +98,14 @@ enum Pending {
     InstallPreview(oneshot::Receiver<Result<InstallConsent, String>>),
     InstallApply(oneshot::Receiver<Result<String, String>>),
     Uninstall(oneshot::Receiver<Result<String, String>>),
+}
+
+// Independent of the task that owns the UI for an explicit action.
+enum InitialUpdateCache {
+    NotRequested,
+    Reading(oneshot::Receiver<Result<Vec<UpdateStatus>, HttpError>>),
+    Unavailable(&'static str),
+    Done,
 }
 
 #[derive(Clone, Default)]
@@ -194,6 +203,7 @@ pub struct PluginManagerDialog {
     loading: Option<&'static str>,
     /// Update statuses from the last check, driving the per-row marker.
     updates: HashMap<String, UpdateStatus>,
+    initial_update_cache: InitialUpdateCache,
     discover_rows: Vec<DiscoveryResult>,
     discover_selected: usize,
     discover_query: String,
@@ -470,10 +480,8 @@ impl PluginManagerDialog {
             #[cfg(test)]
             observation_finished: None,
             loading: None,
-            updates: crate::plugin::update_check::cached()
-                .into_iter()
-                .map(|s| (s.id.clone(), s))
-                .collect(),
+            updates: HashMap::new(),
+            initial_update_cache: InitialUpdateCache::NotRequested,
             discover_rows: Vec::new(),
             discover_selected: 0,
             discover_query: String::new(),
@@ -533,6 +541,8 @@ impl PluginManagerDialog {
         let registry = crate::plugin::reload_registry();
         self.rows = registry.all().iter().map(|p| p.view()).collect();
         self.load_errors = registry.load_errors().to_vec();
+        self.updates.clear();
+        self.initial_update_cache = InitialUpdateCache::NotRequested;
         if self.selected >= self.rows.len() {
             self.selected = self.rows.len().saturating_sub(1);
         }
@@ -638,8 +648,10 @@ impl PluginManagerDialog {
             }
             // An external `aoe plugin` may have changed it meanwhile.
             KeyCode::Char('r') => {
-                self.reload();
-                self.info = Some("Refreshed.".to_string());
+                if !matches!(self.pending, Some(Pending::Updates(_))) {
+                    self.reload();
+                    self.info = Some("Refreshed.".to_string());
+                }
                 DialogResult::Continue
             }
             _ => DialogResult::Continue,
@@ -1004,6 +1016,9 @@ impl PluginManagerDialog {
         if self.pending.is_some() {
             return;
         }
+        self.initial_update_cache = InitialUpdateCache::Done;
+        self.updates.clear();
+        self.info = None;
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             let result = async {
@@ -1219,8 +1234,56 @@ impl PluginManagerDialog {
         }
     }
 
-    /// Poll an in-flight task; true when the result landed.
+    fn poll_initial_update_cache(&mut self) -> bool {
+        use oneshot::error::TryRecvError;
+        let answer = match &mut self.initial_update_cache {
+            InitialUpdateCache::NotRequested => {
+                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                    return false;
+                };
+                let (tx, rx) = oneshot::channel();
+                runtime.spawn(async move {
+                    let answer = match HttpClient::local() {
+                        Ok(client) => client.cached_plugin_update_statuses().await,
+                        Err(error) => Err(error),
+                    };
+                    let _ = tx.send(answer);
+                });
+                self.initial_update_cache = InitialUpdateCache::Reading(rx);
+                return true;
+            }
+            InitialUpdateCache::Reading(rx) => rx.try_recv(),
+            _ => return false,
+        };
+        self.initial_update_cache = match answer {
+            Ok(Ok(statuses)) => {
+                self.updates = statuses.into_iter().map(|s| (s.id.clone(), s)).collect();
+                InitialUpdateCache::Done
+            }
+            Ok(Err(HttpError::PluginUpdatesCityhall)) => InitialUpdateCache::Unavailable(
+                "Cached plugin updates are unavailable in CityHall mode.",
+            ),
+            Ok(Err(HttpError::Unauthorized | HttpError::ReadOnly))
+            | Ok(Err(HttpError::Server {
+                status: reqwest::StatusCode::FORBIDDEN,
+                ..
+            })) => {
+                InitialUpdateCache::Unavailable("The local Daemon refused cached plugin updates.")
+            }
+            Err(TryRecvError::Empty) => return false,
+            _ => InitialUpdateCache::Unavailable(
+                "Could not load cached plugin updates. Press c to check.",
+            ),
+        };
+        true
+    }
+
+    /// Poll the initial cache and any user action independently.
     pub fn tick(&mut self) -> bool {
+        self.poll_initial_update_cache() | self.poll_pending()
+    }
+
+    fn poll_pending(&mut self) -> bool {
         use oneshot::error::TryRecvError;
         let Some(pending) = &mut self.pending else {
             return false;
@@ -2183,6 +2246,15 @@ impl PluginManagerDialog {
     }
 
     fn render_browse(&self, f: &mut Frame, area: Rect, theme: &Theme) {
+        let cache_message = match (&self.mode, &self.initial_update_cache) {
+            (Mode::Browse, InitialUpdateCache::NotRequested | InitialUpdateCache::Reading(_)) => {
+                Some(("Loading cached plugin updates…", theme.waiting))
+            }
+            (Mode::Browse, InitialUpdateCache::Unavailable(message)) => {
+                Some((*message, theme.error))
+            }
+            _ => None,
+        };
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -2194,6 +2266,7 @@ impl PluginManagerDialog {
                 } else {
                     2
                 }),
+                Constraint::Length(if cache_message.is_some() { 2 } else { 0 }),
             ])
             .split(area);
 
@@ -2274,6 +2347,14 @@ impl PluginManagerDialog {
         }
 
         self.render_footer(f, chunks[2], theme);
+        if let Some((message, color)) = cache_message {
+            f.render_widget(
+                Paragraph::new(message)
+                    .style(Style::default().fg(color))
+                    .wrap(Wrap { trim: true }),
+                chunks[3],
+            );
+        }
     }
 
     fn render_discover_list(&self, f: &mut Frame, area: Rect, theme: &Theme) {
@@ -2408,6 +2489,141 @@ impl PluginManagerDialog {
         if showing_hints {
             self.mouse.borrow_mut().record_hints(f.buffer_mut(), area);
         }
+    }
+}
+
+#[cfg(test)]
+mod cached_updates_tests {
+    use super::*;
+    use crate::server::test_support::{
+        build_router_for_test, build_test_app_state_with_policy_configured,
+        serve_owner_router_for_test,
+    };
+    use crate::session::test_support::{isolate_app_dir, EnvGuard};
+    use crate::tui::dialogs::test_render::{draw, find};
+    use std::time::Duration;
+
+    async fn seed_cached_update() -> tempfile::TempDir {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(
+            source.path().join("aoe-plugin.toml"),
+            "id = 'acme.demo'\nname = 'Demo'\nversion = '1.0.0'\napi_version = 2\n",
+        )
+        .unwrap();
+        crate::plugin::install::install(source.path().to_str().unwrap(), true, false)
+            .await
+            .unwrap();
+        std::fs::write(source.path().join("changed"), "new").unwrap();
+        let (updates, saved) = crate::plugin::update_check::check_now(
+            &tokio_util::sync::CancellationToken::new(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            saved
+                && updates
+                    .iter()
+                    .any(|u| u.id == "acme.demo" && u.needs_update)
+        );
+        source
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn manager_only_shows_cached_updates_accepted_by_the_local_daemon() {
+        let _home = isolate_app_dir();
+        let _override = EnvGuard::set(&[("AOE_DAEMON_URL", "http://127.0.0.1:0")]);
+        let _source = seed_cached_update().await;
+        let socket = crate::daemon::host_transport::local_socket_path().unwrap();
+        for (cityhall, message) in [
+            (Some(false), None),
+            (Some(true), Some("CityHall mode")),
+            (None, Some("Could not load cached plugin updates")),
+        ] {
+            let server = if let Some(cityhall) = cityhall {
+                let state = build_test_app_state_with_policy_configured(
+                    Vec::new(),
+                    vec!["localhost".into()],
+                    Vec::new(),
+                    None,
+                    |state| state.cityhall_mode = cityhall,
+                );
+                Some(serve_owner_router_for_test(&socket, build_router_for_test(state)).await)
+            } else {
+                None
+            };
+            for mut dialog in [PluginManagerDialog::new(), PluginManagerDialog::embedded()] {
+                assert!(dialog.updates.is_empty());
+                dialog.tick();
+                assert!(dialog.pending.is_none());
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    while !dialog.tick() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("cached read must finish");
+                if let Some(message) = message {
+                    assert!(dialog.updates.is_empty());
+                    let buffer = draw(80, 20, |f, theme| {
+                        if dialog.embedded {
+                            dialog.render_inline(f, f.area(), theme, true);
+                        } else {
+                            dialog.render(f, f.area(), theme);
+                        }
+                    });
+                    find(&buffer, message);
+                } else {
+                    assert!(
+                        matches!(dialog.initial_update_cache, InitialUpdateCache::Done),
+                        "cache read should succeed on a writable Daemon"
+                    );
+                    assert!(dialog.updates["acme.demo"].needs_update);
+                    dialog.reload();
+                    assert!(dialog.updates.is_empty());
+                    assert!(matches!(
+                        dialog.initial_update_cache,
+                        InitialUpdateCache::NotRequested
+                    ));
+                }
+            }
+            if let Some(server) = server {
+                server.abort();
+                assert!(server.await.unwrap_err().is_cancelled());
+            }
+        }
+        assert!(!socket.exists());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn starting_a_manual_check_discards_the_queued_initial_cache() {
+        let _home = isolate_app_dir();
+        let mut dialog = PluginManagerDialog::new();
+        let (tx, rx) = oneshot::channel();
+        dialog.initial_update_cache = InitialUpdateCache::Reading(rx);
+        tx.send(Err(HttpError::PluginUpdatesCityhall)).unwrap();
+
+        // This current-thread runtime has not polled the spawned request yet.
+        dialog.start_update_check();
+        let (tx, rx) = oneshot::channel();
+        dialog.pending = Some(Pending::Updates(rx));
+        dialog.handle_key(KeyEvent::new(
+            KeyCode::Char('r'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        tx.send(Ok(Vec::new())).unwrap();
+        dialog.tick();
+
+        assert!(matches!(
+            dialog.initial_update_cache,
+            InitialUpdateCache::Done
+        ));
+        assert_eq!(
+            dialog.info.as_deref(),
+            Some("No external plugins installed.")
+        );
     }
 }
 

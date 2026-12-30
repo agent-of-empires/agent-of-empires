@@ -23,8 +23,8 @@ export function usePluginUpdateNotice(): { updates: PluginUpdateNotice[]; dismis
     const read = async () => {
       const seq = ++latest.current;
       const res = await fetchCachedPluginUpdates();
-      if (cancelled || seq !== latest.current || !res) return;
-      setUpdates(res.pending.filter((u) => !dismissed.current.has(dismissalKey(u))));
+      if (cancelled || seq !== latest.current) return;
+      setUpdates(res ? res.pending.filter((u) => !dismissed.current.has(dismissalKey(u))) : []);
     };
     const onVisibility = () => {
       if (document.visibilityState === "visible") void read();

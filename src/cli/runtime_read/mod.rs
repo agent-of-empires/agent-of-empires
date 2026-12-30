@@ -249,7 +249,7 @@ pub async fn run(command: ScopedCommand<'_>, source: &ReadRequestSource) -> Read
                 && source.explicit_url.is_none()
                 && !source.env_url_is_set() =>
         {
-            acquire_local_read(command, source).await
+            acquire_local_read(command, source, &mut route).await
         }
         result => result,
     };
@@ -260,6 +260,7 @@ pub async fn run(command: ScopedCommand<'_>, source: &ReadRequestSource) -> Read
 async fn acquire_local_read(
     command: ScopedCommand<'_>,
     source: &ReadRequestSource,
+    route: &mut Option<NoticeRoute>,
 ) -> Result<render::Projection, ReadFailure> {
     crate::cli::daemon_start::require_local_read_daemon()
         .await
@@ -269,13 +270,14 @@ async fn acquire_local_read(
                 format!("daemon read: unavailable\n{error}\n"),
             )
         })?;
-    execute_inner(command, source, &mut None).await
+    execute_inner(command, source, route).await
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 async fn acquire_local_read(
     _command: ScopedCommand<'_>,
     _source: &ReadRequestSource,
+    _route: &mut Option<NoticeRoute>,
 ) -> Result<render::Projection, ReadFailure> {
     Err(ReadFailure::pre_exact(
         "unavailable",
@@ -302,28 +304,34 @@ struct ReadRoute {
     headers: tokio_tungstenite::tungstenite::http::HeaderMap,
 }
 
+enum NoticeRoute {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Local(std::path::PathBuf),
+    Remote(ReadRoute),
+}
+
 /// The plugin notice of the Daemon this command read, not of this machine's files.
-/// Without a route the read used the local socket.
-async fn plugin_notice(route: Option<ReadRoute>) -> Option<String> {
-    use crate::acp::client::{http, HttpClient};
+async fn plugin_notice(route: Option<NoticeRoute>) -> Option<String> {
+    use crate::acp::client::http;
 
     let (pending, how) = match route {
-        None => {
-            let endpoint = crate::acp::client::locate_daemon().await.ok()?;
-            let client = HttpClient::new(endpoint).ok()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Some(NoticeRoute::Local(path)) => {
+            let client = http::HttpClient::local_at(path).ok()?;
             (
                 client.pending_plugin_updates().await,
                 "run: aoe plugin outdated",
             )
         }
         // `aoe plugin outdated` checks this machine, so it is not named here.
-        Some(route) => {
+        Some(NoticeRoute::Remote(route)) => {
             let base = endpoint::http_base(&route.uri)?;
             (
                 http::pending_plugin_updates_via(&base, route.peer, route.headers).await,
                 "review in that Daemon's dashboard",
             )
         }
+        None => return None,
     };
     crate::plugin::update_check::notice(&pending.ok()?, how)
 }
@@ -331,7 +339,7 @@ async fn plugin_notice(route: Option<ReadRoute>) -> Option<String> {
 async fn finish(
     result: Result<render::Projection, ReadFailure>,
     source: &ReadRequestSource,
-    route: Option<ReadRoute>,
+    route: Option<NoticeRoute>,
 ) -> ReadOutcome {
     match result {
         Ok(projection) => {
@@ -385,7 +393,7 @@ async fn finish(
 async fn execute_inner(
     command: ScopedCommand<'_>,
     source: &ReadRequestSource,
-    route: &mut Option<ReadRoute>,
+    route: &mut Option<NoticeRoute>,
 ) -> Result<render::Projection, ReadFailure> {
     let endpoint = endpoint::select_endpoint(source)?;
     let establishment_deadline = Instant::now() + CONNECTION_BUDGET;
@@ -396,7 +404,9 @@ async fn execute_inner(
                 let _ = establishment_deadline;
                 let path = crate::daemon::host_transport::local_socket_path()
                     .map_err(|_| ReadFailure::pre("unavailable"))?;
-                execute_local_api(command, source, &path).await
+                let projection = execute_local_api(command, source, &path).await?;
+                *route = Some(NoticeRoute::Local(path));
+                Ok(projection)
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
@@ -418,7 +428,7 @@ async fn execute_inner(
                 .map_err(|_| ReadFailure::post("publisher_absent"))?;
             let (stream, served) =
                 upgrade_http(*request, stream, source, establishment_deadline).await?;
-            *route = Some(served);
+            *route = Some(NoticeRoute::Remote(served));
             exchange_stream(
                 stream,
                 establishment_deadline,
@@ -1353,7 +1363,7 @@ mod plugin_notice_tests {
         ] {
             let seen = format!("{authority} {}", cookie.unwrap_or_default());
             assert_eq!(
-                plugin_notice(Some(route(&authority, peer, cookie))).await,
+                plugin_notice(Some(NoticeRoute::Remote(route(&authority, peer, cookie)))).await,
                 Some(format!(
                     "\n💡 Plugin updates: {seen} (review in that Daemon's dashboard)\n"
                 ))
@@ -1373,7 +1383,12 @@ mod plugin_notice_tests {
         let state = crate::server::test_support::build_test_app_state_cityhall(Vec::new());
         let peer = serve(crate::server::test_support::build_router_for_test(state)).await;
         assert_eq!(
-            plugin_notice(Some(route(&peer.to_string(), peer, None))).await,
+            plugin_notice(Some(NoticeRoute::Remote(route(
+                &peer.to_string(),
+                peer,
+                None
+            ))))
+            .await,
             None
         );
     }

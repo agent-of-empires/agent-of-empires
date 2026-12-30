@@ -42,3 +42,21 @@ it("names the pending updates and dismisses exactly those", async () => {
   window.dispatchEvent(new Event("aoe-plugin-updates-changed"));
   await screen.findByRole("status", { name: "Plugin updates available: a" });
 });
+
+it("withdraws the banner when the Daemon no longer serves its notice", async () => {
+  api.fetchCachedPluginUpdates.mockResolvedValue({
+    updates: [],
+    pending: [{ id: "a", source: "gh:o/a", version: "2" }],
+    checked_at: null,
+  });
+  render(
+    <MemoryRouter>
+      <Banner />
+    </MemoryRouter>,
+  );
+  await screen.findByRole("status", { name: "Plugin updates available: a" });
+
+  api.fetchCachedPluginUpdates.mockResolvedValue(null);
+  window.dispatchEvent(new Event("aoe-plugin-updates-changed"));
+  await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+});

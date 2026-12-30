@@ -34,7 +34,7 @@ vi.mock("../../../lib/api", () => api);
 vi.mock("../../../lib/toastBus", () => ({ reportInfo }));
 
 import { PluginsSettings } from "../PluginsSettings";
-import { usePluginList } from "../pluginFlows";
+import { usePluginList, usePluginUpdates } from "../pluginFlows";
 
 const changelog = (over: Partial<PluginUpdateChangelog> = {}): PluginUpdateChangelog => ({
   entries: [],
@@ -440,6 +440,49 @@ describe("updates", () => {
     expect(within(builtIn).getByTestId("plugin-aoe.status").textContent).not.toContain(STATUS.version);
     expect(screen.getByText("Checked just now")).toBeTruthy();
     expect(api.fetchPluginUpdates).not.toHaveBeenCalled();
+  });
+
+  it("drops cached badges after a refusal even when revisiting a manually checked list", async () => {
+    const update = { id: EXAMPLE.id, source: EXAMPLE.source, needs_update: true, available: "2" };
+    const original = [EXAMPLE];
+    const { result, rerender } = renderHook(({ plugins }) => usePluginUpdates(plugins, vi.fn(), vi.fn()), {
+      initialProps: { plugins: original },
+    });
+    api.fetchPluginUpdates.mockResolvedValue({ kind: "ok", saved: false, updates: [update] });
+    await act(async () => result.current.check(original));
+    expect(result.current.updates[EXAMPLE.id]?.available).toBe("2");
+
+    api.fetchCachedPluginUpdates.mockResolvedValue({
+      updates: [{ ...update, available: "3" }],
+      pending: [],
+      checked_at: new Date().toISOString(),
+    });
+    rerender({ plugins: [EXAMPLE, STATUS] });
+    await waitFor(() => expect(result.current.updates[EXAMPLE.id]?.available).toBe("3"));
+
+    api.fetchCachedPluginUpdates.mockResolvedValue(null);
+    rerender({ plugins: original });
+    await waitFor(() => expect(result.current.updates[EXAMPLE.id]).toBeUndefined());
+  });
+
+  it("keeps the new installation's cached result when an older manual check finishes", async () => {
+    const update = { id: EXAMPLE.id, source: EXAMPLE.source, needs_update: true, available: "2" };
+    const original = [EXAMPLE];
+    const manual = Promise.withResolvers<{ kind: "ok"; saved: false; updates: (typeof update)[] }>();
+    api.fetchPluginUpdates.mockReturnValue(manual.promise);
+    const { result, rerender } = renderHook(({ plugins }) => usePluginUpdates(plugins, vi.fn(), vi.fn()), {
+      initialProps: { plugins: original },
+    });
+    act(() => void result.current.check(original));
+    api.fetchCachedPluginUpdates.mockResolvedValue({
+      updates: [{ ...update, available: "3" }],
+      pending: [],
+      checked_at: null,
+    });
+    rerender({ plugins: [{ ...EXAMPLE, revision: "different" }] });
+    await waitFor(() => expect(result.current.updates[EXAMPLE.id]?.available).toBe("3"));
+    await act(async () => manual.resolve({ kind: "ok", saved: false, updates: [update] }));
+    expect(result.current.updates[EXAMPLE.id]?.available).toBe("3");
   });
 
   it("a failed check keeps the shared badge and says it failed", async () => {

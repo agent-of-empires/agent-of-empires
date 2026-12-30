@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import {
   applyPluginUpdate,
@@ -106,16 +106,21 @@ export function usePluginUpdates(
   const [reviewError, setReviewError] = useState<string | null>(null);
 
   // The Daemon's check, read again whenever what is installed changes. A check made here is newer.
-  const checkedHere = useRef<string | undefined>(undefined);
+  const manualChecks = useRef(0);
+  const installation = useRef(0);
   const installedKey = installedKeyOf(plugins);
+  useLayoutEffect(() => {
+    installation.current += 1;
+  }, [installedKey]);
   useEffect(() => {
     if (!plugins) return;
     let cancelled = false;
+    const generation = manualChecks.current;
     void fetchCachedPluginUpdates().then((res) => {
+      if (cancelled || generation !== manualChecks.current) return;
       announceChange();
-      if (cancelled || checkedHere.current === installedKey || !res) return;
-      const at = res.checked_at ? Date.parse(res.checked_at) : null;
-      setLastCheck({ at, updates: checkedAgainst(res.updates, plugins) });
+      const at = res?.checked_at ? Date.parse(res.checked_at) : null;
+      setLastCheck(res ? { at, updates: checkedAgainst(res.updates, plugins) } : null);
     });
     return () => {
       cancelled = true;
@@ -134,20 +139,23 @@ export function usePluginUpdates(
 
   /** `plugins` is the list the check ran against. */
   const check = async (plugins: PluginView[]) => {
+    const generation = installation.current;
     setChecking(true);
     setError(null);
     try {
       const res = await fetchPluginUpdates();
+      if (generation !== installation.current) return;
       if (res.kind === "ok") {
         // Another tab's later check may already be in the shared cache.
         const shared = res.saved ? await fetchCachedPluginUpdates() : null;
+        if (generation !== installation.current) return;
         const byId = new Map(shared?.updates.map((u) => [u.id, u]));
         // A failed attempt keeps the shared badge and still says it failed.
         const merged = res.updates.map((u) => {
           const known = byId.get(u.id);
           return known && u.error ? { ...known, error: u.error } : (known ?? u);
         });
-        checkedHere.current = installedKeyOf(plugins);
+        manualChecks.current += 1;
         setLastCheck({ at: Date.now(), updates: checkedAgainst(merged, plugins) });
         announceChange();
       } else {

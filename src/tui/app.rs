@@ -19,6 +19,7 @@ use super::image_pull::{
     CANCEL_NO_ID,
 };
 use super::styles::Theme;
+use crate::acp::client::HttpClient;
 use crate::containers::image_update::ImageUpdate;
 use crate::plugin::update_check::PendingUpdate;
 use crate::session::config::AppStateConfig;
@@ -1823,8 +1824,7 @@ impl App {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.plugin_updates_rx = Some(rx);
         tokio::spawn(async move {
-            // No Daemon, or an older one without the route: keep the last answer.
-            if let Some(client) = daemon_client().await {
+            if let Ok(client) = HttpClient::local() {
                 if let Ok(updates) = client.pending_plugin_updates().await {
                     let _ = tx.send(updates);
                 }
@@ -1844,9 +1844,7 @@ impl App {
             return false;
         }
         self.plugin_updates_rx = None;
-        let Ok(mut updates) = answer else {
-            return false;
-        };
+        let mut updates = answer.unwrap_or_default();
         updates.retain(|u| !self.dismissed_plugin_updates.contains(u));
         if updates == self.plugin_updates {
             return false;
@@ -1939,9 +1937,9 @@ impl App {
                     let dismissed = std::mem::take(&mut self.plugin_updates);
                     self.dismissed_plugin_updates.extend(dismissed.clone());
                     tokio::spawn(async move {
-                        let saved = match daemon_client().await {
-                            Some(client) => client.dismiss_plugin_updates(&dismissed).await.is_ok(),
-                            None => false,
+                        let saved = match HttpClient::local() {
+                            Ok(client) => client.dismiss_plugin_updates(&dismissed).await.is_ok(),
+                            Err(_) => false,
                         };
                         if !saved {
                             tracing::warn!(
@@ -2311,11 +2309,6 @@ impl App {
         }
         Ok(())
     }
-}
-
-async fn daemon_client() -> Option<crate::acp::client::HttpClient> {
-    let endpoint = crate::acp::client::locate_daemon().await.ok()?;
-    crate::acp::client::HttpClient::new(endpoint).ok()
 }
 
 fn persist_dismissed_update_version(version: Option<String>) {
@@ -5582,6 +5575,29 @@ mod tests {
         app.plugin_updates_rx = Some(rx);
         tx.send(vec![update]).unwrap();
         app.poll_plugin_updates();
+        assert!(!draw(&mut app).contains("plugin updates"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_plugin_poll_clears_the_home_banner() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (mut app, _) = key_app();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.plugin_updates_rx = Some(rx);
+        tx.send(vec![PendingUpdate {
+            id: "acme.demo".into(),
+            source: "gh:acme/demo".into(),
+            version: "1.1.0".into(),
+        }])
+        .unwrap();
+        assert!(app.poll_plugin_updates());
+        assert!(draw(&mut app).contains("plugin updates"));
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.plugin_updates_rx = Some(rx);
+        drop(tx);
+        assert!(app.poll_plugin_updates());
         assert!(!draw(&mut app).contains("plugin updates"));
     }
 

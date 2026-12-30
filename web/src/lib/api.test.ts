@@ -765,8 +765,8 @@ const requestCases: RequestCase[] = [
   ],
   [
     "POST /api/plugins/updates/dismiss",
-    () => api.dismissPluginUpdateNotice([{ id: "a", version: "2" }]),
-    { body: { updates: [{ id: "a", version: "2" }] }, respond: json({ ok: true }), result: true },
+    () => api.dismissPluginUpdateNotice([{ id: "a", source: "gh:o/a", version: "2" }]),
+    { body: { updates: [{ id: "a", source: "gh:o/a", version: "2" }] }, respond: json({ ok: true }), result: true },
   ],
   [
     "GET /api/plugins/discover?q=foo",
