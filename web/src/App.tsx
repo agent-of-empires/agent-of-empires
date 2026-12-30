@@ -2358,7 +2358,6 @@ function AppContent({
   const sheetClosedFor = useRef<string | null>(null);
   const clearTreeFocus = useCallback(() => setTreeFocusPath(null), []);
 
-  // The `/file` viewer resolves tree paths against the session root.
   // Counts each change of the open file, and each time its own row shows it again: a New File that settles late
   // opens only if nothing was opened since it started.
   const openings = useRef(0);
@@ -2366,6 +2365,7 @@ function AppContent({
     openings.current += 1;
   }, [selectedFile]);
 
+  // The `/file` viewer resolves tree paths against the session root.
   const handleOpenProjectFile = useCallback(
     (path: string) => {
       if (!treeSessionActive()) return;
