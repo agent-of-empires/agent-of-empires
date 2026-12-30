@@ -1344,6 +1344,7 @@ pub async fn run_terminal_rename(
 mod tests {
     use super::*;
     use crate::acp::agent_profiles::resolve;
+    use crate::plugin::agent_integration::tests::{loaded_plugin, profile_manifest, test_registry};
     use std::time::Duration;
 
     fn claude() -> &'static agents::AgentDef<'static> {
@@ -1814,19 +1815,10 @@ Patched the race in auth.rs and added a regression test.";
         assert!(stripped.contains("Patched the race in auth.rs"));
     }
 
-    fn banner_manifest(id: &str, tool: &str, profile: &str) -> String {
-        format!(
-            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 75\n\n\
-             [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n\
-             [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
-             [agent_integrations.profile]\n{profile}"
-        )
-    }
-
     fn strip_with_plugin(id: &str, tool: &str, profile: &str, text: &str) -> String {
-        let manifest = banner_manifest(id, tool, profile);
+        let manifest = profile_manifest(id, tool, profile);
         aoe_plugin_api::PluginManifest::from_toml_str(&manifest).expect("valid manifest");
-        let registry = crate::plugin::agent_integration::tests::test_registry(&[(manifest, true)]);
+        let registry = test_registry(&[(manifest, true)]);
         let resolved = crate::acp::agent_profiles::resolve_for(registry, tool, std::iter::empty());
         strip_agent_banner(text, &resolved.profile)
     }
@@ -2252,12 +2244,12 @@ claude = "repo-wrapper"
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::update_config(|config| config.session.smart_rename_agent = "claude".into())
             .unwrap();
-        let manifest = banner_manifest(
+        let manifest = profile_manifest(
             "acme.new",
             "fresh",
             "startup_banner = { lines = [\"^acme ready\"] }\n",
         );
-        let plugin = crate::plugin::agent_integration::tests::loaded_plugin(&manifest, true);
+        let plugin = loaded_plugin(&manifest, true);
         let _registry = crate::plugin::install_test_registry(vec![plugin]);
         for (tool, banner) in [("fresh", "ACME Ready"), ("wrapper", "Claude Code v2.1.216")] {
             let mut inst = Instance::new("Vikings", "/tmp");
