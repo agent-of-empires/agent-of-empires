@@ -85,22 +85,26 @@ const SESSIONS = [
 
 const rgb = (hex: string) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(", ")})`;
 
-/** The element's text colour, and its contrast on its background laid over the ones behind it down to an opaque one. */
+/** The element's text colour, and its contrast, opacity included, on its background laid over the ones behind it down to
+ *  an opaque one. */
 const ink = (el: Locator) =>
   el.evaluate((node) => {
     // A canvas reads any CSS colour, tints in oklab included, and composites the layers as the page does.
     const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
-    const paint = (colours: string[]) => {
+    const paint = (colours: string[], opacity = 1) => {
       ctx.clearRect(0, 0, 1, 1);
-      for (const c of colours) {
+      for (const [i, c] of colours.entries()) {
+        ctx.globalAlpha = i === colours.length - 1 ? opacity : 1;
         ctx.fillStyle = c;
         ctx.fillRect(0, 0, 1, 1);
       }
       return Array.from(ctx.getImageData(0, 0, 1, 1).data);
     };
     const layers: string[] = [];
+    let opacity = 1;
     for (let n: Element | null = node; n; n = n.parentElement) {
-      const bg = getComputedStyle(n).backgroundColor;
+      const { backgroundColor: bg, opacity: own } = getComputedStyle(n);
+      opacity *= Number(own);
       layers.unshift(bg);
       if (paint([bg])[3] === 255) break;
     }
@@ -109,7 +113,7 @@ const ink = (el: Locator) =>
       return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
     };
     const color = getComputedStyle(node).color;
-    const [a, b] = [lum(paint([color]).slice(0, 3)), lum(paint(layers).slice(0, 3))];
+    const [a, b] = [lum(paint([...layers, color], opacity).slice(0, 3)), lum(paint(layers).slice(0, 3))];
     return { color, contrast: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) };
   });
 
@@ -240,6 +244,8 @@ const WARNINGS: Record<string, (page: Page) => Promise<Locator[]>> = {
   },
 };
 
+const MODE_TOOLS_ROW = "the mode, an approval's numbers, tool results and a row's labels";
+
 // Texts whose fixed colour only reads in dark themes, so a light one needs its own.
 const LIGHT_TEXTS: Record<string, (page: Page) => Promise<Locator[]>> = {
   "the notices above the message box and the context use": async (page) => {
@@ -265,7 +271,7 @@ const LIGHT_TEXTS: Record<string, (page: Page) => Promise<Locator[]>> = {
       page.getByTestId("composer-usage"),
     ];
   },
-  "the mode, an approval's numbers, tool results and a row's labels": async (page) => {
+  [MODE_TOOLS_ROW]: async (page) => {
     const tool = (id: string, name: string, kind: string, args: object, error = "") => [
       toolCallStarted({ id, name, kind, args_preview: JSON.stringify(args) }),
       { ToolCallCompleted: { tool_call_id: id, is_error: !!error, content: error } },
@@ -330,6 +336,15 @@ for (const [what, open] of Object.entries({ ...WARNINGS, ...LIGHT_TEXTS })) {
     }
   });
 }
+
+// `aoe theme export light` writes `appearance = "light"`, which stays when only the background is made dark.
+test("a dark background declared light keeps the light text", async ({ page }) => {
+  await serveTheme("night", "light", { "--color-surface-900": "#14181f", "--color-surface-850": "#666970" })(page);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const [mode, , , , , , , monitoring, limited] = await LIGHT_TEXTS[MODE_TOOLS_ROW]!(page);
+  await expect(page.locator("html")).toHaveAttribute("data-theme-appearance", "light");
+  for (const text of [mode, monitoring, limited]) expect((await ink(text!)).contrast).toBeGreaterThanOrEqual(4.5);
+});
 
 // A user palette whose unread text stays white because no step reads on both its grey page and darker sidebar: at
 // 4.17:1 on the toggles' page-coloured fill, so their counts take the token stepped for that fill (resolved.rs).

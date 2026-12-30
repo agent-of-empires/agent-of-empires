@@ -119,10 +119,17 @@ export function withCountFallbacks(vars: Record<string, string>): Record<string,
   return out;
 }
 
-/** Before the first render: the bootstrap painted the cached projection, without the count colours an older one lacks. */
-export function fillCachedCountColours(): void {
+/** Marks a background white reads on: `light-theme:` utilities (index.css) hold dark text, whatever the theme declares. */
+function markGround(vars: Record<string, string>): void {
+  document.documentElement.toggleAttribute("data-dark-ground", blackReads(vars["--color-surface-900"]) === false);
+}
+
+/** Before the first render: the bootstrap painted the cached projection, without the count colours an older one lacks
+ *  and the mark for a dark background. */
+export function completeCachedTheme(): void {
   const vars: unknown = readCachedResolvedTheme()?.web?.cssVars;
   if (!vars || typeof vars !== "object") return;
+  markGround(vars as Record<string, string>);
   for (const [name, value] of Object.entries(withCountFallbacks(vars as Record<string, string>))) {
     if (!(name in vars)) document.documentElement.style.setProperty(name, value);
   }
@@ -137,6 +144,7 @@ export function setResolvedTheme(theme: ResolvedTheme, persist = true): void {
   }
   root.dataset.theme = theme.name;
   root.dataset.themeAppearance = theme.appearance;
+  markGround(theme.web.cssVars);
   root.style.colorScheme = theme.appearance;
   paintThemeColor();
   if (persist) safeSetItem(THEME_STORAGE_KEY, JSON.stringify(theme));

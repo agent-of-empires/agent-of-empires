@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { ClockStrip } from "../components/ClockStrip";
 import {
-  fillCachedCountColours,
+  completeCachedTheme,
   readCachedResolvedTheme,
   setResolvedTheme,
   withCountFallbacks,
@@ -97,7 +97,7 @@ describe("withCountFallbacks", () => {
     ["cssVars that aren't an object", "#7c7c7c"],
   ])("leaves the page alone before the first render for a cached theme with %s", (_, cssVars) => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...theme(), web: { cssVars } }));
-    fillCachedCountColours();
+    completeCachedTheme();
     expect(document.documentElement.getAttribute("style")).toBeNull();
   });
 });

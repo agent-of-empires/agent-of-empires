@@ -95,7 +95,7 @@ function ConfirmStop({
               type="button"
               disabled={busy}
               onClick={() => void stop()}
-              className="rounded border border-rose-700/60 px-2 py-0.5 text-rose-300 hover:bg-rose-950/40 light-theme:text-status-error-text light-theme:hover:bg-status-error/10 disabled:opacity-50"
+              className="rounded border border-rose-700/60 px-2 py-0.5 text-rose-300 hover:bg-rose-950/40 light-theme:text-status-error-text light-theme:hover:bg-surface-900 disabled:opacity-50"
             >
               {confirmLabel}
             </button>
