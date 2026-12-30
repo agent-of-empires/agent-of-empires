@@ -53,11 +53,14 @@ function useRoomAboveComposer(ref: RefObject<HTMLElement | null>, open: boolean,
     const menu = ref.current;
     if (!open || !menu) return;
     const viewport = window.visualViewport;
-    // Kept views and an open file leave composers mounted but not shown.
-    const composer = [...document.querySelectorAll("[data-composer-bar]")].find(
-      (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden",
-    );
+    let watched: Element | undefined;
     const fit = () => {
+      // Kept views and an open file leave composers mounted but not shown.
+      const composer = [...document.querySelectorAll("[data-composer-bar]")].find(
+        (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden",
+      );
+      // A /clear remounts it. Observing the same one again would report it again, every frame.
+      if (composer && composer !== watched) sizes.observe((watched = composer), { box: "border-box" });
       const inset = parseFloat(getComputedStyle(menu).getPropertyValue("--safe-area-bottom")) || 0;
       const visible = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
       const top = menu.getBoundingClientRect().top + GAP_PX;
@@ -65,9 +68,8 @@ function useRoomAboveComposer(ref: RefObject<HTMLElement | null>, open: boolean,
       const above = composer ? Math.max(MIN_ROOM_PX, composer.getBoundingClientRect().top - top) : screen;
       menu.style.setProperty("--menu-room", `${Math.max(0, Math.min(screen, above))}px`);
     };
-    fit();
     const sizes = new ResizeObserver(fit);
-    if (composer) sizes.observe(composer, { box: "border-box" });
+    fit();
     viewport?.addEventListener("resize", fit);
     viewport?.addEventListener("scroll", fit);
     return () => {
@@ -75,7 +77,7 @@ function useRoomAboveComposer(ref: RefObject<HTMLElement | null>, open: boolean,
       viewport?.removeEventListener("resize", fit);
       viewport?.removeEventListener("scroll", fit);
     };
-    // The items change with the Session, which is when a composer comes or goes.
+    // The items change with the Session, which is when a composer may first appear.
   }, [ref, open, items]);
 }
 
