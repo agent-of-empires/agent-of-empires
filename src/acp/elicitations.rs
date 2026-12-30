@@ -1250,6 +1250,13 @@ mod tests {
             respond(&e, both("eu", "Oceania")),
             Err(E::TooLong { .. })
         ));
+        let mut e = region_form(Kind::MultiSelect, "region__other");
+        questions_mut(&mut e)[0].min_items = Some(2);
+        let one = AnswerValue::List(vec!["eu".into()]);
+        assert!(matches!(
+            respond(&e, vec![("region", one), ("region__other", text("Asia"))]),
+            Err(E::TooFewItems { .. })
+        ));
     }
 
     #[test]

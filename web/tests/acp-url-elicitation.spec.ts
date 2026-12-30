@@ -83,7 +83,7 @@ test("Clear answer from the keyboard keeps focus in its question", async ({ page
 test.describe("on a phone", () => {
   test.use(iPhone13);
 
-  test("a choice with an Other box is cleared by a 44px tap, keeping the typed text", async ({ page }) => {
+  test("a choice with an Other box is cleared by keyboard or a 44px tap, keeping the typed text", async ({ page }) => {
     const field = { required: false, options: [] };
     const mock = await mockAcpSession(page, {
       title: "form-elicitation",
@@ -99,7 +99,10 @@ test.describe("on a phone", () => {
                 field_key: "db",
                 title: "Database?",
                 kind: "single_select",
-                options: [{ value: "pg", label: "Postgres" }],
+                options: [
+                  { value: "pg", label: "Postgres" },
+                  { value: "lite", label: "SQLite" },
+                ],
               },
               { ...field, field_key: "db_custom", title: "Other", kind: "free_text", other_for: "db" },
             ],
@@ -113,9 +116,16 @@ test.describe("on a phone", () => {
     const card = page.getByRole("alertdialog", { name: "Question from the agent" });
     const postgres = card.getByRole("radio", { name: "Postgres" });
     const typed = card.getByPlaceholder("Type your answer");
-    await postgres.check();
+    const sqlite = card.getByRole("radio", { name: "SQLite" });
+    await sqlite.check();
     await typed.fill("DuckDB");
     const clear = card.getByRole("button", { name: "Clear answer" });
+    await clear.focus();
+    await page.keyboard.press("Enter");
+    await expect(clear).toHaveCount(0);
+    await expect(postgres).toBeFocused();
+    await expect(sqlite).not.toBeChecked();
+    await sqlite.check();
     const box = (await clear.boundingBox())!;
     expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44);
     await clear.tap();
