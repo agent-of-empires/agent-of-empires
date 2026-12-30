@@ -1405,7 +1405,8 @@ fn validate_agent_profile(
     use crate::agent_integration::{
         AGENT_FREE_TEXT_LABELS_MAX, AGENT_FREE_TEXT_SELECTED_MAX, AGENT_MCP_TITLE_SEPARATOR_MAX,
         AGENT_PROFILE_ALIASES_MAX, AGENT_PROFILE_ALIAS_MAX, AGENT_PROFILE_LIST_MAX,
-        AGENT_PROFILE_MODE_ID_MAX, AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_STRING_MAX,
+        AGENT_PROFILE_MODE_ID_MAX, AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_REGEX_SIZE_MAX,
+        AGENT_PROFILE_STRING_MAX,
     };
     const AGENT_PROFILE_REGEX_QUANTIFIER_MAX: usize = 2;
     let cards = &profile.card_aliases;
@@ -1516,7 +1517,7 @@ fn validate_agent_profile(
             && pattern.is_ascii()
             && pattern.chars().all(declaration_character_ok)
             && regex::RegexBuilder::new(pattern)
-                .size_limit(1 << 20)
+                .size_limit(AGENT_PROFILE_REGEX_SIZE_MAX)
                 .build()
                 .is_ok();
         check(
@@ -1558,6 +1559,42 @@ fn validate_agent_profile(
                      `\\u{{`), the Unicode-aware `\\d`, `\\s`, `\\w` and `\\b`, or a `]` first in a bracket class, which browsers do not read the same"
                 ),
             );
+        }
+    }
+    if let Some(banner) = &profile.startup_banner {
+        let pattern_ok = |pattern: &String| {
+            !pattern.is_empty()
+                && pattern.len() <= AGENT_PROFILE_REGEX_MAX
+                && pattern.chars().all(declaration_character_ok)
+        };
+        let lines_ok = (1..=AGENT_PROFILE_LIST_MAX).contains(&banner.lines.len())
+            && banner.lines.iter().all(pattern_ok);
+        let gate_ok = banner.gate.iter().all(pattern_ok);
+        check(
+            lines_ok,
+            format!(
+                "agent_integrations[{i}].profile.startup_banner.lines must hold \
+                 1..={AGENT_PROFILE_LIST_MAX} nonempty printable regexes of at most \
+                 {AGENT_PROFILE_REGEX_MAX} bytes"
+            ),
+        );
+        check(
+            gate_ok,
+            format!(
+                "agent_integrations[{i}].profile.startup_banner.gate must be a nonempty printable \
+                 regex of at most {AGENT_PROFILE_REGEX_MAX} bytes"
+            ),
+        );
+        if lines_ok && gate_ok {
+            if let Err(field) = banner.matcher() {
+                check(
+                    false,
+                    format!(
+                        "agent_integrations[{i}].profile.startup_banner.{field} must compile \
+                         within 1 MiB"
+                    ),
+                );
+            }
         }
     }
     validate_agent_help(i, profile, check);
@@ -3172,6 +3209,12 @@ impl PluginManifest {
                     format!(
                         "agent_integrations[{i}].profile.use_agent_wording, sign_in and \
                          startup_error_hints require api_version >= 74"
+                    ),
+                );
+                check(
+                    self.api_version >= 75 || profile.startup_banner.is_none(),
+                    format!(
+                        "agent_integrations[{i}].profile.startup_banner requires api_version >= 75"
                     ),
                 );
                 if profile.declares_execution() {

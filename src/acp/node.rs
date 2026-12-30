@@ -75,9 +75,11 @@ pub fn resolve_for(
     }
 
     if let Some(path) = which("node") {
-        if let Ok(node) = verify_path(&path, NodeSource::Path) {
-            if !sources || supports_strip_types(&node.version) {
-                return Ok(node);
+        match verify_path(&path, NodeSource::Path) {
+            Ok(node) if !sources || supports_strip_types(&node.version) => return Ok(node),
+            Ok(_) => {}
+            Err(error) => {
+                debug!(target: "acp.node", %error, path = %path.display(), "passing over the Node on PATH")
             }
         }
     }

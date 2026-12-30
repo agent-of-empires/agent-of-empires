@@ -4362,6 +4362,9 @@ impl HomeView {
         let parent_acp_session_id = parent.acp_session_id.clone();
         let parent_profile = parent.effective_profile();
         let parent_sandboxed = parent.is_sandboxed();
+        let keeps_sandbox = parent_sandboxed
+            && (parent_is_structured
+                || crate::session::fork::named_conversation_execution(parent).is_some());
         let sandbox_refusal = (parent_is_structured && parent_sandboxed)
             .then(|| {
                 crate::session::fork::sandbox_fork_refusal_in(
@@ -4472,7 +4475,7 @@ impl HomeView {
         // than the configured default; otherwise a Codex parent would land on claude.
         dialog.set_tool(&tool);
         dialog.set_fork_from(seed);
-        if parent_is_structured && parent_sandboxed {
+        if keeps_sandbox {
             dialog.keep_fork_sandboxed();
         }
         dialog.focus_title();
