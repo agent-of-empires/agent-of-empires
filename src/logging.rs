@@ -22,7 +22,7 @@ static REDACTORS: LazyLock<[Regex; 8]> = LazyLock::new(|| {
         r#"(?i)(authorization["']?\s*[:=]\s*")(?:\\.|[^"\\\r\n])+"#,
         r#"(?i)(authorization["']?\s*[:=]\s*')(?:\\.|[^'\\\r\n])+"#,
         r#"(?i)(authorization["']?\s*[:=]\s*)[^\s"'][^\r\n]*"#,
-        r#"(?i)((?:\w*token|passphrase|api[_-]?key|\w*password|\w*secret|\w*ticket|vapid\w*key|private_pem)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&"',;]+)"#,
+        r#"(?i)((?:\w*token|passphrase|api[_-]?key|\w*password|\w*secret|\w*ticket|vapid\w*key|private_pem)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:bearer\s+)?[^\s&"',;]+)"#,
         // An env entry serialized as `{"name": ..., "value": ...}`.
         r#"(?i)("name"\s*:\s*"[^"]*(?:token|api[_-]?key|access[_-]?key|private[_-]?key|passphrase|password|secret)[^"]*"\s*,\s*"value"\s*:\s*)"(?:\\.|[^"\\])*""#,
         r#"(?i)(\bbearer\s+)[A-Za-z0-9._~+/-]+=*"#,
@@ -1283,6 +1283,7 @@ mod tests {
             ("sk-ant-api03-Ab_cd-0123456789 x", "[REDACTED] x"),
             ("id AKIAIOSFODNN7EXAMPLE.", "id [REDACTED]."),
             ("sent Bearer abc", "sent Bearer [REDACTED]"),
+            ("token=Bearer abc next", "token=[REDACTED] next"),
             ("passphrase=a}b next", "passphrase=[REDACTED] next"),
             ("passphrase=a]b next", "passphrase=[REDACTED] next"),
             (

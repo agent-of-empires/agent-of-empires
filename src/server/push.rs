@@ -2756,6 +2756,7 @@ pub fn extract_request_origin(headers: &HeaderMap, externally_secure: bool) -> O
 /// attempts return 403 (intentionally visible: helps debug "why isn't
 /// my disable working" without leaking whether the endpoint exists). A read-only
 /// daemon takes it too: it only ends messages to the caller's own device.
+/// An address that may not be stored is 400, unless the caller's own row holds it.
 pub async fn unsubscribe(
     State(state): State<Arc<AppState>>,
     auth: Option<Extension<AuthenticatedTokenHash>>,
@@ -2775,9 +2776,6 @@ pub async fn unsubscribe(
         .push
         .as_ref()
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
-    if body.endpoint.is_empty() {
-        return Err(StatusCode::BAD_REQUEST.into_response());
-    }
     let login = login_id(&session);
     let removed = push
         .store
@@ -2787,6 +2785,8 @@ pub async fn unsubscribe(
     tracing::info!(target: "push", removed, "push subscription removed");
     if removed {
         Ok(StatusCode::NO_CONTENT)
+    } else if push_service(&body.endpoint).is_none() {
+        Err(StatusCode::BAD_REQUEST.into_response())
     } else {
         // Either the endpoint doesn't exist or belongs to another owner.
         // Return 403 rather than 204 so clients know the call did nothing.
@@ -2821,7 +2821,7 @@ pub async fn test(
         .push
         .as_ref()
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
-    if body.endpoint.is_empty() {
+    if push_service(&body.endpoint).is_none() {
         return Err(StatusCode::BAD_REQUEST.into_response());
     }
 
@@ -5115,10 +5115,18 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn subscribe_takes_only_public_https_and_the_phone_apps_address() {
+    async fn push_handlers_take_only_public_https_and_the_phone_apps_address() {
         let _home = crate::session::test_support::isolate_app_dir();
         let tmp = tempfile::tempdir().unwrap();
         let state = push_test_state(tmp.path());
+        let caller = || Some(Extension(AuthenticatedTokenHash([1; 32])));
+        let remove = |endpoint: &str| {
+            let body = UnsubscribeBody {
+                endpoint: endpoint.into(),
+                keys: None,
+            };
+            unsubscribe(State(state.clone()), caller(), None, Ok(Json(body)))
+        };
         for endpoint in [
             "http://push.example/x",
             "https://127.0.0.1/x",
@@ -5131,7 +5139,22 @@ mod tests {
         ] {
             let status = subscribe_as_first_owner(&state, endpoint).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint}");
+            let removed = remove(endpoint).await.unwrap_or_else(|r| r.status());
+            assert_eq!(removed, StatusCode::BAD_REQUEST, "{endpoint}");
+            let body = EndpointBody {
+                endpoint: endpoint.into(),
+            };
+            let tested = test(State(state.clone()), caller(), None, Ok(Json(body))).await;
+            let tested = tested.err().unwrap().status();
+            assert_eq!(tested, StatusCode::BAD_REQUEST, "{endpoint}");
         }
+        // A row stored before addresses were checked can still be removed.
+        let mut old = subscription("http://push.example/x", None);
+        old.owner_token_hash = [1; 32];
+        let push = state.push.as_ref().unwrap();
+        push.store.upsert(old.clone()).await.unwrap();
+        let removed = remove(&old.endpoint).await.unwrap_or_else(|r| r.status());
+        assert_eq!(removed, StatusCode::NO_CONTENT);
         for endpoint in [
             "https://fcm.googleapis.com/fcm/send/x",
             "expo:ExponentPushToken[example]",

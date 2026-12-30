@@ -195,6 +195,16 @@ mod tests {
 
     #[test]
     fn clone_repo_refuses_an_existing_directory_and_reads_a_dash_url_as_a_repository() {
+        // A developer's `protocol.file.allow=never` would fail the local clones.
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ])
+        .and_unset(&[
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_ALLOW_PROTOCOL",
+        ]);
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("missing");
         let err = clone_repo(missing.to_str().unwrap(), tmp.path(), false).unwrap_err();

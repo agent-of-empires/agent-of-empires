@@ -46,6 +46,10 @@ encrypts with; otherwise it is `null`. If it is not the device's own key, send t
 again. `POST /api/push/unsubscribe` takes `endpoint` and optionally the subscription's `keys`. With them a
 device can end its notifications also after its login or access token changed.
 
+`subscribe`, `unsubscribe` and `test` answer `400` for an address that aoe does not store: a web address
+that is not `https`, or one whose host is a loopback, private or link-local IP. `unsubscribe` still removes
+the caller's own subscription when it already holds such an address.
+
 ## Device sign-in
 
 A new device signs in with a one-time code that a signed-in browser or the TUI shows; see
