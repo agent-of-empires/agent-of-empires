@@ -157,13 +157,13 @@ impl SessionCaptureBackend {
 pub enum SessionCaptureContext {
     Unsupported,
     PaneScoped,
-    /// `Preassigned` names an id fixed before launch, so it proves nothing here.
     Preassigned,
     ManagedExclusiveStore,
 }
 
 impl SessionCaptureContext {
     /// Whether an id the agent mints after launch is captured authoritatively.
+    /// `Preassigned` names an id fixed before launch, so it proves nothing here.
     const fn captures_minted_child(self) -> bool {
         matches!(self, Self::PaneScoped | Self::ManagedExclusiveStore)
     }

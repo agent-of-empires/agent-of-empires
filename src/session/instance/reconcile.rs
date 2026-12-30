@@ -332,13 +332,8 @@ mod tests {
                 )
             },
             case(
-                "opencode retains its preassigned session id",
-                "opencode",
-                Some(SIDECAR_TEST_FRESH_UUID),
-            ),
-            case(
                 "no identity sidecar backend",
-                "qwen",
+                "opencode",
                 Some(SIDECAR_TEST_FRESH_UUID),
             ),
             case("sidecar absent", "claude", None),

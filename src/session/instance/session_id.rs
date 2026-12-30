@@ -486,8 +486,8 @@ impl Instance {
                     && execution.inputs.container.is_none()
                     && execution
                         .agent
-                        .builtin()
-                        .is_some_and(|agent| self.launch_invokes_resolved_agent_directly(agent))
+                        .with_definition(|agent| self.launch_invokes_resolved_agent_directly(agent))
+                        .unwrap_or(false)
             }
             None => false,
         }

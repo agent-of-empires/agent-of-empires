@@ -643,7 +643,8 @@ impl DeclaredAgent {
         ) || matches!(
             definition.fork_strategy,
             crate::agents::ForkStrategy::EitherGeneration { .. }
-        );
+        ) || fallback
+            .is_some_and(|fallback| fallback.spans_agent_generations);
         // An undeclared table stays the bundled one, else the generic one. A declared table
         // replaces the switches, value options and refused subcommands; the bundled selector
         // and hook-disabling rules describe the binary, so declared ones only add to them.
@@ -717,11 +718,6 @@ impl DeclaredAgent {
 fn bundled_agent_for(
     grammar: Option<crate::agents::SessionCaptureBackend>,
 ) -> Option<&'static crate::agents::AgentDef<'static>> {
-    // `extension_sidecar` names a capture transport, not one tool's argv grammar:
-    // every takeover that does not name its own fallback uses the generic table.
-    if grammar == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar) {
-        return None;
-    }
     super::bundled_agents::definitions()
         .find(|bundled| grammar.is_some() && bundled.argv_grammar() == grammar)
 }

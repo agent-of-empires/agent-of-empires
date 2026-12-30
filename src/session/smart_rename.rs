@@ -733,12 +733,43 @@ async fn exec_oneshot(
 /// opencode 2.x `run` starts the shared background service unless it runs `--standalone`; that
 /// service would outlive the one-shot.
 fn with_standalone(mut argv: Vec<String>, supported: impl FnOnce() -> bool) -> Vec<String> {
-    let is_opencode_run = agents::get_agent("opencode").is_some_and(|agent| {
-        argv.first().is_some_and(|program| program == agent.binary)
-            && argv.get(1).map(String::as_str) == agent.oneshot_flag
-    });
-    if is_opencode_run && supported() {
-        argv.insert(2, "--standalone".to_string());
+    let Some(opencode) = agents::native_definition("opencode") else {
+        return argv;
+    };
+    let is_direct_run = argv
+        .first()
+        .is_some_and(|program| program == opencode.binary)
+        && argv.get(1).map(String::as_str) == opencode.oneshot_flag;
+    if is_direct_run {
+        if supported() {
+            argv.insert(2, "--standalone".to_string());
+        }
+        return argv;
+    }
+    // A declared takeover wraps the command as `/bin/sh -c "exec env opencode run ..."`.
+    let mut words = (argv.len() == 3 && argv[0] == "/bin/sh" && argv[1] == "-c")
+        .then(|| shell_words::split(&argv[2]).ok())
+        .flatten();
+    let Some(words) = words.as_mut() else {
+        return argv;
+    };
+    if words.first().map(String::as_str) != Some("exec")
+        || words.get(1).map(String::as_str) != Some("env")
+    {
+        return argv;
+    }
+    let mut program = 2;
+    while words
+        .get(program)
+        .is_some_and(|word| word.split_once('=').is_some_and(|(key, _)| !key.is_empty()))
+    {
+        program += 1;
+    }
+    let is_wrapped_run = words.get(program).map(String::as_str) == Some(opencode.binary)
+        && words.get(program + 1).map(String::as_str) == opencode.oneshot_flag;
+    if is_wrapped_run && supported() {
+        words.insert(program + 2, "--standalone".to_string());
+        argv[2] = shell_words::join(words.iter());
     }
     argv
 }
@@ -2615,6 +2646,12 @@ claude = "repo-wrapper"
     fn standalone_is_added_only_to_a_supported_opencode_run() {
         let opencode = strings(&["opencode", "run", "-m", "x", "prompt"]);
         let with = strings(&["opencode", "run", "--standalone", "-m", "x", "prompt"]);
+        let wrapped = strings(&["/bin/sh", "-c", "exec env opencode run -m x prompt"]);
+        let wrapped_with = strings(&[
+            "/bin/sh",
+            "-c",
+            "exec env opencode run --standalone -m x prompt",
+        ]);
         let cases = [
             (opencode.clone(), true, with),
             (opencode.clone(), false, opencode),
@@ -2628,6 +2665,8 @@ claude = "repo-wrapper"
                 true,
                 strings(&["docker", "exec", "c", "opencode", "run", "x"]),
             ),
+            (wrapped.clone(), true, wrapped_with),
+            (wrapped.clone(), false, wrapped),
         ];
         for (argv, supported, want) in cases {
             let asked = std::cell::Cell::new(false);
@@ -2637,7 +2676,11 @@ claude = "repo-wrapper"
             });
             assert_eq!(got, want, "{argv:?}");
             // Only an opencode `run` pays for the capability probe.
-            assert_eq!(asked.get(), argv[0] == "opencode", "{argv:?}");
+            assert_eq!(
+                asked.get(),
+                argv[0] == "opencode" || argv[0] == "/bin/sh",
+                "{argv:?}"
+            );
         }
     }
 

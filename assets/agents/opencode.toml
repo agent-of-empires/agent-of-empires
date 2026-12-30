@@ -1,4 +1,4 @@
-# Offline launch and capture contract; an approved plugin declaration supersedes it.
+# Offline launch contract; an approved plugin declaration supersedes it.
 id = "aoe.opencode-fallback"
 name = "OpenCode offline fallback"
 version = "1.0.0"
@@ -35,15 +35,6 @@ value = '{"*":"allow"}'
 [agent_integrations.launch.yolo.current]
 kind = "flag"
 flag = "--auto"
-
-[agent_integrations.launch.resume]
-kind = "flag"
-flag = "--session"
-
-[agent_integrations.launch.capture]
-backend = "extension_sidecar"
-host = "unsupported"
-sandbox = "pane_scoped"
 
 [agent_integrations.reply_fallback]
 allow = [{ kind = "named", value = "Enter" }]

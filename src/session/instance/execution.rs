@@ -513,6 +513,13 @@ impl NativeAgent {
         }
     }
 
+    pub(super) fn with_definition<R>(&self, use_agent: impl FnOnce(&AgentDef) -> R) -> Option<R> {
+        match self {
+            Self::Builtin(agent) => Some(use_agent(agent)),
+            Self::Declared(agent) => agent.with_definition(use_agent),
+        }
+    }
+
     pub(super) fn capture_spec(&self) -> Option<crate::agents::SessionCaptureSpec> {
         match self {
             Self::Builtin(agent) => agent.session_support.and_then(|support| support.capture),
