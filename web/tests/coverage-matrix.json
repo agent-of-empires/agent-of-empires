@@ -602,7 +602,7 @@
       "id": "terminal.live-grid-transport",
       "kind": "live-playwright",
       "risk": "high",
-      "specs": ["tests/live/live-terminal.spec.ts"],
+      "specs": ["tests/live/live-terminal.spec.ts", "tests/platform/phone-smoke.spec.ts"],
       "components": ["web/src/components/MobileLiveTerminal.tsx", "web/src/hooks/useLiveTerminal.ts"]
     },
     {
