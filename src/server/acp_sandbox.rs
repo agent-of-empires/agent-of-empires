@@ -47,6 +47,21 @@ impl LaunchExclusion {
         })
     }
 
+    /// Take all launch guards for maintenance that can defer a busy session.
+    pub(crate) async fn try_acquire(state: Arc<crate::server::AppState>, id: &str) -> Option<Self> {
+        let namespace = state.profile_namespace.clone().try_read_owned().ok()?;
+        let submission = state.session_service.try_prompt_submission(id).await?;
+        let instance = state.instance_lock(id).await.try_lock_owned().ok()?;
+        Some(Self {
+            state,
+            namespace: Some(namespace),
+            instance: Some(instance),
+            submission: Some(submission),
+            released: None,
+            cancelled: CancellationToken::new(),
+        })
+    }
+
     /// [`Self::acquire`] for a launch that already holds its lease. A purge keeps the guards
     /// until that lease is gone, so `cancelled` ends this wait and the one after a hook.
     /// `None` when it did.

@@ -398,7 +398,7 @@ pub(super) async fn recover_unissued_switches(state: &Arc<AppState>) {
             // The request may still be running after its HTTP client disconnects.
             continue;
         };
-        let Ok(exclusion) = LaunchExclusion::acquire(state.clone(), &row.id, true).await else {
+        let Some(exclusion) = LaunchExclusion::try_acquire(state.clone(), &row.id).await else {
             continue;
         };
         let Ok((store, _exclusion)) =
@@ -408,7 +408,12 @@ pub(super) async fn recover_unissued_switches(state: &Arc<AppState>) {
         };
         let id = row.id.clone();
         let recovered = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-            let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&row.id)?;
+            let Some(_lifecycle) = store
+                .storage()
+                .try_acquire_instance_lifecycle_lock(&row.id)?
+            else {
+                return Ok(false);
+            };
             let expected = row.unissued_acp_switch().expect("selected switch");
             let mut restored = false;
             store.commit_unissued_selection(&mut |rows, _| {

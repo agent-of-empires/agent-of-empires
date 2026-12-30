@@ -5243,10 +5243,110 @@ mod tests {
         }
     }
 
+    fn switch_recovery_source(title: &str) -> crate::session::Instance {
+        use crate::acp::establishment::AcpEstablishment;
+
+        let mut row = crate::session::Instance::new(title, "/tmp/aoe-provider-recovery");
+        row.source_profile = "default".into();
+        row.view = crate::session::View::Structured;
+        row.agent_name = Some("claude".into());
+        row.agent_provider = Some("bedrock".into());
+        row.agent_model = Some("claude-fable-5-1".into());
+        row.acp_effort = Some("high".into());
+        row.acp_session_id = Some("acp-retained".into());
+        row.acp_establishment = Some(AcpEstablishment::Applied {
+            attempt_id: uuid::Uuid::new_v4().to_string().parse().unwrap(),
+        });
+        row
+    }
+
+    async fn persist_switch_recovery_attempt(
+        state: &Arc<AppState>,
+        source: &crate::session::Instance,
+        agent_switch: bool,
+        bound: bool,
+        dispatched: bool,
+    ) {
+        use crate::acp::establishment::{AcpEstablishment, EstablishmentDispatch};
+
+        let exclusion =
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &source.id, true)
+                .await
+                .unwrap();
+        let (store, exclusion) = launch_store_for(state, source, exclusion).await.unwrap();
+        let (exclusion, attempt) = if agent_switch {
+            let attempt = prepare_agent_switch(
+                store.clone(),
+                source.clone(),
+                "codex".into(),
+                Some("destination-model".into()),
+            )
+            .await
+            .unwrap();
+            (exclusion, attempt)
+        } else {
+            persist_provider_switch(store.clone(), source, "vertex", exclusion)
+                .await
+                .unwrap()
+        };
+        if bound {
+            let id = source.id.clone();
+            tokio::task::spawn_blocking(move || {
+                let storage = store.storage();
+                let _lifecycle = storage.acquire_instance_lifecycle_lock(&id).unwrap();
+                let producer = uuid::Uuid::new_v4();
+                store
+                    .commit_unissued_selection(&mut |rows, _| {
+                        let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                        row.bind_acp_producer(storage, &attempt, producer)?;
+                        Ok(())
+                    })
+                    .unwrap();
+                if dispatched {
+                    // Model the runner's durable dispatch write without refreshing memory.
+                    storage
+                        .update_complete(|rows, _| {
+                            let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                            let Some(AcpEstablishment::Pending { dispatch, .. }) =
+                                row.acp_establishment.as_mut()
+                            else {
+                                panic!("switch must still be pending");
+                            };
+                            *dispatch = Some(EstablishmentDispatch::MayHaveIssued);
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        }
+        drop(exclusion);
+    }
+
+    fn assert_switch_selection_matches(
+        actual: &crate::session::Instance,
+        expected: &crate::session::Instance,
+    ) {
+        assert_eq!(
+            actual.acp_establishment, expected.acp_establishment,
+            "row {}: durable establishment differs",
+            expected.id
+        );
+        assert_eq!(actual.agent_name, expected.agent_name);
+        assert_eq!(actual.agent_provider, expected.agent_provider);
+        assert_eq!(actual.agent_model, expected.agent_model);
+        assert_eq!(actual.acp_session_id, expected.acp_session_id);
+        assert_eq!(actual.acp_effort, expected.acp_effort);
+        assert_eq!(
+            actual.terminal_rebind_pending,
+            expected.terminal_rebind_pending
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn switch_recovery_requires_an_exact_durable_unissued_attempt() {
-        use crate::acp::establishment::{AcpEstablishment, EstablishmentDispatch};
         use crate::server::test_support as support;
 
         for (agent_switch, bound, dispatched) in [
@@ -5259,75 +5359,12 @@ mod tests {
         ] {
             let _home = crate::session::test_support::isolate_app_dir();
             let profile = "default";
-            let mut row = crate::session::Instance::new("claude", "/tmp/aoe-provider-recovery");
-            row.source_profile = profile.into();
-            row.view = crate::session::View::Structured;
-            row.agent_name = Some("claude".into());
-            row.agent_provider = Some("bedrock".into());
-            row.agent_model = Some("claude-fable-5-1".into());
-            row.acp_effort = Some("high".into());
-            row.acp_session_id = Some("acp-retained".into());
-            row.acp_establishment = Some(AcpEstablishment::Applied {
-                attempt_id: uuid::Uuid::new_v4().to_string().parse().unwrap(),
-            });
+            let row = switch_recovery_source("claude");
             let id = row.id.clone();
             let state = durable_stop_state(row).await;
             let source = find_instance(&state, &id).await.unwrap();
             let live_request = state.acp_supervisor.begin_switch_request(&id).unwrap();
-            let exclusion =
-                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
-                    .await
-                    .unwrap();
-            let (store, exclusion) = launch_store_for(&state, &source, exclusion).await.unwrap();
-            let (exclusion, attempt) = if agent_switch {
-                let attempt = prepare_agent_switch(
-                    store.clone(),
-                    source.clone(),
-                    "codex".into(),
-                    Some("destination-model".into()),
-                )
-                .await
-                .unwrap();
-                (exclusion, attempt)
-            } else {
-                persist_provider_switch(store.clone(), &source, "vertex", exclusion)
-                    .await
-                    .unwrap()
-            };
-            if bound {
-                let store = store.clone();
-                let id = id.clone();
-                tokio::task::spawn_blocking(move || {
-                    let storage = store.storage();
-                    let _lifecycle = storage.acquire_instance_lifecycle_lock(&id).unwrap();
-                    let producer = uuid::Uuid::new_v4();
-                    store
-                        .commit_unissued_selection(&mut |rows, _| {
-                            let row = rows.iter_mut().find(|row| row.id == id).unwrap();
-                            row.bind_acp_producer(storage, &attempt, producer)?;
-                            Ok(())
-                        })
-                        .unwrap();
-                    if dispatched {
-                        // Model the runner's durable dispatch write without refreshing memory.
-                        storage
-                            .update_complete(|rows, _| {
-                                let row = rows.iter_mut().find(|row| row.id == id).unwrap();
-                                let Some(AcpEstablishment::Pending { dispatch, .. }) =
-                                    row.acp_establishment.as_mut()
-                                else {
-                                    panic!("switch must still be pending");
-                                };
-                                *dispatch = Some(EstablishmentDispatch::MayHaveIssued);
-                                Ok(())
-                            })
-                            .unwrap();
-                    }
-                })
-                .await
-                .unwrap();
-            }
-            drop(exclusion);
+            persist_switch_recovery_attempt(&state, &source, agent_switch, bound, dispatched).await;
 
             crate::server::acp_reconciler::recover_unissued_switches(&state).await;
             let disk = support::load_instances_from_disk_for_test(profile);
@@ -5343,7 +5380,6 @@ mod tests {
                 let saved = support::load_instances_from_disk_for_test(profile);
                 assert_eq!(saved[0].acp_establishment, disk[0].acp_establishment);
             }
-            drop(store);
             drop(state);
             let disk_establishment = disk[0].acp_establishment.clone();
             let restarted = support::build_test_app_state(disk);
@@ -5362,10 +5398,10 @@ mod tests {
                     assert!(recovered.require_resolved_acp_selection().is_err());
                     continue;
                 }
-                assert_eq!(recovered.agent_name, source.agent_name);
-                assert_eq!(recovered.acp_session_id, source.acp_session_id);
-                assert_eq!(recovered.acp_effort, source.acp_effort);
                 if dispatched {
+                    assert_eq!(recovered.agent_name, source.agent_name);
+                    assert_eq!(recovered.acp_session_id, source.acp_session_id);
+                    assert_eq!(recovered.acp_effort, source.acp_effort);
                     assert_eq!(recovered.agent_provider.as_deref(), Some("vertex"));
                     assert_eq!(
                         recovered.agent_model.as_deref(),
@@ -5373,12 +5409,93 @@ mod tests {
                     );
                     assert!(recovered.require_resolved_acp_selection().is_err());
                 } else {
-                    assert_eq!(recovered.agent_provider, source.agent_provider);
-                    assert_eq!(recovered.agent_model, source.agent_model);
-                    assert_eq!(recovered.acp_establishment, source.acp_establishment);
+                    assert_switch_selection_matches(recovered, &source);
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn switch_recovery_skips_contended_rows_until_the_next_sweep() {
+        use crate::server::acp_reconciler::recover_unissued_switches;
+        use crate::server::test_support as support;
+        use crate::session::Instance;
+        use std::time::Duration;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let sources =
+            ["switch-file-lock", "switch-submission", "switch-ready"].map(switch_recovery_source);
+        let state = support::build_native_test_app_state(sources.to_vec()).await;
+        for source in &sources {
+            let row = find_instance(&state, &source.id).await.unwrap();
+            persist_switch_recovery_attempt(&state, &row, true, true, false).await;
+        }
+
+        let pending = state.instances.read().await.clone();
+        let [file_pending, submission_pending, ready_pending] = pending.as_slice() else {
+            panic!("expected exactly three switch candidates");
+        };
+        assert_eq!(
+            [&file_pending.id, &submission_pending.id, &ready_pending.id],
+            sources.each_ref().map(|row| &row.id),
+            "both contended rows must precede the available row in the sweep"
+        );
+        for row in &pending {
+            assert!(row.unissued_acp_switch().unwrap().producer.is_some());
+        }
+
+        let id = file_pending.id.clone();
+        let file_lock = tokio::task::spawn_blocking(move || {
+            crate::session::Storage::open_unwatched("default")
+                .unwrap()
+                .acquire_instance_lifecycle_lock(&id)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let submission_lock = state
+            .session_service
+            .prompt_submission(&submission_pending.id)
+            .await;
+
+        let deadline = Duration::from_secs(10);
+        let mut first_pass = std::pin::pin!(recover_unissued_switches(&state));
+        if tokio::time::timeout(deadline, first_pass.as_mut())
+            .await
+            .is_err()
+        {
+            // Let even a regressed blocking sweep finish before the isolated store is removed.
+            drop((file_lock, submission_lock));
+            tokio::time::timeout(deadline, first_pass)
+                .await
+                .expect("sweep does not finish even after releasing both locks");
+            panic!("switch recovery stalled behind a contended row");
+        }
+
+        let assert_rows = |rows: &[Instance], expected: [&Instance; 3]| {
+            for expected in expected {
+                let actual = rows.iter().find(|row| row.id == expected.id).unwrap();
+                assert_switch_selection_matches(actual, expected);
+            }
+        };
+        let expected = [file_pending, submission_pending, &sources[2]];
+        assert_rows(
+            &support::load_instances_from_disk_for_test("default"),
+            expected,
+        );
+        assert_rows(&state.instances.read().await[..], expected);
+
+        drop((file_lock, submission_lock));
+        tokio::time::timeout(deadline, recover_unissued_switches(&state))
+            .await
+            .expect("the next sweep finishes after releasing both locks");
+        let expected = sources.each_ref();
+        assert_rows(
+            &support::load_instances_from_disk_for_test("default"),
+            expected,
+        );
+        assert_rows(&state.instances.read().await[..], expected);
     }
 
     #[tokio::test]
