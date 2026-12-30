@@ -457,10 +457,17 @@ export async function createGroup(profile: string, path: string, sessions: strin
 }
 
 /** Renames the Group `from` in `profile` to `to`; its Sessions and child Groups move with it. */
-export async function renameGroup(profile: string, from: string, to: string): Promise<GroupWriteResult> {
+/** Moves the Group `from` to `to` in `profile`; the Daemon refuses it unless `expected` is every Session under `from`. */
+export async function renameGroup(
+  profile: string,
+  from: string,
+  to: string,
+  expected: string[],
+): Promise<GroupWriteResult> {
   try {
+    const body = { source: { profile, path: from }, target: { profile, path: to }, expected_session_ids: expected };
     const res = await fetch("/api/groups", {
-      ...jsonInit("PATCH", { source: { profile, path: from }, target: { profile, path: to } }),
+      ...jsonInit("PATCH", body),
       signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
     });
     return res.ok ? { ok: true } : { ok: false, status: res.status, code: res.headers.get("aoe-error-code") };

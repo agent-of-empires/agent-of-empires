@@ -31,7 +31,11 @@ async function serve(page: Page) {
 }
 
 const RENAMED = [
-  { source: { profile: "default", path: "team/web" }, target: { profile: "default", path: "team/app" } },
+  {
+    source: { profile: "default", path: "team/web" },
+    target: { profile: "default", path: "team/app" },
+    expected_session_ids: ["plan"],
+  },
 ];
 
 async function renameTo(page: Page, name: string) {

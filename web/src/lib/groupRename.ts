@@ -10,8 +10,11 @@ import {
 import { normalizeGroupPath } from "./sidebarGroups";
 import type { SessionResponse } from "./types";
 
-// The Daemon's 409s for a rename carry no error code, so the client can't tell a taken name from a busy Session.
+// Other 409s for a rename carry no error code, so the client can't tell a taken name from a busy Session.
 const REFUSED = "The Daemon refused the rename without saying why.";
+// The Daemon's 409 when the Sessions under the Group aren't the ones the write named.
+const MEMBERSHIP_CHANGED = "group_membership_changed";
+const CHANGED = "A session joined or left this group while it was being renamed, so nothing was renamed. Try again.";
 
 /** Why the Daemon refused a rename, worded by its status and code. */
 export function renameRefusal(result: Exclude<GroupWriteResult, { ok: true }>): string {
@@ -26,7 +29,7 @@ export function renameRefusal(result: Exclude<GroupWriteResult, { ok: true }>): 
     case 404:
       return "This group is gone. Refresh and try again.";
     case 409:
-      return REFUSED;
+      return result.code === MEMBERSHIP_CHANGED ? CHANGED : REFUSED;
     default:
       return "Couldn't rename the group.";
   }
@@ -77,36 +80,13 @@ export interface RenameLeft {
 
 /** A rename's outcome: `refusal` keeps the field open when nothing moved; `notice` reports a rename that moved, or may
  *  have moved, only some profiles, which the sidebar shows after the field is gone, with `left` what a retry should
- *  cover and `renamed` what this run moved; `moved` says Sessions may now be at the new path; `stale` says the Sessions
- *  an earlier rename moved aren't where it left them, so it can't be continued. */
+ *  cover and `renamed` what this run moved; `moved` says Sessions may now be at the new path. */
 export interface RenameOutcome {
   refusal: string | null;
   notice: string | null;
   left: RenameLeft[];
   renamed: RenameLeft[];
   moved: boolean;
-  stale: boolean;
-}
-
-/** A rename that ended part-way: the Sessions it moved and those it left, each with the path it had before. */
-export interface RenameRecord {
-  from: string;
-  to: string;
-  renamed: readonly RenameLeft[];
-  left: readonly RenameLeft[];
-}
-
-/** `r` as if its Group were renamed `from` to `to`, each stored spelling kept. */
-function flip(r: RenameLeft, from: string, to: string): RenameLeft {
-  const move = (raw: string) => `${raw.match(/^\/*/)![0]}${movedPath(normalizeGroupPath(raw), from, to)}`;
-  return { profile: r.profile, ids: new Map([...r.ids].map(([id, was]) => [id, move(was)])), form: move(r.form) };
-}
-
-/** What renaming `from` to `to` writes, and what it takes as already moved, when it finishes `record` or undoes it. */
-export function continuation(record: RenameRecord, from: string, to: string) {
-  if (record.from === from && record.to === to) return { records: record.left, prior: record.renamed };
-  if (record.from !== to || record.to !== from) return null;
-  return { records: record.renamed.map((r) => flip(r, to, from)), prior: record.left.map((l) => flip(l, to, from)) };
 }
 
 /** Each profile's stored Groups in one listing: the Custom order holds every one, the hidden list repeats some. */
@@ -149,8 +129,7 @@ const outcome = (
   left: RenameLeft[] = [],
   moved = false,
   renamed: RenameLeft[] = [],
-  stale = false,
-): RenameOutcome => ({ refusal, notice, left, renamed, moved, stale });
+): RenameOutcome => ({ refusal, notice, left, renamed, moved });
 
 /** Each profile's Sessions in the Group `from` or under it, in one listing, or why the Group can't be renamed. */
 function inventory(all: SessionsEnvelope, from: string, to: string): RenameLeft[] | string {
@@ -200,34 +179,32 @@ function onlyMoved(all: SessionsEnvelope, r: RenameLeft, from: string, to: strin
 
 /**
  * Renames `from` to `to` in each profile with a Session in it or under it, in turn, or, retrying, the Sessions a
- * notice's `retry` recorded. With `prior`, what an earlier rename of the same names moved, it continues that rename
- * only while those Sessions are where it left them, and otherwise runs as a first rename. The Sessions and stored
- * Groups come from one read of every state, so the trash being loaded or not changes nothing. A name any profile
- * already has is refused before anything is sent, so the Group isn't left split or merged with another. Each write is
- * read back by its Sessions' ids.
+ * notice's `retry` recorded, `confirmed` being what it already moved. The Sessions and stored Groups come from one read
+ * of every state, so the trash being loaded or not changes nothing. A name any profile already has is refused before
+ * anything is sent, so the Group isn't left split or merged with another. Each write names the Sessions it moves, so
+ * the Daemon refuses it if that set changed, and is read back by their ids.
  */
 export async function renameGroupInProfiles(
   from: string,
   to: string,
-  continued?: readonly RenameLeft[],
-  prior?: readonly RenameLeft[],
+  retry?: readonly RenameLeft[],
+  confirmed?: readonly RenameLeft[],
 ): Promise<RenameOutcome> {
   const all = await fetchAllSessions(AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS));
   if (!all) return outcome("Couldn't reach the Daemon.");
-  const stale = prior?.some((p) => !onlyMoved(all, p, from, to)) ?? false;
-  const retry = stale ? undefined : continued;
   const records = retry ?? inventory(all, from, to);
   if (typeof records === "string") return outcome(records);
   const state = new Map(records.map((r) => [r.profile, retry ? whereNow(all, r, from, to) : "intact"]));
   const stored = storedGroups(all);
   const taken = groupPathTaken(all.sessions, stored);
-  // The sidebar shows one header for a path in every profile, so a first run refuses a name any profile has. A retry,
-  // after the rename gave the name to some profiles, checks the profiles it writes.
-  const checked = retry
-    ? records.filter((r) => state.get(r.profile) === "intact").map((r) => r.profile)
-    : [...new Set([...all.sessions.map((s) => s.profile), ...stored.keys()])].sort();
+  // The sidebar shows one header for a path in every profile, so a name any profile has is refused, except where a
+  // retry finds only this rename's own Sessions under it.
+  const ours = retry ? [...(confirmed ?? []), ...retry].filter((r) => onlyMoved(all, r, from, to)) : [];
+  const exempt = new Set(ours.map((r) => r.profile));
+  const profiles = [...new Set([...all.sessions.map((s) => s.profile), ...stored.keys()])].sort();
+  const checked = profiles.filter((profile) => !exempt.has(profile));
   const holder = checked.find((profile) => taken(profile, to));
-  if (holder) return outcome(nameTaken(holder, to), null, [], false, [], stale);
+  if (holder) return outcome(nameTaken(holder, to));
   const done: string[] = [];
   const changed = records.filter((r) => state.get(r.profile) === "changed");
   const named: RenameLeft[] = [];
@@ -243,10 +220,10 @@ export async function renameGroupInProfiles(
     const has = skipped(named, `${named.length > 1 ? "have" : "has"} a group named ${to} now`);
     const said = [renamed, moved, has, failure].filter(Boolean).join(" ");
     const kept = records.filter((r) => done.includes(r.profile));
-    return outcome(null, said, [...changed, ...named, ...left], done.length > 0 || unsure, kept, stale);
+    return outcome(null, said, [...changed, ...named, ...left], done.length > 0 || unsure, kept);
   };
-  // The Daemon moves whatever is stored at the path when the write runs, so every write is read back, and that read
-  // checks the next profile before its write.
+  // A write that answered may not show in the next list yet, so every write is read back, and that read checks the
+  // next profile before its write.
   let latest = all;
   const settle = async (r: RenameLeft) => {
     const back = await readBack(r.profile, r.ids, from, to);
@@ -270,7 +247,12 @@ export async function renameGroupInProfiles(
       continue;
     }
     // The new path keeps the stored spelling of the parent: the Daemon tells /team from team.
-    const result = await renameGroup(profile, r.form, `${r.form.slice(0, r.form.length - from.length)}${to}`);
+    const target = `${r.form.slice(0, r.form.length - from.length)}${to}`;
+    const result = await renameGroup(profile, r.form, target, [...r.ids.keys()]);
+    if (!result.ok && result.code === MEMBERSHIP_CHANGED && done.length + changed.length + named.length > 0) {
+      changed.push(r);
+      continue;
+    }
     // With no answer or a server error the Daemon may have committed, so the Sessions say whether this profile moved.
     const lost = !result.ok && (result.status === 0 || result.status >= 500);
     const back = result.ok || lost ? await settle(r) : "stayed";
@@ -280,7 +262,7 @@ export async function renameGroupInProfiles(
     }
     const rest = writes.slice(i + 1);
     if (!result.ok && done.length === 0 && changed.length === 0 && named.length === 0 && back === "stayed")
-      return outcome(renameRefusal(result), null, [], false, [], stale);
+      return outcome(renameRefusal(result));
     const there = inProfiles([profile]);
     const failed =
       back === "unknown" || result.ok
@@ -292,5 +274,5 @@ export async function renameGroupInProfiles(
     const skipped = rest.length ? `, so ${inProfiles(names)} ${rest.length > 1 ? "weren't" : "wasn't"} tried` : "";
     return told(`${failed}${skipped}.`, [r, ...rest], back === "unknown");
   }
-  return changed.length || named.length ? told("", [], false) : outcome(null, null, [], true, [], stale);
+  return changed.length || named.length ? told("", [], false) : outcome(null, null, [], true);
 }
