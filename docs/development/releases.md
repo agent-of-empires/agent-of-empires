@@ -18,6 +18,16 @@ release-plz force-pushes the release PR on every update, so edits made on its br
 
 When a refresh finds that it differs, `release-plz.yml` commits `RELEASED_API_VERSION` in `aoe-plugin-api/src/lib.rs` to the release PR, set to `main`'s `API_VERSION` at that moment. This is what lets the next PR raise the [plugin API version](../../CONTRIBUTING.md#plugin-api-version). If a release ships another number, because the step failed or a raise landed after the last refresh, set it to the number in that release's tag in a normal PR.
 
+## Agent contract checks
+
+`agent-contracts.yml` installs the three pinned ACP connectors into temporary app directories and checks their `initialize` responses through the Rust client, without model credentials or prompts. It also checks the sandbox's pinned OpenCode version against the native-store version gate and the four bundled Node download hashes against nodejs.org. Normal PR runs ignore these network tests. Nightlies run them even when no nightly will be published, and publication waits for them. Automatic stable releases also wait for them; manual release rebuilds skip them so old tags can still ship.
+
+The nightly run additionally tries the latest claude-agent-acp and OpenCode. A failure there warns without blocking publication. To run just these checks on a branch without publishing, dispatch `agent-contracts.yml` with that ref once the workflow exists on `main`; `latest=true` includes the warning-only checks. No model keys are needed. To run the pinned checks locally, install Node 22+, npm, Claude Code and Codex CLI, install the Dockerfile's `opencode-ai` pin, set `AOE_TEST_OPENCODE_BIN` to that OpenCode executable, then run:
+
+```sh
+cargo nextest run --lib --run-ignored only --no-tests=fail -E 'test(agent_contract_) & !test(agent_contract_latest_)'
+```
+
 ## Featured plugin pins
 
 `.github/workflows/featured-pins.yml` keeps `plugins/featured.toml` current on `main` with one PR per plugin, on branch `featured-pin/<plugin id>`. It runs on every push to `main`, every three hours, and on `workflow_dispatch`. `agent-of-empires-bot` opens the PRs with `BOT_PR_TOKEN`, as it does for the toolchain and Nix npm hash PRs; while that secret is unset, `RELEASE_TOKEN` is used instead. A plugin release moves no branch here, so the schedule is the trigger that notices one.
@@ -44,7 +54,7 @@ Dispatch the release workflow with the existing tag, subject to the same release
 gh workflow run release.yml -f tag=v1.18.0
 ```
 
-Dispatch skips `Deny advisories`: an old tag's `deny.toml` predates today's ignores and would fail it. For the same reason, dispatching the tag is how to release a new tag held by an advisory published after tagging; fix or ignore the advisory on `main` afterwards.
+Dispatch skips `Deny advisories` and the agent contract checks: an old tag's `deny.toml` predates today's ignores and may predate the contract tests. For the same reason, dispatching the tag is how to release a new tag held by an advisory published after tagging; fix or ignore the advisory on `main` afterwards.
 
 The sandbox images have their own gate in `docker.yml`, so a release can ship while they are held; the `promote` job then warns. For a tag held by an advisory, dispatch `docker.yml` as well. That skips both of its checks, and the images contain none of AoE's Rust code:
 

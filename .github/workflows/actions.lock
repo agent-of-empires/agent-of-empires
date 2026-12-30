@@ -3,6 +3,12 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
+    '.github/workflows/agent-contracts.yml':
+        - 'actions/cache@v6.1.0'
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-node@v7.2.0'
+        - 'dtolnay/rust-toolchain@master'
+        - 'taiki-e/install-action@v2.91.1'
     '.github/workflows/build-binaries.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'

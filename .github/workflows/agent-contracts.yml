@@ -1,0 +1,83 @@
+name: Agent contracts
+
+on:
+  workflow_dispatch:
+    inputs:
+      latest:
+        description: Also report drift in latest upstream connectors
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ''
+      latest:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    name: Pinned connectors and runtimes
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: $/.github/actions/rust-toolchain
+      - uses: taiki-e/install-action@v2.91.1
+        with:
+          tool: cargo-nextest
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
+      - uses: actions/setup-node@v7.2.0
+        timeout-minutes: 8
+        with:
+          node-version: '22'
+      # The lib test binary can exceed the hosted runner's RAM during linking.
+      - name: Add swap
+        run: |
+          sudo fallocate -l 8G /mnt/aoe-swapfile
+          sudo chmod 600 /mnt/aoe-swapfile
+          sudo mkswap /mnt/aoe-swapfile
+          sudo swapon /mnt/aoe-swapfile
+      - name: Install real agent CLIs
+        run: |
+          set -euo pipefail
+          version="$(sed -nE 's/^RUN npm install -g opencode-ai@([0-9.]+)$/\1/p' docker/Dockerfile)"
+          test -n "$version"
+          prefix="$RUNNER_TEMP/contract-clis"
+          npm install --prefix "$prefix" --no-audit --no-fund \
+            @anthropic-ai/claude-code @openai/codex "opencode-ai@$version"
+          echo "$prefix/node_modules/.bin" >> "$GITHUB_PATH"
+          echo "AOE_TEST_OPENCODE_BIN=$prefix/node_modules/.bin/opencode" >> "$GITHUB_ENV"
+      - name: Check pinned contracts
+        run: |
+          set -euo pipefail
+          for test in agent_contract_pinned_connectors_initialize \
+                      agent_contract_pinned_node_hashes_match_upstream \
+                      agent_contract_sandbox_opencode_version_is_attested; do
+            cargo nextest run --locked --lib --run-ignored only --no-tests=fail --no-capture -E "test($test)"
+          done
+      # Latest versions diagnose upstream drift; shipped pins above are the gate.
+      - name: Check latest upstream connectors
+        id: latest
+        if: inputs.latest
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/latest-connectors"
+          npm install --prefix "$prefix" --no-audit --no-fund \
+            @agentclientprotocol/claude-agent-acp@latest opencode-ai@latest
+          export AOE_TEST_LATEST_ACP_DIR="$prefix/node_modules/.bin"
+          cargo nextest run --locked --lib --run-ignored only --no-tests=fail --no-capture \
+            -E 'test(agent_contract_latest_connectors_initialize)'
+      - name: Report upstream drift
+        if: steps.latest.outcome == 'failure'
+        run: echo '::warning::Latest upstream connector check failed. The pinned contracts are unaffected; inspect the latest connector step.'

@@ -90,6 +90,13 @@ jobs:
           WAIT_TIMEOUT_SECONDS: 5400
         run: bash .github/scripts/require-green-workflows.sh "$SHA"
 
+  agent-contracts:
+    if: github.repository == 'agent-of-empires/agent-of-empires'
+    uses: ./.github/workflows/agent-contracts.yml
+    with:
+      ref: ${{ github.sha }}
+      latest: true
+
   # CI tests debug builds; the shipped binary is a release-profile build, where
   # debug_assertions is off and code under `cfg(debug_assertions)` differs.
   release-profile-tests:
@@ -126,7 +133,7 @@ jobs:
 
   publish:
     name: Publish
-    needs: [prepare, build, release-profile-tests]
+    needs: [prepare, build, release-profile-tests, agent-contracts]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -197,7 +204,7 @@ jobs:
               done
 
   docker:
-    needs: [prepare, build, release-profile-tests]
+    needs: [prepare, build, release-profile-tests, agent-contracts]
     permissions:
       # docker.yml's tag-only gate asks for it, and a call may not ask for more than this.
       actions: read

@@ -90,6 +90,17 @@ jobs:
       # RELEASE_REF; `env` is not available to a reusable workflow call.
       ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
 
+  agent-contracts:
+    name: Agent contracts
+    # Old tags may predate these tests; dispatch is the rebuild escape hatch.
+    if: github.event_name != 'workflow_dispatch'
+    needs: validate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/agent-contracts.yml
+    with:
+      ref: ${{ github.ref }}
+
   build:
     needs: validate
     permissions:
@@ -102,8 +113,11 @@ jobs:
 
   release:
     name: Create Release
-    needs: [build, deny-advisories]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.deny-advisories.result != 'failure' }}
+    needs: [build, deny-advisories, agent-contracts]
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success' && needs.deny-advisories.result != 'failure' &&
+          (needs.agent-contracts.result == 'success' ||
+           (github.event_name == 'workflow_dispatch' && needs.agent-contracts.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

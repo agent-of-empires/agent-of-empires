@@ -6059,4 +6059,53 @@ command = "resume"
         );
         assert!(!error.is::<super::super::ManagedResumeRefused>());
     }
+
+    #[test]
+    #[ignore = "requires npm and network; run cargo test agent_contract_sandbox_opencode_version_is_attested -- --ignored"]
+    fn agent_contract_sandbox_opencode_version_is_attested() {
+        let binary = PathBuf::from(
+            std::env::var_os("AOE_TEST_OPENCODE_BIN")
+                .expect("AOE_TEST_OPENCODE_BIN must name the sandbox's installed OpenCode binary"),
+        );
+        assert!(
+            binary.is_absolute(),
+            "AOE_TEST_OPENCODE_BIN must be absolute"
+        );
+        let root = tempfile::tempdir().unwrap();
+        let mut command = std::process::Command::new(binary);
+        command
+            .arg("--version")
+            .current_dir(root.path())
+            .stdin(std::process::Stdio::null())
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var_os("PATH").expect("PATH is required for OpenCode"),
+            );
+        for key in [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+        ] {
+            command.env(key, root.path());
+        }
+        let output = crate::process::run_with_timeout_process_group(
+            &mut command,
+            std::time::Duration::from_secs(15),
+        )
+        .expect("run installed OpenCode --version")
+        .expect("OpenCode --version timed out");
+        assert!(
+            output.status.success(),
+            "OpenCode --version failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let version = std::str::from_utf8(&output.stdout).expect("OpenCode version must be UTF-8");
+        assert!(
+            OpenCodeSessionSchema::from_version_output(version).is_some(),
+            "sandbox OpenCode version is not attested: {version:?}"
+        );
+    }
 }
