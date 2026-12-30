@@ -1715,6 +1715,24 @@ mod tests {
             ("claude", "--append-system-prompt --resume", None),
             ("claude", "--name --continue", None),
             ("claude", "--setting-sources --continue", None),
+            ("claude", "--settings --continue", None),
+            ("claude", "--agent --resume", None),
+            ("claude", "-n --continue", None),
+            ("claude", "--tools --continue", None),
+            ("claude", "--allowedTools --resume", None),
+            ("claude", "--append-system-prompt-file --resume", None),
+            (
+                "claude",
+                "--agent --settings --continue",
+                Some("--continue"),
+            ),
+            ("claude", "--agent reviewer --continue", Some("--continue")),
+            (
+                "claude",
+                "--settings=--continue --resume external",
+                Some("--resume"),
+            ),
+            ("claude", "--debug --continue", Some("--continue")),
             (
                 "claude",
                 "--system-prompt '--agent' --continue",
@@ -1736,6 +1754,13 @@ mod tests {
         }
         for (tool, args) in [
             ("claude", "--name title"),
+            ("claude", "--settings example.json"),
+            ("claude", "--settings=example.json"),
+            ("claude", "--agent reviewer"),
+            ("claude", "-n title"),
+            ("claude", "--tools Read"),
+            ("claude", "--append-system-prompt-file prompt.txt"),
+            ("claude", "--mcp-config --bare"),
             ("omp", "--provider example"),
             ("omp", "--hook example"),
         ] {
