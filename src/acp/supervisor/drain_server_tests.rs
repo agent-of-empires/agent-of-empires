@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 #[cfg(unix)]
 #[tokio::test]
 async fn dead_runner_replacement_commits_its_own_retained_load_receipt() {
-    use crate::acp::establishment::{AcpEstablishment, EstablishmentTarget};
+    use crate::acp::establishment::{AcpEstablishment, EstablishmentDispatch, EstablishmentTarget};
     use crate::process::{process_birth_fingerprint, process_birth_identity, CapturedProcess};
     use serde_json::json;
 
@@ -112,9 +112,16 @@ async fn dead_runner_replacement_commits_its_own_retained_load_receipt() {
             assert!(!supervisor.process_control.is_alive(old_owner));
             let lease = supervisor.current_lease(&id).unwrap();
             assert_ne!(lease, original.lease);
-            let Some(AcpEstablishment::Pending { attempt, .. }) = row().acp_establishment else {
-                panic!("the actual Load must own a durable Pending attempt")
+            let replacement_owner = lease.spawned_runner().unwrap();
+            assert_ne!(replacement_owner, old_owner);
+            let Some(AcpEstablishment::Pending {
+                attempt,
+                dispatch: Some(EstablishmentDispatch::MayHaveIssuedBy(dispatched_by)),
+            }) = row().acp_establishment
+            else {
+                panic!("the actual Load must own a durable Pending dispatch")
             };
+            assert_eq!(dispatched_by, replacement_owner);
             assert_ne!(attempt.id, old_attempt);
             assert_eq!(attempt.producer, Some(lease.producer_id()));
             assert_eq!(
@@ -124,16 +131,6 @@ async fn dead_runner_replacement_commits_its_own_retained_load_receipt() {
                     import: false
                 }
             );
-            let replacement_owner = lease.spawned_runner().unwrap();
-            assert_ne!(replacement_owner, old_owner);
-            let registry = worker_registry::registry_lock_until(
-                &id,
-                tokio::time::Instant::now() + Duration::from_secs(5),
-            )
-            .await
-            .unwrap();
-            assert!(replacement_owner.owns_record(&registry.record().unwrap().unwrap()));
-            drop(registry);
 
             replacement_peer
                 .send(json!({"jsonrpc":"2.0","method":"session/update","params":{
@@ -167,6 +164,16 @@ async fn dead_runner_replacement_commits_its_own_retained_load_receipt() {
             let replacement = scope.observe_external_resume(id.clone(), frames).await;
             assert_eq!(replacement.lease, lease);
             replacement.ready().await;
+            // Native Load can issue before install. Locking the registry earlier
+            // can defer installation to the reconciler, which this test does not run.
+            let registry = worker_registry::registry_lock_until(
+                &id,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert!(replacement_owner.owns_record(&registry.record().unwrap().unwrap()));
+            drop(registry);
             let receipt = scope
                 .observe_crash_replacement(&original, &predecessor, &replacement)
                 .await;

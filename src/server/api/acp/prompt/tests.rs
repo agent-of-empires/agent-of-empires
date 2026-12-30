@@ -515,12 +515,15 @@ async fn initial_host_intent_obeys_applied_and_stop_before_native_issue() {
 #[tokio::test]
 #[serial_test::serial]
 async fn queued_follow_up_waits_for_the_carried_prompt_after_two_fresh_restarts() {
+    use crate::acp::dispatch::PromptReceipt;
     use crate::acp::establishment::{
-        EstablishmentExpected, EstablishmentRecoveryAction, EstablishmentRecoveryRequest,
+        AcpEstablishment, EstablishmentDispatch, EstablishmentExpected,
+        EstablishmentRecoveryAction, EstablishmentRecoveryRequest, EstablishmentTarget,
     };
     use crate::server::api::acp::worker::{restart_acp, SpawnAcpRequest};
     use crate::server::api::queue::{queue_enqueue, EnqueueRequest};
     use crate::server::managed::with_managed;
+    use crate::server::session_service::PromptAdmission;
     use serde_json::json;
 
     const CARRIED: &str = "Typed during the stalled start.";
@@ -534,7 +537,10 @@ async fn queued_follow_up_waits_for_the_carried_prompt_after_two_fresh_restarts(
             let state = live.state.clone();
             let id = live.client.id.clone();
             let service = &state.session_service;
-            let storage = crate::session::Storage::open_reference("test").unwrap();
+            let initial_admission = live.client.lease.admission().expect("initial admission");
+            let storage =
+                crate::session::Storage::open_reference(initial_admission.store.storage().profile())
+                    .unwrap();
             let load_row = || {
                 storage
                     .load_instances_complete()
@@ -543,14 +549,50 @@ async fn queued_follow_up_waits_for_the_carried_prompt_after_two_fresh_restarts(
                     .find(|row| row.id == id)
                     .unwrap()
             };
+            let assert_queued = || {
+                let row = load_row();
+                assert!(matches!(row.queued_prompts.as_slice(), [queued]
+                    if queued.id == QUEUE_ID && queued.text == QUEUED));
+                assert!(row.prompt_receipts.is_none());
+            };
             let (gate, release, entered) = scope.gate();
             let mut gate = Some(gate);
+            let mut previous_revision = None;
             for generation in 1..=2 {
+                // The peer has received New without replying, so the runner has already
+                // recorded dispatch on disk. The managed host has no active file watcher.
+                crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
                 let row = load_row();
-                let revision = EstablishmentExpected::capture(&row, &storage)
-                    .unwrap()
-                    .revision()
-                    .unwrap();
+                let Some(AcpEstablishment::Pending {
+                    attempt,
+                    dispatch: Some(EstablishmentDispatch::MayHaveIssued),
+                }) = &row.acp_establishment
+                else {
+                    panic!("Fresh {generation} must replace an issued, unsettled Native New");
+                };
+                assert_eq!(attempt.target, EstablishmentTarget::New);
+                assert_eq!(attempt.producer, Some(live.client.lease.producer_id()));
+                let expected = EstablishmentExpected::capture(&row, &storage).unwrap();
+                let cached = crate::server::api::find_instance(&state, &id).await.unwrap();
+                assert!(expected.matches(&cached, &storage).unwrap());
+
+                // Use the canonical observation that supplies the dashboard worker snapshot.
+                let reduced = service.fold_control_state(&id).await.unwrap();
+                let observation = service
+                    .native_control_observation(
+                        &id,
+                        reduced.native_availability,
+                        reduced.native_control_seq,
+                    )
+                    .await;
+                let (projected, revision) =
+                    service.settle_native_control_observation(&id, observation).await;
+                assert!(!projected.ready);
+                let revision = revision.expect("stalled Native New offers explicit Fresh");
+                assert_eq!(revision, expected.revision().unwrap());
+                assert_ne!(Some(revision), previous_revision);
+                previous_revision = Some(revision);
+
                 if generation == 2 {
                     scope.configure_sdk(crate::acp::acp_client::SdkTestOptions {
                         prompt_admission: gate.take(),
@@ -594,14 +636,18 @@ async fn queued_follow_up_waits_for_the_carried_prompt_after_two_fresh_restarts(
                 assert_eq!(
                     response.status(),
                     StatusCode::OK,
-                    "{}",
+                    "Fresh {generation}: {}",
                     body_text(response).await
                 );
-                assert_eq!(live.native.requests(), ["initialize", "session/new"]);
+                assert_eq!(
+                    live.native.requests(),
+                    ["initialize", "session/new"],
+                    "superseded runner must not issue a Native prompt before Fresh {generation}"
+                );
                 let client = scope.observe_external_resume(id.clone(), events).await;
                 assert_ne!(
-                    client.lease.spawned_runner(),
-                    live.client.lease.spawned_runner()
+                    client.lease.spawned_runner().expect("replacement owner"),
+                    live.client.lease.spawned_runner().expect("superseded owner")
                 );
                 let new_request = tokio::time::timeout(Duration::from_secs(10), requests.recv())
                     .await
@@ -637,15 +683,10 @@ async fn queued_follow_up_waits_for_the_carried_prompt_after_two_fresh_restarts(
                         "{}",
                         body_text(response).await
                     );
+                    assert_queued();
                 }
             }
 
-            let assert_queued = || {
-                let row = load_row();
-                assert!(matches!(row.queued_prompts.as_slice(), [queued]
-                    if queued.id == QUEUE_ID && queued.text == QUEUED));
-                assert!(row.prompt_receipts.is_none());
-            };
             assert_queued();
             live.release_new().await;
             tokio::time::timeout(Duration::from_secs(10), entered)
@@ -670,7 +711,7 @@ async fn queued_follow_up_waits_for_the_carried_prompt_after_two_fresh_restarts(
                 .any(|entry| matches!(entry.event.as_ref(), Event::UserPromptSent { text, .. }
                     if text == QUEUED)));
 
-            release.release();
+            assert!(release.release(), "the carried prompt is still paused");
             let carried = live.next_request("session/prompt").await;
             assert_eq!(carried["params"]["sessionId"], live.sid);
             assert_eq!(carried["params"]["prompt"][0]["text"], CARRIED);
@@ -695,7 +736,11 @@ async fn queued_follow_up_waits_for_the_carried_prompt_after_two_fresh_restarts(
                 .prompt_receipts
                 .iter()
                 .flat_map(|receipts| receipts.values().copied())
-                .eq([crate::acp::dispatch::PromptReceipt::Delivered]));
+                .eq([PromptReceipt::Delivered]));
+            assert!(matches!(
+                service.prompt_admission(&id, QUEUE_ID).await,
+                Some(PromptAdmission::Recorded(PromptReceipt::Delivered))
+            ));
             assert_eq!(
                 live.native.requests(),
                 ["initialize", "session/new", "session/prompt", "session/prompt"]

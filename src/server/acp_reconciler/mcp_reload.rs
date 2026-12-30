@@ -1351,6 +1351,22 @@ mod tests {
                         admissions: lease.admissions(),
                         latest_seq: Some(supervisor.settled_seq(id).unwrap()),
                     };
+                    let stop = |observed, compared| async move {
+                        tokio::time::timeout(Duration::from_secs(10), async {
+                            loop {
+                                let result =
+                                    supervisor.shutdown_for_reload(id, observed, compared).await;
+                                match result {
+                                    Err(error) if error.is_registry_busy() => {
+                                        tokio::task::yield_now().await;
+                                    }
+                                    result => break result,
+                                }
+                            }
+                        })
+                        .await
+                        .expect("reload can acquire the exact session fences")
+                    };
                     let observed = observe();
                     let mut compared = supervisor.mcp_revision();
                     let write = match since {
@@ -1390,7 +1406,7 @@ mod tests {
                         }
                     };
 
-                    let stopped = supervisor.shutdown_for_reload(id, observed, compared).await;
+                    let stopped = stop(observed, compared).await;
 
                     assert!(
                         matches!(stopped, Err(SupervisorError::Superseded(_))),
@@ -1413,22 +1429,9 @@ mod tests {
 
                     // A fresh observation can stop this worker once the race is gone.
                     supervisor.flush_session_events(id).await.unwrap();
-                    tokio::time::timeout(Duration::from_secs(10), async {
-                        loop {
-                            match supervisor
-                                .shutdown_for_reload(id, observe(), supervisor.mcp_revision())
-                                .await
-                            {
-                                Err(error) if error.is_registry_busy() => {
-                                    tokio::task::yield_now().await;
-                                }
-                                Ok(()) => break,
-                                Err(error) => panic!("{since:?}: fresh stop failed: {error}"),
-                            }
-                        }
-                    })
-                    .await
-                    .expect("fresh stop can acquire the exact session fences");
+                    stop(observe(), supervisor.mcp_revision())
+                        .await
+                        .unwrap_or_else(|error| panic!("{since:?}: fresh stop failed: {error}"));
                     assert!(supervisor.running_lease(id).is_none(), "{since:?}");
                     assert!(McpStamp::reload_held(id), "{since:?}");
                 }
