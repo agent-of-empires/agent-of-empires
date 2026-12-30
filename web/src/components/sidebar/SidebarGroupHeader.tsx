@@ -150,11 +150,6 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               );
               return;
             }
-            if (e.key === "Escape" && menu) {
-              e.preventDefault();
-              closeMenu();
-              return;
-            }
             onSidebarArrowKey(e);
           }}
           {...{ [NAV_ITEM]: "" }}
@@ -295,10 +290,8 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           menu={menu}
           menuRef={menuRef}
           testId="sidebar-group-context-menu"
-          onClose={() => {
-            closeMenu();
-            buttonRef.current?.focus();
-          }}
+          onClose={closeMenu}
+          returnFocusTo={buttonRef}
         >
           <GroupMenuItems
             {...props}
