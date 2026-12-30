@@ -98,8 +98,12 @@ function MacScanner({ onCode }: { onCode: (data: string) => void }) {
   const [seen, setSeen] = useState<{ cameras: MacCameraInfo[]; current?: string | null } | null>(null);
   const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState(false);
-  // A new view starts its camera again.
   const [round, setRound] = useState(0);
+  /** A new view starts its camera again. */
+  const again = () => {
+    setRound(round + 1);
+    setFailed(false);
+  };
   if (!MacCamera) return null;
   const cameras = seen?.cameras ?? [];
   const shown = picked ?? seen?.current;
@@ -133,11 +137,14 @@ function MacScanner({ onCode }: { onCode: (data: string) => void }) {
           onFailed={() => setFailed(true)}
         />
         {(failed || seen?.cameras.length === 0) && (
-          <Text style={[styles.warning, styles.over]}>
-            {!failed
-              ? "No camera here."
-              : `This camera did not start.${cameras.length > 1 ? " Pick another one." : ""}`}
-          </Text>
+          <View style={styles.over}>
+            <Text accessibilityRole="alert" style={styles.warning}>
+              {!failed
+                ? "No camera here."
+                : `This camera did not start.${cameras.length > 1 ? " Try again, or pick another one." : ""}`}
+            </Text>
+            {failed && <Button label="Try again" onPress={again} />}
+          </View>
         )}
         {open && (
           <View style={styles.cameras}>
@@ -149,8 +156,7 @@ function MacScanner({ onCode }: { onCode: (data: string) => void }) {
                 style={styles.entry}
                 onPress={() => {
                   setPicked(id);
-                  if (failed) setRound(round + 1);
-                  setFailed(false);
+                  if (failed) again();
                   setOpen(false);
                 }}
               >
@@ -245,7 +251,7 @@ export const makeStyles = (colors: Colors) =>
       overflow: "hidden",
       backgroundColor: colors.field,
     },
-    over: { margin: 16 },
+    over: { margin: 16, gap: 12 },
     choice: {
       alignSelf: "flex-start",
       flexDirection: "row",
