@@ -42,12 +42,35 @@ export const DEFAULT_LOOK: Look = {
   },
 };
 
-/** All of a look or none of it: half of one could put light text on a light surface. */
+/** Lower than what aoe aims for (4.5), as its older versions stayed below that. */
+export const READABLE = 3;
+
+/** How far two colors are apart, from 1 to 21 (WCAG 2). */
+export function contrast(a: string, b: string): number {
+  const light = (color: string) =>
+    [0.2126, 0.7152, 0.0722].reduce((sum, weight, i) => {
+      const part = parseInt(color.slice(1 + 2 * i, 3 + 2 * i), 16) / 255;
+      return sum + weight * (part <= 0.03928 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4);
+    }, 0.05);
+  const [x, y] = [light(a), light(b)];
+  return x > y ? x / y : y / x;
+}
+
+/**
+ * All of a look or none of it: half of one could put light text on a light surface. And only one that can be read, since
+ * the way to another theme leads through the app's own pages. A weaker second color becomes that of the text.
+ */
 export function readLook(value: unknown): Look | null {
   const { light, colors } = (value ?? {}) as { light?: unknown; colors?: Partial<Record<string, unknown>> };
   const read = Object.keys(PAGE_COLORS).map((name) => [name, colors?.[name]] as const);
   if (!read.every(([, color]) => typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color))) return null;
-  return { light: light === true, colors: Object.fromEntries(read) as Colors };
+  const look = Object.fromEntries(read) as Colors;
+  const reads = (color: string) =>
+    [look.surface, look.raised, look.sheet].every((under) => contrast(color, under) >= READABLE);
+  const { text, field, brand, onBrand } = look;
+  if (!reads(text) || contrast(text, field) < READABLE || contrast(onBrand, brand) < READABLE) return null;
+  for (const name of ["dim", "link", "warning", "danger"] as const) if (!reads(look[name])) look[name] = text;
+  return { light: light === true, colors: look };
 }
 
 export function readStoredLooks(json: string | null): Record<string, Look> {

@@ -716,10 +716,19 @@ pub async fn plugin_ui_state(
     } else {
         crate::session::Config::default()
     };
-    let pages: Vec<_> = registry
+    let mut pages: Vec<_> = registry
         .active()
         .flat_map(|p| p.pages(&config, &registry))
         .collect();
+    if let Some(host) = &state.plugin_host {
+        let workers = host.worker_names(&registry).await;
+        for page in pages.iter_mut().filter(|page| page.search) {
+            page.search_worker = workers.get(&page.plugin_id).cloned();
+        }
+    } else {
+        // No worker runs, so nobody answers a search.
+        pages.iter_mut().for_each(|page| page.search = false);
+    }
     // Only the terminal app lists these. A dashboard must not wait for tmux, and its plugin pages
     // must not learn about each other's.
     let mut terminal_pages = Vec::new();
@@ -1143,6 +1152,35 @@ pub async fn invoke_plugin_provider_call(
     };
     match plugin::provider_call::call_active(host.as_ref(), &id, &name, params).await {
         Ok(result) => Json(result).into_response(),
+        Err(error) => super::api_error_with_code_header(error.api_code(), error.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PageSearchQuery {
+    pub q: String,
+}
+
+/// `GET /api/plugins/{id}/pages/{page_id}/search`: what the page's plugin finds for the typed text.
+/// Closed in CityHall like the search in conversations; with `--read-only` no plugin runs, so
+/// nobody answers.
+pub async fn search_plugin_page(
+    State(state): State<std::sync::Arc<AppState>>,
+    Path((id, page_id)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<PageSearchQuery>,
+) -> Response {
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let Some(host) = state.plugin_host.as_ref() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_host",
+            "Plugin host is not running",
+        );
+    };
+    match plugin::page_search::search_active(host.as_ref(), &id, &page_id, &query.q).await {
+        Ok(found) => Json(found).into_response(),
         Err(error) => super::api_error_with_code_header(error.api_code(), error.to_string()),
     }
 }
@@ -1608,6 +1646,9 @@ pub async fn set_plugin_enabled(
     }
 }
 
+/// The user waits for the view meanwhile.
+const LINK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `POST /api/plugins/{id}/pages/{page_id}/terminal`: the tmux session of the page's terminal view,
 /// started if it isn't running, or again with `restart`. Only a local owner can use a tmux session,
 /// so only one may start it.
@@ -1618,7 +1659,7 @@ pub async fn open_plugin_page_terminal(
     Json(body): Json<PluginPageTerminalBody>,
 ) -> Response {
     use crate::daemon::ApiErrorCode;
-    use plugin::page_terminal::{open, OpenError};
+    use plugin::page_terminal::{find, open};
     if state.read_only {
         return super::read_only_response();
     }
@@ -1631,37 +1672,98 @@ pub async fn open_plugin_page_terminal(
             "Only the Daemon's owner on its own machine can open a plugin's terminal view",
         );
     }
+    let mut link = None;
+    if let Some(wanted) = &body.link {
+        let registry = plugin::registry();
+        let page_plugin = match find(&registry, &id, &page_id) {
+            Ok((plugin, _)) => plugin,
+            Err(error) => return page_terminal_error(&id, error),
+        };
+        if !page_plugin.manifest.page_deep_link(&page_id)
+            || !aoe_plugin_api::deep_link_value_ok(wanted)
+        {
+            return super::api_error_with_code_header(
+                ApiErrorCode::PluginLinkInvalid,
+                "This page can't open that link",
+            );
+        }
+        let params = json!({ "page_id": page_id, "link": wanted });
+        link = Some((page_plugin.manifest_hash.clone(), params));
+    }
     let size = body.size.map(|s| (s.cols.get(), s.rows.get()));
     let plugin = id.clone();
     let opened = tokio::task::spawn_blocking(move || {
         open(&id, &page_id, size, body.restart, body.only_if_running)
     });
-    match opened.await {
-        Ok(Ok((tmux_session, created, input_pane))) => Json(PluginPageTerminal {
-            tmux_session,
-            input_pane,
-            status: if created {
-                crate::daemon::TerminalTargetStatus::Created
-            } else {
-                crate::daemon::TerminalTargetStatus::Exists
-            },
-        })
-        .into_response(),
-        Ok(Err(e @ OpenError::Unknown)) => {
-            super::api_error_with_code_header(ApiErrorCode::PluginTerminalNotFound, e.to_string())
+    let opened = match opened.await {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(error)) => return page_terminal_error(&plugin, error),
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    };
+    // Only now, and only for a program that runs: the plugin keeps the link for its view, and the next
+    // open, which can be without a link, would show it. An update in between can have opened the view
+    // of another manifest than the one the link was checked against.
+    let link_refused = match link {
+        Some((checked, params)) if opened.input_pane.is_some() => {
+            opened.manifest_hash != checked
+                || !hand_over_link(&state, &plugin, &checked, params).await
         }
-        Ok(Err(e @ OpenError::Inactive)) => {
-            super::api_error_with_code_header(ApiErrorCode::PluginInactive, e.to_string())
+        _ => false,
+    };
+    Json(PluginPageTerminal {
+        tmux_session: opened.tmux_session,
+        input_pane: opened.input_pane,
+        status: if opened.created {
+            crate::daemon::TerminalTargetStatus::Created
+        } else {
+            crate::daemon::TerminalTargetStatus::Exists
+        },
+        link_refused,
+    })
+    .into_response()
+}
+
+/// Gives the plugin the link for its terminal view. `manifest_hash` is of the manifest that takes it.
+/// False when the worker doesn't confirm it.
+async fn hand_over_link(
+    state: &AppState,
+    plugin_id: &str,
+    manifest_hash: &str,
+    params: serde_json::Value,
+) -> bool {
+    let Some(host) = &state.plugin_host else {
+        return false;
+    };
+    let worker = WorkerRef {
+        plugin_id,
+        manifest_hash,
+    };
+    let method = "plugin.page.terminal_link";
+    match host
+        .request_worker(worker, method, params, LINK_TIMEOUT)
+        .await
+    {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(target: "plugin.host", plugin = plugin_id, %error, "plugin did not take the link for its terminal view");
+            false
         }
-        Ok(Err(e @ OpenError::NotRunning(_))) => {
-            super::api_error_with_code_header(ApiErrorCode::SessionNotRunning, e.to_string())
-        }
-        Ok(Err(OpenError::Failed(e))) => {
-            tracing::warn!(target: "plugin.host", %plugin, "plugin terminal view failed: {e:#}");
-            super::api_error_with_code_header(ApiErrorCode::PluginTerminalFailed, format!("{e:#}"))
-        }
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
     }
+}
+
+fn page_terminal_error(plugin: &str, error: plugin::page_terminal::OpenError) -> Response {
+    use crate::daemon::ApiErrorCode;
+    use plugin::page_terminal::OpenError;
+    let code = match &error {
+        OpenError::Unknown => ApiErrorCode::PluginTerminalNotFound,
+        OpenError::Inactive => ApiErrorCode::PluginInactive,
+        OpenError::NotRunning(_) => ApiErrorCode::SessionNotRunning,
+        OpenError::Failed(e) => {
+            tracing::warn!(target: "plugin.host", %plugin, "plugin terminal view failed: {e:#}");
+            ApiErrorCode::PluginTerminalFailed
+        }
+    };
+    super::api_error_with_code_header(code, format!("{error:#}"))
 }
 
 /// `POST /api/plugins/{id}/worker/restart`: reload plugins and replace the
@@ -2507,6 +2609,216 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Installs `acme.notes`, whose worker writes what it gets to `sent` and whose page `view` runs `terminal`.
+    fn install_notes(sent: &std::path::Path, terminal: &str) {
+        let script = r##"while IFS= read -r line; do
+            printf '%s\n' "$line" >> "$1"
+            id=${line#*\"id\":\"}; id=${id%%\"*}
+            case "$line" in
+                *notes.find*) answer='"result":{"total":7,"results":[{"title":"Cache","link":"n.1"},{}]}';;
+                *n.refused*) answer='"error":{"code":1,"message":"no"}';;
+                *) answer='"result":{}';;
+            esac
+            echo "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",$answer}"
+        done"##;
+        let command = json!(["sh", "-c", script, "sh", sent.to_str().unwrap()]);
+        let view = plugin::plugins_dir().unwrap().join("acme.notes/bin/view");
+        std::fs::create_dir_all(view.parent().unwrap()).unwrap();
+        std::fs::write(&view, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&view, mode).unwrap();
+        let page = |id: &str, extra: &str| {
+            format!(
+                "\n[[ui]]\nslot = \"page\"\nid = \"{id}\"\ntitle = \"Notes\"\nentry = \"x.html\"\n\
+                 deep_link = true\nsearch = \"notes.find\"\n{extra}"
+            )
+        };
+        plugin::install_test_plugin(
+            "acme.notes",
+            75,
+            &["runtime.worker", "search.provide", "process.spawn"],
+            &format!(
+                "{command}\n\n[[provider_calls]]\nname = \"notes.find\"\n\n\
+                 [[settings]]\nkey = \"more\"\ntype = \"bool\"\ndefault = true\n{}{}{}",
+                page("notes", ""),
+                page("off", "visible_when = \"more\"\n"),
+                page("view", &format!("terminal = {terminal}\n")),
+            ),
+        );
+    }
+
+    #[cfg(unix)]
+    /// The active plugin of [`install_notes`], and its running host.
+    async fn notes_plugin(
+        sent: &std::path::Path,
+    ) -> (
+        std::sync::Arc<AppState>,
+        std::sync::Arc<plugin::host::PluginHost>,
+    ) {
+        install_notes(sent, "[\"bin/view\"]");
+        let registry = plugin::reload_registry();
+        let state =
+            crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
+                let dir = crate::session::get_app_dir().unwrap();
+                let work = state.runtime.work.clone();
+                state.plugin_host =
+                    Some(plugin::host::PluginHost::new(&dir, "default", None, work).unwrap());
+            });
+        let host = state.plugin_host.clone().unwrap();
+        host.start(&registry).await;
+        // The time a slow machine takes to start it must not count in the tests.
+        let worker = WorkerRef {
+            plugin_id: "acme.notes",
+            manifest_hash: &registry.get("acme.notes").unwrap().manifest_hash,
+        };
+        let limit = std::time::Duration::from_secs(30);
+        let ready = host.request_worker(worker, "ready", json!({}), limit).await;
+        ready.unwrap();
+        std::fs::write(sent, "").unwrap();
+        (state, host)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_search_asks_the_plugin_of_a_page_that_is_shown() {
+        let _reload = plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let sent = tempfile::NamedTempFile::new().unwrap();
+        let (state, host) = notes_plugin(sent.path()).await;
+        let search = |state: &std::sync::Arc<AppState>, page: &str| {
+            let q = " Cache ".to_string();
+            let page = Path(("acme.notes".to_string(), page.to_string()));
+            let query = axum::extract::Query(PageSearchQuery { q });
+            search_plugin_page(State(state.clone()), page, query)
+        };
+        let cityhall = crate::server::test_support::build_test_app_state_cityhall(Vec::new());
+        for (state, page, status) in [
+            (&cityhall, "notes", StatusCode::FORBIDDEN),
+            (&state, "other", StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(search(state, page).await.status(), status, "{page}");
+        }
+        // Off, and then in a file that can't be read, where its default must not count.
+        let config = crate::session::get_app_dir().unwrap().join("config.toml");
+        let mut text = std::fs::read_to_string(&config).unwrap_or_default();
+        for (more, readable) in [
+            ("\n[plugins.\"acme.notes\".settings]\nmore = false\n", true),
+            ("broken =\n", false),
+        ] {
+            text.push_str(more);
+            std::fs::write(&config, &text).unwrap();
+            assert_eq!(crate::session::Config::load().is_ok(), readable);
+            let hidden: serde_json::Value = decode(search(&state, "off").await).await;
+            assert_eq!(hidden, json!({ "total": 0, "results": [] }));
+        }
+        let found: serde_json::Value = decode(search(&state, "notes").await).await;
+        let results = json!([{ "title": "Cache", "link": "n.1" }]);
+        assert_eq!(found, json!({ "total": 7, "results": results }));
+        // One line: the hidden page's search never reached the plugin.
+        let received = std::fs::read_to_string(sent.path()).unwrap();
+        host.shutdown().await;
+        let received: serde_json::Value = serde_json::from_str(&received).unwrap();
+        let asked = json!({ "page_id": "notes", "query": "Cache", "limit": 50 });
+        assert_eq!(received["params"], asked);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_plugin_gets_a_link_only_once_its_view_is_open() {
+        crate::tmux::test_helpers::require_tmux!();
+        let _reload = plugin::ReloadRegistryOnDrop;
+        let home = crate::session::test_support::isolate_app_dir();
+        let sent = tempfile::NamedTempFile::new().unwrap();
+        let (state, host) = notes_plugin(sent.path()).await;
+        let open = |page: &str, body: serde_json::Value| {
+            let owner = Some(axum::Extension(Principal::LocalPeer { uid: 1000 }));
+            let page = Path(("acme.notes".to_string(), page.to_string()));
+            let body = Json(serde_json::from_value(body).unwrap());
+            open_plugin_page_terminal(State(state.clone()), owner, page, body)
+        };
+        let received = || std::fs::read_to_string(sent.path()).unwrap();
+        let no_view = open("notes", json!({ "link": "n.1" })).await.status();
+        assert_eq!(no_view, StatusCode::NOT_FOUND);
+        let bad = open("view", json!({ "link": "a/b" })).await;
+        let code = crate::daemon::ApiErrorCode::from_headers(bad.status(), bad.headers(), true);
+        assert_eq!(code, Some(crate::daemon::ApiErrorCode::PluginLinkInvalid));
+        let ended = json!({ "link": "n.2", "only_if_running": true });
+        assert_eq!(open("view", ended).await.status(), StatusCode::CONFLICT);
+        {
+            let gone = home.path().join("gone");
+            let _no_tmux = crate::session::test_support::EnvGuard::set(&[("PATH", &gone)]);
+            let refused = open("view", json!({ "link": "n.3" })).await.status();
+            assert_eq!(refused, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        // Nothing of the refused opens is left for this one to show.
+        let opened: PluginPageTerminal = decode(open("view", json!({})).await).await;
+        let _view = crate::tmux::test_helpers::TmuxTestSession::from_name(&opened.tmux_session);
+        assert_eq!(received(), "");
+
+        let opened: PluginPageTerminal = decode(open("view", json!({ "link": "n.4" })).await).await;
+        assert!(!opened.link_refused);
+        let request: serde_json::Value = serde_json::from_str(&received()).unwrap();
+        assert_eq!(request["method"], "plugin.page.terminal_link");
+        assert_eq!(
+            request["params"],
+            json!({ "page_id": "view", "link": "n.4" })
+        );
+        let opened: PluginPageTerminal =
+            decode(open("view", json!({ "link": "n.refused" })).await).await;
+        host.shutdown().await;
+        assert!(opened.link_refused);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_updated_plugin_gets_no_link_of_before_and_its_new_worker_another_name() {
+        crate::tmux::test_helpers::require_tmux!();
+        let _reload = plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let sent = tempfile::NamedTempFile::new().unwrap();
+        let (state, host) = notes_plugin(sent.path()).await;
+        let named = async || {
+            let headers = axum::http::HeaderMap::new();
+            let answer = plugin_ui_state(State(state.clone()), None, headers).await;
+            let body: serde_json::Value = decode(answer).await;
+            let mut pages = body["pages"].as_array().unwrap().iter();
+            let page = pages
+                .find(|page| page["plugin_id"] == "acme.notes")
+                .unwrap();
+            page["search_worker"].as_str().map(str::to_owned)
+        };
+        let old = named().await;
+        assert!(old.is_some());
+
+        // The update is on disk, and the Daemon has not read it yet.
+        install_notes(sent.path(), "[\"bin/view\", \"new\"]");
+        let owner = Some(axum::Extension(Principal::LocalPeer { uid: 1000 }));
+        let page = Path(("acme.notes".to_string(), "view".to_string()));
+        let body = Json(serde_json::from_value(json!({ "link": "n.1" })).unwrap());
+        let answer = open_plugin_page_terminal(State(state.clone()), owner, page, body).await;
+        let opened: PluginPageTerminal = decode(answer).await;
+        let _view = crate::tmux::test_helpers::TmuxTestSession::from_name(&opened.tmux_session);
+        assert!(opened.link_refused);
+        assert_eq!(std::fs::read_to_string(sent.path()).unwrap(), "");
+
+        // Until the old worker is replaced, nobody can answer for the new version.
+        let registry = plugin::reload_registry();
+        assert_eq!(named().await, None);
+        host.restart_worker("acme.notes", &registry).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let new = loop {
+            let name = named().await;
+            if name.is_some() || tokio::time::Instant::now() > deadline {
+                break name;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        host.shutdown().await;
+        assert!(new.is_some());
+        assert_ne!(new, old);
+    }
+
+    #[cfg(unix)]
     async fn decode<T: serde::de::DeserializeOwned>(response: Response) -> T {
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
@@ -3132,6 +3444,7 @@ mod tests {
                     size: None,
                     restart: false,
                     only_if_running: false,
+                    link: None,
                 }),
             )
             .await;
@@ -4536,6 +4849,7 @@ id = "voice"
                 "url": "/api/plugins/acme.board/pages/board",
                 "capabilities": [],
                 "deep_link": false,
+                "search": false,
                 "placement": "header",
                 "split_view": false,
                 "web_images": false,

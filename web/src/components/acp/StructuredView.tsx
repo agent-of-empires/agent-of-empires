@@ -72,7 +72,6 @@ import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
 import { unansweredPromptId } from "./signInSteps";
 import { useTranscriptScroll } from "./useTranscriptScroll";
-import { VoiceMode } from "./VoiceMode";
 import { WorkingSpinner } from "./WorkingSpinner";
 import type { ShellMode } from "../PairedTerminal";
 
@@ -709,7 +708,6 @@ function ComposerDock({
     acpWorkerState === "running" && status !== "open" && !state.workerStopped && !state.workerRestarting;
   const agentName = useAgentDisplayNames();
   const signInAgent = state.agent ?? acpAgent ?? view.tool;
-  const [voiceOpen, setVoiceOpen] = useState(false);
   const { clear_aliases: clearAliases, compact_aliases: compactAliases } = useAgentProfile();
   // The Daemon's solo commands: they run as their own turn, never steered into one.
   const soloAliases = useMemo(() => [...clearAliases, ...compactAliases], [clearAliases, compactAliases]);
@@ -832,32 +830,6 @@ function ComposerDock({
         />
       )}
 
-      {voiceOpen && (
-        <VoiceMode
-          sessionId={sessionId}
-          activity={state.activity}
-          turnActive={state.turnActive}
-          active={view.active !== false}
-          sessionError={state.lastError}
-          disabledReason={
-            status !== "open" || state.workerStopped || state.workerRestarting
-              ? "This session is offline. Reconnect before using voice."
-              : view.serverReadOnly
-                ? "This dashboard is read-only, so it cannot send a command."
-                : clearPaused
-                  ? "Clear is unconfirmed. Sending is paused."
-                  : blockedReason
-          }
-          onSend={(text) => {
-            // The banner on screen belongs to an earlier send, so a refusal of this one
-            // has to read as this turn's failure rather than the one already shown.
-            ctx.dismissError();
-            return ctx.sendPrompt(text);
-          }}
-          onClose={() => setVoiceOpen(false)}
-        />
-      )}
-
       {collapsible && (
         <NeedsYouBar
           ctx={ctx}
@@ -922,8 +894,7 @@ function ComposerDock({
           editQueuedPrompt={ctx.editQueuedPrompt}
           scheduled={scheduled}
           modelDefault={modelDefault}
-          onOpenVoice={() => setVoiceOpen(true)}
-          dictationOff={voiceOpen || (collapsible && collapsed)}
+          dictationOff={collapsible && collapsed}
           sessionTitle={view.sessionTitle?.(sessionId)}
         />
       </CollapsibleRegion>
