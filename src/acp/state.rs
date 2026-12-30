@@ -1370,8 +1370,8 @@ pub enum Event {
         task_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_call_id: Option<String>,
-        /// The Bash command, or the workflow's name. A `_meta.aoe` task has
-        /// none and is listed as a commandless shell row labelled with its id.
+        /// The Bash command, the workflow's name, or the description a `_meta.aoe`
+        /// task was sent with. Without one the task is labelled with its id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

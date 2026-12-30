@@ -47,7 +47,7 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
             RunState::Started => events.push(Event::BackgroundTaskStarted {
                 task_id: task.id.clone(),
                 tool_call_id: None,
-                description: None,
+                description: task.description.clone().filter(|d| !d.trim().is_empty()),
                 workflow: None,
                 started_at: None,
             }),
@@ -2164,6 +2164,17 @@ mod tests {
                 if description.as_deref() == Some("ci")
         ));
         assert_eq!(events.len(), 5);
+
+        for (sent, kept) in [("Run the tests", Some("Run the tests")), (" ", None)] {
+            let started = lifecycle_events(&envelope(json!({
+                "v": 5, "key": "k",
+                "background_task": {"id": "b", "state": "started", "ttl_ms": 5, "description": sent},
+            })));
+            assert!(matches!(
+                &started[0],
+                Event::BackgroundTaskStarted { description, .. } if description.as_deref() == kept
+            ));
+        }
 
         let ended = lifecycle_events(&envelope(json!({
             "v": 4, "key": "k",

@@ -12,6 +12,7 @@ fn schema_and_runtime_agree_on_fields_by_version() {
         .build(&envelope)
         .unwrap();
     let long = "x".repeat(65);
+    let task = |description: String| json!({"id": "t", "state": "started", "ttl_ms": 5, "description": description});
     for (v, field, value, accepted) in [
         (3, "tool_presentation", json!({"role": "workflow"}), false),
         (3, "tool_presentation", json!({"label": long}), true),
@@ -22,6 +23,15 @@ fn schema_and_runtime_agree_on_fields_by_version() {
         (4, "turn_error", json!({"kind": "other"}), true),
         (4, "output_redacted", json!(true), false),
         (5, "output_redacted", json!(true), true),
+        (4, "background_task", task("d".into()), false),
+        (5, "background_task", task("é".repeat(256)), true),
+        (5, "background_task", task("é".repeat(257)), false),
+        (
+            5,
+            "background_task",
+            json!({"id": "t", "state": "ended", "description": "d"}),
+            false,
+        ),
     ] {
         let frame = json!({"v": v, "key": "k", field: value});
         let meta = json!({"aoe": frame}).as_object().cloned().unwrap();

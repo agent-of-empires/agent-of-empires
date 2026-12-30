@@ -405,6 +405,8 @@ fn code_of(error: &EnvelopeError) -> &'static str {
         EnvelopeError::BlankId(_) => "blank_id",
         EnvelopeError::BadLifecycleTtl(..) => "bad_lifecycle_ttl",
         EnvelopeError::OutcomeOnStart(_) => "outcome_on_start",
+        EnvelopeError::DescriptionOnEnd(_) => "description_on_end",
+        EnvelopeError::TaskDescriptionTooLong(_) => "task_description_too_long",
         EnvelopeError::BadProgress => "bad_progress",
         EnvelopeError::BadWakeupAt(_) => "bad_wakeup_at",
         EnvelopeError::BadResetsAt(_) => "bad_resets_at",
