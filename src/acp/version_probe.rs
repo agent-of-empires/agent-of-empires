@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -41,6 +42,15 @@ fn forwards_env_key(key: &std::ffi::OsStr) -> bool {
     HOST_BASE_ENV_KEYS.iter().any(|name| key == *name) || host_env_key_inherited(key, false)
 }
 
+/// Whether a wrapper may look for its copy in the folder `key` names.
+fn locates_copy(key: &str) -> bool {
+    matches!(key, "HOME" | "USER")
+        || key.starts_with("XDG_")
+            && ["_HOME", "_DIR", "_DIRS"]
+                .iter()
+                .any(|suffix| key.ends_with(suffix))
+}
+
 /// How the process that builds this starts a tool found on `PATH`.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct PathLaunch {
@@ -51,10 +61,37 @@ pub struct PathLaunch {
     /// The session gets a variable the version probe doesn't: a plugin's default, or an
     /// exported one on the allowlist.
     pub env_beyond_probe: bool,
+    /// The variables that say where a wrapper may find its copy.
+    pub locations: BTreeMap<String, String>,
 }
 
-/// [`PathLaunch`] by registry id.
-pub type PathLaunches = std::collections::HashMap<String, PathLaunch>;
+/// What the process that builds this runs for the registry's agents. The default, from a
+/// Daemon that didn't answer, knows nothing.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct AcpLaunches {
+    /// By registry id.
+    pub path_tools: HashMap<String, PathLaunch>,
+    pub core_pins: CorePins,
+}
+
+/// The version of each adapter aoe installs, by binary. Empty with `AOE_ACP_ADAPTERS_DIR`
+/// set, because a prebuilt copy may be any version.
+pub type CorePins = HashMap<String, Version>;
+
+pub fn core_pins() -> CorePins {
+    use super::adapters::{pinned_npm_spec, prebuilt_dir, BUNDLED_ADAPTERS};
+    if prebuilt_dir().is_some() {
+        return CorePins::new();
+    }
+    BUNDLED_ADAPTERS
+        .iter()
+        .filter_map(|adapter| {
+            let spec = pinned_npm_spec(adapter.binary)?;
+            let version = Version::parse(spec.rsplit_once('@')?.1).ok()?;
+            Some((adapter.binary.to_string(), version))
+        })
+        .collect()
+}
 
 impl PathLaunch {
     /// `None` for an adapter aoe installs, which never runs from `PATH`.
@@ -79,13 +116,21 @@ impl PathLaunch {
                 || allowlisted_env_pairs_for(spec.env_allowlist.as_deref())
                     .iter()
                     .any(|(key, _)| !forwards_env_key(key.as_ref())),
+            locations: std::env::vars_os()
+                .filter_map(|(key, value)| {
+                    let key = key.into_string().ok().filter(|key| locates_copy(key))?;
+                    Some((key, value.to_string_lossy().into_owned()))
+                })
+                .collect(),
         })
     }
 
-    /// The file alone can't tell: a wrapper at one path finds its helper through `PATH`.
+    /// The file alone can't tell: a wrapper at one path finds its helper through `PATH` or
+    /// a folder a variable names.
     pub fn same_lookup(&self, other: &Self) -> bool {
         self.search_path.is_some()
-            && (&self.path, &self.search_path) == (&other.path, &other.search_path)
+            && (&self.path, &self.search_path, &self.locations)
+                == (&other.path, &other.search_path, &other.locations)
     }
 }
 

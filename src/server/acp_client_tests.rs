@@ -812,7 +812,7 @@ async fn sandbox_image_status_pull_and_cancel_round_trip() {
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
-async fn doctor_reads_the_daemons_path_launches_over_http() {
+async fn doctor_reads_what_the_daemon_launches_over_http() {
     let _app = crate::session::test_support::isolate_app_dir();
     let bin = tempfile::tempdir().unwrap();
     let tool = bin.path().join("opencode");
@@ -820,8 +820,10 @@ async fn doctor_reads_the_daemons_path_launches_over_http() {
     let _env = crate::session::test_support::EnvGuard::set(&[("PATH", bin.path())]);
     let state = test_support::build_test_app_state(Vec::new());
     let (client, server) = serve(state).await;
-    let launches = client.path_launches().await.unwrap();
+    let launches = client.acp_launches().await.unwrap();
     server.abort();
+    assert_eq!(launches.core_pins, crate::acp::version_probe::core_pins());
+    let launches = launches.path_tools;
     assert_eq!(launches["opencode"].path.as_deref(), tool.to_str());
     assert_eq!(
         launches["opencode"].search_path.as_deref(),

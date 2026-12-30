@@ -53,7 +53,7 @@ pub(crate) use view::{
 };
 pub(in crate::server::api) use worker::rate_limit_resume_probe;
 pub use worker::{
-    get_option_catalog, list_acp_agents, list_path_launches, restart_acp, shutdown_acp, spawn_acp,
+    get_option_catalog, list_acp_agents, list_acp_launches, restart_acp, shutdown_acp, spawn_acp,
     stop_acp_worker, switch_acp_agent, switch_acp_provider,
 };
 

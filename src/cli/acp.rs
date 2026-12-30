@@ -9,7 +9,7 @@ use crate::acp::command_lookup::{command_present, doctor_environment, find_in_pa
 use crate::acp::install_hints::install_hint_for;
 use crate::acp::node;
 use crate::acp::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
-use crate::acp::version_probe::{PathLaunch, PathLaunches};
+use crate::acp::version_probe::{core_pins, AcpLaunches, CorePins, PathLaunch};
 use crate::agents::registry_lifecycle;
 
 #[derive(Subcommand)]
@@ -413,18 +413,15 @@ fn args_may_pick_adapter(row: &ResolvedAcpAgent) -> bool {
         })
 }
 
-/// The version aoe installs for `adapter`, unknown for a `prebuilt` copy of aoe's.
+/// The version a session runs of `adapter`, unknown for one of aoe's not in `core_pins`.
 fn pinned_version(
     adapter: &crate::acp::adapters::AdapterRef,
-    prebuilt: bool,
+    core_pins: &CorePins,
 ) -> Option<semver::Version> {
-    use crate::acp::adapters::{pinned_npm_spec, AdapterRef};
+    use crate::acp::adapters::AdapterRef;
     match adapter {
         AdapterRef::Plugin(a) => semver::Version::parse(&a.upstream_pin).ok(),
-        AdapterRef::Core(_) if prebuilt => None,
-        AdapterRef::Core(binary) => {
-            semver::Version::parse(pinned_npm_spec(binary)?.rsplit_once('@')?.1).ok()
-        }
+        AdapterRef::Core(binary) => core_pins.get(*binary).cloned(),
     }
 }
 
@@ -436,16 +433,16 @@ fn config_may_change_copy(config: &crate::session::Config) -> bool {
         || !config.environment.is_empty()
 }
 
-/// How this host's running Daemon starts each `PATH` tool: `None` without a Daemon, empty
-/// when it doesn't answer or predates the route.
-async fn daemon_path_launches() -> Option<PathLaunches> {
+/// What this host's running Daemon launches: `None` without a Daemon, empty when it doesn't
+/// answer or predates the route.
+async fn daemon_launches() -> Option<AcpLaunches> {
     use crate::daemon::status::{daemon_status, DaemonStatus};
     if matches!(daemon_status(), DaemonStatus::Absent) {
         return None;
     }
     let launches = async {
         let endpoint = crate::acp::client::discovery::discover_local().ok()?;
-        HttpClient::new(endpoint).ok()?.path_launches().await.ok()
+        HttpClient::new(endpoint).ok()?.acp_launches().await.ok()
     };
     Some(launches.await.unwrap_or_default())
 }
@@ -453,12 +450,12 @@ async fn daemon_path_launches() -> Option<PathLaunches> {
 /// Whether a session looks up `row` and its helpers as doctor's probe does, with no variable
 /// the probe lacks. A Daemon started later inherits this shell, so without one this process
 /// answers.
-fn probe_matches_launch(row: &ResolvedAcpAgent, daemon: Option<&PathLaunches>) -> bool {
+fn probe_matches_launch(row: &ResolvedAcpAgent, daemon: Option<&AcpLaunches>) -> bool {
     let Some(here) = PathLaunch::of(&row.spec) else {
         return false;
     };
     daemon
-        .map_or(Some(&here), |launches| launches.get(&row.id))
+        .map_or(Some(&here), |launches| launches.path_tools.get(&row.id))
         .is_some_and(|there| !there.env_beyond_probe && here.same_lookup(there))
 }
 
@@ -519,10 +516,9 @@ async fn check_version(
     registry: &AgentRegistry,
     config: &crate::session::Config,
     policy: &AgentPolicy,
-    daemon: Option<&PathLaunches>,
+    daemon: Option<&AcpLaunches>,
     row: &ResolvedAcpAgent,
     command_present: bool,
-    prebuilt: bool,
 ) -> VersionCheck {
     let required = required_version(row);
     let launched = launches(registry, config, policy, row);
@@ -545,7 +541,14 @@ async fn check_version(
     });
     let provisional = !runs_checked_copy
         || !pinned && (config_may_change_copy(config) || !probe_matches_launch(row, daemon));
-    version_verdict(row, command_present, prebuilt, provisional, probe.as_ref())
+    let core_pins = daemon.map_or_else(core_pins, |launches| launches.core_pins.clone());
+    version_verdict(
+        row,
+        command_present,
+        &core_pins,
+        provisional,
+        probe.as_ref(),
+    )
 }
 
 #[derive(Debug, Default)]
@@ -571,7 +574,7 @@ impl VersionCheck {
 fn version_verdict(
     row: &ResolvedAcpAgent,
     command_present: bool,
-    prebuilt: bool,
+    core_pins: &CorePins,
     provisional: bool,
     probe: Option<&crate::acp::version_probe::ProbeStatus>,
 ) -> VersionCheck {
@@ -620,10 +623,10 @@ fn version_verdict(
                 "update aoe, or use a plugin version that supports this one",
             ),
         };
-        let version = pinned_version(&adapter, prebuilt);
+        let version = pinned_version(&adapter, core_pins);
         if version.is_none() && command_present {
             notes.push(format!(
-                "prebuilt copy's version is unknown; only a session's handshake checks >={min}"
+                "a session may run a prebuilt copy, or a running Daemon didn't say which version it runs; only a session's handshake checks >={min}"
             ));
         }
         let issue = version.filter(too_old).map(|version| AgentVersionIssue {
@@ -665,7 +668,7 @@ fn version_verdict(
             };
             if provisional {
                 notes.push(format!(
-                    "{why}, but your config, a plugin, an exported variable, a relative folder on `PATH`, or a running Daemon with another `PATH` or an older aoe may make a session run another copy; only its handshake checks >={min}"
+                    "{why}, but your config, a plugin, an exported variable, a relative folder on `PATH`, or a running Daemon with another `PATH`, home or `XDG_*` folder, or an older aoe may make a session run another copy; only its handshake checks >={min}"
                 ));
                 None
             } else if plugin.is_some() {
@@ -871,12 +874,11 @@ async fn doctor(
     }
 
     let node_status = check_node();
-    let prebuilt = crate::acp::adapters::prebuilt_dir().is_some();
     let config = crate::session::config::profile_config::resolve_config_or_warn(
         &crate::session::config::effective_profile(profile),
     );
     let policy = AgentPolicy::load();
-    let daemon = daemon_path_launches().await;
+    let daemon = daemon_launches().await;
     let mut agent_entries: Vec<AgentDoctorEntry> = Vec::new();
     for row in &rows {
         let (name, spec) = (&row.id, &row.spec);
@@ -888,7 +890,6 @@ async fn doctor(
             daemon.as_ref(),
             row,
             command_present,
-            prebuilt,
         )
         .await;
         agent_entries.push(AgentDoctorEntry {
@@ -1766,6 +1767,7 @@ mod tests {
         };
         let weird = Some(ProbeStatus::Unparseable { raw: "?".into() });
         let min = |v| Some(Some(v));
+        let (pins, unknown_pins) = (core_pins(), CorePins::new());
 
         let cases = [
             (own("claude-agent-acp", "0.1.0", None), None, true),
@@ -1781,7 +1783,7 @@ mod tests {
         ];
         for (row, probe, has_issue) in cases {
             let VersionCheck { issue, notes, .. } =
-                version_verdict(&row, true, false, false, probe.as_ref());
+                version_verdict(&row, true, &pins, false, probe.as_ref());
             let label = format!("{} {:?} {probe:?}", row.spec.command, row.proxy);
             assert_eq!(issue.is_some(), has_issue, "{label}: {issue:?}");
             assert!(notes.is_empty(), "{label}: {notes:?}");
@@ -1790,25 +1792,25 @@ mod tests {
         let proxy = pinned.proxy.as_mut().unwrap();
         proxy.failure_policy = ProxyFailurePolicy::NeutralBoot;
         proxy.bundled = Some(base.spec.clone());
-        let issue = version_verdict(&pinned, true, false, false, ver("9.0.0").as_ref()).issue;
+        let issue = version_verdict(&pinned, true, &pins, false, ver("9.0.0").as_ref()).issue;
         let issue = issue.unwrap();
         for part in ["1.2.3", ">=2.0.0", "fall back to aoe's `claude-agent-acp`"] {
             assert!(issue.reason.contains(part), "{issue:?}");
         }
         assert!(issue.install_command.is_none());
-        let refused = version_verdict(&pinned, false, false, false, None)
+        let refused = version_verdict(&pinned, false, &pins, false, None)
             .issue
             .unwrap();
         assert!(!refused.reason.contains("fall back"), "{refused:?}");
         pinned.proxy.as_mut().unwrap().failure_policy = ProxyFailurePolicy::Refuse;
-        let refused = version_verdict(&pinned, true, false, false, None)
+        let refused = version_verdict(&pinned, true, &pins, false, None)
             .issue
             .unwrap();
         assert!(!refused.reason.contains("fall back"), "{refused:?}");
         let unknown = version_verdict(
             &tool("wraptool", min("2.0.0")),
             true,
-            false,
+            &pins,
             false,
             weird.as_ref(),
         );
@@ -1816,14 +1818,14 @@ mod tests {
             unknown.issue.is_none() && unknown.notes.len() == 1,
             "{unknown:?}"
         );
-        let deferred = version_verdict(opencode, true, false, true, weird.as_ref());
+        let deferred = version_verdict(opencode, true, &pins, true, weird.as_ref());
         assert!(
             deferred.issue.is_none() && deferred.notes.len() == 1,
             "{deferred:?}"
         );
         let mut launcher = tool("npx", min("2.0.0"));
         launcher.spec.args = vec!["@acme/acme-acp".into()];
-        let deferred = version_verdict(&launcher, true, false, false, ver("1.0.0").as_ref());
+        let deferred = version_verdict(&launcher, true, &pins, false, ver("1.0.0").as_ref());
         assert!(
             deferred.issue.is_none() && deferred.notes.len() == 1,
             "{deferred:?}"
@@ -1831,16 +1833,17 @@ mod tests {
         let mut takeover = tool("opencode", min("2.0.0"));
         takeover.spec.args = opencode.spec.args.clone();
         takeover.proxy.as_mut().unwrap().bundled = Some(opencode.spec.clone());
-        let judged = version_verdict(&takeover, true, false, false, ver("1.0.0").as_ref());
+        let judged = version_verdict(&takeover, true, &pins, false, ver("1.0.0").as_ref());
         assert!(
             judged.issue.is_some() && judged.notes.is_empty(),
             "{judged:?}"
         );
         for row in [&tool("claude-agent-acp", min("99.0.0")), base] {
-            let VersionCheck { issue, notes, .. } = version_verdict(row, true, true, false, None);
+            let VersionCheck { issue, notes, .. } =
+                version_verdict(row, true, &unknown_pins, false, None);
             assert!(issue.is_none() && notes.len() == 1, "{issue:?} {notes:?}");
         }
-        assert!(version_verdict(base, false, true, false, None)
+        assert!(version_verdict(base, false, &unknown_pins, false, None)
             .notes
             .is_empty());
     }
@@ -1941,7 +1944,7 @@ mod tests {
                     issue,
                     notes,
                     maybe_too_old,
-                } = check_version(&reg, &config, &unrestricted, None, &row, true, false).await;
+                } = check_version(&reg, &config, &unrestricted, None, &row, true).await;
                 assert_eq!(
                     (issue.is_some(), maybe_too_old),
                     (too_old && !deferred, too_old && deferred),
@@ -1960,7 +1963,7 @@ mod tests {
             row.spec.env_allowlist = None;
             let config = crate::session::Config::default();
             let VersionCheck { issue, .. } =
-                check_version(&reg, &config, &unrestricted, None, &row, true, false).await;
+                check_version(&reg, &config, &unrestricted, None, &row, true).await;
             assert_eq!(issue.is_some(), too_old, "wraptool {host}: {issue:?}");
         }
     }
@@ -1992,14 +1995,18 @@ mod tests {
                 None => env,
             };
             let launch = PathLaunch::of(&row.spec).unwrap();
-            PathLaunches::from([(row.id.clone(), launch)])
+            AcpLaunches {
+                path_tools: [(row.id.clone(), launch)].into(),
+                ..Default::default()
+            }
         };
         let same = as_daemon(&paths[0], None);
         let other = as_daemon(&paths[1], None);
         let exported = as_daemon(&paths[0], Some("GEMINI_API_KEY"));
-        let silent = PathLaunches::new();
+        let data_home = as_daemon(&paths[0], Some("XDG_DATA_HOME"));
+        let silent = AcpLaunches::default();
         let relative = std::env::join_paths([dir.path(), "node_modules/.bin".as_ref()]).unwrap();
-        let relative = &as_daemon(&relative, None)[&row.id];
+        let relative = &as_daemon(&relative, None).path_tools[&row.id];
         assert!(!relative.same_lookup(relative), "{relative:?}");
         let _env = crate::session::test_support::EnvGuard::unset(allowlist)
             .and_set("PATH", paths[0].to_str().unwrap());
@@ -2010,17 +2017,59 @@ mod tests {
             ("same copy", Some(&same), true),
             ("same wrapper, another helper", Some(&other), false),
             ("daemon's variable", Some(&exported), false),
+            ("daemon's data folder", Some(&data_home), false),
             ("no answer", Some(&silent), false),
         ] {
             let VersionCheck {
                 issue,
                 maybe_too_old,
                 ..
-            } = check_version(&reg, &config, &policy, daemon, row, true, false).await;
+            } = check_version(&reg, &config, &policy, daemon, row, true).await;
             assert_eq!(
                 (issue.is_some(), maybe_too_old),
                 (definitive, !definitive),
                 "{label}: {issue:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn doctor_judges_aoes_adapter_by_the_version_the_daemon_runs() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let reg =
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
+        let base = reg.resolved("claude-code").unwrap().clone();
+        let row = proxied(base, Some(Some("99.0.0")));
+        let config = crate::session::Config::default();
+        let policy = AgentPolicy::for_test(false, &[]);
+        let as_process = |prebuilt: &str| {
+            let _env =
+                crate::session::test_support::EnvGuard::set(&[("AOE_ACP_ADAPTERS_DIR", prebuilt)]);
+            AcpLaunches {
+                core_pins: core_pins(),
+                ..Default::default()
+            }
+        };
+        let (installs, prebuilt) = (as_process(""), as_process("/opt/adapters"));
+        for (doctor_dir, daemon, definitive) in [
+            ("", None, true),
+            ("", Some(&installs), true),
+            ("", Some(&prebuilt), false),
+            ("/opt/adapters", None, false),
+            ("/opt/adapters", Some(&installs), true),
+        ] {
+            let _env = crate::session::test_support::EnvGuard::set(&[(
+                "AOE_ACP_ADAPTERS_DIR",
+                doctor_dir,
+            )]);
+            let VersionCheck { issue, notes, .. } =
+                check_version(&reg, &config, &policy, daemon, &row, true).await;
+            let label = format!("{doctor_dir:?} {daemon:?}: {issue:?} {notes:?}");
+            assert_eq!(
+                (issue.is_some(), notes.is_empty()),
+                (definitive, definitive),
+                "{label}"
             );
         }
     }
@@ -2072,7 +2121,7 @@ mod tests {
             }
             session.agent_config_dir = [(name.into(), config_dir.into())].into();
             let VersionCheck { issue, notes, .. } =
-                check_version(&reg, &config, &unrestricted, None, &row, true, false).await;
+                check_version(&reg, &config, &unrestricted, None, &row, true).await;
             let label =
                 format!("{id} {replaced} {wrapped} {name} {config_dir}: {issue:?} {notes:?}");
             assert_eq!(issue.is_none(), deferred, "{label}");
@@ -2142,7 +2191,7 @@ mod tests {
                 .collect();
             let policy = AgentPolicy::for_test(allowed.is_some(), allowed.unwrap_or_default());
             let VersionCheck { issue, notes, .. } =
-                check_version(&reg, &config, &policy, None, &row, true, false).await;
+                check_version(&reg, &config, &policy, None, &row, true).await;
             let label =
                 format!("{tool} {commands:?} {detect_as:?} {allowed:?}: {issue:?} {notes:?}");
             assert_eq!(issue.is_none(), skipped, "{label}");
@@ -2178,7 +2227,7 @@ mod tests {
             config.session.agent_command_override = [("omp".into(), command.into())].into();
             config.session.agent_config_dir = [("omp".into(), "/opt/omp".into())].into();
             let VersionCheck { issue, notes, .. } =
-                check_version(&reg, &config, &unrestricted, None, &row, true, false).await;
+                check_version(&reg, &config, &unrestricted, None, &row, true).await;
             let label = format!("{aliases:?} {command:?}: {issue:?} {notes:?}");
             assert_eq!(issue.is_none(), deferred, "{label}");
             assert_eq!(notes.len(), usize::from(deferred), "{label}");

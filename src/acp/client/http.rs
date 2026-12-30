@@ -1459,12 +1459,10 @@ impl HttpClient {
         Ok(about.acp_show_message_times)
     }
 
-    pub async fn path_launches(
-        &self,
-    ) -> Result<crate::acp::version_probe::PathLaunches, HttpError> {
-        let url = format!("{}/api/acp/path-launches", self.endpoint.base_url);
+    pub async fn acp_launches(&self) -> Result<crate::acp::version_probe::AcpLaunches, HttpError> {
+        let url = format!("{}/api/acp/launches", self.endpoint.base_url);
         let response = self.execute(self.http.get(&url)).await?;
-        let response = check_status(response, "<path-launches>")?;
+        let response = check_status(response, "<acp-launches>")?;
         Ok(crate::daemon::decode_json(response).await?)
     }
 
