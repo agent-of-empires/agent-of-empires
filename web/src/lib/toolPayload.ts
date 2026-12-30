@@ -281,6 +281,7 @@ export function outputView(raw: string, prose = false): PayloadView {
       // Not JSON after all; fall through.
     }
   }
-  if (looksLikeDiff(trimmed)) return single("diff", raw);
+  // Markdown may quote a diff, so there only text that opens as one is a diff.
+  if (looksLikeDiff(trimmed) && (!prose || /^(diff --git |--- |@@ -\d)/.test(trimmed))) return single("diff", raw);
   return asMarkdown(trimmed, prose) ? single("markdown", trimmed) : single("text", raw);
 }

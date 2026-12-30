@@ -5323,6 +5323,18 @@
       "components": ["web/src/components/acp/WrapToggle.tsx"]
     },
     {
+      "id": "acp.tool-output-format",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/components/acp/ToolCards.render.test.tsx", "src/lib/toolPayload.test.ts"],
+      "components": [
+        "web/src/components/acp/NamedToolCards.tsx",
+        "web/src/lib/toolPresentation.ts",
+        "web/src/lib/toolPayload.ts"
+      ],
+      "notes": "A declared tool header with output_format markdown draws its output as markdown, a quoted diff included; without it the output stays literal."
+    },
+    {
       "id": "acp.tool-payload",
       "kind": "mocked-playwright",
       "risk": "medium",

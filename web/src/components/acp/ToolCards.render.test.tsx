@@ -319,18 +319,19 @@ describe("ToolCard headers", () => {
 });
 
 describe("presented card output", () => {
-  it.each<["markdown" | undefined, boolean]>([
-    ["markdown", true],
-    [undefined, false],
-  ])("output_format %s draws markdown: %s", (output_format, drawn) => {
+  it.each<["markdown" | undefined, boolean, string]>([
+    ["markdown", true, "Use a queue."],
+    [undefined, false, "Use a **queue**."],
+  ])("output_format %s draws markdown: %s", (output_format, drawn, shown) => {
     const tool = makeToolCall({
       kind: "other",
       args_preview: "{}",
       tool_presentation: asToolPresentation({ label: "Consult", output_format }),
     });
-    const { container, toggle } = renderCard(tool, makeCompletion({ text: "Use a **queue**." }));
+    const { container, text, toggle } = renderCard(tool, makeCompletion({ text: "Use a **queue**." }));
     toggle();
     expect(container.querySelector("strong") !== null).toBe(drawn);
+    expect(text()).toContain(shown);
   });
 });
 

@@ -287,6 +287,8 @@ describe("outputView", () => {
     ["# Title\n\ntext", false, "text", "# Title\n\ntext"],
     ["diff --git a/x b/x\n@@ -1 +1 @@\n-a\n+b \n", false, "diff", "diff --git a/x b/x\n@@ -1 +1 @@\n-a\n+b \n"],
     ["# Title\n\ntext\n", true, "markdown", "# Title\n\ntext"],
+    ["Fix:\n```diff\n--- a/x\n+++ b/x\n```", true, "markdown", "Fix:\n```diff\n--- a/x\n+++ b/x\n```"],
+    ["--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b", true, "diff", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b"],
     ["\x1b[31mred\x1b[0m\n", true, "text", "\x1b[31mred\x1b[0m\n"],
     ["*".repeat(20_001), true, "text", "*".repeat(20_001)],
   ])("%j with prose %s is one %s section", (raw, prose, kind, text) => {
