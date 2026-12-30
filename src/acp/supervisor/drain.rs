@@ -3797,6 +3797,57 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_refused_unborn_respawn_requeues_a_dead_runners_retained_conversation() {
+        let _home = isolate_home();
+        let id = "refused-crash-reload";
+        let owner = attested_test_identity(4242, 0);
+        let sup = Supervisor::new(VecSink::new());
+        save_attested_test_record(id, owner.pid, owner.generation);
+        let config = runner_config(worker_registry::socket_path_for(id).unwrap());
+        let original = sup.test_install_runner(id, config, Some(owner)).await;
+        let mut row = crate::session::Instance::new(id, "/tmp");
+        row.id = id.into();
+        row.view = crate::session::View::Structured;
+        row.acp_session_id = Some("retained-native".into());
+        row.acp_establishment = Some(crate::acp::establishment::AcpEstablishment::Applied {
+            attempt_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+        });
+        let storage = crate::session::Storage::open_reference(&row.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        sup.test_bind_native_scope(&original, &row);
+        let (respawn, predecessor) = lock_recover(&sup.lifecycle)
+            .begin_respawn(&original)
+            .unwrap();
+        sup.workers.lock().await.get_mut(id).unwrap().lease = respawn.clone();
+
+        assert!(
+            recovery_test_drain(&sup, id)
+                .settle_refused_respawn(&original, &respawn, predecessor, true)
+                .await
+        );
+        assert!(sup.running_lease(id).is_none());
+        assert!(!sup.is_owned(id).await);
+        assert_eq!(sup.take_startup_requeues(), [id]);
+        let persisted = storage
+            .load_instances_complete()
+            .unwrap()
+            .into_iter()
+            .find(|instance| instance.id == id)
+            .unwrap();
+        assert_eq!(persisted.acp_session_id, row.acp_session_id);
+        assert_eq!(persisted.acp_establishment, row.acp_establishment);
+        assert!(worker_registry::load(id)
+            .unwrap()
+            .is_some_and(|record| owner.owns_record(&record)));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn a_refused_unborn_respawn_leaves_the_exact_original_runner_stoppable() {
         for refusal in 0..4 {
             let _home = isolate_home();

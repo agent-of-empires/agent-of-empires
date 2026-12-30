@@ -987,9 +987,11 @@ impl Session {
         scope: &Option<NativeRequestContext>,
         epoch: u64,
         submitted_turn: Option<TurnIdentity>,
-    ) -> AcpResult<(Instant, bool)> {
-        let arm = || {
-            self.shared.terminal_claim.with_current_epoch(epoch, || {
+        adopted_window: Option<crate::acp::protocol::AcpPromptWindowId>,
+    ) -> Option<(Instant, bool)> {
+        self.shared
+            .terminal_claim
+            .with_current_epoch(epoch, || {
                 if submitted_turn.is_some_and(|turn| self.shared.turns.current() != Some(turn)) {
                     return None;
                 }
@@ -1009,7 +1011,16 @@ impl Session {
                     }
                 }
             })
-        };
+            .flatten()
+    }
+
+    async fn request_cancel(
+        &self,
+        scope: &Option<NativeRequestContext>,
+        epoch: u64,
+        submitted_turn: Option<TurnIdentity>,
+    ) -> AcpResult<(Instant, bool)> {
+        let arm = || self.arm_cancel_grace(scope, epoch, submitted_turn, None);
         let native = self.control.is_some();
         let state = &self.shared.connection_state;
         let armed = if submitted_turn.is_some() {

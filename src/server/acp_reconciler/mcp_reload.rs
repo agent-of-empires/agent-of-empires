@@ -955,8 +955,8 @@ mod tests {
                     drop(admission.take());
                     restart_changed_sessions(&state).await;
                     assert_eq!(
-                        supervisor.take_respawn_requests(),
-                        ["s-mcp"],
+                        notices(&state, "s-mcp"),
+                        [PENDING],
                         "{case}: the prompt settled"
                     );
                     assert!(supervisor.take_respawn_requests().is_empty(), "{case}");
@@ -966,8 +966,8 @@ mod tests {
                     McpStamp::release_reload("s-mcp");
                     restart_changed_sessions(&state).await;
                     assert_eq!(
-                        supervisor.take_respawn_requests(),
-                        ["s-mcp"],
+                        notices(&state, "s-mcp"),
+                        [PENDING],
                         "{case}: the hold no longer delays comparison"
                     );
                     assert!(supervisor.take_respawn_requests().is_empty(), "{case}");
@@ -1013,8 +1013,8 @@ mod tests {
             }
             restart_changed_sessions(&state).await;
             assert_eq!(
-                supervisor.take_respawn_requests(),
-                ["s-mcp"],
+                notices(&state, "s-mcp"),
+                [PENDING],
                 "{case}: the work ended"
             );
             assert!(supervisor.take_respawn_requests().is_empty(), "{case}");

@@ -2418,9 +2418,15 @@ impl<S: BroadcastSink> Supervisor<S> {
                 || activity_changed
                 || fence.admissions != Some(observed.admissions())
                 || ((reloading || fence.dormancy_stamp.is_some())
-                    && workers
-                        .get(session_id)
-                        .is_some_and(|handle| handle.client.waits_for_native_save()))
+                    && !workers.get(session_id).is_some_and(|handle| {
+                        handle.lease == *observed
+                            && handle.client.connected_runner().is_some_and(|owner| {
+                                record
+                                    .as_ref()
+                                    .is_some_and(|record| owner.owns_record(record))
+                            })
+                            && handle.client.has_native_save_evidence()
+                    }))
                 || (reloading
                     && (observed.has_unsettled_admission()
                         || !workers.get(session_id).is_some_and(|handle| {
@@ -3747,8 +3753,57 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            supervisor
-                .test_insert_attested_native_worker_cmd_recording(&row, identity)
+            use crate::acp::establishment::{
+                EstablishmentPostimage, NativeEstablishmentOutcome, NativeEstablishmentReceipt,
+                NativeReplayClosure,
+            };
+            let storage = crate::session::Storage::open_reference(&row.source_profile).unwrap();
+            let saved = tempfile::tempdir().unwrap();
+            let layout = crate::session::capture::store::transcript_layout("claude").unwrap();
+            let transcript = crate::session::capture::store::transcript_path(
+                layout,
+                saved.path(),
+                &row.project_path,
+                "native",
+            );
+            std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            std::fs::write(transcript, b"{\"type\":\"user\"}\n").unwrap();
+            let mut selected = row.clone();
+            let mut attempt = selected.arm_acp_establishment(&storage, None).unwrap();
+            attempt.id = row.acp_establishment.as_ref().unwrap().key().id;
+            let postimage = EstablishmentPostimage {
+                attempt_id: attempt.id,
+                context: attempt.context,
+                choice: crate::acp::state::NativeBindingState::capture(&row),
+            };
+            let receipt = Arc::new(NativeEstablishmentReceipt {
+                attempt: Arc::new(attempt),
+                owner: identity,
+                store: Some(crate::session::ExecutionBinding {
+                    agent: "claude".into(),
+                    stores: vec![saved.path().into()],
+                    configuration: Vec::new(),
+                    cwd: row.project_path.clone().into(),
+                    cwd_filesystem: "host".into(),
+                    filesystem: "host".into(),
+                    exported_default_store: None,
+                }),
+                transcript_shared_with_cli: None,
+                outcome: NativeEstablishmentOutcome::Succeeded {
+                    session_id: "native".into(),
+                },
+                replay: NativeReplayClosure {
+                    notifications: 0,
+                    closed: true,
+                    lost: false,
+                },
+            });
+            let (client, _events) =
+                crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId("native".into()));
+            let client = client.with_test_applied_receipt(receipt, postimage);
+            client.test_observe_native_ready();
+            let lease = supervisor
+                .test_install_handle(&row.id, client, WorkerKind::Attached, Some(identity))
                 .await;
             supervisor.test_bind_native_scope(&lease, &row);
             let observed = Observed {

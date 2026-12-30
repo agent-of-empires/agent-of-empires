@@ -1275,10 +1275,14 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
         }) {
             continue;
         }
-        if state
-            .acp_supervisor
-            .running_identity(&id)
-            .is_some_and(|running| !running.owns_record(&record))
+        if !supervisor.has_native_save_evidence(&lease).await
+            || supervisor.running_lease(&id).as_ref() != Some(&lease)
+            || !supervisor
+                .running_identity(&id)
+                .is_some_and(|owner| owner.owns_record(&record))
+            || lease.admissions() != admissions
+            || lease.has_unsettled_admission()
+            || supervisor.settled_seq(&id) != activity
         {
             continue;
         }

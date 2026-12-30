@@ -646,16 +646,9 @@ impl Session {
             }
 
             let shared = Arc::clone(&self.shared);
-            let cancel_grace = shared
-                .cancel_deadline
-                .lock()
-                .unwrap()
-                .clone()
-                .filter(|grace| {
-                    shared.connection_state.loss().is_none()
-                        && !shared.connection_state.is_stopping()
-                        && current_effect(&grace.scope, self.control.is_some(), || ()).is_ok()
-                });
+            let cancel_grace = shared.cancel_deadline.lock().unwrap().clone().filter(|_| {
+                shared.connection_state.loss().is_none() && !shared.connection_state.is_stopping()
+            });
             let reset_deadline = self
                 .pending_reset
                 .as_ref()
@@ -918,11 +911,17 @@ impl Session {
                         let _ = respond_to.send(Err(control_write_failed(&error)));
                         continue;
                     }
-                    if adopted && expect.is_some() && shared.turns.current() == claimed {
-                        grace = self.request_cancel(&scope, turn, None).await.ok();
-                    }
-                    if let Some((deadline, newly_armed)) = grace {
-                        if newly_armed {
+                    if adopted {
+                        #[cfg(any(test, debug_assertions))]
+                        if expect.is_some() {
+                            shared.wait_after_cancel_send().await;
+                        }
+                        let (stop, window) = adopted_stop
+                            .map_or((None, None), |(context, window)| {
+                                (Some(context), Some(window))
+                            });
+                        let armed = self.arm_cancel_grace(&stop, turn, claimed, window);
+                        if let Some((deadline, true)) = armed {
                             let escalates_at = crate::time::Timestamp::now()
                                 + crate::time::Duration::try_from(
                                     deadline.saturating_duration_since(tokio::time::Instant::now()),
@@ -1046,6 +1045,37 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    fn adopted_stop_scope(
+        &self,
+        scope: &Option<NativeRequestContext>,
+        turn: u64,
+    ) -> Result<
+        Option<(
+            NativeRequestContext,
+            crate::acp::protocol::AcpPromptWindowId,
+        )>,
+        agent_client_protocol::Error,
+    > {
+        use crate::acp::acp_client::control::PromptCompletion;
+        let Some(control) = &self.control else {
+            return Ok(None);
+        };
+        let invalid =
+            || acp_internal_error("NotIssued: native adopted turn is no longer current".into());
+        let stop = scope.as_ref().ok_or_else(invalid)?;
+        let receipt = control.original_receipt();
+        let completion = control.completion.lock().unwrap();
+        let PromptCompletion::Adopted(Some(head)) = &*completion else {
+            return Err(invalid());
+        };
+        let original = NativeRequestContext::new(head.scope.clone(), receipt);
+        let stop = stop
+            .clone()
+            .with_submitted_stop_terminal(&original, Arc::clone(&self.shared.terminal_claim), turn)
+            .ok_or_else(invalid)?;
+        Ok(Some((stop, head.window_id)))
     }
 
     /// Claim an idle terminal without overriding an already-completed turn.
