@@ -1764,6 +1764,12 @@ mod tests {
                         "--config --name --pick external",
                         Some("--pick"),
                     ),
+                    ("--quiet --context {}", "--quiet --context --pick", None),
+                    (
+                        "--quiet --context={}",
+                        "--quiet --pick external",
+                        Some("--pick"),
+                    ),
                 ] {
                     agent.instruction_flag = Some(template);
                     let words = shell_words::split(&format!("zeta {args}")).unwrap();

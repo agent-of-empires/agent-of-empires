@@ -1309,10 +1309,18 @@ impl AgentDef<'_> {
                 .is_some_and(|turns| turns.value_options.contains(&option))
             || [self.model_flag, self.session_name_flag].contains(&Some(option))
             || (self.oneshot_flag_takes_prompt && self.oneshot_flag == Some(option))
-            || self
-                .instruction_flag
-                .and_then(|template| template.split_once(char::is_whitespace))
-                .is_some_and(|(flag, _)| flag == option)
+            || self.instruction_value_option() == Some(option)
+    }
+
+    /// The `instruction_flag` option whose value is a separate word: the one before the
+    /// argument holding `{}`, unless that argument is itself an option (`--context={}`).
+    fn instruction_value_option(&self) -> Option<&str> {
+        let (before, _) = self.instruction_flag?.split_once("{}")?;
+        let (head, argument) = before.rsplit_once(' ')?;
+        if argument.starts_with('-') {
+            return None;
+        }
+        head.rsplit(' ').next()
     }
 
     /// Each word of a command (program first) that is not an option's value, with the word
