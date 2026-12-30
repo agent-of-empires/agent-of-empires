@@ -112,7 +112,8 @@ fn a_stale_startup_report_gives_no_process_to_stop() {
     let _home = crate::session::test_support::isolate_app_dir();
     let _progress = lifecycle::StartupProgress::begin();
     let pid = std::process::id();
-    assert!(lifecycle::stop_starting_process().is_some_and(|(found, _)| found == pid));
+    assert!(lifecycle::stop_starting_process()
+        .is_some_and(|(found, process)| found == pid && process.is_some()));
 
     let report = lifecycle::startup_progress().unwrap();
     let birth = crate::process::process_birth_identity(pid)
@@ -122,9 +123,76 @@ fn a_stale_startup_report_gives_no_process_to_stop() {
     for stale in [
         report.replace(&birth.start_id, "earlier"),
         report.replace(&birth.boot_id, "earlier"),
-        format!("{pid} 2"),
     ] {
         std::fs::write(socket.with_file_name("startup.progress"), &stale).unwrap();
-        assert!(lifecycle::stop_starting_process().is_none(), "{stale}");
+        assert!(
+            lifecycle::stop_starting_process()
+                .is_some_and(|(found, process)| found == pid && process.is_none()),
+            "{stale}"
+        );
     }
+    std::fs::write(
+        socket.with_file_name("startup.progress"),
+        format!("{pid} 2"),
+    )
+    .unwrap();
+    assert!(lifecycle::stop_starting_process().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn a_reporter_exiting_before_capture_retains_an_unconfirmed_stop() {
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    let progress = lifecycle::StartupProgress::begin();
+    let spawn = || {
+        ChildGuard(
+            std::process::Command::new("cat")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut reporter = spawn();
+    let pid = reporter.0.id();
+    let birth = crate::process::process_birth_identity(pid)
+        .unwrap()
+        .unwrap();
+    let socket = host_transport::local_socket_path().unwrap();
+    std::fs::write(
+        socket.with_file_name("startup.progress"),
+        format!(
+            "{} {pid} {} {} 1",
+            progress.attempt(),
+            birth.start_id,
+            birth.boot_id
+        ),
+    )
+    .unwrap();
+    let (found, process) = lifecycle::stop_starting_process_with(|| {
+        assert_eq!(
+            std::fs::read_to_string(socket.with_file_name("startup.stop")).unwrap(),
+            progress.attempt()
+        );
+        drop(reporter.0.stdin.take());
+        assert!(reporter.0.wait().unwrap().success());
+    })
+    .expect("a marked attempt must survive the reporter's exit");
+    assert_eq!(found, pid);
+    assert!(
+        process.is_none(),
+        "an exited reporter grants no signal authority"
+    );
+    assert!(lifecycle::StartupProgress::resume(progress.attempt().to_owned()).is_none());
 }

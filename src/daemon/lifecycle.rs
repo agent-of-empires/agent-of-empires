@@ -144,10 +144,15 @@ pub fn admit(attempt: &str) -> Option<Admission> {
     (!stopped.is_ok_and(|stopped| stopped == attempt)).then_some(guard)
 }
 
-/// Marks the reported start as stopped and returns the process that reports it, if it still
-/// runs. A process that takes the start over later sees the mark. A killed reporter leaves its
-/// report behind, and its PID can then belong to any process.
-pub fn stop_starting_process() -> Option<(u32, CapturedProcess)> {
+/// Marks the reported start as stopped. A missing birth-matched handle leaves the stop unconfirmed
+/// and grants no authority to signal the PID or stop its recorded service.
+pub fn stop_starting_process() -> Option<(u32, Option<CapturedProcess>)> {
+    stop_starting_process_with(|| {})
+}
+
+pub(super) fn stop_starting_process_with(
+    before_capture: impl FnOnce(),
+) -> Option<(u32, Option<CapturedProcess>)> {
     let _guard = startup_guard();
     let report = startup_progress()?;
     let mut fields = report.split_whitespace();
@@ -161,7 +166,8 @@ pub fn stop_starting_process() -> Option<(u32, CapturedProcess)> {
         start_id: fields.next()?.to_owned(),
         boot_id: fields.next()?.to_owned(),
     };
-    Some((pid, CapturedProcess::capture(pid, &birth).ok()??))
+    before_capture();
+    Some((pid, CapturedProcess::capture(pid, &birth).ok().flatten()))
 }
 
 /// Resolves once `progress` has not changed for `limit`.
