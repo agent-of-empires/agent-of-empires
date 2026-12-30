@@ -818,7 +818,15 @@ impl Instance {
                 }
                 self.recheck_hook_path_before_install();
                 self.with_hook_agent(|this, agent| {
-                    this.install_agent_hooks_for_prepared(agent, launch)
+                    this.install_agent_hooks_for_prepared(agent, launch);
+                    // A fresh decision may now use a different configured trust path.
+                    // Pre-launch trust could only use existing directories while the
+                    // old recorded target was still in scope.
+                    if this.resume_intent == ResumeIntent::Cleared
+                        && agent.is_some_and(|agent| agent.name == "claude")
+                    {
+                        this.ensure_host_folder_trust(agent);
+                    }
                 });
                 // The root may have disappeared while the hook writer was running.
                 if let Some((root, sid)) = required_root {
@@ -3119,10 +3127,11 @@ preassign = true
         let offline = old.with_file_name("offline");
         std::fs::rename(&old, &offline).unwrap();
         for _ in 0..2 {
-            // Actual pre-launch admission refuses before pre-trust and other hooks can write.
-            let error = row
-                .run_agent_launch_hooks(true, &storage, None, None)
-                .unwrap_err();
+            // Hooks cannot recreate the root while a launch decision is pending.
+            row.run_agent_launch_hooks(true, &storage, None, None)
+                .unwrap();
+            // The effective resume is refused before preparing or birthing its pane.
+            let error = row.preflight_resume_launch().unwrap_err();
             assert_eq!(
                 error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
                 ManagedResumeCause::ExecutionContextUnattested
@@ -3142,10 +3151,9 @@ preassign = true
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
         let mut prepared = prepared;
         prepared.command = Some("exec sleep 60".into());
-        let failure = row
-            .spawn_prepared_launch(None, &storage, prepared)
-            .err()
-            .expect("missing recorded root must refuse pane birth");
+        let Err(failure) = row.spawn_prepared_launch(None, &storage, prepared) else {
+            panic!("missing recorded root must refuse pane birth");
+        };
         assert_eq!(
             failure
                 .error
@@ -3173,6 +3181,126 @@ preassign = true
                 .stores[0],
             old
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn fresh_launch_policy_does_not_require_the_previous_claude_store() {
+        for mode in ["restart-auto-off", "restart-failed-resume", "start-fresh"] {
+            let directory = tempfile::tempdir().unwrap();
+            let (mut row, _env) = claude_row_in(directory.path());
+            let Some(_tmux) = hook_launch_env(directory.path()) else {
+                return;
+            };
+            let _agent = crate::session::test_support::install_login_shell_path_command(
+                directory.path(),
+                "claude",
+                "#!/bin/sh\nexec sleep 60\n",
+            );
+            let old = directory.path().join("recorded");
+            std::fs::create_dir(&old).unwrap();
+            let old = old.canonicalize().unwrap();
+            launch_in(&mut row, Some(&old));
+            let sid = row.agent_session_id.clone().unwrap();
+            super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
+            let fresh = directory.path().join("fresh");
+            let _store = crate::session::test_support::EnvGuard::set(&[(
+                "CLAUDE_CONFIG_DIR",
+                fresh.clone(),
+            )]);
+            let config = crate::session::config::profile_config::get_profile_config_path(
+                &row.source_profile,
+            )
+            .unwrap();
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(
+                &config,
+                format!(
+                    "[session]\nauto_resume_on_restart = {}\npre_trust_agent_folders = true\n",
+                    mode != "restart-auto-off",
+                ),
+            )
+            .unwrap();
+            if mode == "restart-failed-resume" {
+                row.resume_probe_failed_sid = Some(sid.clone());
+            }
+            super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+            let offline = old.with_file_name("offline");
+            std::fs::rename(&old, &offline).unwrap();
+            let session = row.tmux_session().unwrap();
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
+            if mode == "start-fresh" {
+                row.force_fresh_next_launch = true;
+                row.start_with_size_opts(None, true).unwrap();
+            } else {
+                row.restart_with_size_opts(None, true).unwrap();
+            }
+            assert!(session.exists_live(), "{mode}");
+            assert!(!old.exists(), "{mode}: previous store recreated");
+            assert!(fresh.join("settings.json").exists(), "{mode}");
+            assert!(
+                fresh.join(".claude.json").exists(),
+                "{mode}: pre-trust missing"
+            );
+            assert_ne!(
+                row.agent_session_id.as_deref(),
+                Some(sid.as_str()),
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn symlinked_trust_file_does_not_recreate_a_recorded_claude_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let Some(_tmux) = hook_launch_env(directory.path()) else {
+            return;
+        };
+        let old = directory.path().join("recorded");
+        std::fs::create_dir(&old).unwrap();
+        let old = old.canonicalize().unwrap();
+        launch_in(&mut row, Some(&old));
+        let sid = row.agent_session_id.clone().unwrap();
+        super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
+        let configured = directory.path().join("configured");
+        std::fs::create_dir(&configured).unwrap();
+        let trust = configured.join(".claude.json");
+        std::os::unix::fs::symlink(old.join("trust.json"), &trust).unwrap();
+        let _store = crate::session::test_support::EnvGuard::set(&[(
+            "CLAUDE_CONFIG_DIR",
+            configured.clone(),
+        )]);
+        crate::session::config::update_config(|config| {
+            config.session.pre_trust_agent_folders = true
+        })
+        .unwrap();
+        super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        // Pre-trust reaches the recorded root through a leaf symlink outside it.
+        row.recheck_hook_path_before_install();
+        let offline = old.with_file_name("offline");
+        std::fs::rename(&old, &offline).unwrap();
+        row.with_hook_agent(|this, agent| this.ensure_host_folder_trust(agent));
+        assert!(!old.exists());
+        assert!(std::fs::symlink_metadata(&trust)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        row.run_agent_launch_hooks(true, &storage, None, None)
+            .unwrap();
+        assert!(!old.exists());
+        let error = row.preflight_resume_launch().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+            ManagedResumeCause::ExecutionContextUnattested
+        );
+        assert_eq!(row.agent_session_binding.as_ref().unwrap().session_id, sid);
+        // Remount restores the same trust destination and permits a normal write.
+        std::fs::rename(&offline, &old).unwrap();
+        row.with_hook_agent(|this, agent| this.ensure_host_folder_trust(agent));
+        assert!(old.join("trust.json").exists());
     }
 
     #[test]

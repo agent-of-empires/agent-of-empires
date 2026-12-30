@@ -91,7 +91,7 @@ pub(super) fn write_json(path: &Path, value: &Value) -> Result<()> {
 /// Where a write to `path` lands: a symlink chain is followed even when it dangles,
 /// then the nearest existing ancestor is resolved, so an alias of a directory or of
 /// a file not created yet is seen before the installer creates it.
-pub(super) fn resolved(path: &Path) -> PathBuf {
+pub(crate) fn resolved(path: &Path) -> PathBuf {
     let mut current = path.to_path_buf();
     for _ in 0..crate::session::MAX_SYMLINK_HOPS {
         let is_link = std::fs::symlink_metadata(&current)

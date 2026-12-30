@@ -425,7 +425,8 @@ impl Instance {
             ))?;
         }
         self.with_hook_agent(|this, agent| {
-            this.ensure_recorded_claude_store_available(agent)?;
+            // A Default target may be cleared by the launch policy after hooks.
+            // Its resolved execution is checked at preflight and again at pane birth.
             this.ensure_disclosed_host_hook_path(agent)?;
             if this.is_sandboxed() {
                 this.install_agent_hooks(agent, None);
@@ -785,40 +786,25 @@ impl Instance {
             .flatten()
     }
 
-    /// A native reserved Claude conversation whose recorded store is unavailable
-    /// must not start an agent or create config files at that path. An actual
-    /// unwritten report or a fresh configured store keeps its existing policy.
-    pub(super) fn ensure_recorded_claude_store_available(
-        &self,
-        agent: Option<&crate::agents::AgentDef<'_>>,
-    ) -> Result<()> {
-        if self.is_sandboxed() {
-            return Ok(());
-        }
-        let Some(agent) = agent else {
-            return Ok(());
-        };
-        let Some((_, Some(binding), _)) = self.conversation_target() else {
-            return Ok(());
-        };
-        if binding.provenance != ConversationProvenance::Preallocated {
-            return Ok(());
-        }
-        let Some(root) = self.routed_hook_root(agent) else {
-            return Ok(());
-        };
-        require_available_recorded_claude_root(&root, &binding.session_id)
-    }
-
     /// A config write into a recorded root must never create that root, even
-    /// if it disappeared between the launch check and the installer.
+    /// if it disappeared between the launch check and the installer. Compare
+    /// both the named parent and the destination of a possibly dangling link.
     fn recorded_hook_parent(&self, agent: &crate::agents::AgentDef<'_>, path: &Path) -> bool {
         if agent.name != "claude" {
             return false;
         }
+        let target = crate::hooks::resolved_config_target(path);
         let matches = |root: &Path| {
-            path.parent()
-                .is_some_and(|parent| same_hook_target(root, parent))
+            let root = crate::hooks::resolved_config_target(root);
+            [path.parent(), target.parent()]
+                .into_iter()
+                .flatten()
+                .any(|parent| {
+                    let parent = crate::hooks::resolved_config_target(parent);
+                    parent
+                        .ancestors()
+                        .any(|ancestor| ancestor.as_os_str().eq_ignore_ascii_case(root.as_os_str()))
+                })
         };
         self.checked_hook_root.as_deref().is_some_and(matches)
             || self.routed_hook_root(agent).as_deref().is_some_and(matches)
@@ -1005,10 +991,7 @@ impl Instance {
                     events,
                     routed_root.is_some()
                         || self.recorded_hook_parent(agent, &path)
-                        || pinned_root.is_some_and(|root| {
-                            path.parent()
-                                .is_some_and(|parent| same_hook_target(root, parent))
-                        }),
+                        || pinned_root.is_some(),
                 )
             }
         };
@@ -1028,7 +1011,7 @@ impl Instance {
     /// `session.pre_trust_agent_folders`. The path is canonicalized because
     /// agents key trust on the resolved directory, not the symlink used to
     /// reach it.
-    fn ensure_host_folder_trust(&self, agent: Option<&crate::agents::AgentDef<'_>>) {
+    pub(super) fn ensure_host_folder_trust(&self, agent: Option<&crate::agents::AgentDef<'_>>) {
         if self.is_sandboxed() {
             return;
         }
@@ -1098,7 +1081,12 @@ impl Instance {
                     project_path, agent.name, path.display());
                 return;
             }
-            let policy = if self.recorded_hook_parent(agent, &path) {
+            // A recorded-root launch must not create a directory through a trust
+            // file that is retargeted after this check. A fresh launch may retry
+            // trust once its effective intent is known.
+            let policy = if self.routed_hook_root(agent).is_some()
+                || self.recorded_hook_parent(agent, &path)
+            {
                 crate::hooks::SymlinkPolicy::FollowExisting
             } else {
                 crate::hooks::SymlinkPolicy::Follow

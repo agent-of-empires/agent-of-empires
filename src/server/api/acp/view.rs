@@ -6178,12 +6178,15 @@ mod tests {
             row
         };
         let unbound = realistic("fresh unbound", "sid-unbound");
+        // The launch installs its hooks in the bound store. It must already be writable:
+        // without them the launch keeps the `Use` intent. Recorded stores are not created
+        // by the hook installer.
+        let bound_store = home.join("bound-store");
+        std::fs::create_dir(&bound_store)?;
         let bind = |mut row: Instance, sid: &str| {
             row.resume_intent = ResumeIntent::Use(sid.into());
             let mut binding = asserted_claude_binding(sid, path);
-            // The launch installs its hooks in the bound store. It must be writable: without
-            // them the launch keeps the `Use` intent.
-            binding.execution.as_mut().unwrap().stores = vec![home.join("bound-store")];
+            binding.execution.as_mut().unwrap().stores = vec![bound_store.clone()];
             row.resume_binding = Some(binding);
             row
         };

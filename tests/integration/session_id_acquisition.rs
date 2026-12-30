@@ -251,7 +251,9 @@ fn restart_surfaces_a_pinned_fresh_launch_that_dies() {
     // stored sid launch fresh-pinned rather than with `--resume`. Restored on
     // drop: unlike `HOME`, this var is not part of `setup_temp_home`'s set, so
     // leaking it would point every later test at a deleted tempdir.
-    let _claude_home = EnvRestore::set("CLAUDE_CONFIG_DIR", temp.path().join(".claude"));
+    let claude_home = temp.path().join(".claude");
+    std::fs::create_dir(&claude_home).expect("create empty Claude store");
+    let _claude_home = EnvRestore::set("CLAUDE_CONFIG_DIR", claude_home);
     let workdir = temp.path().join("workdir");
     std::fs::create_dir_all(&workdir).expect("create workdir");
 
