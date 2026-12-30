@@ -4,14 +4,17 @@ import { Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View } fro
 import { readScan, type Scanned } from "./scan.ts";
 import type { Server } from "./servers.ts";
 import { useStyles, type Colors } from "./theme.ts";
+import { useAdding } from "./useAdding.ts";
 
 export type Found = Extract<Scanned, { ok: true }>;
+/** What is wrong with it in words, or null. */
+type Accept = (found: Found, left: AbortSignal) => Promise<string | null>;
 
 /** Reads a server's sign-in code. Nothing is loaded or saved before `onAccept`. */
 export function ScanScreen(props: {
   servers: readonly Server[];
   signedIn: (origin: string) => boolean;
-  onAccept: (found: Found) => void;
+  onAccept: Accept;
   onCancel: () => void;
 }) {
   const styles = useStyles(makeStyles);
@@ -66,11 +69,12 @@ export function ScanScreen(props: {
   );
 }
 
-function Confirm(props: { found: Found; signedIn: boolean; onAccept: (found: Found) => void; onCancel: () => void }) {
+function Confirm(props: { found: Found; signedIn: boolean; onAccept: Accept; onCancel: () => void }) {
   const styles = useStyles(makeStyles);
   const { found, signedIn } = props;
   const { server, known } = found;
   const [name, setName] = useState("");
+  const { adding, problem, run } = useAdding();
   return (
     <ScrollView style={styles.scroll} contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">
       <Text style={styles.title}>
@@ -95,10 +99,19 @@ function Confirm(props: { found: Found; signedIn: boolean; onAccept: (found: Fou
             : "Its page may ask for your passphrase."}
         </Text>
       )}
+      {problem && (
+        <Text accessibilityRole="alert" style={styles.warning}>
+          {problem}
+        </Text>
+      )}
       <Button
         main
-        label={signedIn ? "Open" : known ? "Sign in" : "Add and sign in"}
-        onPress={() => props.onAccept({ ...found, server: { ...server, name: name.trim() || server.name } })}
+        label={signedIn ? "Open" : known ? "Sign in" : adding ? "Looking for aoe…" : "Add and sign in"}
+        onPress={() =>
+          void run((left) =>
+            props.onAccept({ ...found, server: { ...server, name: name.trim() || server.name } }, left),
+          )
+        }
       />
       <Button label="Cancel" onPress={props.onCancel} />
     </ScrollView>

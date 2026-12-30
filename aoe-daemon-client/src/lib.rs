@@ -257,6 +257,7 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::PluginTerminalFailed) => rejection_message(body)
             .unwrap_or_else(|| "The plugin's program did not start; check the Daemon logs".into()),
         Some(ApiErrorCode::PluginTerminalNotFound) => "No installed plugin has this page any more".into(),
+        Some(ApiErrorCode::PluginLinkInvalid) => "This page can't open that link".into(),
         Some(ApiErrorCode::PluginInactive) => "The plugin is off or needs approval".into(),
         Some(ApiErrorCode::SessionNotRunning) => rejection_message(body)
             .unwrap_or_else(|| "The program in this pane is not running".into()),
@@ -590,6 +591,26 @@ impl DaemonClient {
             .join(&path)
             .map_err(|_| DaemonClientError::Transport)?;
         self.request_json(self.http.post(url).json(body)).await
+    }
+
+    /// `GET /api/plugins/{id}/pages/{page_id}/search`: what the page's plugin finds for `text`.
+    pub async fn search_plugin_page(
+        &self,
+        plugin_id: &str,
+        page_id: &str,
+        text: &str,
+    ) -> Result<PluginSearchResults, DaemonClientError> {
+        let path = format!(
+            "plugins/{}/pages/{}/search",
+            transport::path_segment(plugin_id)?,
+            transport::path_segment(page_id)?
+        );
+        let url = self
+            .sessions_url
+            .join(&path)
+            .map_err(|_| DaemonClientError::Transport)?;
+        self.request_json(self.http.get(url).query(&[("q", text)]))
+            .await
     }
 
     /// `POST /api/home-terminal`: start the home terminal's first shell, or find the running one.

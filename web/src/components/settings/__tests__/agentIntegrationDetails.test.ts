@@ -19,6 +19,7 @@ describe("agentIntegrationDetails", () => {
         use_agent_wording: false,
         clear_aliases: ["/reset"],
         yolo_mode_id: "bypass",
+        startup_banner: { gate: "helper cli", lines: ["^\\s*[|]", "tips, news"] },
       },
     });
     expect(after).toEqual([
@@ -32,6 +33,7 @@ describe("agentIntegrationDetails", () => {
       "profile sign-in API key variable: TOOL_KEY",
       'profile startup error hint on "exploded": shows "t" with body "b", links to https://e.com/x',
       "profile use agent wording: off",
+      'profile startup banner lines dropped before auto-naming (when the text matches "helper cli"): "^\\\\s*[|]", "tips, news"',
       "profile execution (applies only to a featured or core plugin): clear aliases /reset; YOLO mode id bypass",
       "native replies: no",
     ]);

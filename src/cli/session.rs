@@ -1575,24 +1575,18 @@ async fn admit_terminal_attach(
     query: &crate::daemon::TerminalAttachQuery,
     epoch: &str,
 ) -> Result<crate::daemon::TerminalAttachTarget, DaemonClientError> {
-    use std::time::Duration;
+    use tokio::time::{sleep, Duration, Instant};
 
-    let request = || daemon.terminal_attach_target(query, epoch);
-    let busy = match request().await {
-        Err(busy) if attach_selection_busy(&busy) => busy,
-        response => return response,
-    };
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            match request().await {
-                Err(error) if attach_selection_busy(&error) => continue,
-                response => break response,
+    // Limits only new tries: once a Session is selected, the Daemon may take its own second.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match daemon.terminal_attach_target(query, epoch).await {
+            Err(error) if attach_selection_busy(&error) && Instant::now() < deadline => {
+                sleep(Duration::from_millis(100)).await;
             }
+            response => return response,
         }
-    })
-    .await
-    .unwrap_or(Err(busy))
+    }
 }
 
 fn attach_selection_busy(error: &DaemonClientError) -> bool {
