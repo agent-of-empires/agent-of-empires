@@ -7,6 +7,7 @@ import { ExternalLink } from "lucide-react";
 import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
 import { OFFLINE_TITLE, useServerDown } from "../../lib/connectionState";
 import { openWebTab } from "../../lib/openInNewTab";
+import { isNativeApp } from "../../lib/platform";
 import { useRequestState, type RequestPhase } from "./requestState";
 import {
   PROMPT_CARD,
@@ -44,6 +45,8 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   const cardRef = useRef<HTMLDivElement>(null);
   const [opened, setOpened] = useRequestState(elicitation.nonce, "opened", () => false);
   const [blocked, setBlocked] = useState(false);
+  const nativeSameOrigin = !!url && isNativeApp() && url.origin === window.location.origin;
+  const manualConfirmation = nativeSameOrigin || blocked;
   const remote = !LOOPBACK_HOSTS.includes(window.location.hostname);
 
   const run = useCallback(
@@ -106,7 +109,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           {elicitation.message}
         </p>
         {url && <p className="break-all text-sm font-medium text-text-primary">{url.host}</p>}
-        {blocked && url && !stale ? (
+        {manualConfirmation && url && !stale ? (
           <a
             href={url.href}
             target="_blank"
@@ -140,9 +143,11 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           Waiting for the session state before the link can open.
         </p>
       )}
-      {blocked && !stale && (
+      {manualConfirmation && !stale && (
         <p className="px-3 pb-1 text-meta text-text-secondary">
-          Your browser blocked the popup. Open the link above, then confirm.
+          {nativeSameOrigin
+            ? "This link opens over the dashboard in the phone app. Open it, then return here to confirm."
+            : "Your browser blocked the popup. Open the link above, then confirm."}
         </p>
       )}
       {offline && <p className={`${PROMPT_ERROR} pb-1`}>{OFFLINE_TITLE}</p>}
@@ -152,9 +157,9 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           type="button"
           className={`${PROMPT_PRIMARY} flex-1 ${phase === "submitting" ? "opacity-70 cursor-wait" : disabled || !url || stale ? "opacity-60" : ""}`}
           disabled={disabled || !url || stale}
-          onClick={blocked ? confirmOpened : open}
+          onClick={manualConfirmation ? confirmOpened : open}
         >
-          {phase === "submitting" ? "Submitting…" : blocked ? "I opened the link" : "Open link"}
+          {phase === "submitting" ? "Submitting…" : manualConfirmation ? "I opened the link" : "Open link"}
         </button>
         <button
           type="button"
