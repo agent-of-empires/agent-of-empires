@@ -906,7 +906,10 @@ impl Instance {
                 if acp_workspace_guard {
                     self.ensure_container_mounts_project(&container)?;
                 }
-                container_config::place_shadowed_credential_mountpoints(&config);
+                container_config::place_shadowed_credential_mountpoints(
+                    &config,
+                    &credential_stores,
+                );
                 checkpoint()?;
                 // Revoke before the start: its mounts are the old ones, and a
                 // failed revocation must stop the reuse before anything runs.

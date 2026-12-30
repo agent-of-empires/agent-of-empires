@@ -1555,6 +1555,14 @@ pub(crate) fn place_shadowed_credential_mountpoints(
         // A user entry at the config path replaces AoE's store, and the file
         // under it is the user's login.
         let store_dir = Path::new(&store.host_path);
+        let planned_store = |path: &Path| planned.iter().any(|root| root.path == path);
+        if !planned_store(store_dir)
+            && !store_dir
+                .canonicalize()
+                .is_ok_and(|path| planned_store(&path))
+        {
+            continue;
+        }
         let Some(name) = name.to_str() else {
             continue;
         };
@@ -6986,7 +6994,14 @@ mod tests {
                 vec!["/root/.claude/.credentials.json".to_string()]
             );
             assert_eq!(store.join(".credentials.json").exists(), stale_copy);
-            place_shadowed_credential_mountpoints(&config);
+            let planned = [
+                crate::migrations::v033_isolate_sandbox_content::ContentRoot {
+                    path: store.clone(),
+                    host: host.clone(),
+                    roles: vec![".claude".to_string()],
+                },
+            ];
+            place_shadowed_credential_mountpoints(&config, &planned);
             assert_eq!(
                 fs::read_to_string(store.join(".credentials.json")).unwrap(),
                 ""
@@ -7086,6 +7101,13 @@ mod tests {
         let shared = root.join(".credentials.json");
         fs::create_dir_all(&store).unwrap();
         fs::write(&shared, credential(2)).unwrap();
+        let planned = [
+            crate::migrations::v033_isolate_sandbox_content::ContentRoot {
+                path: store.canonicalize().unwrap(),
+                host: host.clone(),
+                roles: vec![".claude".to_string()],
+            },
+        ];
         let config_for = |dir: &Path| ContainerConfig {
             shared_credential_mounts: vec!["/root/.claude/.credentials.json".to_string()],
             volumes: vec![

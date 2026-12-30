@@ -264,13 +264,14 @@ impl ContainerConfig {
     /// through another alias, so the same file also matches.
     pub(crate) fn shared_credential_sources_attached(&self, attached: &[VolumeMount]) -> bool {
         self.shared_credential_mounts.iter().all(|target| {
-            let source = |mounts: &[VolumeMount]| {
-                mounts
-                    .iter()
-                    .find(|mount| &mount.container_path == target)
-                    .map(|mount| std::path::PathBuf::from(&mount.host_path))
-            };
-            let (Some(wanted), Some(actual)) = (source(&self.volumes), source(attached)) else {
+            let wanted = self
+                .volumes
+                .iter()
+                .find(|mount| &mount.container_path == target);
+            let actual = attached
+                .iter()
+                .find(|mount| &mount.container_path == target);
+            let (Some(wanted), Some(actual)) = (wanted, actual) else {
                 return false;
             };
             crate::session::config::container_config::same_credential_source(
