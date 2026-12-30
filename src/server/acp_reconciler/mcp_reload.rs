@@ -625,11 +625,12 @@ mod tests {
             .save("s-mcp")
             .unwrap();
             let asked = Arc::new(AtomicBool::new(false));
-            let _rewriter = SlotGuard::install(Arc::new(Overtaking(
+            let _rewriter = SlotGuard::clear_on_drop();
+            mcp_rewrite::set_rewriter(Some(Arc::new(Overtaking(
                 state.clone(),
                 meanwhile,
                 asked.clone(),
-            )));
+            ))));
             // The last try of the initial comparison would otherwise publish a notice.
             let check = McpCheck {
                 unanswered: UNANSWERED_LIMIT,
@@ -687,8 +688,11 @@ mod tests {
 
                 let asked = Arc::new(AtomicBool::new(false));
                 let next = {
-                    let _rewriter =
-                        SlotGuard::install(Arc::new(Signalling(state.clone(), asked.clone())));
+                    let _rewriter = SlotGuard::clear_on_drop();
+                    mcp_rewrite::set_rewriter(Some(Arc::new(Signalling(
+                        state.clone(),
+                        asked.clone(),
+                    ))));
                     advance(state, id, check).await
                 };
 
