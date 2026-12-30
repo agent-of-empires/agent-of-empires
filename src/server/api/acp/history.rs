@@ -61,6 +61,22 @@ impl GitIgnore {
         let canon_workdir = std::fs::canonicalize(workdir).ok()?;
         let canon_root = std::fs::canonicalize(root).ok()?;
         let root_prefix = canon_root.strip_prefix(&canon_workdir).ok()?.to_path_buf();
+        if let Ok(excludes_path) = repo
+            .config()
+            .and_then(|cfg| cfg.open_level(git2::ConfigLevel::Local))
+            .and_then(|local| local.get_path("core.excludesFile"))
+        {
+            let resolved = if excludes_path.is_absolute() {
+                excludes_path
+            } else {
+                canon_workdir.join(excludes_path)
+            };
+            let within_workdir = std::fs::canonicalize(&resolved)
+                .is_ok_and(|canon| canon.starts_with(&canon_workdir));
+            if !within_workdir {
+                return None;
+            }
+        }
         if !root_prefix.as_os_str().is_empty()
             && repo.is_path_ignored(&root_prefix).unwrap_or(false)
         {
@@ -972,6 +988,18 @@ mod tests {
             list_files(&repo_root.join("ignored_proj"), 3).unwrap(),
             (vec!["app.rs".into()], false)
         );
+
+        let external_dir = tempfile::tempdir().unwrap();
+        let external_excludes = external_dir.path().join("host-excludes");
+        std::fs::write(&external_excludes, "src.rs\n").unwrap();
+        repo.config()
+            .unwrap()
+            .set_str("core.excludesFile", external_excludes.to_str().unwrap())
+            .unwrap();
+        assert!(list_files(repo_root, 10)
+            .unwrap()
+            .0
+            .contains(&"src.rs".to_string()));
     }
 
     #[tokio::test]
