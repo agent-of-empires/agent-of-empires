@@ -1177,7 +1177,7 @@ mod tests {
     async fn an_incomplete_comparison_leaves_the_worker_running() {
         struct Silent;
 
-        impl mcp_rewrite::McpRewriter for Silent {
+        impl McpRewriter for Silent {
             fn rewrite<'a>(
                 &'a self,
                 _: &'a McpRewriteContext,

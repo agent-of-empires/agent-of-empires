@@ -1440,16 +1440,13 @@ impl Instance {
             let _ = published;
         }
 
-        self.launched_startup_turns = self
-            .launches_omp_argv()
-            .then(|| {
-                crate::session::capture::launched_startup_turns(
-                    &self.get_tool_command(),
-                    &self.extra_args,
-                    &self.declared_options(),
-                )
-            })
-            .flatten();
+        self.launched_startup_turns = self.startup_turns().and_then(|declared| {
+            crate::session::capture::launched_startup_turns(
+                &self.get_tool_command(),
+                &self.extra_args,
+                &declared,
+            )
+        });
         let desired = confirm_desired_conversation.then(|| self.published_launch_conversation());
         let outcome = self.persist_session_id_with_storage(storage, expected);
         if desired.is_some_and(|desired| {
