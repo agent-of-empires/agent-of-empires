@@ -1889,19 +1889,20 @@ fn aside_paths(request: &DeletionRequest) -> Option<(PathBuf, PathBuf)> {
     Some((from, aside))
 }
 
-/// Brings back the checkout that an unfinished delete marked at `marked`, and unhides it. Fails
-/// while that delete still runs.
-pub(crate) fn take_back_from_aside(
+/// Unhides the checkout at `marked` that an unfinished delete left, and returns where it is now:
+/// back at `project_path`, or still at `marked` if the user moved it on. Fails while that delete
+/// runs.
+pub(crate) fn take_back_from_delete(
     inst: &Instance,
     marked: &Path,
-) -> crate::git::error::Result<()> {
+) -> crate::git::error::Result<PathBuf> {
     let _claim = GitWorktree::claim_abandoned_purge(marked).ok_or_else(|| {
         crate::git::error::GitError::WorktreeCommandFailed(format!(
             "{} is still being deleted",
             marked.display()
         ))
     })?;
-    move_back_from_aside(&DeletionRequest {
+    let request = DeletionRequest {
         session_id: inst.id.clone(),
         instance: inst.clone(),
         delete_worktree: true,
@@ -1910,7 +1911,22 @@ pub(crate) fn take_back_from_aside(
         force_delete: false,
         detach_hooks: true,
         keep_scratch: true,
-    })
+    };
+    let found = marked.canonicalize().ok();
+    match aside_paths(&request) {
+        Some((from, aside))
+            if [&from, &aside]
+                .iter()
+                .any(|path| path.canonicalize().ok() == found) =>
+        {
+            move_back_from_aside(&request)?;
+            Ok(from)
+        }
+        _ => {
+            GitWorktree::unmark_purging(marked)?;
+            Ok(marked.to_path_buf())
+        }
+    }
 }
 
 fn main_repo_git(request: &DeletionRequest) -> crate::git::error::Result<GitWorktree> {

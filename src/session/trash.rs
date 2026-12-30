@@ -922,20 +922,34 @@ fn left_in_place(inst: &mut Instance, from: PathBuf, degraded: Option<String>) -
                                 .to_string(),
                     };
                 }
-                // Not somewhere to work: the next worktree cleanup would remove it.
-                if !GitWorktree::is_purging(&path) {
-                    inst.project_path = path.to_string_lossy().into_owned();
-                } else if let Err(error) =
-                    crate::session::deletion::take_back_from_aside(inst, &path)
-                {
-                    return RestoreOutcome::Failed {
-                        reason: format!(
-                            "a delete of this session did not finish, and aoe could not take its \
-                             checkout back from {}. The session is still in the trash; restore it \
-                             again, or delete it. Detail: {error}",
-                            path.display()
-                        ),
-                    };
+                // A checkout that a delete left hidden is not somewhere to work: the next
+                // worktree cleanup would remove it.
+                let found = if GitWorktree::is_purging(&path) {
+                    crate::session::deletion::take_back_from_delete(inst, &path)
+                } else {
+                    Ok(path.clone())
+                };
+                match found {
+                    Ok(found)
+                        if !GitWorktree::is_purging(&found)
+                            && is_verified_checkout(inst, &found) =>
+                    {
+                        inst.project_path = found.to_string_lossy().into_owned();
+                    }
+                    found => {
+                        let detail = found
+                            .err()
+                            .map(|error| format!(" Detail: {error}"))
+                            .unwrap_or_default();
+                        return RestoreOutcome::Failed {
+                            reason: format!(
+                                "a delete of this session did not finish, and aoe could not take \
+                                 its checkout back from {}. The session is still in the trash; \
+                                 restore it again, or delete it.{detail}",
+                                path.display()
+                            ),
+                        };
+                    }
                 }
             }
             Some(_) => {}
@@ -2938,6 +2952,41 @@ mod tests {
         restore_worktree_location(&mut inst);
         assert_eq!(inst.project_path, original);
         assert!(inst.worktree_info.as_ref().unwrap().managed_by_aoe);
+    }
+
+    /// An unfinished delete leaves the checkout hidden, where `aoe worktree cleanup` would remove it,
+    /// also after the user moved it on.
+    #[test]
+    #[serial_test::serial]
+    fn restore_takes_back_the_checkout_of_an_unfinished_delete() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        if !git_available() {
+            return;
+        }
+        for rescued in [false, true] {
+            let (tmp, mut inst) = real_worktree_instance();
+            mark_and_trash(&mut inst);
+            let original = PathBuf::from(&inst.project_path);
+            let aside = original.with_file_name(format!(".aoe-purge-{}", inst.id));
+            let main_repo = PathBuf::from(&inst.worktree_info.as_ref().unwrap().main_repo_path);
+            let git = GitWorktree::new(main_repo).unwrap();
+            git.move_worktree(&original, &aside).unwrap();
+            drop(GitWorktree::mark_purging(&aside).unwrap());
+            let mut expected = original.clone();
+            if rescued {
+                expected = tmp.path().join("rescued");
+                git.move_worktree(&aside, &expected).unwrap();
+            }
+
+            restore_worktree_location(&mut inst);
+            assert_eq!(
+                Path::new(&inst.project_path).canonicalize().ok(),
+                expected.canonicalize().ok(),
+                "{rescued}"
+            );
+            assert!(inst.worktree_info.as_ref().unwrap().managed_by_aoe);
+            assert!(!GitWorktree::is_purging(&expected), "{rescued}");
+        }
     }
 
     #[test]
