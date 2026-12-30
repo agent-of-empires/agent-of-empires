@@ -6,14 +6,6 @@ use rust_embed::Embed;
 #[folder = "web/dist/"]
 pub(super) struct StaticAssets;
 
-/// The page bridge, with `</` escaped so it can sit inside a plugin page's script tag.
-pub(crate) fn plugin_page_bridge_source() -> Option<String> {
-    let file = StaticAssets::get("plugin-page-bridge.js")?;
-    std::str::from_utf8(file.data.as_ref())
-        .ok()
-        .map(|text| text.replace("</", "<\\/"))
-}
-
 pub(super) async fn serve_index(
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
@@ -183,7 +175,6 @@ mod tests {
         );
         assert_eq!(cache_control_for("index.html"), "no-cache");
         assert_eq!(cache_control_for("sw.js"), "no-cache");
-        assert_eq!(cache_control_for("plugin-page-bridge.js"), "no-cache");
         assert_eq!(
             cache_control_for("fonts/GeistMono-Regular.woff2"),
             "no-cache"

@@ -22,7 +22,7 @@ const PAGE = {
   capabilities: ["speech.input"],
 };
 const bridge = readFileSync(
-  resolve(dirname(fileURLToPath(import.meta.url)), "../public/plugin-page-bridge.js"),
+  resolve(dirname(fileURLToPath(import.meta.url)), "../../src/server/api/plugin_page_bridge.js"),
   "utf8",
 );
 const HTML = (script: string) => `<!doctype html>${script}

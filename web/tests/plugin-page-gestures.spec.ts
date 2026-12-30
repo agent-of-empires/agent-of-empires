@@ -11,7 +11,7 @@ import { iPhone13 } from "./helpers/viewports";
 import type { Page } from "@playwright/test";
 
 const bridge = readFileSync(
-  resolve(dirname(fileURLToPath(import.meta.url)), "../public/plugin-page-bridge.js"),
+  resolve(dirname(fileURLToPath(import.meta.url)), "../../src/server/api/plugin_page_bridge.js"),
   "utf8",
 );
 

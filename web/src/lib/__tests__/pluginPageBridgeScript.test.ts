@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { SHORTCUTS, matchShortcut, type ShortcutDef } from "../shortcuts";
 
 const script = readFileSync(
-  resolve(dirname(fileURLToPath(import.meta.url)), "../../../public/plugin-page-bridge.js"),
+  resolve(dirname(fileURLToPath(import.meta.url)), "../../../../src/server/api/plugin_page_bridge.js"),
   "utf8",
 );
 

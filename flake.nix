@@ -47,6 +47,7 @@
                 ./assets
                 ./bundled_sounds
                 ./scripts/install.sh
+                ./src/server/api/plugin_page_bridge.js
                 ./tests/fixtures/acp-events.jsonl
                 ./tests/fixtures/app-dirs
                 ./tests/fixtures/cli-read
