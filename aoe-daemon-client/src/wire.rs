@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::{SessionScope, View};
 
 /// Current `AgentProfileWire` shape version. Bump when a field is renamed, removed or retyped.
-pub const WIRE_VERSION: u32 = 2;
+pub const WIRE_VERSION: u32 = 3;
 
 /// `SpecialTitles` as sent to clients.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -45,7 +45,7 @@ pub struct StartupErrorHintWire {
 }
 
 /// The client-facing agent profile, sent on each session as `agent_profile`.
-/// The fullscreen probe declaration, lifecycle and one-shot banner patterns are not part of it.
+/// The lifecycle and one-shot banner patterns are not part of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct AgentProfileWire {
@@ -76,8 +76,6 @@ pub struct AgentProfileWire {
     pub memory_path_bounded: bool,
     pub mobile_monitor_only: bool,
     pub free_text_options: Option<FreeTextOptionsWire>,
-    /// Result of the profile's fullscreen probe, evaluated by the daemon.
-    pub fullscreen: bool,
     /// Without a reset time, the usage-limit banner quotes the agent's own status.
     pub use_agent_wording: bool,
     pub sign_in: Option<SignInWire>,
@@ -110,7 +108,6 @@ impl Default for AgentProfileWire {
             memory_path_bounded: Default::default(),
             mobile_monitor_only: Default::default(),
             free_text_options: Default::default(),
-            fullscreen: Default::default(),
             use_agent_wording: true,
             sign_in: Default::default(),
             startup_error_hints: Default::default(),
@@ -1220,6 +1217,19 @@ pub struct McpLoginAttemptStatus {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpLoginUnusedReason {
+    AuthorizationHeader,
+    UnsupportedTransport,
+    InvalidUrl,
+    UrlChanged,
+    ServerRemoved,
+    ProjectConfigUntrusted,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpLoginSummary {
     pub id: String,
@@ -1229,6 +1239,8 @@ pub struct McpLoginSummary {
     pub resource_origin: String,
     pub needs_login: bool,
     pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused_reason: Option<McpLoginUnusedReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2826,9 +2838,8 @@ pub struct SessionResponse {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keeps_context: bool,
     /// The server-side profile of the agent that classifies this session's
-    /// prompts and tool calls: reset and compact aliases, capability gates, card
-    /// aliases and the evaluated fullscreen setting. Clients read it instead of
-    /// mirroring the per-agent tables.
+    /// prompts and tool calls: reset and compact aliases, capability gates and card
+    /// aliases. Clients read it instead of mirroring the per-agent tables.
     #[serde(default)]
     pub agent_profile: AgentProfileWire,
     /// Repos in the multi-repo workspace (empty for single-repo sessions).

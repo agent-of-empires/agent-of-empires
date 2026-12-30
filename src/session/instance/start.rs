@@ -3691,7 +3691,6 @@ preassign = true
         assert!(!command.contains(r#""--fork""#), "{command}");
         assert!(!command.contains(PARENT), "{command}");
     }
-
     #[cfg(unix)]
     use crate::session::instance::test_helpers::frozen_test_helper;
 

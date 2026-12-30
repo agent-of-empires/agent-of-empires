@@ -126,6 +126,47 @@ test.describe("Multi-session workspace trash", () => {
       .toEqual([expect.objectContaining({ session_ids: ["sess-a"], delete_worktree: false, delete_branch: false })]);
   });
 
+  test("Escape closes the trash row menu and leaves Trash open", async ({ page }) => {
+    await install(page, workspace({ id: "sess-a", groupPath: "alpha", trashed: true }));
+    await page.goto("/");
+    await openTrash(page);
+    await trashRows(page).first().click({ button: "right" });
+    const menu = page.getByTestId("sidebar-trash-context-menu");
+    await expect(menu).toBeVisible();
+    await page.keyboard.down("Escape");
+    await expect(menu).toBeHidden();
+    // A second keydown without a keyup is a repeat.
+    await page.keyboard.down("Escape");
+    await page.keyboard.up("Escape");
+    await expect(page.getByTestId("sidebar-trash-menu")).toBeVisible();
+  });
+
+  test("Escape on a trash menu item returns focus to the button that opened the menu", async ({ page }) => {
+    await install(page, workspace({ id: "sess-a", groupPath: "alpha", trashed: true }));
+    await page.goto("/");
+    await openTrash(page);
+    const menu = page.getByTestId("sidebar-trash-context-menu");
+    const restore = trashRows(page).first().getByTestId("sidebar-trash-restore");
+    await restore.focus();
+    // The menu key fires contextmenu on the focused button.
+    await restore.evaluate((el) =>
+      el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 200, clientY: 300 })),
+    );
+    await menu.getByTestId("sidebar-trash-context-menu-open").focus();
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+    await expect(restore).toBeFocused();
+
+    await trashRows(page)
+      .first()
+      .click({ button: "right", position: { x: 4, y: 4 } });
+    await menu.getByTestId("sidebar-trash-context-menu-open").focus();
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+    await expect(trashRows(page).first().getByTestId("sidebar-trash-open")).toBeFocused();
+    await expect(page.getByTestId("sidebar-trash-menu")).toBeVisible();
+  });
+
   test("permanent Delete purges every session of a trashed workspace (#2530)", async ({ page }) => {
     const handle = await install(
       page,

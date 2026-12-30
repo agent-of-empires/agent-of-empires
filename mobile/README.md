@@ -62,9 +62,14 @@ npm test
 swift test --package-path modules/aoe-push   # opens a message made by aoe's Rust code; on a Mac or on Linux
 ```
 
-- A server is added by its address, which must be https, or by scanning the code of Add a device or
-  `aoe serve --remote`. The app first looks whether aoe answers there, or a sign-in in front of it at the same address
-  (`src/lookAt.ts`). A sign-in at another address can't be used in the app, so such a server is refused.
+- A server is added by its address, which must be https, or by the code of Add a device or `aoe serve
+  --remote`: scanned, typed beside the address, or pasted as a link (`src/scan.ts`). The app first looks
+  whether aoe answers there, or a sign-in in front of it at the same address (`src/lookAt.ts`). A sign-in at
+  another address can't be used in the app, so such a server is refused.
+- The list of servers goes to another device as an `aoe://servers` link with names and addresses, no sign-in
+  (`src/listLink.ts`). Anybody can make such a link, so it adds nothing before its addresses were shown.
+- On a Mac the scan shows the cameras by name, its own first and an iPhone last (`modules/aoe-mac`). Nothing of the
+  picture is kept.
 - A server signs in on its own page, in the app's web view. The app never sees a passphrase, and drops a scanned code or
   token once its page has loaded. It stores the servers' names, addresses and colors, which one was used last, and its
   own settings.

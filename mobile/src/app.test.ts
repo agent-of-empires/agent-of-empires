@@ -17,7 +17,8 @@ import { keyboardState, type KeyboardState } from "./keyboard.ts";
 import { leadsTo, linkTarget, windowTarget } from "./links.ts";
 import { openingView } from "./opening.ts";
 import { parseServer, readStoredServers, serverList, type Server } from "./servers.ts";
-import { readScan } from "./scan.ts";
+import { listLink, MOST, readList } from "./listLink.ts";
+import { readScan, readTyped } from "./scan.ts";
 import { countWaiting } from "./sessions.ts";
 import { PAGE_COLORS, readStoredLooks, type Look } from "./theme.ts";
 import { loadAgain, Questions } from "./unsaved.ts";
@@ -104,6 +105,113 @@ test("only the links aoe makes are read from a QR code", () => {
   ]) {
     assert.equal(readScan(text, [HOME]).ok, false, text);
   }
+  const local = "http://localhost:8080/?token=abc";
+  assert.deepEqual([readScan(local, []).ok, readScan(local, [], true).ok], [false, true], "only where aoe can run");
+});
+
+test("an address with a code signs in like a scan, also a pasted link, and an address alone does not", () => {
+  const signsIn = "https://work.example.ts.net/login#code=";
+  for (const [address, code] of [
+    ["work.example.ts.net", " bcdf-ghjk "],
+    ["https://work.example.ts.net/", "BCDF GHJK"],
+    ["work.example.ts.net/login#code=BCDF-GHJK", ""],
+  ] as const) {
+    const read = readTyped(address, code, [HOME]);
+    assert.ok(read?.ok && read.oneTime && !read.known, address);
+    assert.equal(read.firstUrl.replace(/-/g, "").toUpperCase(), `${signsIn}BCDFGHJK`.replace(/-/g, "").toUpperCase());
+  }
+  const again = readTyped(HOME.origin, "BCDF-GHJK", [HOME]);
+  assert.ok(again?.ok && again.known, "a server of the list can be signed in again");
+  assert.equal(readTyped("work.example.ts.net", "", [HOME]), null);
+  for (const [address, code] of [
+    ["work.example.ts.net", "BCDF"],
+    ["", "BCDF-GHJK"],
+  ] as const) {
+    assert.equal(readTyped(address, code, [HOME])?.ok, false, `${address} ${code}`);
+  }
+});
+
+test("an address that looks like another server's is refused, with a code and without", () => {
+  const other = "https://other.example";
+  for (const address of [
+    "https://work.example.ts.net@other.example",
+    "work.example.ts.net:443@other.example",
+    "https://work.example.ts.net:x@other.example/login#code=BCDF-GHJK",
+    "https://work.example.ts.net\t.other.example",
+    "https://work.example.ts.net\u200b.other.example",
+    "https://work\u00ad.example.ts.net",
+    "https://other.example/\u202eten.st.elpmaxe.krow//:sptth",
+  ]) {
+    assert.equal(readTyped(address, "BCDF-GHJK", [HOME])?.ok, false, address);
+    assert.equal(readTyped(address, "", [HOME])?.ok ?? parseServer(address, "", [HOME]).ok, false, address);
+  }
+  // Only the code goes on without another question.
+  for (const more of [
+    "/https://work.example.ts.net",
+    "/@work.example.ts.net",
+    "\\@work.example.ts.net",
+    "?work",
+    "#work",
+  ]) {
+    assert.equal(readTyped(other + more, "BCDF-GHJK", [HOME])?.ok, false, more);
+  }
+  assert.ok(readTyped(`${other}/login`, "BCDF-GHJK", [HOME])?.ok);
+  const refused = parseServer("https://work.example.ts.net@other.example", "", []);
+  assert.match(refused.ok ? "" : refused.error, /leads to other\.example/);
+});
+
+test("a list is sent only as another device can read it", () => {
+  const many = (n: number) => Array.from({ length: n }, (_, i) => ({ origin: `https://s${i}.example`, name: `s${i}` }));
+  const here = ["http://localhost:8080", "https://localhost", "https://dev.localhost", "https://127.0.0.1:8443", "https://[::1]"].map(
+    (origin) => ({ origin, name: "here" }),
+  );
+  const full = listLink([...many(MOST), ...here]);
+  const read = full.ok ? readList(full.link, []) : null;
+  assert.equal(read?.ok && read.add.length, MOST);
+  for (const servers of [[], here, many(MOST + 1)]) {
+    assert.equal(listLink(servers).ok, false, `${servers.length}`);
+  }
+});
+
+test("a sent list holds no sign-in, adds nothing twice, and says what it can't add", () => {
+  const work = { origin: "https://work.example.ts.net", name: "work & play" };
+  const local = { origin: "http://localhost:8080", name: "here" };
+  const link = (servers: Server[]) => {
+    const sent = listLink(servers);
+    return sent.ok ? sent.link : assert.fail(sent.error);
+  };
+  assert.deepEqual(readList(` ${link([HOME, work, local, work])}\n`, [HOME]), {
+    ok: true,
+    add: [work],
+    known: [HOME],
+    refused: [],
+  });
+  const other = readList(link([{ origin: `${HOME.origin}:8443`, name: "second" }]), [HOME]);
+  assert.ok(other?.ok && other.add.length === 0 && other.refused.length === 1);
+  const forged = (...entries: unknown[]) => `aoe://servers#${encodeURIComponent(JSON.stringify(entries))}`;
+  for (const text of [
+    "aoe://servers#%",
+    forged(),
+    forged(["https://work.example.ts.net/?token=abc", "work"]),
+    forged(["https://work.example.ts.net@evil.example", "work"]),
+    forged(["http://192.0.2.7", "work"]),
+  ]) {
+    assert.equal(readList(text, [HOME])?.ok, false, text);
+  }
+  assert.equal(readList("https://work.example.ts.net", [HOME]), null);
+
+  const names = (...given: string[]) => {
+    const saved = [HOME, { origin: "https://other.example", name: "s3.example" }];
+    const read = readList(forged(...given.map((name, i) => [`https://s${i}.example`, name])), saved);
+    return read?.ok ? read.add.map((s) => s.name) : null;
+  };
+  assert.deepEqual(names("st\u200bu\u202edio\u0007", " Studio ", "\u200b\u200b"), [
+    "studio",
+    "s1.example",
+    "s2.example",
+  ]);
+  assert.deepEqual(names(" MINI", "mini.example.ts.net", "S0.example"), ["s0.example", "s1.example", "s2.example"]);
+  assert.equal(names("a", "b", "c", "mini")?.[3], "s3.example (2)", "the address is somebody's name too");
 });
 
 test("another site never opens in the page that holds the sign-in, and a server of the list opens in the app", () => {
