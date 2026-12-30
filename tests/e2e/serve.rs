@@ -3838,6 +3838,27 @@ fn cli_serve_controls_skip_migrations_and_lock() {
 
 #[test]
 #[parallel]
+fn daemon_start_deletes_the_worker_log_of_a_dead_session() {
+    let mut h = TuiTestHarness::new("serve_reclaims_dead_worker_log");
+    h.remove_env("AOE_DAEMON_URL");
+    h.stop_daemon_on_drop();
+    let app = app_dir_in(h.home_path());
+    std::fs::write(app.join("profiles/default/sessions.json"), "[]").unwrap();
+    let workers = app.join("acp-workers");
+    std::fs::create_dir_all(&workers).unwrap();
+    let log = workers.join("deadbeefdeadbeef.log");
+    std::fs::write(&log, "left by a deleted session\n").unwrap();
+    h.start_daemon();
+
+    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        (!log.exists())
+            .then_some(())
+            .ok_or_else(|| format!("{} still exists", log.display()))
+    });
+}
+
+#[test]
+#[parallel]
 fn tui_new_passphrase_is_saved_only_for_the_running_successor() {
     use std::os::unix::fs::PermissionsExt;
 

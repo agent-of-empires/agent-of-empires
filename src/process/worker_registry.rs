@@ -588,6 +588,10 @@ fn load_strict_unlocked(session_id: &str) -> Result<Option<WorkerRecord>> {
     }
 }
 
+pub fn remove_dead_logs() -> Result<usize> {
+    Ok(0)
+}
+
 pub fn list() -> Result<Vec<WorkerRecord>> {
     let dir = workers_dir()?;
     let mut out = Vec::new();
@@ -1779,5 +1783,47 @@ mod tests {
         remove_proxy_launch_config("sess-a", &own).unwrap();
         assert!(!own.exists());
         remove_proxy_launch_config("sess-a", &own).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn remove_dead_logs_deletes_only_the_logs_of_deleted_sessions() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let registry = |profile: &str| {
+            let dir = crate::session::get_profile_dir(profile).unwrap();
+            dir.join("sessions.json")
+        };
+        let work = r#"[{"id":"aaaaaaaaaaaaaaaa"}]"#;
+        let home = r#"[{"id":"bbbbbbbbbbbbbbbb","trashed_at":"2026-01-01T00:00:00Z"}]"#;
+        std::fs::write(registry("work"), work).unwrap();
+        std::fs::write(registry("home"), "[{").unwrap();
+        let files = [
+            ("dddddddddddddddd.log", false),
+            ("dddddddddddddddd.log.1", false),
+            ("dddddddddddddddd.log.2", false),
+            ("dddddddddddddddd.lock", true),
+            ("dddddddddddddddd.log.lock", true),
+            ("aaaaaaaaaaaaaaaa.log", true),
+            ("bbbbbbbbbbbbbbbb.log", true),
+            ("cccccccccccccccc.json", true),
+            ("cccccccccccccccc.log", true),
+            ("None.log", true),
+            ("__probe__claude.log", true),
+        ];
+        let dir = workers_dir().unwrap();
+        for (name, _) in files {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+
+        assert!(remove_dead_logs().is_err());
+        for (name, _) in files {
+            assert!(dir.join(name).exists(), "{name}");
+        }
+
+        std::fs::write(registry("home"), home).unwrap();
+        assert_eq!(remove_dead_logs().unwrap(), 3);
+        for (name, survives) in files {
+            assert_eq!(dir.join(name).exists(), survives, "{name}");
+        }
     }
 }
