@@ -707,9 +707,11 @@ pub(crate) async fn reconcile_worktree_paths(
         })
         .map(|row| (row.id.clone(), row.project_path.clone()))
         .collect();
+    let shutdown = state.shutdown.clone();
     let missing = tokio::task::spawn_blocking(move || {
         managed
             .into_iter()
+            .take_while(|_| !shutdown.is_cancelled())
             .filter(|(_, path)| !std::path::Path::new(path).exists())
             .map(|(id, _)| id)
             .collect::<Vec<_>>()
@@ -792,8 +794,9 @@ pub(crate) async fn reconcile_trashed_worktrees(
         .filter(|row| row.is_trashed())
         .cloned()
         .collect();
+    let shutdown = state.shutdown.clone();
     let candidates = tokio::task::spawn_blocking(move || {
-        crate::session::trash::rows_needing_reconcile(&trashed)
+        crate::session::trash::rows_needing_reconcile(&trashed, || shutdown.is_cancelled())
     })
     .await
     .unwrap_or_default();

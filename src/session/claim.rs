@@ -75,8 +75,7 @@ pub fn finalize_restore_commit(
     all: &mut [Instance],
     id: &str,
     generation: u64,
-    project_path: &str,
-    pre_trash_project_path: &Option<String>,
+    restored: &Instance,
 ) -> RestoreCommit {
     let Some(stored) = all.iter_mut().find(|instance| instance.id == id) else {
         return RestoreCommit::AlreadyGone;
@@ -84,8 +83,12 @@ pub fn finalize_restore_commit(
     if !stored.lifecycle_reservation_is_owned(LifecycleOperation::Restore, generation) {
         return RestoreCommit::Superseded;
     }
-    stored.project_path = project_path.to_string();
-    stored.pre_trash_project_path = pre_trash_project_path.clone();
+    stored.project_path = restored.project_path.clone();
+    stored.pre_trash_project_path = restored.pre_trash_project_path.clone();
+    // A restore can give up the checkout, never claim one.
+    if let (Some(stored), Some(restored)) = (&mut stored.worktree_info, &restored.worktree_info) {
+        stored.managed_by_aoe &= restored.managed_by_aoe;
+    }
     stored.untrash();
     stored.status = super::Status::Stopped;
     stored.release_lifecycle_reservation_if_owned(LifecycleOperation::Restore, generation);
@@ -212,6 +215,17 @@ mod tests {
                 now,
             )
             .unwrap();
+        row.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: "feature".into(),
+            main_repo_path: "/tmp/main".into(),
+            managed_by_aoe: true,
+            created_at: Timestamp::now(),
+            base_branch: None,
+        });
+        let mut restored = row.clone();
+        restored.project_path = "/tmp/restored".into();
+        // The restore could not confirm the checkout.
+        restored.worktree_info.as_mut().unwrap().managed_by_aoe = false;
         let mut instances = vec![row];
 
         assert_eq!(
@@ -237,6 +251,7 @@ mod tests {
             RestoreCommit::Committed,
         );
         assert!(!instances[0].is_trashed());
+        assert!(!instances[0].worktree_info.as_ref().unwrap().managed_by_aoe);
         assert_eq!(instances[0].status, super::super::Status::Stopped);
         assert_eq!(instances[0].project_path, "/tmp/restored");
         assert_eq!(instances[0].lifecycle_reservation, None);

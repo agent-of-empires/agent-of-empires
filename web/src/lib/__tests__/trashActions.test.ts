@@ -9,6 +9,7 @@ vi.mock("../api", () => ({
 import { deleteWorkspace, restoreSession, trashSession } from "../api";
 import {
   deleteWorkspaceSessions,
+  keptFilesNotice,
   restoreSessions,
   sessionsSharingWorktree,
   trashedWorkspaceRestoreIds,
@@ -31,6 +32,18 @@ beforeEach(() => {
 });
 
 afterEach(() => vi.clearAllMocks());
+
+describe("keptFilesNotice", () => {
+  it("counts the entries that left something on disk and ignores what was removed", () => {
+    const removed = ["Worktree removed", "Branch 'a' deleted"];
+    const kept = ["Files at /a and the branch were kept", "Branch 'b' kept; its worktree was preserved"];
+    expect(keptFilesNotice([removed])).toBeNull();
+    expect(keptFilesNotice([removed, kept])).toBe(kept[0]);
+    expect(keptFilesNotice([kept, ["Worktree preserved at /c"]])).toBe(
+      `Files or branches were kept for 2 trash entries. One: ${kept[0]}`,
+    );
+  });
+});
 
 describe("trash and restore loops (#2489)", () => {
   const notifier = () => ({ info: vi.fn(), error: vi.fn() });

@@ -441,8 +441,8 @@ fn moved_back_record(inst: &Instance, original: &Path) -> Option<PathBuf> {
 }
 
 /// Whether a restore may take `original` as the checkout. It also accepts a worktree that git records
-/// there, as an interrupted restore leaves it. The user can have made that one, so nothing that leads
-/// to a purge may accept it.
+/// there, as an interrupted restore leaves it. The user can have made that one, so a restored row
+/// owns it only with the session's mark ([`left_in_place`]).
 fn is_own_checkout(inst: &Instance, original: &Path) -> bool {
     moved_back_record(inst, original)
         .is_some_and(|admin| is_marked(inst, &admin) || matches!(marked_record(inst), Ok(None)))
@@ -677,7 +677,9 @@ fn unproven_checkout_advice(inst: &Instance, holding: &Path, retry_with: Retry) 
     if occupied && matches!(holding_record(inst), Ok(None)) {
         return format!(
             "{why}. Move those files somewhere else and the session's checkout to {original}, both \
-             with `git worktree move`, and {retry}"
+             with `mv` (for a worktree, then run `git -C {} worktree repair '<new path>'`), and \
+             {retry}",
+            main_repo_arg(inst)
         );
     }
     if holding.exists() && !occupied {
@@ -690,7 +692,9 @@ fn unproven_checkout_advice(inst: &Instance, holding: &Path, retry_with: Retry) 
     }
     if holding.exists() {
         return format!(
-            "{why}; move those files somewhere else (a worktree with `git worktree move`) and {retry}"
+            "{why}; move those files somewhere else with `mv` (for a worktree, then run `git -C {} \
+             worktree repair '<new path>'`) and {retry}",
+            main_repo_arg(inst)
         );
     }
     let remove_record = remove_record(inst, holding);
@@ -702,21 +706,22 @@ fn unproven_checkout_advice(inst: &Instance, holding: &Path, retry_with: Retry) 
     }
     if matches!(retry_with, Retry::Trash) {
         return format!(
-            "{why}. Move those files somewhere else (a worktree with `git worktree move`). Then, if \
-             you moved the session's checkout, move it to {original}; if you deleted it, run \
-             `{remove_record}`. Then {retry}"
+            "{why}. Move those files somewhere else with `mv` (for a worktree, then run `git -C {} \
+             worktree repair '<new path>'`). Then, if you moved the session's checkout, move it to \
+             {original}; if you deleted it, run `{remove_record}`. Then {retry}",
+            main_repo_arg(inst)
         );
     }
     let branch = inst.worktree_info.as_ref().map_or("", |info| &info.branch);
     format!(
-        "{why}. If you moved the session's checkout, move those files somewhere else (a worktree \
-         with `git worktree move`), move the checkout to {original} and {retry}. If you deleted it, \
-         run `{remove_record}`. Restore then uses a worktree of branch '{branch}' at {original}; if \
-         there is none, move those files away and make one with `git -C {} worktree add {} {}`, then \
-         {retry}",
-        main_repo_arg(inst),
+        "{why}. If you moved the session's checkout, move those files somewhere else with `mv` (for \
+         a worktree, then run `git -C {repo} worktree repair '<new path>'`), move the checkout to \
+         {original} and {retry}. If you deleted it, run `{remove_record}`. Restore then uses a \
+         worktree of branch '{branch}' at {original}; if there is none, move those files away and \
+         make one with `git -C {repo} worktree add {} {}`, then {retry}",
         shell_escape(original),
-        shell_escape(branch)
+        shell_escape(branch),
+        repo = main_repo_arg(inst)
     )
 }
 
@@ -881,12 +886,7 @@ fn point_at_original(
 fn accept_at_original(inst: &mut Instance, original: &Path) -> RestoreOutcome {
     let from = PathBuf::from(&inst.project_path);
     match point_at_original(inst, original) {
-        Ok(None) => RestoreOutcome::NoChange,
-        Ok(warning) => RestoreOutcome::Restored {
-            from,
-            to: original.to_path_buf(),
-            warning,
-        },
+        Ok(degraded) => left_in_place(inst, from, degraded),
         Err(error) => RestoreOutcome::Failed {
             reason: format!(
                 "the checkout is back at {}, but git could not repair its links to the \
@@ -895,6 +895,43 @@ fn accept_at_original(inst: &mut Instance, original: &Path) -> RestoreOutcome {
                 original.display()
             ),
         },
+    }
+}
+
+/// The result for a checkout that Restore did not move itself. Without the session's mark on what is
+/// there, the row stops owning it: a later delete keeps the files and the branch, and nothing looks
+/// for a checkout of that branch elsewhere.
+fn left_in_place(inst: &mut Instance, from: PathBuf, degraded: Option<String>) -> RestoreOutcome {
+    let to = PathBuf::from(&inst.project_path);
+    // Nothing there: a checkout that moved with git still has the mark.
+    let checkout = if to.exists() {
+        Some(to.clone())
+    } else {
+        marked_record(inst)
+            .ok()
+            .flatten()
+            .and_then(|admin| recorded_path(&admin).ok().flatten())
+    };
+    let unverified = is_managed_single_worktree(inst)
+        && !is_protected_default_branch(inst)
+        && !checkout.is_some_and(|path| is_verified_checkout(inst, &path));
+    let disowned = unverified.then(|| {
+        if let Some(info) = inst.worktree_info.as_mut() {
+            info.managed_by_aoe = false;
+        }
+        format!(
+            "aoe cannot confirm that {} holds the checkout it made, so deleting this session will \
+             keep those files and the branch",
+            to.display()
+        )
+    });
+    match degraded
+        .into_iter()
+        .chain(disowned)
+        .reduce(|first, second| format!("{first}. {second}"))
+    {
+        None => RestoreOutcome::NoChange,
+        warning => RestoreOutcome::Restored { from, to, warning },
     }
 }
 
@@ -1041,7 +1078,7 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
         return accept_at_original(inst, Path::new(&current));
     }
     let Some(original) = inst.pre_trash_project_path.clone() else {
-        return RestoreOutcome::NoChange;
+        return left_in_place(inst, PathBuf::from(current), None);
     };
     let original = PathBuf::from(original);
     let current = PathBuf::from(&inst.project_path);
@@ -1049,7 +1086,7 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
         // Never actually moved (relocation failed at trash time), or already
         // back. Drop the marker so the row looks un-relocated again.
         inst.pre_trash_project_path = None;
-        return RestoreOutcome::NoChange;
+        return left_in_place(inst, current, None);
     }
     // Without any mark it is trash from an older version, which must stay restorable.
     if current.exists()
@@ -1065,9 +1102,10 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
         return RestoreOutcome::Failed {
             reason: format!(
                 "the files at {} are not this session's checkout. The session is still in the \
-                 trash. Move those files somewhere else (a worktree with `git worktree move`), \
-                 move the checkout to {} and restore again",
+                 trash. Move those files somewhere else with `mv` (for a worktree, then run `git -C \
+                 {} worktree repair '<new path>'`), move the checkout to {} and restore again",
                 current.display(),
+                main_repo_arg(inst),
                 original.display()
             ),
         };
@@ -1214,9 +1252,10 @@ fn plan_trashed_reconcile(inst: &Instance) -> ReconcilePlan {
 /// Ids of the trashed rows that a reconcile would change. Opens each main repo once.
 ///
 /// BLOCKING: stats every row's checkout.
-pub fn rows_needing_reconcile(rows: &[Instance]) -> Vec<String> {
+pub fn rows_needing_reconcile(rows: &[Instance], cancelled: impl Fn() -> bool) -> Vec<String> {
     let mut cache = ProtectedBranchCache::default();
     rows.iter()
+        .take_while(|_| !cancelled())
         .filter(|row| plan_trashed_reconcile_cached(row, &mut cache) != ReconcilePlan::Nothing)
         .map(|row| row.id.clone())
         .collect()
@@ -2105,9 +2144,19 @@ mod tests {
                 std::fs::remove_dir_all(&moved).unwrap();
                 git(&["worktree", "remove", "-f", "-f", &holding]);
                 let restored = restore_worktree_location(&mut inst);
-                assert!(matches!(restored, RestoreOutcome::NoChange), "{restored:?}");
+                // The session's checkout is gone, so the row does not own the one that took its path.
+                assert!(
+                    matches!(
+                        restored,
+                        RestoreOutcome::Restored {
+                            warning: Some(_),
+                            ..
+                        }
+                    ),
+                    "{restored:?}"
+                );
                 assert_eq!(inst.project_path, original);
-                assert!(trashed_worktree_location_is_verified(&inst));
+                assert!(!inst.worktree_info.as_ref().unwrap().managed_by_aoe);
                 continue;
             }
 
@@ -2743,6 +2792,8 @@ mod tests {
         })
     }
 
+    /// The user removed the session's checkout and made their own worktree of the branch at the path.
+    /// Restore may put the session on it, but a later delete keeps it and its branch.
     #[test]
     fn purge_removes_relocated_worktree() {
         let _app_guard = crate::session::test_support::isolate_app_dir();

@@ -1212,8 +1212,7 @@ pub async fn restore_session(
                     rows,
                     &worker_id,
                     generation,
-                    &instance.project_path,
-                    &instance.pre_trash_project_path,
+                    &instance,
                 ) {
                     crate::session::claim::RestoreCommit::Committed => Ok(()),
                     crate::session::claim::RestoreCommit::AlreadyGone => {
@@ -1225,7 +1224,7 @@ pub async fn restore_session(
                 }
             })?;
             if let Some(warning) = &warning {
-                tracing::warn!(target: "http.api.sessions", session = %worker_id, %warning, "restored worktree is degraded");
+                tracing::warn!(target: "http.api.sessions", session = %worker_id, %warning, "restore reported a warning");
             }
             Ok(crate::daemon::RestoreOutcome::Restored { warning })
         })

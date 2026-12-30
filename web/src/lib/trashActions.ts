@@ -23,6 +23,16 @@ export interface Notifier {
   info?: (message: string) => void;
 }
 
+/** One notice for what emptying the trash left on disk, from each entry's messages. */
+export function keptFilesNotice(entries: string[][]): string | null {
+  const kept = entries.flatMap((messages) => {
+    const first = messages.find((message) => /\b(kept|preserved|retained)\b/.test(message));
+    return first ? [first] : [];
+  });
+  if (kept.length === 0) return null;
+  return kept.length === 1 ? kept[0]! : `Files or branches were kept for ${kept.length} trash entries. One: ${kept[0]}`;
+}
+
 export interface TrashRecoveryTarget extends TrashRetryConsent {
   id: string;
   title: string;
