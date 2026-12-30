@@ -4561,6 +4561,32 @@ fn backup_beside(path: &Path, marker: &str) -> Result<Option<PathBuf>> {
         .ok_or_else(|| anyhow!("a file to back up needs a name: {}", path.display()))?;
     let backups = backups_beside(path, marker)
         .with_context(|| format!("failed listing backups beside {}", path.display()))?;
+    let stamp = next_backup_stamp(&backups)?;
+    // Not `atomic_write_verified`: that resolves the name first, so a link
+    // planted at it between the scan and the write sends the copy outside the
+    // profile directory. This renames inside the directory it already opened.
+    let mut name = file_name.to_os_string();
+    name.push(format!("{marker}{stamp}"));
+    let backup = path.with_file_name(&name);
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("a file to back up needs a parent: {}", path.display()))?;
+    replace_file_no_follow_as(
+        parent,
+        Path::new(&name),
+        &bytes,
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
+    )?;
+    // The copy is on disk, so what remains only tidies the siblings. A prune
+    // that cannot run is worth a line, not a failed backup.
+    if let Err(error) = prune_backups_beside(path, &backups, sync_resolved_parent_directory) {
+        tracing::warn!(target: "session.store", %error, path = %path.display(), "backups not pruned");
+    }
+    Ok(Some(backup))
+}
+
+/// A free stamp for the next copy beside `backups`, which are sorted.
+fn next_backup_stamp<T>(backups: &[(u128, T)]) -> Result<u128> {
     // Above every sibling while the stamp space leaves room, so a copy taken in
     // the same millisecond as the last one cannot land on it. Only `u128::MAX`
     // leaves no room above; the search then takes a free stamp at the clock,
@@ -4585,27 +4611,42 @@ fn backup_beside(path: &Path, marker: &str) -> Result<Option<PathBuf>> {
             stamp = next;
         }
     }
-    // Not `atomic_write_verified`: that resolves the name first, so a link
-    // planted at it between the scan and the write sends the copy outside the
-    // profile directory. This renames inside the directory it already opened.
+    Ok(stamp)
+}
+
+/// The stamp of a backup called `name`. Matched on the raw bytes the writer will use, so a
+/// non-UTF-8 name scans the copies it actually made instead of silently finding none.
+fn backup_stamp(name: &std::ffi::OsStr, prefix: &std::ffi::OsStr) -> Option<u128> {
+    let stamp = name
+        .as_encoded_bytes()
+        .strip_prefix(prefix.as_encoded_bytes())?;
+    std::str::from_utf8(stamp).ok()?.parse().ok()
+}
+
+/// [`backup_before_migration`] for a caller that holds the directory open and has read `bytes`
+/// from the file it will replace, so a link that moves meanwhile cannot redirect the copy.
+pub(crate) fn backup_pinned_before_migration(
+    directory: &super::anchored_fs::AnchoredDir,
+    file_name: &std::ffi::OsStr,
+    bytes: &[u8],
+) -> Result<()> {
     let mut name = file_name.to_os_string();
-    name.push(format!("{marker}{stamp}"));
-    let backup = path.with_file_name(&name);
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!("a file to back up needs a parent: {}", path.display()))?;
-    replace_file_no_follow_as(
-        parent,
-        Path::new(&name),
-        &bytes,
-        nix::sys::stat::Mode::from_bits_truncate(0o600),
-    )?;
-    // The copy is on disk, so what remains only tidies the siblings. A prune
-    // that cannot run is worth a line, not a failed backup.
-    if let Err(error) = prune_backups_beside(path, &backups, sync_resolved_parent_directory) {
-        tracing::warn!(target: "session.store", %error, path = %path.display(), "backups not pruned");
+    name.push(MIGRATION_BACKUP_MARKER);
+    let mut backups: Vec<_> = directory
+        .read_dir_complete(Path::new(""), usize::MAX)?
+        .into_iter()
+        .filter_map(|entry| Some((backup_stamp(&entry, &name)?, entry)))
+        .collect();
+    backups.sort();
+    name.push(next_backup_stamp(&backups)?.to_string());
+    directory.bind_file(&name)?.replace(bytes)?;
+    let excess = (backups.len() + 1).saturating_sub(BACKUPS_TO_KEEP);
+    for (_, oldest) in &backups[..excess] {
+        if let Err(error) = directory.remove_file(Path::new(oldest)) {
+            tracing::warn!(target: "session.store", %error, path = %directory.path().join(oldest).display(), "old backup not pruned");
+        }
     }
-    Ok(Some(backup))
+    directory.sync().context("syncing the migration backup")
 }
 
 /// The timestamped backups `backup_beside` would write beside `path`, oldest
@@ -4618,20 +4659,11 @@ fn backups_beside(path: &Path, marker: &str) -> Result<Vec<(u128, PathBuf)>> {
     let file_name = path
         .file_name()
         .ok_or_else(|| anyhow!("a file to back up needs a name: {}", path.display()))?;
-    // Matched on the raw bytes the writer will use, so a non-UTF-8 name scans
-    // the copies it actually made instead of silently finding none.
     let mut prefix = file_name.to_os_string();
     prefix.push(marker);
     let mut backups: Vec<(u128, PathBuf)> = fs::read_dir(parent)?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter_map(|candidate| {
-            let name = candidate.file_name()?;
-            let stamp = name
-                .as_encoded_bytes()
-                .strip_prefix(prefix.as_encoded_bytes())?;
-            let timestamp = std::str::from_utf8(stamp).ok()?.parse::<u128>().ok()?;
-            Some((timestamp, candidate))
-        })
+        .filter_map(|candidate| Some((backup_stamp(candidate.file_name()?, &prefix)?, candidate)))
         .collect();
     backups.sort_by_key(|(timestamp, _)| *timestamp);
     Ok(backups)

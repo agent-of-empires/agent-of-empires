@@ -1,6 +1,7 @@
 //! Shared `sessions.json` enumeration and row healing for migrations.
 
-use anyhow::Result;
+use crate::session::{AnchoredDir, ResolvedDataFile, StorageFlock};
+use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,16 +12,80 @@ use tracing::{debug, warn};
 pub(super) fn session_files(app_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     let profiles = app_dir.join("profiles");
-    if profiles.exists() {
+    if profiles.try_exists()? {
         for entry in fs::read_dir(&profiles)? {
             let path = entry?.path();
-            if path.is_dir() {
-                paths.push(path.join("sessions.json"));
+            match fs::metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => paths.push(path.join("sessions.json")),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("reading {}", path.display()))
+                }
             }
         }
     }
     paths.push(app_dir.join("sessions.json"));
     Ok(paths)
+}
+
+/// Lock and back up beside the profile's link, as Storage does. Resolve its data target once.
+pub(super) struct PinnedSessions {
+    directory: AnchoredDir,
+    pub file: ResolvedDataFile,
+    _lock: StorageFlock,
+}
+
+impl PinnedSessions {
+    fn resolve(path: &Path) -> Result<(AnchoredDir, ResolvedDataFile)> {
+        let directory =
+            AnchoredDir::open_reference(path.parent().context("missing profile directory")?)?;
+        let file =
+            directory.resolve_file(path.file_name().context("missing session file name")?)?;
+        Ok((directory, file))
+    }
+
+    pub(super) fn migrate(path: &Path, apply: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
+        let Some(pinned) = Self::open(path)? else {
+            return Ok(());
+        };
+        apply(&pinned)?;
+        pinned.verify_current(path)
+    }
+
+    fn open(path: &Path) -> Result<Option<Self>> {
+        // Missing files, including dangling links, have no sessions to migrate.
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let (directory, file) = Self::resolve(path)?;
+        let (lock, lock_path) =
+            directory.open_lock(crate::session::STORAGE_LOCK_FILENAME.as_ref())?;
+        let lock = crate::session::acquire_open_storage_flock(lock, &lock_path)?;
+        Ok(Some(Self {
+            directory,
+            file,
+            _lock: lock,
+        }))
+    }
+
+    pub(super) fn backup(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        crate::session::backup_pinned_before_migration(
+            &self.directory,
+            path.file_name().context("missing session file name")?,
+            bytes,
+        )
+    }
+
+    fn verify_current(&self, path: &Path) -> Result<()> {
+        let (directory, file) = Self::resolve(path)?;
+        anyhow::ensure!(
+            self.directory.same_directory(&directory)? && self.file.same_target(&file)?,
+            "{} changed profiles during the upgrade. Start AoE again to finish.",
+            path.display()
+        );
+        Ok(())
+    }
 }
 
 /// A `sessions.json` as a migration that must not lose its rows sees it.
@@ -43,7 +108,7 @@ pub(super) fn read_rows(path: &Path, migration: &str) -> SessionList {
             return SessionList::Unreadable;
         }
     };
-    match serde_json::from_str::<Value>(&content) {
+    match crate::session::serde_helpers::parse_unique(content.as_bytes()) {
         Ok(Value::Array(rows)) => SessionList::Rows(content, rows),
         Ok(_) => {
             warn!(target: "migrations", migration, path = %path.display(), "Preserved a file that is not a session list; repair it and run aoe migrate");
@@ -65,7 +130,7 @@ pub(super) fn heal_rows(
     content: &str,
     mut heal: impl FnMut(&mut Map<String, Value>) -> bool,
 ) -> Result<usize> {
-    let mut document: Value = match serde_json::from_str(content) {
+    let mut document = match crate::session::serde_helpers::parse_unique(content.as_bytes()) {
         Ok(document) => document,
         Err(e) => {
             debug!("failed to parse {}: {e}, skipping", path.display());

@@ -18,27 +18,23 @@ fn run_in(app_dir: &Path) -> Result<()> {
 /// A linked `sessions.json` is read and rewritten at its target, as storage does, under the
 /// profile directory's storage lock.
 fn migrate_file(path: &Path) -> Result<()> {
-    // Follows links, so a dangling link (missing leaf or directory) is skipped like v045.
-    if !path.try_exists()? {
-        return Ok(());
-    }
+    super::sessions_file::PinnedSessions::migrate(path, |pinned| migrate_pinned(path, pinned))
+}
+
+fn migrate_pinned(path: &Path, pinned: &super::sessions_file::PinnedSessions) -> Result<()> {
     let not_regular = || {
         format!(
             "terminal handoff migration requires a regular sessions file: {}",
             path.display()
         )
     };
-    let directory = path.parent().context("sessions file has no parent")?;
-    let _lock =
-        crate::session::acquire_storage_flock(directory, crate::session::STORAGE_LOCK_FILENAME)?;
-    let file =
-        crate::session::anchored_fs::ResolvedDataFile::open(path).with_context(not_regular)?;
+    let file = &pinned.file;
     let Some((mut snapshot, _)) = file.open_read_snapshot().with_context(not_regular)? else {
         return Ok(());
     };
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut snapshot, &mut bytes)?;
-    let mut rows: Value = match serde_json::from_slice(&bytes) {
+    let mut rows = match crate::session::serde_helpers::parse_unique(&bytes) {
         Ok(rows) => rows,
         Err(error) => {
             tracing::warn!(target: "migrations.v060", path = %path.display(), %error, "Preserved unreadable session component; repair it and run aoe migrate");
@@ -94,7 +90,7 @@ fn migrate_file(path: &Path) -> Result<()> {
         }
     }
     if recorded > 0 {
-        crate::session::backup_before_migration(path)?;
+        pinned.backup(path, &bytes)?;
         file.replace_preserving_permissions(serde_json::to_vec_pretty(&rows)?.as_slice())?;
         tracing::info!(target: "migrations.v060", path = %path.display(), recorded, "Recorded terminal handoff outcomes");
     }
@@ -150,6 +146,64 @@ mod tests {
         value["terminal_handoff"] = handoff;
         value["opaque"] = json!({"keep": 17});
         Ok(value)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn later_migrations_do_not_collapse_duplicate_fields_in_a_skipped_handoff() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app = crate::session::get_app_dir()?;
+        let row = Instance::new("pending", "/tmp/repo");
+        let intent = pending(&row, TerminalHandoffContext::Discard);
+        let mut old = written_before(&row, &intent)?;
+        old.as_object_mut()
+            .unwrap()
+            .remove("default_instructions_sent");
+        let raw = json!([old])
+            .to_string()
+            .replacen('{', r#"{"id":"other","#, 1);
+        let path = app.join("sessions.json");
+        std::fs::write(&path, &raw)?;
+        std::fs::write(app.join(".schema_version"), "59")?;
+        crate::migrations::run_migrations()?;
+        assert_eq!(std::fs::read_to_string(path)?, raw);
+        Ok(())
+    }
+
+    #[test]
+    fn switching_away_from_a_damaged_profile_still_requires_a_retry() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let [first, second, alias] =
+            ["first", "second", "alias"].map(|name| root.path().join(name));
+        std::fs::create_dir(&first)?;
+        std::fs::create_dir(&second)?;
+        std::fs::write(first.join("sessions.json"), b"{")?;
+        let row = Instance::new("pending", "/tmp/repo");
+        let intent = pending(&row, TerminalHandoffContext::Discard);
+        let raw = json!([written_before(&row, &intent)?]).to_string();
+        let target = second.join("sessions.json");
+        std::fs::write(&target, &raw)?;
+        std::os::unix::fs::symlink(&first, &alias)?;
+        let held =
+            crate::session::acquire_storage_flock(&first, crate::session::STORAGE_LOCK_FILENAME)?;
+        let path = alias.join("sessions.json");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let migration = std::thread::spawn(move || {
+            let _observer = crate::session::observe_lock_contention_for_test(tx);
+            migrate_file(&path)
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))?;
+        std::fs::remove_file(&alias)?;
+        std::os::unix::fs::symlink(&second, &alias)?;
+        drop(held);
+        assert!(migration.join().unwrap().is_err());
+        assert_eq!(std::fs::read(first.join("sessions.json"))?, b"{");
+        assert_eq!(std::fs::read_to_string(&target)?, raw);
+        migrate_file(&target)?;
+        let rows: Value = serde_json::from_slice(&std::fs::read(target)?)?;
+        assert_eq!(rows[0]["terminal_handoff"]["outcome"], "fresh");
+        Ok(())
     }
 
     #[test]

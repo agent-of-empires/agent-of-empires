@@ -22,7 +22,7 @@ pub(crate) fn profile_locks() -> Result<Vec<crate::session::StorageFlock>> {
         let raw = file.read()?;
         // A backup can be restored before v092 has run.
         let rows = match raw.as_deref() {
-            Some(raw) => serde_json::from_str::<Vec<serde_json::Value>>(raw)
+            Some(raw) => crate::session::serde_helpers::parse_unique_rows(raw.as_bytes())
                 .and_then(|rows| {
                     rows.iter()
                         .map(super::v092_retire_omp_capture_state::decode_row)

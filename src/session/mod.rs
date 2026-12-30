@@ -220,6 +220,7 @@ pub use config::repo_config::{
 };
 pub use projects::{Project, ProjectOverrides, ProjectScope};
 pub use recovery::HookTimeoutScope;
+pub(crate) use storage::backup_pinned_before_migration;
 #[cfg(test)]
 pub(crate) use storage::migration_backups;
 pub use storage::{

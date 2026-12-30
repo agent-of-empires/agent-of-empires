@@ -12,55 +12,51 @@ pub fn run() -> Result<()> {
     // Session files retain exact terminal authority even when their pane is gone.
     let _identity = crate::session::acquire_session_identity_lock()?;
     for path in super::sessions_file::session_files(&app)? {
-        if !path.try_exists()? {
-            continue;
-        }
-        let _storage = crate::session::acquire_storage_flock(
-            path.parent().context("session file has no parent")?,
-            crate::session::STORAGE_LOCK_FILENAME,
-        )?;
-        let file = crate::session::ResolvedDataFile::open(&path)?;
-        let Some(raw) = file.read()? else {
-            continue;
-        };
-        let mut document: Value = match serde_json::from_str(&raw) {
-            Ok(document) => document,
-            Err(error) => {
-                tracing::warn!(target: "migrations.v045", path = %path.display(), %error, "Quarantined unreadable session component; repair it and run aoe migrate");
-                continue;
+        super::sessions_file::PinnedSessions::migrate(&path, |pinned| {
+            let file = &pinned.file;
+            let Some(raw) = file.read()? else {
+                return Ok(());
+            };
+            let mut document = match crate::session::serde_helpers::parse_unique(raw.as_bytes()) {
+                Ok(document) => document,
+                Err(error) => {
+                    tracing::warn!(target: "migrations.v045", path = %path.display(), %error, "Quarantined unreadable session component; repair it and run aoe migrate");
+                    return Ok(());
+                }
+            };
+            let Some(rows) = document.as_array_mut() else {
+                tracing::warn!(target: "migrations.v045", path = %path.display(), "Quarantined invalid session component; repair it and run aoe migrate");
+                return Ok(());
+            };
+            for row in rows.iter().filter_map(Value::as_object) {
+                if let Some(scopes) = row.get("terminal_scopes") {
+                    Option::<Vec<crate::process::worker_registry::ScopeOwnership>>::deserialize(
+                        scopes,
+                    )?;
+                }
             }
-        };
-        let Some(rows) = document.as_array_mut() else {
-            tracing::warn!(target: "migrations.v045", path = %path.display(), "Quarantined invalid session component; repair it and run aoe migrate");
-            continue;
-        };
-        for row in rows.iter().filter_map(Value::as_object) {
-            if let Some(scopes) = row.get("terminal_scopes") {
-                Option::<Vec<crate::process::worker_registry::ScopeOwnership>>::deserialize(
-                    scopes,
-                )?;
+            if rows
+                .iter()
+                .any(|row| super::v092_retire_omp_capture_state::decode_row(row).is_err())
+            {
+                tracing::warn!(target: "migrations.v045", path = %path.display(), "Quarantined invalid session rows; repair them and run aoe migrate");
+                return Ok(());
             }
-        }
-        if rows
-            .iter()
-            .any(|row| super::v092_retire_omp_capture_state::decode_row(row).is_err())
-        {
-            tracing::warn!(target: "migrations.v045", path = %path.display(), "Quarantined invalid session rows; repair them and run aoe migrate");
-            continue;
-        }
-        let mut changed = false;
-        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
-            if !row.contains_key("terminal_scopes") {
-                row.insert("terminal_scopes".into(), Value::Null);
-                changed = true;
+            let mut changed = false;
+            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                if !row.contains_key("terminal_scopes") {
+                    row.insert("terminal_scopes".into(), Value::Null);
+                    changed = true;
+                }
             }
-        }
-        if changed {
-            crate::session::backup_before_migration(&path)?;
-            file.replace(&serde_json::to_vec(rows)?)?;
-            file.sync_parent()?;
-            tracing::info!(target: "migrations.v045", path = %path.display(), "Preserved unresolved legacy terminal scope ownership");
-        }
+            if changed {
+                pinned.backup(&path, raw.as_bytes())?;
+                file.replace(&serde_json::to_vec(rows)?)?;
+                file.sync_parent()?;
+                tracing::info!(target: "migrations.v045", path = %path.display(), "Preserved unresolved legacy terminal scope ownership");
+            }
+            Ok(())
+        })?;
     }
 
     if app.join("acp-workers").try_exists()? {
@@ -137,7 +133,7 @@ pub fn run() -> Result<()> {
             })?;
         }
     }
-    match migrate_journal(&root, &app)? {
+    match migrate_journal(&root)? {
         JournalOutcome::Unchanged => {}
         JournalOutcome::Rewritten => {
             tracing::info!(target: "migrations.v045", "Preserved unresolved legacy purge scope ownership");
@@ -154,11 +150,9 @@ pub(super) enum JournalOutcome {
     Undecodable(anyhow::Error),
 }
 
-pub(super) fn migrate_journal(
-    root: &crate::session::AnchoredDir,
-    app: &Path,
-) -> Result<JournalOutcome> {
-    let file = root.bind_file(crate::session::purge_owners::FILE_NAME.as_ref())?;
+pub(super) fn migrate_journal(root: &crate::session::AnchoredDir) -> Result<JournalOutcome> {
+    let name = crate::session::purge_owners::FILE_NAME.as_ref();
+    let file = root.bind_file(name)?;
     let (lock, path) = file.open_sidecar()?;
     let _lock = crate::session::acquire_open_storage_flock(lock, &path)?;
     let Some((mut snapshot, _)) = file.open_read_snapshot()? else {
@@ -180,7 +174,7 @@ pub(super) fn migrate_journal(
     if encoded.as_ref() == raw.as_slice() {
         return Ok(JournalOutcome::Unchanged);
     }
-    crate::session::backup_before_migration(&app.join(crate::session::purge_owners::FILE_NAME))?;
+    crate::session::backup_pinned_before_migration(root, name, &raw)?;
     file.replace(&encoded)?;
     file.sync_parent()?;
     Ok(JournalOutcome::Rewritten)

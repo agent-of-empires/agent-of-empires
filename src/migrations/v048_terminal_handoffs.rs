@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use serde_json::Value;
 use std::path::Path;
 
 pub fn run() -> Result<()> {
@@ -11,14 +10,12 @@ pub fn run() -> Result<()> {
 }
 
 fn migrate_file(path: &Path) -> Result<()> {
-    // Follows links, so a dangling link (missing leaf or directory) is skipped like v045.
-    if !path.try_exists()? {
-        return Ok(());
-    }
-    let parent = path.parent().context("sessions file has no parent")?;
-    let _lock =
-        crate::session::acquire_storage_flock(parent, crate::session::STORAGE_LOCK_FILENAME)?;
-    let Some((mut file, _)) = crate::session::ResolvedDataFile::open(path)?
+    super::sessions_file::PinnedSessions::migrate(path, |pinned| validate(path, pinned))
+}
+
+fn validate(path: &Path, pinned: &super::sessions_file::PinnedSessions) -> Result<()> {
+    let Some((mut file, _)) = pinned
+        .file
         .open_read_snapshot()
         .with_context(|| format!("terminal handoff migration cannot read {}", path.display()))?
     else {
@@ -26,7 +23,7 @@ fn migrate_file(path: &Path) -> Result<()> {
     };
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut file, &mut bytes)?;
-    let value: Value = match serde_json::from_slice(&bytes) {
+    let value = match crate::session::serde_helpers::parse_unique(&bytes) {
         Ok(value) => value,
         Err(error) => {
             tracing::warn!(target: "migrations.v048", path = %path.display(), %error, "Preserved unreadable session component; repair it and run aoe migrate");
@@ -76,7 +73,7 @@ fn migrate_file(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     #[test]
     fn optional_handoff_forms_preserve_bytes_and_unknown_fields() -> Result<()> {

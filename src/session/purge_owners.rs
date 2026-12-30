@@ -512,8 +512,10 @@ fn open_for(storage: &Storage) -> Result<ResolvedDataFile> {
 
 fn decode(content: Option<&str>) -> Result<Journal> {
     let content = content.context("Pending purge ownership journal is missing")?;
-    let journal =
-        serde_json::from_str::<Journal>(content).context("reading pending purge ownership")?;
+    // Unknown fields include retired ownership evidence. Reject duplicates there too.
+    let journal = super::serde_helpers::parse_unique(content.as_bytes())
+        .and_then(serde_json::from_value::<Journal>)
+        .context("reading pending purge ownership")?;
     anyhow::ensure!(
         journal.version == 3,
         "Unsupported pending purge ownership version"
@@ -683,8 +685,9 @@ pub(crate) fn upcast_journal(
     content: &str,
     input: JournalInput,
 ) -> Result<std::borrow::Cow<'_, [u8]>> {
-    let mut value: serde_json::Value =
-        serde_json::from_str(content).context("Reading pending purge ownership backup")?;
+    // Before the cleanup, which would otherwise hide a repeated field from `decode`.
+    let mut value = super::serde_helpers::parse_unique(content.as_bytes())
+        .context("Reading pending purge ownership backup")?;
     let stripped =
         crate::migrations::v092_retire_omp_capture_state::strip_purge_journal(&mut value);
     match value.get("version").and_then(serde_json::Value::as_u64) {
