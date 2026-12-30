@@ -68,10 +68,17 @@ def verify(archive):
 
 
 @contextlib.contextmanager
-def fixture(routes):
+def fixture(routes, *, release_discovery=True):
+    unexpected = []
+
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            value = routes.get(urllib.parse.urlsplit(self.path).path)
+            path = urllib.parse.urlsplit(self.path).path
+            if not release_discovery and path.startswith("/repos/"):
+                unexpected.append(path)
+                self.send_error(404)
+                return
+            value = routes.get(path)
             if value is None:
                 self.send_error(404)
                 return
@@ -101,6 +108,8 @@ def fixture(routes):
         server.shutdown()
         server.server_close()
         thread.join()
+        if unexpected:
+            raise RuntimeError(f"Pinned install looked up latest releases: {unexpected}")
 
 
 def extract_binary(archive, name, target):
@@ -196,9 +205,15 @@ def exercise(root, installer, previous, name, routes, channel, candidate, archiv
                 if label == "update":
                     run(binary, "update", "-y", *args, env=env)
                 else:
-                    install_env = dict(env, PATH=f"{shim}:{env['PATH']}",
-                                       INSTALL_DIR=str(binary.parent))
-                    run("bash", installer, *args, env=install_env)
+                    install_env = dict(env, PATH=f"{shim}:{env['PATH']}")
+                    if label != "stable":
+                        install_env["INSTALL_DIR"] = str(binary.parent)
+                    if label == "exact":
+                        with fixture(routes, release_discovery=False) as pinned:
+                            install_env["SMOKE_HTTP"] = pinned
+                            run("bash", installer, *args, env=install_env)
+                    else:
+                        run("bash", installer, *args, env=install_env)
                 check_version(binary, expected, env)
                 expected_binary = home / "expected"
                 extract_binary(expected_archive, name, expected_binary)
