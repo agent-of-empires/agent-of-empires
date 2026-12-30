@@ -53,6 +53,7 @@ pub use attach_project::AttachProjectDialog;
 pub use changelog::ChangelogDialog;
 pub use command_palette::{
     builtin_commands, CommandPaletteDialog, PaletteAction, PaletteCommand, PaletteGroup,
+    PendingAnswers, SearchPage, JUMP_TO_SESSION,
 };
 pub use confirm::ConfirmDialog;
 pub use connections::{ConnectionsView, DaemonAttention, SkewRemedy, WebState};

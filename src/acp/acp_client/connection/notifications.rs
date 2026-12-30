@@ -32,7 +32,9 @@ use crate::acp::acp_client::update_events::{
 use crate::acp::acp_client::watchdog::classify_watchdog_notification_signals;
 use crate::acp::acp_client::SessionState;
 use crate::acp::agent_profiles::AgentProfile;
-use crate::acp::aoe_meta::{OverageStatus, Primitive, RateLimitStatus, TurnError, TurnErrorKind};
+use crate::acp::aoe_meta::{
+    OverageStatus, Primitive, RateLimitStatus, RunState, TurnError, TurnErrorKind,
+};
 use crate::acp::background_agent::{spawn_tailer, TailerStart, TranscriptSource};
 use crate::acp::establishment::{
     NativeEstablishmentReceipt, NativeRequestContext, NativeResourceAuthority,
@@ -1057,7 +1059,12 @@ impl Shared {
         Some(update)
     }
 
-    async fn handle_native_notification(&self, update: IngressUpdate, live_current: bool) {
+    async fn handle_native_notification(
+        &self,
+        update: IngressUpdate,
+        live_current: bool,
+        renewal: bool,
+    ) {
         let IngressUpdate {
             mut notification,
             evidence,
@@ -1188,6 +1195,7 @@ impl Shared {
             .map(|source| source.witness)
             .filter(|origin| {
                 !suppress_replay
+                    && !renewal
                     && root_update
                     && !self.ingress.autonomous_negotiated()
                     && evidence.prompt_observation == Some(AcpPromptObservation::NoWrittenPrompt)
@@ -1678,14 +1686,29 @@ impl Shared {
             if !events.is_empty() {
                 self.emit_lifecycle(events, scope.clone()).await;
             }
+            // A lease-only frame updates resources but cannot start an idle turn.
+            let renewal = frame.lifecycle.as_ref().is_some_and(|lifecycle| {
+                let envelope = &lifecycle.envelope;
+                envelope.background_task.as_ref().map(|task| task.state) == Some(RunState::Started)
+                    || envelope.workflow_run.as_ref().map(|run| run.state)
+                        == Some(RunState::Started)
+            }) && matches!(
+                &frame.notification.notification.update,
+                SessionUpdate::ToolCallUpdate(update) if update.fields == Default::default()
+            );
             if self.control.is_some() {
-                self.handle_native_notification(frame.notification, frame.local_prompt_signals)
-                    .await;
+                self.handle_native_notification(
+                    frame.notification,
+                    frame.local_prompt_signals,
+                    renewal,
+                )
+                .await;
             } else {
                 self.handle_adapter_notification(
                     frame.notification.notification,
                     frame.local_prompt_signals,
                     frame.epoch,
+                    renewal,
                 )
                 .await;
             }
@@ -1715,6 +1738,7 @@ impl Shared {
         mut notification: SessionNotification,
         local_prompt_signals: bool,
         epoch: u64,
+        renewal: bool,
     ) {
         let received_ms = received_ms(received_at(&notification.meta), now_ms());
         // Subagent traffic never feeds the root session's dedup or compaction
@@ -1885,6 +1909,7 @@ impl Shared {
         let failed_main_turn = !prompt_active && self.terminal_claim.failed();
         let adopted = self.adopted_turn_active.load(Ordering::Relaxed);
         if !prompt_active
+            && !renewal
             && self.connection_state.loss().is_none()
             && self.between_prompt.observe(
                 lifecycle.as_ref(),
@@ -2929,6 +2954,39 @@ mod tests {
             ends,
             [("b".to_string(), Some(BackgroundTaskStatus::Failed), Some(2))]
         );
+    }
+
+    /// A lease renewal rides on an empty `tool_call_update`; while idle it opens no turn
+    /// (#8468). A real tool update still does.
+    #[tokio::test]
+    async fn a_lease_renewal_opens_no_turn_between_prompts() {
+        use serde_json::json;
+        for (primitive, field) in [
+            (Primitive::BackgroundTask, "background_task"),
+            (Primitive::WorkflowRun, "workflow_run"),
+        ] {
+            let (shared, _event_rx) = echo_shared(false);
+            shared
+                .aoe
+                .begin_connection(true, Handled::from_iter([primitive]));
+            let frame = |key: &str, mut update: serde_json::Value| {
+                update["sessionUpdate"] = json!("tool_call_update");
+                update["toolCallId"] = json!("call");
+                update["_meta"] = json!({"aoe": {"v": 4, "key": key,
+                    field: {"id": "r", "state": "started", "ttl_ms": 60_000}}});
+                decoded(SessionNotification::new(
+                    "native",
+                    serde_json::from_value(update).unwrap(),
+                ))
+            };
+            let opened = || shared.turns_opened.load(Ordering::Relaxed);
+            let renewal = frame("k1", json!({}));
+            shared.handle_notification(renewal, true).await;
+            assert_eq!(opened(), 0, "{field} renewal");
+            let update = frame("k2", json!({"status": "in_progress"}));
+            shared.handle_notification(update, true).await;
+            assert_eq!(opened(), 1, "{field} tool update");
+        }
     }
 
     /// Claude's private results reach the Worker with and without a proxy. Behind one, the typed

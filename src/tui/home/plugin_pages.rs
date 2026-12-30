@@ -153,7 +153,7 @@ impl HomeView {
         if page.state == TerminalPageState::NeedsApproval {
             self.open_plugin_manager_at_cursor();
         } else {
-            self.open_plugin_view(&page, intent, false);
+            self.open_plugin_view(&page, intent, false, None);
         }
         true
     }
@@ -172,16 +172,38 @@ impl HomeView {
         }
     }
 
-    /// Ask the Daemon for the page's view; `take_plugin_page` goes on once it runs.
+    /// Open a page of a plugin where `link` points: in its terminal view, or in the browser when
+    /// it has none.
+    pub(super) fn open_page_link(&mut self, target: &crate::tui::dialogs::SearchPage, link: &str) {
+        self.rebuild_flat_items();
+        let row = self.flat_items.iter().position(|item| {
+            matches!(item, Item::PluginPage { page, .. }
+                if page.plugin_id == target.plugin_id && page.id == target.id)
+        });
+        let Some(row) = row else {
+            let path = format!("/plugins/{}/{}", target.plugin_id, target.id);
+            self.open_dashboard_path(&path, Some(link), &target.title);
+            return;
+        };
+        self.cursor = row;
+        self.update_selected();
+        if let Some(page) = self.plugin_page_at_cursor().cloned() {
+            self.open_plugin_view(&page, PageIntent::Live, false, Some(link.to_owned()));
+        }
+    }
+
+    /// Ask the Daemon for the page's view; `take_plugin_page` goes on once it runs. With `link`,
+    /// the plugin is told where in the page to go.
     pub(super) fn open_plugin_view(
         &mut self,
         page: &TerminalPage,
         intent: PageIntent,
         restart: bool,
+        link: Option<String>,
     ) {
         let key = PageKey::of(page);
         if let Some(pending) = &mut self.pending_plugin_page {
-            if pending.key == key && !restart {
+            if pending.key == key && !restart && link.is_none() {
                 pending.intent = intent;
                 return;
             }
@@ -194,7 +216,7 @@ impl HomeView {
         let only_if_running = intent == PageIntent::Focus;
         let opening =
             self.session_feed
-                .open_plugin_page(page.clone(), size, restart, only_if_running);
+                .open_plugin_page(page.clone(), size, restart, only_if_running, link);
         match opening {
             Ok(preparation) => {
                 self.pending_plugin_page = Some(PendingPluginPage {
@@ -224,7 +246,7 @@ impl HomeView {
         };
         if page.tmux_session.is_none() {
             // Not a restart: it may have started elsewhere since the last refresh.
-            self.open_plugin_view(&page, PageIntent::Live, false);
+            self.open_plugin_view(&page, PageIntent::Live, false, None);
             return;
         }
         self.confirm_dialog = Some(
@@ -267,11 +289,13 @@ impl HomeView {
                 .and_then(|view| view.input_pane.clone()),
         );
         // A failed start is shown, also to a click that waited behind it.
-        let settled = pending.only_if_running || opened.is_ok();
+        // So is a link the plugin didn't take: opening again would lose it.
+        let refused = opened.as_ref().is_ok_and(|view| view.link_refused);
+        let settled = pending.only_if_running || (opened.is_ok() && !refused);
         if settled && pending.only_if_running != (pending.intent == PageIntent::Focus) {
             let page = self.plugin_page_at_cursor()?.clone();
             let held = self.held_input.take();
-            self.open_plugin_view(&page, pending.intent, false);
+            self.open_plugin_view(&page, pending.intent, false, None);
             self.held_input = held;
             return Some(PageOpened::Redraw);
         }
@@ -279,6 +303,7 @@ impl HomeView {
         let PreparedTerminal {
             tmux_name,
             input_pane,
+            link_refused,
             ..
         } = match opened {
             Ok(view) => view,
@@ -295,6 +320,16 @@ impl HomeView {
         let attach = pending.intent == PageIntent::Attach && known;
         let running = attach || input_pane.is_some();
         self.note_view(&pending.key, running.then_some(&*tmux_name));
+        if link_refused {
+            self.info_dialog = Some(InfoDialog::sized_to_fit(
+                "Result not confirmed",
+                &format!(
+                    "{0} is open, but its plugin didn't confirm the result. If {0} doesn't show it, choose it again.",
+                    pending.title
+                ),
+            ));
+            return Some(PageOpened::Redraw);
+        }
         if attach {
             return Some(PageOpened::Attach {
                 tmux_name,
@@ -349,19 +384,26 @@ impl HomeView {
         let Some(page) = self.plugin_page_at_cursor().cloned() else {
             return;
         };
+        let path = if page.is_home_terminal() {
+            "/terminal".to_owned()
+        } else {
+            format!("/plugins/{}/{}", page.plugin_id, page.id)
+        };
+        self.open_dashboard_path(&path, None, &page.title);
+    }
+
+    fn open_dashboard_path(&mut self, path: &str, link: Option<&str>, title: &str) {
         // The dashboard's own link, so it keeps its token.
         let dashboard = self.web_dashboard_link();
         let Some(mut url) = dashboard.and_then(|url| reqwest::Url::parse(url).ok()) else {
             self.flash_status("The web dashboard isn't running");
             return;
         };
-        let path = if page.is_home_terminal() {
-            "/terminal".to_owned()
-        } else {
-            format!("/plugins/{}/{}", page.plugin_id, page.id)
-        };
-        url.set_path(&path);
-        self.open_dashboard_url(url.as_str(), &page.title);
+        url.set_path(path);
+        if let Some(link) = link {
+            url.query_pairs_mut().append_pair("link", link);
+        }
+        self.open_dashboard_url(url.as_str(), title);
     }
 
     pub(super) fn open_plugin_manager_at_cursor(&mut self) {

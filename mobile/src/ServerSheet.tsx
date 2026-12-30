@@ -3,11 +3,30 @@ import { KeyboardAvoidingView, Modal, Pressable, ScrollView, StyleSheet, Text, T
 import { SafeAreaView } from "react-native-safe-area-context";
 import type { Server } from "./servers.ts";
 import { describe, type ServerState } from "./sessions.ts";
-import { useStyles, type Colors } from "./theme.ts";
+import { Sized } from "./Sized";
+import { SpeechSettings } from "./SpeechSettings";
+import { themeName, type AppTheme, type Theming } from "./sharedTheme.ts";
+import type { OwnSpeech, Problem, Sharing } from "./speech.ts";
+import { useStyles, type Colors, type Look } from "./theme.ts";
+import { ThemeSettings } from "./ThemeSettings";
+import { useAdding } from "./useAdding.ts";
 
-export type Panel = "list" | "add" | "manage";
+export type Panel = "list" | "add" | "manage" | "settings" | "speech" | "theme";
 
-const TITLE: Record<Panel, string> = { list: "Switch server", add: "Add server", manage: "Manage servers" };
+const TITLE: Record<Panel, string> = {
+  list: "Switch server",
+  add: "Add server",
+  manage: "Manage servers",
+  settings: "Settings",
+  speech: "Speech",
+  theme: "Theme",
+};
+
+/** What was typed. */
+type AddTyped = (address: string, name: string, left: AbortSignal) => Promise<string | null>;
+
+/** The panels that fill the screen, and where their back button leads. */
+const BACK: Partial<Record<Panel, Panel>> = { settings: "list", speech: "settings", theme: "settings" };
 
 /** The app's one list of servers, in the look of the dashboard's own (web/src/components/ServerSwitcher.tsx). */
 export function ServerSheet(props: {
@@ -17,14 +36,24 @@ export function ServerSheet(props: {
   states: Record<string, ServerState>;
   open: string | null;
   onPick: (origin: string) => void;
-  onAdd: (address: string, name: string) => string | null;
+  onAdd: AddTyped;
   onScan: () => void;
   onRename: (origin: string, name: string) => void;
   onRemove: (server: Server) => void;
+  sharing: Sharing;
+  onSharing: (sharing: Sharing) => void;
+  onLookAtSpeech: (origin: string) => Promise<OwnSpeech | Problem>;
+  theming: Theming;
+  look: Look;
+  onTheming: (theming: Theming) => void;
+  onListThemes: (found: (themes: AppTheme[]) => void) => Promise<unknown>;
 }) {
   const styles = useStyles(makeStyles);
-  const { panel, onPanel, servers } = props;
-  const close = () => onPanel(null);
+  const { panel, onPanel, servers, sharing, theming } = props;
+  const back = panel && BACK[panel];
+  const close = () => onPanel(back ?? null);
+  const several = servers.length > 1;
+  const speechFrom = servers.find((s) => s.origin === sharing.from)?.name ?? "Each server's own";
   return (
     <Modal
       visible={panel !== null}
@@ -34,57 +63,137 @@ export function ServerSheet(props: {
       supportedOrientations={["portrait", "landscape"]}
       onRequestClose={close}
     >
-      <KeyboardAvoidingView behavior="padding" style={styles.screen}>
-        <Pressable accessible={false} style={styles.backdrop} onPress={close} />
-        <SafeAreaView style={styles.sheet} edges={["bottom", "left", "right"]}>
-          <View style={styles.head}>
-            <Text accessibilityRole="header" style={styles.title}>
-              {panel && TITLE[panel]}
-            </Text>
-            <Pressable accessibilityRole="button" accessibilityLabel="Close" style={styles.close} onPress={close}>
-              <Text style={styles.detail}>✕</Text>
-            </Pressable>
-          </View>
-          <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
-            {panel === "list" && (
-              <>
-                {servers.map((server) => (
-                  <ServerRow
-                    key={server.origin}
-                    server={server}
-                    state={props.states[server.origin] ?? { kind: "connecting" }}
-                    current={server.origin === props.open}
-                    onPress={() => props.onPick(server.origin)}
-                  />
-                ))}
-                <View style={styles.line} />
-                <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("add")}>
-                  <Text style={styles.icon}>+</Text>
-                  <Text style={styles.name}>Add server</Text>
+      <Sized>
+        <KeyboardAvoidingView behavior="padding" style={styles.screen}>
+          {!back && <Pressable accessible={false} style={styles.backdrop} onPress={close} />}
+          <SafeAreaView
+            style={back ? styles.full : styles.sheet}
+            edges={back ? ["top", "bottom", "left", "right"] : ["bottom", "left", "right"]}
+          >
+            <View style={styles.head}>
+              {back && (
+                <Pressable accessibilityRole="button" accessibilityLabel="Back" style={styles.back} onPress={close}>
+                  <Text style={styles.name}>‹</Text>
                 </Pressable>
-                <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("manage")}>
-                  <Text style={styles.icon}>⋯</Text>
-                  <Text style={styles.name}>Manage servers</Text>
+              )}
+              <Text accessibilityRole="header" style={styles.title}>
+                {panel && TITLE[panel]}
+              </Text>
+              {!back && (
+                <Pressable accessibilityRole="button" accessibilityLabel="Close" style={styles.close} onPress={close}>
+                  <Text style={styles.detail}>✕</Text>
                 </Pressable>
-              </>
-            )}
-            {panel === "add" && <AddServer onAdd={props.onAdd} onScan={props.onScan} />}
-            {panel === "manage" && (
-              <>
-                {servers.map((server) => (
-                  <ManagedServer
-                    key={server.origin}
-                    server={server}
-                    onRename={(name) => props.onRename(server.origin, name)}
-                    onRemove={() => props.onRemove(server)}
-                  />
-                ))}
-                <Text style={styles.detail}>Names are for this phone only.</Text>
-              </>
-            )}
-          </ScrollView>
-        </SafeAreaView>
-      </KeyboardAvoidingView>
+              )}
+            </View>
+            <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
+              {panel === "list" && (
+                <>
+                  {servers.map((server) => (
+                    <ServerRow
+                      key={server.origin}
+                      server={server}
+                      state={props.states[server.origin] ?? { kind: "connecting" }}
+                      current={server.origin === props.open}
+                      onPress={() => props.onPick(server.origin)}
+                    />
+                  ))}
+                  <View style={styles.line} />
+                  <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("add")}>
+                    <Text style={styles.icon}>+</Text>
+                    <Text style={styles.name}>Add server</Text>
+                  </Pressable>
+                  <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("manage")}>
+                    <Text style={styles.icon}>⋯</Text>
+                    <Text style={styles.name}>Manage servers</Text>
+                  </Pressable>
+                  <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("settings")}>
+                    <Text style={styles.icon}>☰</Text>
+                    <Label name="Settings">
+                      {several && (
+                        <Text style={styles.detail} numberOfLines={3}>
+                          Theme: {themeName(theming, servers)}
+                          {"\n"}Speech: {speechFrom}
+                        </Text>
+                      )}
+                    </Label>
+                    <Text style={styles.detail}>›</Text>
+                  </Pressable>
+                </>
+              )}
+              {panel === "settings" && (
+                <>
+                  <Text style={[styles.detail, styles.note]}>
+                    Kept on this phone. Browsers and other phones don't get them.
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    style={[styles.row, styles.card]}
+                    onPress={() => onPanel("theme")}
+                  >
+                    <Label name="Theme">
+                      <Text style={styles.detail} numberOfLines={2}>
+                        {themeName(theming, servers)}
+                      </Text>
+                    </Label>
+                    <Text style={styles.detail}>›</Text>
+                  </Pressable>
+
+                  {several && (
+                    <Pressable
+                      accessibilityRole="button"
+                      style={[styles.row, styles.card]}
+                      onPress={() => onPanel("speech")}
+                    >
+                      <Label name="Speech">
+                        <Text style={styles.detail} numberOfLines={2}>
+                          {speechFrom}
+                          {sharing.on.length > 0 &&
+                            `, also on ${servers
+                              .filter((s) => sharing.on.includes(s.origin))
+                              .map((s) => s.name)
+                              .join(", ")}`}
+                        </Text>
+                      </Label>
+                      <Text style={styles.detail}>›</Text>
+                    </Pressable>
+                  )}
+                </>
+              )}
+              {panel === "speech" && (
+                <SpeechSettings
+                  servers={servers}
+                  sharing={sharing}
+                  onSharing={props.onSharing}
+                  look={props.onLookAtSpeech}
+                />
+              )}
+              {panel === "theme" && (
+                <ThemeSettings
+                  servers={servers}
+                  theming={theming}
+                  look={props.look}
+                  onTheming={props.onTheming}
+                  list={props.onListThemes}
+                />
+              )}
+              {panel === "add" && <AddServer onAdd={props.onAdd} onScan={props.onScan} />}
+              {panel === "manage" && (
+                <>
+                  {servers.map((server) => (
+                    <ManagedServer
+                      key={server.origin}
+                      server={server}
+                      onRename={(name) => props.onRename(server.origin, name)}
+                      onRemove={() => props.onRemove(server)}
+                    />
+                  ))}
+                  <Text style={styles.detail}>Names are for this phone only.</Text>
+                </>
+              )}
+            </ScrollView>
+          </SafeAreaView>
+        </KeyboardAvoidingView>
+      </Sized>
     </Modal>
   );
 }
@@ -102,7 +211,7 @@ function Label({ name, children }: { name: string; children: ReactNode }) {
   const styles = useStyles(makeStyles);
   return (
     <View style={styles.grow}>
-      <Text style={styles.name} numberOfLines={1}>
+      <Text style={styles.name} numberOfLines={2}>
         {name}
       </Text>
       {children}
@@ -184,12 +293,12 @@ function ManagedServer(props: { server: Server; onRename: (name: string) => void
   );
 }
 
-export function AddServer(props: { onAdd: (address: string, name: string) => string | null; onScan: () => void }) {
+export function AddServer(props: { onAdd: AddTyped; onScan: () => void }) {
   const styles = useStyles(makeStyles);
   const [address, setAddress] = useState("");
   const [name, setName] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const submit = () => setError(props.onAdd(address, name));
+  const { adding, problem, run } = useAdding();
+  const submit = () => void run((left) => props.onAdd(address, name, left));
   return (
     <View style={styles.form}>
       <Pressable accessibilityRole="button" style={styles.button} onPress={props.onScan}>
@@ -218,13 +327,13 @@ export function AddServer(props: { onAdd: (address: string, name: string) => str
         autoCorrect={false}
         inputMode="url"
       />
-      {error && (
+      {problem && (
         <Text accessibilityRole="alert" style={styles.attention}>
-          {error}
+          {problem}
         </Text>
       )}
       <Pressable accessibilityRole="button" style={[styles.button, styles.second]} onPress={submit}>
-        <Text style={styles.name}>Add server</Text>
+        <Text style={styles.name}>{adding ? "Looking for aoe…" : "Add server"}</Text>
       </Pressable>
     </View>
   );
@@ -243,6 +352,18 @@ const makeStyles = (colors: Colors) =>
       borderTopLeftRadius: 24,
       borderTopRightRadius: 24,
     },
+    full: { flex: 1, backgroundColor: colors.surface },
+    back: {
+      width: 40,
+      height: 40,
+      marginRight: 12,
+      borderRadius: 20,
+      alignItems: "center",
+      justifyContent: "center",
+      backgroundColor: colors.raised,
+    },
+    note: { marginTop: 8, marginLeft: 4 },
+    card: { marginTop: 12, paddingHorizontal: 14, borderRadius: 14, backgroundColor: colors.raised },
     head: { flexDirection: "row", alignItems: "center", paddingLeft: 16, paddingRight: 12, paddingTop: 12 },
     title: { flex: 1, color: colors.text, fontSize: 18, fontWeight: "600" },
     close: {

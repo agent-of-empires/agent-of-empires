@@ -1,6 +1,6 @@
+#import "Package.h"
 #import <React/RCTUtils.h>
 #import <WebKit/WebKit.h>
-#import <objc/runtime.h>
 #import <react-native-webview/RNCWebViewImpl.h>
 
 // Files a page saves go to iOS's share sheet, which has Save to Files. react-native-webview only reports the address of
@@ -24,6 +24,20 @@ static BOOL inFront(RNCWebViewImpl *page) {
   return page && page.mediaCapturePermissionGrantType != RNCWebViewPermissionGrantType_Deny;
 }
 
+static void say(NSString *text) {
+  // One at a time: a page may have started many.
+  static __weak UIAlertController *shown;
+  if (shown) return;
+  UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Not saved"
+                                                                 message:text
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+  [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+  shown = alert;
+  [RCTPresentedViewController() presentViewController:alert animated:YES completion:nil];
+}
+
+static NSString *const LEFT = @"You left the server before its file arrived. Go back to it and save the file again.";
+
 static NSURL *allFolders(void) {
   return [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"aoe-downloads"] isDirectory:YES];
 }
@@ -32,8 +46,6 @@ static NSURL *allFolders(void) {
   static dispatch_once_t once;
   dispatch_once(&once, ^{
     running = [NSMutableSet new];
-    // What is left when the app was closed under an open share sheet.
-    [NSFileManager.defaultManager removeItemAtURL:allFolders() error:nil];
   });
   AoePageDownload *one = [AoePageDownload new];
   one->_page = page;
@@ -52,6 +64,7 @@ static NSURL *allFolders(void) {
                  completionHandler:(void (^)(NSURL *_Nullable))to {
   if (!inFront(_page)) {
     to(nil);
+    say(LEFT);
     return [self end];
   }
   _folder = [allFolders() URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
@@ -64,7 +77,10 @@ static NSURL *allFolders(void) {
 
 - (void)downloadDidFinish:(WKDownload *)download {
   RNCWebViewImpl *page = _page;
-  if (!inFront(page)) return [self end];
+  if (!inFront(page)) {
+    say(LEFT);
+    return [self end];
+  }
   UIActivityViewController *sheet = [[UIActivityViewController alloc] initWithActivityItems:@[ _file ]
                                                                       applicationActivities:nil];
   sheet.completionWithItemsHandler = ^(UIActivityType type, BOOL completed, NSArray *items, NSError *error) {
@@ -79,30 +95,33 @@ static NSURL *allFolders(void) {
 }
 
 - (void)download:(WKDownload *)download didFailWithError:(NSError *)error resumeData:(NSData *)resumeData {
-  if (_file && inFront(_page)) {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Not saved"
-                                                                   message:@"The file did not arrive. Try again."
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-    [RCTPresentedViewController() presentViewController:alert animated:YES completion:nil];
-  }
+  if (_file) say(@"The file did not arrive. Try again.");
   [self end];
 }
 
 @end
 
+@interface RNCWebViewImpl (PackageEvents)
+- (NSMutableDictionary<NSString *, id> *)baseEvent;
+@end
+
+static BOOL sameServer(NSURL *a, NSURL *b) {
+  return [a.scheme isEqual:b.scheme] && [a.host isEqual:b.host] && (a.port == b.port || [a.port isEqual:b.port]);
+}
+
 @implementation RNCWebViewImpl (Downloads)
 
 + (void)load {
-  for (NSString *name in @[
-         @"webView:decidePolicyForNavigationAction:decisionHandler:",
-         @"webView:decidePolicyForNavigationResponse:decisionHandler:"
-       ]) {
-    Method theirs = class_getInstanceMethod(self, NSSelectorFromString(name));
-    Method ours = class_getInstanceMethod(self, NSSelectorFromString([@"aoe_" stringByAppendingString:name]));
-    if (!theirs) [NSException raise:NSInternalInconsistencyException format:@"react-native-webview has no %@", name];
-    method_exchangeImplementations(theirs, ours);
-  }
+  // What is left when the app was closed under an open share sheet.
+  [NSFileManager.defaultManager removeItemAtURL:allFolders() error:nil];
+  AoeReplace(self, @[
+    @"webView:decidePolicyForNavigationAction:decisionHandler:",
+    @"webView:decidePolicyForNavigationResponse:decisionHandler:"
+  ]);
+  AoeCheckAdded(self, @[
+    @"webView:navigationAction:didBecomeDownload:",
+    @"webView:navigationResponse:didBecomeDownload:"
+  ]);
 }
 
 // The names are exchanged, so each of the last lines calls the package's own.
@@ -111,6 +130,17 @@ static NSURL *allFolders(void) {
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
   if (action.shouldPerformDownload) {
     return decide(inFront(self) ? WKNavigationActionPolicyDownload : WKNavigationActionPolicyCancel);
+  }
+  // The package compares two addresses to tell the page from a frame in it, and WebKit may have changed one of them.
+  // src/links.ts decides about another site, as for a new window.
+  NSURL *to = action.request.URL;
+  if (action.targetFrame.isMainFrame && ![to isEqual:action.request.mainDocumentURL] &&
+      !sameServer(to, [NSURL URLWithString:self.source[@"uri"]])) {
+    decide(WKNavigationActionPolicyCancel);
+    NSMutableDictionary *event = [self baseEvent];
+    event[@"targetUrl"] = to.absoluteString;
+    if (self.onOpenWindow) self.onOpenWindow(event);
+    return;
   }
   [self aoe_webView:webView decidePolicyForNavigationAction:action decisionHandler:decide];
 }

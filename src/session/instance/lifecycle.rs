@@ -318,6 +318,7 @@ impl Instance {
                 .launched_startup_turns
                 .clone_from(&self.launched_startup_turns);
             stored.active_execution = self.active_execution.clone();
+            stored.sandbox_launch.clone_from(&self.sandbox_launch);
             if restart && stored.agent_session_id == self.agent_session_id {
                 stored.resume_probe_failed_sid = self.resume_probe_failed_sid.clone();
             }
@@ -465,6 +466,7 @@ impl Instance {
             row.capture_started_at = self.capture_started_at;
             row.launch_executable.clone_from(&self.launch_executable);
             row.launch_declaration.clone_from(&self.launch_declaration);
+            row.sandbox_launch.clone_from(&self.sandbox_launch);
             row.host_terminal_takeover_owner
                 .clone_from(&self.host_terminal_takeover_owner);
             row.launched_startup_turns
@@ -974,6 +976,11 @@ impl Instance {
             {
                 tracing::warn!(target: "session.store", session = %self.id, error = %format_args!("{error:#}"), "account copy failed");
                 failure.to_string()
+            } else if let Some(refusal) =
+                error.downcast_ref::<crate::session::conversation_carry::ForkCopyRefusal>()
+            {
+                tracing::warn!(target: "session.store", session = %self.id, error = %format_args!("{error:#}"), "fork copy failed");
+                refusal.to_string()
             } else if let Some(refusal) = error.downcast_ref::<ManagedResumeRefused>() {
                 tracing::warn!(
                     target: "session.store",
@@ -1554,6 +1561,9 @@ mod tests {
                     expected: instance.conversation_state(),
                 };
                 instance.launch_executable = Some(executable.clone());
+                let sandbox_launch =
+                    crate::session::test_support::sandbox_launch_record(root.path(), "launch-1");
+                instance.sandbox_launch = Some(sandbox_launch.clone());
                 storage
                     .update(|rows, _| {
                         rows[0].status = status;
@@ -1574,6 +1584,10 @@ mod tests {
                         executable
                     }),
                     "only the owned generation may publish its launch executable"
+                );
+                assert_eq!(
+                    stored.sandbox_launch,
+                    (!superseded).then_some(sandbox_launch)
                 );
                 if superseded {
                     assert!(result.unwrap_err().is::<LifecycleReservationError>());
@@ -1802,6 +1816,9 @@ mod tests {
             command: Vec::new(),
             extra_args: vec!["review this patch".into()],
         });
+        let sandbox_launch =
+            crate::session::test_support::sandbox_launch_record(temp.path(), "launch-1");
+        committed.sandbox_launch = Some(sandbox_launch.clone());
         committed
             .commit_lifecycle_launch(&storage, reserved_generation, false, None)
             .unwrap();
@@ -1816,6 +1833,7 @@ mod tests {
         assert_eq!(disk.status, Status::Running);
         assert_eq!(disk.capture_started_at, Some(capture_floor));
         assert!(disk.launch_declaration.is_none());
+        assert_eq!(disk.sandbox_launch, Some(sandbox_launch));
         assert_eq!(
             disk.host_terminal_takeover_owner.as_deref(),
             Some("agent-of-empires.prime-agent")
