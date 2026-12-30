@@ -141,6 +141,13 @@ export function fileEditsWithin(
   return affected.some(([key, draft]) => consent.get(key) !== draft.text);
 }
 
+/** The saves still running at or below `entry`. */
+export function savesWithin(sessionId: string, entry: string): Promise<unknown>[] {
+  return draftsWithin(sessionId, entry).flatMap(([key, draft]) =>
+    isFileSaving(key) && draft.pendingSave ? [draft.pendingSave.promise] : [],
+  );
+}
+
 /** Once `entry` moved or was deleted, its drafts name a path that is gone. */
 export function discardFileEditsWithin(sessionId: string, entry: string): void {
   draftsWithin(sessionId, entry).forEach(([key]) => {

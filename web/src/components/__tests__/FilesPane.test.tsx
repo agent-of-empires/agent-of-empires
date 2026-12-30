@@ -5,7 +5,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { FilesPane } from "../FilesPane";
 import * as api from "../../lib/api";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
-import { fileDraftKey, getFileDraft, setFileDraft } from "../../lib/fileEditGuard";
+import { fileDraftKey, getFileDraft, setFileDraft, startFileSave } from "../../lib/fileEditGuard";
 
 const listing = (entries: api.DirEntry[]): api.DirListing => ({ entries, truncated: false });
 /** The project index the filter searches for folders not opened yet; a test may change it, as the agent would. */
@@ -127,6 +127,28 @@ describe("FilesPane", () => {
     await waitFor(() => expect(window.confirm).toHaveBeenCalledTimes(2));
     expect(getFileDraft(key)?.text).toBe("typed meanwhile");
     expect(onEntryMoved).not.toHaveBeenCalled();
+    setFileDraft(key, null);
+  });
+
+  it("lets a save sent while a move is in flight settle before asking about the edits", async () => {
+    editingOn();
+    const moved = Promise.withResolvers<{ ok: boolean }>();
+    const move = vi.spyOn(api, "moveSessionEntry").mockReturnValueOnce(moved.promise);
+    const onEntryMoved = vi.fn();
+    render(<FilesPane sessionId="s14" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const key = draft("s14", ".env");
+    fireEvent.keyDown(await screen.findByRole("button", { name: ".env" }), { key: "F2" });
+    fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "moved" } });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
+    await waitFor(() => expect(move).toHaveBeenCalled());
+    const saved = Promise.withResolvers<{ ok: boolean; status: number; error: undefined }>();
+    startFileSave(key, getFileDraft(key)!, saved.promise);
+    moved.resolve({ ok: true });
+    // Saved, nothing is left to lose, so the open file follows without a question about the save.
+    saved.resolve({ ok: true, status: 204, error: undefined });
+    await waitFor(() => expect(onEntryMoved).toHaveBeenCalledWith(".env", "moved"));
+    expect(window.confirm).toHaveBeenCalledTimes(1);
     setFileDraft(key, null);
   });
 

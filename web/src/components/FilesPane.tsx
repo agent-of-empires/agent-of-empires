@@ -11,7 +11,13 @@ import {
 import { File, FilePlus, FileSymlink, Folder, FolderPlus, RefreshCw } from "lucide-react";
 import { createSessionEntry, deleteSessionEntry, moveSessionEntry, sessionRawFileUrl } from "../lib/api";
 import { useWebSettings } from "../hooks/useWebSettings";
-import { discardFileEditsWithin, fileEditsConsent, fileEditsWithin, type FileEditsConsent } from "../lib/fileEditGuard";
+import {
+  discardFileEditsWithin,
+  fileEditsConsent,
+  fileEditsWithin,
+  savesWithin,
+  type FileEditsConsent,
+} from "../lib/fileEditGuard";
 import { isImeComposing } from "../lib/ime";
 import { toastBus } from "../lib/toastBus";
 import { BUTTON_GHOST_SM, BUTTON_SECONDARY_SM, INPUT } from "../lib/surfaces";
@@ -209,7 +215,9 @@ function ProjectTree({
    * After the Daemon made the change: drops the drafts at or below `path`, unless some were typed while the
    * request ran, which nobody confirmed. Declining keeps them, and the editor stays on them to copy from.
    */
-  const settleEdits = (path: string, consent: FileEditsConsent) => {
+  const settleEdits = async (path: string, consent: FileEditsConsent) => {
+    // A save sent meanwhile settles first: its result decides whether anything is left unsaved.
+    await Promise.all(savesWithin(sessionId, path));
     if (
       fileEditsWithin(sessionId, path, consent) !== false &&
       !window.confirm(`Discard unsaved file changes made in ${path} meanwhile?`)
@@ -232,12 +240,11 @@ function ProjectTree({
       reloadIndexes();
       return fail("move", "moved", from, result);
     }
-    const discarded = settleEdits(from, consent);
     reloadIndexes();
     relocate(from, to);
     load(parentOf(from));
     load(parentOf(to));
-    if (discarded) onEntryMoved?.(from, to);
+    if (await settleEdits(from, consent)) onEntryMoved?.(from, to);
   };
 
   const commit = async (value: string) => {
@@ -277,11 +284,10 @@ function ProjectTree({
       reloadIndexes();
       return fail("delete", "deleted", row.path, result);
     }
-    const discarded = settleEdits(row.path, consent);
     reloadIndexes();
     relocate(row.path, null);
     load(parentOf(row.path));
-    if (discarded) onEntryDeleted?.(row.path);
+    if (await settleEdits(row.path, consent)) onEntryDeleted?.(row.path);
   };
 
   const activate = (row: TreeRow) => {
