@@ -1197,7 +1197,9 @@ function AppContent({
       const target = event.target;
       lastSidebarFocus.current =
         target instanceof HTMLElement &&
-        target.closest('[role="navigation"][aria-label="Sessions sidebar"], [data-testid="sidebar-resize-handle"]')
+        target.closest(
+          '[role="navigation"][aria-label="Sessions sidebar"], [data-testid="sidebar-resize-handle"], [data-palette-trigger]',
+        )
           ? target
           : null;
     };

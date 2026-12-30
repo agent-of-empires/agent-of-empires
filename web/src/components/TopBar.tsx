@@ -379,9 +379,9 @@ export function TopBar({
           {page || pageSlot ? (
             <div ref={setHeaderPageSlot} className="flex-1 min-w-0 flex items-center justify-end gap-3" />
           ) : (
-            !activeSession &&
-            !sidebarColumnVisible && (
-              <div className="hidden md:contents">
+            !activeSession && (
+              // Hidden rather than gone beside the sidebar, so its focus can go to the sidebar's toggle.
+              <div hidden={sidebarColumnVisible} className="hidden md:contents">
                 <PaletteTriggerPill onClick={onOpenPalette} />
               </div>
             )
