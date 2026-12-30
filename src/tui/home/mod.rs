@@ -9,7 +9,16 @@ mod dialogs;
 mod file_watch_tests;
 mod hover_preview;
 pub(crate) use icons::get_indent;
-pub(in crate::tui) use input::WorkerOpen;
+pub(in crate::tui) use input::{terminal_switch_plan, WorkerOpen};
+
+/// The open Switch view dialog: the Session, its intended direction and, for a
+/// terminal switch, the plan choice the confirmation submits.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::tui) struct PendingViewSwitch {
+    pub(in crate::tui) session_id: String,
+    pub(in crate::tui) to_structured: bool,
+    pub(in crate::tui) terminal_request: Option<crate::acp::protocol::TerminalSwitchRequest>,
+}
 pub(in crate::tui) mod icons;
 mod input;
 pub(crate) mod keybinds;
@@ -554,9 +563,9 @@ pub struct HomeView {
     pub(crate) hidden_pull: Option<crate::containers::pull_progress::ProgressSnapshot>,
     /// Checkbox keys the last submitted confirm dialog had checked.
     pub(super) confirm_checked: Vec<&'static str>,
-    /// Session id and intended direction of the open Switch view dialog
-    /// (`true` = switch to structured view).
-    pub(super) pending_switch_view_session: Option<(String, bool)>,
+    /// Session id, intended direction (`true` = switch to structured view) and
+    /// the terminal-switch plan choice of the open Switch view dialog.
+    pub(super) pending_switch_view_session: Option<PendingViewSwitch>,
 
     pub(in crate::tui) structured_preview:
         Option<crate::tui::structured_view::embedded::EmbeddedView>,

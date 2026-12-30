@@ -127,7 +127,7 @@ fn switch_view_target_gates_by_view_and_state() {
     );
     let action = env.view.dispatch_confirm_submit("switch_view");
     assert!(
-        matches!(action, Some(Action::SwitchSessionView(ref sid, false)) if *sid == id),
+        matches!(action, Some(Action::SwitchSessionView(ref sid, false, None)) if *sid == id),
         "expected SwitchSessionView({id}, false), got {action:?}"
     );
     update_config(|config| {
@@ -143,7 +143,7 @@ fn switch_view_target_gates_by_view_and_state() {
     env.view.prompt_switch_view_for_selected();
     let action = env.view.dispatch_confirm_submit("switch_view");
     assert!(
-        matches!(action, Some(Action::SwitchSessionView(ref sid, true)) if *sid == id),
+        matches!(action, Some(Action::SwitchSessionView(ref sid, true, None)) if *sid == id),
         "expected SwitchSessionView({id}, true), got {action:?}"
     );
     // Mid-lifecycle rows are excluded.
@@ -249,6 +249,14 @@ fn worker_open_holds_the_switch_when_it_cannot_be_honoured() {
     env.view
         .mutate_instance(&id, |inst| inst.status = crate::session::Status::Stopped);
     assert_eq!(env.view.worker_open(&id), WorkerOpen::ForkFailed);
+    // Read-only and City Hall refuse the switch before the fork branch, so the
+    // failed-fork message never offers a Restart they cannot use.
+    env.view.session_feed.set_read_only_for_test(true);
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::ReadOnly);
+    env.view.session_feed.set_read_only_for_test(false);
+    env.view.session_feed.set_cityhall_for_test(true);
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::ReadOnly);
+    env.view.session_feed.set_cityhall_for_test(false);
     env.view.mutate_instance(&id, |inst| {
         inst.fork_pending = None;
         inst.status = crate::session::Status::Creating;

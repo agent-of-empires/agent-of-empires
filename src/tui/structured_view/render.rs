@@ -2332,7 +2332,14 @@ fn render_composer(
             "Enter steers or queues"
         }
         .to_string()
-    } else if !active && !state.transcript.pending_elicitations.is_empty() {
+    } else if !active
+        && state.transcript.pending_elicitations.iter().any(|p| {
+            matches!(
+                p.kind,
+                crate::acp::elicitations::ElicitationKind::Form { .. }
+            )
+        })
+    {
         // Inactive is the Home preview: the composer takes no keys there, and a
         // pending question is answered in the Web dashboard.
         "The agent has a question. Answer it in the Web dashboard.".to_string()

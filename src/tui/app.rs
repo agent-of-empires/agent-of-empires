@@ -177,7 +177,13 @@ pub struct App {
     mosh_active: bool,
     // Actions that need the async loop, picked up after `execute_action`.
     pending_structured_view_open: Option<String>,
-    pending_view_switch: Option<(String, bool)>,
+    /// The worker Session whose Open action waits for the Daemon's switch plan.
+    pending_terminal_open: Option<String>,
+    pending_view_switch: Option<(
+        String,
+        bool,
+        Option<crate::acp::protocol::TerminalSwitchRequest>,
+    )>,
 
     pending_smart_rename: Option<String>,
     daemon_restart: Option<DaemonRestart>,
@@ -455,6 +461,7 @@ impl App {
             structured_mount_activate: None,
             structured_paste_drain: None,
 
+            pending_terminal_open: None,
             pending_view_switch: None,
             pending_smart_rename: None,
             dashboard_launch: None,
@@ -1164,6 +1171,7 @@ impl App {
                             ) {
                                 let _ = self.home.clear_preview_selection();
                                 self.execute_action(action, terminal)?;
+                                self.drain_pending_view_actions(terminal).await?;
                                 if let Some(session_id) =
                                     self.pending_structured_view_open.take()
                                 {
@@ -1335,6 +1343,7 @@ impl App {
                             }
                             if let Some(action) = click_action {
                                 self.execute_action(action, terminal)?;
+                                self.drain_pending_view_actions(terminal).await?;
                                 if let Some(session_id) = self.pending_structured_view_open.take() {
                                     self.open_structured_view(&session_id).await?;
                                 }
@@ -1342,12 +1351,7 @@ impl App {
                             // Actions stashed by dialog button clicks.
                             if let Some(action) = self.home.pending_dialog_click_action.take() {
                                 self.execute_action(action, terminal)?;
-                                if let Some((session_id, to_structured)) =
-                                    self.pending_view_switch.take()
-                                {
-                                    self.perform_view_switch(&session_id, to_structured, terminal)
-                                        .await;
-                                }
+                                self.drain_pending_view_actions(terminal).await?;
                                 if let Some(session_id) = self.pending_smart_rename.take() {
                                     self.perform_smart_rename(&session_id);
                                 }
@@ -1557,6 +1561,7 @@ impl App {
                 .or_else(|| self.home.take_created_attach());
             if let Some(session_id) = created_attach {
                 self.dispatch_new_session_attach(&session_id, terminal)?;
+                self.drain_pending_view_actions(terminal).await?;
                 if let Some(sid) = self.pending_structured_view_open.take() {
                     self.open_structured_view(&sid).await?;
                 }
@@ -2621,10 +2626,7 @@ impl App {
         }
 
         // Drained after the key: `execute_action` may have just stashed them.
-        if let Some((session_id, to_structured)) = self.pending_view_switch.take() {
-            self.perform_view_switch(&session_id, to_structured, terminal)
-                .await;
-        }
+        self.drain_pending_view_actions(terminal).await?;
 
         if let Some(session_id) = self.pending_structured_view_open.take() {
             self.open_structured_view(&session_id).await?;
@@ -2657,6 +2659,7 @@ impl App {
         &mut self,
         session_id: &str,
         to_structured: bool,
+        terminal_request: Option<crate::acp::protocol::TerminalSwitchRequest>,
         terminal: &mut Terminal<TuiBackend>,
     ) {
         use crate::acp::client::{locate_daemon, HttpClient};
@@ -2691,6 +2694,8 @@ impl App {
         };
         let result = if to_structured {
             http.acp_enable(session_id).await
+        } else if let Some(request) = terminal_request {
+            http.acp_disable_with_request(session_id, &request).await
         } else {
             http.acp_disable(session_id).await
         };
@@ -3572,7 +3577,7 @@ impl App {
             | Action::AttachToolSession(id, _)
             | Action::RunBackgroundToolSession(id, _)
             | Action::OpenStructuredView(id)
-            | Action::SwitchSessionView(id, _)
+            | Action::SwitchSessionView(id, _, _)
             | Action::SmartRenameNow(id)
             | Action::StopSession(id) => Some(id),
             _ => None,
@@ -3680,8 +3685,8 @@ impl App {
                     self.offer_terminal_for_worker_session(&id);
                 }
             }
-            Action::SwitchSessionView(id, to_structured) => {
-                self.pending_view_switch = Some((id, to_structured))
+            Action::SwitchSessionView(id, to_structured, terminal_request) => {
+                self.pending_view_switch = Some((id, to_structured, terminal_request))
             }
             Action::SmartRenameNow(id) => self.pending_smart_rename = Some(id),
         }
@@ -3715,8 +3720,9 @@ impl App {
     fn offer_terminal_for_worker_session(&mut self, session_id: &str) {
         use crate::tui::home::WorkerOpen;
 
-        match self.home.offer_terminal_for_worker_session(session_id) {
-            WorkerOpen::Switch | WorkerOpen::InTransition => {}
+        match self.home.worker_open(session_id) {
+            WorkerOpen::Switch => self.pending_terminal_open = Some(session_id.to_string()),
+            WorkerOpen::InTransition => {}
             WorkerOpen::ForkPending => self.set_status(
                 "The fork of this Session's conversation is still being prepared. Try again in a moment.",
             ),
@@ -3740,26 +3746,99 @@ impl App {
                 } else {
                     "City Hall keeps Structured view."
                 };
-                self.set_status(self.web_dashboard_status(lead));
+                self.set_status(self.worker_open_status(session_id, lead));
             }
             WorkerOpen::WebOnly => {
                 let lead = "This Session runs only in Structured view.";
-                self.set_status(self.web_dashboard_status(lead));
+                self.set_status(self.worker_open_status(session_id, lead));
             }
         }
     }
 
-    /// `lead` plus the key that opens the Web dashboard, or the plain sentence
-    /// when that action is unbound.
-    fn web_dashboard_status(&self, lead: &str) -> String {
-        let key = self
-            .home
-            .key_label(crate::tui::home::bindings::ActionId::Serve);
-        if key.is_empty() {
-            format!("{lead} Open it in the Web dashboard.")
-        } else {
-            format!("{lead} Press {key} to open the Web dashboard.")
+    /// `lead` plus how to reach the Structured conversation: the Web dashboard
+    /// when it can be opened, otherwise the CLI attach route.
+    fn worker_open_status(&self, session_id: &str, lead: &str) -> String {
+        format!("{lead} {}", self.home.structured_open_hint(session_id))
+    }
+
+    /// Check the Daemon's terminal-switch plan before showing the confirmation,
+    /// and remember the choice it submits.
+    async fn perform_terminal_open(&mut self, session_id: &str) {
+        use crate::acp::client::{locate_daemon, HttpClient};
+        use crate::acp::protocol::{TerminalExpected, TerminalSwitchRequest};
+
+        let http = match locate_daemon().await {
+            Ok(endpoint) => match HttpClient::new(endpoint) {
+                Ok(http) => http,
+                Err(e) => {
+                    self.set_status(format!("Couldn't check the switch to terminal: {e}"));
+                    return;
+                }
+            },
+            Err(e) => {
+                let first = e
+                    .to_string()
+                    .lines()
+                    .next()
+                    .unwrap_or("unknown error")
+                    .to_string();
+                self.set_status(format!("Couldn't check the switch to terminal: {first}"));
+                return;
+            }
+        };
+        let check = match http.acp_terminal_check(session_id).await {
+            Ok(check) => check,
+            Err(e) => {
+                self.set_status(format!("Couldn't check the switch to terminal: {e}"));
+                return;
+            }
+        };
+        let plan = crate::tui::home::terminal_switch_plan(&check);
+        let body = format!(
+            "{} {}",
+            plan.body,
+            self.home.structured_open_hint(session_id)
+        );
+        if plan.blocked {
+            self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
+                "Can't switch to terminal",
+                &body,
+            ));
+            return;
         }
+        let request = TerminalSwitchRequest {
+            conversation: plan.conversation,
+            expected: Some(TerminalExpected {
+                context: check.context,
+                reason: check.reason,
+            }),
+        };
+        self.home.pending_switch_view_session = Some(crate::tui::home::PendingViewSwitch {
+            session_id: session_id.to_string(),
+            to_structured: false,
+            terminal_request: Some(request),
+        });
+        self.home.confirm_dialog = Some(crate::tui::dialogs::ConfirmDialog::new(
+            plan.title,
+            &body,
+            "switch_view",
+        ));
+    }
+
+    /// Drain the async work `execute_action` stashed for the event loop.
+    async fn drain_pending_view_actions(
+        &mut self,
+        terminal: &mut Terminal<TuiBackend>,
+    ) -> Result<()> {
+        if let Some(session_id) = self.pending_terminal_open.take() {
+            self.perform_terminal_open(&session_id).await;
+        }
+        if let Some((session_id, to_structured, terminal_request)) = self.pending_view_switch.take()
+        {
+            self.perform_view_switch(&session_id, to_structured, terminal_request, terminal)
+                .await;
+        }
+        Ok(())
     }
 
     fn attach_session(
@@ -4196,9 +4275,13 @@ pub enum Action {
     RunBackgroundToolSession(String, String),
     // Stashed for the async loop.
     OpenStructuredView(String),
-    /// Session id and intended direction (`true` = to structured view), captured
-    /// when the dialog opened.
-    SwitchSessionView(String, bool),
+    /// Session id, intended direction (`true` = to structured view) and the
+    /// terminal-switch plan choice, captured when the dialog opened.
+    SwitchSessionView(
+        String,
+        bool,
+        Option<crate::acp::protocol::TerminalSwitchRequest>,
+    ),
 
     SmartRenameNow(String),
 }
@@ -4217,10 +4300,63 @@ mod tests {
         (app, guard, ids[0].clone())
     }
 
+    /// A fake Daemon that answers `terminal-check` and records `acp/disable` bodies.
+    async fn mock_terminal_daemon(
+        check: serde_json::Value,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        let posts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let checks = std::sync::Arc::new(check);
+        let check_route = {
+            let checks = checks.clone();
+            move || {
+                let checks = checks.clone();
+                async move { Json(checks.as_ref().clone()) }
+            }
+        };
+        let disable_route = {
+            let posts = posts.clone();
+            move |Json(request): Json<serde_json::Value>| {
+                let posts = posts.clone();
+                async move {
+                    posts.lock().unwrap().push(request);
+                    Json(serde_json::json!({ "view": "terminal" }))
+                }
+            }
+        };
+        let router = Router::new()
+            .route(
+                "/api/sessions",
+                get(|| async { Json(serde_json::json!([])) }),
+            )
+            .route("/api/sessions/{id}/acp/terminal-check", get(check_route))
+            .route("/api/sessions/{id}/acp/disable", post(disable_route));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (url, posts, server)
+    }
+
     #[tokio::test]
     #[serial_test::serial]
-    async fn opening_a_worker_row_offers_switch_to_terminal() {
+    async fn opening_a_worker_row_uses_the_daemon_switch_plan() {
         let (mut app, _guard, id) = app_on_a_structured_row();
+        let (url, posts, server) = mock_terminal_daemon(serde_json::json!({
+            "context": "starts_fresh",
+            "reason": "conversation_not_bound",
+            "agent": "claude",
+            "container": null
+        }))
+        .await;
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", url.as_str())])
+            .and_unset(&["AOE_DAEMON_TOKEN", "AOE_DAEMON_PASSPHRASE"]);
         let backend =
             crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
         let options = ratatui::TerminalOptions {
@@ -4230,6 +4366,11 @@ mod tests {
 
         app.execute_action(Action::OpenStructuredView(id.clone()), &mut terminal)
             .unwrap();
+        assert!(
+            app.home.confirm_dialog.is_none(),
+            "the dialog waits for the Daemon's plan"
+        );
+        app.drain_pending_view_actions(&mut terminal).await.unwrap();
         assert_eq!(
             app.home.confirm_dialog.as_ref().map(|d| d.action()),
             Some("switch_view")
@@ -4238,13 +4379,58 @@ mod tests {
         assert!(app.structured_mount.is_none());
         assert!(app.home.structured_preview.is_none());
 
+        let yes = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        app.handle_key(yes, &mut terminal).await.unwrap();
+        assert_eq!(
+            posts.lock().unwrap().as_slice(),
+            &[serde_json::json!({
+                "conversation": "fresh",
+                "expected": { "context": "starts_fresh", "reason": "conversation_not_bound" }
+            })]
+        );
+
         app.home.confirm_dialog = None;
         app.dispatch_new_session_attach(&id, &mut terminal).unwrap();
+        app.drain_pending_view_actions(&mut terminal).await.unwrap();
         assert_eq!(
             app.home.confirm_dialog.as_ref().map(|d| d.action()),
             Some("switch_view"),
             "the attach chord after creation offers the same switch"
         );
+        server.abort();
+    }
+
+    /// A blocked plan (unbound conversation or stopped sandbox) never offers the
+    /// switch confirmation: the TUI explains why and sends nothing.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn opening_a_worker_row_with_a_blocked_plan_explains_the_refusal() {
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (url, posts, server) = mock_terminal_daemon(serde_json::json!({
+            "context": "blocked",
+            "reason": "conversation_not_bound",
+            "agent": "claude",
+            "container": null
+        }))
+        .await;
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", url.as_str())])
+            .and_unset(&["AOE_DAEMON_TOKEN", "AOE_DAEMON_PASSPHRASE"]);
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.execute_action(Action::OpenStructuredView(id), &mut terminal)
+            .unwrap();
+        app.drain_pending_view_actions(&mut terminal).await.unwrap();
+        assert!(app.home.confirm_dialog.is_none());
+        let info = app.home.info_dialog.as_ref().expect("refusal dialog");
+        assert_eq!(info.title(), "Can't switch to terminal");
+        assert!(info.message().contains("isn't linked"));
+        assert!(posts.lock().unwrap().is_empty());
+        server.abort();
     }
 
     #[tokio::test]
@@ -4260,13 +4446,21 @@ mod tests {
         };
         let mut terminal = Terminal::with_options(backend, options).unwrap();
 
-        app.execute_action(Action::OpenStructuredView(id), &mut terminal)
+        app.execute_action(Action::OpenStructuredView(id.clone()), &mut terminal)
             .unwrap();
 
         assert!(app.home.confirm_dialog.is_none());
+        let expected = if cfg!(feature = "web") {
+            "This Session runs only in Structured view. Press R to open the Web dashboard."
+                .to_string()
+        } else {
+            format!(
+                "This Session runs only in Structured view. Run `aoe acp attach {id}` to open it."
+            )
+        };
         assert_eq!(
             app.update_status.as_ref().map(|s| s.text.as_str()),
-            Some("This Session runs only in Structured view. Press R to open the Web dashboard.")
+            Some(expected.as_str())
         );
     }
 
@@ -4357,13 +4551,20 @@ mod tests {
         };
         let mut terminal = Terminal::with_options(backend, options).unwrap();
 
-        app.execute_action(Action::OpenStructuredView(id), &mut terminal)
+        app.execute_action(Action::OpenStructuredView(id.clone()), &mut terminal)
             .unwrap();
         keybinds::install(keybinds::Keymap::default());
 
+        let expected = if cfg!(feature = "web") {
+            "This Session runs only in Structured view. Open it in the Web dashboard.".to_string()
+        } else {
+            format!(
+                "This Session runs only in Structured view. Run `aoe acp attach {id}` to open it."
+            )
+        };
         assert_eq!(
             app.update_status.as_ref().map(|s| s.text.as_str()),
-            Some("This Session runs only in Structured view. Open it in the Web dashboard.")
+            Some(expected.as_str())
         );
     }
 

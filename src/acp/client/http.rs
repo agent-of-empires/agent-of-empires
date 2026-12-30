@@ -17,7 +17,7 @@ use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::protocol::{
     ApprovalDecisionWire, FilesResponse, PromptRequest, ReplayResponse, ResolveApprovalRequest,
     StopAcpWorkerBody, StopAcpWorkerReceipt, SwitchAgentRequest, SwitchAgentResponse,
-    SwitchProviderRequest, SwitchProviderResponse,
+    SwitchProviderRequest, SwitchProviderResponse, TerminalCheckResponse, TerminalSwitchRequest,
 };
 use crate::daemon::DaemonEndpoint;
 use crate::plugin::ui_state::{TerminalPage, UiSnapshot};
@@ -1205,6 +1205,22 @@ impl HttpClient {
         Ok(())
     }
 
+    /// `GET /api/sessions/{id}/acp/terminal-check`: what a switch to Terminal
+    /// view would do with the conversation, read before the dialog opens.
+    pub async fn acp_terminal_check(
+        &self,
+        session_id: &str,
+    ) -> Result<TerminalCheckResponse, HttpError> {
+        let url = format!(
+            "{}/api/sessions/{}/acp/terminal-check",
+            self.endpoint.base_url,
+            path_segment(session_id)?
+        );
+        let res = self.execute(self.http.get(&url)).await?;
+        let res = check_status(res, session_id)?;
+        Ok(crate::daemon::decode_json::<TerminalCheckResponse>(res).await?)
+    }
+
     /// `POST /api/sessions/{id}/acp/disable`: switch a structured-view
     /// session back to a tmux terminal. The daemon stops the worker and
     /// persists `view = Terminal`; the next attach spawns the pane.
@@ -1216,6 +1232,23 @@ impl HttpClient {
             path_segment(session_id)?
         );
         let res = self.execute(self.http.post(&url)).await?;
+        check_status(res, session_id)?;
+        Ok(())
+    }
+
+    /// `POST /api/sessions/{id}/acp/disable` with the choice the confirmed
+    /// terminal-switch plan showed: the conversation mode and the expected plan.
+    pub async fn acp_disable_with_request(
+        &self,
+        session_id: &str,
+        request: &TerminalSwitchRequest,
+    ) -> Result<(), HttpError> {
+        let url = format!(
+            "{}/api/sessions/{}/acp/disable",
+            self.endpoint.base_url,
+            path_segment(session_id)?
+        );
+        let res = self.execute(self.http.post(&url).json(request)).await?;
         check_status(res, session_id)?;
         Ok(())
     }

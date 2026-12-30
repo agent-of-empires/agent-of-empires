@@ -36,7 +36,8 @@ use crate::tui::suggestions::SuggestionsAction;
 /// What opening a worker Session in the TUI offers, or why it offers nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum WorkerOpen {
-    /// The Switch to terminal dialog opened.
+    /// The Session resolves a terminal command; the Daemon's switch plan decides
+    /// which actions the dialog offers.
     Switch,
     /// The structured fork it is still preparing has not landed, so the offer waits.
     ForkPending,
@@ -52,6 +53,133 @@ pub(in crate::tui) enum WorkerOpen {
     WebOnly,
 }
 
+/// The actions the Daemon's terminal-switch plan offers, as the confirmation
+/// dialog presents them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct TerminalSwitchPlan {
+    pub title: &'static str,
+    pub body: String,
+    pub conversation: Option<crate::acp::protocol::TerminalConversation>,
+    pub blocked: bool,
+}
+
+/// Mirror the dashboard's `terminalSwitchPlan` from a `terminal-check` answer.
+pub(in crate::tui) fn terminal_switch_plan(
+    check: &crate::acp::protocol::TerminalCheckResponse,
+) -> TerminalSwitchPlan {
+    use crate::acp::protocol::{
+        ContainerState, TerminalContext, TerminalConversation, TerminalSwitchReason,
+    };
+    const OTHER_CLIENTS: &str = " This changes the Session's runtime for every client, so other devices follow the new runtime.";
+    let title = "Switch to terminal";
+    match check.context {
+        TerminalContext::Continues => {
+            let body = if check.reason == Some(TerminalSwitchReason::EarlierConversation) {
+                format!(
+                    "The terminal returns to this session's earlier conversation, from before structured view.{OTHER_CLIENTS}"
+                )
+            } else {
+                format!(
+                    "The conversation continues in the terminal. The structured view is closed.{OTHER_CLIENTS}"
+                )
+            };
+            TerminalSwitchPlan {
+                title,
+                body,
+                conversation: Some(TerminalConversation::Continue),
+                blocked: false,
+            }
+        }
+        TerminalContext::StartsFresh => {
+            let why = match check.reason {
+                Some(TerminalSwitchReason::AgentNotResumable) => {
+                    "This agent can't carry a conversation into the terminal."
+                }
+                Some(TerminalSwitchReason::NoConversationYet) => {
+                    "There is no conversation to carry over yet."
+                }
+                Some(TerminalSwitchReason::ConversationNotBound) => {
+                    "This session's conversation isn't linked to the agent's saved history."
+                }
+                Some(TerminalSwitchReason::Sandboxed) => {
+                    "This session runs in a sandbox, which can't carry its conversation into the terminal."
+                }
+                Some(TerminalSwitchReason::ResumeUnverifiable) => {
+                    "This session's earlier conversation can't be verified in the agent's saved history, so it can't be resumed in the terminal."
+                }
+                _ => "",
+            };
+            let body = format!(
+                "{why} A new conversation starts in the terminal. The structured view is closed.{OTHER_CLIENTS}"
+            )
+            .trim()
+            .to_string();
+            TerminalSwitchPlan {
+                title,
+                body,
+                conversation: Some(TerminalConversation::Fresh),
+                blocked: false,
+            }
+        }
+        TerminalContext::Blocked => {
+            let body = match check.reason {
+                Some(TerminalSwitchReason::ConversationNotBound) => {
+                    "This session's conversation isn't linked to the agent's saved history, so it can't be carried into the terminal. Bind it with `aoe session set-session-id` first."
+                        .to_string()
+                }
+                Some(TerminalSwitchReason::Sandboxed) => {
+                    if check.container == Some(ContainerState::Stopped) {
+                        "This session runs in a sandbox that is stopped, so its conversation can't be carried into the terminal yet."
+                            .to_string()
+                    } else {
+                        "This session runs in a sandbox, so its conversation can't be carried into the terminal."
+                            .to_string()
+                    }
+                }
+                Some(TerminalSwitchReason::HandoffPending) => {
+                    "A view switch is still finishing. Try again in a moment.".to_string()
+                }
+                Some(TerminalSwitchReason::NoTerminalTool) => format!(
+                    "{} has no terminal tool. Switch to another agent before switching to the terminal.",
+                    check.agent
+                ),
+                Some(TerminalSwitchReason::ContextUnconfirmed) => {
+                    "The conversation is still being saved. Try again in a moment.".to_string()
+                }
+                Some(TerminalSwitchReason::CommandSelectorConflict) => {
+                    "This session's command picks a conversation with its own session flag, and AoE holds one for it too. Remove the session flag from its command or arguments to switch."
+                        .to_string()
+                }
+                Some(TerminalSwitchReason::SessionChanged) => {
+                    "The session changed during the check. Close this dialog and try again."
+                        .to_string()
+                }
+                Some(TerminalSwitchReason::NotStructured) => {
+                    "This session isn't in structured view.".to_string()
+                }
+                _ => "This session can't switch to the terminal right now.".to_string(),
+            };
+            TerminalSwitchPlan {
+                title,
+                body,
+                conversation: None,
+                blocked: true,
+            }
+        }
+        TerminalContext::CommandDecides => {
+            let body = format!(
+                "This session's own command picks which conversation the terminal opens. The structured view is closed.{OTHER_CLIENTS}"
+            );
+            TerminalSwitchPlan {
+                title,
+                body,
+                conversation: None,
+                blocked: false,
+            }
+        }
+    }
+}
+
 /// Fields that decide whether a worker Session resolves a terminal command.
 /// A cached answer is kept while these stay equal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +190,23 @@ pub(super) struct TerminalResolveKey {
     pub(super) terminal_rebind_pending: bool,
     pub(super) profile: String,
     pub(super) repo_path: std::path::PathBuf,
+}
+
+/// The way to a Structured conversation the TUI cannot open: the Web dashboard
+/// when this build and plugin can open it, otherwise the CLI attach route.
+pub(in crate::tui) fn structured_open_hint_for(
+    session_id: &str,
+    dashboard_available: bool,
+    serve_key: &str,
+) -> String {
+    if !dashboard_available {
+        return format!("Run `aoe acp attach {session_id}` to open it.");
+    }
+    if serve_key.is_empty() {
+        "Open it in the Web dashboard.".to_string()
+    } else {
+        format!("Press {serve_key} to open the Web dashboard.")
+    }
 }
 
 /// Empty Trash checkbox keys.
@@ -1684,15 +1829,21 @@ impl HomeView {
             }
             "pull_sandbox_image" => self.pending_image_pull.take().map(Action::SpawnImagePull),
             "switch_view" => {
-                let (session_id, to_structured) = self.pending_switch_view_session.take()?;
+                let pending = self.pending_switch_view_session.take()?;
                 // The row may have changed view while the dialog was open (for example
                 // a switch completed in the Web dashboard). Reject the stale
                 // confirmation instead of reversing it from the updated row.
-                if self.session_switch_view_target(&session_id) != Some(!to_structured) {
+                if self.session_switch_view_target(&pending.session_id)
+                    != Some(!pending.to_structured)
+                {
                     self.flash_status("The Session's view changed. Nothing was switched.");
                     return None;
                 }
-                Some(Action::SwitchSessionView(session_id, to_structured))
+                Some(Action::SwitchSessionView(
+                    pending.session_id,
+                    pending.to_structured,
+                    pending.terminal_request,
+                ))
             }
             "quit_during_creation" => Some(Action::Quit),
             "quit" => Some(Action::Quit),
@@ -4230,7 +4381,7 @@ impl HomeView {
     /// Confirm before flipping the selected session's view.
     pub(super) fn prompt_switch_view_for_selected(&mut self) {
         if let Some(id) = self.selected_session.clone() {
-            self.prompt_switch_view_for_session(&id, false);
+            self.prompt_switch_view_for_session(&id);
         }
     }
 
@@ -4250,15 +4401,15 @@ impl HomeView {
         if matches!(inst.status, Status::Creating | Status::Deleting) {
             return WorkerOpen::InTransition;
         }
+        if self.session_feed.daemon_read_only() || self.session_feed.cityhall_mode() {
+            return WorkerOpen::ReadOnly;
+        }
         if inst.fork_pending.is_some() && inst.acp_session_id.is_none() {
             return if matches!(inst.status, Status::Error | Status::Stopped) {
                 WorkerOpen::ForkFailed
             } else {
                 WorkerOpen::ForkPending
             };
-        }
-        if self.session_feed.daemon_read_only() || self.session_feed.cityhall_mode() {
-            return WorkerOpen::ReadOnly;
         }
         if self.terminal_resolves_for(inst) {
             WorkerOpen::Switch
@@ -4295,14 +4446,15 @@ impl HomeView {
         resolves
     }
 
-    /// Offer the Switch to terminal dialog when worker Session `id` can run in
-    /// one, naming the Web dashboard as the other way.
-    pub(in crate::tui) fn offer_terminal_for_worker_session(&mut self, id: &str) -> WorkerOpen {
-        let open = self.worker_open(id);
-        if open == WorkerOpen::Switch && !self.prompt_switch_view_for_session(id, true) {
-            return WorkerOpen::WebOnly;
-        }
-        open
+    /// How the TUI names the way to a Structured conversation it cannot open:
+    /// the Web dashboard when this build and plugin can open it, otherwise the
+    /// existing CLI attach route.
+    pub(in crate::tui) fn structured_open_hint(&self, session_id: &str) -> String {
+        structured_open_hint_for(
+            session_id,
+            cfg!(feature = "web") && !web_plugin_disabled(),
+            &self.key_label(ActionId::Serve),
+        )
     }
 
     /// Confirm before flipping `id`'s view: enabling structured view destroys the
@@ -4310,7 +4462,7 @@ impl HomeView {
     /// pairing is CLI-resumable, where the conversation continues via `--resume`
     /// and the copy says so (#2252). The id is stashed because `ConfirmDialog`
     /// carries only an action string. Returns false when the row cannot switch.
-    fn prompt_switch_view_for_session(&mut self, id: &str, opened_in_tui: bool) -> bool {
+    fn prompt_switch_view_for_session(&mut self, id: &str) -> bool {
         let Some(to_structured) = self.session_switch_view_target(id).map(|s| !s) else {
             return false;
         };
@@ -4324,51 +4476,46 @@ impl HomeView {
                 inst.terminal_resumes_acp_transcript(&registry, &agent)
             }
         });
-        let web_way = if opened_in_tui {
-            " Or keep Structured view and open this Session in the Web dashboard."
-        } else {
-            ""
-        };
         let (title, body) = if to_structured && keeps_context {
             (
                 "Switch to structured view",
-                format!(
-                    "Switch this session to the structured view? The tmux pane and its \
-                     scrollback are cleared, but the conversation continues in structured \
-                     view when it has a saved transcript, otherwise it starts fresh; the \
-                     agent restarts under the aoe serve daemon (a local one is started if \
-                     none is running).{web_way}"
-                ),
+                "Switch this session to the structured view? The tmux pane and its \
+                 scrollback are cleared, but the conversation continues in structured \
+                 view when it has a saved transcript, otherwise it starts fresh; the \
+                 agent restarts under the aoe serve daemon (a local one is started if \
+                 none is running)."
+                    .to_string(),
             )
         } else if to_structured {
             (
                 "Switch to structured view",
-                format!(
-                    "Switch this session to the structured view? The tmux pane and its \
-                     scrollback are destroyed; the agent restarts under the aoe serve \
-                     daemon (a local one is started if none is running) with a fresh \
-                     conversation.{web_way}"
-                ),
+                "Switch this session to the structured view? The tmux pane and its \
+                 scrollback are destroyed; the agent restarts under the aoe serve \
+                 daemon (a local one is started if none is running) with a fresh \
+                 conversation."
+                    .to_string(),
             )
         } else if keeps_context {
             (
                 "Switch to terminal",
-                format!(
-                    "Switch this session back to a tmux terminal? The conversation \
-                     continues in the terminal when it can be resumed with `--resume`, \
-                     otherwise the agent starts fresh; the structured view is closed.{web_way}"
-                ),
+                "Switch this session back to a tmux terminal? The conversation \
+                 continues in the terminal when it can be resumed with `--resume`, \
+                 otherwise the agent starts fresh; the structured view is closed."
+                    .to_string(),
             )
         } else {
             (
                 "Switch to terminal",
-                format!(
-                    "Switch this session back to a tmux terminal? The structured \
-                     conversation is closed; the agent restarts in a fresh terminal pane.{web_way}"
-                ),
+                "Switch this session back to a tmux terminal? The structured \
+                 conversation is closed; the agent restarts in a fresh terminal pane."
+                    .to_string(),
             )
         };
-        self.pending_switch_view_session = Some((id.to_string(), to_structured));
+        self.pending_switch_view_session = Some(super::PendingViewSwitch {
+            session_id: id.to_string(),
+            to_structured,
+            terminal_request: None,
+        });
         self.confirm_dialog = Some(ConfirmDialog::new(title, &body, "switch_view"));
         true
     }
