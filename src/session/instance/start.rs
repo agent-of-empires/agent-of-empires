@@ -2753,6 +2753,13 @@ preassign = true
         std::fs::remove_dir_all(&shared).unwrap();
         for error in fork_refusals(&mut stopped) {
             let refusal = error.downcast_ref::<ManagedResumeRefused>().unwrap();
+            assert_eq!(refusal.0, ManagedResumeCause::ExecutionContextUnattested);
+            assert!(format!("{error:#}").contains(FORK_CHILD), "{error:#}");
+        }
+
+        std::fs::remove_file(&projects).unwrap();
+        for error in fork_refusals(&mut stopped) {
+            let refusal = error.downcast_ref::<ManagedResumeRefused>().unwrap();
             assert_eq!(refusal.0, ManagedResumeCause::ForkParentMissing);
             assert!(format!("{error:#}").contains(FORK_PARENT), "{error:#}");
         }
@@ -3286,6 +3293,7 @@ preassign = true
         let _store =
             crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", new.clone())]);
         let projects = old.join("projects");
+        let offline = old.with_file_name("offline");
         let claude = crate::agents::get_agent("claude").unwrap();
         let (mut seen, mut expected) = (Vec::new(), Vec::new());
         #[rustfmt::skip]
@@ -3295,6 +3303,7 @@ preassign = true
             // A store path that no longer resolves would refuse every start.
             ("link loop", false, false),
             ("written", true, true),
+            ("missing store root", true, true),
             ("removed plugin", true, true),
             ("captured, found", true, true),
             ("after /cd", true, true),
@@ -3310,6 +3319,9 @@ preassign = true
             match case {
                 "written" => {
                     write_reserved_claude_transcript(&row, row.agent_session_id.as_deref().unwrap())
+                }
+                "missing store root" => {
+                    std::fs::rename(&old, &offline).unwrap();
                 }
                 "captured, found" => {
                     crate::plugin::host_api::tests::install_capture_plugin_at(
@@ -3346,6 +3358,8 @@ preassign = true
             if case == "link loop" {
                 std::fs::remove_file(&old).unwrap();
                 std::fs::create_dir(&old).unwrap();
+            } else if case == "missing store root" {
+                std::fs::rename(&offline, &old).unwrap();
             }
             let store = if kept { &old } else { &new };
             expected.push((case, resumes, store.clone(), kept.then(|| old.clone())));

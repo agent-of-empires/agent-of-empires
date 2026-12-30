@@ -309,11 +309,21 @@ impl Instance {
                         Some(execution) => execution.inputs.cwd.clone(),
                         None => crate::session::capture::canonicalize_or_raw(&self.project_path),
                     };
-                    crate::session::capture::claude_transcript_lookup_in_store(
-                        &store,
-                        &cwd.to_string_lossy(),
-                        &stored,
-                    ) == Some(false)
+                    let recorded = self.agent_session_binding.as_ref().is_some_and(|binding| {
+                        binding.session_id == stored
+                            && binding.execution.as_ref().is_some_and(|bound| {
+                                bound
+                                    .stores
+                                    .iter()
+                                    .any(|root| execution.is_none() || root == &store)
+                            })
+                    });
+                    let lookup: fn(&Path, &str, &str) -> Option<bool> = if recorded {
+                        crate::session::capture::claude_transcript_lookup_in_store
+                    } else {
+                        crate::session::capture::claude_transcript_lookup_in_configured_store
+                    };
+                    lookup(&store, &cwd.to_string_lossy(), &stored) == Some(false)
                 });
             if absent || reported_unwritten {
                 tracing::info!(
@@ -1333,7 +1343,10 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn fresh_claude_launch_mints_a_stable_pinned_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set(&[("CLAUDE_CONFIG_DIR", directory.path().join("not-created"))]);
         let mut inst = tool_instance("claude", "/tmp/test");
         let (first, first_existing, _) = inst.acquire_session_id(
             None,

@@ -24,6 +24,7 @@ pub mod store;
 
 pub use store::encode_claude_project_path;
 
+pub(crate) use claude::claude_transcript_lookup_in_configured_store;
 pub use claude::{
     claude_home_for_host_environment, claude_host_transcript_confirmed_absent,
     claude_host_transcript_lookup, claude_transcript_lookup_in, claude_transcript_lookup_in_store,
