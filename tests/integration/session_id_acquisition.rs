@@ -2,6 +2,7 @@
 
 use agent_of_empires::session::{GroupTree, Instance, LaunchSidOutcome, Status, Storage};
 use agent_of_empires::tmux;
+use agent_of_empires::tmux::test_helpers::{create_session, TmuxTestSession};
 use serial_test::serial;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
@@ -9,18 +10,6 @@ use std::process::Command;
 use crate::common::{disable_systemd_scopes, setup_temp_home, tmux_socket, TestHome};
 
 const VALID_CLAUDE_UUID: &str = "019342ab-1234-7def-8901-abcdef012345";
-
-struct TmuxCleanup<'a>(&'a str);
-
-impl Drop for TmuxCleanup<'_> {
-    fn drop(&mut self) {
-        let _ = Command::new("tmux")
-            .arg("-S")
-            .arg(tmux_socket())
-            .args(["kill-session", "-t", self.0])
-            .output();
-    }
-}
 
 struct DaemonCleanup<'a>(&'a std::path::Path);
 
@@ -114,21 +103,11 @@ fn start_with_size_opts_returns_skipped_when_pane_preexists() {
     inst.agent_session_id = Some(VALID_CLAUDE_UUID.to_string());
     let session_name = tmux::Session::generate_name(&inst.id, &inst.title);
 
-    let status = Command::new("tmux")
-        .arg("-S")
-        .arg(tmux_socket())
-        .args(["new-session", "-d", "-s", &session_name])
-        .status()
-        .expect("tmux new-session");
-    assert!(
-        status.success(),
-        "tmux new-session failed for {session_name}"
-    );
-    let _cleanup = TmuxCleanup(&session_name);
+    create_session(&session_name, &[]);
+    let _cleanup = TmuxTestSession::from_name(session_name.as_str());
 
-    // `Session::exists()` consults a 2s-TTL cache; refresh after the raw
-    // `new-session` so a prior `#[serial]` test's stale snapshot can't
-    // make `exists()` miss our session.
+    // `Session::exists()` consults a 2s-TTL cache; refresh so a prior `#[serial]`
+    // test's stale snapshot can't make `exists()` miss our session.
     tmux::refresh_session_cache();
     let pane_pid = || {
         let output = Command::new("tmux")
@@ -199,7 +178,7 @@ fn start_with_size_opts_relaunches_a_dead_pane() {
     inst.tool = "claude".to_string();
     inst.command = agent.to_string_lossy().to_string();
     let session_name = tmux::Session::generate_name(&inst.id, &inst.title);
-    let _cleanup = TmuxCleanup(&session_name);
+    let _cleanup = TmuxTestSession::from_name(session_name.as_str());
 
     let storage = Storage::new_unwatched("default").expect("open storage");
     storage
@@ -302,7 +281,7 @@ fn restart_surfaces_a_pinned_fresh_launch_that_dies() {
         transcript_path: None,
     });
     let session_name = tmux::Session::generate_name(&inst.id, &inst.title);
-    let _cleanup = TmuxCleanup(&session_name);
+    let _cleanup = TmuxTestSession::from_name(session_name.as_str());
 
     let storage = Storage::new_unwatched("default").expect("open storage");
     storage
@@ -415,7 +394,7 @@ sleep 60
         .find(|row| row.title == "child")
         .unwrap();
     let session_name = tmux::Session::generate_name(&child.id, &child.title);
-    let _cleanup = TmuxCleanup(&session_name);
+    let _cleanup = TmuxTestSession::from_name(session_name.as_str());
     let child_sid = child.agent_session_id.clone();
     cli(&["serve", "--stop"]);
     cli(&["session", "start", "child"]);

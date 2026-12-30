@@ -9,6 +9,7 @@
 //! (`common::tmux_socket`), so it needs tmux on `PATH` and auto-skips
 //! otherwise, matching this suite's existing skip convention.
 
+use agent_of_empires::tmux::test_helpers::{create_session, TmuxTestSession};
 use agent_of_empires::tmux::{self, SessionExistence};
 use serial_test::serial;
 use std::process::Command;
@@ -23,25 +24,6 @@ fn tmux_available() -> bool {
         .unwrap_or(false)
 }
 
-/// Best-effort cleanup for the session created before the deliberate
-/// `kill-server`. Harmless (and a no-op) once the server is already dead;
-/// exists only to cover the case where an assertion panics before that
-/// point.
-struct SessionCleanup<'a> {
-    socket: &'a std::path::Path,
-    name: &'a str,
-}
-
-impl Drop for SessionCleanup<'_> {
-    fn drop(&mut self) {
-        let _ = Command::new("tmux")
-            .arg("-S")
-            .arg(self.socket)
-            .args(["kill-session", "-t", self.name])
-            .output();
-    }
-}
-
 #[test]
 #[serial]
 fn probe_session_existence_reports_unknown_after_server_killed() {
@@ -52,18 +34,8 @@ fn probe_session_existence_reports_unknown_after_server_killed() {
 
     let socket = tmux_socket();
     let session_name = format!("{}reachability_probe", tmux::SESSION_PREFIX);
-    let _cleanup = SessionCleanup {
-        socket: &socket,
-        name: &session_name,
-    };
-
-    let status = Command::new("tmux")
-        .arg("-S")
-        .arg(&socket)
-        .args(["new-session", "-d", "-s", &session_name])
-        .status()
-        .expect("tmux new-session");
-    assert!(status.success(), "tmux new-session failed");
+    let _cleanup = TmuxTestSession::from_name(session_name.as_str());
+    create_session(&session_name, &[]);
 
     // Force a fresh cache read against the real server before asserting
     // Present, so a prior `#[serial]` test's stale snapshot can't leak in.

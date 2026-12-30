@@ -238,7 +238,7 @@ mod tests {
     use super::*;
     use crate::session::test_support::{isolate_app_dir_at, AppDirGuard};
     use crate::tmux::test_helpers::{
-        create_grouped_session, pane_field, require_tmux, TmuxTestSession,
+        create_grouped_session, create_session, pane_field, require_tmux, TmuxTestSession,
     };
     use crate::tmux::{append_session_kind_args, tmux_command, SESSION_PREFIX};
 
@@ -253,11 +253,10 @@ mod tests {
 
     fn start_named(name: String, kind: SessionKind) -> TmuxTestSession {
         let session = TmuxTestSession::from_name(name);
-        let mut args = ["new-session", "-d", "-s", session.name(), "sleep 60"]
-            .map(str::to_owned)
-            .to_vec();
+        let mut args = vec!["sleep 60".to_owned()];
         append_session_kind_args(&mut args, session.name(), kind);
-        tmux(&args);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        create_session(session.name(), &args);
         session
     }
 
@@ -411,7 +410,7 @@ mod tests {
         let _home = zinc_home();
         let window = start();
         let personal = TmuxTestSession::from_name("theme_personal");
-        tmux(&["new-session", "-d", "-s", personal.name(), "sleep 60"]);
+        create_session(personal.name(), &["sleep 60"]);
         let link = format!("{}:7", window.name());
         tmux(&["link-window", "-d", "-s", personal.name(), "-t", &link]);
         // Another app dir's agent, whose title gives it the prefix of the terminals here.

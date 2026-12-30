@@ -3079,11 +3079,7 @@ mod tests {
         assert!(futures_util::poll!(&mut disabling).is_pending());
         let external_pane = if create_external_pane {
             let name = crate::tmux::Session::generate_name(&row.id, &row.title);
-            let mut args: Vec<String> = ["new-session", "-d", "-s", &name, "sleep 600"]
-                .map(String::from)
-                .into();
-            crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
-            assert!(crate::tmux::tmux_command().args(&args).status()?.success());
+            crate::tmux::test_helpers::create_session(&name, &["sleep 600"]);
             let pane = crate::tmux::first_pane_id(&name).expect("external pane exists");
             Some((name, pane))
         } else {
@@ -4133,14 +4129,7 @@ mod tests {
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
         let peer =
             crate::tmux::test_helpers::TmuxTestSession::new("unrelated-preexisting-birth-peer");
-        anyhow::ensure!(
-            crate::tmux::tmux_command()
-                .args(["new-session", "-d", "-s", peer.name(), "exec sleep 60"])
-                .output()?
-                .status
-                .success(),
-            "create a genuine unrelated pane before the launch"
-        );
+        crate::tmux::test_helpers::create_session(peer.name(), &["exec sleep 60"]);
         let peer_pane = crate::tmux::test_helpers::only_pane_id(peer.name());
         crate::tmux::test_helpers::wait_for_pane_command(&peer_pane, "sleep");
         let peer_pid =
@@ -5214,10 +5203,7 @@ mod tests {
         let row = terminal_claude_conversation(home.path(), false);
         let pane = row.tmux_session().unwrap();
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.name());
-        let created = crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", pane.name(), "sleep", "60"])
-            .status();
-        assert!(created.unwrap().success());
+        crate::tmux::test_helpers::create_session(pane.name(), &["sleep", "60"]);
         let (state, _launches) = state_recording_launches(row.clone()).await;
         crate::session::update_config(|config| config.sandbox.required = true).unwrap();
         let mut working = row.clone();
@@ -6090,11 +6076,7 @@ mod tests {
         row.agent_session_id = Some("sid-held".into());
         let name = crate::tmux::Session::generate_name(&row.id, &row.title);
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
-        let mut args: Vec<String> = ["new-session", "-d", "-s", &name, "sleep 600"]
-            .map(String::from)
-            .into();
-        crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
-        assert!(crate::tmux::tmux_command().args(&args).status()?.success());
+        crate::tmux::test_helpers::create_session(&name, &["sleep 600"]);
         let live = crate::tmux::first_pane_id(&name);
         assert!(live.is_some());
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);

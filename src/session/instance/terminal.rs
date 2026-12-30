@@ -724,12 +724,9 @@ exec /usr/bin/env -i PATH="$TARGET_PATH" SHELL="$FALLBACK_SHELL" "$@"
         /// Manually create a tmux session under `name` with `remain-on-exit on` so the session
         /// survives the inner command's exit.
         fn spawn_remain_on_exit(name: &str, cmd: &str) {
-            let output = crate::tmux::tmux_command()
-                .args([
-                    "new-session",
-                    "-d",
-                    "-s",
-                    name,
+            crate::tmux::test_helpers::create_session(
+                name,
+                &[
                     "-x",
                     "80",
                     "-y",
@@ -742,13 +739,7 @@ exec /usr/bin/env -i PATH="$TARGET_PATH" SHELL="$FALLBACK_SHELL" "$@"
                     name,
                     "remain-on-exit",
                     "on",
-                ])
-                .output()
-                .expect("tmux new-session");
-            assert!(
-                output.status.success(),
-                "tmux new-session failed: {}",
-                String::from_utf8_lossy(&output.stderr)
+                ],
             );
             crate::tmux::refresh_session_cache();
         }

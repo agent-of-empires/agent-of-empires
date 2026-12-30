@@ -26,31 +26,51 @@ impl TmuxTestSession {
 
 impl Drop for TmuxTestSession {
     fn drop(&mut self) {
-        let _ = crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_command().args([
+        // Never panics: the test may already be unwinding.
+        let _ = crate::tmux::run_kill(crate::tmux::tmux_command().args([
             "kill-session",
             "-t",
             &self.name,
         ]));
-        // Never panics: the test may already be unwinding.
-        let _ = wait_for_settled_server();
+        // `run_kill` skips this wait when the pane had already ended by itself.
+        let _ = crate::tmux::wait_for_settled_server(std::time::Duration::from_secs(5));
     }
 }
 
-/// Waits until this process's tmux server is running or gone, not exiting, so a following
-/// `new-session` can't reach a server that is exiting after its last session was killed: tmux can
-/// accept that connection and then drop it ("server exited unexpectedly"). Dropping a
-/// [`TmuxTestSession`] waits too; call this after ending a session any other way.
-pub fn settle_server() {
-    wait_for_settled_server().unwrap_or_else(|error| panic!("tmux server never settled: {error}"));
+/// The only way tests create a session. It retries "server exited unexpectedly": tmux can accept
+/// a client while its server is exiting and then drop it.
+#[track_caller]
+pub fn create_session(name: &str, args: &[&str]) {
+    assert!(
+        crate::test_mode::on() || std::env::var_os(crate::tmux::TMUX_SOCKET_ENV).is_some(),
+        "set AOE_TMUX_SOCKET before creating a test session, or it lands on your own tmux server"
+    );
+    let mut command: Vec<String> = ["-f", "/dev/null", "new-session", "-d", "-s", name]
+        .iter()
+        .chain(args)
+        .map(|arg| (*arg).to_owned())
+        .collect();
+    super::utils::append_pane_base_index_args(&mut command, name);
+    let deadline = super::TmuxCommandDeadline::new();
+    loop {
+        let failure = match deadline.run(crate::tmux::tmux_command().args(&command)) {
+            Ok(output) if output.status.success() => return,
+            Ok(output) => {
+                if output.stderr.trim_ascii() == b"server exited unexpectedly" {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    if !deadline.remaining().is_zero() {
+                        continue;
+                    }
+                }
+                String::from_utf8_lossy(&output.stderr).into_owned()
+            }
+            Err(error) => error.to_string(),
+        };
+        panic!("tmux new-session {name}: {failure}\n{}", server_state());
+    }
 }
 
-fn wait_for_settled_server() -> Result<(), String> {
-    crate::tmux::wait_for_settled_server(std::time::Duration::from_secs(5))
-}
-
-/// The server's answer to `list-sessions`, for a failure's diagnostics. Bounded like any tmux
-/// command, since a panic that unwinds into it would otherwise wait on a stuck server.
-pub fn server_state() -> String {
+fn server_state() -> String {
     match crate::tmux::run_tmux_command_with_timeout(
         crate::tmux::tmux_command().arg("list-sessions"),
     ) {

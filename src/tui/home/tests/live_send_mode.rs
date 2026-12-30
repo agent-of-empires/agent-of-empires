@@ -150,11 +150,10 @@ fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
 #[serial]
 fn live_mode_ends_once_a_shell_replaced_the_agent() {
     use crate::tmux::test_helpers::{
-        only_pane_id, require_tmux, settle_server, wait_for_pane_command, TmuxTestSession,
+        create_session, only_pane_id, require_tmux, wait_for_pane_command, TmuxTestSession,
     };
     use crate::tui::home::live_send::LiveSendWorker;
     require_tmux!();
-    settle_server();
     let mut env = create_test_env_with_sessions(1);
     let _native_driver = env.view.session_feed.terminal_driver_for_test();
     install_live_for_first_session(&mut env);
@@ -163,7 +162,7 @@ fn live_mode_ends_once_a_shell_replaced_the_agent() {
         let status = crate::tmux::tmux_command().args(args).status().unwrap();
         assert!(status.success(), "{args:?}");
     };
-    tmux(&["new-session", "-d", "-s", fixture.name(), "exec cat"]);
+    create_session(fixture.name(), &["exec cat"]);
     let pane = only_pane_id(fixture.name());
     wait_for_pane_command(&pane, "cat");
     let session = crate::tmux::Session::from_name(fixture.name());
@@ -285,7 +284,7 @@ fn paste_routes_to_rename_dialog_opened_over_live_send() {
 #[serial]
 fn recovered_live_send_previews_and_types_into_the_same_pane() {
     use crate::tmux::test_helpers::{
-        only_pane_id, require_tmux, settle_server, split_pane, wait_for_pane_command,
+        create_session, only_pane_id, require_tmux, split_pane, wait_for_pane_command,
         TmuxTestSession,
     };
     use crate::tui::home::live_send::LiveSendTarget;
@@ -329,24 +328,14 @@ fn recovered_live_send_previews_and_types_into_the_same_pane() {
     env.view.split_terminal = false;
     env.view.vt_live_enabled = true;
     env.view.show_last_prompt = true;
-    settle_server();
-    let mut args: Vec<String> = [
-        "new-session",
-        "-d",
-        "-s",
+    create_session(
         name,
-        "sh",
-        "-c",
-        "stty -echo; printf '%s\\n' '❯ default-question' 'DEFAULT_PANEL'; exec cat",
-    ]
-    .map(String::from)
-    .into();
-    crate::tmux::utils::append_pane_base_index_args(&mut args, name);
-    assert!(crate::tmux::tmux_command()
-        .args(args)
-        .status()
-        .unwrap()
-        .success());
+        &[
+            "sh",
+            "-c",
+            "stty -echo; printf '%s\\n' '❯ default-question' 'DEFAULT_PANEL'; exec cat",
+        ],
+    );
     let first = only_pane_id(name);
     let receipt = split_pane(
         name,

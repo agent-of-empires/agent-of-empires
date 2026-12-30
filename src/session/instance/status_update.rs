@@ -2357,33 +2357,7 @@ contains = "task failed"
     /// Start a detached 120x40 tmux session running `launch`; killed when the guard drops.
     fn spawn_pane(name: &str, launch: &str) -> crate::tmux::test_helpers::TmuxTestSession {
         let guard = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
-        let mut args = [
-            "new-session",
-            "-d",
-            "-s",
-            name,
-            "-x",
-            "120",
-            "-y",
-            "40",
-            launch,
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        tmux::utils::append_pane_base_index_args(&mut args, name);
-        let _diag =
-            crate::test_diag::on_panic("spawn_pane", crate::tmux::test_helpers::server_state);
-        crate::tmux::test_helpers::settle_server();
-        let created = crate::tmux::tmux_command()
-            .args(args)
-            .output()
-            .expect("spawn tmux");
-        assert!(
-            created.status.success(),
-            "tmux new-session failed: {}",
-            String::from_utf8_lossy(&created.stderr)
-        );
+        crate::tmux::test_helpers::create_session(name, &["-x", "120", "-y", "40", launch]);
         guard
     }
 

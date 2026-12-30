@@ -2518,7 +2518,7 @@ mod dead_pane_tests {
     use super::captured_status;
     use crate::session::{Instance, Status};
     use crate::tmux::test_helpers::{
-        only_pane_id, require_tmux, settle_server, wait_for_pane_dead, TmuxTestSession,
+        create_session, only_pane_id, require_tmux, wait_for_pane_dead, TmuxTestSession,
     };
 
     /// A dead pane is an error to the status poll and to `session capture`, whatever its last
@@ -2567,20 +2567,13 @@ mod dead_pane_tests {
             inst.source_profile = "default".into();
             inst.status = before;
             let session = inst.tmux_session().unwrap();
-            settle_server();
             let _guard = TmuxTestSession::from_name(session.name());
             let script = format!("cat '{}'; exec cat", frame.display());
-            let mut args: Vec<String> = ["new-session", "-d", "-s", session.name()]
-                .into_iter()
-                .chain(["-x", "120", "-y", "40", &script])
-                .map(str::to_owned)
-                .collect();
-            crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
+            create_session(session.name(), &["-x", "120", "-y", "40", &script]);
             let tmux = |args: &[&str]| {
                 let done = crate::tmux::tmux_command().args(args).status().unwrap();
                 assert!(done.success(), "{case}: {args:?}");
             };
-            tmux(&args.iter().map(String::as_str).collect::<Vec<_>>());
             let pane = only_pane_id(session.name());
             let painted = screen.lines().last().unwrap().trim();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

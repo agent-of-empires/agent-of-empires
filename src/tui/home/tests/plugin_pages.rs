@@ -310,7 +310,6 @@ fn tab_hands_the_terminal_only_to_the_shell_that_was_opened() {
 
     let shell = crate::tmux::Session::from_name(&tmux_name);
     shell.kill().unwrap();
-    crate::tmux::test_helpers::settle_server();
     shell.create("/tmp", Some("cat"), "default").unwrap();
     let resize = ["resize-window", "-x", "90", "-y", "20", "-t", &tmux_name];
     let resized = crate::tmux::tmux_command().args(resize).status().unwrap();

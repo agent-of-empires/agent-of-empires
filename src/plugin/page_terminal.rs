@@ -306,7 +306,7 @@ mod tests {
     use crate::session::test_support::EnvGuard;
     use crate::session::{update_config, CapabilityGrant, PluginConfig};
     use crate::tmux::fork_probe;
-    use crate::tmux::test_helpers::{require_tmux, TmuxTestSession};
+    use crate::tmux::test_helpers::{create_session, require_tmux, TmuxTestSession};
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     const ID: &str = "acme.board";
@@ -523,14 +523,11 @@ mod tests {
         let agent =
             TmuxTestSession::from_name(crate::tmux::Session::generate_name("abcd1234", title));
         assert!(agent.name().starts_with(&prefix));
-        let mut args: Vec<String> = ["new-session", "-d", "-s", agent.name(), "exec sleep 600"]
-            .map(str::to_owned)
-            .into();
+        let mut args = vec!["exec sleep 600".to_owned()];
         let target = format!("={}:", agent.name());
         append_session_kind_args(&mut args, &target, SessionKind::Agent);
-        let created =
-            run_tmux_command_with_timeout(crate::tmux::tmux_command().args(&args)).unwrap();
-        assert!(created.status.success(), "{created:?}");
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        create_session(agent.name(), &args);
 
         // A list that could not be read leaves the views to the next cleanup.
         *lock() = true;

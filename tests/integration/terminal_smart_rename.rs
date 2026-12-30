@@ -2,6 +2,7 @@
 
 use agent_of_empires::session::{Instance, Storage};
 use agent_of_empires::tmux;
+use agent_of_empires::tmux::test_helpers::{create_session, TmuxTestSession};
 use serial_test::serial;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -17,23 +18,6 @@ fn tmux_available() -> bool {
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
-}
-
-/// Kills every named session on drop. A successful rename leaves the live
-/// session under the NEW title-derived name, so tests register both the
-/// pre- and post-rename names.
-struct TmuxCleanup(Vec<String>);
-
-impl Drop for TmuxCleanup {
-    fn drop(&mut self) {
-        for name in &self.0 {
-            let _ = Command::new("tmux")
-                .arg("-S")
-                .arg(tmux_socket())
-                .args(["kill-session", "-t", name])
-                .output();
-        }
-    }
 }
 
 /// RAII guard for the fake-agent install: keeps the temp bin dir alive and
@@ -96,23 +80,16 @@ fn seed_instance(title: &str) -> Instance {
 
 /// Print the task under a noninteractive shell and keep the pane alive.
 fn create_pane(name: &str, typed: &str) {
-    let status = Command::new("tmux")
-        .arg("-S")
-        .arg(tmux_socket())
-        .args([
-            "new-session",
-            "-d",
-            "-s",
-            name,
+    create_session(
+        name,
+        &[
             "/bin/sh",
             "-c",
             r#"printf '%s\n' "$1"; exec /bin/cat"#,
             "sh",
             typed,
-        ])
-        .status()
-        .expect("tmux new-session");
-    assert!(status.success(), "tmux new-session failed for {name}");
+        ],
+    );
 
     let mut pane = String::new();
     let mut ready = false;
@@ -185,7 +162,8 @@ async fn renames_civ_named_terminal_session_through_daemon() {
     let inst = seed_instance("Vikings");
     let old_name = tmux::Session::generate_name(&inst.id, &inst.title);
     let new_name = tmux::Session::generate_name(&inst.id, "Fix login redirect");
-    let _cleanup = TmuxCleanup(vec![old_name.clone(), new_name.clone()]);
+    // The rename leaves the live session under the new name.
+    let _cleanup = [&old_name, &new_name].map(|name| TmuxTestSession::from_name(name.as_str()));
     create_pane(&old_name, "implement the login redirect fix please");
     let pane = pane_id(&old_name);
 

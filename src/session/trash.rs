@@ -1396,12 +1396,7 @@ mod tests {
             format!("{}title{suffix}_t2", crate::tmux::TERMINAL_PREFIX),
         ] {
             let pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
-            assert!(crate::tmux::tmux_command()
-                .args(["new-session", "-d", "-s", pane.name(), "sleep", "600"])
-                .output()
-                .unwrap()
-                .status
-                .success());
+            crate::tmux::test_helpers::create_session(pane.name(), &["sleep", "600"]);
             assert_eq!(
                 plan_trashed_reconcile(&inst),
                 ReconcilePlan::Nothing,
@@ -1443,12 +1438,7 @@ mod tests {
             "{}lazygit{suffix}",
             crate::tmux::TOOL_PREFIX
         ));
-        assert!(crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", pane.name(), "sleep", "600"])
-            .output()
-            .unwrap()
-            .status
-            .success());
+        crate::tmux::test_helpers::create_session(pane.name(), &["sleep", "600"]);
 
         assert!(
             reconcile_trashed_batch(&storage, std::slice::from_ref(&snapshot))

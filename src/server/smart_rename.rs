@@ -584,7 +584,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn failed_auto_title_commit_does_not_rekey_tmux() {
-        use crate::tmux::test_helpers::{tmux_available, TmuxTestSession};
+        use crate::tmux::test_helpers::{create_session, tmux_available, TmuxTestSession};
 
         let _home = crate::session::test_support::isolate_app_dir();
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
@@ -605,11 +605,7 @@ mod tests {
                 TmuxTestSession::from_name(old.clone()),
                 TmuxTestSession::from_name(new.clone()),
             );
-            assert!(crate::tmux::tmux_command()
-                .args(["new-session", "-d", "-s", &old, "sleep 60"])
-                .status()
-                .unwrap()
-                .success());
+            create_session(&old, &["sleep 60"]);
             Some(guards)
         } else {
             crate::test_require::skip_or_fail("tmux not available");

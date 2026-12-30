@@ -3629,21 +3629,10 @@ mod tests {
         let session = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_vanished");
         let name = session.name().to_string();
         let keeper = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_keeper");
-        let mut args: Vec<String> = [
-            "new-session",
-            "-d",
-            "-s",
+        crate::tmux::test_helpers::create_session(
             &name,
-            "-x",
-            "80",
-            "-y",
-            "24",
-            "exec sleep 30",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+            &["-x", "80", "-y", "24", "exec sleep 30"],
+        );
         let run = |args: &[&str]| {
             let out = crate::tmux::tmux_command().args(args).output().unwrap();
             assert!(
@@ -3653,19 +3642,10 @@ mod tests {
             );
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        run(&args);
-        run(&[
-            "new-session",
-            "-d",
-            "-s",
+        crate::tmux::test_helpers::create_session(
             keeper.name(),
-            "-x",
-            "80",
-            "-y",
-            "24",
-            "exec sleep 30",
-        ]);
+            &["-x", "80", "-y", "24", "exec sleep 30"],
+        );
         let PaneLookup::Found(probe) = window_pane_lookup(&name) else {
             panic!("session has no pane");
         };
@@ -3754,12 +3734,7 @@ mod tests {
             let after = crate::tmux::Session::generate_name(ID, &format!("after{n}"));
             let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(before.clone());
             let _renamed = crate::tmux::test_helpers::TmuxTestSession::from_name(after.clone());
-            crate::tmux::test_helpers::settle_server();
-            let output = crate::tmux::tmux_command()
-                .args(["new-session", "-d", "-s", &before, "exec cat"])
-                .output()
-                .expect("create pane");
-            assert!(output.status.success());
+            crate::tmux::test_helpers::create_session(&before, &["exec cat"]);
             let target = crate::tmux::test_helpers::only_pane_id(&before);
             crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
             let kind = if agent {
@@ -3871,21 +3846,10 @@ mod tests {
             return;
         }
         let pane = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_busy");
-        let output = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                pane.name(),
-                "-x",
-                "40",
-                "-y",
-                "6",
-                "printf 'RESYNC-LANDED'; exec cat",
-            ])
-            .output()
-            .expect("create resized pane");
-        assert!(output.status.success());
+        crate::tmux::test_helpers::create_session(
+            pane.name(),
+            &["-x", "40", "-y", "6", "printf 'RESYNC-LANDED'; exec cat"],
+        );
         let target = crate::tmux::test_helpers::only_pane_id(pane.name());
         crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
         let native_dir = tempfile::tempdir().unwrap();
@@ -4207,21 +4171,16 @@ mod tests {
         sink: &std::path::Path,
     ) -> crate::tmux::test_helpers::TmuxTestSession {
         let pane = crate::tmux::test_helpers::TmuxTestSession::new(prefix);
-        let output = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                pane.name(),
+        crate::tmux::test_helpers::create_session(
+            pane.name(),
+            &[
                 "-x",
                 "40",
                 "-y",
                 "6",
                 &format!("exec cat > '{}'", sink.display()),
-            ])
-            .output()
-            .expect("create pane");
-        assert!(output.status.success());
+            ],
+        );
         let target = crate::tmux::test_helpers::only_pane_id(pane.name());
         crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
         pane
@@ -5053,21 +5012,10 @@ mod tests {
             return;
         }
         let pane = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_takeover");
-        let output = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                pane.name(),
-                "-x",
-                "40",
-                "-y",
-                "6",
-                "printf 'TAKEOVER'; exec cat",
-            ])
-            .output()
-            .expect("create pane");
-        assert!(output.status.success());
+        crate::tmux::test_helpers::create_session(
+            pane.name(),
+            &["-x", "40", "-y", "6", "printf 'TAKEOVER'; exec cat"],
+        );
         let target = crate::tmux::test_helpers::only_pane_id(pane.name());
         crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
         // The TUI in live mode: it holds the size lock and the pane's pipe.

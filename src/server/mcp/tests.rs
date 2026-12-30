@@ -1297,18 +1297,10 @@ async fn terminal_sessions_send_and_read_through_their_pane() {
         crate::test_require::skip_or_fail("tmux not available");
         return;
     }
-    let mut args: Vec<String> = [
-        "new-session",
-        "-d",
-        "-s",
+    crate::tmux::test_helpers::create_session(
         pane.name(),
-        "printf 'pane-says-hello\\n'; exec cat",
-    ]
-    .map(str::to_string)
-    .to_vec();
-    crate::tmux::utils::append_pane_base_index_args(&mut args, pane.name());
-    let started = crate::tmux::tmux_command().args(&args).status().unwrap();
-    assert!(started.success());
+        &["printf 'pane-says-hello\\n'; exec cat"],
+    );
     let _cleanup = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.name());
     let pane_shows = |needle: &'static str| {
         let (app, live_id) = (app.clone(), live_id.clone());
@@ -1358,8 +1350,8 @@ async fn terminal_sessions_send_and_read_through_their_pane() {
 #[serial_test::serial]
 async fn an_mcp_send_types_into_the_pane_it_checked() {
     use crate::tmux::test_helpers::{
-        on_draft_seen, on_input_checked, only_pane_id, split_pane, wait_for_pane_command,
-        TmuxTestSession, INPUT_BOX_SCRIPT,
+        create_session, on_draft_seen, on_input_checked, only_pane_id, split_pane,
+        wait_for_pane_command, TmuxTestSession, INPUT_BOX_SCRIPT,
     };
     if !crate::tmux::test_helpers::tmux_available() {
         crate::test_require::skip_or_fail("tmux not available");
@@ -1371,17 +1363,6 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
             .args(["capture-pane", "-p", "-t", pane])
             .output()
             .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(text))
-    };
-    let start_cat = |name: &str| {
-        let mut args: Vec<String> = ["new-session", "-d", "-s", name, "exec cat"]
-            .map(str::to_string)
-            .to_vec();
-        crate::tmux::utils::append_pane_base_index_args(&mut args, name);
-        assert!(crate::tmux::tmux_command()
-            .args(&args)
-            .status()
-            .unwrap()
-            .success());
     };
     #[derive(Clone, Copy, PartialEq)]
     enum Then {
@@ -1412,10 +1393,10 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
         let capture_row =
             matches!(then, Then::Capture | Then::CaptureRespawn).then(|| live.clone());
         let (app, _state, _secret) = seeded_app_with_secret(vec![live], false).await;
-        start_cat(session.name());
+        create_session(session.name(), &["exec cat"]);
         let _cleanup = TmuxTestSession::from_name(session.name());
         let other = TmuxTestSession::new("mcp_checked_other");
-        start_cat(other.name());
+        create_session(other.name(), &["exec cat"]);
         let first = only_pane_id(session.name());
         wait_for_pane_command(&first, "cat");
         let checked = split_pane(
@@ -1564,7 +1545,9 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
 #[tokio::test]
 #[serial_test::serial]
 async fn an_mcp_send_without_a_checked_pane_is_refused() {
-    use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
+    use crate::tmux::test_helpers::{
+        create_session, only_pane_id, wait_for_pane_command, TmuxTestSession,
+    };
     if !crate::tmux::test_helpers::tmux_available() {
         crate::test_require::skip_or_fail("tmux not available");
         return;
@@ -1576,15 +1559,7 @@ async fn an_mcp_send_without_a_checked_pane_is_refused() {
     let id = stopped.id.clone();
     let session = stopped.tmux_session().unwrap();
     let (app, _state, _secret) = seeded_app_with_secret(vec![stopped], false).await;
-    let mut args: Vec<String> = ["new-session", "-d", "-s", session.name(), "exec cat"]
-        .map(str::to_string)
-        .to_vec();
-    crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
-    assert!(crate::tmux::tmux_command()
-        .args(&args)
-        .status()
-        .unwrap()
-        .success());
+    create_session(session.name(), &["exec cat"]);
     let _cleanup = TmuxTestSession::from_name(session.name());
     let pane = only_pane_id(session.name());
     wait_for_pane_command(&pane, "cat");

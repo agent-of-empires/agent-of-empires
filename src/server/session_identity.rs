@@ -221,6 +221,7 @@ mod migrated_tui_identity_tests {
         isolate_app_dir_at(temp.path())
     }
     use crate::session::ResumeIntent;
+    use crate::tmux::test_helpers::{create_session, TmuxTestSession};
     use std::sync::Arc;
 
     const NEW_SID: &str = "019342ab-1111-7aaa-8bbb-cccdddeeefff";
@@ -237,14 +238,7 @@ mod migrated_tui_identity_tests {
         }
 
         fn create_named(name: String) -> Self {
-            let _ = crate::tmux::tmux_command()
-                .args(["kill-session", "-t", &name])
-                .output();
-            let status = crate::tmux::tmux_command()
-                .args(["new-session", "-d", "-s", &name])
-                .status()
-                .expect("failed to spawn tmux");
-            assert!(status.success(), "tmux new-session failed for {}", name);
+            create_session(&name, &[]);
             crate::tmux::refresh_session_cache();
             Self(name)
         }
@@ -255,9 +249,7 @@ mod migrated_tui_identity_tests {
 
     impl Drop for TmuxSession {
         fn drop(&mut self) {
-            let _ = crate::tmux::tmux_command()
-                .args(["kill-session", "-t", &self.0])
-                .output();
+            drop(TmuxTestSession::from_name(self.0.as_str()));
             crate::tmux::refresh_session_cache();
         }
     }

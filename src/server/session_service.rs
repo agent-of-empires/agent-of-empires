@@ -6872,35 +6872,14 @@ mod tests {
         remain_on_exit: bool,
     ) -> crate::tmux::test_helpers::TmuxTestSession {
         let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-        let mut args: Vec<String> = [
-            "new-session",
-            "-d",
-            "-s",
-            &name,
-            "-x",
-            "80",
-            "-y",
-            "24",
-            "sh",
-            "-c",
-            script,
-        ]
-        .map(String::from)
-        .into();
-        crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+        let mut args: Vec<String> = ["-x", "80", "-y", "24", "sh", "-c", script]
+            .map(String::from)
+            .into();
         if remain_on_exit {
             crate::tmux::utils::append_remain_on_exit_args(&mut args, &name);
         }
-        let _diag = crate::test_diag::on_panic(
-            "start_terminal_pane",
-            crate::tmux::test_helpers::server_state,
-        );
-        crate::tmux::test_helpers::settle_server();
-        let status = crate::tmux::tmux_command()
-            .args(args)
-            .status()
-            .expect("tmux new-session");
-        assert!(status.success());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::tmux::test_helpers::create_session(&name, &args);
         crate::tmux::refresh_session_cache();
         crate::tmux::test_helpers::TmuxTestSession::from_name(name)
     }
@@ -7211,13 +7190,6 @@ mod tests {
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
-        // Each case kills its only session; without this one the server exits mid-case and the
-        // next `new-session` can reach it while it is dying.
-        let _keepalive = start_terminal_pane(
-            &terminal_turn_instance("sess-wait-keepalive", "keepalive", "unused"),
-            "exec cat",
-            false,
-        );
         enum Then {
             KillFirst,
             KillOnDraft,

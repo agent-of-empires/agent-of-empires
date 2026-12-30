@@ -988,7 +988,7 @@ impl ToolSession {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_helpers::TmuxTestSession;
+    use super::super::test_helpers::{create_session, TmuxTestSession};
     use super::*;
 
     /// A session id long enough that `truncate_id(.., 8)` truncates.
@@ -1345,19 +1345,7 @@ mod tests {
         let _guard = TmuxTestSession::from_name(&name);
         let agent_name = crate::tmux::Session::generate_name(&id, "Agent");
         let _agent = TmuxTestSession::from_name(&agent_name);
-        assert!(crate::tmux::tmux_command()
-            .args([
-                "-f",
-                "/dev/null",
-                "new-session",
-                "-d",
-                "-s",
-                &agent_name,
-                "sleep 600"
-            ])
-            .status()
-            .unwrap()
-            .success());
+        create_session(&agent_name, &["sleep 600"]);
         let scope = legacy_scope(&id, "probe");
         for race in [
             "none",
@@ -1368,11 +1356,7 @@ mod tests {
             "replacement",
             "after_stamp",
         ] {
-            assert!(crate::tmux::tmux_command()
-                .args(["new-session", "-d", "-s", &name, "sleep 600"])
-                .status()
-                .unwrap()
-                .success());
+            create_session(&name, &["sleep 600"]);
             let panes = crate::tmux::batch_pane_metadata().unwrap();
             let metadata = panes.get(&name).unwrap();
             let adoption = crate::session::LegacyToolAdoption {
@@ -1463,11 +1447,7 @@ mod tests {
                         .status()
                         .unwrap()
                         .success());
-                    assert!(crate::tmux::tmux_command()
-                        .args(["new-session", "-d", "-s", &name, "sleep 600"])
-                        .status()
-                        .unwrap()
-                        .success());
+                    create_session(&name, &["sleep 600"]);
                 }
                 _ => {}
             }
@@ -1505,11 +1485,7 @@ mod tests {
                         .status()
                         .unwrap()
                         .success());
-                    assert!(crate::tmux::tmux_command()
-                        .args(["new-session", "-d", "-s", &name, "sleep 600"])
-                        .status()
-                        .unwrap()
-                        .success());
+                    create_session(&name, &["sleep 600"]);
                     assert!(tool
                         .kill_verified(&id, "probe", &verified, Some(&adoption.server))
                         .is_err());
@@ -1711,26 +1687,10 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let ui = TmuxTestSession::new("aoe_test_tool_context");
-        let output = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                ui.name(),
-                "-P",
-                "-F",
-                "#{socket_path},#{pid},#{session_id}\t#{pane_id}",
-                "sleep 30",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let context = String::from_utf8(output.stdout).unwrap();
-        let (context, pane) = context.trim().split_once('\t').unwrap();
+        create_session(ui.name(), &["sleep 30"]);
+        let context =
+            crate::tmux::test_helpers::pane_field(ui.name(), "#{socket_path},#{pid},#{session_id}");
+        let pane = crate::tmux::test_helpers::only_pane_id(ui.name());
         let context = context.replace(",$", ",");
         let guard =
             TmuxTestSession::from_name(ToolSession::generate_name(ID, ui.name(), "context"));
@@ -1739,7 +1699,7 @@ mod tests {
         };
         let _env = crate::session::test_support::EnvGuard::set(&[
             ("TMUX", context.as_str()),
-            ("TMUX_PANE", pane),
+            ("TMUX_PANE", pane.as_str()),
         ]);
         tool.create_with_size(
             dir.path().to_str().unwrap(),

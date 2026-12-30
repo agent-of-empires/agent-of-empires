@@ -4292,10 +4292,9 @@ pub(crate) fn build_create_args(
 
 #[cfg(test)]
 mod tests {
-    use crate::tmux::utils::{append_pane_base_index_args, append_remain_on_exit_args};
-
     use super::super::test_helpers::{
-        only_pane_id, pane_field, wait_for_pane_command, wait_for_pane_dead, TmuxTestSession,
+        create_session, only_pane_id, pane_field, wait_for_pane_command, wait_for_pane_dead,
+        TmuxTestSession,
     };
     use super::*;
     struct ReadyCaptureProbe {
@@ -4388,37 +4387,15 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&listed.stdout).trim(), "1");
     }
 
-    /// Create a detached session for the composite tests, applying the guards
-    /// the rest of this module treats as mandatory:
-    ///
-    /// * `pane-base-index 0` chained into the create, so the `^.{i}` indexed
-    ///   pane targets the layout probe uses resolve on a host that sets
-    ///   `pane-base-index 1` globally (#488, #2231).
-    /// * [`refresh_session_cache`] afterwards, because every capture entry point
-    ///   is `exists()`-gated and a cache refreshed concurrently by another test
-    ///   would make the call a silent `Ok("")` rather than a visible failure.
+    /// Detached session for the composite tests. Refreshes the cache afterwards,
+    /// because every capture entry point is `exists()`-gated and a cache refreshed
+    /// concurrently by another test would make the call a silent `Ok("")` rather
+    /// than a visible failure.
     fn start_composite_session(name: &str, cols: u16, rows: u16, cmd: &str) -> Session {
-        let status = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                name,
-                "-x",
-                &cols.to_string(),
-                "-y",
-                &rows.to_string(),
-                cmd,
-                ";",
-                "set-option",
-                "-t",
-                name,
-                "pane-base-index",
-                "0",
-            ])
-            .status()
-            .expect("tmux new-session");
-        assert!(status.success(), "failed to create {name}");
+        create_session(
+            name,
+            &["-x", &cols.to_string(), "-y", &rows.to_string(), cmd],
+        );
         refresh_session_cache();
         Session::from_name(name)
     }
@@ -4664,11 +4641,7 @@ mod tests {
             return;
         }
         let guard = TmuxTestSession::new("aoe_test_session_created");
-        let output = crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", guard.name()])
-            .output()
-            .expect("tmux new-session");
-        assert!(output.status.success());
+        create_session(guard.name(), &[]);
 
         let created_at_ms = Session::from_name(guard.name()).created_at_ms().unwrap();
         assert!(created_at_ms > 0);
@@ -4746,27 +4719,7 @@ mod tests {
     /// lock call into a false no-op.
     fn owner_lock_session(prefix: &str) -> (TmuxTestSession, Session) {
         let guard = TmuxTestSession::new(prefix);
-        let out = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                guard.name(),
-                "-x",
-                "80",
-                "-y",
-                "24",
-                "sleep 30",
-                ";",
-                "set-window-option",
-                "-t",
-                guard.name(),
-                "pane-base-index",
-                "0",
-            ])
-            .output()
-            .expect("tmux new-session");
-        assert!(out.status.success());
+        create_session(guard.name(), &["-x", "80", "-y", "24", "sleep 30"]);
         refresh_session_cache();
         let session = Session::from_name(guard.name());
         (guard, session)
@@ -4777,7 +4730,6 @@ mod tests {
     #[cfg(unix)]
     fn recovered_composed_send_rechecks_the_foreground_before_enter() {
         super::super::test_helpers::require_tmux!();
-        super::super::test_helpers::settle_server();
         let fixture = TmuxTestSession::new("aoe_test_send_pin");
         let session = start_composite_session(
             fixture.name(),
@@ -4822,7 +4774,6 @@ mod tests {
     #[cfg(unix)]
     fn guarded_receipt_write_accepts_a_payload_over_four_kib() {
         super::super::test_helpers::require_tmux!();
-        super::super::test_helpers::settle_server();
         let fixture = TmuxTestSession::new("aoe_test_input_batch");
         // Canonical mode would cap the line the tty holds for `cat`.
         let session =
@@ -4850,7 +4801,6 @@ mod tests {
     #[cfg(unix)]
     fn guarded_receipt_write_refuses_a_same_name_foreground_replacement() {
         super::super::test_helpers::require_tmux!();
-        super::super::test_helpers::settle_server();
         let fixture = TmuxTestSession::new("aoe_test_foreground_guard");
         let session = start_composite_session(
             fixture.name(),
@@ -4911,7 +4861,6 @@ mod tests {
             ("Enter", |input| input.send_keys(&["Enter"])),
         ];
         for (case, write) in writes {
-            super::super::test_helpers::settle_server();
             let fixture = TmuxTestSession::new("aoe_test_resumed_shell");
             let session = start_composite_session(
                 fixture.name(),
@@ -5038,7 +4987,6 @@ mod tests {
     #[cfg(unix)]
     fn guarded_receipt_write_refuses_a_pane_respawned_after_the_probe() {
         super::super::test_helpers::require_tmux!();
-        super::super::test_helpers::settle_server();
         let fixture = TmuxTestSession::new("aoe_test_input_guard");
         let session = start_composite_session(fixture.name(), 80, 24, "exec cat");
         let pane = only_pane_id(fixture.name());
@@ -5293,30 +5241,10 @@ mod tests {
         // 5 columns, so the cursor lands at (5, 0). `sleep` keeps the pane
         // alive across the capture; generous so a test thread starved by
         // parallel suite load can't outlive the pane before capturing.
-        // Pin `pane-base-index 0` so the `^.{i}` indexed pane targets in the
-        // layout probe resolve on hosts with `pane-base-index 1` set globally
-        // (see #488, #2231). The single-pane `^` targets are base-index agnostic.
-        let status = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                &name,
-                "-x",
-                "40",
-                "-y",
-                "10",
-                "sh -c 'printf hello; sleep 60'",
-                ";",
-                "set-option",
-                "-t",
-                &name,
-                "pane-base-index",
-                "0",
-            ])
-            .status()
-            .expect("tmux new-session");
-        assert!(status.success());
+        create_session(
+            &name,
+            &["-x", "40", "-y", "10", "sh -c 'printf hello; sleep 60'"],
+        );
 
         // Poll until the pane has painted; a fixed sleep is flaky under
         // parallel test load (the pane needs the shell to spawn and printf
@@ -5767,23 +5695,14 @@ mod tests {
         let guard = TmuxTestSession::new("aoe_test_tokens_no_enter");
         let name = guard.name().to_string();
         // A later suffix and Enter must complete the same first read.
-        let status = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                &name,
+        create_session(
+            &name,
+            &[
                 "-x",
                 "40",
                 "-y",
                 "10",
                 r#"sh -c 'read -r line; printf "got:<%s>" "$line"; sleep 60'"#,
-                ";",
-                "set-option",
-                "-t",
-                &name,
-                "pane-base-index",
-                "0",
                 ";",
                 // What a hook prints comes back with the acknowledgement of each key.
                 "set-hook",
@@ -5791,10 +5710,8 @@ mod tests {
                 &name,
                 "after-send-keys",
                 "display-message -p hooked",
-            ])
-            .status()
-            .expect("tmux new-session");
-        assert!(status.success());
+            ],
+        );
         // The global session-existence cache has a short TTL and can be
         // refreshed by unrelated concurrent tests between session creation
         // and this check; inject directly so `exists()` can't false-negative.
@@ -5958,21 +5875,7 @@ mod tests {
         }
 
         let target = TmuxTestSession::new("aoe_test_attached_target");
-        let created = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                target.name(),
-                "-x",
-                "80",
-                "-y",
-                "24",
-                "sleep 30",
-            ])
-            .output()
-            .expect("tmux new-session");
-        assert!(created.status.success());
+        create_session(target.name(), &["-x", "80", "-y", "24", "sleep 30"]);
 
         // Rebuild this build's tmux argv (program plus any `-S`/`-L` socket
         // flags) so the nested client lands on the same server the test
@@ -5988,21 +5891,7 @@ mod tests {
         );
 
         let client = TmuxTestSession::new("aoe_test_attached_client");
-        let spawned = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                client.name(),
-                "-x",
-                "100",
-                "-y",
-                "40",
-                &attach_cmd,
-            ])
-            .output()
-            .expect("tmux new-session (client)");
-        assert!(spawned.status.success());
+        create_session(client.name(), &["-x", "100", "-y", "40", &attach_cmd]);
 
         let session = Session::from_name(target.name());
         let mut attached = false;
@@ -6038,26 +5927,16 @@ mod tests {
         let guard = TmuxTestSession::new("aoe_test_capture_multiwin");
         let session_name = guard.name().to_string();
 
-        let mut args: Vec<String> = [
-            "new-session",
-            "-d",
-            "-s",
+        create_session(
             &session_name,
-            "-x",
-            "80",
-            "-y",
-            "24",
-            "sh -c 'echo AOE_FIRST_WINDOW; exec sleep 30'",
-        ]
-        .iter()
-        .map(|arg| arg.to_string())
-        .collect();
-        append_pane_base_index_args(&mut args, &session_name);
-        let output = crate::tmux::tmux_command()
-            .args(&args)
-            .output()
-            .expect("tmux new-session");
-        assert!(output.status.success());
+            &[
+                "-x",
+                "80",
+                "-y",
+                "24",
+                "sh -c 'echo AOE_FIRST_WINDOW; exec sleep 30'",
+            ],
+        );
         let agent_pane = only_pane_id(&session_name);
 
         rebase_first_window_to_index_one(&session_name);
@@ -6321,16 +6200,7 @@ mod tests {
         }
         let guard = TmuxTestSession::new("aoe_test_pane_query_locale");
         let session_name = guard.name().to_string();
-        let mut args: Vec<String> = ["new-session", "-d", "-s", &session_name, "sleep 30"]
-            .iter()
-            .map(|arg| arg.to_string())
-            .collect();
-        append_pane_base_index_args(&mut args, &session_name);
-        assert!(crate::tmux::tmux_command()
-            .args(&args)
-            .status()
-            .expect("tmux new-session")
-            .success());
+        create_session(&session_name, &["sleep 30"]);
         let pane = only_pane_id(&session_name);
         wait_for_pane_command(&pane, "sleep");
         let title = "π ⠋ working";
@@ -6391,27 +6261,23 @@ mod tests {
         let guard = TmuxTestSession::new("aoe_test_splitpane");
         let session_name = guard.name().to_string();
 
-        let mut args: Vec<String> = [
-            "new-session",
-            "-d",
-            "-s",
+        create_session(
             &session_name,
-            "-x",
-            "80",
-            "-y",
-            "24",
-            "exec sleep 30",
-        ]
-        .iter()
-        .map(|arg| arg.to_string())
-        .collect();
-        append_remain_on_exit_args(&mut args, &session_name);
-        append_pane_base_index_args(&mut args, &session_name);
-        let output = crate::tmux::tmux_command()
-            .args(&args)
-            .output()
-            .expect("tmux new-session");
-        assert!(output.status.success());
+            &[
+                "-x",
+                "80",
+                "-y",
+                "24",
+                "exec sleep 30",
+                ";",
+                "set-option",
+                "-p",
+                "-t",
+                &session_name,
+                "remain-on-exit",
+                "on",
+            ],
+        );
         let agent_pane = only_pane_id(&session_name);
 
         let output = crate::tmux::tmux_command()
@@ -6815,21 +6681,10 @@ mod tests {
         let guard = TmuxTestSession::new("aoe_test_shell");
         let session_name = guard.name().to_string();
 
-        let output = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                &session_name,
-                "-x",
-                "80",
-                "-y",
-                "24",
-                "/bin/bash --noprofile --norc",
-            ])
-            .output()
-            .expect("tmux new-session");
-        assert!(output.status.success());
+        create_session(
+            &session_name,
+            &["-x", "80", "-y", "24", "/bin/bash --noprofile --norc"],
+        );
 
         wait_for_pane_command(&only_pane_id(&session_name), "bash");
 
@@ -6851,13 +6706,9 @@ mod tests {
         let guard = TmuxTestSession::new("aoe_test_respawn");
         let session_name = guard.name().to_string();
 
-        // Pin pane zero independently of user tmux configuration.
-        let output = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                &session_name,
+        create_session(
+            &session_name,
+            &[
                 "-x",
                 "80",
                 "-y",
@@ -6870,16 +6721,8 @@ mod tests {
                 &session_name,
                 "remain-on-exit",
                 "on",
-                ";",
-                "set-option",
-                "-t",
-                &session_name,
-                "pane-base-index",
-                "0",
-            ])
-            .output()
-            .expect("tmux new-session");
-        assert!(output.status.success());
+            ],
+        );
 
         let pane_id = only_pane_id(&session_name);
         wait_for_pane_dead(&pane_id);
@@ -6924,14 +6767,9 @@ mod tests {
     fn kill_retains_the_last_pane_until_exact_session_removal() {
         if std::env::var_os("AOE_TEST_KILL_LAST_PANE_CHILD").is_some() {
             let name = "aoe_test_last_pane_teardown";
-            let created = crate::tmux::tmux_query_command()
-                .args([
-                    "-f",
-                    "/dev/null",
-                    "new-session",
-                    "-d",
-                    "-s",
-                    name,
+            create_session(
+                name,
+                &[
                     "exec sleep 120",
                     ";",
                     "set-option",
@@ -6940,13 +6778,7 @@ mod tests {
                     &format!("={name}:^"),
                     "remain-on-exit",
                     "off",
-                ])
-                .output()
-                .unwrap();
-            assert!(
-                created.status.success(),
-                "{}",
-                String::from_utf8_lossy(&created.stderr)
+                ],
             );
             let session = Session::from_name(name);
             session
@@ -7050,15 +6882,7 @@ mod tests {
         ] {
             let session = TmuxTestSession::new("ready_in");
             let name = session.name();
-            let mut args: Vec<String> = ["new-session", "-d", "-s", name, "sh", "-c", "exec cat"]
-                .map(String::from)
-                .into();
-            append_pane_base_index_args(&mut args, name);
-            assert!(crate::tmux::tmux_command()
-                .args(args)
-                .status()
-                .unwrap()
-                .success());
+            create_session(name, &["sh", "-c", "exec cat"]);
             let pane = super::super::test_helpers::split_pane(name, script);
             let (captured_tx, captured_rx) = std::sync::mpsc::channel();
             let (resume_tx, resume_rx) = std::sync::mpsc::channel();

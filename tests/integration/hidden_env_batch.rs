@@ -4,24 +4,10 @@
 //! so a session whose key is unset truncates every later segment. The batch
 //! must not report those sessions as unset.
 
+use agent_of_empires::tmux::test_helpers::{create_session, TmuxTestSession};
 use agent_of_empires::tmux::test_support as env;
 use serial_test::serial;
 use std::process::Command;
-
-struct Cleanup(Vec<String>);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let socket = crate::common::tmux_socket();
-        for name in &self.0 {
-            let _ = Command::new("tmux")
-                .arg("-S")
-                .arg(&socket)
-                .args(["kill-session", "-t", name])
-                .output();
-        }
-    }
-}
 
 fn tmux_available() -> bool {
     Command::new("tmux")
@@ -38,22 +24,11 @@ fn batch_reads_sessions_after_one_without_the_key() {
         agent_of_empires::test_require::skip_or_fail("tmux not on PATH");
         return;
     }
-    let socket = crate::common::tmux_socket();
+    crate::common::tmux_socket();
     let names = ["aoe_hb_a", "aoe_hb_b", "aoe_hb_c"];
-    let mut cleanup = Cleanup(Vec::new());
+    let _sessions = names.map(TmuxTestSession::from_name);
     for name in names {
-        let out = Command::new("tmux")
-            .arg("-S")
-            .arg(&socket)
-            .args(["new-session", "-d", "-s", name, "sh"])
-            .output()
-            .expect("tmux new-session");
-        assert!(
-            out.status.success(),
-            "new-session {name}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        cleanup.0.push(name.to_string());
+        create_session(name, &["sh"]);
     }
     // The middle session deliberately has no AOE_INSTANCE_ID, like a paired
     // terminal session.
@@ -85,20 +60,10 @@ fn batch_ignores_a_multiline_value_that_imitates_the_key() {
         agent_of_empires::test_require::skip_or_fail("tmux not on PATH");
         return;
     }
-    let socket = crate::common::tmux_socket();
+    crate::common::tmux_socket();
     let name = "aoe_hb_multiline";
-    let out = Command::new("tmux")
-        .arg("-S")
-        .arg(&socket)
-        .args(["new-session", "-d", "-s", name, "sh"])
-        .output()
-        .expect("tmux new-session");
-    assert!(
-        out.status.success(),
-        "new-session {name}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let _cleanup = Cleanup(vec![name.to_string()]);
+    create_session(name, &["sh"]);
+    let _session = TmuxTestSession::from_name(name);
 
     env::set_hidden_env(name, env::AOE_INSTANCE_ID_KEY, "real-id").unwrap();
     env::set_hidden_env(

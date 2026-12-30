@@ -362,7 +362,9 @@ mod tests {
 
     #[cfg(unix)]
     fn exercise_omp_wrapper(collision: Option<(&str, &str)>) {
-        use crate::tmux::test_helpers::{only_pane_id, pane_field, TmuxTestSession};
+        use crate::tmux::test_helpers::{
+            create_session, only_pane_id, pane_field, TmuxTestSession,
+        };
         use std::os::unix::fs::PermissionsExt;
         let _env = crate::session::test_support::EnvGuard::unset(
             &crate::session::capture::OMP_STORE_ENV_KEYS,
@@ -441,23 +443,7 @@ mod tests {
         std::fs::write(&script, format!("exec {env}{wrapped}")).unwrap();
         let session = TmuxTestSession::new("omp_wrapper");
         let command = format!("sh {}", shell_escape(&script.to_string_lossy()));
-        let result = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                session.name(),
-                "-c",
-                root.to_str().unwrap(),
-                &command,
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        create_session(session.name(), &["-c", root.to_str().unwrap(), &command]);
         let pane = only_pane_id(session.name());
         let terminal_id = pane_field(&pane, "#{pane_tty}")
             .strip_prefix("/dev/")
