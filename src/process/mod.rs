@@ -2358,13 +2358,13 @@ impl RunnerProcessGuard {
             self.capture_stop();
             let mut stop = self.stop.lock();
             let state = stop.as_mut().expect("initialized above");
-            let result = self.signal_reporting(signal);
-            let delivered = result.as_deref().unwrap_or(&[]);
+            let mut delivered = Vec::new();
+            let result = self.signal_reporting(signal, &mut delivered);
             let deadline = Instant::now() + Duration::from_secs(2);
             for descendant in &state.descendants {
                 // A second TERM can cut short a shutdown the first one started.
                 if signal == libc::SIGTERM
-                    && (state.term_sent || self.signal_covers(descendant.pid, delivered))
+                    && (state.term_sent || self.signal_covers(descendant.pid, &delivered))
                 {
                     continue;
                 }
@@ -2384,31 +2384,30 @@ impl RunnerProcessGuard {
             if signal == libc::SIGTERM {
                 state.term_sent = true;
             }
-            result.map(|_| ())
+            result
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         self.signal(signal)
     }
 
     pub(crate) fn signal(&self, signal: i32) -> anyhow::Result<()> {
-        self.signal_reporting(signal).map(|_| ())
+        self.signal_reporting(signal, &mut Vec::new())
     }
 
-    /// Signals the runner and returns the pids the per-process fallback actually delivered
-    /// to. Empty on the group path, which reports no per-process delivery.
-    fn signal_reporting(&self, signal: i32) -> anyhow::Result<Vec<u32>> {
+    /// Signals the runner, adding to `delivered` the pids the per-process fallback reached,
+    /// even if it then fails. The group path reports no per-process delivery.
+    fn signal_reporting(&self, signal: i32, delivered: &mut Vec<u32>) -> anyhow::Result<()> {
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         if signal == libc::SIGTERM && FAIL_SETTLE_GROUP_TERM.replace(false) {
             anyhow::bail!("injected runner settlement group TERM failure");
         }
-        let mut delivered = Vec::new();
         if self.obsolete {
-            return Ok(delivered);
+            return Ok(());
         }
         #[cfg(target_os = "linux")]
         if let Some(anchor) = &self.group_anchor {
             anchor.signal_group(signal)?;
-            return Ok(delivered);
+            return Ok(());
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -2422,7 +2421,7 @@ impl RunnerProcessGuard {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         anyhow::bail!("incarnation-bound runner signalling unsupported: {signal}");
-        Ok(delivered)
+        Ok(())
     }
 
     /// Whether the group TERM already reached `pid`. The group path reports no delivery, so
@@ -2567,13 +2566,15 @@ impl RunnerProcessGuard {
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let (signal_descendants, descendants_executing) = (|_: i32| (), || false);
-        let term_delivered = self.signal_reporting(libc::SIGTERM);
-        // Skip the direct TERM only for descendants the signal path just reached.
+        let mut term_delivered = Vec::new();
+        let term_result = self.signal_reporting(libc::SIGTERM, &mut term_delivered);
+        // Skip the direct TERM only for descendants the signal path just reached. A failed
+        // group signal reached nobody; a failed fallback may have reached some.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Ok(delivered) = &term_delivered {
+        if term_result.is_ok() || !term_delivered.is_empty() {
             *term_covered.borrow_mut() = descendants
                 .iter()
-                .map(|descendant| self.signal_covers(descendant.pid, delivered))
+                .map(|descendant| self.signal_covers(descendant.pid, &term_delivered))
                 .collect();
         }
         signal_descendants(libc::SIGTERM);
@@ -2584,7 +2585,7 @@ impl RunnerProcessGuard {
         }
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         SETTLE_TERM_DEADLINE.set(Some(term_deadline));
-        term_delivered?;
+        term_result?;
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         if FAIL_SETTLE_AFTER_DESCENDANT_TERM.replace(false) {
             anyhow::bail!("injected runner settlement failure after descendant TERM");
