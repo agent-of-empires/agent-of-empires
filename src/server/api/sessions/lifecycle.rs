@@ -1049,6 +1049,7 @@ pub async fn trash_session(
             .then(|| crate::session::trash::TrashRelocation {
                 new_project_path: instance.project_path.clone(),
                 pre_trash_project_path: instance.pre_trash_project_path.clone(),
+                holds_sandbox_pin: instance.sandbox_pin.is_some(),
             });
         let mut superseded = false;
         let committed = store.update(|rows, _| {

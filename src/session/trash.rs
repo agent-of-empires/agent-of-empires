@@ -297,6 +297,8 @@ fn relocate(
         }
     };
 
+    // `has_container` found none, on the recorded endpoint too.
+    inst.forget_sandbox_pin();
     inst.pre_trash_project_path = Some(inst.project_path.clone());
     inst.project_path = target.to_string_lossy().into_owned();
     tracing::info!(
@@ -482,6 +484,8 @@ fn prepare_trashed_worktree_with(
 pub struct TrashRelocation {
     pub new_project_path: String,
     pub pre_trash_project_path: Option<String>,
+    /// The moved row still records a container endpoint.
+    pub holds_sandbox_pin: bool,
 }
 
 /// Undo a trash relocation that landed after the row had already been
@@ -962,6 +966,7 @@ fn reconcile_trashed_batch(
             let relocation = TrashRelocation {
                 new_project_path: durable.project_path.clone(),
                 pre_trash_project_path: durable.pre_trash_project_path.clone(),
+                holds_sandbox_pin: durable.sandbox_pin.is_some(),
             };
             match crate::session::claim::commit_trash_relocation(
                 instances,
@@ -1036,6 +1041,7 @@ pub fn reconcile_trashed_transition(
     let relocation = TrashRelocation {
         new_project_path: durable.project_path.clone(),
         pre_trash_project_path: durable.pre_trash_project_path.clone(),
+        holds_sandbox_pin: durable.sandbox_pin.is_some(),
     };
     store.update(|instances, _groups| {
         if changed {
@@ -1058,7 +1064,7 @@ pub fn reconcile_trashed_transition(
         Ok(())
     })?;
     durable.lifecycle_reservation = None;
-    if changed && durable.pre_trash_project_path.is_some() {
+    if changed && durable.pre_trash_project_path.is_some() && !relocation.holds_sandbox_pin {
         durable.forget_sandbox_pin();
     }
     *inst = durable;
@@ -1840,10 +1846,65 @@ mod tests {
                 }
             }
             assert_eq!(
+                inst.sandbox_pin.is_some(),
+                running.is_some() || fails,
+                "{label}: the pin goes only with a move"
+            );
+            assert_eq!(
                 inst.project_path == original,
                 running.is_some() || fails,
                 "{label}"
             );
+        }
+    }
+
+    /// The move landed before the row said so, and the recorded endpoint cannot be asked.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_checkout_already_in_trash_keeps_the_pin_of_an_unavailable_endpoint() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        if !git_available() {
+            return;
+        }
+        let _tmux = no_tmux_server();
+        for startup in [true, false] {
+            let (tmp, mut inst) = sandboxed_trashed_instance();
+            let original = PathBuf::from(&inst.project_path);
+            let holding = trash_holding_path(&original, &inst.id).unwrap();
+            std::fs::create_dir_all(holding.parent().unwrap()).unwrap();
+            let info = inst.worktree_info.as_ref().unwrap();
+            GitWorktree::new(PathBuf::from(&info.main_repo_path))
+                .unwrap()
+                .move_worktree(&original, &holding)
+                .unwrap();
+            let name = DockerContainer::generate_name(&inst.id);
+            let (pin, _) = crate::session::test_support::fake_sandbox_pin(
+                tmp.path(),
+                &name,
+                1,
+                "permission denied",
+            );
+            inst.sandbox_pin = Some(pin.clone());
+            inst.source_profile = "default".into();
+            let storage = crate::session::Storage::new_unwatched("default").unwrap();
+            storage
+                .update(|rows, _| {
+                    *rows = vec![inst.clone()];
+                    Ok(())
+                })
+                .unwrap();
+
+            if startup {
+                assert_eq!(reconcile_trashed_profile("default").unwrap().len(), 1);
+            } else {
+                assert!(reconcile_trashed_transition(&storage, &mut inst).unwrap());
+                assert_eq!(inst.sandbox_pin.as_ref(), Some(&pin));
+            }
+
+            let row = storage.load().unwrap().remove(0);
+            assert_eq!(PathBuf::from(&row.project_path), holding);
+            assert_eq!(row.sandbox_pin, Some(pin), "startup={startup}");
         }
     }
 
@@ -2114,6 +2175,7 @@ mod tests {
         let reloc = TrashRelocation {
             new_project_path: inst.project_path.clone(),
             pre_trash_project_path: inst.pre_trash_project_path.clone(),
+            holds_sandbox_pin: false,
         };
 
         let mut live = inst.clone();

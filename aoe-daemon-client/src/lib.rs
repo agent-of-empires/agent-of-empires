@@ -220,8 +220,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::PinNamespaceBusy) => "Profile namespace is busy; no pin change was made.".into(),
         Some(ApiErrorCode::RenameNotApplied) =>
             "The Daemon could not verify the rename prerequisites. No rename was applied.".into(),
-        Some(ApiErrorCode::OutcomeUnconfirmed) =>
-            "The outcome is unconfirmed. Check canonical state before retrying.".into(),
+        Some(ApiErrorCode::OutcomeUnconfirmed) => rejection_message(body)
+            .unwrap_or_else(|| "The outcome is unconfirmed. Check canonical state before retrying.".into()),
         Some(ApiErrorCode::ManagedResumeRefused(cause)) => cause.message().into(),
         Some(ApiErrorCode::AgentHooksNotApproved) =>
             "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching".into(),
@@ -1620,7 +1620,11 @@ impl DaemonClient {
     fn should_read_error_body(&self, code: Option<ApiErrorCode>) -> bool {
         if matches!(
             code,
-            Some(ApiErrorCode::AttachProjectRefused | ApiErrorCode::AttachBranchExists)
+            Some(
+                ApiErrorCode::AttachProjectRefused
+                    | ApiErrorCode::AttachBranchExists
+                    | ApiErrorCode::OutcomeUnconfirmed
+            )
         ) {
             return self.is_unix() && !self.authenticated();
         }

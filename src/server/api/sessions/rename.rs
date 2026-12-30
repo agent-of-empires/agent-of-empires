@@ -1583,6 +1583,7 @@ pub async fn attach_session_project(
                 &id,
                 ApiErrorCode::AttachProjectRefused,
                 local,
+                None,
                 "Project path or name is required",
             );
         }
@@ -1614,6 +1615,7 @@ pub async fn attach_session_project(
                 &id,
                 ApiErrorCode::AttachProjectRefused,
                 local,
+                None,
                 message,
             )
         }
@@ -1684,7 +1686,23 @@ pub async fn attach_session_project(
                 AttachError::SandboxUnreachable(reason) => {
                     api_error_with_code_header(ApiErrorCode::SandboxUnreachable, reason.clone())
                 }
-                AttachError::Unconfirmed => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                AttachError::Unconfirmed {
+                    loss: Some(loss),
+                    recovery,
+                } => {
+                    let mut message = format!(
+                        "AoE could not confirm the result of the project attachment. {loss}. \
+                         Check the session and its folders before trying again."
+                    );
+                    if let Some(recovery) = recovery.as_ref().filter(|_| local) {
+                        message.push('\n');
+                        message.push_str(recovery);
+                    }
+                    api_error_with_code_header(ApiErrorCode::OutcomeUnconfirmed, message)
+                }
+                AttachError::Unconfirmed { loss: None, .. } => {
+                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                }
                 AttachError::TurnInFlight if strict => {
                     attach_project_refusal(ApiErrorCode::SessionRunning)
                 }
@@ -1712,6 +1730,7 @@ pub async fn attach_session_project(
                         &id,
                         ApiErrorCode::AttachProjectRefused,
                         local,
+                        lost_container(cause),
                         format!("{recovery}\n{cause:#}"),
                     )
                 }
@@ -1732,7 +1751,8 @@ pub async fn attach_session_project(
                     } else {
                         ApiErrorCode::AttachProjectRefused
                     };
-                    attach_project_diagnostic(&id, code, local, format!("{cause:#}"))
+                    let lost = lost_container(cause);
+                    attach_project_diagnostic(&id, code, local, lost, format!("{cause:#}"))
                 }
                 AttachError::Rejected(cause) if save_failed(cause) => api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1751,10 +1771,17 @@ fn save_failed(cause: &anyhow::Error) -> bool {
     cause.is::<crate::session::attach_project::AttachPersistFailed>()
 }
 
+fn lost_container(cause: &anyhow::Error) -> Option<&str> {
+    cause
+        .downcast_ref::<crate::server::attach_project::ContainerLost>()
+        .map(|lost| lost.notice.as_str())
+}
+
 fn attach_project_diagnostic(
     id: &str,
     code: ApiErrorCode,
     local: bool,
+    lost: Option<&str>,
     message: impl Into<String>,
 ) -> axum::response::Response {
     let mut message = message.into();
@@ -1767,6 +1794,8 @@ fn attach_project_diagnostic(
             message.push_str("… (see Daemon log)");
         }
         api_error_with_code_header(code, message)
+    } else if let Some(lost) = lost {
+        api_error_with_code_header(code, format!("Project attachment refused. {lost}."))
     } else {
         attach_project_refusal(code)
     }

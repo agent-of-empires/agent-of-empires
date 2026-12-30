@@ -96,7 +96,7 @@ When the change goes on:
 - **Docker and Podman:** AoE renames the stopped container to `moved-<name>` and removes it once a later start sees a new one running. If the rename or attach fails and the folder is still where it was, AoE gives the container its name back. An engine in a VM on this machine, such as Docker Desktop, can keep hold of a stopped container's folder. There, AoE removes the container before the change.
 - **Apple Container:** AoE removes the container before the change.
 
-Moving a session to the trash stops its container and keeps it, and the worktree stays where it is until you restore or permanently delete the session. A restore gets both back.
+Moving a session to the trash stops its container and keeps it, and the worktree stays where it is until you restore or permanently delete the session. A restore gets both back. If AoE recovers a checkout that was already moved to the trash, it keeps the recorded container endpoint unless that endpoint confirmed that the container is absent. Restore and permanent deletion can still report or act on it.
 
 A rename is refused while the container of a terminal session runs, and an attach during a turn; moving a session to the trash stops it whatever it is doing. Recreating the container does not help, because the new one blocks too.
 

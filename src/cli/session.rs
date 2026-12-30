@@ -2502,6 +2502,15 @@ async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
 
 fn add_project_error(error: DaemonClientError, id: &str, left: bool) -> anyhow::Error {
     let message = match error {
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::OutcomeUnconfirmed),
+            ref body,
+            ..
+        } if !body.is_empty() => {
+            let mut message = error.to_string();
+            message.retain(|ch| ch == '\n' || !ch.is_control());
+            return anyhow::anyhow!("{message}\n{}", unknown_add_project_outcome(id));
+        }
         DaemonClientError::Status { code: Some(code), .. } => match code {
             ApiErrorCode::ContainerRemovalRequired => return container_removal_required(&error, left),
             ApiErrorCode::ContainerLeaveRequired => return container_leave_required(&error),
@@ -2859,9 +2868,56 @@ mod wait_decision_tests {
 
 #[cfg(test)]
 mod daemon_route_tests {
-    use super::{admit_terminal_attach, pick_trashed, row_from_snapshot};
+    use super::{add_project_error, admit_terminal_attach, pick_trashed, row_from_snapshot};
     use crate::daemon::{SessionResponse, RUNTIME_PROTOCOL_VERSION};
     use axum::{routing::get, Json, Router};
+
+    #[test]
+    fn add_project_unconfirmed_loss_preserves_inspection_guidance() {
+        use crate::daemon::{ApiErrorCode, DaemonClientError};
+
+        let loss =
+            "The session's sandbox container was removed; files outside mounted folders were lost.";
+        let public = serde_json::json!({
+            "message": format!("Attachment outcome unconfirmed.\n\u{1b}{loss}"),
+            "diagnostics": "PRIVATE_ATTACH_DIAGNOSTIC",
+        })
+        .to_string();
+        let status_error = |code, body| DaemonClientError::Status {
+            status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            code,
+            body,
+            truncated: false,
+        };
+        let generic = super::unknown_add_project_outcome("selected").to_string();
+        for (error, has_loss) in [
+            (
+                status_error(Some(ApiErrorCode::OutcomeUnconfirmed), public),
+                true,
+            ),
+            (
+                status_error(Some(ApiErrorCode::OutcomeUnconfirmed), String::new()),
+                false,
+            ),
+            (status_error(None, String::new()), false),
+            (DaemonClientError::Transport, false),
+        ] {
+            let message = add_project_error(error, "selected", false).to_string();
+            assert!(message.contains("outcome unconfirmed"), "{message}");
+            assert!(
+                message.contains("aoe session show --json selected"),
+                "{message}"
+            );
+            assert!(!message.contains("PRIVATE_ATTACH_DIAGNOSTIC"), "{message}");
+            assert!(!message.contains('\u{1b}'), "{message}");
+            if has_loss {
+                assert!(message.contains(&format!("\n{loss}\n")), "{message}");
+                assert!(message.ends_with(&generic), "{message}");
+            } else {
+                assert_eq!(message, generic);
+            }
+        }
+    }
 
     #[test]
     fn restore_resolves_only_trashed_rows() {

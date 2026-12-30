@@ -1125,7 +1125,8 @@ mod tests {
         );
         std::fs::write(&podman, script).unwrap();
         std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _path = crate::session::test_support::path_prepended(root.path());
+        let _path = crate::session::test_support::path_prepended(root.path())
+            .and_unset(&["CONTAINERS_STORAGE_CONF"]);
         let id = "0123456789abcdef";
         let name = DockerContainer::generate_name(id);
         let option = "overlay.mount_program=/bin/fuse";
@@ -1157,11 +1158,22 @@ mod tests {
                 Some(("default", "run")),
                 true,
                 "default",
-                false,
+                true,
+            ),
+            // The configured store answers ordinary inspections but has no container. With
+            // GraphRoot unavailable, only the saved store can establish the container's state.
+            (
+                "CONTAINERS_CONF",
+                Some(("other", "run")),
+                true,
+                "other",
+                true,
             ),
         ] {
             // Only this row's store has the container.
-            let _ = std::fs::remove_file(root.path().join("default").join(&name));
+            for store in ["default", "other"] {
+                let _ = std::fs::remove_file(root.path().join(store).join(&name));
+            }
             std::fs::create_dir_all(root.path().join(store)).unwrap();
             std::fs::write(root.path().join(store).join(&name), "true").unwrap();
             let mut pin = SandboxPin {
@@ -1190,6 +1202,9 @@ mod tests {
             }
             let row = format!("{key} {recorded:?} {mute}");
             assert_eq!(pinned_elsewhere(Some(&pin)).is_some(), elsewhere, "{row}");
+            if mute && store == "other" {
+                assert!(!has_sandbox_container(id, true, None).unwrap(), "{row}");
+            }
             assert!(
                 has_sandbox_container(id, true, Some(&pin)).unwrap(),
                 "{row}"
