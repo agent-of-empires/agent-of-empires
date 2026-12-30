@@ -2,6 +2,7 @@ import js from "@eslint/js";
 import globals from "globals";
 import reactHooks from "eslint-plugin-react-hooks";
 import reactRefresh from "eslint-plugin-react-refresh";
+import slop from "eslint-plugin-slop";
 import youMightNotNeedAnEffect from "eslint-plugin-react-you-might-not-need-an-effect";
 import tseslint from "typescript-eslint";
 import { defineConfig, globalIgnores } from "eslint/config";
@@ -58,8 +59,11 @@ export default defineConfig([
   },
   {
     files: ["src/lib/api.ts"],
+    plugins: { slop },
     rules: {
       "@typescript-eslint/no-unsafe-assignment": "error",
+      // Make this an error once validation replaces the existing double casts.
+      "slop/no-chained-type-assertions": "warn",
     },
   },
   {
