@@ -2556,7 +2556,6 @@ esac
         assert_eq!(fork_reads(true), "continued on the host\n");
     }
 
-    /// The helper reports whole seconds, and snapshots can be published out of order.
     #[test]
     fn a_copy_in_the_same_second_keeps_the_longer_conversation() {
         let relative = Path::new("projects/real/sid.jsonl");
