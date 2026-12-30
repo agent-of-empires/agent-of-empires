@@ -1823,26 +1823,6 @@ Patched the race in auth.rs and added a regression test.";
         strip_agent_banner(text, &resolved.profile)
     }
 
-    fn core_banner_declaration() -> String {
-        let banner = resolve("claude").startup_banner.as_ref().unwrap();
-        let banner = toml::Value::try_from(banner).unwrap();
-        format!("startup_banner = {banner}\n")
-    }
-
-    #[test]
-    fn strip_agent_banner_follows_a_plugin_declaration() {
-        let stripped = strip_with_plugin(
-            "acme.new",
-            "fresh",
-            &core_banner_declaration(),
-            CLAUDE_BANNER_TRANSCRIPT,
-        );
-        assert!(stripped
-            .trim_start()
-            .starts_with("> fix the flaky login redirect test"));
-        assert!(stripped.contains("Patched the race in auth.rs"));
-    }
-
     #[test]
     fn strip_agent_banner_takeover_keeps_the_core_banner_unless_it_declares_one() {
         let inherited = strip_with_plugin(

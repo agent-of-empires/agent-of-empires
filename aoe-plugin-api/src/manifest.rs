@@ -1586,12 +1586,12 @@ fn validate_agent_profile(
             ),
         );
         if lines_ok && gate_ok {
-            if let Err(field) = banner.matcher() {
+            if let Err((field, error)) = banner.matcher() {
                 check(
                     false,
                     format!(
-                        "agent_integrations[{i}].profile.startup_banner.{field} must compile \
-                         within 1 MiB"
+                        "agent_integrations[{i}].profile.startup_banner.{field} is not a \
+                         valid regex: {error}"
                     ),
                 );
             }

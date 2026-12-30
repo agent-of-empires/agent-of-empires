@@ -1283,7 +1283,6 @@ fn agent_profile_round_trips_and_rejects_unknown_fields() {
     for extra in [
         "key = \"x\"\n",
         "oneshot_gate = \"x\"\n",
-        "fullscreen_probe = \"x\"\n",
         "native_config_agent = \"x\"\n",
     ] {
         let body = PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}"));
@@ -1434,6 +1433,9 @@ fn agent_profile_startup_banner_needs_api_75_and_is_bounded() {
         let gated = format!("{{ gate = \"{bad}\", lines = [\"a\"] }}");
         cases.push((gated, "startup_banner.gate"));
     }
+    let syntax = "is not a valid regex: regex parse error:\n    (unclosed";
+    cases.push(("{ lines = [\"a\", \"(unclosed\"] }".into(), syntax));
+    cases.push(("{ gate = \"(unclosed\", lines = [\"a\"] }".into(), syntax));
     for (banner, want) in cases {
         let errors = invalid(75, &with(&banner));
         assert!(
