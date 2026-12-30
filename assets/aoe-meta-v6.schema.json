@@ -605,6 +605,24 @@
       "required": [
         "id",
         "state"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "started"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "status": {
+                "type": "null"
+              }
+            }
+          }
+        }
       ]
     },
     "RunProgress": {

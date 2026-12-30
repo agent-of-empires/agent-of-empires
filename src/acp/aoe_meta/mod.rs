@@ -280,6 +280,10 @@ pub struct RunProgress {
 /// A workflow run, with the lease rules of [`BackgroundTask`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("allOf" = [{
+    "if": {"properties": {"state": {"const": "started"}}},
+    "then": {"properties": {"status": {"type": "null"}}}
+}]))]
 pub struct WorkflowRun {
     #[schemars(regex(pattern = r"\S"))]
     pub id: String,

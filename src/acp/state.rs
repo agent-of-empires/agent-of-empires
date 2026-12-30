@@ -3791,9 +3791,9 @@ mod tests {
             run_id: id.into(),
             started_at: None,
         };
-        let finished = |id: &str| Event::WorkflowRunFinished {
+        let finished = |id: &str, inferred| Event::WorkflowRunFinished {
             run_id: id.into(),
-            inferred: false,
+            inferred,
             status: Some(BackgroundTaskStatus::Failed),
         };
         let view = |s: &AcpState| {
@@ -3803,7 +3803,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let mut s = applied([started("a"), finished("a"), Event::SessionCleared]);
+        let mut s = applied([started("a"), finished("a", false), Event::SessionCleared]);
         assert_eq!(
             view(&s),
             [("a".into(), true, Some(BackgroundTaskStatus::Failed))]
@@ -3816,13 +3816,14 @@ mod tests {
             .unwrap();
         for i in 1..=MAX_FINISHED_BACKGROUND_TASKS {
             let id = format!("b{i}");
-            for event in [started(&id), finished(&id)] {
+            // Inferred and reported finishes share the cap.
+            for event in [started(&id), finished(&id, i % 2 == 1)] {
                 s.apply_event(s.last_seq + 1, event).unwrap();
             }
         }
         s.apply_event(s.last_seq + 1, started("open-second"))
             .unwrap();
-        s.apply_event(s.last_seq + 1, finished("a")).unwrap();
+        s.apply_event(s.last_seq + 1, finished("a", true)).unwrap();
         assert_eq!(s.lifecycle_runs.len(), MAX_FINISHED_BACKGROUND_TASKS + 2);
         assert_eq!(s.lifecycle_runs[1].run_id, "b2", "b1 finished first");
         let open: Vec<_> = s
@@ -3839,7 +3840,7 @@ mod tests {
         );
         let before = view(&s);
         for event in [
-            finished("unknown"),
+            finished("unknown", false),
             Event::WorkflowRunFinished {
                 run_id: "b2".into(),
                 inferred: false,
@@ -3903,39 +3904,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn inferred_workflow_finishes_obey_the_recent_cap() {
-        let start = |id: &str| Event::WorkflowRunStarted {
-            run_id: id.into(),
-            started_at: None,
-        };
-        let finish = |id: &str| Event::WorkflowRunFinished {
-            run_id: id.into(),
-            status: Some(BackgroundTaskStatus::Stopped),
-            inferred: true,
-        };
-        let mut s = applied([start("a"), start("open-first")]);
-        for i in 1..=MAX_FINISHED_BACKGROUND_TASKS {
-            let id = format!("b{i}");
-            for event in [start(&id), finish(&id)] {
-                s.apply_event(s.last_seq + 1, event).unwrap();
-            }
-        }
-        for event in [start("open-second"), finish("a")] {
-            s.apply_event(s.last_seq + 1, event).unwrap();
-        }
-        assert_eq!(s.lifecycle_runs.len(), MAX_FINISHED_BACKGROUND_TASKS + 2);
-        assert_eq!(s.lifecycle_runs[1].run_id, "b2");
-        assert_eq!(s.lifecycle_runs.last().unwrap().run_id, "a");
-        let open: Vec<_> = s
-            .lifecycle_runs
-            .iter()
-            .filter(|r| !r.finished)
-            .map(|r| r.run_id.as_str())
-            .collect();
-        assert_eq!(open, ["open-first", "open-second"]);
     }
 
     #[test]

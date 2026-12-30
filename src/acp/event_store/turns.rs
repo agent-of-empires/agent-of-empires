@@ -947,22 +947,38 @@ impl EventStore {
     }
 
     /// A background task, reported workflow run or agent finished after the latest
-    /// `Stopped`, so a follow-up turn may be pending. Old finishes expire.
+    /// `Stopped`, so a follow-up turn may be pending. A repeated report of one run
+    /// does not count, and old finishes expire.
     fn has_unhandled_finish(&self, session_id: &str) -> Option<bool> {
         let stale_cutoff =
             crate::time::Timestamp::now().as_millis() - BACKGROUND_AGENT_STALE_AFTER_MS;
         logged(
             self.conn().query_row(
                 "SELECT EXISTS (
-                     SELECT 1 FROM acp_events
-                     WHERE session_id = ?1
-                       AND (discriminant IN ('BackgroundTaskFinished', 'BackgroundAgentCompleted')
-                            OR (discriminant = 'WorkflowRunFinished'
-                                AND COALESCE(json_extract(event_json, '$.WorkflowRunFinished.inferred'), 0) = 0))
-                       AND created_at >= ?2
-                       AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
-                                           WHERE session_id = ?1
-                                             AND discriminant = 'Stopped'), 0))",
+                     SELECT 1 FROM acp_events f
+                     WHERE f.session_id = ?1
+                       AND f.created_at >= ?2
+                       AND f.seq > COALESCE((SELECT MAX(seq) FROM acp_events
+                                             WHERE session_id = ?1
+                                               AND discriminant = 'Stopped'), 0)
+                       AND (f.discriminant IN ('BackgroundTaskFinished', 'BackgroundAgentCompleted')
+                            OR (f.discriminant = 'WorkflowRunFinished'
+                                AND COALESCE(json_extract(f.event_json, '$.WorkflowRunFinished.inferred'), 0) = 0
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM acp_events p
+                                    WHERE p.session_id = ?1
+                                      AND p.discriminant = 'WorkflowRunFinished'
+                                      AND COALESCE(json_extract(p.event_json, '$.WorkflowRunFinished.inferred'), 0) = 0
+                                      AND json_extract(p.event_json, '$.WorkflowRunFinished.run_id')
+                                          = json_extract(f.event_json, '$.WorkflowRunFinished.run_id')
+                                      AND p.seq < f.seq
+                                      AND p.seq > COALESCE((
+                                          SELECT MAX(s.seq) FROM acp_events s
+                                          WHERE s.session_id = ?1
+                                            AND s.discriminant = 'WorkflowRunStarted'
+                                            AND s.seq < f.seq
+                                            AND json_extract(s.event_json, '$.WorkflowRunStarted.run_id')
+                                                = json_extract(f.event_json, '$.WorkflowRunFinished.run_id')), 0)))))",
                 params![session_id, stale_cutoff],
                 |row| row.get::<_, bool>(0),
             ),
@@ -1407,7 +1423,7 @@ mod tests {
             (
                 vec![
                     user_prompt("go"),
-                    run_started,
+                    run_started.clone(),
                     stopped("prompt_complete"),
                     run_finished(true),
                     run_finished(false),
@@ -1415,6 +1431,27 @@ mod tests {
                     stopped("prompt_complete"),
                 ],
                 false,
+            ),
+            // A repeated report after the follow-up turn.
+            (
+                vec![
+                    run_started.clone(),
+                    run_finished(false),
+                    stopped("prompt_complete"),
+                    run_finished(false),
+                ],
+                false,
+            ),
+            // A new run under the same id.
+            (
+                vec![
+                    run_started.clone(),
+                    run_finished(false),
+                    stopped("prompt_complete"),
+                    run_started,
+                    run_finished(false),
+                ],
+                true,
             ),
             (
                 vec![
