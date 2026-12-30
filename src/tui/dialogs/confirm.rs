@@ -163,6 +163,12 @@ impl ConfirmDialog {
         self.yes_button_area
     }
 
+    /// The rendered [No] hit-rect for mouse cancellation tests.
+    #[cfg(test)]
+    pub(crate) fn no_button_area_for_test(&self) -> ratatui::layout::Rect {
+        self.no_button_area
+    }
+
     #[cfg(test)]
     pub(crate) fn checkbox_labels_for_test(&self) -> Vec<&str> {
         self.checkboxes.iter().map(|c| c.label.as_str()).collect()

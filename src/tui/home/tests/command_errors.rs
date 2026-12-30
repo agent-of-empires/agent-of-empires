@@ -366,6 +366,7 @@ fn keeping_first_unknown_blocked_offers_the_other_once() {
 #[serial]
 fn namespace_refusal_and_unknown_confirmations_wait_for_draw() {
     use crate::daemon::GroupLocation;
+    use crate::tui::home::NamespaceIntent;
     for unknown in [false, true] {
         let mut env = create_test_env_with_sessions(1);
         let id = env.view.instance_at(0).id.clone();

@@ -1391,18 +1391,158 @@ fn native_drop_defers_dialogs_and_preserves_refusal_diagnostics() {
     env.view.session_feed.publish_for_test(snapshot);
     env.view.apply_session_feed();
     assert!(env.view.session_feed.current_snapshot_applied());
-    for _ in &ids {
+    for index in 0..ids.len() {
         let resolving = env.view.pending_indeterminate_resolution.clone().unwrap();
         assert!(!env.view.session_feed.can_submit(&resolving));
         env.view.handle_key(key(KeyCode::Left), None);
         assert!(env.view.handle_key(key(KeyCode::Enter), None).is_none());
         assert!(env.view.session_feed.can_submit(&resolving));
+        assert!(
+            env.view.confirm_dialog.is_none(),
+            "promotion waits for draw"
+        );
+        if index + 1 < ids.len() {
+            if env.view.send_message_dialog.is_some() {
+                // The send owner was unlocked first. Its visible composer blocks
+                // the other confirmation until explicitly dismissed.
+                env.view.apply_session_feed();
+                assert!(env.view.confirm_dialog.is_none());
+                env.view.handle_key(key(KeyCode::Esc), None);
+            } else {
+                assert!(env.view.refused_send_belongs_to(&ids[0]));
+            }
+            env.view.apply_session_feed();
+        }
     }
     assert!(env.view.confirm_dialog.is_none());
+    assert_eq!(
+        env.view
+            .send_drafts
+            .get(&(ids[0].clone(), LiveSendTarget::Agent))
+            .map(String::as_str),
+        Some("hello"),
+    );
+    // If the first Unlock reopened the composer, the explicit cancellation above
+    // left its draft intact. Otherwise the owner's later Unlock reopened it.
+    if env.view.send_message_dialog.is_none() {
+        env.view
+            .open_send_dialog_for(ids[0].clone(), &ids[0], LiveSendTarget::Agent, None);
+    }
     assert!(env.view.send_message_dialog.is_some());
     assert!(
         matches!(env.view.handle_key(key(KeyCode::Enter), None), Some(Action::SendMessage(id, text)) if id == ids[0] && text == "hello")
     );
+}
+
+#[test]
+#[serial]
+fn another_quarantine_cannot_consume_the_refused_send() {
+    use crate::daemon::SessionMutation;
+    use crate::tui::home::live_send::LiveSendTarget;
+    for action in ["unlock", "keyboard-keep", "mouse-keep"] {
+        let mut env = create_test_env_with_sessions(2);
+        let owner = env.view.instance_at(0).id.clone();
+        let other = env.view.instance_at(1).id.clone();
+        let mut driver = env.view.session_feed.capture_request_driver_for_test();
+        let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &owner, "Idle");
+        env.view.session_feed.publish_for_test(snapshot);
+        env.view.apply_session_feed();
+        env.view.select_session_by_id(&owner);
+        env.view
+            .prepare_send_target(&owner, LiveSendTarget::Agent, "hello".into(), None)
+            .unwrap();
+        let send = driver().unwrap();
+        assert_eq!(send.id, owner);
+        env.view
+            .session_feed
+            .submit(other.clone(), SessionMutation::Stop)
+            .unwrap();
+        let stop = driver().unwrap();
+        assert_eq!(stop.id, other);
+        // Observe the unrelated unknown before the send's unknown, independently
+        // of the pending-command HashMap's iteration order.
+        drop(stop);
+        env.view.apply_session_feed_before_input();
+        drop(send);
+        env.view.apply_session_feed_before_input();
+        env.view.apply_session_feed();
+        assert_eq!(
+            env.view.info_dialog.as_ref().unwrap().title(),
+            "Send Failed"
+        );
+        env.view.handle_key(key(KeyCode::Enter), None);
+        env.view.apply_session_feed();
+        assert_eq!(
+            env.view.pending_indeterminate_resolution.as_deref(),
+            Some(other.as_str())
+        );
+        assert!(env.view.refused_send_belongs_to(&owner));
+        let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &owner, "Idle");
+        env.view.session_feed.publish_for_test(snapshot);
+        env.view.apply_session_feed();
+        assert!(env.view.session_feed.current_snapshot_applied());
+        match action {
+            "unlock" => {
+                env.view.handle_key(key(KeyCode::Left), None);
+                env.view.handle_key(key(KeyCode::Enter), None);
+            }
+            "keyboard-keep" => {
+                env.view.handle_key(key(KeyCode::Enter), None);
+            }
+            "mouse-keep" => {
+                let theme = crate::tui::styles::load_theme("empire");
+                let mut terminal =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        let area = frame.area();
+                        env.view.render(frame, area, &theme, None);
+                    })
+                    .unwrap();
+                let no = env
+                    .view
+                    .confirm_dialog
+                    .as_ref()
+                    .unwrap()
+                    .no_button_area_for_test();
+                assert!(no.width > 0);
+                assert!(env
+                    .view
+                    .handle_dialog_click(no.x + no.width / 2, no.y + no.height / 2));
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            env.view.session_feed.can_submit(&other),
+            action == "unlock",
+            "{action}"
+        );
+        assert!(!env.view.session_feed.can_submit(&owner));
+        assert!(env.view.refused_send_belongs_to(&owner), "{action}");
+        assert!(env.view.confirm_dialog.is_none());
+        assert!(env.view.send_message_dialog.is_none());
+        env.view.apply_session_feed();
+        assert_eq!(
+            env.view.pending_indeterminate_resolution.as_deref(),
+            Some(owner.as_str())
+        );
+        env.view.handle_key(key(KeyCode::Left), None);
+        assert!(env.view.handle_key(key(KeyCode::Enter), None).is_none());
+        assert!(env.view.session_feed.can_submit(&owner));
+        assert!(env.view.send_message_dialog.is_some());
+        assert!(!env.view.refused_send_belongs_to(&owner));
+        assert_eq!(
+            env.view
+                .send_drafts
+                .get(&(owner.clone(), LiveSendTarget::Agent))
+                .map(String::as_str),
+            Some("hello"),
+        );
+        assert!(
+            matches!(env.view.handle_key(key(KeyCode::Enter), None), Some(Action::SendMessage(id, text)) if id == owner && text == "hello"),
+            "{action}"
+        );
+    }
 }
 
 #[test]

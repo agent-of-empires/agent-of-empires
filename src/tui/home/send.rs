@@ -309,6 +309,25 @@ impl HomeView {
         }
     }
 
+    pub(super) fn refused_send_belongs_to(&self, id: &str) -> bool {
+        self.refused_send
+            .as_ref()
+            .is_some_and(|(owner, ..)| owner == id)
+    }
+
+    /// Keep a refused send as a draft only when its own quarantine was dismissed.
+    /// A different row's resolution cannot consume the reopening record.
+    pub(super) fn cancel_indeterminate_resolution(&mut self, resolving: bool) {
+        let id = self.pending_indeterminate_resolution.take();
+        if resolving
+            && id
+                .as_deref()
+                .is_some_and(|id| self.refused_send_belongs_to(id))
+        {
+            self.keep_refused_send_as_draft();
+        }
+    }
+
     pub(super) fn keep_refused_send_as_draft(&mut self) {
         if !self.deferred_refusal_dialog.is_empty() {
             return;

@@ -1563,10 +1563,12 @@ impl HomeView {
                     {
                         self.pending_indeterminate_queue.remove(at);
                     }
+                    if self.refused_send_belongs_to(&id) {
+                        self.reopen_refused_send();
+                    }
                 }
                 // Already presented outcomes remain quarantined until explicitly reopened.
                 // The next draw may offer another, as yet unseen, outcome.
-                self.reopen_refused_send();
                 None
             }
             "adopt_legacy_tool" => {
@@ -1956,10 +1958,7 @@ impl HomeView {
                     DialogResult::Continue => {}
                     DialogResult::Cancel => {
                         self.confirm_dialog = None;
-                        self.pending_indeterminate_resolution = None;
-                        if action == "resolve_indeterminate" {
-                            self.keep_refused_send_as_draft();
-                        }
+                        self.cancel_indeterminate_resolution(action == "resolve_indeterminate");
                         self.pending_stop_session = None;
                         self.pending_stop_auxiliary = None;
                         self.pending_legacy_tool_preparation = None;
@@ -2973,10 +2972,7 @@ impl HomeView {
                 DialogResult::Cancel => {
                     let resolving = dialog.action() == "resolve_indeterminate";
                     self.confirm_dialog = None;
-                    self.pending_indeterminate_resolution = None;
-                    if resolving {
-                        self.keep_refused_send_as_draft();
-                    }
+                    self.cancel_indeterminate_resolution(resolving);
                     self.pending_stop_session = None;
                     self.pending_stop_auxiliary = None;
                     self.pending_legacy_tool_preparation = None;
