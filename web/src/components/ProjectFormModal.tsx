@@ -127,6 +127,9 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved, blocked }
     if (submitting) return;
     onClose();
   };
+  const dialogRef = useRef<HTMLDivElement>(null);
+  // Closing hands focus back to whatever opened the form.
+  useFocusTrap(() => dialogRef.current, { restoreFocus: true });
 
   const onEscape = useEffectEvent((e: KeyboardEvent) => {
     if (e.key !== "Escape" || e.isComposing) return;
@@ -218,6 +221,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved, blocked }
   return (
     <Dialog
       id="project-form-modal"
+      rootRef={dialogRef}
       title={isEdit ? `Edit project '${initial.name}'` : "Add project"}
       describedBy={false}
       rootRef={dialogRef}

@@ -89,6 +89,7 @@ export function SidebarViewMenu({
   newGroupDisabled?: boolean;
   /** Refused by a read-only Daemon: reachable and described by the lock reason, like the choices. */
   newGroupLocked?: boolean;
+  /** Omitted while this dashboard can't register a Project. */
   onAddProject?: () => void;
   filterOpen: boolean;
   onToggleFilter: () => void;
@@ -194,6 +195,8 @@ export function SidebarViewMenu({
               // The dialog returns focus to the trigger, not to this removed item.
               onClick={() => choose(true, onAddProject)}
             >
+            // The trigger takes focus from a pointer too: this item is gone when the form closes.
+            <MenuItem role="menuitem" tabIndex={-1} onClick={() => choose(true, onAddProject)}>
               + Add project…
             </MenuItem>
           )}

@@ -245,6 +245,7 @@ test.describe("shared sidebar view (#5896)", () => {
 });
 
 test("registers the first project from the palette, with the same form available under New group", async ({ page }) => {
+test("the first Project is added from List options, which gets focus back", async ({ page }) => {
   const project = { path: "/tmp/repo", name: "repo", scope: "global" };
   let registered = false;
   await page.route(/\/api\/projects(?:\?.*)?$/, (route) => {
@@ -264,6 +265,8 @@ test("registers the first project from the palette, with the same form available
   await menu.getByRole("menuitem", { name: "+ New group…" }).press("ArrowDown");
   await expect(menu.getByRole("menuitem", { name: "+ Add project…" })).toBeFocused();
   await page.keyboard.press("Enter");
+  await toggle.click();
+  await page.getByRole("menuitem", { name: "+ Add project…" }).click();
   const dialog = page.getByRole("dialog", { name: "Add project" });
   const path = dialog.getByRole("textbox", { name: "Path" });
   await expect(path).toBeFocused();
@@ -286,6 +289,7 @@ test("registers the first project from the palette, with the same form available
   await expect(palette).toHaveCount(0);
   await expect(path).toBeFocused();
   await path.fill(project.path);
+  await dialog.getByRole("textbox", { name: "Path" }).fill(project.path);
   await dialog.getByRole("button", { name: "Add", exact: true }).click();
   await expect(dialog).toHaveCount(0);
   await expect(toggle).toBeFocused();
