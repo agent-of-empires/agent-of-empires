@@ -54,7 +54,7 @@ pub(super) struct Delivered {
     pub(super) epoch: u64,
     pub(super) turn: u64,
     /// Set when its lifecycle primitives may be applied: live, with the lease
-    /// they derive taken, or a replayed end of work still open.
+    /// they derive taken, or a replayed update of work still open.
     pub(super) lifecycle: Option<Lifecycle>,
     /// `ephemeral: true`: only its signals are read, the update never reaches the reducer.
     pub(super) ephemeral: bool,
@@ -306,11 +306,11 @@ impl AoeIngress {
             let mut lifecycle = None;
             let envelope = match &frame.envelope {
                 Some(envelope) if frame.admit_leases => Some(envelope.clone()),
-                Some(envelope) if frame.replayed && proxied => self.open_ends(envelope),
+                Some(envelope) if frame.replayed && proxied => self.replayed_updates(envelope),
                 _ => None,
             };
             if let Some(envelope) = envelope {
-                match self.apply_leases(&envelope, now_ms) {
+                match self.apply_leases(&envelope, frame.replayed, now_ms) {
                     Ok((task_open, run_open)) => {
                         let tool_call_id = match &frame.admitted.notification.update {
                             SessionUpdate::ToolCall(call) => Some(&call.tool_call_id),
@@ -451,11 +451,7 @@ impl AoeIngress {
                 LeaseNamespace::WorkflowRun => {
                     let agents = runs.get(&id).map(|run| &run.agents);
                     events.extend(agents.into_iter().flat_map(detach_unreported));
-                    events.push(Event::WorkflowRunFinished {
-                        run_id: id,
-                        status: Some(BackgroundTaskStatus::Stopped),
-                        ended_at: Some(Timestamp::now()),
-                    });
+                    events.push(Event::workflow_run_stopped(id));
                 }
                 LeaseNamespace::Explicit => {}
             }
@@ -463,33 +459,34 @@ impl AoeIngress {
         events
     }
 
-    /// All a replayed frame may do: end a task or run still open.
-    fn open_ends(&self, envelope: &Envelope) -> Option<Envelope> {
-        let open = |namespace, id: &str, state| {
-            state == RunState::Ended && self.leases.is_open(namespace, id)
-        };
-        let ends = Envelope {
+    /// All a replayed frame may do: end a task still open, and update or end a
+    /// run still open.
+    fn replayed_updates(&self, envelope: &Envelope) -> Option<Envelope> {
+        let updates = Envelope {
             lease: None,
             wakeup: None,
             monitor: None,
             background_task: envelope
                 .background_task
                 .clone()
-                .filter(|t| open(LeaseNamespace::BackgroundTask, &t.id, t.state)),
+                .filter(|t| t.state == RunState::Ended)
+                .filter(|t| self.leases.is_open(LeaseNamespace::BackgroundTask, &t.id)),
             workflow_run: envelope
                 .workflow_run
                 .clone()
-                .filter(|r| open(LeaseNamespace::WorkflowRun, &r.id, r.state)),
+                .filter(|r| self.leases.is_open(LeaseNamespace::WorkflowRun, &r.id)),
             ..envelope.clone()
         };
-        (ends.background_task.is_some() || ends.workflow_run.is_some()).then_some(ends)
+        (updates.background_task.is_some() || updates.workflow_run.is_some()).then_some(updates)
     }
 
     /// The explicit lease and the task leases a background task or workflow run
     /// derives, admitted together. Returns whether the task and the run were already open.
+    /// A replayed frame renews none.
     fn apply_leases(
         &self,
         envelope: &Envelope,
+        replayed: bool,
         now_ms: i64,
     ) -> Result<(bool, bool), LeaseTableFull> {
         let mut ops = Vec::new();
@@ -502,7 +499,8 @@ impl AoeIngress {
             let op = derived_op(&task.id, task.state, task.ttl_ms);
             ops.push((LeaseNamespace::BackgroundTask, op));
         }
-        if let Some(run) = &envelope.workflow_run {
+        let renews = |run: &&WorkflowRun| !replayed || run.state == RunState::Ended;
+        if let Some(run) = envelope.workflow_run.as_ref().filter(renews) {
             slots.1 = Some(ops.len());
             let op = derived_op(&run.id, run.state, run.ttl_ms);
             ops.push((LeaseNamespace::WorkflowRun, op));
@@ -515,7 +513,7 @@ impl AoeIngress {
             }
         }
         let open = |slot: Option<usize>| slot.is_some_and(|i| was_open[i]);
-        Ok((open(slots.0), open(slots.1)))
+        Ok((open(slots.0), replayed || open(slots.1)))
     }
 
     /// Numbers `n` frames the session identity discarded before they got
@@ -553,7 +551,6 @@ fn detach_unreported(agents: &WorkflowAgents) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::state::ProxyRun;
     use agent_client_protocol::v1::schema::{SessionNotification, ToolCall, ToolCallUpdate};
     use serde_json::json;
 
@@ -858,6 +855,30 @@ mod tests {
             assert!(i.lapsed_events(hour - 1).is_empty(), "{claimed:?}");
             assert_eq!(finished_ids(&i.lapsed_events(hour)), want, "{claimed:?}");
         }
+    }
+
+    #[test]
+    fn a_replayed_renewal_reports_its_agents_and_renews_no_lease() {
+        let i = ingress(true);
+        let run = |state: &str| {
+            json!({"v": 5, "key": state, "background_task": {"id": "t", "state": "started", "ttl_ms": 60_000},
+                "workflow_run": {"id": "r", "state": "started", "ttl_ms": 60_000,
+                    "agents": [{"id": "a", "name": "a", "state": state}]}})
+        };
+        let replay = |aoe| match i.ingest(frame("c", aoe), false, 0, 0) {
+            Ingested::Deliver(mut frames) => frames.remove(0).lifecycle,
+            _ => panic!("expected delivery"),
+        };
+        assert!(replay(run("stopped")).is_none(), "an unknown run");
+        ids(i.ingest(frame("c", run("running")), true, 0, 0));
+        let updated = i.ingest(frame("c", run("completed")), false, 0, 50_000);
+        let Ingested::Deliver(frames) = updated else {
+            panic!("expected delivery");
+        };
+        let lifecycle = frames[0].lifecycle.as_ref().unwrap();
+        assert!(lifecycle.run_open && lifecycle.envelope.background_task.is_none());
+        assert_eq!(finished_ids(&lifecycle.agent_events), ["agent:a:Completed"]);
+        assert_eq!(finished_ids(&i.lapsed_events(60_000)), ["run:r", "task:t"]);
     }
 
     #[test]

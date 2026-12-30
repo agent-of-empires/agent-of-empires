@@ -947,9 +947,9 @@ describe("WorkflowToolCard", () => {
   ])("reads as running until its claimed run ends, %s", (_name, agents) => {
     const view = (events: object[]) => {
       const state = reduceFrames(events.map((event, i) => ({ session_id: "s", seq: i + 1, event: event as AcpEvent })));
-      const { backgroundAgents, workflowRuns, backgroundTasks } = state;
+      const { backgroundAgents, workflowRuns } = state;
       return wrap(
-        <BackgroundAgentsContext.Provider value={{ agents: backgroundAgents, workflowRuns, backgroundTasks }}>
+        <BackgroundAgentsContext.Provider value={{ agents: backgroundAgents, workflowRuns }}>
           <ToolCard tool={tool} result={launched} />
         </BackgroundAgentsContext.Provider>,
         { toolKey: "claude" },

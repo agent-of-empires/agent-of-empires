@@ -1148,10 +1148,20 @@ fn logged<T>(result: rusqlite::Result<T>, what: &str, session_id: &str) -> Optio
 
 /// Run a single-column string query bound to `session_id`; empty on error.
 fn query_strings(conn: &Connection, sql: &str, what: &str, session_id: &str) -> Vec<String> {
+    query_rows(conn, sql, what, session_id, |row| row.get(0))
+}
+
+fn query_rows<T>(
+    conn: &Connection,
+    sql: &str,
+    what: &str,
+    session_id: &str,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Vec<T> {
     let Some(mut stmt) = logged(conn.prepare(sql), what, session_id) else {
         return Vec::new();
     };
-    let rows = stmt.query_map(rusqlite::params![session_id], |row| row.get::<_, String>(0));
+    let rows = stmt.query_map(rusqlite::params![session_id], map);
     logged(rows, what, session_id)
         .map(|rows| rows.filter_map(|r| r.ok()).collect())
         .unwrap_or_default()

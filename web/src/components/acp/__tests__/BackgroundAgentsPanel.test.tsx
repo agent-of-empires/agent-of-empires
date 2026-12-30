@@ -433,6 +433,12 @@ describe("BackgroundAgentsPanel claimed workflow runs", () => {
     expect(order).toEqual([...order].sort((a, b) => a - b));
   });
 
+  it("keeps an open run without a launching call under Running between phases", () => {
+    const text = paneText([{ WorkflowRunStarted: { run_id: run.run_id } }, launched("one", "Draft"), completed("one")]);
+    expect(text).toContain("Running · 1");
+    expect(text).not.toContain("Recent ·");
+  });
+
   it.each<[string, object[]]>([
     ["without agents", []],
     ["with agents", [launched("one", "Draft"), completed("one")]],

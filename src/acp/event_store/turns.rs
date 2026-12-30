@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
-    decode_logged, logged, query_strings, EventStore, NON_SUBSTANTIVE_EVENT_DISCRIMINANTS,
+    decode_logged, logged, query_rows, query_strings, EventStore,
+    NON_SUBSTANTIVE_EVENT_DISCRIMINANTS,
 };
 use crate::acp::approvals::{Approval, Nonce};
 use crate::acp::state::{
@@ -111,23 +112,21 @@ pub struct UnresolvedBackgroundAgentLaunch {
     pub output_file: String,
 }
 
-/// Launches with no matching completion, shared by both unresolved-launch
-/// queries. Both `agent_id` extractions are `IS NOT NULL`-guarded: SQLite's
-/// `NOT IN` evaluates to `NULL` (never true) for every row once the subquery
-/// yields one `NULL`, so a single unextractable id would otherwise blank the
-/// whole result instead of just miscounting that row.
+/// Launches with no later completion, shared by both unresolved-launch
+/// queries: a renewed run can launch an agent again after its detach.
 const UNRESOLVED_BACKGROUND_AGENT_WHERE: &str = "
      FROM acp_events
+     LEFT JOIN (
+         SELECT json_extract(event_json, '$.BackgroundAgentCompleted.agent_id') AS ended_id,
+                MAX(seq) AS ended_seq
+         FROM acp_events
+         WHERE session_id = ?1 AND discriminant = 'BackgroundAgentCompleted'
+         GROUP BY ended_id
+     ) ON ended_id = json_extract(event_json, '$.BackgroundAgentLaunched.agent_id')
      WHERE session_id = ?1
        AND discriminant = 'BackgroundAgentLaunched'
        AND json_extract(event_json, '$.BackgroundAgentLaunched.agent_id') IS NOT NULL
-       AND json_extract(event_json, '$.BackgroundAgentLaunched.agent_id') NOT IN (
-           SELECT json_extract(event_json, '$.BackgroundAgentCompleted.agent_id')
-           FROM acp_events
-           WHERE session_id = ?1
-             AND discriminant = 'BackgroundAgentCompleted'
-             AND json_extract(event_json, '$.BackgroundAgentCompleted.agent_id') IS NOT NULL
-       )
+       AND (ended_seq IS NULL OR ended_seq < seq)
      ORDER BY seq ASC";
 
 const UNRESOLVED_BACKGROUND_TASKS_SQL: &str =
@@ -248,8 +247,8 @@ const LOGGED_SUBAGENT_IDS_SQL: &str = "SELECT DISTINCT
                            WHERE session_id = ?1
                              AND discriminant = 'AgentSwitched'), 0)";
 
-/// The agents of workflow run `run_id` the log has launched, and those of
-/// them it has completed, a `Detached` one only if `detached_completes`.
+/// The agents of workflow run `run_id` the log has launched, and those it has
+/// completed since their last launch, a `Detached` one only if `detached_completes`.
 fn workflow_agents(
     conn: &rusqlite::Connection,
     session_id: &str,
@@ -266,11 +265,14 @@ fn workflow_agents(
             .map(|rows| rows.filter_map(|r| r.ok()).collect())
             .unwrap_or_default()
     };
-    const LAUNCHED: &str = "SELECT json_extract(event_json, '$.BackgroundAgentLaunched.agent_id')
+    const LAUNCHED: &str =
+        "SELECT json_extract(event_json, '$.BackgroundAgentLaunched.agent_id') AS launched_id,
+                MAX(seq) AS launched_seq
          FROM acp_events
          WHERE session_id = ?1
            AND discriminant = 'BackgroundAgentLaunched'
-           AND json_extract(event_json, '$.BackgroundAgentLaunched.workflow.run_id') = ?2";
+           AND json_extract(event_json, '$.BackgroundAgentLaunched.workflow.run_id') = ?2
+         GROUP BY launched_id";
     let reported = if detached_completes {
         ""
     } else {
@@ -279,11 +281,13 @@ fn workflow_agents(
     WorkflowAgents {
         launched: ids(LAUNCHED),
         completed: ids(&format!(
-            "SELECT json_extract(event_json, '$.BackgroundAgentCompleted.agent_id')
+            "SELECT DISTINCT launched_id
              FROM acp_events
+             JOIN ({LAUNCHED})
+               ON launched_id = json_extract(event_json, '$.BackgroundAgentCompleted.agent_id')
              WHERE session_id = ?1
                AND discriminant = 'BackgroundAgentCompleted'
-               AND json_extract(event_json, '$.BackgroundAgentCompleted.agent_id') IN ({LAUNCHED})
+               AND seq > launched_seq
                {reported}"
         )),
     }
@@ -817,33 +821,23 @@ impl EventStore {
             .filter(|launch| launch.workflow.is_none())
             .map(|launch| launch.task_id)
             .collect();
-        let what = "open_proxy_work";
-        let open_runs = logged(
-            conn.prepare_cached(UNRESOLVED_WORKFLOW_RUNS_SQL),
-            what,
+        let runs = query_rows(
+            &conn,
+            UNRESOLVED_WORKFLOW_RUNS_SQL,
+            "open_proxy_work",
             session_id,
+            |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
         )
-        .and_then(|mut statement| {
-            let rows = statement.query_map(params![session_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get(1)?))
-            });
-            logged(rows, what, session_id).map(|rows| {
-                rows.filter_map(|row| logged(row, what, session_id))
-                    .collect::<Vec<_>>()
-            })
+        .into_iter()
+        .map(|(run_id, tool_call_id)| {
+            let agents = workflow_agents(&conn, session_id, &run_id, false);
+            let run = ProxyRun {
+                tool_call_id,
+                agents,
+            };
+            (run_id, run)
         })
-        .unwrap_or_default();
-        let runs = open_runs
-            .into_iter()
-            .map(|(run_id, tool_call_id)| {
-                let agents = workflow_agents(&conn, session_id, &run_id, false);
-                let run = ProxyRun {
-                    tool_call_id,
-                    agents,
-                };
-                (run_id, run)
-            })
-            .collect();
+        .collect();
         OpenProxyWork { tasks, runs }
     }
 
@@ -1413,6 +1407,20 @@ mod tests {
         // (events, holds live work)
         let cases = [
             (vec![], false),
+            (
+                vec![
+                    user_prompt("go"),
+                    bg_launched("a", ""),
+                    stopped("prompt_complete"),
+                    crate::acp::workflow_journal::completed(
+                        "a",
+                        crate::acp::state::BackgroundAgentStatus::Completed,
+                        None,
+                        None,
+                    ),
+                ],
+                true,
+            ),
             (vec![user_prompt("go"), stopped("prompt_complete")], false),
             (
                 vec![
@@ -1456,6 +1464,44 @@ mod tests {
             let id = format!("s-{i}");
             record_from(&store, &id, 1, events);
             assert_eq!(store.holds_live_work(&id), Some(holds), "case {i}");
+        }
+    }
+
+    #[test]
+    fn an_agent_launched_again_after_its_end_is_open() {
+        let (_tmp, store) = open_store(1000);
+        let mut launched = bg_launched("a", "");
+        if let Event::BackgroundAgentLaunched { workflow, .. } = &mut launched {
+            *workflow = Some(crate::acp::state::WorkflowRef {
+                run_id: "r".into(),
+                name: "r".into(),
+                phase: String::new(),
+            });
+        }
+        let ended = crate::acp::workflow_journal::completed(
+            "a",
+            crate::acp::state::BackgroundAgentStatus::Completed,
+            None,
+            None,
+        );
+        let run = Event::WorkflowRunStarted {
+            run_id: "r".into(),
+            tool_call_id: None,
+            started_at: None,
+        };
+        for (id, events, open) in [
+            (
+                "ended",
+                vec![run.clone(), launched.clone(), ended.clone()],
+                false,
+            ),
+            ("again", vec![run, launched.clone(), ended, launched], true),
+        ] {
+            record_from(&store, id, 1, events);
+            let unresolved = store.unresolved_background_agent_ids(id);
+            assert_eq!(unresolved, vec!["a"; usize::from(open)], "{id}");
+            let (_, seeded) = store.open_proxy_work(id).runs.remove(0);
+            assert_eq!(seeded.agents.completed.is_empty(), open, "{id}");
         }
     }
 

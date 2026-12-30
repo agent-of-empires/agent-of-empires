@@ -187,7 +187,8 @@ function PanelBody({ sessionId, readOnly, focus, onShowThread }: Omit<PanelProps
   const live = (entry: Entry) =>
     entry.kind === "agent"
       ? isActiveAgent(entry.agent)
-      : workflowRunning(workflowRuns[entry.agents[0]!.toolCallId], entry.agents);
+      : workflowRunning(workflowRuns[entry.agents[0]!.toolCallId], entry.agents) ||
+        lifecycleRuns.some((r) => r.runId === entry.agents[0]!.workflow?.run_id);
   const all = showAgents ? entries(sorted, agents) : [];
   const shellsBy = (finished: boolean) =>
     showShells ? shells.filter((s) => (s.status !== "running") === finished).reverse() : [];

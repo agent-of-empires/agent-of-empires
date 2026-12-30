@@ -1068,6 +1068,17 @@ struct Checkpoint {
     armed_monitor_worked: bool,
 }
 
+impl Event {
+    /// A claimed run core stops tracking; this does not prove its work ended.
+    pub(crate) fn workflow_run_stopped(run_id: String) -> Self {
+        Self::WorkflowRunFinished {
+            run_id,
+            status: Some(BackgroundTaskStatus::Stopped),
+            ended_at: Some(Timestamp::now()),
+        }
+    }
+}
+
 impl AcpState {
     /// The whole fold as JSON, for [`Self::from_checkpoint`].
     pub fn to_checkpoint(&self) -> serde_json::Result<String> {
@@ -2131,12 +2142,14 @@ impl AcpState {
                 started_at,
             } => {
                 if let Some(tool_call_id) = tool_call_id {
+                    let known = self.claimed_runs(&run_id).map(|run| run.name.clone());
+                    let name = known.last().unwrap_or_else(|| run_id.clone());
                     self.workflow_runs
                         .retain(|run| run.tool_call_id != tool_call_id);
                     self.workflow_runs.push(WorkflowRunRecord {
                         task_id: run_id.clone(),
                         tool_call_id,
-                        name: run_id.clone(),
+                        name,
                         summary: None,
                         finished: false,
                         ended_at: None,

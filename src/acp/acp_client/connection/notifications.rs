@@ -892,12 +892,12 @@ impl Shared {
             return;
         }
         for task in tasks {
-            let claimable = match (&task.monitor, &task.workflow) {
-                (Some(_), _) => None,
-                (None, Some(_)) => Some(Primitive::WorkflowRun),
-                (None, None) => Some(Primitive::BackgroundTask),
+            let primitive = if task.workflow.is_some() {
+                Primitive::WorkflowRun
+            } else {
+                Primitive::BackgroundTask
             };
-            if claimable.is_some_and(|primitive| self.aoe.handles(primitive)) {
+            if task.monitor.is_none() && self.aoe.handles(primitive) {
                 continue;
             }
             spawn_task_tailer(
@@ -2214,14 +2214,14 @@ mod tests {
     async fn a_claimed_task_carries_its_command_and_launching_call() {
         let mut proxy = Claimed::new();
         let task = serde_json::json!(
-            {"id": "t1", "state": "started", "ttl_ms": 60_000, "description": "cargo test"});
+            {"id": "t1", "state": "started", "ttl_ms": 60_000,
+                "description": format!("cargo test{}", " ".repeat(20_000))});
         let frame = serde_json::json!({"v": 5, "key": "k1", "background_task": task});
         let events = proxy.frame("c1", frame).await;
         let wire = proxy.wire();
-        assert_eq!(
-            wire["background_tasks"][0]["command"], "cargo test",
-            "{wire}"
-        );
+        let command = wire["background_tasks"][0]["command"].as_str().unwrap();
+        assert!(command.starts_with("cargo test"));
+        assert!(command.len() < 17_000, "shortened, not refused");
         let started = events
             .iter()
             .filter_map(|e| serde_json::to_value(e).ok())
@@ -2261,6 +2261,18 @@ mod tests {
                 "{when}: {wire}"
             );
         }
+        proxy
+            .frame(
+                "c2",
+                serde_json::json!({"v": 5, "key": "k3", "workflow_run": {
+                "id": "r1", "state": "started", "ttl_ms": 60_000,
+                "agents": [{"id": "a1", "name": "finder", "state": "failed", "result": "x".repeat(500)}]}}),
+            )
+            .await;
+        let wire = proxy.wire();
+        assert_eq!(wire["background_agents"][0]["status"], "error", "{wire}");
+        let result = wire["background_agents"][0]["result"].as_str().unwrap();
+        assert!(result.len() < 500, "shortened: {result}");
     }
 
     #[tokio::test]
@@ -2288,7 +2300,8 @@ mod tests {
                 let open = store.open_proxy_work("s");
                 proxy.shared.aoe.seed_open_work(open, now_ms());
             }
-            let renewal = run_started("k2", "running");
+            let mut renewal = run_started("k2", "running");
+            renewal["workflow_run"]["progress"] = serde_json::json!({"completed": 1});
             proxy
                 .update(serde_json::json!({
                     "sessionUpdate": "agent_message_chunk",
@@ -2298,8 +2311,11 @@ mod tests {
                 .await;
             let wire = proxy.wire();
             assert_eq!(
-                rows(&wire["workflow_runs"], &["tool_call_id", "finished"]),
-                serde_json::json!([["c2", false]]),
+                rows(
+                    &wire["workflow_runs"],
+                    &["tool_call_id", "finished", "name"]
+                ),
+                serde_json::json!([["c2", false, "review"]]),
                 "{case}: {wire}"
             );
             assert_eq!(
@@ -2346,6 +2362,18 @@ mod tests {
                 serde_json::json!([[true, status]]),
                 "{case}: {wire}"
             );
+            if case == "lapsed" {
+                let late = serde_json::json!({"v": 5, "key": "k3", "workflow_run": {
+                    "id": "r1", "state": "ended", "status": "failed",
+                    "agents": [{"id": "a1", "name": "finder", "state": "completed"}]}});
+                proxy.frame("c2", late).await;
+                let wire = proxy.wire();
+                assert_eq!(wire["workflow_runs"][0]["status"], "failed", "{wire}");
+                assert_eq!(
+                    wire["background_agents"][0]["status"], "completed",
+                    "{wire}"
+                );
+            }
         }
     }
 }

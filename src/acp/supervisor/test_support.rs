@@ -499,6 +499,7 @@ pub(super) struct VecSink {
     pub(super) frames: std::sync::Mutex<Vec<(String, u64, Event)>>,
     pub(super) stale_nonces: std::sync::Mutex<Vec<Nonce>>,
     pub(super) stale_elicitation_nonces: std::sync::Mutex<Vec<Nonce>>,
+    pub(super) open_work: std::sync::Mutex<crate::acp::state::OpenProxyWork>,
 }
 
 #[cfg(test)]
@@ -521,6 +522,9 @@ impl BroadcastSink for VecSink {
     }
     fn unresolved_elicitation_nonces(&self, _session_id: &str) -> Vec<Nonce> {
         self.stale_elicitation_nonces.lock().unwrap().clone()
+    }
+    fn open_proxy_work(&self, _session_id: &str) -> crate::acp::state::OpenProxyWork {
+        self.open_work.lock().unwrap().clone()
     }
 }
 

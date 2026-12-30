@@ -663,11 +663,7 @@ pub(super) fn detach_orphaned_background_agents_on<S: BroadcastSink>(
             sink,
             next_seqs,
             session_id,
-            &Event::WorkflowRunFinished {
-                run_id,
-                status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
-                ended_at: Some(crate::time::Timestamp::now()),
-            },
+            &Event::workflow_run_stopped(run_id),
         );
     }
     for event in cancelled_open_subagents(sink, session_id) {

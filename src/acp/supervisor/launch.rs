@@ -1304,7 +1304,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             None
         };
 
-        let open_work = self.sink.open_proxy_work(&session_id);
+        let open_work = match &record.proxy {
+            Some(_) => self.sink.open_proxy_work(&session_id),
+            None => Default::default(),
+        };
         let client = await_resume(
             reservation.cancellation(),
             AcpClient::attach(

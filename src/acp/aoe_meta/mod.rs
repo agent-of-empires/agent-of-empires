@@ -891,10 +891,9 @@ fn split_versions(schema: &mut serde_json::Value) {
     envelope["if"] = serde_json::json!({"properties": {"v": {"const": 3}}});
     let absent = serde_json::json!({"type": "null"});
     envelope["then"] = serde_json::json!({"properties": {
-        "tool_presentation": v3, "rate_limit": absent.clone(), "turn_error": absent
+        "tool_presentation": v3, "rate_limit": absent.clone(), "turn_error": absent.clone()
     }});
     envelope["else"] = serde_json::json!({"properties": {"tool_presentation": v4}});
-    let absent = serde_json::json!({"type": "null"});
     envelope["allOf"] = serde_json::json!([{
         "if": {"properties": {"v": {"enum": [3, 4]}}},
         "then": {"properties": {

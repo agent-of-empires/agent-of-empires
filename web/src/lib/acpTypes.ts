@@ -2053,9 +2053,10 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
       next.lifecycleRuns = [...next.lifecycleRuns, { runId, progress: null }];
     }
     if (toolCallId) {
+      const known = Object.values(next.workflowRuns).findLast((r) => r.claimed && r.taskId === runId);
       next.workflowRuns = {
         ...next.workflowRuns,
-        [toolCallId]: { taskId: runId, name: runId, summary: null, claimed: true },
+        [toolCallId]: { taskId: runId, name: known?.name ?? runId, summary: null, claimed: true },
       };
     }
     return next;
@@ -2304,7 +2305,7 @@ function restoreBackgroundTasks(
 }
 
 /** The replay window can miss a run's launch or finish. Only a current snapshot
- *  reopens, restates or renames a claimed run. */
+ *  changes a claimed run it already has. */
 function restoreWorkflowRuns(
   runs: Record<string, WorkflowRun>,
   records: NonNullable<ReducedState["workflow_runs"]>,
@@ -2314,8 +2315,8 @@ function restoreWorkflowRuns(
   for (const record of records) {
     const local = runs[record.tool_call_id];
     if (local) {
-      const closes = !!record.finished && !local.finished;
       const current = snapshotIsNewer && local.claimed;
+      const closes = !!record.finished && !local.finished && (current || !local.claimed);
       const restates = current && local.finished && (!record.finished || record.status !== local.status);
       const renames = current && local.name === local.taskId && record.name !== local.name;
       if (!closes && !restates && !renames) continue;

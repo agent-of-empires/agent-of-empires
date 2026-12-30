@@ -57,6 +57,7 @@ fn version_rows() -> Vec<Row> {
             json!({"id": "r", "state": "ended", "status": "failed"}),
         ),
         ("workflow_run", started("r", json!({"agents": [full]}))),
+        ("workflow_run", started("r", json!({"agents": []}))),
     ] {
         rows.extend([3, 4, 5].map(|v| (v, field, value.clone(), v == 5)));
     }
