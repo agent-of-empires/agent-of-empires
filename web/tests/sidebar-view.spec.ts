@@ -244,7 +244,11 @@ test("the first Project is added from List options, which gets focus back", asyn
     registered = true;
     return route.fulfill({ status: 201, json: project });
   });
+  const registry = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === "/api/projects" && response.ok(),
+  );
   await open(page, { sessions: [] });
+  await (await registry).finished();
   const section = page.getByTestId("sidebar-projects-section");
   await expect(section).toHaveCount(0);
 
