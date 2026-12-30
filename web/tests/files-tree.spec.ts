@@ -139,6 +139,22 @@ test("closing a file from the Files sheet by its tab leaves the sheet closed", a
   await expect(page.getByTestId("right-dock-sheet-backdrop")).toHaveCount(0);
 });
 
+// The project files viewers read, in order.
+function filesRead(page: Page) {
+  const read: string[] = [];
+  page.on("request", (r) => {
+    const url = new URL(r.url());
+    if (/\/sessions\/[^/]+\/file$/.test(url.pathname)) read.push(url.searchParams.get("path")!);
+  });
+  return read;
+}
+
+async function newFile(page: Page, name: string) {
+  await page.getByRole("button", { name: "New file" }).click();
+  await page.getByRole("textbox", { name: "File name" }).fill(name);
+  await page.getByRole("textbox", { name: "File name" }).press("Enter");
+}
+
 test("a new file does not replace a file opened from another tab while the Daemon created it", async ({ page }) => {
   await mockTerminalApis(page);
   await openPanelsByDefault(page);
@@ -163,9 +179,8 @@ test("a new file does not replace a file opened from another tab while the Daemo
   await page.goto("/session/pinch-test");
   await page.getByTestId("pane-menu-toggle").click();
   await page.getByTestId("pane-toggle-files").click();
-  await page.getByRole("button", { name: "New file" }).click();
-  await page.getByRole("textbox", { name: "File name" }).fill("new.rs");
-  await page.getByRole("textbox", { name: "File name" }).press("Enter");
+  const read = filesRead(page);
+  await newFile(page, "new.rs");
   // Diff takes the Files tab's place in its group, so the tree unmounts while the Daemon works.
   await page.getByTestId("pane-tab-diff").click();
   await page.getByRole("button", { name: "app.rs" }).click();
@@ -175,7 +190,11 @@ test("a new file does not replace a file opened from another tab while the Daemo
   created.resolve();
   await answered;
   await expect(page.getByTestId("main-view-tabs")).toContainText("app.rs");
-  await expect(page.getByTestId("main-view-tabs")).not.toContainText("new.rs");
+  // One that started later and opens shows the first was handled by then.
+  await page.getByTestId("pane-tab-files").click();
+  await newFile(page, "later.rs");
+  await expect(page.getByTestId("main-view-tabs")).toContainText("later.rs");
+  await expect.poll(() => read).toEqual(["later.rs"]);
 });
 
 test("a new file that lands after a Session switch does not open in the new Session", async ({ page }) => {
@@ -184,6 +203,9 @@ test("a new file that lands after a Session switch does not open in the new Sess
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.addInitScript(() =>
     window.localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true })),
+  );
+  await page.route("**/api/sessions/*/file?*", (r) =>
+    r.fulfill({ json: { content: "", version: "v1", is_binary: false, truncated: false } }),
   );
   const created = Promise.withResolvers<void>();
   await page.route("**/api/sessions/*/files", async (r) => {
@@ -195,9 +217,8 @@ test("a new file that lands after a Session switch does not open in the new Sess
   await page.goto("/session/one");
   await page.getByTestId("pane-menu-toggle").click();
   await page.getByTestId("pane-toggle-files").click();
-  await page.getByRole("button", { name: "New file" }).click();
-  await page.getByRole("textbox", { name: "File name" }).fill("new.rs");
-  await page.getByRole("textbox", { name: "File name" }).press("Enter");
+  const read = filesRead(page);
+  await newFile(page, "new.rs");
   await clickSidebarSession(page, "two");
   await expect(page).toHaveURL(/\/session\/two/);
 
@@ -205,4 +226,9 @@ test("a new file that lands after a Session switch does not open in the new Sess
   created.resolve();
   await answered;
   await expect(page.getByTestId("main-view-tabs")).toHaveCount(0);
+  await page.getByTestId("pane-menu-toggle").click();
+  await page.getByTestId("pane-toggle-files").click();
+  await newFile(page, "later.rs");
+  await expect(page.getByTestId("main-view-tabs")).toContainText("later.rs");
+  await expect.poll(() => read).toEqual(["later.rs"]);
 });
