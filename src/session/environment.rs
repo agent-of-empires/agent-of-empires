@@ -231,11 +231,10 @@ pub(crate) fn inherited_host_env(profile: &str) -> Vec<(String, String)> {
         &super::config::effective_profile(profile),
     );
     let mut env = inherited_host_env_for(&config);
-    // The agent starts before a client attaches, so tmux has no outer background to report
-    // via OSC 11; agents such as OMP then fall back to `COLORFGBG`.
+    // For agents that read `COLORFGBG` rather than ask the terminal.
     if !env.iter().any(|(key, _)| key == "COLORFGBG") {
-        let appearance =
-            crate::theme::resolve_theme(&super::config::resolve_theme_name()).appearance;
+        let theme = crate::tmux::theme_background::launch_theme_name();
+        let appearance = crate::theme::resolve_theme(&theme).appearance;
         env.push((
             "COLORFGBG".to_string(),
             colorfgbg_for(appearance).to_string(),

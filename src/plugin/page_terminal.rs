@@ -53,7 +53,7 @@ fn plugins_on_disk() -> Result<(Config, PluginRegistry)> {
 
 /// The start of every page pane's name here. It names the app dir, because Daemons of two app dirs
 /// can share one tmux server and must not stop each other's panes.
-fn name_prefix() -> Result<String> {
+pub(crate) fn name_prefix() -> Result<String> {
     let app_dir = crate::session::get_app_dir()?;
     Ok(format!(
         "{PAGE_PREFIX}{}_",

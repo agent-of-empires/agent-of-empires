@@ -896,6 +896,9 @@ impl Session {
             command.env_remove("TMUX").env_remove("TMUX_PANE");
             "attach-session"
         };
+        command
+            .args(super::theme_background::clear_args(&target))
+            .arg(";");
         if guard_environment {
             let [refresh, preserve] = Self::attach_commands(verb, &InputPane::word(&target));
             command.args([
@@ -1098,10 +1101,13 @@ impl Session {
         let (target, condition) = Self::native_attach_scope(receipt)?;
         let target_word = InputPane::word(&target);
         let refuse = "display-message -p aoe-attach-refused";
+        let clear = super::theme_background::clear_args(&target)
+            .map(|word| InputPane::word(&word))
+            .join(" ");
         let native = |verb: &str| {
             let [refresh, preserve] = Self::attach_commands(verb, &target_word);
             format!(
-                "if-shell -t {target_word} -F {} {} {}",
+                "{clear} ; if-shell -t {target_word} -F {} {} {}",
                 InputPane::quoted(Self::SAFE_ATTACH_ENV),
                 InputPane::quoted(&refresh),
                 InputPane::quoted(&preserve),
@@ -3930,7 +3936,7 @@ impl<'a> InputPane<'a> {
 
     /// Quote for command parsing only. `if-shell` branches and `-F` conditions nest
     /// without a format pass between the levels, so `#` must not be doubled.
-    fn quoted(word: &str) -> String {
+    pub(super) fn quoted(word: &str) -> String {
         Session::tmux_command_format_string(word)
     }
 

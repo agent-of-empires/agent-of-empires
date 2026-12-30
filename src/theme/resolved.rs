@@ -142,7 +142,7 @@ fn classify_source(name: &str) -> ResolvedThemeSource {
     ResolvedThemeSource::Fallback
 }
 
-fn resolved_appearance(theme: &Theme) -> ThemeAppearance {
+pub(crate) fn resolved_appearance(theme: &Theme) -> ThemeAppearance {
     if let Some(a) = theme.appearance {
         return a;
     }
