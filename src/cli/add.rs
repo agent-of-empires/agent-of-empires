@@ -61,7 +61,8 @@ pub struct AddArgs {
     /// Fork an existing session: resume its conversation context in a new,
     /// independent session that then diverges. Give the source session's id or
     /// title. Terminal fork; available for agents that support forking
-    /// (claude, codex, opencode, pi, prime-agent, omp).
+    /// (claude, codex, opencode, pi, prime-agent, omp, and plugin agents with a
+    /// declared launch.fork).
     #[arg(long = "fork-from")]
     fork_from: Option<String>,
 
@@ -1218,6 +1219,17 @@ mod tests {
             Some(crate::cli::Commands::Add(args)) => Ok(*args),
             _ => panic!("expected an add invocation"),
         }
+    }
+
+    #[test]
+    fn fork_from_help_includes_plugin_agents_with_declared_fork() {
+        let Err(help) = parse_add(&["aoe", "add", "--help"]) else {
+            panic!("expected add help");
+        };
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = help.to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("plugin agents with a declared launch.fork"));
     }
 
     #[test]
