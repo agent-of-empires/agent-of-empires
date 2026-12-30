@@ -1791,7 +1791,7 @@ impl RetryStartingGuard {
 
     /// A resumed stop's `Starting`, armed before its sandbox is prepared so the row never shows
     /// the resume's `Idle` while it waits; [`Self::admit`] gives it the launch's epoch. `None`
-    /// for any other origin unless the same resumed row quietly rolled back before admission,
+    /// for any other origin unless the same resumed row quietly rolled back,
     /// or a row already `Starting`: only admission proves an earlier
     /// attempt is no longer launching, so a takeover waits for [`Self::begin`]. Callers hold the
     /// session's launch exclusion.
@@ -1818,8 +1818,8 @@ impl RetryStartingGuard {
             .unwrap_or_else(|e| e.into_inner());
         // Under the owner lock, where a failed attempt allocates its startup error.
         let watermark = state.acp_supervisor.latest_seq(id);
-        // A refusal before admission leaves the resumed row Idle, not Stopped. Recover
-        // its origin only while the same row and quiet rollback still own that history.
+        // A quiet refusal leaves the resumed row Idle, not Stopped, even after admission.
+        // Recover its origin only while the same row and rollback still own that history.
         // Any newly allocated frame (even before its projection) supersedes this evidence.
         let origin = if origin == RetryOrigin::Error
             && inst.status == Status::Idle
@@ -1827,7 +1827,6 @@ impl RetryStartingGuard {
             && owners.get(id).is_some_and(|earlier| {
                 earlier.rolled_back
                     && earlier.origin == RetryOrigin::ResumedStop
-                    && earlier.epoch.is_none()
                     && earlier.resumed_stop_generation == Some(inst.lifecycle_generation)
                     && watermark == earlier.watermark
             }) {
@@ -1858,6 +1857,15 @@ impl RetryStartingGuard {
                 origin
             }
         };
+        let resumed_stop_generation = if took_over {
+            // A takeover keeps the earlier origin, not a new identity for that origin.
+            owners
+                .get(id)
+                .and_then(|earlier| earlier.resumed_stop_generation)
+                .filter(|generation| *generation == inst.lifecycle_generation)
+        } else {
+            (origin == RetryOrigin::ResumedStop).then_some(inst.lifecycle_generation)
+        };
         owners.insert(
             id.to_string(),
             RetryAttempt {
@@ -1865,8 +1873,7 @@ impl RetryStartingGuard {
                 watermark,
                 epoch,
                 origin,
-                resumed_stop_generation: (origin == RetryOrigin::ResumedStop && epoch.is_none())
-                    .then_some(inst.lifecycle_generation),
+                resumed_stop_generation,
                 rolled_back: false,
             },
         );
@@ -2041,7 +2048,7 @@ async fn revert_retry_starting(
         match owners.get_mut(id) {
             Some(owner) if owner.attempt == attempt && !owner.rolled_back => {
                 owner.rolled_back = failure.is_none();
-                // Do not preserve preparation provenance if the original row is gone, changed
+                // Do not preserve the resumed-stop origin if the original row is gone, changed
                 // lifecycle, or no longer Starting. Existing rollback handling stays unchanged.
                 if !instances.iter().any(|inst| {
                     inst.id == id
@@ -3179,56 +3186,82 @@ mod tests {
         .expect("the released rollback finishes");
     }
 
-    /// Only the quiet, pre-admission rollback of the same resumed row can restore its
-    /// preparation origin. A new generation, frame, dormancy, or forgotten owner cannot.
+    /// Only the quiet rollback of the same resumed row can restore its origin, before or
+    /// after admission. A new generation, frame, dormancy, or forgotten owner cannot.
     #[tokio::test]
     #[serial_test::serial]
     async fn refused_preparation_origin_is_fenced_to_the_same_resumed_row() {
         let temp = tempfile::tempdir().expect("tempdir");
         let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
-        for case in [
-            "same",
-            "generation",
-            "frame",
-            "dormant",
-            "forgotten",
+        for phase in [
+            "preparing",
             "admitted",
+            "begin",
+            "takeover",
+            "changed-takeover",
         ] {
-            let mut inst = stopped_structured_instance();
-            inst.status = Status::Idle;
-            let id = inst.id.clone();
-            let state = test_support::build_test_app_state(vec![inst]);
-            let mut guard = RetryStartingGuard::prepare(&state, &id, RetryOrigin::ResumedStop)
-                .await
-                .expect("resumed stop enters preparation");
-            if case == "admitted" {
-                guard.admit(NO_LAUNCH).await;
-            }
-            drop(guard);
-            drained(&state).await;
-            assert_eq!(state.instances.read().await[0].status, Status::Idle);
-            match case {
-                "generation" => state.instances.write().await[0].lifecycle_generation += 1,
-                "frame" => state.acp_supervisor.observe_stored_seq(&id, 1),
-                "dormant" => state.instances.write().await[0].mark_idle_dormant(),
-                "forgotten" => {
-                    state.retry_starting.lock().unwrap().remove(&id);
+            for case in ["same", "generation", "frame", "dormant", "forgotten"] {
+                if phase.ends_with("takeover") && case != "same" {
+                    continue;
                 }
-                _ => {}
-            }
-            let next = RetryStartingGuard::prepare(&state, &id, RetryOrigin::Error).await;
-            assert_eq!(next.is_some(), case == "same", "{case}");
-            assert_eq!(
-                state.instances.read().await[0].status,
-                if case == "same" {
-                    Status::Starting
+                let mut inst = stopped_structured_instance();
+                inst.status = Status::Idle;
+                let id = inst.id.clone();
+                let state = test_support::build_test_app_state(vec![inst]);
+                let guard = if phase == "begin" {
+                    RetryStartingGuard::begin(&state, &id, RetryOrigin::ResumedStop, NO_LAUNCH)
+                        .await
+                        .expect("resumed stop enters admitted launch")
                 } else {
-                    Status::Idle
-                },
-                "{case}"
-            );
-            drop(next);
-            drained(&state).await;
+                    let mut guard =
+                        RetryStartingGuard::prepare(&state, &id, RetryOrigin::ResumedStop)
+                            .await
+                            .expect("resumed stop enters preparation");
+                    if phase == "admitted" {
+                        guard.admit(NO_LAUNCH).await;
+                    }
+                    if phase.ends_with("takeover") {
+                        if phase == "changed-takeover" {
+                            state.instances.write().await[0].lifecycle_generation += 1;
+                        }
+                        let takeover =
+                            RetryStartingGuard::begin(&state, &id, RetryOrigin::Error, NO_LAUNCH)
+                                .await
+                                .expect("admitted attempt takes over");
+                        drop(guard);
+                        drained(&state).await;
+                        takeover
+                    } else {
+                        guard
+                    }
+                };
+                drop(guard);
+                drained(&state).await;
+                assert_eq!(state.instances.read().await[0].status, Status::Idle);
+                match case {
+                    "generation" => state.instances.write().await[0].lifecycle_generation += 1,
+                    "frame" => state.acp_supervisor.observe_stored_seq(&id, 1),
+                    "dormant" => state.instances.write().await[0].mark_idle_dormant(),
+                    "forgotten" => {
+                        state.retry_starting.lock().unwrap().remove(&id);
+                    }
+                    _ => {}
+                }
+                let next = RetryStartingGuard::prepare(&state, &id, RetryOrigin::Error).await;
+                let recovered = case == "same" && phase != "changed-takeover";
+                assert_eq!(next.is_some(), recovered, "{phase}/{case}");
+                assert_eq!(
+                    state.instances.read().await[0].status,
+                    if recovered {
+                        Status::Starting
+                    } else {
+                        Status::Idle
+                    },
+                    "{phase}/{case}"
+                );
+                drop(next);
+                drained(&state).await;
+            }
         }
     }
 

@@ -881,135 +881,102 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// #6640: a refused Retry keeps its intentional Idle rollback, but a second Retry of
-    /// that same resumed stop must still show Starting and surface its startup failure.
+    /// #6640: the next Retry after a quiet refusal must show Starting and store its own failure.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_retry_after_a_refused_resumed_stop_still_shows_starting_and_errors() {
         use crate::server::acp_events::retry_test_gate::{fail_next_preparation, RevertGate};
-        use crate::session::Status::{Error, Idle, Starting, Stopped};
+        use crate::session::Status::{Starting, Stopped};
         use std::time::Duration;
 
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir().unwrap();
-        let id = "sess-6640-refused-retry";
-        let state = errored_retry_state(project.path(), id).await;
-        {
-            let mut rows = state.instances.write().await;
-            rows[0].status = Stopped;
-            crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
-        }
-        let listener = tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
         let deadline = Duration::from_secs(10);
-        tokio::time::timeout(deadline, async {
-            while state.acp_events_tx.receiver_count() == 0 {
-                tokio::task::yield_now().await;
+        for (case, expected, admitted) in [
+            ("preparation", StatusCode::CONFLICT, false),
+            ("unknown-agent", StatusCode::BAD_REQUEST, true),
+        ] {
+            let id = format!("sess-6640-refused-{case}");
+            let state = errored_retry_state(project.path(), &id).await;
+            {
+                let mut rows = state.instances.write().await;
+                rows[0].status = Stopped;
+                crate::server::test_support::seed_instances_on_disk_for_test(
+                    "default",
+                    rows.clone(),
+                );
             }
-        })
-        .await
-        .expect("listener subscribes");
-        let mut changes = state.status_tx.subscribe();
-        fail_next_preparation(id, || {
-            crate::session::SandboxLoginRequired {
-                tool: "claude".into(),
-                credential: "/tmp/aoe-6640-credential".into(),
-                profile: None,
-                command: None,
+            let mut request = retry_request().unwrap();
+            if admitted {
+                request.0.agent = Some("unknown-6640-agent".into());
+            } else {
+                fail_next_preparation(&id, || {
+                    crate::session::SandboxLoginRequired {
+                        tool: "claude".into(),
+                        credential: "/tmp/aoe-6640-credential".into(),
+                        profile: None,
+                        command: None,
+                    }
+                    .into()
+                });
             }
-            .into()
-        });
-        let first = spawn_acp(State(state.clone()), Path(id.into()), retry_request())
-            .await
-            .into_response();
-        assert_eq!(first.status(), StatusCode::CONFLICT);
-        tokio::time::timeout(deadline, state.runtime.work.drain())
-            .await
-            .expect("the refused attempt rolls back");
-        state.acp_supervisor.flush_events();
-        let refused_generation = {
-            let rows = state.instances.read().await;
-            assert_eq!(rows[0].status, Idle);
-            rows[0].lifecycle_generation
-        };
-        let owner = state.retry_starting.lock().unwrap()[id];
-        assert!(owner.rolled_back);
-        assert_eq!(
-            owner.origin,
-            crate::server::acp_events::RetryOrigin::ResumedStop
-        );
-        assert!(
-            owner.epoch.is_none(),
-            "the refusal preceded worker admission"
-        );
-        assert!(!state
-            .acp_event_store
-            .replay_from(id, 0)
-            .iter()
-            .any(|(_, event)| { matches!(event, crate::acp::Event::AgentStartupError { .. }) }));
-        while changes.try_recv().is_ok() {}
+            let first = spawn_acp(State(state.clone()), Path(id.clone()), Ok(request))
+                .await
+                .into_response();
+            assert_eq!(first.status(), expected, "{case}");
+            tokio::time::timeout(deadline, state.runtime.work.drain())
+                .await
+                .expect("the refused attempt rolls back");
+            assert_eq!(
+                state.retry_starting.lock().unwrap()[&id].epoch.is_some(),
+                admitted,
+                "{case}"
+            );
 
-        // The second handler now reaches preparation, before the failing launcher runs.
-        let (gate, parked) = RevertGate::arm(&format!("{id}#prepare"));
-        let second = tokio::spawn({
-            let state = state.clone();
-            async move {
-                spawn_acp(State(state), Path(id.into()), retry_request())
-                    .await
-                    .into_response()
-                    .status()
-            }
-        });
-        tokio::time::timeout(deadline, parked)
-            .await
-            .expect("the second attempt reaches preparation")
-            .expect("gate open");
-        let (during_preparation, second_generation) = {
-            let rows = state.instances.read().await;
-            (rows[0].status, rows[0].lifecycle_generation)
-        };
-        gate.release();
-        let status = tokio::time::timeout(deadline, second)
-            .await
-            .expect("the second attempt finishes")
-            .expect("handler completes");
-        tokio::time::timeout(deadline, state.runtime.work.drain())
-            .await
-            .expect("the second attempt settles");
-        state.acp_supervisor.flush_events();
-        let failures = state
-            .acp_event_store
-            .replay_from(id, 0)
-            .into_iter()
-            .filter(|(_, event)| matches!(event, crate::acp::Event::AgentStartupError { .. }))
-            .count();
-        // On the regression path we already have the causal Idle observation; don't wait
-        // for an Error transition that the broken handler never publishes.
-        if during_preparation == Starting && failures > 0 {
-            tokio::time::timeout(deadline, async {
-                while state.instances.read().await[0].status != Error {
-                    changes.recv().await.expect("status channel open");
+            let (gate, parked) = RevertGate::arm(&format!("{id}#prepare"));
+            let second = tokio::spawn({
+                let state = state.clone();
+                let id = id.clone();
+                async move {
+                    spawn_acp(State(state), Path(id), retry_request())
+                        .await
+                        .into_response()
+                        .status()
                 }
-            })
-            .await
-            .expect("startup failure is projected");
+            });
+            tokio::time::timeout(deadline, parked)
+                .await
+                .expect("the second attempt reaches preparation")
+                .expect("gate open");
+            let during_preparation = state.instances.read().await[0].status;
+            gate.release();
+            assert_eq!(
+                tokio::time::timeout(deadline, second)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+            tokio::time::timeout(deadline, state.runtime.work.drain())
+                .await
+                .expect("the second attempt settles");
+            state.acp_supervisor.flush_events();
+            let failures: Vec<_> = state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    crate::acp::Event::AgentStartupError { message, .. } => Some(message),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(during_preparation, Starting, "{case}");
+            assert_eq!(failures.len(), 1, "{case}");
+            assert!(
+                failures[0].starts_with("Failed to start structured view agent \"codex\""),
+                "{case}"
+            );
         }
-        let final_status = state.instances.read().await[0].status;
-        listener.abort();
-        let _ = listener.await;
-        assert_eq!(
-            second_generation, refused_generation,
-            "a Retry of the same resumed row"
-        );
-        assert_eq!(
-            during_preparation, Starting,
-            "a refused Retry loses its resumed-stop origin"
-        );
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(
-            failures, 1,
-            "only the second attempt's actual failure is stored"
-        );
-        assert_eq!(final_status, Error);
     }
 
     /// A Retry from a Stopped row shows `Starting` while its sandbox is prepared, not the

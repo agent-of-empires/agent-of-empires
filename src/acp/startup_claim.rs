@@ -48,7 +48,7 @@ pub struct RetryAttempt {
     pub epoch: Option<u64>,
     /// The status the first attempt started from; a takeover keeps it.
     pub origin: RetryOrigin,
-    /// Row generation of a resumed stop prepared before launch admission. Only a quiet
+    /// Row generation of a resumed stop, before or after launch admission. Only a quiet
     /// rollback of that same row can carry this origin into its next preparation.
     pub resumed_stop_generation: Option<u64>,
     /// The attempt's launch failed and its rollback restored the Error. Kept until the new worker
