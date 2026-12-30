@@ -284,7 +284,7 @@ A Daemon on another machine that a Client reaches over the network. Plain Daemon
 _Avoid_: remote server, host
 
 **Web serving**:
-Hosting the Web dashboard's files. Today the Daemon can do this as an opt-in. The [proposed target](docs/adr/0011-separate-dashboard-hosting-from-the-daemon.md) is a separate host; the Daemon still serves the API.
+Hosting the Web dashboard's files. The Daemon does this as an opt-in. [ADR 0011](docs/adr/0011-separate-dashboard-hosting-from-the-daemon.md) proposes adding a separate host for the built dashboard.
 _Avoid_: web server
 
 **Supervisor**:
