@@ -10313,7 +10313,7 @@ enum Checkout {
     Stays,
     /// Moved, and neither the commit nor its recovery can be stored.
     Stranded,
-    /// Moved, then put back after the commit failed.
+    /// Moved, then recorded at its recovered location after the commit failed.
     Recovered,
 }
 
