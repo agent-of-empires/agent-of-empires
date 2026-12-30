@@ -3591,7 +3591,7 @@ mod tests {
     fn escapee_survives_settle(
         setup: &str,
         block: &str,
-        settle: impl FnOnce(&RunnerProcessGuard, &platform::ProcessHandle),
+        settle: impl FnOnce(&RunnerProcessGuard, u32),
     ) -> bool {
         use std::io::{BufRead, BufReader};
         use std::os::unix::process::CommandExt;
@@ -3664,8 +3664,7 @@ mod tests {
             }
         }
         let child = child.unwrap();
-        let child_guard = child_guard.unwrap();
-        let child_handle = child_guard.0.as_ref().expect("capture the child's handle");
+        let _child_guard = child_guard;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let group = platform::process_group_id(child).unwrap();
@@ -3700,7 +3699,7 @@ mod tests {
         let guard =
             RunnerProcessGuard::capture(runner.0.id(), Some(process_birth_fingerprint(&birth)))
                 .unwrap();
-        settle(&guard, child_handle);
+        settle(&guard, child);
         process_executing(child).unwrap()
     }
 
@@ -3728,7 +3727,7 @@ mod tests {
                 "injected runner settlement failure after descendant TERM"
             );
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !child.physically_exited().unwrap() {
+            while process_executing(child).unwrap() {
                 assert!(
                     Instant::now() < deadline,
                     "captured descendant survived a failed runner settlement"
