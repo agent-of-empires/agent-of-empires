@@ -1284,7 +1284,12 @@ impl SettingsView {
         let mut scored: Vec<(SearchHit, (u32, bool))> = Vec::new();
         for category in self.categories.iter().filter_map(|r| r.as_tab()) {
             if category == SettingsCategory::SUGGESTIONS {
-                for (field_ident, field_label) in self.suggestions.search(&query) {
+                for (field_ident, field_label, detail) in self.suggestions.search_rows() {
+                    let title = format!("{} {field_label}", category.label());
+                    let full = format!("{title} {detail}");
+                    let Some(score) = fuzzy_settings_score(&query, &title, &full) else {
+                        continue;
+                    };
                     scored.push((
                         SearchHit {
                             category,
@@ -1294,7 +1299,7 @@ impl SettingsView {
                             category_label: category.label(),
                             value_display: String::new(),
                         },
-                        (TITLE_MATCH_BONUS, true),
+                        (score, false),
                     ));
                 }
                 continue;

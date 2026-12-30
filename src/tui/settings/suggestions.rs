@@ -18,7 +18,8 @@ use crate::tui::worker::Worker;
 
 /// The refresh intervals the Daemon accepts.
 const INTERVALS: [u32; 5] = [5, 15, 30, 60, 120];
-const KIND_INDENT: u16 = 4;
+/// Where the kind checkboxes start, after their `Show:` label.
+const KIND_INDENT: u16 = 10;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Change {
@@ -111,6 +112,10 @@ async fn execute(request: &Request) -> Result<(Snapshot, Option<String>), String
                 }),
         }
         .map_err(|e| failed(e, true))?;
+        // The plugin republishes on its own time; give it a moment before reading.
+        if matches!(change, Change::Fix(_)) {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
     }
     let mut snapshot = client.suggestions().await.map_err(|e| failed(e, false))?;
     if snapshot
@@ -118,7 +123,10 @@ async fn execute(request: &Request) -> Result<(Snapshot, Option<String>), String
         .as_deref()
         .is_some_and(|served| served != request.profile)
     {
-        return Err("The Daemon serves another Profile's suggestions.".into());
+        return Err(
+            "The Daemon serves another Profile's suggestions. Pick that Profile with { and }."
+                .into(),
+        );
     }
     snapshot.daemon = Some(located.base_url);
     Ok((snapshot, notice))
@@ -308,7 +316,7 @@ impl SuggestionsSettings {
                         "updated {}",
                         ago_label(crate::time::Timestamp::now().as_unix_secs() - at)
                     ),
-                    (None, None) => "not updated yet".into(),
+                    (None, None) => "waiting for first results".into(),
                 };
                 let usage = if p.uses_agent {
                     " · uses your Agent's usage"
@@ -496,19 +504,13 @@ impl SuggestionsSettings {
         std::mem::take(&mut self.dismissed)
     }
 
-    pub(super) fn search(&self, query: &str) -> Vec<(String, String)> {
-        let query = query.to_lowercase();
-        self.items()
-            .iter()
-            .filter_map(|item| {
-                let label = self.label(item);
-                let title = label.lines().next().unwrap_or_default();
-                label
-                    .to_lowercase()
-                    .contains(&query)
-                    .then(|| (item.key(), title.to_string()))
-            })
-            .collect()
+    /// Each row as `(key, title, description)`, for the Settings search to score.
+    pub(super) fn search_rows(&self) -> impl Iterator<Item = (String, String, String)> + '_ {
+        self.items().into_iter().map(|item| {
+            let label = self.label(&item);
+            let (title, detail) = label.split_once('\n').unwrap_or((&label, ""));
+            (item.key(), title.into(), detail.trim().into())
+        })
     }
 
     pub(super) fn jump(&mut self, key: &str) {
@@ -518,9 +520,15 @@ impl SuggestionsSettings {
     }
 
     pub(super) fn hint(&self) -> &'static str {
-        match self.selected {
+        if self.data.is_none() {
+            return "r reload · Esc back";
+        }
+        match &self.selected {
             Item::Homepage | Item::Sidebar => "Space on/off · r reload · Esc back",
-            Item::Provider(_) => "Space on/off · Ctrl+↑/↓ reorder · Enter fix · Esc back",
+            Item::Provider(id) if self.provider(id).is_some_and(|(_, p)| p.fix.is_some()) => {
+                "Space on/off · Ctrl+↑/↓ reorder · Enter fix · Esc back"
+            }
+            Item::Provider(_) => "Space on/off · Ctrl+↑/↓ reorder · Esc back",
             Item::Kinds(_) => "←/→ pick · Space on/off · Esc back",
             Item::Refresh => "←/→ change · Esc back",
             Item::Dismissed => "Enter show · Esc back",
@@ -647,6 +655,7 @@ impl SuggestionsSettings {
             let area = Rect::new(inner.x, y, inner.width, shown);
             let current = focused && item == self.selected;
             if let Item::Kinds(id) = &item {
+                draw(frame, "    Show:", dimmed, Rect { height: 1, ..area });
                 for (x, line, i, text) in self.kinds(id, inner.width, focused) {
                     if line >= shown {
                         break;
