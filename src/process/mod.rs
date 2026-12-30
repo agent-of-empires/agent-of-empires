@@ -2005,6 +2005,22 @@ struct DescendantKillGuard<'a> {
 impl Drop for DescendantKillGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
+            loop {
+                if self
+                    .descendants
+                    .iter()
+                    .all(|descendant| descendant.handle.physically_exited().unwrap_or(false))
+                {
+                    return;
+                }
+                let remaining = self
+                    .grace_deadline
+                    .saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
             let deadline = Instant::now() + Duration::from_secs(2);
             for descendant in self.descendants {
                 let _ = descendant.handle.signal_owned(libc::SIGKILL, deadline);
