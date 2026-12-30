@@ -892,8 +892,8 @@ like its sessions list.
 | Field | Meaning |
 | --- | --- |
 | `statuses` | Counts by the observed PascalCase status names, such as `Running`, `Waiting` and `Stopped`. A missing key means zero. |
-| `pending_approvals` | Total projected pending approvals that can still be settled, not leftover requests from stopped workers. |
-| `last_activity` | Greatest `last_accessed_at` among the live sessions, as an RFC3339 timestamp or `null` when none has one. This is user interaction (viewing or messaging), not agent output. Timestamps are compared by instant, including their offsets. |
+| `pending_approvals` | Total projected pending approvals, excluding leftover structured requests from stopped workers. Outside CityHall mode, answered terminal approvals remain counted while the provider still reports them and the accepted decision can be retried; this is not strictly a count of unanswered decisions. |
+| `last_activity` | Greatest `last_accessed_at` among the live sessions, as an RFC3339 timestamp or `null` when none has one. Viewing and messaging advance it, including automated plugin messages, but agent output alone does not. It does not prove recent human activity. Timestamps are compared by instant, including their offsets. |
 | `last_error` | Non-null error from the most recently accessed live session that has one, cut to the first 200 Unicode characters without an ellipsis. Sessions without an access timestamp sort before dated sessions; ties keep the first row in canonical order. `null` when no live session has an error. |
 | `incomplete` | `true` when the published runtime health is not healthy. Counts and activity may reflect incomplete data; do not infer deletion or complete absence from them. |
 

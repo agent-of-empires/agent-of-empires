@@ -155,8 +155,9 @@ Session creation resets client-controlled spawn fields, including `command_overr
 Settings expose Theme without color-mode or idle-decay controls, field-filtered trash settings, Usage data, and display-only MCP servers and Plugins. Other settings and profile switching stay unavailable. The mode persists in `serve.launch` across `--restart` and post-update re-exec.
 
 For external monitoring, [GET /api/sessions/summary](../api.md#get-apisessionssummary)
-returns live structured-session counts, pending approvals, user activity and the
-error from the most recently accessed session that has one. It uses the normal
+returns live structured-session counts, pending approvals, last session access and
+the error from the most recently accessed session that has one. Automated plugin
+messages also advance session access, so it does not prove human activity. It uses the normal
 authentication rules, including a bearer token on a token-authenticated Daemon.
 `GET /api/sessions/status/ws` is allowed for
 status changes, but retain a slow summary poll because approvals and user
