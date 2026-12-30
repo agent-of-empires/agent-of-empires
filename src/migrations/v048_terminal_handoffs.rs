@@ -1,19 +1,19 @@
+use super::sessions_file::{parse_rows, MigratedSessions, PinnedSessions, SessionsTarget};
 use anyhow::{Context, Result};
+use serde_json::Value;
 use std::path::Path;
 
 pub fn run() -> Result<()> {
-    for path in super::sessions_file::session_files(&crate::session::get_app_dir()?)? {
-        migrate_file(&path)?;
-    }
+    MigratedSessions::run(&crate::session::get_app_dir()?, migrate_file)?.verify_current()?;
     tracing::info!(target: "migrations.v048", "Validated retained terminal handoff authority");
     Ok(())
 }
 
-fn migrate_file(path: &Path) -> Result<()> {
-    super::sessions_file::PinnedSessions::migrate(path, |pinned| validate(path, pinned))
+fn migrate_file(path: &Path) -> Result<Option<SessionsTarget>> {
+    PinnedSessions::migrate(path, |pinned| validate(path, pinned))
 }
 
-fn validate(path: &Path, pinned: &super::sessions_file::PinnedSessions) -> Result<()> {
+fn validate(path: &Path, pinned: &PinnedSessions) -> Result<()> {
     let Some((mut file, _)) = pinned
         .file
         .open_read_snapshot()
@@ -23,20 +23,16 @@ fn validate(path: &Path, pinned: &super::sessions_file::PinnedSessions) -> Resul
     };
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut file, &mut bytes)?;
-    let value = match crate::session::serde_helpers::parse_unique(&bytes) {
-        Ok(value) => value,
+    let rows = match parse_rows(&bytes) {
+        Ok(rows) => rows,
         Err(error) => {
             tracing::warn!(target: "migrations.v048", path = %path.display(), %error, "Preserved unreadable session component; repair it and run aoe migrate");
             return Ok(());
         }
     };
-    let Some(rows) = value.as_array() else {
-        tracing::warn!(target: "migrations.v048", path = %path.display(), "Preserved invalid session component; repair it and run aoe migrate");
-        return Ok(());
-    };
     let mut invalid_rows = false;
     for (index, row) in rows.iter().enumerate() {
-        let Some(object) = row.as_object() else {
+        let Some(object) = row.value().and_then(Value::as_object) else {
             invalid_rows = true;
             continue;
         };
@@ -73,7 +69,7 @@ fn validate(path: &Path, pinned: &super::sessions_file::PinnedSessions) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     #[test]
     fn optional_handoff_forms_preserve_bytes_and_unknown_fields() -> Result<()> {

@@ -118,7 +118,16 @@ fn run_in(app_dir: &Path, pass: Pass) -> Result<()> {
             continue;
         }
         let (content, rows) = match sessions_file::read_rows(&path, "v069") {
-            SessionList::Rows(content, rows) => (content, rows),
+            SessionList::Rows {
+                content,
+                rows,
+                ambiguous,
+            } => {
+                if ambiguous {
+                    skipped.push(relative.clone());
+                }
+                (content, rows)
+            }
             SessionList::Missing => continue,
             SessionList::Unreadable => {
                 skipped.push(relative);
@@ -567,6 +576,7 @@ mod tests {
             "profiles/other/sessions.json",
             "profiles/other/sessions.json:not json",
             "profiles/other/sessions.json:{}",
+            r#"profiles/other/sessions.json:[{"id":"b","id":"c","sort_index":0}]"#,
             "workspace-ordering.json",
             "workspace-ordering.json:{not json",
         ] {

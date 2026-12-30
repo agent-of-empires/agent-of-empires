@@ -232,12 +232,12 @@ impl ResolvedDataFile {
     }
 
     pub fn same_target(&self, other: &Self) -> Result<bool> {
-        if self.leaf != other.leaf {
-            return Ok(false);
-        }
-        let left = fstat(&self.parent.fd)?;
-        let right = fstat(&other.parent.fd)?;
-        Ok(left.st_dev == right.st_dev && left.st_ino == right.st_ino)
+        Ok(self.target()? == other.target()?)
+    }
+
+    /// The target's directory and name, comparable after this binding closes.
+    pub(crate) fn target(&self) -> Result<(crate::session::DirectoryIdentity, &std::ffi::OsStr)> {
+        Ok((self.parent.directory_identity()?, self.leaf.as_os_str()))
     }
 
     pub(crate) fn open_sidecar(&self) -> Result<(File, PathBuf)> {

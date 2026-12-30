@@ -4638,6 +4638,15 @@ pub(crate) fn backup_pinned_before_migration(
         .filter_map(|entry| Some((backup_stamp(&entry, &name)?, entry)))
         .collect();
     backups.sort();
+    // A rerun over the same bytes must not push older copies out.
+    if let Some((_, newest)) = backups.last() {
+        let mut saved = Vec::new();
+        if let Ok(Some((mut file, _))) = directory.bind_file(newest)?.open_read_snapshot() {
+            if std::io::Read::read_to_end(&mut file, &mut saved).is_ok() && saved == bytes {
+                return directory.sync().context("syncing the migration backup");
+            }
+        }
+    }
     name.push(next_backup_stamp(&backups)?.to_string());
     directory.bind_file(&name)?.replace(bytes)?;
     let excess = (backups.len() + 1).saturating_sub(BACKUPS_TO_KEEP);

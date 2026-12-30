@@ -2,8 +2,9 @@
 //! captures the session id. A saved `Omp` capture no longer decodes, so migrations that read
 //! typed rows before this one decode a stripped copy.
 
-use super::sessions_file::PinnedSessions;
-use crate::session::serde_helpers::parse_unique_rows;
+use super::sessions_file::{
+    parse_rows, warn_ambiguous, MigratedSessions, PinnedSessions, Row, SessionsTarget,
+};
 use crate::session::AnchoredDir;
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
@@ -14,9 +15,7 @@ type Object = Map<String, Value>;
 pub fn run() -> Result<()> {
     use super::v045_runner_scope_ownership::{migrate_journal, JournalOutcome};
     let app = crate::session::get_app_dir()?;
-    for path in super::sessions_file::session_files(&app)? {
-        migrate_file(&path)?;
-    }
+    let sessions = MigratedSessions::run(&app, migrate_file)?;
     let root = AnchoredDir::open(&app)?;
     let _identity = crate::session::acquire_session_identity_lock()?;
     let path = app.join(crate::session::purge_owners::FILE_NAME);
@@ -30,7 +29,7 @@ pub fn run() -> Result<()> {
             tracing::warn!(target: "migrations.v092", path = %path.display(), error = %format!("{error:#}"), "Preserved an unreadable pending purge journal; deletes stay refused until it is repaired and aoe migrate has run");
         }
     }
-    Ok(())
+    sessions.verify_current()
 }
 
 /// A pending purge can hold the only copy of its session's row.
@@ -50,7 +49,7 @@ pub(crate) fn strip_purge_journal(journal: &mut Value) -> bool {
     changed
 }
 
-fn migrate_file(path: &Path) -> Result<()> {
+fn migrate_file(path: &Path) -> Result<Option<SessionsTarget>> {
     PinnedSessions::migrate(path, |pinned| migrate_pinned(path, pinned))
 }
 
@@ -67,16 +66,27 @@ fn migrate_pinned(path: &Path, pinned: &PinnedSessions) -> Result<()> {
     if bytes.trim_ascii().is_empty() {
         return Ok(());
     }
-    let Ok(mut rows) = parse_unique_rows(&bytes) else {
-        tracing::warn!(target: "migrations.v092", path = %path.display(), "Preserved an invalid session list; repair it and run aoe migrate");
-        return Ok(());
+    let mut rows = match parse_rows(&bytes) {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(target: "migrations.v092", path = %path.display(), %error, "Preserved an invalid session list; repair it and run aoe migrate");
+            return Ok(());
+        }
     };
+    let ambiguous = warn_ambiguous(path, "v092", &rows);
     let mut stripped = 0;
-    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+    for row in rows
+        .iter_mut()
+        .filter_map(Row::value_mut)
+        .filter_map(Value::as_object_mut)
+    {
         stripped += usize::from(strip_row(row));
     }
-    if stripped > 0 {
+    // Storage's next save keeps one of an ambiguous row's values, so its text needs a copy too.
+    if stripped > 0 || ambiguous {
         pinned.backup(path, &bytes)?;
+    }
+    if stripped > 0 {
         file.replace_preserving_permissions(&serde_json::to_vec_pretty(&rows)?)?;
         tracing::info!(target: "migrations.v092", path = %path.display(), stripped, "Removed saved OMP capture state");
     }
@@ -319,22 +329,23 @@ mod tests {
     #[test]
     fn a_profile_link_that_moves_mid_migration_leaves_the_other_profile_alone() -> Result<()> {
         let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("profiles"))?;
         let [first, second] = ["first", "second"].map(|name| root.path().join(name));
         let old = |id: &str| json!([{"id": id, "omp_capture_generation": "g"}]).to_string();
         for (profile, id) in [(&first, "a"), (&second, "b")] {
             std::fs::create_dir(profile)?;
             std::fs::write(profile.join("sessions.json"), old(id))?;
         }
-        let alias = root.path().join("alias");
+        let alias = root.path().join("profiles/alias");
         std::os::unix::fs::symlink(&first, &alias)?;
         let path = alias.join("sessions.json");
         let lock = crate::session::STORAGE_LOCK_FILENAME;
         let held = crate::session::acquire_storage_flock(&first, lock)?;
         let (waiting, contended) = std::sync::mpsc::channel();
-        let target = path.clone();
+        let app = root.path().to_path_buf();
         let migration = std::thread::spawn(move || {
             let _observer = crate::session::observe_lock_contention_for_test(waiting);
-            migrate_file(&target)
+            MigratedSessions::run(&app, migrate_file)?.verify_current()
         });
         contended.recv_timeout(std::time::Duration::from_secs(10))?;
         std::fs::remove_file(&alias)?;
@@ -357,6 +368,90 @@ mod tests {
             serde_json::from_str::<Value>(&read(&second)?)?,
             json!([{"id": "b"}])
         );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_profile_relinked_during_the_purge_wait_keeps_the_schema_pending() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app = crate::session::get_app_dir()?;
+        let old = r#"[{"omp_capture_generation":"g"}]"#;
+        let [first, second] = ["first", "second"].map(|name| home.path().join(name));
+        for profile in [&first, &second] {
+            std::fs::create_dir(profile)?;
+            std::fs::write(profile.join("sessions.json"), old)?;
+        }
+        std::fs::create_dir_all(app.join("profiles"))?;
+        let alias = app.join("profiles/alias");
+        std::os::unix::fs::symlink(&first, &alias)?;
+        std::fs::write(app.join(".schema_version"), "91")?;
+
+        let journal = crate::session::purge_owners::FILE_NAME;
+        let (lock, lock_path) = AnchoredDir::open(&app)?
+            .bind_file(journal.as_ref())?
+            .open_sidecar()?;
+        let held = crate::session::acquire_open_storage_flock(lock, &lock_path)?;
+        let (waiting, contended) = std::sync::mpsc::channel();
+        let migration = std::thread::spawn(move || {
+            let _observer = crate::session::observe_lock_contention_for_test(waiting);
+            crate::migrations::run_migrations()
+        });
+        let waited_on = contended.recv_timeout(std::time::Duration::from_secs(10))?;
+        assert_eq!(waited_on.file_name(), lock_path.file_name());
+        std::fs::remove_file(&alias)?;
+        std::os::unix::fs::symlink(&second, &alias)?;
+        drop(held);
+
+        assert!(migration.join().unwrap().is_err());
+        assert_eq!(std::fs::read(app.join(".schema_version"))?, b"91");
+        let read = |profile: &Path| std::fs::read_to_string(profile.join("sessions.json"));
+        assert_eq!(read(&second)?, old);
+        crate::migrations::run_migrations()?;
+        assert!(!read(&second)?.contains("omp_capture_generation"));
+        assert!(!crate::migrations::has_pending_migrations());
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_row_with_a_repeated_field_does_not_cost_its_neighbor() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app = crate::session::get_app_dir()?;
+        let store = crate::session::Storage::new_unwatched("default")?;
+        let old = |title: &str| {
+            let mut row = serde_json::to_value(Instance::new(title, "/tmp/repo")).unwrap();
+            row["active_execution"] = execution(json!({"Omp": metadata()}));
+            row.to_string()
+        };
+        let repeated = old("repeated").replacen('{', r#"{"id":"other","#, 1);
+        let original = format!("[{repeated},{}]", old("neighbor"));
+        std::fs::write(store.sessions_path(), &original)?;
+        std::fs::write(app.join(".schema_version"), "91")?;
+        crate::migrations::run_migrations()?;
+
+        let migrated = std::fs::read(store.sessions_path())?;
+        let rows: Vec<Box<serde_json::value::RawValue>> = serde_json::from_slice(&migrated)?;
+        assert_eq!(rows[0].get(), repeated);
+        for _ in 0..4 {
+            migrate_file(store.sessions_path())?;
+        }
+        assert_eq!(std::fs::read(store.sessions_path())?, migrated);
+        let backups = crate::session::migration_backups(store.sessions_path())?;
+        assert_eq!(std::fs::read_to_string(&backups[0].1)?, original);
+
+        // An ordinary save drops rows that do not decode.
+        store.update(|instances, _| {
+            instances[0].title = "saved".into();
+            Ok(())
+        })?;
+        let loaded = store.load()?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].title, "saved");
+        let active = loaded[0].active_execution.as_ref().expect("kept execution");
+        assert!(active.capture.is_none());
         Ok(())
     }
 

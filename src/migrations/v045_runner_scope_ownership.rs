@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use super::sessions_file::{parse_rows, warn_ambiguous, MigratedSessions, PinnedSessions, Row};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -11,53 +12,9 @@ pub fn run() -> Result<()> {
     let root = crate::session::AnchoredDir::open(&app)?;
     // Session files retain exact terminal authority even when their pane is gone.
     let _identity = crate::session::acquire_session_identity_lock()?;
-    for path in super::sessions_file::session_files(&app)? {
-        super::sessions_file::PinnedSessions::migrate(&path, |pinned| {
-            let file = &pinned.file;
-            let Some(raw) = file.read()? else {
-                return Ok(());
-            };
-            let mut document = match crate::session::serde_helpers::parse_unique(raw.as_bytes()) {
-                Ok(document) => document,
-                Err(error) => {
-                    tracing::warn!(target: "migrations.v045", path = %path.display(), %error, "Quarantined unreadable session component; repair it and run aoe migrate");
-                    return Ok(());
-                }
-            };
-            let Some(rows) = document.as_array_mut() else {
-                tracing::warn!(target: "migrations.v045", path = %path.display(), "Quarantined invalid session component; repair it and run aoe migrate");
-                return Ok(());
-            };
-            for row in rows.iter().filter_map(Value::as_object) {
-                if let Some(scopes) = row.get("terminal_scopes") {
-                    Option::<Vec<crate::process::worker_registry::ScopeOwnership>>::deserialize(
-                        scopes,
-                    )?;
-                }
-            }
-            if rows
-                .iter()
-                .any(|row| super::v092_retire_omp_capture_state::decode_row(row).is_err())
-            {
-                tracing::warn!(target: "migrations.v045", path = %path.display(), "Quarantined invalid session rows; repair them and run aoe migrate");
-                return Ok(());
-            }
-            let mut changed = false;
-            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
-                if !row.contains_key("terminal_scopes") {
-                    row.insert("terminal_scopes".into(), Value::Null);
-                    changed = true;
-                }
-            }
-            if changed {
-                pinned.backup(&path, raw.as_bytes())?;
-                file.replace(&serde_json::to_vec(rows)?)?;
-                file.sync_parent()?;
-                tracing::info!(target: "migrations.v045", path = %path.display(), "Preserved unresolved legacy terminal scope ownership");
-            }
-            Ok(())
-        })?;
-    }
+    let sessions = MigratedSessions::run(&app, |path| {
+        PinnedSessions::migrate(path, |pinned| migrate_sessions(path, pinned))
+    })?;
 
     if app.join("acp-workers").try_exists()? {
         let workers = root.child(Path::new("acp-workers"))?;
@@ -139,6 +96,56 @@ pub fn run() -> Result<()> {
             tracing::info!(target: "migrations.v045", "Preserved unresolved legacy purge scope ownership");
         }
         JournalOutcome::Undecodable(error) => return Err(error),
+    }
+    sessions.verify_current()
+}
+
+fn migrate_sessions(path: &Path, pinned: &PinnedSessions) -> Result<()> {
+    let file = &pinned.file;
+    let Some(raw) = file.read()? else {
+        return Ok(());
+    };
+    let mut rows = match parse_rows(raw.as_bytes()) {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(target: "migrations.v045", path = %path.display(), %error, "Quarantined unreadable session component; repair it and run aoe migrate");
+            return Ok(());
+        }
+    };
+    warn_ambiguous(path, "v045", &rows);
+    for row in rows
+        .iter()
+        .filter_map(Row::value)
+        .filter_map(Value::as_object)
+    {
+        if let Some(scopes) = row.get("terminal_scopes") {
+            Option::<Vec<crate::process::worker_registry::ScopeOwnership>>::deserialize(scopes)?;
+        }
+    }
+    if rows
+        .iter()
+        .filter_map(Row::value)
+        .any(|row| super::v092_retire_omp_capture_state::decode_row(row).is_err())
+    {
+        tracing::warn!(target: "migrations.v045", path = %path.display(), "Quarantined invalid session rows; repair them and run aoe migrate");
+        return Ok(());
+    }
+    let mut changed = false;
+    for row in rows
+        .iter_mut()
+        .filter_map(Row::value_mut)
+        .filter_map(Value::as_object_mut)
+    {
+        if !row.contains_key("terminal_scopes") {
+            row.insert("terminal_scopes".into(), Value::Null);
+            changed = true;
+        }
+    }
+    if changed {
+        pinned.backup(path, raw.as_bytes())?;
+        file.replace(&serde_json::to_vec(&rows)?)?;
+        file.sync_parent()?;
+        tracing::info!(target: "migrations.v045", path = %path.display(), "Preserved unresolved legacy terminal scope ownership");
     }
     Ok(())
 }

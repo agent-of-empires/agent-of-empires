@@ -1,5 +1,8 @@
 //! Record each pending terminal handoff's outcome, which readers used to infer from its target.
 
+use super::sessions_file::{
+    parse_rows, warn_ambiguous, MigratedSessions, PinnedSessions, SessionsTarget,
+};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::path::Path;
@@ -9,19 +12,16 @@ pub fn run() -> Result<()> {
 }
 
 fn run_in(app_dir: &Path) -> Result<()> {
-    for path in super::sessions_file::session_files(app_dir)? {
-        migrate_file(&path)?;
-    }
-    Ok(())
+    MigratedSessions::run(app_dir, migrate_file)?.verify_current()
 }
 
 /// A linked `sessions.json` is read and rewritten at its target, as storage does, under the
 /// profile directory's storage lock.
-fn migrate_file(path: &Path) -> Result<()> {
-    super::sessions_file::PinnedSessions::migrate(path, |pinned| migrate_pinned(path, pinned))
+fn migrate_file(path: &Path) -> Result<Option<SessionsTarget>> {
+    PinnedSessions::migrate(path, |pinned| migrate_pinned(path, pinned))
 }
 
-fn migrate_pinned(path: &Path, pinned: &super::sessions_file::PinnedSessions) -> Result<()> {
+fn migrate_pinned(path: &Path, pinned: &PinnedSessions) -> Result<()> {
     let not_regular = || {
         format!(
             "terminal handoff migration requires a regular sessions file: {}",
@@ -34,22 +34,20 @@ fn migrate_pinned(path: &Path, pinned: &super::sessions_file::PinnedSessions) ->
     };
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut snapshot, &mut bytes)?;
-    let mut rows = match crate::session::serde_helpers::parse_unique(&bytes) {
+    let mut rows = match parse_rows(&bytes) {
         Ok(rows) => rows,
         Err(error) => {
             tracing::warn!(target: "migrations.v060", path = %path.display(), %error, "Preserved unreadable session component; repair it and run aoe migrate");
             return Ok(());
         }
     };
-    let Some(rows) = rows.as_array_mut() else {
-        tracing::warn!(target: "migrations.v060", path = %path.display(), "Preserved invalid session component; repair it and run aoe migrate");
-        return Ok(());
-    };
+    warn_ambiguous(path, "v060", &rows);
     let mut recorded = 0;
     let mut handoffs = 0;
     for (index, row) in rows.iter_mut().enumerate() {
         let Some(intent) = row
-            .get_mut("terminal_handoff")
+            .value_mut()
+            .and_then(|row| row.get_mut("terminal_handoff"))
             .filter(|value| !value.is_null())
         else {
             continue;
@@ -150,24 +148,30 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn later_migrations_do_not_collapse_duplicate_fields_in_a_skipped_handoff() -> Result<()> {
+    fn a_repeated_field_keeps_its_row_while_every_migration_reaches_the_neighbor() -> Result<()> {
         let home = tempfile::tempdir()?;
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
         let app = crate::session::get_app_dir()?;
-        let row = Instance::new("pending", "/tmp/repo");
-        let intent = pending(&row, TerminalHandoffContext::Discard);
-        let mut old = written_before(&row, &intent)?;
-        old.as_object_mut()
-            .unwrap()
-            .remove("default_instructions_sent");
-        let raw = json!([old])
-            .to_string()
-            .replacen('{', r#"{"id":"other","#, 1);
+        let old = |title: &str| -> Result<String> {
+            let row = Instance::new(title, "/tmp/repo");
+            let intent = pending(&row, TerminalHandoffContext::Discard);
+            let mut old = written_before(&row, &intent)?;
+            old.as_object_mut()
+                .unwrap()
+                .remove("default_instructions_sent");
+            Ok(old.to_string())
+        };
+        let repeated = old("repeated")?.replacen('{', r#"{"id":"other","#, 1);
         let path = app.join("sessions.json");
-        std::fs::write(&path, &raw)?;
+        std::fs::write(&path, format!("[{repeated},{}]", old("neighbor")?))?;
         std::fs::write(app.join(".schema_version"), "59")?;
         crate::migrations::run_migrations()?;
-        assert_eq!(std::fs::read_to_string(path)?, raw);
+        let rows: Vec<Box<serde_json::value::RawValue>> =
+            serde_json::from_slice(&std::fs::read(path)?)?;
+        assert_eq!(rows[0].get(), repeated);
+        let neighbor: Value = serde_json::from_str(rows[1].get())?;
+        assert_eq!(neighbor["terminal_handoff"]["outcome"], "fresh", "v060");
+        assert_eq!(neighbor["default_instructions_sent"], true, "v072");
         Ok(())
     }
 
@@ -175,7 +179,8 @@ mod tests {
     fn switching_away_from_a_damaged_profile_still_requires_a_retry() -> Result<()> {
         let root = tempfile::tempdir()?;
         let [first, second, alias] =
-            ["first", "second", "alias"].map(|name| root.path().join(name));
+            ["first", "second", "profiles/alias"].map(|name| root.path().join(name));
+        std::fs::create_dir(root.path().join("profiles"))?;
         std::fs::create_dir(&first)?;
         std::fs::create_dir(&second)?;
         std::fs::write(first.join("sessions.json"), b"{")?;
@@ -187,11 +192,11 @@ mod tests {
         std::os::unix::fs::symlink(&first, &alias)?;
         let held =
             crate::session::acquire_storage_flock(&first, crate::session::STORAGE_LOCK_FILENAME)?;
-        let path = alias.join("sessions.json");
+        let app = root.path().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
         let migration = std::thread::spawn(move || {
             let _observer = crate::session::observe_lock_contention_for_test(tx);
-            migrate_file(&path)
+            run_in(&app)
         });
         rx.recv_timeout(std::time::Duration::from_secs(10))?;
         std::fs::remove_file(&alias)?;
@@ -369,7 +374,7 @@ mod tests {
                     refused && format!("{error:#}").contains("requires a regular sessions file"),
                     "{name}: {error:#}"
                 ),
-                Ok(()) => assert!(!refused, "{name}: accepted"),
+                Ok(_) => assert!(!refused, "{name}: accepted"),
             }
             assert_eq!(std::fs::read_link(&path)?, target, "{name}");
             assert_eq!(target.exists(), refused, "{name}");
