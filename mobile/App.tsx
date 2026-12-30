@@ -113,7 +113,7 @@ function Home() {
   useEffect(() => coverPages(panel !== null), [panel]);
   const [adding, setAdding] = useState<Adding | null>(null);
   const scanning = adding !== null;
-  const entered = useRef(false);
+  const entered = useRef(0);
   const [sharing, setSharing] = useState<Sharing>(EACH_ITS_OWN);
   const [theming, setTheming] = useState<Theming>(EACH_ITS_THEME);
   // Part of a page's key: the dashboard reads a code only while it loads.
@@ -407,7 +407,7 @@ function Home() {
     const sent = readList(sentLink, servers);
     if (!sent) return;
     if (!sent.ok) return Alert.alert("Can't read the list", sent.error);
-    if (!entered.current) return openList(sent);
+    if (entered.current === 0) return openList(sent);
     const open = () => {
       // The servers may have changed while it asked.
       const now = readList(sentLink, list.now());

@@ -65,7 +65,10 @@ export function readList(text: string, servers: readonly Server[]): SentList | n
           return [url.host, url.hostname];
         }),
     ];
-    read.add.push({ origin, name: label && !taken.some((other) => sameName(other, label)) ? label : host });
+    const free = (name: string) => !taken.some((other) => sameName(other, name));
+    let unique = label && free(label) ? label : host;
+    for (let n = 2; !free(unique); n++) unique = `${host} (${n})`;
+    read.add.push({ origin, name: unique });
   }
   return read;
 }

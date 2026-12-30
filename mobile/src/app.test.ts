@@ -201,7 +201,8 @@ test("a sent list holds no sign-in, adds nothing twice, and says what it can't a
   assert.equal(readList("https://work.example.ts.net", [HOME]), null);
 
   const names = (...given: string[]) => {
-    const read = readList(forged(...given.map((name, i) => [`https://s${i}.example`, name])), [HOME]);
+    const saved = [HOME, { origin: "https://other.example", name: "s3.example" }];
+    const read = readList(forged(...given.map((name, i) => [`https://s${i}.example`, name])), saved);
     return read?.ok ? read.add.map((s) => s.name) : null;
   };
   assert.deepEqual(names("st\u200bu\u202edio\u0007", " Studio ", "\u200b\u200b"), [
@@ -210,6 +211,7 @@ test("a sent list holds no sign-in, adds nothing twice, and says what it can't a
     "s2.example",
   ]);
   assert.deepEqual(names(" MINI", "mini.example.ts.net", "S0.example"), ["s0.example", "s1.example", "s2.example"]);
+  assert.equal(names("a", "b", "c", "mini")?.[3], "s3.example (2)", "the address is somebody's name too");
 });
 
 test("another site never opens in the page that holds the sign-in, and a server of the list opens in the app", () => {

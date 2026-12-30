@@ -39,7 +39,7 @@ export function ServerSheet(props: {
   open: string | null;
   onPick: (origin: string) => void;
   onAdd: AddTyped;
-  entered: RefObject<boolean>;
+  entered: RefObject<number>;
   onScan: () => void;
   onRename: (origin: string, name: string) => void;
   onRemove: (server: Server) => void;
@@ -188,6 +188,7 @@ export function ServerSheet(props: {
                     <ManagedServer
                       key={server.origin}
                       server={server}
+                      entered={props.entered}
                       onRename={(name) => props.onRename(server.origin, name)}
                       onRemove={() => props.onRemove(server)}
                     />
@@ -260,10 +261,16 @@ function ServerRow(props: { server: Server; state: ServerState; current: boolean
   );
 }
 
-function ManagedServer(props: { server: Server; onRename: (name: string) => void; onRemove: () => void }) {
+function ManagedServer(props: {
+  server: Server;
+  entered: RefObject<number>;
+  onRename: (name: string) => void;
+  onRemove: () => void;
+}) {
   const styles = useStyles(makeStyles);
   const { server } = props;
   const [draft, setDraft] = useState<string | null>(null);
+  useEntered(props.entered, draft !== null && draft !== server.name);
   const save = () => {
     if (draft?.trim()) props.onRename(draft.trim());
     setDraft(null);
@@ -310,8 +317,8 @@ function ManagedServer(props: { server: Server; onRename: (name: string) => void
 
 export function AddServer(props: {
   onAdd: AddTyped;
-  /** Set while something is typed. */
-  entered: RefObject<boolean>;
+  /** Counts what is typed. */
+  entered: RefObject<number>;
   onScan: () => void;
 }) {
   const styles = useStyles(makeStyles);

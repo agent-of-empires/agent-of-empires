@@ -3,12 +3,13 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 /** Adds a server, which first looks at its address. Its problem in words, or null when it is added or was left. */
 export type Add = (left: AbortSignal) => Promise<string | null>;
 
-/** Tells whether a screen holds something that was typed or scanned and would be lost with it. */
-export function useEntered(entered: RefObject<boolean>, any: boolean) {
+/** Counts what was typed or scanned and would be lost with its screen. */
+export function useEntered(entered: RefObject<number>, any: boolean) {
   useEffect(() => {
-    entered.current = any;
+    if (!any) return;
+    entered.current++;
     return () => {
-      entered.current = false;
+      entered.current--;
     };
   }, [entered, any]);
 }

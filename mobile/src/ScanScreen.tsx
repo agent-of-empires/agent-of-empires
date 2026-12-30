@@ -18,8 +18,8 @@ export function ScanScreen(props: {
   pasted: Found | null;
   servers: readonly Server[];
   signedIn: (origin: string) => boolean;
-  /** Set while a code waits for an answer. */
-  entered: RefObject<boolean>;
+  /** Counts a code that waits for an answer. */
+  entered: RefObject<number>;
   onAccept: Accept;
   onCancel: () => void;
 }) {
