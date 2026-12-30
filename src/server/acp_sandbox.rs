@@ -464,7 +464,8 @@ fn ensure_container_blocking(
     let owned = owner != exclusion.lease;
     let worker_up = owned && phase == WorkerPhase::Running;
     let coming_up = owned && phase == WorkerPhase::Resuming;
-    if (worker_up || coming_up) && !instance.terminal_destination_preflight {
+    let reuse_only = worker_up || coming_up;
+    if reuse_only && !instance.terminal_destination_preflight {
         exclusion.occupied = true;
         return Ok(instance.sandbox_info.clone());
     }
@@ -487,8 +488,7 @@ fn ensure_container_blocking(
         .sandbox_info
         .as_ref()
         .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
-    // A preflight attests the conversation in a running container, which it never
-    // replaces. It may discard a stopped one under the coming worker.
+    // Refuse an already-stopped container before considering a coming worker's pick.
     if coming_up
         && !crate::containers::DockerContainer::from_session_id(&instance.id).is_running()?
     {
@@ -518,8 +518,9 @@ fn ensure_container_blocking(
     // guards up; taking them back refuses the launch if another one took the worker.
     let label = (switch.as_ref()).and_then(|_| instance.unsaved_container.clone());
     let hook = exclusion.before_start_hook(store);
-    let ensured = if coming_up {
-        // It may stop after the probe above, and must not be restarted or replaced.
+    let ensured = if reuse_only {
+        // The sampled owner may begin respawning and its container stop after the probe.
+        // Keep this launch reuse-only: it must not restart or replace that container.
         instance
             .preflight_running_container_in(&**store, hook)
             .map(|container| (container, false))
@@ -550,8 +551,8 @@ fn ensure_container_blocking(
         });
         return Ok(instance.sandbox_info.clone());
     }
-    // Under a coming worker even a leftover set-aside container stays.
-    let recorded = if coming_up {
+    // Under another worker even a leftover set-aside container stays.
+    let recorded = if reuse_only {
         record_built_sandbox(store, instance)
     } else {
         publish_built_sandbox(store, instance, &container, created)
@@ -893,7 +894,16 @@ case "$1" in
                     fi
                     printf '%s\n' "$id" ;;
                 '{{.State.Running}}')
-                    cat "$resource/running"
+                    running=$(cat "$resource/running")
+                    if [ -e "$resource/probe-hold" ]; then
+                        rm "$resource/probe-hold"
+                        printf 'up\n' > "$resource/probe-up"
+                        read -r go < "$resource/probe-go"
+                    fi
+                    printf '%s\n' "$running"
+                    if [ -e "$resource/probe-values" ]; then
+                        printf '%s\n' "$running" >> "$resource/probe-values"
+                    fi
                     # `stops` and `vanishes` count the probes still answered before that happens.
                     for change in stops vanishes replaced; do
                         [ -e "$resource/$change" ] || continue
@@ -3732,15 +3742,19 @@ mod tests {
     #[serial_test::serial(hook_base)]
     async fn a_terminal_preflight_leaves_another_workers_container() {
         use crate::session::DestinationContainerDeferred;
-        // (the worker is Running, else Starting; the pick changed; the container)
-        for (running, swap, container) in [
-            (true, true, "other-tool"),
-            (false, true, "other-tool"),
-            (false, false, "other-tool"),
-            (false, false, "exits"),
-            (false, false, "leftover"),
+        // (the worker's state; the pick changed; the container)
+        for (worker, swap, container) in [
+            ("running", true, "other-tool"),
+            ("starting", true, "other-tool"),
+            ("starting", false, "other-tool"),
+            ("starting", false, "exits"),
+            ("starting", false, "leftover"),
+            ("running", false, "leftover"),
+            ("running", false, "live"),
+            ("starting", false, "live"),
+            ("absent", false, "stopped"),
         ] {
-            let case = format!("running={running} swap={swap} container={container}");
+            let case = format!("worker={worker} swap={swap} container={container}");
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|c| {
                 c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
@@ -3760,10 +3774,12 @@ mod tests {
                 std::fs::write(old.join("agent"), identity).unwrap();
                 if container == "exits" {
                     std::fs::write(old.join("stops"), "").unwrap();
-                } else {
+                } else if container == "leftover" {
                     std::fs::create_dir(&leftover).unwrap();
                     std::fs::write(leftover.join("name"), format!("old-{name}")).unwrap();
                     std::fs::write(leftover.join("running"), "false").unwrap();
+                } else if container == "stopped" {
+                    std::fs::write(old.join("running"), "false").unwrap();
                 }
             } else {
                 std::fs::write(old.join("agent"), "another-tool").unwrap();
@@ -3773,11 +3789,12 @@ mod tests {
             let (state, store) = native(&instance).await;
             let id = instance.id.clone();
             let supervisor = &state.acp_supervisor;
-            let _reservation = if running {
-                supervisor.test_insert_worker(&id).await;
-                None
-            } else {
-                Some(
+            let _reservation = match worker {
+                "running" => {
+                    supervisor.test_insert_worker(&id).await;
+                    None
+                }
+                "starting" => Some(
                     supervisor
                         .reserve_spawn(
                             &id,
@@ -3786,7 +3803,8 @@ mod tests {
                         )
                         .await
                         .unwrap(),
-                )
+                ),
+                _ => None,
             };
             let exclusion = LaunchExclusion::acquire(state.clone(), &id, false)
                 .await
@@ -3794,14 +3812,41 @@ mod tests {
             instance.view = crate::session::View::Terminal;
             instance.terminal_destination_preflight = true;
             let ensured = ensure_container_for_session(store.clone(), instance, exclusion).await;
-            if container == "leftover" {
-                ensured.expect(&case);
-                assert!(leftover.exists(), "{case}");
+            if matches!(container, "leftover" | "live" | "stopped") {
+                let (sandbox, _exclusion) = ensured.expect(&case);
+                assert_eq!(
+                    sandbox.unwrap().container_id.as_deref(),
+                    Some("old"),
+                    "{case}"
+                );
+                assert!(old.join("layer").exists(), "{case}");
+                assert_eq!(
+                    std::fs::read_to_string(old.join("running")).unwrap(),
+                    "true",
+                    "{case}"
+                );
+                let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
+                let mutating = |line: &&str| {
+                    matches!(
+                        line.split_whitespace().next(),
+                        Some("start" | "stop" | "run" | "create" | "rename" | "rm")
+                    )
+                };
+                let mutations: Vec<_> = calls.lines().filter(mutating).collect();
+                if container == "stopped" {
+                    assert_eq!(mutations.len(), 1, "{case}: {calls}");
+                    assert!(mutations[0].starts_with("start "), "{case}: {calls}");
+                } else {
+                    assert!(mutations.is_empty(), "{case}: {calls}");
+                }
+                if container == "leftover" {
+                    assert!(leftover.exists(), "{case}");
+                }
                 continue;
             }
             let error = ensured.err().expect("the replacement is refused");
             assert!(old.join("layer").exists(), "{case}");
-            if running {
+            if worker == "running" {
                 assert!(
                     error.is::<DestinationContainerDeferred>(),
                     "{case}: {error:#}"
@@ -3817,6 +3862,161 @@ mod tests {
                 assert!(error.is::<AgentStarting>(), "{case}: {error:#}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_terminal_preflight_stays_reuse_only_when_its_running_worker_respawns() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut instance = construction_instance(&project);
+        instance.lifecycle_generation = 17;
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let (state, store) = native(&instance).await;
+        let id = instance.id.clone();
+        let exclusion = LaunchExclusion::acquire(state.clone(), &id, false)
+            .await
+            .unwrap();
+        let (_, exclusion) = ensure_container_for_session(store.clone(), instance, exclusion)
+            .await
+            .unwrap();
+        drop(exclusion);
+        let before = store.storage().load().unwrap().remove(0);
+        let resource = runtime.path().join("resources/built-original");
+        let name = std::fs::read_to_string(resource.join("name")).unwrap();
+        let generation = std::fs::read_to_string(resource.join("generation")).unwrap();
+        std::fs::write(resource.join("layer"), "keep this layer").unwrap();
+        std::fs::write(runtime.path().join("calls"), "").unwrap();
+        let up = resource.join("probe-up");
+        let go = resource.join("probe-go");
+        for fifo in [&up, &go] {
+            assert!(std::process::Command::new("mkfifo")
+                .arg(fifo)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let open_fifo = |path: &std::path::Path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .unwrap()
+        };
+        let (mut up_fifo, mut go_fifo) = (open_fifo(&up), open_fifo(&go));
+        std::fs::write(resource.join("probe-values"), "").unwrap();
+        std::fs::write(resource.join("probe-hold"), "").unwrap();
+        let initial_epoch = state.acp_supervisor.test_insert_worker(&id).await;
+        assert_eq!(
+            state.acp_supervisor.worker_owner(&id).1,
+            WorkerPhase::Running
+        );
+        let exclusion = LaunchExclusion::acquire(state.clone(), &id, false)
+            .await
+            .unwrap();
+        let mut terminal = before.clone();
+        terminal.view = crate::session::View::Terminal;
+        terminal.terminal_destination_preflight = true;
+        let launch = tokio::spawn(ensure_container_for_session(
+            store.clone(),
+            terminal,
+            exclusion,
+        ));
+        // The first Running inspect is in the workspace check, after worker_owner sampled
+        // Running. It captures true, then waits while the live drain's transition is injected.
+        let signalled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut signal = [0u8; 8];
+            loop {
+                match std::io::Read::read(&mut up_fifo, &mut signal) {
+                    Ok(n) if n > 0 => return true,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => return false,
+                }
+                if launch.is_finished() {
+                    return false;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        if matches!(signalled, Ok(true)) {
+            state.acp_supervisor.test_begin_respawn(&id).await;
+            std::fs::write(resource.join("running"), "false").unwrap();
+        }
+        let respawning = state.acp_supervisor.worker_owner(&id);
+        // Release even a failed handshake, so a late probe cannot leave a child blocked.
+        std::io::Write::write_all(&mut go_fifo, b"go\n").unwrap();
+        assert!(
+            matches!(signalled, Ok(true)),
+            "the runtime probe never signalled"
+        );
+        assert_eq!(respawning.1, WorkerPhase::Resuming);
+        assert_eq!(respawning.0.as_ref().unwrap().epoch(), initial_epoch + 1);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), launch)
+            .await
+            .expect("the preflight finishes after the probe is released")
+            .unwrap()
+            .err()
+            .expect("the stopped container is refused");
+        assert!(error.is::<AgentStarting>(), "{error:#}");
+        assert_eq!(state.acp_supervisor.worker_owner(&id), respawning);
+        let probes = std::fs::read_to_string(resource.join("probe-values")).unwrap();
+        let mut probes = probes.lines();
+        assert_eq!(probes.next(), Some("true"));
+        assert_eq!(probes.next(), Some("false"));
+        assert_eq!(
+            std::fs::read_to_string(resource.join("name")).unwrap(),
+            name
+        );
+        assert_eq!(
+            std::fs::read_to_string(resource.join("generation")).unwrap(),
+            generation
+        );
+        assert_eq!(
+            std::fs::read_to_string(resource.join("layer")).unwrap(),
+            "keep this layer"
+        );
+        assert_eq!(
+            std::fs::read_to_string(resource.join("running")).unwrap(),
+            "false"
+        );
+        let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
+        assert!(
+            calls.lines().all(|line| !matches!(
+                line.split_whitespace().next(),
+                Some("start" | "stop" | "run" | "create" | "rename" | "rm")
+            )),
+            "{calls}"
+        );
+        let after = store.storage().load().unwrap().remove(0);
+        let before_sandbox = before.sandbox_info.as_ref().unwrap();
+        let after_sandbox = after.sandbox_info.as_ref().unwrap();
+        assert_eq!(
+            before_sandbox.container_id.as_deref(),
+            Some("built-original")
+        );
+        assert_eq!(after_sandbox.container_id, before_sandbox.container_id);
+        assert_eq!(after_sandbox.container_name, before_sandbox.container_name);
+        assert_eq!(after_sandbox.provider, before_sandbox.provider);
+        assert_eq!(
+            after.sandbox_store_generation,
+            before.sandbox_store_generation
+        );
+        assert_eq!(after.lifecycle_generation, before.lifecycle_generation);
+        assert_eq!(after.view, crate::session::View::Structured);
+        assert!(after.lifecycle_reservation.is_none());
+        assert!(after.terminal_handoff.is_none());
     }
 
     #[cfg(unix)]

@@ -5512,6 +5512,15 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_starting_worker_refuses_terminal_view_with_its_own_code() -> anyhow::Result<()> {
+        let error = crate::server::acp_sandbox::AgentStarting.into();
+        let (status, body) = response_json(sandbox_preflight_refusal(&error)).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "agent_starting");
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
