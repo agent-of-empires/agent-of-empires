@@ -1,10 +1,10 @@
 //! `agent-of-empires uninstall` command implementation
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Args;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Args)]
@@ -246,34 +246,12 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
             "tmux" if !args.keep_tmux_config => {
                 println!("Removing tmux configuration...");
                 if let Ok(content) = fs::read_to_string(&item.path) {
-                    let backup_path = format!("{}.bak.aoe-uninstall", item.path.display());
-
-                    let start_marker = "# agent-of-empires configuration";
-                    let end_marker = "# End agent-of-empires configuration";
-
-                    if let (Some(start), Some(end)) =
-                        (content.find(start_marker), content.find(end_marker))
-                    {
-                        if let Err(error) = fs::write(&backup_path, &content) {
-                            failures.push(format!(
-                                "Could not back up {}: {error}",
-                                item.path.display()
-                            ));
-                            continue;
+                    match remove_tmux_config_block(&item.path, &content) {
+                        Ok(Some(backup_path)) => {
+                            println!("✓ tmux configuration removed (backup: {backup_path})");
                         }
-                        let end = end + end_marker.len();
-                        let mut new_content = format!("{}{}", &content[..start], &content[end..]);
-                        while new_content.contains("\n\n\n") {
-                            new_content = new_content.replace("\n\n\n", "\n\n");
-                        }
-                        new_content = new_content.trim_end().to_string() + "\n";
-                        match fs::write(&item.path, new_content) {
-                            Ok(()) => {
-                                println!("✓ tmux configuration removed (backup: {backup_path})");
-                            }
-                            Err(error) => failures
-                                .push(format!("Could not update {}: {error}", item.path.display())),
-                        }
+                        Ok(None) => {}
+                        Err(error) => failures.push(format!("{error:#}")),
                     }
                 }
             }
@@ -311,4 +289,52 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
     println!("Feedback: https://github.com/agent-of-empires/agent-of-empires/issues");
 
     Ok(())
+}
+
+fn remove_tmux_config_block(path: &Path, content: &str) -> Result<Option<String>> {
+    let start_marker = "# agent-of-empires configuration";
+    let end_marker = "# End agent-of-empires configuration";
+    let (Some(start), Some(end)) = (content.find(start_marker), content.find(end_marker)) else {
+        return Ok(None);
+    };
+
+    let backup_path = format!("{}.bak.aoe-uninstall", path.display());
+    fs::write(&backup_path, content)
+        .with_context(|| format!("Could not back up {}", path.display()))?;
+
+    let mut new_content = format!(
+        "{}{}",
+        &content[..start],
+        &content[end + end_marker.len()..]
+    );
+    while new_content.contains("\n\n\n") {
+        new_content = new_content.replace("\n\n\n", "\n\n");
+    }
+    new_content.truncate(new_content.trim_end().len());
+    new_content.push('\n');
+    fs::write(path, new_content).with_context(|| format!("Could not update {}", path.display()))?;
+    Ok(Some(backup_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uninstall_keeps_tmux_config_when_backup_cannot_be_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".tmux.conf");
+        let original = "set -g mouse on\n# agent-of-empires configuration\n\
+                        set -g status off\n# End agent-of-empires configuration\n";
+        fs::write(&path, original).unwrap();
+        fs::create_dir(tmp.path().join(".tmux.conf.bak.aoe-uninstall")).unwrap();
+
+        let error = remove_tmux_config_block(&path, original).unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::IsADirectory
+        );
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+    }
 }

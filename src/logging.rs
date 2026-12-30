@@ -798,14 +798,11 @@ impl SizeRotatingWriter {
         if size >= self.policy.max_size_bytes {
             self.file.sync_all()?;
             let keep = self.policy.keep_count.max(1);
+            // A blocked archive must not prevent rotation of the active log.
             for i in (1..keep).rev() {
                 let src = path_with_suffix(&self.path, &format!(".{i}"));
                 let dst = path_with_suffix(&self.path, &format!(".{}", i + 1));
-                match std::fs::rename(&src, &dst) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
+                _ = std::fs::rename(&src, &dst);
             }
             let dst = path_with_suffix(&self.path, ".1");
             std::fs::rename(&self.path, &dst)?;
@@ -1177,6 +1174,27 @@ mod tests {
                 ".{n} with keep_count=2"
             );
         }
+    }
+
+    #[test]
+    fn blocked_older_archive_does_not_prevent_rotating_active_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("debug.log");
+        let archive = path_with_suffix(&path, ".1");
+        std::fs::write(&archive, b"old archive").unwrap();
+        std::fs::create_dir(path_with_suffix(&path, ".2")).unwrap();
+        let first = b"first line\n";
+        let policy = RotationPolicy {
+            kind: RotationKind::Size,
+            max_size_bytes: first.len() as u64,
+            keep_count: 2,
+        };
+        let mut writer = SizeRotatingWriter::new(path.clone(), policy).unwrap();
+        writer.write_all(first).unwrap();
+        writer.write_all(b"next line\n").unwrap();
+
+        assert_eq!(std::fs::read(&archive).unwrap(), first);
+        assert_eq!(std::fs::read(&path).unwrap(), b"next line\n");
     }
 
     #[cfg(unix)]
