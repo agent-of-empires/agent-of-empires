@@ -313,6 +313,24 @@ describe("outputView", () => {
       "markdown",
       "Index: see below\n```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n```",
     ],
+    [
+      "Only in a: y\nBinary files a/z and b/z differ\ndiff -r a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b",
+      true,
+      "diff",
+      "Only in a: y\nBinary files a/z and b/z differ\ndiff -r a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b",
+    ],
+    [
+      "Index: changes\n===\n```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n```",
+      true,
+      "markdown",
+      "Index: changes\n===\n```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n```",
+    ],
+    [
+      "Only in a: y\n```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n```",
+      true,
+      "markdown",
+      "Only in a: y\n```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n```",
+    ],
     ["\x1b[31mred\x1b[0m\n", true, "text", "\x1b[31mred\x1b[0m\n"],
     ["*".repeat(20_001), true, "text", "*".repeat(20_001)],
   ])("%j with prose %s is one %s section", (raw, prose, kind, text) => {

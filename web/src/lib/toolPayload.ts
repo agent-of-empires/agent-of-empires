@@ -112,8 +112,9 @@ export function parseExact(text: string): unknown {
 const rawSource = (value: unknown): string | null =>
   RAW_JSON.isRawJSON?.(value) ? (value as { rawJSON: string }).rawJSON : null;
 
-// The first lines of a diff, so prose that only quotes one does not match.
-const DIFF_OPENING = /^(diff --git |@@ -\d|--- [^\n]*\n\+\+\+ |diff -[^\n]*\n--- |Index: [^\n]*\n(===|--- |diff -))/;
+// A diff header after nothing but the lines diff tools print before one, so prose that quotes a diff does not match.
+const DIFF_OPENING =
+  /^(?:(?:Only in |Binary files |Index: |===|RCS file: |retrieving revision )[^\n]*\n)*(?:diff --git |@@ -\d|--- [^\n]*\n\+\+\+ |diff -[^\n]*\n--- )/;
 
 export function looksLikeDiff(text: string): boolean {
   if (/^diff --git /m.test(text)) return true;
