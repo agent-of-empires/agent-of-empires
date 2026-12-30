@@ -2511,11 +2511,10 @@ pub struct SessionResponse {
     pub lifecycle_reservation: Option<crate::LifecycleReservation>,
     #[serde(default)]
     pub lifecycle_generation: u64,
-    /// True when the session's structured-view worker was auto-stopped for
-    /// inactivity (resumable/dormant), as opposed to a deliberate Stop. Lets
-    /// the dashboard render a distinct dormant dot instead of a live-idle one.
-    /// A deliberate Stop keeps `status: "Stopped"` and reports `false` here.
-    /// See #2250.
+    /// Whether to show the session as dormant: its structured view worker was
+    /// stopped for inactivity, and a message wakes it. `false` while `status`
+    /// is `Stopped`, `Deleting` or `Error`, which show instead even if
+    /// `idle_dormant_since` is set.
     #[serde(default)]
     pub dormant: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
