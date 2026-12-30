@@ -288,6 +288,29 @@ jobs:
             dist/${{ matrix.name }}.tar.gz
             dist/${{ matrix.name }}.tar.gz.sha256
 
+      - name: Package standalone dashboard
+        if: matrix.name == 'aoe-linux-amd64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -s web/dist/index.html ]; then
+            echo "::error::Dashboard build is missing web/dist/index.html"
+            exit 1
+          fi
+          tar -czf dist/aoe-web-dashboard.tar.gz LICENSE THIRD_PARTY_NOTICES.md licenses -C web dist
+          cd dist
+          shasum -a 256 aoe-web-dashboard.tar.gz > aoe-web-dashboard.tar.gz.sha256
+
+      - name: Upload standalone dashboard
+        if: matrix.name == 'aoe-linux-amd64'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: aoe-web-dashboard
+          path: |
+            dist/aoe-web-dashboard.tar.gz
+            dist/aoe-web-dashboard.tar.gz.sha256
+          if-no-files-found: error
+
       # A build left on the Mac could fill its disk. The runner empties
       # RUNNER_TEMP itself at the next job if this step never ran.
       - name: Remove the build (self-hosted Mac)
