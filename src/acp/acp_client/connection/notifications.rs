@@ -1196,7 +1196,7 @@ mod tests {
     use agent_client_protocol::v1::schema::{ContentChunk, SessionNotification, TextContent};
 
     fn echo_shared(prompt_in_flight: bool) -> (Shared, mpsc::Receiver<Event>) {
-        let (event_tx, event_rx) = mpsc::channel(8);
+        let (event_tx, event_rx) = mpsc::channel(64);
         let (lifecycle_tx, _lifecycle_rx) = mpsc::channel(8);
         let shared = Shared::new(
             event_tx,
@@ -2109,5 +2109,177 @@ mod tests {
             .take_idle_fire(i64::MAX, false, false)
             .is_some());
         assert!(shared.terminal_claim.claim());
+    }
+
+    /// A proxied connection claiming background tasks and workflow runs, with the state its
+    /// events fold into.
+    struct Claimed {
+        shared: Shared,
+        event_rx: mpsc::Receiver<Event>,
+        state: crate::acp::state::AcpState,
+        seq: u64,
+    }
+
+    impl Claimed {
+        fn new() -> Self {
+            let (shared, event_rx) = echo_shared(false);
+            let handled = [Primitive::BackgroundTask, Primitive::WorkflowRun];
+            shared
+                .aoe
+                .begin_connection(true, Handled::from_iter(handled));
+            Self {
+                shared,
+                event_rx,
+                state: Default::default(),
+                seq: 0,
+            }
+        }
+
+        async fn frame(&mut self, call: &str, aoe: serde_json::Value) -> Vec<Event> {
+            let update: SessionUpdate = serde_json::from_value(serde_json::json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": call, "_meta": {"aoe": aoe},
+            }))
+            .unwrap();
+            let admitted = Admitted {
+                notification: SessionNotification::new("native", update),
+                from_child: false,
+                announced: false,
+                delegation: None,
+            };
+            self.shared.handle_notification(admitted, true).await;
+            let events: Vec<_> = std::iter::from_fn(|| self.event_rx.try_recv().ok()).collect();
+            self.fold(events.clone());
+            events
+        }
+
+        fn fold(&mut self, events: Vec<Event>) {
+            for event in events {
+                self.seq += 1;
+                self.state.apply_event(self.seq, event).unwrap();
+            }
+        }
+
+        fn wire(&self) -> serde_json::Value {
+            serde_json::to_value(&self.state).unwrap()
+        }
+    }
+
+    fn rows(list: &serde_json::Value, fields: &[&str]) -> serde_json::Value {
+        let field = |row: &serde_json::Value, name: &&str| {
+            row.pointer(&format!("/{name}"))
+                .cloned()
+                .unwrap_or_default()
+        };
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| fields.iter().map(|f| field(row, f)).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    /// Run `r1` with `finder` running and `judge` in `judge_state`.
+    fn run_started(key: &str, judge_state: &str) -> serde_json::Value {
+        let mut judge = serde_json::json!(
+            {"id": "a2", "name": "judge", "phase": "verdict", "state": judge_state});
+        if judge_state == "completed" {
+            judge["result"] = "ok".into();
+        }
+        serde_json::json!({"v": 5, "key": key, "workflow_run": {
+            "id": "r1", "state": "started", "ttl_ms": 60_000, "progress": {"label": "review"},
+            "agents": [{"id": "a1", "name": "finder", "phase": "scan", "state": "running"}, judge],
+        }})
+    }
+
+    #[tokio::test]
+    async fn a_claimed_task_carries_its_command_and_launching_call() {
+        let mut proxy = Claimed::new();
+        let task = serde_json::json!(
+            {"id": "t1", "state": "started", "ttl_ms": 60_000, "description": "cargo test"});
+        let frame = serde_json::json!({"v": 5, "key": "k1", "background_task": task});
+        let events = proxy.frame("c1", frame).await;
+        let wire = proxy.wire();
+        assert_eq!(
+            wire["background_tasks"][0]["command"], "cargo test",
+            "{wire}"
+        );
+        let started = events
+            .iter()
+            .filter_map(|e| serde_json::to_value(e).ok())
+            .find_map(|e| e.get("BackgroundTaskStarted").cloned())
+            .expect("a start");
+        assert_eq!(started["tool_call_id"], "c1", "{started}");
+    }
+
+    #[tokio::test]
+    async fn a_claimed_run_carries_its_agents_and_a_renewal_reopens_none() {
+        let mut proxy = Claimed::new();
+        proxy.frame("c2", run_started("k1", "completed")).await;
+        let started = proxy.wire();
+        proxy.frame("c2", run_started("k2", "running")).await;
+        for (when, wire) in [("started", started), ("renewed", proxy.wire())] {
+            let run = ["task_id", "tool_call_id", "name"];
+            assert_eq!(
+                rows(&wire["workflow_runs"], &run),
+                serde_json::json!([["r1", "c2", "review"]]),
+                "{when}: {wire}"
+            );
+            let agent = [
+                "agent_id",
+                "description",
+                "workflow/run_id",
+                "workflow/phase",
+                "tool_call_id",
+                "status",
+                "result",
+            ];
+            assert_eq!(
+                rows(&wire["background_agents"], &agent),
+                serde_json::json!([
+                    ["a1", "finder", "r1", "scan", "c2", "running", null],
+                    ["a2", "judge", "r1", "verdict", "c2", "completed", "ok"],
+                ]),
+                "{when}: {wire}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claimed_run_that_is_over_leaves_no_agent_running() {
+        let ended = serde_json::json!({"v": 5, "key": "k2",
+            "workflow_run": {"id": "r1", "state": "ended", "status": "failed"}});
+        let malformed = serde_json::json!({"v": 5});
+        for (case, end, status) in [
+            ("ended", Some(ended), "failed"),
+            ("lapsed", None, "stopped"),
+            ("integration lost", Some(malformed), "stopped"),
+        ] {
+            let mut proxy = Claimed::new();
+            proxy.frame("c2", run_started("k1", "completed")).await;
+            if let Some(end) = end {
+                proxy.frame("c2", end).await;
+            } else {
+                let lapsed = proxy.shared.aoe.lapsed_events(now_ms() + 2 * 3_600_000);
+                proxy.fold(lapsed);
+            }
+            let wire = proxy.wire();
+            assert_eq!(
+                rows(&wire["background_agents"], &["agent_id", "status"]),
+                serde_json::json!([["a1", "detached"], ["a2", "completed"]]),
+                "{case}: {wire}"
+            );
+            let agents = wire["background_agents"].as_array().unwrap();
+            assert!(
+                agents.iter().all(|a| !a["ended_at"].is_null()),
+                "{case}: {wire}"
+            );
+            let open = wire["lifecycle_runs"].as_array();
+            assert!(open.is_none_or(Vec::is_empty), "{case}: {wire}");
+            assert_eq!(
+                rows(&wire["workflow_runs"], &["finished", "status"]),
+                serde_json::json!([[true, status]]),
+                "{case}: {wire}"
+            );
+        }
     }
 }
