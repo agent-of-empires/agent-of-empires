@@ -45,6 +45,7 @@ const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "DOCKER_CERT_PATH",
     "CONTAINER_HOST",
     "CONTAINER_CONNECTION",
+    "PODMAN_CONNECTIONS_CONF",
     "CONTAINER_SSHKEY",
     "CONTAINERS_CONF",
     "CONTAINERS_CONF_OVERRIDE",
@@ -53,12 +54,39 @@ const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "SSH_AUTH_SOCK",
 ];
 
-/// The Daemon's variables that pick the engine a runtime CLI talks to, for a child whose
-/// environment is cleared.
-pub(crate) fn ambient_routing_env() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+/// Runtime-client environment after clearing a child, with the same overrides as create.
+/// Resolve config paths before the runner changes to the Session's directory.
+pub(crate) fn runtime_client_env<'a>(
+    cwd: &'a std::path::Path,
+    overrides: &'a [(String, String)],
+) -> impl Iterator<Item = (&'a str, std::ffi::OsString)> + 'a {
     RUNTIME_ROUTING_KEYS
         .iter()
         .filter_map(|&key| std::env::var_os(key).map(|value| (key, value)))
+        .map(move |(key, value)| {
+            let is_path = matches!(
+                key,
+                "DOCKER_CONFIG"
+                    | "DOCKER_CERT_PATH"
+                    | "CONTAINER_SSHKEY"
+                    | "PODMAN_CONNECTIONS_CONF"
+                    | "CONTAINERS_CONF"
+                    | "CONTAINERS_CONF_OVERRIDE"
+                    | "CONTAINERS_STORAGE_CONF"
+            );
+            let value =
+                if is_path && !value.is_empty() && std::path::Path::new(&value).is_relative() {
+                    cwd.join(value).into_os_string()
+                } else {
+                    value
+                };
+            (key, value)
+        })
+        .chain(
+            overrides
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.into())),
+        )
 }
 
 impl RuntimeExecutionSnapshot {
