@@ -380,6 +380,49 @@ pub struct AgentProfileDeclaration {
     pub sign_in: Option<AgentSignInDeclaration>,
     /// Hints shown for a startup error whose message contains `match`, ignoring case.
     pub startup_error_hints: Vec<AgentStartupErrorHint>,
+    /// The banner dropped from a terminal capture before auto-naming. Requires API 75.
+    pub startup_banner: Option<AgentStartupBannerDeclaration>,
+}
+
+/// An agent's startup banner, as regexes matched ignoring case.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentStartupBannerDeclaration {
+    /// Nothing is dropped unless the captured text matches this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
+    /// Leading lines that match any of these are dropped.
+    pub lines: Vec<String>,
+}
+
+/// The compiled patterns of a startup banner.
+pub struct StartupBannerMatcher {
+    pub gate: Option<regex::Regex>,
+    pub lines: regex::RegexSet,
+}
+
+impl AgentStartupBannerDeclaration {
+    /// The compiled patterns, or the name of the field that does not compile.
+    pub fn matcher(&self) -> Result<StartupBannerMatcher, &'static str> {
+        const SIZE_LIMIT: usize = 1 << 20;
+        let gate = self
+            .gate
+            .as_deref()
+            .map(|gate| {
+                regex::RegexBuilder::new(gate)
+                    .case_insensitive(true)
+                    .size_limit(SIZE_LIMIT)
+                    .build()
+            })
+            .transpose()
+            .map_err(|_| "gate")?;
+        let lines = regex::RegexSetBuilder::new(&self.lines)
+            .case_insensitive(true)
+            .size_limit(SIZE_LIMIT)
+            .build()
+            .map_err(|_| "lines")?;
+        Ok(StartupBannerMatcher { gate, lines })
+    }
 }
 
 /// How a user signs an agent in.

@@ -83,6 +83,12 @@ function profileDetails(profile: PluginAgentProfile): string[] {
   if (profile.use_agent_wording != null) {
     details.push(`profile use agent wording: ${profile.use_agent_wording ? "on" : "off"}`);
   }
+  if (profile.startup_banner) {
+    const { gate, lines } = profile.startup_banner;
+    const when = gate != null ? ` (when the text matches ${JSON.stringify(gate)})` : "";
+    const quoted = lines.map((line) => JSON.stringify(line)).join(", ");
+    details.push(`profile startup banner lines dropped before auto-naming${when}: ${quoted}`);
+  }
   const onOff = (on: boolean) => (on ? "on" : "off");
   const execution = [
     profile.clear_aliases?.length ? `clear aliases ${profile.clear_aliases.join(", ")}` : null,

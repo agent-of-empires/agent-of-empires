@@ -1560,6 +1560,42 @@ fn validate_agent_profile(
             );
         }
     }
+    if let Some(banner) = &profile.startup_banner {
+        let pattern_ok = |pattern: &String| {
+            !pattern.is_empty()
+                && pattern.len() <= AGENT_PROFILE_REGEX_MAX
+                && pattern.chars().all(declaration_character_ok)
+        };
+        let lines_ok = (1..=AGENT_PROFILE_LIST_MAX).contains(&banner.lines.len())
+            && banner.lines.iter().all(pattern_ok);
+        let gate_ok = banner.gate.iter().all(pattern_ok);
+        check(
+            lines_ok,
+            format!(
+                "agent_integrations[{i}].profile.startup_banner.lines must hold \
+                 1..={AGENT_PROFILE_LIST_MAX} nonempty printable regexes of at most \
+                 {AGENT_PROFILE_REGEX_MAX} bytes"
+            ),
+        );
+        check(
+            gate_ok,
+            format!(
+                "agent_integrations[{i}].profile.startup_banner.gate must be a nonempty printable \
+                 regex of at most {AGENT_PROFILE_REGEX_MAX} bytes"
+            ),
+        );
+        if lines_ok && gate_ok {
+            if let Err(field) = banner.matcher() {
+                check(
+                    false,
+                    format!(
+                        "agent_integrations[{i}].profile.startup_banner.{field} must compile \
+                         within 1 MiB"
+                    ),
+                );
+            }
+        }
+    }
     validate_agent_help(i, profile, check);
 }
 
@@ -3172,6 +3208,12 @@ impl PluginManifest {
                     format!(
                         "agent_integrations[{i}].profile.use_agent_wording, sign_in and \
                          startup_error_hints require api_version >= 74"
+                    ),
+                );
+                check(
+                    self.api_version >= 75 || profile.startup_banner.is_none(),
+                    format!(
+                        "agent_integrations[{i}].profile.startup_banner requires api_version >= 75"
                     ),
                 );
                 if profile.declares_execution() {

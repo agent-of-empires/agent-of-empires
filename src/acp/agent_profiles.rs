@@ -5,9 +5,9 @@ use aoe_daemon_client::{
     WIRE_VERSION,
 };
 use aoe_plugin_api::agent_integration::{
-    parse_tool_template, AgentToolPresentationDeclaration, AgentToolRole, ToolTemplateFormat,
-    ToolTemplatePart, TOOL_PRESENTATION_CHIPS_MAX, TOOL_PRESENTATION_CHIP_MAX,
-    TOOL_PRESENTATION_PRIMARY_MAX,
+    parse_tool_template, AgentStartupBannerDeclaration, AgentToolPresentationDeclaration,
+    AgentToolRole, ToolTemplateFormat, ToolTemplatePart, TOOL_PRESENTATION_CHIPS_MAX,
+    TOOL_PRESENTATION_CHIP_MAX, TOOL_PRESENTATION_PRIMARY_MAX,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
@@ -294,10 +294,8 @@ pub struct AgentProfile {
     pub startup_error_hints: Vec<StartupErrorHintWire>,
     /// Daemon-side probe of the agent's fullscreen renderer setting. Never sent to clients.
     pub fullscreen_probe: Option<JsonProbe>,
-    /// Case-insensitive regex the one-shot capture must match before banner lines are stripped.
-    pub oneshot_gate: Option<&'static str>,
-    /// Case-insensitive line regexes of the startup banner dropped from a one-shot capture.
-    pub oneshot_strip_patterns: &'static [&'static str],
+    /// The banner dropped from a terminal capture before auto-naming. Never sent to clients.
+    pub startup_banner: Option<AgentStartupBannerDeclaration>,
     /// Shortest silent-orphan grace, for an agent that can work for minutes without reporting
     /// anything. Zero leaves the configured grace alone. Never sent to clients.
     pub silent_orphan_grace_floor: Duration,
@@ -479,16 +477,16 @@ impl AgentProfile {
             sign_in: None,
             startup_error_hints: Vec::new(),
             fullscreen_probe: None,
-            oneshot_gate: None,
-            oneshot_strip_patterns: &[],
+            startup_banner: None,
             silent_orphan_grace_floor: Duration::ZERO,
             taxonomy_reviewed: false,
         }
     }
 
-    /// A plugin's presentation fields. The other fields keep the base values, so a plugin never
-    /// inherits host-trust settings; [`client_profile`] adds the execution and fullscreen probe
-    /// the session runs with.
+    /// A plugin's presentation fields and startup banner, which is core's for `key` when it
+    /// declares none. The other fields keep the base values, so a plugin never inherits
+    /// host-trust settings; [`client_profile`] adds the execution and fullscreen probe the
+    /// session runs with.
     fn from_declaration(
         key: &str,
         decl: &aoe_plugin_api::agent_integration::AgentProfileDeclaration,
@@ -550,6 +548,10 @@ impl AgentProfile {
                     docs_url: hint.docs_url.clone(),
                 })
                 .collect(),
+            startup_banner: decl
+                .startup_banner
+                .clone()
+                .or_else(|| core_profile(key)?.startup_banner.clone()),
             ..Self::base()
         }
     }
@@ -707,8 +709,10 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
                 ),
             })
             .into();
-        p.oneshot_gate = Some("claude code");
-        p.oneshot_strip_patterns = CLAUDE_BANNER_PATTERNS;
+        p.startup_banner = Some(AgentStartupBannerDeclaration {
+            gate: Some("claude code".into()),
+            lines: strs(CLAUDE_BANNER_PATTERNS),
+        });
         // Some models send thinking only once it ends; the longest block timed took 444s (#7378).
         p.silent_orphan_grace_floor = Duration::from_secs(480);
         p.taxonomy_reviewed = true;

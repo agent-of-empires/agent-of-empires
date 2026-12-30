@@ -15,14 +15,13 @@
 //! would fail exactly like a manual rename of a running tied session does. The
 //! visible session title is what gains meaning here.
 
-use crate::acp::agent_profiles::{resolve, AgentProfile};
+use crate::acp::agent_profiles::{custom_agent_names, resolve_for, AgentProfile};
 use crate::agents;
 use crate::session::civilizations::is_default_civ_name;
 use crate::session::config::SessionConfig;
 use aoe_daemon_client::deadlines::RENAME_ONESHOT_TIMEOUT as ONESHOT_TIMEOUT;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, PoisonError};
 
 /// Cap on concurrent smart-rename one-shots across the process. Two slots keep
 /// steady-state throughput on multi-core hosts without letting N stuck
@@ -994,10 +993,10 @@ fn try_global_slot() -> Option<std::fs::File> {
 /// middle-elided head+tail block, or `None` when the capture is empty or looks
 /// like garbage (so the caller keeps the civ name without paying for a
 /// one-shot).
-fn capture_terminal_context(tmux: &crate::tmux::Session, tool: &str) -> Option<String> {
+fn capture_terminal_context(tmux: &crate::tmux::Session, profile: &AgentProfile) -> Option<String> {
     let raw = tmux.capture_pane_full().ok()?;
     let cleaned = strip_ansi(&raw);
-    let stripped = strip_agent_banner(&cleaned, resolve(tool));
+    let stripped = strip_agent_banner(&cleaned, profile);
     let trimmed = stripped.trim();
     if !context_looks_usable(trimmed) {
         return None;
@@ -1005,42 +1004,20 @@ fn capture_terminal_context(tmux: &crate::tmux::Session, tool: &str) -> Option<S
     Some(head_tail(trimmed, CONTEXT_HEAD_BYTES, CONTEXT_TAIL_BYTES))
 }
 
-/// The compiled one-shot banner patterns of one profile.
-struct BannerMatcher {
-    gate: Option<regex::Regex>,
-    lines: regex::RegexSet,
-}
-
-/// Compiled once per distinct pattern set, so profiles sharing a key never share a matcher.
-fn banner_matcher(profile: &AgentProfile) -> &'static BannerMatcher {
-    type Patterns = (Option<&'static str>, &'static [&'static str]);
-    static CACHE: LazyLock<Mutex<HashMap<Patterns, &'static BannerMatcher>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let patterns = (profile.oneshot_gate, profile.oneshot_strip_patterns);
-    cache.entry(patterns).or_insert_with(|| {
-        let ci = |pattern: &str| format!("(?i){pattern}");
-        Box::leak(Box::new(BannerMatcher {
-            gate: profile
-                .oneshot_gate
-                .map(|g| regex::Regex::new(&ci(g)).expect("valid oneshot_gate")),
-            lines: regex::RegexSet::new(profile.oneshot_strip_patterns.iter().map(|p| ci(p)))
-                .expect("valid oneshot_strip_patterns"),
-        }))
-    })
-}
-
 /// CLI agents print a startup banner (a welcome box plus "getting started"
 /// tips) on launch. It dominates the pane head, so a first-turn capture ends up
 /// summarizing the banner instead of the task (Claude Code -> "claude code
 /// getting started"). Best-effort: for a profile that declares banner patterns,
-/// drop the leading run of banner lines. It only acts when the profile's gate
-/// matches, and falls back to the original text if stripping would leave nothing
-/// substantive, so it can never make the capture worse. The `INSTRUCTION` prose
-/// is the backstop for banners this misses or for other agents.
+/// drop the leading run of banner lines. It only acts when the profile's gate,
+/// if any, matches, and falls back to the original text if stripping would leave
+/// nothing substantive, so it can never make the capture worse. The `INSTRUCTION`
+/// prose is the backstop for banners this misses or for other agents.
 fn strip_agent_banner(text: &str, profile: &AgentProfile) -> String {
-    let matcher = banner_matcher(profile);
-    if matcher.lines.is_empty() || matcher.gate.as_ref().is_some_and(|g| !g.is_match(text)) {
+    let banner = profile.startup_banner.as_ref();
+    let Some(matcher) = banner.and_then(|banner| banner.matcher().ok()) else {
+        return text.to_string();
+    };
+    if matcher.gate.as_ref().is_some_and(|g| !g.is_match(text)) {
         return text.to_string();
     }
     let mut in_banner = true;
@@ -1276,7 +1253,15 @@ fn prepare_terminal_rename(
     if running {
         return Ok(None);
     }
-    let Some(context) = capture_terminal_context(&tmux, &detect_tool) else {
+    let agent_profile = |key: &str| {
+        let custom = custom_agent_names(&resolved.session);
+        resolve_for(crate::plugin::registry(), key, custom).profile
+    };
+    let mut banner_profile = agent_profile(&instance.tool);
+    if banner_profile.startup_banner.is_none() {
+        banner_profile = agent_profile(&detect_tool);
+    }
+    let Some(context) = capture_terminal_context(&tmux, &banner_profile) else {
         tracing::debug!(target: "smart_rename", session = %session_id, "terminal skip: unusable pane capture");
         return Ok(None);
     };
@@ -1364,6 +1349,7 @@ pub async fn run_terminal_rename(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::agent_profiles::resolve;
     use std::time::Duration;
 
     fn claude() -> &'static agents::AgentDef<'static> {

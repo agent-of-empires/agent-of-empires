@@ -2025,6 +2025,22 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
             if wording { "on" } else { "off" }
         ));
     }
+    if let Some(banner) = &profile.startup_banner {
+        let when = banner
+            .gate
+            .as_deref()
+            .map(|gate| format!(" (when the text matches {})", quoted(gate)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "    startup banner lines dropped before auto-naming{when}: {}",
+            banner
+                .lines
+                .iter()
+                .map(|line| quoted(line))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     if profile.declares_execution() {
         lines.extend(execution_consent_lines(profile));
     }
