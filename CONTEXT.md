@@ -284,7 +284,7 @@ A Daemon on another machine that a Client reaches over the network. Plain Daemon
 _Avoid_: remote server, host
 
 **Web serving**:
-Target (#2734): a Daemon toggle for hosting the Web dashboard, not a separate process. Today the Daemon can run without Web serving; an explicit `aoe serve` request enables it.
+Hosting the Web dashboard's files. Today the Daemon can do this as an opt-in. The [proposed target](docs/adr/0011-separate-dashboard-hosting-from-the-daemon.md) is a separate host; the Daemon still serves the API.
 _Avoid_: web server
 
 **Supervisor**:
