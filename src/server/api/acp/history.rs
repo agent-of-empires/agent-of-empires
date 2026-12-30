@@ -50,6 +50,8 @@ pub async fn acp_files(
 struct GitIgnore {
     repo: git2::Repository,
     root_prefix: PathBuf,
+    tracked_files: std::collections::HashSet<PathBuf>,
+    tracked_dirs: std::collections::HashSet<PathBuf>,
 }
 
 impl GitIgnore {
@@ -59,17 +61,56 @@ impl GitIgnore {
         let canon_workdir = std::fs::canonicalize(workdir).ok()?;
         let canon_root = std::fs::canonicalize(root).ok()?;
         let root_prefix = canon_root.strip_prefix(&canon_workdir).ok()?.to_path_buf();
-        Some(Self { repo, root_prefix })
+        if !root_prefix.as_os_str().is_empty()
+            && repo.is_path_ignored(&root_prefix).unwrap_or(false)
+        {
+            return None;
+        }
+        let mut tracked_files = std::collections::HashSet::new();
+        let mut tracked_dirs = std::collections::HashSet::new();
+        if let Ok(index) = repo.index() {
+            for entry in index.iter() {
+                if let Ok(path_str) = std::str::from_utf8(&entry.path) {
+                    let path = PathBuf::from(path_str);
+                    let mut parent = path.parent();
+                    while let Some(dir) = parent {
+                        if dir.as_os_str().is_empty() {
+                            break;
+                        }
+                        if !tracked_dirs.insert(dir.to_path_buf()) {
+                            break;
+                        }
+                        parent = dir.parent();
+                    }
+                    tracked_files.insert(path);
+                }
+            }
+        }
+        Some(Self {
+            repo,
+            root_prefix,
+            tracked_files,
+            tracked_dirs,
+        })
     }
 
-    fn is_ignored(&self, rel: &std::path::Path) -> bool {
-        if self.root_prefix.as_os_str().is_empty() {
-            self.repo.is_path_ignored(rel).unwrap_or(false)
-        } else {
-            self.repo
-                .is_path_ignored(self.root_prefix.join(rel))
-                .unwrap_or(false)
+    fn is_ignored(&self, rel: &std::path::Path, is_dir: bool) -> bool {
+        let repo_rel: std::borrow::Cow<'_, std::path::Path> =
+            if self.root_prefix.as_os_str().is_empty() {
+                std::borrow::Cow::Borrowed(rel)
+            } else {
+                std::borrow::Cow::Owned(self.root_prefix.join(rel))
+            };
+        if is_dir {
+            if self.tracked_dirs.contains(repo_rel.as_ref()) {
+                return false;
+            }
+        } else if self.tracked_files.contains(repo_rel.as_ref()) {
+            return false;
         }
+        self.repo
+            .is_path_ignored(repo_rel.as_ref())
+            .unwrap_or(false)
     }
 }
 
@@ -117,7 +158,10 @@ fn list_files(root: &std::path::Path, cap: usize) -> std::io::Result<(Vec<String
             let Ok(rel) = path.strip_prefix(root) else {
                 continue;
             };
-            if git_ignore.as_ref().is_some_and(|gi| gi.is_ignored(rel)) {
+            if git_ignore
+                .as_ref()
+                .is_some_and(|gi| gi.is_ignored(rel, ft.is_dir()))
+            {
                 continue;
             }
             if ft.is_dir() {
@@ -878,12 +922,30 @@ mod tests {
 
         let repo_dir = tempfile::tempdir().unwrap();
         let repo_root = repo_dir.path();
-        git2::Repository::init(repo_root).unwrap();
-        std::fs::write(repo_root.join(".gitignore"), "*.log\ngenerated/\n").unwrap();
+        let repo = git2::Repository::init(repo_root).unwrap();
+        let empty_excludes = repo_dir.path().join(".empty-excludes");
+        std::fs::write(&empty_excludes, "").unwrap();
+        repo.config()
+            .unwrap()
+            .set_str("core.excludesFile", empty_excludes.to_str().unwrap())
+            .unwrap();
+        std::fs::write(
+            repo_root.join(".gitignore"),
+            "*.log\ngenerated/\nignored_proj/\n",
+        )
+        .unwrap();
         std::fs::write(repo_root.join("a.log"), "").unwrap();
         std::fs::write(repo_root.join("b.log"), "").unwrap();
         std::fs::create_dir(repo_root.join("generated")).unwrap();
         std::fs::write(repo_root.join("generated").join("blob.rs"), "").unwrap();
+        std::fs::write(repo_root.join("generated").join("schema.rs"), "").unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_path(std::path::Path::new("generated/schema.rs"))
+            .unwrap();
+        index.write().unwrap();
+        std::fs::create_dir(repo_root.join("ignored_proj")).unwrap();
+        std::fs::write(repo_root.join("ignored_proj").join("app.rs"), "").unwrap();
         std::fs::create_dir(repo_root.join("sub")).unwrap();
         std::fs::write(repo_root.join("sub").join(".gitignore"), "local.tmp\n").unwrap();
         std::fs::write(repo_root.join("sub").join("local.tmp"), "").unwrap();
@@ -892,12 +954,23 @@ mod tests {
         std::fs::write(repo_root.join("src.rs"), "").unwrap();
 
         assert_eq!(
-            list_files(repo_root, 3).unwrap(),
-            (vec!["src.rs".into(), "sub/keep.rs".into()], false)
+            list_files(repo_root, 5).unwrap(),
+            (
+                vec![
+                    "generated/schema.rs".into(),
+                    "src.rs".into(),
+                    "sub/keep.rs".into(),
+                ],
+                false
+            )
         );
         assert_eq!(
             list_files(&repo_root.join("sub"), 3).unwrap(),
             (vec!["keep.rs".into()], false)
+        );
+        assert_eq!(
+            list_files(&repo_root.join("ignored_proj"), 3).unwrap(),
+            (vec!["app.rs".into()], false)
         );
     }
 
