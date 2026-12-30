@@ -41,8 +41,8 @@ pub(crate) fn open_regular_for_write(path: &Path) -> Result<Option<std::fs::File
 /// already mount by inode. Anything but a lone regular file (a link, a FIFO, a
 /// hardlink to another file) is refused, never replaced or written through.
 ///
-/// The payload is one `write_all` after `set_len(0)`; a crash between the two leaves
-/// an empty file, which the declared-trust reader treats as absent.
+/// The payload is one `write_all` after `set_len(0)`; an interrupted write can leave
+/// empty or partial JSON, which the staged declared-trust reader treats as absent.
 fn write_in_place(path: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut file = open_regular_for_write(path)?.ok_or_else(|| {
@@ -328,7 +328,8 @@ pub fn write_declared_trust(
 }
 
 /// [`write_declared_trust`] for the staged sandbox file: never follows a link, and
-/// keeps the file's inode, which a reused container may still mount.
+/// keeps the file's inode, which a reused container may still mount. Recovers malformed
+/// JSON left by an interrupted in-place write; valid JSON is always merge-edited.
 pub fn write_declared_trust_in_place(
     path: &Path,
     trust: &AgentTrustDeclaration,
@@ -362,14 +363,15 @@ fn write_declared_trust_with(
         policy,
         in_place,
         &policy.lock_path(path)?,
-        |content| match content {
-            None => Ok(Value::Object(Default::default())),
-            // An empty staged file is what an interrupted in-place write leaves.
-            Some(content) if in_place && content.trim().is_empty() => {
-                Ok(Value::Object(Default::default()))
+        |content| {
+            if in_place {
+                return Ok(parse_json_or_empty(content, path));
             }
-            Some(content) => serde_json::from_str(&content)
-                .with_context(|| format!("{} is not valid JSON", path.display())),
+            match content {
+                None => Ok(Value::Object(Default::default())),
+                Some(content) => serde_json::from_str(&content)
+                    .with_context(|| format!("{} is not valid JSON", path.display())),
+            }
         },
         |root| {
             let key_for = |segment: &str| {
@@ -682,7 +684,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let trust = declared_trust("/projects/{path}/trusted", AgentTrustValue::Bool(true));
         for (content, label) in [
+            ("", "empty"),
+            ("  ", "whitespace"),
             ("{not json", "malformed"),
+            (r#"{"projects":{"/repo":{"trusted":"#, "interrupted"),
             ("[]", "array root"),
             (r#"{"projects":[]}"#, "array intermediate"),
             (r#"{"projects":{"/repo":"yes"}}"#, "string intermediate"),
@@ -777,6 +782,72 @@ mod tests {
 
     fn staged_trust() -> AgentTrustDeclaration {
         declared_trust("/projects/{path}/trusted", AgentTrustValue::Bool(true))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_write_recovers_interrupted_json_without_replacing_inode() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".example.json");
+        for content in ["", "  ", "{not json", r#"{"projects":{"/repo":{"trusted":"#] {
+            std::fs::write(&path, content).unwrap();
+            let inode = std::fs::metadata(&path).unwrap().ino();
+
+            write_declared_trust_in_place(&path, &staged_trust(), "/repo").unwrap();
+
+            assert_eq!(
+                read_json(&path),
+                serde_json::json!({"projects": {"/repo": {"trusted": true}}})
+            );
+            assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        }
+    }
+
+    #[test]
+    fn in_place_write_rejects_valid_json_with_incompatible_structure() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".example.json");
+        for content in [
+            "[]",
+            r#"{"projects":[]}"#,
+            r#"{"projects":{"/repo":"yes"}}"#,
+            r#"{"projects":null}"#,
+        ] {
+            std::fs::write(&path, content).unwrap();
+
+            assert!(write_declared_trust_in_place(&path, &staged_trust(), "/repo").is_err());
+
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_write_merges_valid_json_without_losing_data() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".example.json");
+        std::fs::write(
+            &path,
+            r#"{"projects":{"/other":{"trusted":true},"/repo":{"keep":2}},"keep":1}"#,
+        )
+        .unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
+
+        write_declared_trust_in_place(&path, &staged_trust(), "/repo").unwrap();
+
+        assert_eq!(
+            read_json(&path),
+            serde_json::json!({
+                "projects": {"/other": {"trusted": true}, "/repo": {"keep": 2, "trusted": true}},
+                "keep": 1
+            })
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        assert_not_rewritten(&path, || {
+            write_declared_trust_in_place(&path, &staged_trust(), "/repo").unwrap()
+        });
     }
 
     #[cfg(unix)]

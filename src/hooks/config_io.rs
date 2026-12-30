@@ -89,7 +89,15 @@ pub(super) fn write_json(path: &Path, value: &Value) -> Result<()> {
 /// then the nearest existing ancestor is resolved, so an alias of a directory or of
 /// a file not created yet is seen before the installer creates it.
 pub(super) fn resolved(path: &Path) -> PathBuf {
-    let mut current = path.to_path_buf();
+    // Anchor before walking: a leading `..` must leave the working directory,
+    // not cancel an empty path. Do not normalize before resolving symlinks.
+    let mut current = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
     for _ in 0..crate::session::MAX_SYMLINK_HOPS {
         let is_link = std::fs::symlink_metadata(&current)
             .is_ok_and(|metadata| metadata.file_type().is_symlink());
@@ -227,6 +235,51 @@ pub(crate) fn with_config_lock_policy<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_leading_parent_destinations_follow_aliases_before_cancelling_parents() {
+        let cwd = std::env::current_dir().unwrap();
+        let tmp = tempfile::tempdir_in(&cwd).unwrap();
+        let relative =
+            Path::new("..").join(tmp.path().strip_prefix(cwd.parent().unwrap()).unwrap());
+        let nested = tmp.path().join("real/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::os::unix::fs::symlink("real/nested", tmp.path().join("alias")).unwrap();
+        std::os::unix::fs::symlink("alias/settings.json", tmp.path().join("file-alias.json"))
+            .unwrap();
+        let cases = [
+            (
+                relative.join("real/nested/settings.json"),
+                nested.join("settings.json"),
+            ),
+            (
+                relative.join("alias/settings.json"),
+                nested.join("settings.json"),
+            ),
+            (
+                relative.join("alias/../settings.json"),
+                tmp.path().join("real/settings.json"),
+            ),
+            (
+                relative.join("alias/missing/../settings.json"),
+                nested.join("settings.json"),
+            ),
+            (
+                relative.join("file-alias.json"),
+                nested.join("settings.json"),
+            ),
+        ];
+        for (alias, destination) in &cases {
+            assert!(same_destination(alias, destination), "{}", alias.display());
+            assert!(!same_destination(alias, &tmp.path().join("other.json")));
+        }
+        std::fs::write(nested.join("settings.json"), "{}").unwrap();
+        std::fs::write(tmp.path().join("real/settings.json"), "{}").unwrap();
+        for (alias, destination) in &cases {
+            assert!(same_destination(alias, destination), "{}", alias.display());
+        }
+    }
 
     #[test]
     fn sandbox_installers_do_not_write_through_a_planted_link() {
