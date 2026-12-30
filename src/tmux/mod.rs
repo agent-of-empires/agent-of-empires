@@ -6728,8 +6728,6 @@ exit 1
             .expect("tmux new-session");
         assert!(created.status.success());
 
-        // No fork between forcing the snapshot and reading it, so the TTL
-        // cannot expire out from under the assertions.
         guard.force_present(&[]);
         assert!(
             !session_exists_for_display(session.name()),
