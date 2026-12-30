@@ -673,6 +673,12 @@ pub use platform::{unix_peer_pid, unix_peer_uid};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use unix::detach_daemon_stdin;
 
+/// Call first in `main`, before any thread starts.
+pub fn prepare_to_fork() {
+    #[cfg(target_os = "macos")]
+    macos::prepare_to_fork();
+}
+
 /// Lower the child's scheduling and I/O priority where the OS supports it.
 pub(crate) fn throttle_child(cmd: &mut std::process::Command) {
     #[cfg(target_os = "macos")]

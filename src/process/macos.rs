@@ -11,6 +11,16 @@ pub(super) use super::unix::{
 
 use super::unix::mark_close_on_exec;
 
+/// Has libnotify set itself up. Every forked child waits for that, and macOS kills the child if
+/// another thread was in the middle of it at the fork (#8566).
+pub(super) fn prepare_to_fork() {
+    unsafe extern "C" {
+        safe fn notify_is_valid_token(token: libc::c_int) -> bool;
+    }
+    // Sets up first and only then looks at the token: seen on macOS 27 and in Libnotify-348.100.7.
+    notify_is_valid_token(-1);
+}
+
 pub(super) fn supervisor_signals() -> super::SupervisorSignals {
     super::SupervisorSignals {
         xpc_service_name: std::env::var_os("XPC_SERVICE_NAME"),
