@@ -2,7 +2,7 @@
 id = "aoe.opencode-fallback"
 name = "OpenCode offline fallback"
 version = "1.0.0"
-api_version = 75
+api_version = 76
 
 [[agent_integrations]]
 tool = "opencode"

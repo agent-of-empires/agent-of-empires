@@ -972,7 +972,7 @@ pub enum AgentYoloDeclaration {
         key: String,
         value: String,
     },
-    /// Requires API 75: two generations of the agent's launch interface, picked
+    /// Requires API 76: two generations of the agent's launch interface, picked
     /// against the installed binary's `--help` (`legacy` when help lists
     /// `legacy_help_flag`, `--fork` by default, and `current` for any other
     /// nonempty answer). The arms must not nest.

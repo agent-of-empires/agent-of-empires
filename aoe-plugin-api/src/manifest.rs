@@ -2381,9 +2381,9 @@ fn validate_agent_declaration(
             let bare_subcommand = declaration_word_ok(flag) && !ends_with_dash;
             check(
                 declaration_flag_ok(flag)
-                    || (bare_subcommand && api_version >= 75),
+                    || (bare_subcommand && api_version >= 76),
                 format!(
-                    "agent_integrations[{i}].launch.oneshot_flag must be one shell-safe flag, or from api_version 75 a bare subcommand"
+                    "agent_integrations[{i}].launch.oneshot_flag must be one shell-safe flag, or from api_version 76 a bare subcommand"
                 ),
             );
         }
@@ -2439,10 +2439,10 @@ fn validate_agent_declaration(
                 format!("agent_integrations[{i}].launch.yolo is invalid"),
             );
             check(
-                api_version >= 75
+                api_version >= 76
                     || !matches!(yolo, AgentYoloDeclaration::EitherGeneration { .. }),
                 format!(
-                    "agent_integrations[{i}].launch.yolo either_generation requires api_version >= 75"
+                    "agent_integrations[{i}].launch.yolo either_generation requires api_version >= 76"
                 ),
             );
         }
