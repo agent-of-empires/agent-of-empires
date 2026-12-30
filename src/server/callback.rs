@@ -420,6 +420,7 @@ mod tests {
             old,
             new,
             at: crate::time::Timestamp::now(),
+            committed_at: std::time::Instant::now(),
             restores_prior: false,
             boot_seed,
         };

@@ -1706,6 +1706,7 @@ pub(super) fn merge_loaded_rows(
                     old: prior.status,
                     new: row.status,
                     at: now,
+                    committed_at: std::time::Instant::now(),
                     restores_prior: false,
                     boot_seed: false,
                 });

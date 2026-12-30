@@ -685,8 +685,8 @@ pub(super) async fn status_poll_loop_observed(
             drop(namespace);
             // A status move must be published before the next tick so status hooks see every
             // transition; idle ticks only request a publish.
-            if !changes.is_empty() {
-                if let Err(error) = state.runtime.publish(&state).await {
+            if let Some(since) = changes.iter().map(|change| change.committed_at).max() {
+                if let Err(error) = state.runtime.publish_after(&state, since).await {
                     tracing::error!(target: "server.status", %error, "terminal snapshot publication failed");
                 }
             }

@@ -191,6 +191,7 @@ mod tests {
             old: Status::Running,
             new,
             at: Timestamp::now(),
+            committed_at: std::time::Instant::now(),
             restores_prior: false,
             boot_seed: false,
         }

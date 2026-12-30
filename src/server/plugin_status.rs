@@ -82,6 +82,7 @@ mod tests {
             old: Status::Running,
             new: Status::Idle,
             at: crate::time::Timestamp::now(),
+            committed_at: std::time::Instant::now(),
             restores_prior: false,
             boot_seed: false,
         }

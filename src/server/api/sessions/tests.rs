@@ -5762,6 +5762,7 @@ async fn wait_until_left_starting_resolves_on_broadcast() {
             old: Status::Starting,
             new: Status::Waiting,
             at: crate::time::Timestamp::now(),
+            committed_at: std::time::Instant::now(),
             restores_prior: false,
             boot_seed: false,
         })

@@ -1939,6 +1939,7 @@ mod tests {
             old,
             new,
             at: crate::time::Timestamp::parse_rfc3339("2026-10-03T12:00:00Z").unwrap(),
+            committed_at: std::time::Instant::now(),
             restores_prior: false,
             boot_seed: false,
         }

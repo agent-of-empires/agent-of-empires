@@ -14,6 +14,8 @@ pub struct StatusChange {
     pub old: Status,
     pub new: Status,
     pub at: Timestamp,
+    /// Monotonic commit fence used to share publications across status consumers.
+    pub committed_at: std::time::Instant,
     /// Puts back the status a failed Retry's `Starting` replaced, rather than reporting a new one.
     pub restores_prior: bool,
     /// Corrects a status persisted before this daemon booted rather than reporting a live move,
