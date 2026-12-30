@@ -6723,6 +6723,20 @@
       "notes": "A tool result's image, audio, link and resource blocks reach the card through the thread's tool part, so they render under it."
     },
     {
+      "id": "acp.message-images",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/acp/ThreadMessages.test.tsx"],
+      "components": [
+        "web/src/components/acp/ThreadMessages.tsx",
+        "web/src/components/acp/ToolOutputMedia.tsx",
+        "web/src/components/acp/activityMessages.ts",
+        "web/src/components/acp/messageMarkdown.ts",
+        "web/src/components/acp/MessageCopyMenu.tsx"
+      ],
+      "notes": "An image in an agent message draws in place between the texts. Without its bytes it is a link, or a placeholder when the link is missing or unsafe."
+    },
+    {
       "id": "acp.story.edit-card-diff-scroll",
       "kind": "vitest",
       "risk": "medium",

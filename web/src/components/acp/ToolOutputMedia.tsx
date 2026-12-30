@@ -59,21 +59,21 @@ export function ToolOutputBlockView({ block }: { block: ToolOutputBlock }) {
     case "text":
       return <TextPre text={block.text} />;
     case "image": {
-      const src = block.data
-        ? dataUri(block.mime_type, block.data)
-        : block.uri
-          ? safeUri(block.uri, SAFE_MEDIA_SCHEMES)
-          : null;
-      if (!src) {
-        return <MediaPlaceholder icon={<ImageIcon className={ICON} />} label={`image (${block.mime_type})`} />;
+      const label = `image (${block.mime_type})`;
+      if (block.data) {
+        return (
+          <ExpandableImage
+            src={dataUri(block.mime_type, block.data)}
+            alt={label}
+            className="max-h-80 max-w-full rounded border border-surface-700 object-contain"
+          />
+        );
       }
-      return (
-        <ExpandableImage
-          src={src}
-          alt={`image (${block.mime_type})`}
-          className="max-h-80 max-w-full rounded border border-surface-700 object-contain"
-        />
-      );
+      const icon = <ImageIcon className={ICON} />;
+      // A link, since the dashboard's content policy blocks images from other hosts.
+      const href = block.uri ? safeUri(block.uri, SAFE_MEDIA_SCHEMES) : null;
+      if (!href) return <MediaPlaceholder icon={icon} label={label} />;
+      return <LinkRow href={href} target="_blank" rel="noreferrer" icon={icon} label={label} />;
     }
     case "audio":
       if (!block.data) {

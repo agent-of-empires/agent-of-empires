@@ -1940,11 +1940,12 @@ mod tests {
             (MAX_INLINE_MEDIA_B64, true),
             (MAX_INLINE_MEDIA_B64 + 1, false),
         ] {
+            let sent = "A".repeat(len);
             let update = serde_json::from_value(json!({
                 "sessionUpdate": "agent_message_chunk",
                 "messageId": "m-1",
                 "content": {"type": "image", "mimeType": "image/png",
-                    "data": "A".repeat(len), "uri": "https://example.com/a.png"},
+                    "data": sent, "uri": "https://example.com/a.png"},
             }))
             .unwrap();
             let events = map_update_to_events(
@@ -1963,7 +1964,8 @@ mod tests {
                 panic!("expected one image, got {} events", events.len());
             };
             assert_eq!(mime_type, "image/png");
-            assert_eq!(data.is_some(), kept);
+            // Not `assert_eq!`, which would print megabytes.
+            assert!(*data == kept.then_some(sent), "{len} characters");
             assert_eq!(uri.as_deref(), Some("https://example.com/a.png"));
             assert_eq!(message_id.as_deref(), Some("m-1"));
         }

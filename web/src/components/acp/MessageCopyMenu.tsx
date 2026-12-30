@@ -5,6 +5,7 @@ import { useId, useRef, useState } from "react";
 import { DropdownMenu, MenuItem } from "../ContextMenu";
 import { moveMenuFocus } from "../menuFocus";
 import { useOutsideDismiss } from "../useOutsideDismiss";
+import { MESSAGE_MEDIA_NAME } from "./activityMessages";
 import { CopyIconState, CopyMarkdownButton } from "./CopyMarkdownButton";
 import { messageToMarkdown, type MessagePart } from "./messageMarkdown";
 import { COMPACT_COPY_BUTTON_CLASS, useCopy } from "./useCopy";
@@ -49,7 +50,10 @@ export function MessageCopyMenu() {
     }
   };
 
-  const hasText = parts.some((p) => p.type === "text" && p.text?.trim());
+  // Images copy as a link or placeholder.
+  const hasText = parts.some(
+    (p) => (p.type === "text" && p.text?.trim()) || (p.type === "data" && p.name === MESSAGE_MEDIA_NAME),
+  );
   const hasTools = parts.some((p) => p.type === "tool-call");
   if (!hasText && !hasTools) return null;
   // Serialized on click: group payloads need parsing, which a render should not pay for.

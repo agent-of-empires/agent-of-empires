@@ -60,15 +60,16 @@ afterEach(() => {
 });
 
 describe("AssistantMessage images", () => {
+  const at = "2026-10-06T00:00:00Z";
+  const image = (id: string, fields: { data?: string; uri?: string }): ActivityRow => ({
+    id,
+    kind: "message",
+    text: "",
+    at,
+    output: [{ kind: "image", mime_type: "image/png", ...fields }],
+  });
+
   it("draws an image between the texts around it, and a placeholder for one with no bytes or safe link", () => {
-    const at = "2026-10-06T00:00:00Z";
-    const image = (id: string, fields: { data?: string; uri?: string }): ActivityRow => ({
-      id,
-      kind: "message",
-      text: "",
-      at,
-      output: [{ kind: "image", mime_type: "image/png", ...fields }],
-    });
     const rows: ActivityRow[] = [
       { id: "m1", kind: "message", text: "Before", at },
       image("m2", { data: "aGk=" }),
@@ -80,8 +81,21 @@ describe("AssistantMessage images", () => {
     const images = container.querySelectorAll("img");
     expect(Array.from(images, (img) => img.getAttribute("src"))).toEqual(["data:image/png;base64,aGk="]);
     expect(container.textContent).toMatch(/Before.*After.*image \(image\/png\)/s);
-    const after = screen.getByText("After");
-    expect(images[0]!.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const before = images[0]!.compareDocumentPosition(screen.getByText("Before"));
+    const after = images[0]!.compareDocumentPosition(screen.getByText("After"));
+    expect(before & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(after & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("links an image that came without bytes, and copies a message that is only that image", () => {
+    const uri = "https://example.com/a.png";
+    const { container, getByRole } = render(
+      <Harness messages={activityToThreadMessages([image("m1", { uri })], false)} />,
+    );
+    expect(container.querySelector("img")).toBeNull();
+    expect(getByRole("link", { name: "image (image/png)" }).getAttribute("href")).toBe(uri);
+    fireEvent.click(getByRole("button", { name: "Copy message as markdown" }));
+    expect(writeClipboard).toHaveBeenLastCalledWith(`![](${uri})`);
   });
 });
 

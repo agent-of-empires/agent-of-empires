@@ -3015,6 +3015,15 @@ mod tests {
             let groups: HashSet<_> = messages.iter().map(|r| &r.group_id).collect();
             assert_eq!(groups.len() == 1, one_group, "{label}");
         }
+        let m = fold([crate::acp::state::test_support::image(a)]);
+        assert_eq!(
+            m.rows()[0].output,
+            [ToolOutputBlock::Image {
+                mime_type: "image/png".into(),
+                data: Some("aGk=".into()),
+                uri: None,
+            }]
+        );
     }
 
     #[test]
