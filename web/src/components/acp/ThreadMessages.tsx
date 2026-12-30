@@ -565,7 +565,7 @@ function AssistantText({ text }: { text: string }) {
 function AssistantReasoning({ text }: { text: string }) {
   if (!text.trim()) return null;
   return (
-    <details className="my-1 rounded border border-surface-800 bg-surface-900/40">
+    <details data-browser-menu className="my-1 rounded border border-surface-800 bg-surface-900/40">
       <summary className="cursor-pointer select-none px-3 py-1 text-text-secondary hover:text-text-primary">
         Thinking
       </summary>

@@ -2706,6 +2706,53 @@ describe("server queue", () => {
     }
   });
 
+  // A reload `shiftMs` after the steps, while a row is still held behind the first page's send.
+  async function reload(id: string, shiftMs: number) {
+    const now = Date.now.bind(Date);
+    const later = vi.spyOn(Date, "now").mockImplementation(() => now() + shiftMs);
+    onTestFinished(() => later.mockRestore());
+    vi.resetModules();
+    const page = await import("./useAcpSession");
+    const reloaded = renderHook(() => page.useAcpSession(id), { wrapper: profileWrapper });
+    onTestFinished(() => reloaded.unmount());
+    await flushAsync();
+    lastSocket().open();
+    await act(() => flushAsync());
+    return reloaded;
+  }
+
+  it("makes a send after a reload wait behind a row still held from before it", async () => {
+    serverBusy = true;
+    const id = "sess-reload-then-send";
+    const hook = await openSession(id);
+    const { finish } = await holdFirstWhileSecondWaits(hook);
+    onTestFinished(() => finish());
+    hook.unmount();
+    const reloaded = await reload(id, 0);
+    act(() => void reloaded.result.current.sendPrompt("third").catch(() => {}));
+    await act(() => flushAsync());
+    expect(waitingTexts(reloaded)).toEqual(["third"]);
+    expect([timesPosted("second"), timesPosted("third")]).toEqual([0, 0]);
+  });
+
+  it("keeps two rows behind Send again in order when a reload comes after the later one's own time", async () => {
+    const id = "sess-reload-two-behind";
+    const hook = await openSession(id);
+    const { place, send, settled } = await secondWaitsBehindPlace(hook, id);
+    onTestFinished(async () => {
+      place.release();
+      await settled();
+    });
+    send("third");
+    await act(() => flushAsync());
+    expect(waitingTexts(hook)).toEqual(["second", "third"]);
+    hook.unmount();
+    // Past the write deadline of "third" alone, but not the place ahead of "second".
+    const reloaded = await reload(id, WRITE_RECEIPT_DEADLINE_MS + 5000);
+    expect(reloaded.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["second", "third"]);
+    expect([timesPosted("second"), timesPosted("third")]).toEqual([0, 0]);
+  });
+
   it.each(["before", "after"])(
     "keeps a prompt sent %s a later Send again gives up waiting behind the earlier one",
     async (when) => {

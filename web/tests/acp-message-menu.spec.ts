@@ -186,9 +186,12 @@ test.describe("desktop", () => {
     await page.getByText("read", { exact: true }).hover();
     await body("Second part").hover();
     const [first, second] = [(await body("First part").boundingBox())!, (await body("Second part").boundingBox())!];
-    // A press low between the parts, nearer the second: one range over both would take the tool card in.
+    // A press in the gap under the tool card, which keeps the browser's own menu: one range over both parts would
+    // take the card in.
     expect(second.y - first.y - first.height).toBeGreaterThan(16);
-    await page.mouse.click(second.x + 20, second.y - 4, { button: "right" });
+    const card = (await page.locator("[data-tool-id]").boundingBox())!;
+    expect(second.y - card.y - card.height).toBeGreaterThanOrEqual(2);
+    await page.mouse.click(second.x + 20, (card.y + card.height + second.y) / 2, { button: "right" });
     await page.getByTestId("message-menu-select").click();
     const selected = await page.evaluate(() => window.getSelection()!.toString());
     expect(selected).toContain("Second part");

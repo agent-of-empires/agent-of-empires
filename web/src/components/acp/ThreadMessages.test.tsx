@@ -795,6 +795,22 @@ describe("AssistantMessage copy buttons", () => {
     expect(full).toContain('"path": "a.rs"');
     expect(full).toContain("fn a() {}");
   });
+
+  it.each<[string, () => HTMLElement]>([
+    ["a tool card", () => screen.getAllByText(/a\.rs/)[0]!],
+    ["a Thinking block", () => screen.getByText("Weighing PINEAPPLE-7")],
+  ])("leaves a right-click or long press on %s to the browser", async (_n, target) => {
+    const thought: ActivityRow = { id: "th1", kind: "thinking", text: "Weighing PINEAPPLE-7", at };
+    render(<Harness messages={thread([thought, reply("m1", "before"), ...read, reply("m2", "after")])} />);
+    // Not prevented, and no press held: the browser's own menu and selection stay.
+    expect(fireEvent.contextMenu(target())).toBe(true);
+    fireEvent.touchStart(target(), { touches: [{ clientX: 1, clientY: 1 }] });
+    expect(document.querySelector("[data-pressing]")).toBeNull();
+    fireEvent.touchEnd(target());
+    expect(screen.queryByTestId("message-menu-copy")).toBeNull();
+    fireEvent.contextMenu(screen.getByText("after"));
+    expect(await screen.findByTestId("message-menu-copy")).toBeTruthy();
+  });
 });
 
 describe("message times", () => {

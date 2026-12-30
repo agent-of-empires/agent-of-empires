@@ -92,14 +92,17 @@ export function useMessageMenu(
   });
   // The menu is a portal: its events reach the root through React, not through the page.
   const inMessage = (e: { target: EventTarget }) => !!rootRef.current?.contains(e.target as Node);
-  // A selection touching this message, wherever it started, a link, or a kept image keeps the browser's own menu.
+  // A selection touching this message, wherever it started, a link, a kept image, tool output or Thinking keeps the
+  // browser's own menu and selection.
   const browsers = (target: EventTarget) => {
     const selection = window.getSelection();
     const root = rootRef.current;
     if (root && selection && !selection.isCollapsed && selection.rangeCount > 0) {
       if (selection.getRangeAt(0).intersectsNode(root)) return true;
     }
-    return !!(target as Element).closest(keepImages ? "a[href], img" : "a[href]");
+    return !!(target as Element).closest(
+      keepImages ? "a[href], img, [data-browser-menu]" : "a[href], [data-browser-menu]",
+    );
   };
   const onContextMenu = (e: MouseEvent) => {
     if (!inMessage(e) || rows.length === 0 || browsers(e.target)) return;

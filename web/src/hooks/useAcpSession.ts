@@ -331,6 +331,7 @@ export interface SendPlace {
 const placesInOrder = new WeakMap<SendPlace, Promise<void> | undefined>();
 // When each send in an order runs out, so a waiting row can carry it to another page.
 const sendUntil = new WeakMap<Promise<void>, number>();
+const runsOut = (send: Promise<void> | undefined) => (send && sendUntil.get(send)) ?? 0;
 // Each Session's held places, by the id of the message each sends again; a new array on every change.
 const heldPlaces = new Map<string, readonly string[]>();
 const heldPlaceListeners = new Set<() => void>();
@@ -364,8 +365,8 @@ export function reserveSendPlace(
   let finish!: () => void;
   const mine = new Promise<void>((resolve) => (finish = resolve));
   order.lastSend = mine;
-  // Claimed, the place's send then has the write deadline.
-  sendUntil.set(mine, Date.now() + deadlineMs + WRITE_RECEIPT_DEADLINE_MS);
+  // Claimed by its deadline, the place's send waits for the one ahead, then has the write deadline.
+  sendUntil.set(mine, Math.max(Date.now() + deadlineMs, runsOut(ahead)) + WRITE_RECEIPT_DEADLINE_MS);
   // Keeps the order, and its last send, from being forgotten while the place is held.
   const key = newRandomId();
   order.pending.add(key);
@@ -441,7 +442,8 @@ function orderPromptSend(
     let finish!: () => void;
     const mine = new Promise<void>((resolve) => (finish = resolve));
     order.lastSend = mine;
-    sendUntil.set(mine, Date.now() + limitMs);
+    // It may wait behind the send ahead first, so its time starts when that one runs out.
+    sendUntil.set(mine, Math.max(Date.now(), runsOut(earlier)) + limitMs);
     done = () => {
       finish();
       if (order.lastSend === mine) order.lastSend = undefined;
@@ -497,8 +499,8 @@ function resumeDeferredPosts(
   deferred: ReadonlySet<string>,
   refresh: () => void,
   skipped?: Set<string>,
-): void {
-  if (!deferred.size) return;
+): Promise<unknown> {
+  if (!deferred.size) return Promise.resolve();
   const resumed = postQueuedInOrder(sessionId, async (entry) => {
     const rows = cacheGet(sessionId)?.queuedPrompts ?? [];
     for (const row of rows) {
@@ -512,6 +514,40 @@ function resumeDeferredPosts(
     }
   });
   trackQueueWrite(sessionId, waitForReplays(resumed, refresh));
+  return resumed;
+}
+
+/** Posts rows another page holds behind its own send, in their stored order, each once the one before it has gone and
+ *  its hold has run out; if that page sends one first, the Daemon replays its id. Until then they hold this Session's
+ *  next place, so a send from this page waits behind them. */
+function postHeldInOrder(
+  sessionId: string,
+  rows: QueuedPrompt[],
+  skipped: Set<string>,
+  refresh: () => void,
+  live: () => boolean,
+): void {
+  const order = admissionOrder(sessionId);
+  const ahead = order.lastSend;
+  let finish!: () => void;
+  const mine = new Promise<void>((resolve) => (finish = resolve));
+  order.lastSend = mine;
+  sendUntil.set(mine, Math.max(...rows.map((q) => q.holdUntil ?? 0)) + WRITE_RECEIPT_DEADLINE_MS);
+  const key = newRandomId();
+  order.pending.add(key);
+  void (async () => {
+    await ahead;
+    for (const q of rows) {
+      const wait = (q.holdUntil ?? 0) - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      if (!live()) return;
+      await resumeDeferredPosts(sessionId, new Set([q.id]), refresh, skipped).catch(() => undefined);
+    }
+  })().finally(() => {
+    finish();
+    if (order.lastSend === mine) order.lastSend = undefined;
+    if (order.pending.delete(key)) forgetSettledOrder(sessionId, order);
+  });
 }
 
 function startQueueClear(sessionId: string, visibleIds: readonly string[], refresh: () => void): void {
@@ -808,15 +844,12 @@ function migrateQueue(
   for (const { id } of pending) {
     if (heldBackIds.has(id) && !waiting?.has(id)) dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
   }
-  // A row another page holds behind its own send waits until that send runs out; if that page sends it first, the
-  // Daemon replays its id.
   const now = Date.now();
-  const held = (q: QueuedPrompt) => (q.holdUntil ?? 0) > now;
-  for (const q of pending.filter((p) => !heldBackIds.has(p.id) && held(p))) {
-    const post = () => live() && resumeDeferredPosts(sessionId, new Set([q.id]), refresh, skipped);
-    setTimeout(post, q.holdUntil! - now);
-  }
-  const rows = pending.filter((q) => !heldBackIds.has(q.id) && !held(q));
+  const restored = pending.filter((q) => !heldBackIds.has(q.id));
+  // From the first row another page still holds behind its own send, every row waits its turn.
+  const first = restored.findIndex((q) => (q.holdUntil ?? 0) > now);
+  if (first >= 0) postHeldInOrder(sessionId, restored.slice(first), skipped, refresh, live);
+  const rows = first >= 0 ? restored.slice(0, first) : restored;
   if (rows.length === 0) return Promise.resolve();
   return postQueuedInOrder(sessionId, async (entry) => {
     for (const q of rows) {
