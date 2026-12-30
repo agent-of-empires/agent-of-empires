@@ -719,6 +719,20 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_or_deleted_session_is_not_shown_as_dormant() {
+        let mut i = inst();
+        i.mark_idle_dormant();
+        for (status, is_shown) in [
+            (Status::Idle, true),
+            (Status::Stopped, false),
+            (Status::Deleting, false),
+        ] {
+            i.status = status;
+            assert_eq!(i.is_shown_dormant(), is_shown, "{status:?}");
+        }
+    }
+
+    #[test]
     fn plugin_revival_pending_counts_unconditionally() {
         let mut i = inst();
         i.status = Status::Idle;

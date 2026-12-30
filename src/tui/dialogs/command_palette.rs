@@ -771,14 +771,21 @@ impl CommandPaletteDialog {
         let (title, right) = match &cmd.state {
             Some(state) => {
                 let name = cmd.title.strip_prefix(JUMP_TO_SESSION);
-                let name = name.filter(|_| width < NARROW_COLS).unwrap_or(&cmd.title);
+                let name = name.unwrap_or(&cmd.title);
+                let jump = if width < NARROW_COLS {
+                    ""
+                } else {
+                    JUMP_TO_SESSION
+                };
                 let mut text = self.with_age(Some(state.text), state.at);
                 // The mark before the title and the gap after it take two columns each.
-                if name.width() + text.width() + 4 > width {
+                if jump.width() + name.width() + text.width() + 4 > width {
                     text = state.text.into();
                 }
+                let mut title = vec![Span::styled(jump, style)];
+                title.extend(marked(name, self.query(), style));
                 (
-                    marked(name, self.query(), style),
+                    title,
                     Span::styled(text, Style::default().fg(state.color(theme))),
                 )
             }
@@ -861,19 +868,28 @@ fn spread(
     let left_width: usize = left.iter().map(Span::width).sum();
     right.content = truncate_with_ellipsis(&right.content, width / 2).into();
     let gap = if right.content.is_empty() { 0 } else { 2 };
-    let mut room = width.saturating_sub(left_width + right.width() + gap);
+    let room = width.saturating_sub(left_width + right.width() + gap);
+    let whole: String = text.iter().map(|span| &*span.content).collect();
+    let shown = truncate_with_ellipsis(&whole, room);
+    // The bytes of `whole` that stay; what follows in `shown` is the "…".
+    let mut kept = if shown == whole {
+        whole.len()
+    } else {
+        shown.rfind('…').unwrap_or(0)
+    };
+    let dots = shown[kept..].to_owned();
     let mut spans = left;
     for span in text {
-        let cut = truncate_with_ellipsis(&span.content, room);
-        let is_cut = *span.content != cut;
-        room = room.saturating_sub(cut.width());
-        spans.push(Span::styled(cut, span.style));
-        if is_cut {
-            room = 0;
+        let end = span.content.len().min(kept);
+        kept -= end;
+        spans.push(Span::styled(span.content[..end].to_owned(), span.style));
+        if end < span.content.len() {
+            spans.push(Span::styled(dots, span.style));
             break;
         }
     }
-    spans.push(Span::raw(" ".repeat(room + gap)));
+    let spare = room.saturating_sub(shown.width());
+    spans.push(Span::raw(" ".repeat(spare + gap)));
     spans.push(right);
     Line::from(spans)
 }
@@ -1116,6 +1132,20 @@ mod tests {
             let marked = marked(&format!("{cafe}, CACHE"), "cafe cache", Style::default());
             let marked: Vec<&str> = marked.iter().map(|span| &*span.content).collect();
             assert_eq!(marked, [cafe, ", ", "CACHE"]);
+        }
+    }
+
+    #[test]
+    fn a_cut_title_shows_it_and_keeps_what_follows_at_the_edge() {
+        // The cut falls between two spans, or into a wide character.
+        for (parts, row) in [
+            (["abcd", "ef"], "abc…  X"),
+            (["ab日", "本"], "ab…   X"),
+            (["ab", "cd"], "abcd  X"),
+        ] {
+            let text = parts.map(Span::raw).to_vec();
+            let line = spread(Vec::new(), text, Span::raw("X"), 7);
+            assert_eq!(line.to_string(), row);
         }
     }
 
