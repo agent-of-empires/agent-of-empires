@@ -1531,11 +1531,6 @@ async fn handle_live_ws_inner(
         // Pane 0 of the snapshot path, re-resolved after a failed capture.
         #[cfg(unix)]
         let mut pane0: Option<String> = None;
-        // Size of pane 0 at the last answered probe, to catch a resize that
-        // produces no pane output.
-        #[cfg(unix)]
-        let mut pane_size: Option<(u16, u16)> = None;
-        let mut pane_history: Option<u32> = None;
         #[cfg(unix)]
         let mut panes = PaneProbeState::default();
         #[cfg(unix)]
@@ -1749,15 +1744,10 @@ async fn handle_live_ws_inner(
                         close_changed_pane().await;
                         break;
                     }
-                    dirty |= panes.record(&lookup);
+                    dirty |= panes.record(&lookup, &mut capture_not_before);
                     last_pane_probe = Instant::now();
                     // A moved pane stays capturable, so rebind when pane 0 changes.
                     if let PaneLookup::Found(probe) = lookup {
-                        if changed(pane_size, probe.size) || changed(pane_history, probe.history) {
-                            dirty = true;
-                        }
-                        pane_size = Some(probe.size);
-                        pane_history = Some(probe.history);
                         if pane0.as_deref().is_some_and(|p| p != probe.pane0) {
                             pane0 = None;
                             dirty = true;
@@ -2793,13 +2783,17 @@ enum PaneLookup {
 struct PaneProbeState {
     last_answered_count: Option<u16>,
     current_count: Option<u16>,
+    // Last answered, to catch a resize or history clear that writes no output.
+    size: Option<(u16, u16)>,
+    history: Option<u32>,
     consecutive_gone: u32,
 }
 
 #[cfg(unix)]
 impl PaneProbeState {
-    /// Record the latest lookup and return whether it requires a fresh sample.
-    fn record(&mut self, lookup: &PaneLookup) -> bool {
+    /// Record the latest lookup and return whether it requires a fresh sample. If
+    /// so, `not_before` bars joining a capture admitted before this probe.
+    fn record(&mut self, lookup: &PaneLookup, not_before: &mut Option<Instant>) -> bool {
         self.consecutive_gone = if matches!(lookup, PaneLookup::Gone) {
             self.consecutive_gone + 1
         } else {
@@ -2809,7 +2803,15 @@ impl PaneProbeState {
             PaneLookup::Found(probe) => Some(probe.count),
             PaneLookup::Gone | PaneLookup::Unanswered => None,
         };
-        let refresh = count.is_none() || self.current_count != count;
+        let mut refresh = count.is_none() || self.current_count != count;
+        if let PaneLookup::Found(probe) = lookup {
+            refresh |= changed(self.size, probe.size) || changed(self.history, probe.history);
+            self.size = Some(probe.size);
+            self.history = Some(probe.history);
+        }
+        if refresh {
+            *not_before = Some(Instant::now());
+        }
         self.current_count = count;
         // Missing replies invalidate coverage without demoting an established grid.
         self.last_answered_count = count.or(self.last_answered_count);
@@ -3119,7 +3121,8 @@ mod tests {
     fn transient_pane_probe_misses_keep_grid_and_require_refresh() {
         let single = PaneLookup::Found(parse_pane_probe("0 %1 80 24 0").unwrap());
         let mut panes = PaneProbeState::default();
-        assert!(panes.record(&single));
+        let mut not_before = None;
+        assert!(panes.record(&single, &mut not_before));
         assert!(panes.grid_eligible(50));
         assert!(!capture_due(panes.observed(true), false, Wake::Timeout));
 
@@ -3129,18 +3132,18 @@ mod tests {
             PaneLookup::Unanswered,
             PaneLookup::Gone,
         ] {
-            assert!(panes.record(&lookup));
+            assert!(panes.record(&lookup, &mut not_before));
             assert!(!panes.is_gone());
             assert!(panes.grid_eligible(50));
             // Even after the forced refresh, unknown coverage cannot skip the next one.
             assert!(capture_due(panes.observed(true), false, Wake::Timeout));
             assert!(!panes.snapshot_share_eligible(true));
         }
-        assert!(panes.record(&single));
+        assert!(panes.record(&single, &mut not_before));
         assert!(!capture_due(panes.observed(true), false, Wake::Timeout));
 
         for closes in [false, false, true] {
-            panes.record(&PaneLookup::Gone);
+            panes.record(&PaneLookup::Gone, &mut not_before);
             assert_eq!(panes.is_gone(), closes);
         }
     }

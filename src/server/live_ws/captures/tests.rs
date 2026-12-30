@@ -211,6 +211,48 @@ async fn snapshot_sharing_uses_complete_observation_not_just_a_stream_handle() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_probed_window_change_bars_captures_admitted_before_it() {
+    use super::super::{parse_pane_probe, PaneLookup, PaneProbeState};
+
+    let probe = |text| PaneLookup::Found(parse_pane_probe(text).unwrap());
+    for (next, joins) in [
+        ("0 %1 80 24 5", true),
+        ("0 %1 80 24 5\n1 %2 80 24 5", false),
+        ("0 %1 81 24 5", false),
+        ("0 %1 80 24 0", false),
+    ] {
+        let registry = Captures::default();
+        let mut panes = PaneProbeState::default();
+        let mut not_before = None;
+        panes.record(&probe("0 %1 80 24 5"), &mut not_before);
+        let (entry, release, work) = held(|| frame("before"));
+        let mut old = Box::pin(registry.run(None, Some(key()), work));
+        assert!(matches!(futures_util::poll!(&mut old), Poll::Pending));
+        bounded(entry).await.unwrap();
+
+        assert_eq!(panes.record(&probe(next), &mut not_before), !joins);
+        let mut viewer = Box::pin(registry.run(not_before, Some(key()), || frame("after")));
+        if joins {
+            assert!(matches!(futures_util::poll!(&mut viewer), Poll::Pending));
+            release.send(()).unwrap();
+            bounded(old).await.unwrap();
+            assert_eq!(
+                bounded(viewer).await.unwrap().result.unwrap().content,
+                "before"
+            );
+        } else {
+            assert_eq!(
+                bounded(viewer).await.unwrap().result.unwrap().content,
+                "after"
+            );
+            release.send(()).unwrap();
+            bounded(old).await.unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn viewer_completion_floor_skips_old_flights_and_finds_newer_equal_flights() {
     let registry = Captures::default();
