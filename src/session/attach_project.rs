@@ -1171,6 +1171,7 @@ thread_local! {
 thread_local! {
     static CHECKOUT_RENAME_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     static FAIL_PORTABLE_ATTACHMENT_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECOVERY_CAN_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 const STAGED_CHECKOUT: &str = "checkout";
@@ -1841,7 +1842,7 @@ pub struct AttachMoveFailed;
     "The sandbox container this session was using on {0} has been removed, with the files the \
      session wrote outside its mounted folders"
 )]
-pub struct PinnedContainerRemoved(String);
+pub struct PinnedContainerRemoved(&'static str);
 
 fn rollback_error(error: anyhow::Error, warnings: Vec<String>, confirm: bool) -> anyhow::Error {
     if !warnings.is_empty() {
@@ -2020,7 +2021,7 @@ pub fn attach_planned(
     let mut moved_to = prepared.outcome.moved_to.clone();
     let mut staged = false;
     #[cfg(any(test, debug_assertions))]
-    let _failed_write = FAIL_PORTABLE_ATTACHMENT_COMMIT
+    let failed_write = FAIL_PORTABLE_ATTACHMENT_COMMIT
         .replace(false)
         .then(|| storage.storage().fail_writes_for_test());
     let persisted = storage.commit_attachment(&mut |instances, _groups| {
@@ -2057,6 +2058,9 @@ pub fn attach_planned(
         staged = true;
         Ok(())
     });
+
+    #[cfg(any(test, debug_assertions))]
+    let _failed_write = failed_write.filter(|_| !RECOVERY_CAN_WRITE.replace(false));
 
     if let Err(e) = persisted {
         let e = if let Some((_, path, _, _)) = &prepared.undo.moved_primary {
@@ -2387,7 +2391,8 @@ fn set_aside_sandbox_container(
         )?;
         if route.release_stopped_slot(&container.name, &pin.container_id, true, remove)? {
             super::worktree_edit::forget_deleted_pin(storage, session_id, &pin.container_id);
-            removed_from = Some(route.place());
+            // Not `place()`: an endpoint can be a path on this host.
+            removed_from = Some(route.kind.binary());
         }
     }
     let set_aside = (|| -> Result<bool> {
@@ -2400,7 +2405,7 @@ fn set_aside_sandbox_container(
                 || super::worktree_edit::confirmed_gone(&container, &pin.container_id)
             {
                 super::worktree_edit::forget_deleted_pin(storage, session_id, &pin.container_id);
-                removed_from = Some(pin.runtime.place());
+                removed_from = Some(pin.runtime.kind.binary());
             }
         }
         let set_aside = set_aside?;
@@ -2478,6 +2483,13 @@ pub mod test_support {
     pub fn fail_next_portable_attachment_commit() {
         CHECKOUT_RENAME_ERROR.set(Some(libc::EINVAL));
         FAIL_PORTABLE_ATTACHMENT_COMMIT.set(true);
+    }
+
+    /// As [`fail_next_portable_attachment_commit`], but the recovery of the moved checkout is
+    /// stored.
+    pub fn fail_only_next_portable_attachment_commit() {
+        fail_next_portable_attachment_commit();
+        RECOVERY_CAN_WRITE.set(true);
     }
 
     /// A saved session whose pending attachment finds neither of its two paths as it left them.

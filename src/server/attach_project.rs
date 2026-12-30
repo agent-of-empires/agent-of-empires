@@ -64,6 +64,15 @@ impl std::fmt::Display for AttachError {
     }
 }
 
+/// An attach that failed after removing the session's container.
+#[derive(Debug, thiserror::Error)]
+#[error("{shown}")]
+pub(crate) struct ContainerLost {
+    shown: String,
+    /// The loss alone, with no path of this host, so any client may read it.
+    pub(crate) notice: String,
+}
+
 /// Attach `repo_path` to session `id`, stopping and starting it around the
 /// conversion when the conversion moves it. A session that has a sandbox container
 /// loses it then, which `remove_container` agrees to.
@@ -305,7 +314,10 @@ pub(crate) async fn attach_project(
                 } else {
                     format!("{error}. {lost}")
                 };
-                error = error.context(context);
+                error = error.context(ContainerLost {
+                    shown: context,
+                    notice: lost.clone(),
+                });
             }
             if error.is::<AttachMetadataUnconfirmed>() {
                 return Err(unconfirmed(id, &error, lost));

@@ -10300,7 +10300,37 @@ async fn an_unconfirmed_attach_keeps_the_confirmed_container_loss() -> anyhow::R
         (Some("default"), Principal::LocalPeer { uid: 1000 }),
         (None, Principal::TokenHolder),
     ] {
-        assert_attach_keeps_the_loss(expected_profile, principal, false).await?;
+        assert_attach_keeps_the_loss(expected_profile, principal, Checkout::Stays).await?;
+    }
+    Ok(())
+}
+
+/// What becomes of the session's own checkout when the attach fails.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq)]
+enum Checkout {
+    /// No checkout move: the configured removal is refused and the profile cannot be read.
+    Stays,
+    /// Moved, and neither the commit nor its recovery can be stored.
+    Stranded,
+    /// Moved, then put back after the commit failed.
+    Recovered,
+}
+
+/// The checkout move is recovered, so the attach keeps its refusal, and the loss with it.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_recovered_checkout_refusal_keeps_the_confirmed_container_loss() -> anyhow::Result<()> {
+    use crate::server::principal::Principal;
+    for principal in [Principal::LocalPeer { uid: 1000 }, Principal::TokenHolder] {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .on_thread_start(
+                crate::session::attach_project::test_support::fail_only_next_portable_attachment_commit,
+            )
+            .build()?
+            .block_on(assert_attach_keeps_the_loss(None, principal, Checkout::Recovered))?;
     }
     Ok(())
 }
@@ -10320,7 +10350,11 @@ fn an_unrecovered_checkout_keeps_the_confirmed_container_loss() -> anyhow::Resul
                 crate::session::attach_project::test_support::fail_next_portable_attachment_commit,
             )
             .build()?
-            .block_on(assert_attach_keeps_the_loss(None, principal, true))?;
+            .block_on(assert_attach_keeps_the_loss(
+                None,
+                principal,
+                Checkout::Stranded,
+            ))?;
     }
     Ok(())
 }
@@ -10329,7 +10363,7 @@ fn an_unrecovered_checkout_keeps_the_confirmed_container_loss() -> anyhow::Resul
 async fn assert_attach_keeps_the_loss(
     expected_profile: Option<&str>,
     principal: crate::server::principal::Principal,
-    move_checkout: bool,
+    outcome: Checkout,
 ) -> anyhow::Result<()> {
     use crate::session::test_support::{
         container_file_names, container_files_runtime, fake_sandbox_pin,
@@ -10341,15 +10375,15 @@ async fn assert_attach_keeps_the_loss(
     let storage = Storage::new_unwatched("default")?;
     let profile = storage.sessions_path().parent().unwrap();
     let saved_profile = profile.with_extension("saved");
-    let refusal = if move_checkout {
-        ":".to_owned()
-    } else {
+    let refusal = if outcome == Checkout::Stays {
         format!(
             "mv '{}' '{}'; : > '{}'; exit 1",
             profile.display(),
             saved_profile.display(),
             profile.display()
         )
+    } else {
+        ":".to_owned()
     };
     let (_, pinned) = container_files_runtime(&root.path().join("pinned"), ":");
     let (_path, configured) = container_files_runtime(root.path(), &refusal);
@@ -10366,8 +10400,8 @@ async fn assert_attach_keeps_the_loss(
     row.sandbox_pin = Some(pin);
     std::fs::write(pinned.join(&name), "false")?;
     std::fs::write(configured.join(&name), "false")?;
-    if move_checkout {
-        let checkout = root.path().join("checkout");
+    let checkout = root.path().join("checkout");
+    if outcome != Checkout::Stays {
         crate::git::GitWorktree::new(main.path().into())?
             .create_worktree("feature", &checkout, true, None)?;
         row.project_path = checkout.display().to_string();
@@ -10391,29 +10425,29 @@ async fn assert_attach_keeps_the_loss(
     )
     .await
     .into_response();
-    let response = assert_response_status(
-        response,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "partial removal and failed recovery",
-    )
-    .await;
-    assert_eq!(
-        response.headers()[crate::daemon::ERROR_CODE_HEADER],
-        "outcome_unconfirmed"
-    );
+    let (status, code) = match outcome {
+        Checkout::Recovered => (StatusCode::BAD_REQUEST, "attach_project_refused"),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "outcome_unconfirmed"),
+    };
+    let response = assert_response_status(response, status, "partial removal").await;
+    assert_eq!(response.headers()[crate::daemon::ERROR_CODE_HEADER], code);
     let body = start_response_json(response).await;
     let message = body["message"].as_str().unwrap();
+    // Host paths are for the local owner only.
+    assert!(
+        principal.is_local_peer() || !message.contains('/'),
+        "{body}"
+    );
     assert!(container_file_names(&pinned).is_empty());
-    if move_checkout {
+    if outcome != Checkout::Stays {
         assert!(message.contains("had already been removed"), "{body}");
-        // Host paths are for the local owner only.
-        assert_eq!(
-            message.contains("inspect the primary checkout"),
-            principal.is_local_peer(),
-            "{body}"
-        );
+        let (hint, pending) = match outcome {
+            Checkout::Stranded => ("inspect the primary checkout", true),
+            _ => ("original checkout is ready at", false),
+        };
+        assert_eq!(message.contains(hint), principal.is_local_peer(), "{body}");
         assert!(container_file_names(&configured).is_empty());
-        assert!(storage.load()?[0].pending_attach_move.is_some());
+        assert_eq!(storage.load()?[0].pending_attach_move.is_some(), pending);
         return Ok(());
     }
     assert!(
