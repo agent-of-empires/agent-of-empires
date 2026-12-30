@@ -137,7 +137,7 @@ pub enum ForkDenied {
     /// As `UnqualifiedParent` for an id that was not preallocated, but under a
     /// plugin launch that declares no `resume`: `set-session-id` refuses to
     /// qualify an id there, so no command can make this parent forkable.
-    UnqualifiedWithoutResume { recorded: String },
+    UnqualifiedWithoutResume,
     /// The parent is a fork whose launch has not happened, so it holds no
     /// conversation of its own: the first launch is the fork.
     UnlaunchedFork,
@@ -175,8 +175,8 @@ impl ForkDenied {
             Self::UnqualifiedParent { preallocated: true, .. } => format!(
                 "Nothing to fork: session '{title}' has no qualified conversation to fork from. Send it at least one message first."
             ),
-            Self::UnqualifiedWithoutResume { recorded } => format!(
-                "Nothing to fork: session '{title}' records conversation '{recorded}', which nothing qualifies, and the plugin that launches it doesn't support resuming, so it can't be forked under this plugin."
+            Self::UnqualifiedWithoutResume => format!(
+                "Nothing to fork: AoE can't tell which conversation session '{title}' holds, and the plugin that launches it doesn't support resuming, so it can't be forked. The session is unchanged; start a new session instead."
             ),
             Self::UnlaunchedFork => format!(
                 "Nothing to fork: session '{title}' is a fork that has not launched yet. Start it once, then fork from the child conversation."
@@ -631,19 +631,16 @@ pub fn terminal_fork_seed(
     // One refusal for every id nothing qualifies: only a binding can prove the
     // id was reserved and never published, and a row with no binding proves
     // nothing at all.
-    // A launch that declares no `resume` cannot qualify an id either, so its
-    // refusal names no `set-session-id` remedy.
     let unqualified = |binding: Option<&crate::session::ConversationBinding>, recorded: &str| {
         let preallocated = binding.is_some_and(|binding| {
             matches!(binding.provenance, ConversationProvenance::Preallocated)
         });
-        let recorded = recorded.to_string();
         if !preallocated && !source.declaration_resumes() {
-            return ForkDenied::UnqualifiedWithoutResume { recorded };
+            return ForkDenied::UnqualifiedWithoutResume;
         }
         ForkDenied::UnqualifiedParent {
             preallocated,
-            recorded,
+            recorded: recorded.to_string(),
         }
     };
     // A qualified binding is the whole gate, and so is a binding a migration
@@ -717,7 +714,7 @@ mod tests {
     /// Under a plugin launch that declares no `resume`, `set-session-id` refuses
     /// to qualify a recorded id, so the fork refusal must not offer it as the fix.
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     fn an_unqualified_parent_under_a_launch_without_resume_offers_no_qualify_command() {
         let tmp = tempfile::tempdir().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
