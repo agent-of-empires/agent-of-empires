@@ -58,19 +58,11 @@ export function ToolCard({ tool, result: sent, nested }: Props) {
   );
   // SubagentCard owns both running and completed media for delegated calls.
   const output = delegated ? undefined : toolOutput(tool, result);
-  // Completed Read media stays inside its card. Nonterminal output has no completion card.
-  const content =
-    output?.length && (!result || card.type !== ReadToolCard) ? (
-      <>
-        {card}
-        <ToolOutputMedia blocks={output} />
-      </>
-    ) : (
-      card
-    );
+  // Keep the card mounted when partial media disappears on completion.
   return (
     <ToolIdProvider id={tool.id}>
-      {content}
+      {card}
+      {output?.length && (!result || card.type !== ReadToolCard) ? <ToolOutputMedia blocks={output} /> : null}
       {withheld && !delegated && <WithheldReply result={sent} />}
     </ToolIdProvider>
   );
