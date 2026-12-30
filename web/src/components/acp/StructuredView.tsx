@@ -206,7 +206,6 @@ export function StructuredView(props: Props) {
                     subagents: ctx.state.subagents,
                     cancelSubagent: ctx.cancelSubagent,
                     workflowRuns: ctx.state.workflowRuns,
-                    backgroundTasks: ctx.state.backgroundTasks,
                     openPane: props.onOpenAgentsPane,
                     readOnly: !!props.serverReadOnly || !!props.trashedAt || !!props.archivedAt,
                   }}

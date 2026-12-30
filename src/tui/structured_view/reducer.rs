@@ -750,6 +750,7 @@ mod tests {
             },
             Event::WorkflowRunStarted {
                 run_id: "r".into(),
+                tool_call_id: None,
                 started_at: None,
             },
             Event::WorkflowRunProgress {

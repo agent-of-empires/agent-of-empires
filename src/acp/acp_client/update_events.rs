@@ -24,6 +24,7 @@ use super::raw_input::{
     background_task_started_from_value, background_task_stopped_from_value, monitor_event_from_raw,
     monitor_task_started_from_value, wakeup_event_from_raw,
 };
+use super::tool_context::cap_command;
 use super::tool_output::{
     extract_diffs_from_content, extract_memory_recall, extract_tool_content_text,
     extract_tool_output_blocks, full_prompt, preview_args, preview_optional_args, raw_event,
@@ -46,10 +47,10 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
             RunState::Started if lifecycle.task_open => {}
             RunState::Started => events.push(Event::BackgroundTaskStarted {
                 task_id: task.id.clone(),
-                tool_call_id: None,
-                description: None,
+                tool_call_id: lifecycle.tool_call_id.clone(),
+                description: task.description.as_deref().and_then(cap_command),
                 workflow: None,
-                started_at: None,
+                started_at: Some(crate::time::Timestamp::now()),
             }),
             RunState::Ended => events.push(Event::BackgroundTaskFinished {
                 task_id: task.id.clone(),
@@ -70,6 +71,7 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
                 if !lifecycle.run_open {
                     events.push(Event::WorkflowRunStarted {
                         run_id: run_id.clone(),
+                        tool_call_id: lifecycle.run_tool_call_id.clone(),
                         started_at: Some(crate::time::Timestamp::now()),
                     });
                 }
@@ -83,8 +85,19 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
                         },
                     });
                 }
+                events.extend(lifecycle.agent_events.iter().cloned());
             }
-            RunState::Ended => events.push(Event::WorkflowRunFinished { run_id }),
+            RunState::Ended => {
+                events.extend(lifecycle.agent_events.iter().cloned());
+                events.push(Event::WorkflowRunFinished {
+                    run_id,
+                    status: Some(
+                        run.status
+                            .map_or(BackgroundTaskStatus::Completed, Into::into),
+                    ),
+                    ended_at: Some(crate::time::Timestamp::now()),
+                });
+            }
         }
     }
     if let Some(wakeup) = &envelope.wakeup {
@@ -1906,6 +1919,8 @@ mod tests {
             task_open,
             run_open,
             tool_call_id: None,
+            run_tool_call_id: None,
+            agent_events: Vec::new(),
         }
     }
 
@@ -2080,7 +2095,7 @@ mod tests {
             Event::BackgroundTaskFinished { task_id, status: Some(crate::acp::state::BackgroundTaskStatus::Failed), exit_code: Some(2), .. }
                 if task_id == "b"
         ));
-        assert!(matches!(&ended[1], Event::WorkflowRunFinished { run_id } if run_id == "w"));
+        assert!(matches!(&ended[1], Event::WorkflowRunFinished { run_id, .. } if run_id == "w"));
         let ended = lifecycle_events(&envelope(json!({
             "v": 4, "key": "k", "background_task": {"id": "b", "state": "ended"},
         })));

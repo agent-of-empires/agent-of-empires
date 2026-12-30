@@ -9,7 +9,9 @@ use crate::acp::approvals::Nonce;
 use crate::acp::event_store::{
     AttachmentBlob, CheckpointWrite, EventStore, ResetProvenance, UnresolvedBackgroundAgentLaunch,
 };
-use crate::acp::state::{BackgroundTaskLaunch, Event, RateLimitInfo, SubagentRecord};
+use crate::acp::state::{
+    BackgroundTaskLaunch, Event, OpenProxyWork, RateLimitInfo, SubagentRecord,
+};
 
 /// Destination for published events; test sinks override only what they observe.
 pub trait BroadcastSink: Send + Sync + 'static {
@@ -112,6 +114,10 @@ pub trait BroadcastSink: Send + Sync + 'static {
     }
     fn unresolved_background_task_launches(&self, _session_id: &str) -> Vec<BackgroundTaskLaunch> {
         Vec::new()
+    }
+    /// The open work a reattach hands back to the proxy that claims it.
+    fn open_proxy_work(&self, _session_id: &str) -> OpenProxyWork {
+        Default::default()
     }
     /// Subagents whose latest snapshot on disk is still working.
     fn open_subagents(&self, _session_id: &str) -> Vec<SubagentRecord> {
@@ -610,6 +616,10 @@ impl BroadcastSink for ChannelSink {
     fn unresolved_background_task_launches(&self, session_id: &str) -> Vec<BackgroundTaskLaunch> {
         self.flushed_store()
             .unresolved_background_task_launches(session_id)
+    }
+
+    fn open_proxy_work(&self, session_id: &str) -> OpenProxyWork {
+        self.flushed_store().open_proxy_work(session_id)
     }
 
     fn open_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {

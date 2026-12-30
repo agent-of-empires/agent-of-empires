@@ -899,6 +899,10 @@ impl<S: BroadcastSink> Drain<S> {
             if attempt == 1 && !self.admit_reattach(lease).await {
                 return None;
             }
+            let open_work = match &record.proxy {
+                Some(_) => self.sink.open_proxy_work(session_id),
+                None => Default::default(),
+            };
             let resume_by = tokio::time::Instant::now() + CONTROL_REATTACH_DEADLINE;
             let attempt_result = tokio::time::timeout_at(
                 resume_by,
@@ -907,6 +911,7 @@ impl<S: BroadcastSink> Drain<S> {
                     loss.turn_in_flight,
                     resume_by,
                     lease.clone(),
+                    open_work,
                 ),
             )
             .await
@@ -4823,6 +4828,7 @@ exit 0
             false,
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -5099,7 +5105,9 @@ exit 0
                 .spawn()
                 .unwrap(),
         );
-        let record = worker_registry::WorkerRecord::new(
+        let proxy = (case == ControlLossCase::LiveRunner)
+            .then(|| proxy_spec(crate::acp::acp_client::ProxyFailurePolicy::Refuse));
+        let mut record = worker_registry::WorkerRecord::new(
             id.into(),
             runner.0.id(),
             socket.clone(),
@@ -5113,6 +5121,7 @@ exit 0
             None,
         )
         .with_generation(7);
+        record.proxy = proxy.clone();
         let identity = RunnerIdentity::from_record(&record);
         assert!(identity.birth_fingerprint.is_some());
         worker_registry::save(&record).unwrap();
@@ -5172,11 +5181,16 @@ exit 0
                         match (frame, connection) {
                             (ControlBody::Attach { .. }, _) => {}
                             (ControlBody::Initialize { .. }, _) => {
-                                let init = ControlBody::Initialized {
-                                    result: serde_json::json!({
-                                        "protocolVersion": 1, "agentCapabilities": {}
-                                    }),
-                                };
+                                let mut result = serde_json::json!({
+                                    "protocolVersion": 1, "agentCapabilities": {}
+                                });
+                                if case == ControlLossCase::LiveRunner {
+                                    result["_meta"]["aoe"]["proxy"] = serde_json::json!({
+                                        "plugin_id": "fake", "protocol_version": 2,
+                                        "primitive_schema_version": 5, "handles": ["workflow_run"]
+                                    });
+                                }
+                                let init = ControlBody::Initialized { result };
                                 stream.write_all(&write(init)).await.unwrap();
                             }
                             (ControlBody::ResumeSession, 0) => {
@@ -5253,7 +5267,13 @@ exit 0
                                 stream.write_all(&write(ready())).await.unwrap();
                                 resumed_tx.take().unwrap().send(()).unwrap();
                                 release_rx.take().unwrap().await.unwrap();
-                                let chunk = update("original turn completed".into());
+                                let mut chunk = update("original turn completed".into());
+                                if let ControlBody::Notify { params, .. } = &mut chunk {
+                                    params["update"]["_meta"]["aoe"] = serde_json::json!({
+                                        "v": 5, "key": "k",
+                                        "workflow_run": {"id": "run", "state": "ended"}
+                                    });
+                                }
                                 let completed = ControlBody::PromptCompleted {
                                     prompt_req_id: 77,
                                     outcome: PromptOutcome::Completed {
@@ -5273,6 +5293,15 @@ exit 0
         });
 
         let sink = VecSink::new();
+        let agents = crate::acp::state::WorkflowAgents {
+            launched: ["seeded".to_string()].into(),
+            ..Default::default()
+        };
+        let run = crate::acp::state::ProxyRun {
+            agents,
+            ..Default::default()
+        };
+        sink.open_work.lock().unwrap().runs = vec![("run".into(), run)];
         let control = Arc::new(ObservedProcessControl::default());
         let launches = Arc::new(AtomicUsize::new(0));
         // Restart budget charged by the time the replacement launches.
@@ -5306,10 +5335,11 @@ exit 0
             Some(tokio::time::Instant::now() + Duration::from_secs(5)),
             None,
             None,
-            None,
+            proxy,
             false,
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -5453,6 +5483,11 @@ exit 0
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            assert!(
+                events().iter().any(|event| matches!(event,
+                Event::BackgroundAgentCompleted { agent_id, .. } if agent_id == "seeded")),
+                "the reattach hands the open run back to the proxy"
+            );
             assert!(carried.is_empty());
             assert_eq!(carried_sent[0].load(Ordering::SeqCst), 0);
             assert_eq!(carried_sent[1].load(Ordering::SeqCst), 1);

@@ -74,7 +74,7 @@ use crate::acp::approvals::{ApprovalDecision, Nonce};
 use crate::acp::elicitations::{build_response, summarize_answers, ElicitationResolution};
 use crate::acp::event_store::AttachmentBlob;
 use crate::acp::fs_handler::{FsPolicy, SandboxPathMap};
-use crate::acp::state::{AcpSessionId, Event, TurnIdentity};
+use crate::acp::state::{AcpSessionId, Event, OpenProxyWork, TurnIdentity};
 use crate::acp::terminal_handler::TerminalManager;
 use crate::daemon::PromptAttachmentKind;
 use agent_client_protocol::v1::schema::{
@@ -968,6 +968,7 @@ impl AcpClient {
         degraded: bool,
         adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
         execution: Option<&agent_profiles::Execution>,
+        open_work: OpenProxyWork,
     ) -> Result<Self, AcpError> {
         let state = Arc::<SessionState>::default();
         state.pin_presentations(execution);
@@ -988,6 +989,7 @@ impl AcpClient {
             acp_session_id: stored_acp_session_id,
             in_flight_turn,
             live_recovery: None,
+            open_work,
         };
         Self::resume(spec, session_id, mode, deadline, launch_lease).await
     }
@@ -1083,12 +1085,14 @@ impl AcpClient {
         in_flight_turn: bool,
         deadline: tokio::time::Instant,
         launch_lease: crate::acp::runner_lifecycle::Lease,
+        open_work: OpenProxyWork,
     ) -> Result<Self, AcpError> {
         let spec = *self.reattach.clone().ok_or(AcpError::NotRunning)?;
         let mode = ConnectMode::Resume {
             acp_session_id: stored_acp_session_id,
             in_flight_turn,
             live_recovery: Some(deadline),
+            open_work,
         };
         let mut client = Self::resume(
             spec,

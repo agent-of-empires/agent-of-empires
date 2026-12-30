@@ -499,6 +499,7 @@ pub(super) struct VecSink {
     pub(super) frames: std::sync::Mutex<Vec<(String, u64, Event)>>,
     pub(super) stale_nonces: std::sync::Mutex<Vec<Nonce>>,
     pub(super) stale_elicitation_nonces: std::sync::Mutex<Vec<Nonce>>,
+    pub(super) open_work: std::sync::Mutex<crate::acp::state::OpenProxyWork>,
 }
 
 #[cfg(test)]
@@ -521,6 +522,9 @@ impl BroadcastSink for VecSink {
     }
     fn unresolved_elicitation_nonces(&self, _session_id: &str) -> Vec<Nonce> {
         self.stale_elicitation_nonces.lock().unwrap().clone()
+    }
+    fn open_proxy_work(&self, _session_id: &str) -> crate::acp::state::OpenProxyWork {
+        self.open_work.lock().unwrap().clone()
     }
 }
 
@@ -1255,5 +1259,28 @@ impl Drop for HeldAttachRunner {
         self.peer.abort();
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn proxy_spec(
+    policy: crate::acp::acp_client::ProxyFailurePolicy,
+) -> crate::acp::acp_client::ProxySpec {
+    crate::acp::acp_client::ProxySpec {
+        plugin_id: "fake".into(),
+        command: "/bin/proxy".into(),
+        args: Vec::new(),
+        failure_policy: policy,
+        display_name: "Fake".into(),
+        compat: Default::default(),
+        adapter: Default::default(),
+        bundled: Some(crate::acp::agent_registry::AgentSpec {
+            command: "pi-acp".into(),
+            args: Vec::new(),
+            description: String::new(),
+            env_allowlist: None,
+            plugin_env: None,
+            plugin_adapter: None,
+        }),
     }
 }

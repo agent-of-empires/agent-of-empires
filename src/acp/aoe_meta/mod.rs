@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 pub const PRIMITIVE_SCHEMA_VERSION: u32 =
     aoe_plugin_api::agent_integration::ACP_PRIMITIVE_SCHEMA_VERSION;
 
-/// The oldest shape still accepted. A v3 frame has no `tool_presentation.role`
-/// and is not held to the `tool_presentation` limits.
+/// The oldest shape still accepted. A frame may not carry a field newer than its
+/// version, and v3 is not held to the `tool_presentation` limits.
 pub const PRIMITIVE_SCHEMA_MIN_VERSION: u32 =
     aoe_plugin_api::agent_integration::ACP_PRIMITIVE_SCHEMA_MIN_VERSION;
 
@@ -37,6 +37,7 @@ pub const PROXY_PROTOCOL_VERSION: u32 =
 /// Longest lease a single frame may grant.
 pub const MAX_LEASE_TTL_MS: u64 = 60 * 60 * 1000;
 const MAX_RATE_LIMIT_WINDOW_CHARS: usize = 64;
+const MAX_RUN_AGENTS: usize = 256;
 
 type Meta = serde_json::Map<String, serde_json::Value>;
 
@@ -59,7 +60,7 @@ pub struct ProxyHello {
     pub plugin_id: String,
     #[schemars(range(min = 2, max = 2))]
     pub protocol_version: u32,
-    #[schemars(range(min = 3, max = 4))]
+    #[schemars(range(min = 3, max = 5))]
     pub primitive_schema_version: u32,
     /// The primitives the proxy owns for this connection: core skips its own
     /// agent-specific parsing for each. Empty hands every one to core.
@@ -251,8 +252,13 @@ impl From<TaskOutcome> for crate::acp::state::BackgroundTaskStatus {
 
 /// A background task. `started` is also the renewal and holds a task lease for
 /// `ttl_ms`; `ended` releases it, takes no `ttl_ms` and may carry the outcome.
+/// Only `started` carries `description`, renewals included.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend(
+    "if" = {"properties": {"state": {"const": "ended"}}},
+    "then" = {"properties": {"description": {"type": "null"}}}
+))]
 pub struct BackgroundTask {
     #[schemars(regex(pattern = r"\S"))]
     pub id: String,
@@ -264,6 +270,8 @@ pub struct BackgroundTask {
     pub status: Option<TaskOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -277,9 +285,37 @@ pub struct RunProgress {
     pub total: Option<u64>,
 }
 
-/// A workflow run, with the lease rules of [`BackgroundTask`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunAgentState {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+/// One agent of a workflow run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct RunAgent {
+    #[schemars(regex(pattern = r"\S"))]
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    pub state: RunAgentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
+/// A workflow run, with the lease rules of [`BackgroundTask`]. Only `ended`
+/// carries `status`. `agents` updates those it lists and leaves the rest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend(
+    "if" = {"properties": {"state": {"const": "started"}}},
+    "then" = {"properties": {"status": {"type": "null"}}}
+))]
 pub struct WorkflowRun {
     #[schemars(regex(pattern = r"\S"))]
     pub id: String,
@@ -289,6 +325,11 @@ pub struct WorkflowRun {
     pub ttl_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<RunProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<TaskOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = MAX_RUN_AGENTS))]
+    pub agents: Option<Vec<RunAgent>>,
 }
 
 /// A wakeup at an absolute RFC 3339 time.
@@ -481,7 +522,7 @@ pub struct OptionPreview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
-    #[schemars(range(min = 3, max = 4))]
+    #[schemars(range(min = 3, max = 5))]
     pub v: u32,
     #[schemars(length(min = 1))]
     pub key: String,
@@ -535,8 +576,12 @@ pub enum EnvelopeError {
         "{0} {1:?}: started needs a ttl_ms between 1 and {MAX_LEASE_TTL_MS}, ended takes none"
     )]
     BadLifecycleTtl(&'static str, String),
-    #[error("background_task {0:?}: status and exit_code are only allowed on ended")]
-    OutcomeOnStart(String),
+    #[error("{0} {1:?}: an outcome is only allowed on ended")]
+    OutcomeOnStart(&'static str, String),
+    #[error("background_task {0:?}: description is only allowed on started")]
+    DescriptionOnEnd(String),
+    #[error("workflow_run.agents holds at most {MAX_RUN_AGENTS} agents")]
+    TooManyAgents,
     #[error("workflow_run.progress.completed exceeds total")]
     BadProgress,
     #[error("wakeup.at {0:?} is not an RFC 3339 time")]
@@ -639,12 +684,33 @@ impl Envelope {
                 "rate_limit and turn_error need v 4".into(),
             ));
         }
+        if self.v < 5
+            && (self
+                .background_task
+                .as_ref()
+                .is_some_and(|t| t.description.is_some())
+                || self
+                    .workflow_run
+                    .as_ref()
+                    .is_some_and(|r| r.status.is_some() || r.agents.is_some()))
+        {
+            return Err(EnvelopeError::Malformed(
+                "background_task.description, workflow_run.status and workflow_run.agents need v 5"
+                    .into(),
+            ));
+        }
         if let Some(task) = &self.background_task {
             validate_run("background_task", &task.id, task.state, task.ttl_ms)?;
             if task.state == RunState::Started
                 && (task.status.is_some() || task.exit_code.is_some())
             {
-                return Err(EnvelopeError::OutcomeOnStart(task.id.clone()));
+                return Err(EnvelopeError::OutcomeOnStart(
+                    "background_task",
+                    task.id.clone(),
+                ));
+            }
+            if task.state == RunState::Ended && task.description.is_some() {
+                return Err(EnvelopeError::DescriptionOnEnd(task.id.clone()));
             }
         }
         if let Some(run) = &self.workflow_run {
@@ -657,6 +723,20 @@ impl Envelope {
             {
                 if completed > total {
                     return Err(EnvelopeError::BadProgress);
+                }
+            }
+            if run.state == RunState::Started && run.status.is_some() {
+                return Err(EnvelopeError::OutcomeOnStart(
+                    "workflow_run",
+                    run.id.clone(),
+                ));
+            }
+            if let Some(agents) = &run.agents {
+                if agents.len() > MAX_RUN_AGENTS {
+                    return Err(EnvelopeError::TooManyAgents);
+                }
+                if agents.iter().any(|a| a.id.trim().is_empty()) {
+                    return Err(EnvelopeError::BlankId("workflow_run.agents"));
                 }
             }
         }
@@ -779,15 +859,16 @@ pub struct Contract {
 pub fn schema_json() -> String {
     let mut schema =
         serde_json::to_value(schemars::schema_for!(Contract)).expect("schema serializes");
-    split_v3(&mut schema);
+    split_versions(&mut schema);
     let mut out = serde_json::to_string_pretty(&schema).expect("schema serializes");
     out.push('\n');
     out
 }
 
 /// Matches `Envelope::validate`: a v3 `tool_presentation` has no `role` and no limits,
-/// and a v3 frame has no `rate_limit` or `turn_error`.
-fn split_v3(schema: &mut serde_json::Value) {
+/// a v3 frame has no `rate_limit` or `turn_error`, and only v5 has a task
+/// `description` or a run `status` and `agents`.
+fn split_versions(schema: &mut serde_json::Value) {
     let defs = &mut schema["$defs"];
     let mut v3 = defs["ToolPresentation"].clone();
     let props = v3["properties"]
@@ -810,9 +891,16 @@ fn split_v3(schema: &mut serde_json::Value) {
     envelope["if"] = serde_json::json!({"properties": {"v": {"const": 3}}});
     let absent = serde_json::json!({"type": "null"});
     envelope["then"] = serde_json::json!({"properties": {
-        "tool_presentation": v3, "rate_limit": absent.clone(), "turn_error": absent
+        "tool_presentation": v3, "rate_limit": absent.clone(), "turn_error": absent.clone()
     }});
     envelope["else"] = serde_json::json!({"properties": {"tool_presentation": v4}});
+    envelope["allOf"] = serde_json::json!([{
+        "if": {"properties": {"v": {"enum": [3, 4]}}},
+        "then": {"properties": {
+            "background_task": {"properties": {"description": absent.clone()}},
+            "workflow_run": {"properties": {"status": absent.clone(), "agents": absent}}
+        }}
+    }]);
 }
 
 #[cfg(test)]
@@ -1110,7 +1198,7 @@ mod tests {
     fn published_schema_is_current() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../assets/aoe-meta-v4.schema.json"
+            "/../assets/aoe-meta-v5.schema.json"
         );
         let on_disk = std::fs::read_to_string(path).expect("schema file present");
         assert_eq!(on_disk, schema_json(), "run `cargo xtask gen-meta-schema`");

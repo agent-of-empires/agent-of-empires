@@ -116,6 +116,47 @@ describe("applyReducedState (Tier 1.2)", () => {
     expect(applyReducedState(adopted, reducedState(), ["config_options"]).configOptions).toEqual([model("new")]);
   });
 
+  it.each([
+    [
+      "an older snapshot closes no reopened run",
+      { finished: false },
+      { finished: true, status: "stopped" },
+      1,
+      undefined,
+    ],
+    ["a current snapshot closes it", { finished: false }, { finished: true, status: "stopped" }, 9, "stopped"],
+    [
+      "a current snapshot restates its end",
+      { finished: true, status: "stopped" },
+      { finished: true, status: "failed" },
+      9,
+      "failed",
+    ],
+    ["an older snapshot reopens no ended run", { finished: true, status: "failed" }, { finished: false }, 1, "failed"],
+  ] as const)("claimed runs: %s", (_name, local, record, seq, status) => {
+    const run = { taskId: "r", name: "review", summary: null, claimed: true, ...local };
+    const state = { ...emptyAcpState(), lastSeq: 5, workflowRuns: { c1: run } };
+    const snapshot = reducedState({
+      workflow_runs: [{ task_id: "r", tool_call_id: "c1", name: "review", claimed: true, ...record }],
+    });
+    expect(applyReducedState(state, snapshot, [], seq).workflowRuns.c1?.status).toBe(status);
+  });
+
+  it("keeps a claimed run's name and takes its late end", () => {
+    const events: AcpEvent[] = [
+      { WorkflowRunStarted: { run_id: "r", tool_call_id: "c1" } },
+      { WorkflowRunProgress: { run_id: "r", progress: { label: "review" } } },
+      { WorkflowRunFinished: { run_id: "r", status: "stopped" } },
+      { WorkflowRunStarted: { run_id: "r", tool_call_id: "c1" } },
+    ];
+    const end = (status: "stopped" | "failed"): AcpEvent => ({ WorkflowRunFinished: { run_id: "r", status } });
+    const fold = (list: AcpEvent[]) =>
+      list.reduce((state, event, i) => ev(state, i + 1, event), emptyAcpState()).workflowRuns.c1;
+    expect(fold(events)).toMatchObject({ name: "review", claimed: true });
+    expect(fold(events)?.finished).toBeUndefined();
+    expect(fold([...events, end("stopped"), end("failed")])?.status).toBe("failed");
+  });
+
   it("keeps a locally-resolved card hidden until the server drops it", () => {
     const approval = {
       nonce: "n-1",

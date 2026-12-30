@@ -116,6 +116,14 @@ impl LeaseTable {
         });
     }
 
+    /// Whether `id` is held, or lapsed and not yet reported.
+    pub fn is_open(&self, namespace: LeaseNamespace, id: &str) -> bool {
+        let key = (namespace, id.to_string());
+        let held = self.held.lock().expect("lease table mutex poisoned");
+        let lapsed = self.lapsed.lock().expect("lease table mutex poisoned");
+        held.contains_key(&key) || lapsed.contains(&key)
+    }
+
     /// Derived leases that expired without an `ended`, each reported once.
     pub fn drain_expired(&self, now_ms: i64) -> Vec<(LeaseNamespace, String)> {
         let mut held = self.held.lock().expect("lease table mutex poisoned");

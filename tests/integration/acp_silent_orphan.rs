@@ -123,6 +123,7 @@ async fn silent_orphan_fires_when_the_turn_never_wraps_up() {
         false,
         None,
         None,
+        Default::default(),
     )
     .await
     .expect("attach for no-cost silent-orphan test");
@@ -197,6 +198,7 @@ async fn silent_orphan_suppressed_during_async_agent_wait() {
         false,
         None,
         None,
+        Default::default(),
     )
     .await
     .expect("attach for async-agent silent-orphan test");

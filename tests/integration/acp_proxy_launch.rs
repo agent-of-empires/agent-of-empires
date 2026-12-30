@@ -307,6 +307,7 @@ mod attach {
             false,
             proxy_spec().adapter,
             None,
+            Default::default(),
         )
         .await
     }

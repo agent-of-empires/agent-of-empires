@@ -1304,6 +1304,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             None
         };
 
+        let open_work = match &record.proxy {
+            Some(_) => self.sink.open_proxy_work(&session_id),
+            None => Default::default(),
+        };
         let client = await_resume(
             reservation.cancellation(),
             AcpClient::attach(
@@ -1323,6 +1327,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 record.degraded.is_some(),
                 record.adapter_compat.clone(),
                 Some(&pinned.execution),
+                open_work,
             ),
         )
         .await;
@@ -6292,7 +6297,46 @@ time.sleep(60)
         output_file: &str,
         open_task: Option<&str>,
     ) -> AttachBackgroundAgentFixture {
-        attach_with_orphaned_background_agent_in(session_id, output_file, open_task, None).await
+        attach_with_orphaned_background_agent_in(session_id, output_file, open_task, None, None)
+            .await
+    }
+
+    /// Makes the fake runner a proxied one claiming `background_task` and `workflow_run`.
+    struct FakeProxy {
+        seed: Vec<Event>,
+        /// Updates the runner queues ahead of its replay barrier.
+        replayed: Vec<serde_json::Value>,
+        /// Updates sent once the test asks, after the session reply.
+        live: tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    }
+
+    async fn write_update(peer: &mut tokio::net::UnixStream, update: serde_json::Value) {
+        use crate::acp::control_protocol::{self, ControlBody};
+        let body = ControlBody::Notify {
+            method: "session/update".into(),
+            params: serde_json::json!({"sessionId": "acp-sid", "update": update}),
+        };
+        control_protocol::write_frame(peer, &body).await.unwrap();
+    }
+
+    /// The daemon answers the call only after handling the updates ahead of it,
+    /// so they are buffered as replay before the session reply commits.
+    async fn write_replay(peer: &mut tokio::net::UnixStream, updates: &[serde_json::Value]) {
+        use crate::acp::control_protocol::{self, ControlBody};
+        for update in updates {
+            write_update(peer, update.clone()).await;
+        }
+        let barrier = ControlBody::ServerCall {
+            call_id: 1,
+            method: "test/barrier".into(),
+            params: serde_json::json!({}),
+        };
+        control_protocol::write_frame(peer, &barrier).await.unwrap();
+        let answer = control_protocol::read_frame(peer).await.unwrap();
+        assert!(
+            matches!(answer, Some(ControlBody::ServerError { call_id: 1, .. })),
+            "{answer:?}"
+        );
     }
 
     /// Stores a sandboxed session whose native content is ready to launch.
@@ -6317,9 +6361,11 @@ time.sleep(60)
         output_file: &str,
         open_task: Option<&str>,
         sandbox: Option<(SandboxInfo, PathBuf)>,
+        mut proxy: Option<FakeProxy>,
     ) -> AttachBackgroundAgentFixture {
         use crate::acp::control_protocol::{self, ControlBody};
         use crate::acp::state::BackgroundAgentStatus;
+        use agent_client_protocol::JsonRpcMessage as _;
         use std::os::unix::process::CommandExt as _;
 
         let (_home, tmp) = isolate_home();
@@ -6394,12 +6440,16 @@ time.sleep(60)
                 &Event::BackgroundTaskStarted {
                     task_id: task_id.into(),
                     tool_call_id: Some("toolu_task".into()),
-                    description: Some("sleep".into()),
+                    description: Some("cargo test".into()),
                     workflow: None,
                     started_at: None,
                 },
             );
         }
+        for (seq, event) in (4..).zip(proxy.iter().flat_map(|p| &p.seed)) {
+            sink.publish(session_id, seq, event);
+        }
+        let proxied = proxy.is_some();
 
         // `is_record_live` requires a live pid; `sleep 60` as its own process
         // group leader keeps the cleanup kill off the test process.
@@ -6425,24 +6475,53 @@ time.sleep(60)
             .await
             .unwrap();
             while let Some(frame) = control_protocol::read_frame(&mut peer).await.unwrap() {
+                let mut resumed = false;
                 let reply = match frame {
                     ControlBody::Attach { .. } => continue,
-                    ControlBody::Initialize { .. } => ControlBody::Initialized {
-                        result: serde_json::json!({
+                    ControlBody::Initialize { .. } => {
+                        let mut result = serde_json::json!({
                             "protocolVersion": 1, "agentCapabilities": {}
-                        }),
-                    },
-                    ControlBody::ResumeSession => ControlBody::SessionReady {
-                        acp_session_id: "acp-sid".into(),
-                        result: serde_json::json!({}),
-                        adapter_frames: 0,
-                        turn_signals_kept: true,
-                    },
+                        });
+                        if proxy.is_some() {
+                            result["_meta"] = serde_json::json!({"aoe": {"proxy": {
+                                "plugin_id": "fake", "protocol_version": 2,
+                                "primitive_schema_version": 4,
+                                "handles": ["background_task", "workflow_run"],
+                            }}});
+                        }
+                        ControlBody::Initialized { result }
+                    }
+                    ControlBody::ResumeSession => {
+                        if let Some(proxy) = &proxy {
+                            write_replay(&mut peer, &proxy.replayed).await;
+                        }
+                        resumed = true;
+                        ControlBody::SessionReady {
+                            acp_session_id: "acp-sid".into(),
+                            result: serde_json::json!({}),
+                            adapter_frames: 0,
+                            turn_signals_kept: true,
+                        }
+                    }
                     frame => panic!("unexpected attach handshake frame: {frame:?}"),
                 };
                 control_protocol::write_frame(&mut peer, &reply)
                     .await
                     .unwrap();
+                if let Some(proxy) = proxy.as_mut().filter(|_| resumed) {
+                    let barrier = ControlBody::Notify {
+                        method: crate::acp::control_protocol::SessionReplayed::default()
+                            .method()
+                            .into(),
+                        params: serde_json::json!({}),
+                    };
+                    control_protocol::write_frame(&mut peer, &barrier)
+                        .await
+                        .unwrap();
+                    while let Some(update) = proxy.live.recv().await {
+                        write_update(&mut peer, update).await;
+                    }
+                }
             }
         });
 
@@ -6464,6 +6543,9 @@ time.sleep(60)
         );
         if open_task.is_some() {
             record.source_profile = Some("default".into());
+        }
+        if proxied {
+            record.proxy = Some(proxy_spec(ProxyFailurePolicy::NeutralBoot));
         }
         worker_registry::save(&record).unwrap();
 
@@ -6620,6 +6702,216 @@ time.sleep(60)
         })
         .await
         .expect("the resumed tailer must finish the task");
+    }
+
+    /// A proxy's primitive on the launching call, without any v5 field.
+    fn proxied_update(call: &str, key: &str, mut aoe: serde_json::Value) -> serde_json::Value {
+        aoe["v"] = 4.into();
+        aoe["key"] = key.into();
+        serde_json::json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": call, "_meta": {"aoe": aoe},
+        })
+    }
+
+    fn proxied_task(id: &str) -> serde_json::Value {
+        let task = serde_json::json!({"id": id, "state": "started", "ttl_ms": 60_000});
+        let key = format!("start-{id}");
+        proxied_update(
+            "toolu_task",
+            &key,
+            serde_json::json!({"background_task": task}),
+        )
+    }
+
+    /// The proxy's frames putting both the claimed task and run in `state`.
+    fn claimed_frames(key: &str, state: serde_json::Value) -> [serde_json::Value; 2] {
+        [
+            ("toolu_task", "background_task", "task-1"),
+            ("toolu_run", "workflow_run", "run-1"),
+        ]
+        .map(|(call, primitive, id)| {
+            let mut aoe = serde_json::json!({ primitive: state.clone() });
+            aoe[primitive]["id"] = id.into();
+            proxied_update(call, &format!("{key}-{id}"), aoe)
+        })
+    }
+
+    /// A claimed run with one unfinished agent, and a monitor the hello does not claim.
+    fn claimed_run_and_monitor() -> Vec<Event> {
+        vec![
+            Event::WorkflowRunStarted {
+                run_id: "run-1".into(),
+                tool_call_id: None,
+                started_at: None,
+            },
+            Event::BackgroundAgentLaunched {
+                agent_id: "agent-1".into(),
+                tool_call_id: "toolu_run".into(),
+                description: "finder".into(),
+                prompt: String::new(),
+                model: String::new(),
+                output_file: String::new(),
+                started_at: crate::time::Timestamp::now(),
+                workflow: Some(crate::acp::state::WorkflowRef {
+                    run_id: "run-1".into(),
+                    name: "review".into(),
+                    phase: "scan".into(),
+                }),
+            },
+            Event::MonitorArmed {
+                description: None,
+                timeout_ms: None,
+                tool_call_id: Some("toolu_monitor".into()),
+            },
+            Event::MonitorTaskStarted {
+                tool_call_id: "toolu_monitor".into(),
+                task_id: "monitor-1".into(),
+                timeout_ms: None,
+            },
+        ]
+    }
+
+    /// Claude's transcript says the claimed task failed, so an end core read
+    /// there is told apart from the proxy's.
+    fn write_task_ends(fixture: &AttachBackgroundAgentFixture) {
+        let ends = [
+            ("task-1", "toolu_task", "failed"),
+            ("monitor-1", "toolu_monitor", "completed"),
+        ];
+        let lines: String = ends
+            .iter()
+            .map(|(task, call, status)| {
+                let content = format!(
+                    "<task-notification>\n<task-id>{task}</task-id>\n\
+                     <tool-use-id>{call}</tool-use-id>\n<status>{status}</status>\n\
+                     </task-notification>"
+                );
+                let line = serde_json::json!(
+                    {"type": "queue-operation", "operation": "enqueue", "content": content});
+                format!("{line}\n")
+            })
+            .collect();
+        let dir = fixture._tmp.path().join("captured-claude/projects/-enc");
+        std::fs::write(dir.join("acp-sid.jsonl"), lines).unwrap();
+    }
+
+    async fn await_logged(
+        fixture: &mut AttachBackgroundAgentFixture,
+        session_id: &str,
+        what: &str,
+        found: impl Fn(&Event) -> bool,
+    ) {
+        use tokio::sync::broadcast::error::RecvError;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !fixture
+                .store
+                .replay_from(session_id, 0)
+                .iter()
+                .any(|(_, event)| found(event))
+            {
+                match fixture.rx.recv().await {
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(e) => panic!("broadcast channel closed: {e}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never logged: {what}"));
+    }
+
+    /// The logged starts and ends of the claimed task, run and agent, sorted.
+    fn claimed_work_log(fixture: &AttachBackgroundAgentFixture, session_id: &str) -> Vec<String> {
+        let events = fixture.store.replay_from(session_id, 0).into_iter();
+        let mut log: Vec<String> = events
+            .filter_map(|(_, event)| match event {
+                Event::BackgroundTaskStarted { task_id, .. } => Some(format!("start {task_id}")),
+                Event::BackgroundTaskFinished {
+                    task_id, status, ..
+                } if task_id != "monitor-1" => Some(format!("end {task_id} {status:?}")),
+                Event::WorkflowRunStarted { run_id, .. } => Some(format!("start {run_id}")),
+                Event::WorkflowRunFinished { run_id, .. } => Some(format!("end {run_id}")),
+                Event::BackgroundAgentCompleted {
+                    agent_id, status, ..
+                } if agent_id == "agent-1" => Some(format!("end {agent_id} {status:?}")),
+                _ => None,
+            })
+            .collect();
+        log.sort();
+        log
+    }
+
+    fn started(id: &'static str) -> impl Fn(&Event) -> bool {
+        move |e| matches!(e, Event::BackgroundTaskStarted { task_id, .. } if task_id == id)
+    }
+
+    fn finished(id: &'static str) -> impl Fn(&Event) -> bool {
+        move |e| matches!(e, Event::BackgroundTaskFinished { task_id, .. } if task_id == id)
+    }
+
+    /// Reattaches with the proxy's ends either replayed or sent live after a
+    /// renewal, and returns the log before and after the live ends.
+    async fn reattach_to_proxy(id: &str, replayed: bool) -> [Vec<String>; 2] {
+        let ends = claimed_frames("end", serde_json::json!({"state": "ended"}));
+        let (live, live_rx) = tokio::sync::mpsc::unbounded_channel();
+        let proxy = FakeProxy {
+            seed: claimed_run_and_monitor(),
+            replayed: if replayed { ends.to_vec() } else { Vec::new() },
+            live: live_rx,
+        };
+        let mut fixture =
+            attach_with_orphaned_background_agent_in(id, "", Some("task-1"), None, Some(proxy))
+                .await;
+        write_task_ends(&fixture);
+        let assigned = |e: &Event| matches!(e, Event::AcpSessionAssigned { .. });
+        await_logged(&mut fixture, id, "session commit", assigned).await;
+        let send = |update| live.send(update).unwrap();
+        if !replayed {
+            let renewal = serde_json::json!({"state": "started", "ttl_ms": 60_000});
+            claimed_frames("renew", renewal).into_iter().for_each(send);
+        }
+        send(proxied_task("task-live"));
+        await_logged(&mut fixture, id, "a live start", started("task-live")).await;
+        await_logged(
+            &mut fixture,
+            id,
+            "core's monitor end",
+            finished("monitor-1"),
+        )
+        .await;
+        let before = claimed_work_log(&fixture, id);
+        if !replayed {
+            ends.into_iter().for_each(send);
+        }
+        send(proxied_task("task-after"));
+        await_logged(&mut fixture, id, "the last start", started("task-after")).await;
+        [before, claimed_work_log(&fixture, id)]
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_reattach_leaves_a_claimed_task_and_run_to_the_proxy() {
+        let open = ["start run-1", "start task-1", "start task-live"];
+        let ends = [
+            "end agent-1 Detached",
+            "end run-1",
+            "end task-1 Some(Completed)",
+        ];
+        let closed = [&ends[..], &open[..]].concat();
+        let mut last = [&closed[..], &["start task-after"]].concat();
+        last.sort_unstable();
+        // (session, the proxy's ends are replayed, log before the live ends)
+        let cases = [
+            ("s-claimed-replayed", true, &closed[..]),
+            ("s-claimed-live", false, &open[..]),
+        ];
+        let mut got = Vec::new();
+        let mut want = Vec::new();
+        for (id, replayed, before) in cases {
+            got.push((replayed, reattach_to_proxy(id, replayed).await));
+            let logs = [before, &last[..]].map(|log| log.iter().map(|l| l.to_string()).collect());
+            want.push((replayed, logs));
+        }
+        assert_eq!(got, want);
     }
 
     #[tokio::test]
@@ -6882,26 +7174,6 @@ time.sleep(60)
                 replacement_bytes
             );
             assert!(worker_registry::is_record_live(&replacement.record));
-        }
-    }
-
-    fn proxy_spec(policy: ProxyFailurePolicy) -> crate::acp::acp_client::ProxySpec {
-        crate::acp::acp_client::ProxySpec {
-            plugin_id: "fake".into(),
-            command: "/bin/proxy".into(),
-            args: Vec::new(),
-            failure_policy: policy,
-            display_name: "Fake".into(),
-            compat: Default::default(),
-            adapter: Default::default(),
-            bundled: Some(crate::acp::agent_registry::AgentSpec {
-                command: "pi-acp".into(),
-                args: Vec::new(),
-                description: String::new(),
-                env_allowlist: None,
-                plugin_env: None,
-                plugin_adapter: None,
-            }),
         }
     }
 

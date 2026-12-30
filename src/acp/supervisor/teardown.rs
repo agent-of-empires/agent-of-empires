@@ -275,13 +275,8 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
             }
         }
         for run_id in sink.unresolved_workflow_run_ids(id) {
-            if !super::publish_next_persisted(
-                sink,
-                seqs,
-                id,
-                &Event::WorkflowRunFinished { run_id },
-            )
-            .1
+            if !super::publish_next_persisted(sink, seqs, id, &Event::workflow_run_stopped(run_id))
+                .1
             {
                 return false;
             }
@@ -512,7 +507,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 self.sink.as_ref(),
                 &self.next_seqs,
                 session_id,
-                &Event::WorkflowRunFinished { run_id },
+                &Event::workflow_run_stopped(run_id),
             )
             .1
             {
@@ -3072,6 +3067,7 @@ mod tests {
                 4,
                 &Event::WorkflowRunStarted {
                     run_id: "run-1".into(),
+                    tool_call_id: Some("call-1".into()),
                     started_at: None,
                 },
             )
@@ -3107,6 +3103,10 @@ mod tests {
             state.background_agents[0].status,
             BackgroundAgentStatus::Detached,
             "the child's cancel must not overwrite its agent's detach"
+        );
+        assert_eq!(
+            state.workflow_runs[0].status,
+            Some(crate::acp::state::BackgroundTaskStatus::Stopped)
         );
     }
 

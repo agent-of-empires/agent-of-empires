@@ -235,6 +235,9 @@ pub(super) async fn establish(
     for event in shared.aoe.begin_connection(proxied, handled) {
         shared.emit(event).await;
     }
+    if let ConnectMode::Resume { open_work, .. } = &ctx.mode {
+        shared.aoe.seed_open_work(open_work.clone(), now_ms());
+    }
     if let Some(control) = ctx.control.as_ref().filter(|_| proxied) {
         control.mark_proxied();
     }
