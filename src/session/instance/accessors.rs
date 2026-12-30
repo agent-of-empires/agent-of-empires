@@ -152,6 +152,7 @@ impl Instance {
             mcp_toggles: Default::default(),
             callback_url: None,
             idempotency_key: None,
+            create_failed_at: None,
             base_branch_override: None,
             diff_base_generation: 0,
             view: View::Terminal,

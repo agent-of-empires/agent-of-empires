@@ -87,6 +87,9 @@ enum IdempotentMatch {
     /// Same plugin, key, and payload: return this existing session.
     Same(Box<Instance>),
     Pending,
+    /// The create that wrote this row failed and its rollback left the row behind, so
+    /// the outcome is unknown rather than a replay of a create (#8418).
+    Abandoned,
     /// Same plugin and key, different payload: refuse.
     Conflict,
     /// No session carries this plugin/key pair.
@@ -1133,13 +1136,14 @@ impl SessionService {
             }
             let claim = {
                 let instances = self.instances.read().await;
-                if !matches!(
-                    find_idempotent_match(&instances, plugin_id, key, &payload_hash),
-                    IdempotentMatch::None
-                ) {
-                    continue;
+                match find_idempotent_match(&instances, plugin_id, key, &payload_hash) {
+                    // Re-probed at the top of the loop, which refuses it there.
+                    IdempotentMatch::None => self.try_claim_in_flight(&scope, &payload_hash),
+                    IdempotentMatch::Abandoned => return Err(CreationUnfinalized.into()),
+                    IdempotentMatch::Same(_)
+                    | IdempotentMatch::Pending
+                    | IdempotentMatch::Conflict => continue,
                 }
-                self.try_claim_in_flight(&scope, &payload_hash)
             };
             match claim {
                 ClaimOutcome::Claimed => break,
@@ -1185,6 +1189,7 @@ impl SessionService {
                         }
                         .into())
                     }
+                    IdempotentMatch::Abandoned => return Err(CreationUnfinalized.into()),
                     IdempotentMatch::Pending => true,
                     IdempotentMatch::None => false,
                 };
@@ -5122,6 +5127,9 @@ fn find_idempotent_match(
         if record.key != key {
             continue;
         }
+        if instance.create_failed_at.is_some() {
+            return IdempotentMatch::Abandoned;
+        }
         if record.payload_hash == payload_hash {
             if instance.status == crate::session::Status::Creating {
                 return IdempotentMatch::Pending;
@@ -5725,6 +5733,40 @@ mod tests {
             find_idempotent_match(&[], "cron", "k", "h"),
             IdempotentMatch::None
         ));
+    }
+
+    /// A create that failed and could not remove its row leaves that row carrying the
+    /// plugin idempotency record. A later retry must report the unknown outcome instead
+    /// of replaying the leftover as the created session (#8418).
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_leftover_row_from_an_incomplete_rollback_never_replays_to_a_plugin() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let spec = test_spec();
+        let hash = spec_payload_hash(&spec);
+        let mut leftover = plugin_instance("cron", "job-1", &hash);
+        leftover.status = crate::session::Status::Error;
+        leftover.create_failed_at = Some(crate::time::Timestamp::now());
+        assert!(matches!(
+            find_idempotent_match(std::slice::from_ref(&leftover), "cron", "job-1", &hash),
+            IdempotentMatch::Abandoned
+        ));
+
+        let service = crate::server::test_support::build_test_app_state(vec![leftover])
+            .session_service
+            .clone();
+        let error = service
+            .probe_plugin_create_idempotency(&spec, "cron", "job-1")
+            .await
+            .err()
+            .expect("an abandoned creation must not replay");
+        assert!(error.is::<CreationUnfinalized>());
+        let error = service
+            .create_structured_session(test_spec(), Some("cron"), Some("job-1"))
+            .await
+            .err()
+            .expect("an abandoned creation must not create or replay");
+        assert!(error.is::<CreationUnfinalized>());
     }
 
     #[tokio::test]
