@@ -548,6 +548,11 @@ fn block_handoff(h: &mut TuiTestHarness, id: &str) -> (ReleaseOnDrop, PathBuf) {
     let handoff = ReleaseOnDrop(release);
     attach_from_pty(h, id, &status);
     wait_until(TIMEOUT, POLL, || {
+        assert!(
+            !status.exists(),
+            "attach ended before the handoff: {}",
+            tmux(h, &["capture-pane", "-pt", "=attach-client:"])
+        );
         entered
             .is_file()
             .then_some(())

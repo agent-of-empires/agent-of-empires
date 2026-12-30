@@ -1086,6 +1086,7 @@ impl Instance {
                         .and_then(|intent| intent.launch.as_mut())
                         .ok_or(LifecycleReservationError::Superseded)?
                         .receipt = Some(std::sync::Arc::clone(&receipt));
+                    row.sandbox_launch.clone_from(&self.sandbox_launch);
                     Ok(())
                 })?;
                 self.terminal_handoff
@@ -1131,6 +1132,7 @@ impl Instance {
                         LifecycleReservationError::Superseded
                     );
                     row.native_birth_checkpoint = Some(Box::new(checkpoint));
+                    row.sandbox_launch.clone_from(&self.sandbox_launch);
                     Ok(())
                 })?;
             }
@@ -3001,6 +3003,45 @@ preassign = true
         row.commit_lifecycle_launch(&storage, generation, false, None)
             .unwrap();
         stores.map(|store| store.join("settings.json").exists())
+    }
+
+    /// A Daemon that dies before the commit leaves recovery the id of the launch that runs.
+    #[test]
+    #[serial_test::serial]
+    fn an_uncommitted_launch_already_replaced_the_sandbox_launch_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let Some(_tmux) = hook_launch_env(directory.path()) else {
+            return;
+        };
+        let record = |launch: &str| {
+            crate::session::test_support::sandbox_launch_record(directory.path(), launch)
+        };
+        row.sandbox_launch = Some(record("launch-1"));
+        super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        row.acquire_lifecycle_reservation(
+            &storage,
+            crate::session::LifecycleOperation::Launch,
+            Some(Status::Starting),
+        )
+        .unwrap();
+        let mut prepared = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        prepared.command = Some("exec sleep 60".into());
+        prepared.execution = None;
+        prepared.sandbox_launch = Some(record("launch-2"));
+        let name = row.tmux_session().unwrap().name().to_owned();
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        let _ = row
+            .spawn_prepared_launch(None, &storage, prepared)
+            .unwrap_or_else(|failure| panic!("{:#}", failure.error));
+
+        row.recover_native_birth_in(&storage).unwrap();
+        let stored = storage.load().unwrap().remove(0);
+        assert!(stored.lifecycle_reservation.is_none(), "recovery settled");
+        assert_eq!(stored.sandbox_launch, Some(record("launch-2")));
     }
 
     #[test]
