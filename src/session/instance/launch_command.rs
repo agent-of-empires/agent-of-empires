@@ -695,14 +695,43 @@ fn wrap_bound_opencode_command(
         argv,
         cwd,
         environment,
+        tool: None,
+        yolo: None,
     })?;
     wrap_opencode_payload(&payload, working_dir, true)
+}
+
+fn deferred_yolo_declaration(
+    agent: Option<&crate::agents::AgentDef>,
+) -> Option<aoe_plugin_api::agent_integration::AgentYoloDeclaration> {
+    use crate::agents::YoloMode;
+    use aoe_plugin_api::agent_integration::AgentYoloDeclaration as Declared;
+    fn declaration(mode: &YoloMode, legacy_help_flag: Option<&str>) -> Declared {
+        match mode {
+            YoloMode::CliFlag(flag) => Declared::Flag {
+                flag: (*flag).to_owned(),
+            },
+            YoloMode::EnvVar(key, value) => Declared::Env {
+                key: (*key).to_owned(),
+                value: (*value).to_owned(),
+            },
+            YoloMode::AlwaysYolo => Declared::Always,
+            YoloMode::EitherGeneration { legacy, current } => Declared::EitherGeneration {
+                legacy_help_flag: legacy_help_flag.map(str::to_owned),
+                legacy: Box::new(declaration(legacy, None)),
+                current: Box::new(declaration(current, None)),
+            },
+        }
+    }
+    let agent = agent?;
+    Some(declaration(agent.yolo.as_ref()?, agent.legacy_help_flag))
 }
 
 fn wrap_unbound_opencode_yolo_command(
     cmd: &str,
     working_dir: &str,
     overrides: &[(String, String)],
+    agent: Option<&crate::agents::AgentDef>,
 ) -> Result<String> {
     let payload = serde_json::to_string(&crate::process::NativeLaunchPayload {
         argv: shell_words::split(cmd)?,
@@ -711,6 +740,8 @@ fn wrap_unbound_opencode_yolo_command(
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect(),
+        tool: Some(agent.map_or("", |agent| agent.name).to_owned()),
+        yolo: deferred_yolo_declaration(agent),
     })?;
     wrap_opencode_payload(&payload, working_dir, false)
 }
@@ -944,7 +975,10 @@ impl Instance {
                     bytes.extend(output.stderr);
                 }
                 let help = String::from_utf8(bytes).context("sandbox help is not UTF-8")?;
-                Ok(crate::agents::agent_generation_from_help(&help))
+                Ok(crate::agents::agent_generation_from_help(
+                    &help,
+                    agent.legacy_help_flag(),
+                ))
             };
             match probe() {
                 Ok(generation) => generation,
@@ -2151,6 +2185,7 @@ impl Instance {
                                 &command,
                                 &self.project_path,
                                 &overrides,
+                                agent,
                             )?)
                         } else {
                             Some(wrap_command_ignore_suspend(
@@ -2257,6 +2292,7 @@ impl Instance {
                         &command,
                         &self.project_path,
                         &overrides,
+                        agent,
                     )?)
                 } else {
                     Some(wrap_command_ignore_suspend(

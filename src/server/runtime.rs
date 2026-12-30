@@ -70,13 +70,7 @@ struct ProjectionInputs {
     generation: u64,
     mutation_epoch: u64,
     events: u64,
-    workers: HashMap<
-        String,
-        (
-            crate::daemon::AcpWorkerState,
-            Option<crate::daemon::AcpWorkerStart>,
-        ),
-    >,
+    workers: HashMap<String, crate::acp::supervisor::WorkerSnapshot>,
     /// Plugin report prompt identity for pane sessions, so a new approval
     /// republishes without waiting for the safety net.
     pane_prompts: HashMap<String, Option<String>>,
@@ -1561,7 +1555,14 @@ mod tests {
             generation: 1,
             mutation_epoch: 1,
             events: 1,
-            workers: HashMap::new(),
+            workers: HashMap::from([(
+                "s".into(),
+                crate::acp::supervisor::WorkerSnapshot {
+                    state: crate::daemon::AcpWorkerState::Running,
+                    start: None,
+                    native_session_id: Some("root".into()),
+                },
+            )]),
             pane_prompts: HashMap::new(),
         };
         let last = Some((inputs.clone(), base));
@@ -1600,8 +1601,16 @@ mod tests {
                 "worker state changed",
                 last.as_ref(),
                 &changed(|i| {
-                    i.workers
-                        .insert("s".into(), (crate::daemon::AcpWorkerState::Running, None));
+                    i.workers.get_mut("s").unwrap().state = crate::daemon::AcpWorkerState::Stopping;
+                }),
+                at(1),
+                true,
+            ),
+            (
+                "worker native root changed",
+                last.as_ref(),
+                &changed(|i| {
+                    i.workers.get_mut("s").unwrap().native_session_id = Some("new-root".into());
                 }),
                 at(1),
                 true,
