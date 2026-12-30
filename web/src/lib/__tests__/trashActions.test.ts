@@ -35,7 +35,12 @@ afterEach(() => vi.clearAllMocks());
 
 describe("keptFilesNotice", () => {
   it("counts the entries that left something on disk and ignores what was removed", () => {
-    const removed = ["Worktree removed", "Branch 'fix/kept-files' deleted", "Branch 'b' (retained) deleted"];
+    const removed = [
+      "Worktree removed",
+      "Workspace (kept) worktree removed",
+      "Branch 'fix/kept-files' deleted",
+      "Branch 'b' (retained) deleted",
+    ];
     const kept = ["Files at /a and the branch were kept", "Branch 'b' kept; its worktree was preserved"];
     expect(keptFilesNotice([removed])).toBeNull();
     expect(keptFilesNotice([removed, kept])).toBe(kept[0]);
@@ -64,7 +69,9 @@ describe("trash and restore loops (#2489)", () => {
 
   it("restoreSessions applies snapshots and toasts the aggregate", async () => {
     restoreMock.mockImplementation(async (id: string) =>
-      id === "bad" ? null : { session: snap(id), cursor: { epoch: "boot", revision: 12n } },
+      id === "bad"
+        ? { ok: false }
+        : { ok: true, mutation: { session: snap(id), cursor: { epoch: "boot", revision: 12n } } },
     );
     const applySessionMutation = vi.fn();
     const notify = notifier();
@@ -75,10 +82,26 @@ describe("trash and restore loops (#2489)", () => {
     expect(notify.error).toHaveBeenCalledWith("Failed to restore session");
   });
 
+  it("toasts a worktree restore refusal without applying a mutation for that session", async () => {
+    const message = "Could not restore the worktree: original path is occupied; move it before retrying";
+    const mutation = { session: snap("a"), cursor: { epoch: "boot", revision: 12n } };
+    restoreMock.mockResolvedValueOnce({ ok: true, mutation }).mockResolvedValueOnce({ ok: false, message });
+    const applySessionMutation = vi.fn();
+    const notify = notifier();
+
+    expect(await restoreSessions(["a", "b"], { applySessionMutation, notify })).toBe(false);
+    expect(applySessionMutation).toHaveBeenCalledExactlyOnceWith(mutation);
+    expect(notify.error).toHaveBeenCalledExactlyOnceWith(message);
+    expect(notify.info).not.toHaveBeenCalled();
+  });
+
   it("surfaces the warnings of a landed trash or restore", async () => {
     const warned = { ...snap("a"), warnings: ["submodule x is not repointed"] } as SessionResponse;
     trashMock.mockResolvedValue(warned);
-    restoreMock.mockResolvedValue({ session: warned, cursor: { epoch: "boot", revision: 12n } });
+    restoreMock.mockResolvedValue({
+      ok: true,
+      mutation: { session: warned, cursor: { epoch: "boot", revision: 12n } },
+    });
     const notify = notifier();
     await trashSessions(["a"], { applySession: vi.fn(), onError: vi.fn(), notify });
     await restoreSessions(["a"], { applySessionMutation: vi.fn(), notify });

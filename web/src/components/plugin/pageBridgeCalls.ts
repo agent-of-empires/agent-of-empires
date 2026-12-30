@@ -92,10 +92,15 @@ export async function runCall(call: BridgeCall, pluginId: string, host: PageHost
       await requireListed(pluginId, call.sessionId, sendOnce());
       if (!(await setSessionArchive(call.sessionId, true))) throw new Error("archive failed");
       return null;
-    case "session.trash":
+    case "session.trash": {
       await requireListed(pluginId, call.sessionId, sendOnce());
-      if (!(await trashSession(call.sessionId))) throw new Error("trash failed");
+      const result = await trashSession(call.sessionId);
+      if (!result) throw new Error("trash failed");
+      if (result.warnings?.length) {
+        throw new Error(`Session moved to Trash, but: ${result.warnings.join("; ")}`);
+      }
       return null;
+    }
     case "session.contextMenu": {
       await requireListed(pluginId, call.sessionId);
       const { sessionId, x, y, items } = call;

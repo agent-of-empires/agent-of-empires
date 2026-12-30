@@ -407,9 +407,19 @@ describe("SuggestionsView", () => {
       expect(onPrepare.onOpenSession).toHaveBeenCalledWith("sess-1");
     });
 
-    it("a prompt blocked by folder trust: Turn on pre-trust, then Try again trashes that Session and starts anew", async () => {
+    it("a prompt blocked by folder trust: Try again reports a Trash relocation failure before starting anew", async () => {
       updateSettings.mockResolvedValue("committed");
-      trashSession.mockResolvedValue({});
+      const warning = "Trash destination is occupied; move those files before retrying";
+      const info = vi.fn();
+      toastBus.handler = {
+        push: vi.fn(),
+        error: vi.fn(),
+        info,
+        openLink: vi.fn(),
+        action: vi.fn(),
+        infoAction: vi.fn(),
+      };
+      trashSession.mockResolvedValue({ warnings: [warning] });
       startSuggestion.mockResolvedValue({ kind: "started", sessionId: "s2", title: "Fix lifecycle" });
       await open(snapshot({ items: [{ ...item, started_session: started }] }), {
         sessions: [
@@ -433,6 +443,8 @@ describe("SuggestionsView", () => {
       fireEvent.click(await within(row).findByRole("button", { name: "Try again" }));
       await waitFor(() => expect(startSuggestion).toHaveBeenCalledWith("github", "issue-1", {}));
       expect(trashSession).toHaveBeenCalledWith("sess-1");
+      expect(info).toHaveBeenCalledWith(warning);
+      expect(info.mock.invocationCallOrder[0]).toBeLessThan(startSuggestion.mock.invocationCallOrder[0]!);
       expect(trashSession.mock.invocationCallOrder[0]).toBeLessThan(startSuggestion.mock.invocationCallOrder[0]!);
     });
 

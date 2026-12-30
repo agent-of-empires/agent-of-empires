@@ -1,4 +1,4 @@
-import { test, expect } from "./helpers/mockedTest";
+import { test, expect, pressShortcut } from "./helpers/mockedTest";
 import type { Locator, Page } from "@playwright/test";
 import {
   confirmDelete,
@@ -162,17 +162,27 @@ test.describe("Empty Trash", () => {
   }
 
   test("purges every trashed workspace after confirm (#3167)", async ({ page }) => {
-    const handle = await installTrashMocks(page, [
+    const keptMessage = "Worktree preserved at /tmp/sess-a; 'main' is a default branch of its repository";
+    const handle = await installTrashMocks(
+      page,
+      [
+        {
+          id: "sess-a",
+          branch: "feat/a",
+          mainRepoPath: "/tmp/sess-a",
+          trashed: true,
+          cleanableWorktree: true,
+          sandboxed: true,
+        },
+        { id: "sess-b", branch: "feat/b", mainRepoPath: "/tmp/sess-b", trashed: true },
+      ],
       {
-        id: "sess-a",
-        branch: "feat/a",
-        mainRepoPath: "/tmp/sess-a",
-        trashed: true,
-        cleanableWorktree: true,
-        sandboxed: true,
+        deleteMessages: {
+          "sess-a": [keptMessage],
+          "sess-b": ["Worktree kept; another session references /tmp/sess-b"],
+        },
       },
-      { id: "sess-b", branch: "feat/b", mainRepoPath: "/tmp/sess-b", trashed: true },
-    ]);
+    );
     await page.goto("/");
     await openTrash(page, 2);
 
@@ -198,6 +208,11 @@ test.describe("Empty Trash", () => {
       delete_branch: false,
       delete_sandbox: false,
     });
+    await expect(page.getByText("Emptied trash", { exact: true })).toBeVisible();
+    await expect(
+      page.getByText(`Files or branches were kept for 2 trash entries. One: ${keptMessage}`, { exact: true }),
+    ).toBeVisible();
+    await expect(trashRows(page)).toHaveCount(0);
     await expect(trashToggle(page)).toHaveCount(0, { timeout: 10_000 });
   });
 
@@ -251,6 +266,37 @@ test.describe("Delete active session", () => {
     await expect(page).not.toHaveURL(/\/session\/sess-active/, { timeout: 10_000 });
     await expect(row).toHaveCount(0, { timeout: 10_000 });
   });
+});
+
+test("palette Trash shows a failed relocation reason and a refused Restore keeps the row in Trash", async ({
+  page,
+}) => {
+  const reason = "Trash destination is occupied; move those files before retrying";
+  const refusal = "Could not restore the worktree: original path is occupied; move it before retrying";
+  const handle = await installTrashMocks(
+    page,
+    [{ id: "blocked-relocation", title: "blocked relocation", trashed: false }],
+    {
+      trashRelocationFailures: { "blocked-relocation": reason },
+      restoreRefusals: { "blocked-relocation": refusal },
+    },
+  );
+  await page.goto("/session/blocked-relocation");
+  await expect(sessionRows(page).filter({ hasText: "blocked relocation" })).toBeVisible();
+  await pressShortcut(page, "ControlOrMeta+k");
+  await page.getByPlaceholder("Search actions, sessions, settings…").fill("Trash blocked relocation");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => handle.trashedIds).toEqual(["blocked-relocation"]);
+  await expect(page.getByText(reason, { exact: true })).toBeVisible();
+
+  await openTrash(page, 1);
+  const row = trashRows(page).filter({ hasText: "blocked relocation" });
+  await row.getByTestId("sidebar-trash-restore").click();
+  await expect.poll(() => handle.restoredIds).toEqual(["blocked-relocation"]);
+  await expect(page.getByText(refusal, { exact: true })).toBeVisible();
+  await expect(row).toBeVisible();
+  await expect(sessionRows(page).filter({ hasText: "blocked relocation" })).toHaveCount(0);
+  expect(handle.deletedIds).toEqual([]);
 });
 
 test("mixed workspace recovery targets only its unfinished Trash member", async ({ page }) => {

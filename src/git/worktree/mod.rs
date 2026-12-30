@@ -31,7 +31,7 @@ const WORKTREE_LOCK_REASON: &str = "aoe-managed worktree (prevents cross-boundar
 
 /// File in a worktree's admin directory marking a purge in progress. Listings skip a marked
 /// worktree so no session can adopt it; its lock and git's dirty refusal are untouched.
-const PURGE_MARKER: &str = "aoe-purge";
+pub(crate) const PURGE_MARKER: &str = "aoe-purge";
 const PURGE_CLAIM: &str = "aoe-purge.claim";
 
 /// An `flock` on a marked worktree's claim file, held by whoever is finishing its purge. A marked

@@ -50,6 +50,11 @@ export interface TrashHandle {
 
 export interface TrashMockOptions {
   failDeleteIds?: string[];
+  deleteMessages?: Record<string, string[]>;
+  /** Trash metadata commits, but relocating the worktree fails with this reason. */
+  trashRelocationFailures?: Record<string, string>;
+  /** Restore refuses before changing the trashed session. */
+  restoreRefusals?: Record<string, string>;
   /** Ids another lifecycle operation holds: reported under `busy`, never deleted. */
   busyDeleteIds?: string[];
   /** Mirror the server's owner-last teardown: reorder ids and abort on the first failure. */
@@ -153,6 +158,14 @@ export async function installTrashMocks(
         if (r.request().method() !== "POST") return r.fulfill({ status: 400 });
         log.push(s.id);
         if (trashed && handle.failTrash) return r.fulfill({ status: 500, body: "boom" });
+        const refusal = !trashed && opts.restoreRefusals?.[s.id];
+        if (refusal) {
+          return r.fulfill({
+            status: 409,
+            headers: { "AoE-Error-Code": "worktree_restore_failed" },
+            json: { error: "worktree_restore_failed", message: refusal },
+          });
+        }
         const previous = state.get(s.id)!;
         const next = {
           ...previous,
@@ -164,9 +177,13 @@ export async function installTrashMocks(
         };
         state.set(s.id, next);
         revision += 1;
+        const reason = trashed && opts.trashRelocationFailures?.[s.id];
         return r.fulfill({
           headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": String(revision) },
-          json: sessionPayload(next),
+          json: {
+            ...sessionPayload(next),
+            ...(reason && { outcome: { relocation: { status: "failed", reason } } }),
+          },
         });
       });
     }
@@ -219,7 +236,7 @@ export async function installTrashMocks(
         deleted,
         failed,
         busy,
-        messages: [],
+        messages: deleted.flatMap((id) => opts.deleteMessages?.[id] ?? []),
       },
     });
   });

@@ -2778,8 +2778,10 @@ function AppContent({
       const feature = SESSION_STATE_FEATURE[action];
       if (feature) reportFeatureUse(feature);
       const result = await run[action]();
-      if (result) applySession(result);
-      else reportError(`Failed to ${action} session`);
+      if (result) {
+        applySession(result);
+        result.warnings?.forEach((warning) => toastBus.handler?.info(warning));
+      } else reportError(`Failed to ${action} session`);
     },
     [applySession, handleRestoreSession],
   );

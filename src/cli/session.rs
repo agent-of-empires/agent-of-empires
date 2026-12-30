@@ -588,6 +588,7 @@ async fn empty_trash(profile: &str) -> Result<()> {
                 let kept = |msg: &&String| {
                     // A branch name can hold any of these words.
                     !(msg.starts_with("Branch '") && msg.ends_with(" deleted"))
+                        && !msg.ends_with(" worktree removed")
                         && ["kept", "preserved", "retained"]
                             .iter()
                             .any(|word| msg.contains(word))

@@ -358,6 +358,28 @@ async fn hand_off<T>(
     }
 }
 
+/// Schedule trash reconciliation and the subsequent retention sweep only after the same handoff
+/// that releases waiting Clients.
+async fn hand_off_and_schedule_trash<T>(
+    state: &Arc<AppState>,
+    termination: &Termination,
+    held: T,
+    try_ready: impl FnMut() -> std::io::Result<()>,
+    sweep: impl Future<Output = ()> + Send + 'static,
+) -> Option<T> {
+    let retained = hand_off(termination, held, try_ready).await;
+    if retained.is_none() && !state.read_only {
+        let state = state.clone();
+        let work = state.runtime.work.clone();
+        work.spawn("server.trash_retention_sweep", async move {
+            // Before the first purge, which needs to know where each checkout is.
+            crate::server::api::reconcile_trashed_worktrees(&state).await;
+            sweep.await;
+        });
+    }
+    retained
+}
+
 /// How long a service manager that reads nothing can delay a start.
 const READY_SEND_LIMIT: Duration = Duration::from_secs(1);
 
@@ -1551,42 +1573,6 @@ pub(crate) async fn start_server(
         work.spawn("server.unused", super::unused::watch(state.clone()));
     }
 
-    // Trash retention sweep.
-    if !state.read_only {
-        let sweep_state = state.clone();
-        let shutdown = state.shutdown.clone();
-        state.runtime.work.spawn("server.trash_retention_sweep", async move {
-            // Before the first purge, which needs to know where each checkout is.
-            crate::server::api::reconcile_trashed_worktrees(&sweep_state).await;
-            while !shutdown.is_cancelled() {
-                let swept_at = tokio::time::Instant::now();
-                crate::server::api::purge_expired_trash(&sweep_state).await;
-                // Q5: reclaim attachment bytes buffered for a queued prompt that
-                // never drained. Removal/clear/drain/session-delete drop these
-                // already, so this only catches the stranded tail.
-                let store = sweep_state.acp_event_store.clone();
-                let pruned = tokio::task::spawn_blocking(move || {
-                    store.prune_pending_attachments_older_than(PENDING_ATTACHMENT_TTL)
-                })
-                .await
-                .unwrap_or(0);
-                if pruned > 0 {
-                    tracing::info!(target: "acp.queue", pruned, "pruned stale queued-prompt attachments past TTL");
-                }
-                // The cadence follows the configured retention, so a sub-hour
-                // window is honoured instead of waiting out a fixed hour.
-                let interval = || async {
-                    tokio::task::spawn_blocking(crate::server::api::trash_sweep_interval)
-                        .await
-                        .unwrap_or(Duration::from_secs(60 * 60))
-                };
-                if !wait_for_trash_sweep(swept_at, interval, &shutdown).await {
-                    break;
-                }
-            }
-        });
-    }
-
     if let Some((lock, candidates)) = recovery_inputs {
         // Background mark-refresher.
         {
@@ -1842,13 +1828,49 @@ pub(crate) async fn start_server(
     // waiting Client selects the next one.
     // In this order, so the report is gone before the next Daemon can write its own.
     let transaction = std::mem::ManuallyDrop::into_inner(transaction);
-    let retained = hand_off(&termination, (progress, transaction), try_notify_ready)
-        .await
-        .map(|(progress, transaction)| {
-            // Only the process exit releases it, after the PID file is gone.
-            std::mem::forget(transaction);
-            progress
-        });
+    let sweep_state = state.clone();
+    let shutdown = state.shutdown.clone();
+    let trash_maintenance = async move {
+        while !shutdown.is_cancelled() {
+            let swept_at = tokio::time::Instant::now();
+            crate::server::api::purge_expired_trash(&sweep_state).await;
+            // Q5: reclaim attachment bytes buffered for a queued prompt that
+            // never drained. Removal/clear/drain/session-delete drop these
+            // already, so this only catches the stranded tail.
+            let store = sweep_state.acp_event_store.clone();
+            let pruned = tokio::task::spawn_blocking(move || {
+                store.prune_pending_attachments_older_than(PENDING_ATTACHMENT_TTL)
+            })
+            .await
+            .unwrap_or(0);
+            if pruned > 0 {
+                tracing::info!(target: "acp.queue", pruned, "pruned stale queued-prompt attachments past TTL");
+            }
+            // The cadence follows the configured retention, so a sub-hour
+            // window is honoured instead of waiting out a fixed hour.
+            let interval = || async {
+                tokio::task::spawn_blocking(crate::server::api::trash_sweep_interval)
+                    .await
+                    .unwrap_or(Duration::from_secs(60 * 60))
+            };
+            if !wait_for_trash_sweep(swept_at, interval, &shutdown).await {
+                break;
+            }
+        }
+    };
+    let retained = hand_off_and_schedule_trash(
+        &state,
+        &termination,
+        (progress, transaction),
+        try_notify_ready,
+        trash_maintenance,
+    )
+    .await
+    .map(|(progress, transaction)| {
+        // Only the process exit releases it, after the PID file is gone.
+        std::mem::forget(transaction);
+        progress
+    });
     let _ = handed_off.send(());
     if retained.is_none() {
         tracing::info!(
@@ -2171,11 +2193,22 @@ fn record_daemon_endpoint(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
     async fn startup_does_not_wait_for_trash_maintenance() -> anyhow::Result<()> {
+        use crate::daemon::lifecycle::Transaction;
+        use std::os::unix::net::UnixDatagram;
+
         let _guard = crate::session::test_support::isolate_app_dir();
-        let app_dir = crate::session::get_app_dir()?;
+        let app_dir = crate::session::get_app_dir()?.canonicalize()?;
+        let notify_path = app_dir.join("notify.sock");
+        let systemd = UnixDatagram::bind(&notify_path)?;
+        systemd.set_nonblocking(true)?;
+        let _env = crate::session::test_support::EnvGuard::set(&[(
+            "NOTIFY_SOCKET",
+            notify_path.as_os_str(),
+        )]);
         crate::tmux::tool_retirement::initialize(&app_dir)?;
         crate::session::purge_owners::initialize(&app_dir)?;
         let main_repo = app_dir.join("main");
@@ -2187,7 +2220,7 @@ mod tests {
         crate::git::GitWorktree::new(main_repo.clone())?
             .create_worktree("trashed", &checkout, true, None)?;
         let mut row = crate::session::Instance::new("trashed", &checkout.to_string_lossy());
-        row.source_profile = "default".into();
+        row.source_profile = "test".into();
         row.worktree_info = Some(crate::session::WorktreeInfo {
             branch: "trashed".into(),
             main_repo_path: main_repo.to_string_lossy().into_owned(),
@@ -2196,19 +2229,71 @@ mod tests {
             base_branch: None,
         });
         crate::session::trash::mark_and_trash(&mut row);
+        // Model a completed move whose updated pointer was not saved. Reconciliation only heals
+        // that pointer, so neither the fixture nor maintenance needs to probe a tmux server.
+        let holding = crate::session::trash::trash_holding_path(&checkout, &row.id).unwrap();
+        std::fs::create_dir_all(holding.parent().unwrap())?;
+        crate::git::GitWorktree::new(main_repo)?.move_worktree(&checkout, &holding)?;
         let id = row.id.clone();
         let due =
             crate::session::trash::rows_needing_reconcile(std::slice::from_ref(&row), || false);
         assert_eq!(due, std::slice::from_ref(&id));
-        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        let storage = crate::session::Storage::new_unwatched("test")?;
+        // Recovery is unrelated and would try to warm a tmux server.
+        let _recovery = crate::session::recovery::try_acquire_recovery_lock()?.unwrap();
         let lock = state.instance_lock(&id).await;
-        let _busy = lock.lock().await;
-
-        let prepared = tokio::time::timeout(Duration::from_secs(30), prepare_sessions(&state));
-        assert!(prepared.await?.is_some());
+        let busy = lock.lock().await;
+        let termination = Termination::default();
+        let transaction = Transaction::try_acquire()?;
+        let (completed, mut maintenance_done) = tokio::sync::oneshot::channel();
+        let startup = async {
+            let (inventory, _) = prepare_sessions(&state)
+                .await
+                .expect("startup was cancelled");
+            assert!(inventory.is_some(), "startup skipped session repairs");
+            hand_off_and_schedule_trash(
+                &state,
+                &termination,
+                transaction,
+                try_notify_ready,
+                async move {
+                    let _ = completed.send(());
+                },
+            )
+            .await
+        };
+        assert!(tokio::time::timeout(Duration::from_secs(30), startup)
+            .await
+            .expect("readiness waited for the held trash row")
+            .is_none());
+        let mut buf = [0; 128];
+        let bytes = systemd.recv(&mut buf)?;
+        assert!(buf[..bytes].starts_with(b"READY=1\n"));
+        // Waiting clients can now take the lifecycle lock while reconciliation still can't finish.
+        drop(Transaction::try_acquire()?);
+        assert!(matches!(
+            maintenance_done.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        drop(busy);
+        tokio::time::timeout(Duration::from_secs(30), maintenance_done)
+            .await
+            .expect("maintenance did not finish after releasing the trash row")?;
+        let repaired = storage
+            .load()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        assert_eq!(std::path::Path::new(&repaired.project_path), holding);
+        assert_eq!(
+            repaired.pre_trash_project_path.as_deref(),
+            checkout.to_str()
+        );
 
         state.shutdown.cancel();
         assert!(prepare_sessions(&state).await.is_none());
+        state.runtime.work.drain().await;
         Ok(())
     }
 

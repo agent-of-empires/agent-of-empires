@@ -590,7 +590,7 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/sessions/s1/restore",
     () => api.restoreSession("s1"),
-    { respond: runtimeJson(session), result: { session, cursor } },
+    { respond: runtimeJson(session), result: { ok: true, mutation: { session, cursor } } },
   ],
   ["POST /api/sessions/s1/stop", () => api.stopSession("s1"), { respond: json(session), result: session }],
   [
@@ -1825,12 +1825,48 @@ describe("login", () => {
 describe("session mutation messages", () => {
   it.each([
     ["trashSession", () => api.trashSession("s1"), { relocation: { status: "relocated", warning: "w" } }],
-    ["restoreSession", async () => (await api.restoreSession("s1"))?.session, { status: "restored", warning: "w" }],
+    [
+      "restoreSession",
+      async () => {
+        const result = await api.restoreSession("s1");
+        return result.ok ? result.mutation.session : null;
+      },
+      { status: "restored", warning: "w" },
+    ],
   ])("%s folds a degraded move warning into warnings", async (_name, call, outcome) => {
     fetchSpy.mockResolvedValueOnce(runtimeJson({ ...session, outcome }));
     expect((await call())?.warnings).toEqual(["w"]);
     fetchSpy.mockResolvedValueOnce(runtimeJson({ ...session, outcome: { status: "restored" } }));
     expect((await call())?.warnings).toBeUndefined();
+  });
+
+  it("initial Trash preserves a failed relocation reason just like Retry", async () => {
+    const reason = "Trash destination is occupied; move those files before retrying";
+    const trashed = {
+      ...session,
+      trashed_at: "2026-01-01T00:00:00Z",
+      outcome: { relocation: { status: "failed", reason } },
+    };
+    fetchSpy.mockResolvedValueOnce(runtimeJson(trashed));
+    expect(await api.trashSession("s1")).toMatchObject({ trashed_at: trashed.trashed_at, warnings: [reason] });
+    fetchSpy.mockResolvedValueOnce(runtimeJson(trashed));
+    const retry = await api.retryTrashSession(
+      "s1",
+      { expected_profile: "default", expected_generation: 1 },
+      cursor.epoch,
+    );
+    expect(retry).toMatchObject({ outcome: "committed", message: reason });
+  });
+
+  it("Restore preserves the daemon's actionable worktree refusal", async () => {
+    const message = "Could not restore the worktree: original path is occupied; move it before retrying";
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "worktree_restore_failed", message }), {
+        status: 409,
+        headers: { "content-type": "application/json", "AoE-Error-Code": "worktree_restore_failed" },
+      }),
+    );
+    expect(await api.restoreSession("s1")).toEqual({ ok: false, message });
   });
 });
 

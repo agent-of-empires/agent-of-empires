@@ -227,7 +227,8 @@ fn submodule_pointer(checkout: &Path) -> Result<Option<PathBuf>> {
             }
         }
     }
-    let contents = std::fs::read(&gitfile).map_err(|error| unread(error.to_string()))?;
+    let contents = crate::git::cleanup::read_regular_metadata(&gitfile)
+        .map_err(|error| unread(error.to_string()))?;
     let named = contents
         .strip_prefix(b"gitdir:")
         .map(<[u8]>::trim_ascii)
@@ -732,15 +733,16 @@ impl GitWorktree {
             let Some(pointer) = submodule_pointer(&checkout)? else {
                 continue;
             };
-            let names_gitdir = |pointer: &Path| {
-                crate::git::template::lexical_normalize(pointer)
-                    .canonicalize()
-                    .is_ok_and(|named| named == gitdir)
-            };
-            let before_move = pointer
+            let resolve =
+                |pointer: &Path| crate::git::template::lexical_normalize(pointer).canonicalize();
+            let current = resolve(&pointer);
+            let original = pointer
                 .strip_prefix(&checkout)
-                .map(|pointer| from.join(relative).join(pointer));
-            if names_gitdir(&pointer) || before_move.is_ok_and(|pointer| names_gitdir(&pointer)) {
+                .ok()
+                .and_then(|pointer| resolve(&from.join(relative).join(pointer)).ok());
+            if current.as_ref().is_ok_and(|named| named == &gitdir)
+                || original.as_ref() == Some(&gitdir)
+            {
                 Self::repoint_submodule(
                     to,
                     &SubmoduleCheckout {
@@ -748,6 +750,16 @@ impl GitWorktree {
                         gitdir,
                     },
                 )?;
+            } else if current
+                .ok()
+                .filter(|path| path.join("HEAD").is_file() && path.join("config").is_file())
+                .and_then(|path| git2::Repository::open_bare(path).ok())
+                .is_none()
+            {
+                return Err(GitError::WorktreeCommandFailed(format!(
+                    "the submodule link at {} does not name a Git directory; repair it and restore again",
+                    checkout.display()
+                )));
             }
         }
         Ok(())

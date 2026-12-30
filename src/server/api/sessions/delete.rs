@@ -693,7 +693,7 @@ pub(crate) async fn reconcile_worktree_paths(
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return failed;
     }
-    let managed: Vec<(String, String)> = state
+    let candidates: Vec<String> = state
         .instances
         .read()
         .await
@@ -705,20 +705,9 @@ pub(crate) async fn reconcile_worktree_paths(
                     .as_ref()
                     .is_some_and(|info| info.managed_by_aoe)
         })
-        .map(|row| (row.id.clone(), row.project_path.clone()))
+        .map(|row| row.id.clone())
         .collect();
-    let shutdown = state.shutdown.clone();
-    let missing = tokio::task::spawn_blocking(move || {
-        managed
-            .into_iter()
-            .take_while(|_| !shutdown.is_cancelled())
-            .filter(|(_, path)| !std::path::Path::new(path).exists())
-            .map(|(id, _)| id)
-            .collect::<Vec<_>>()
-    })
-    .await
-    .unwrap_or_default();
-    for id in missing {
+    for id in candidates {
         if state.shutdown.is_cancelled() {
             break;
         }
@@ -743,7 +732,11 @@ pub(crate) async fn reconcile_worktree_paths(
                 &profile,
                 None,
             )?;
-            let Some(mut row) = store.load()?.into_iter().find(|row| row.id == worker_id) else {
+            let Some(mut row) = store
+                .load()?
+                .into_iter()
+                .find(|row| row.id == worker_id && !row.is_trashed())
+            else {
                 return Ok(());
             };
             if cityhall && !row.is_structured() {
@@ -772,12 +765,8 @@ pub(crate) async fn reconcile_worktree_paths(
     failed
 }
 
-/// Relocate any trashed managed worktree still sitting in the active dir into
-/// the holding area, and heal a pointer left stale by a crash between the move
-/// and its persist. Backfills rows trashed before relocation existed. Runs
-/// once per daemon, in the background, best-effort and per-session locked; a failure on one
-/// session logs and moves on. The git move is blocking, so it runs off the
-/// async runtime.
+/// Move verified trashed worktrees into holding and repair paths left stale by a crash.
+/// Runs once in the background; a failed row does not stop the rest.
 pub(crate) async fn reconcile_trashed_worktrees(
     state: &Arc<AppState>,
 ) -> std::collections::HashSet<String> {
@@ -1511,8 +1500,9 @@ pub(super) fn order_workspace_deletion(
 
 /// Owner-worktree dirty preflight for a workspace delete, mirroring the
 /// per-session gate in `perform_deletion` so dirty plus non-force stays
-/// all-or-nothing. A worktree kept for a session outside `session_ids` is not
-/// removed, so its dirtiness does not block. Returns the first dirty message.
+/// all-or-nothing. A worktree kept for a session outside `session_ids`, or whose
+/// trash ownership cannot be proven, is not removed, so its dirtiness does not
+/// block. Returns the first dirty message.
 async fn workspace_dirty_message(instance: Instance, session_ids: Vec<String>) -> Option<String> {
     tokio::task::spawn_blocking(move || {
         let ids: Vec<&str> = session_ids.iter().map(String::as_str).collect();
@@ -1528,10 +1518,20 @@ fn workspace_dirty_message_blocking(
     kept: &crate::session::deletion::PathsInUse,
 ) -> Option<String> {
     if let Some(wt) = &instance.worktree_info {
-        let path = std::path::PathBuf::from(&instance.project_path);
-        if wt.managed_by_aoe && !kept.covers(&path) {
-            if let Some(msg) = crate::git::cleanup::dirty_worktree_message(&path) {
-                return Some(msg);
+        if wt.managed_by_aoe {
+            // A completed holding move can precede its saved row pointer. Inspect that proven
+            // checkout before any sibling is removed, without repairing or reserving the owner.
+            let holding = crate::session::trash::owned_holding_checkout(instance);
+            let path = holding
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new(&instance.project_path));
+            if !kept.covers(path)
+                && (holding.is_some()
+                    || !crate::session::deletion::keeps_unverified_trash_checkout(instance))
+            {
+                if let Some(msg) = crate::git::cleanup::dirty_worktree_message(path) {
+                    return Some(msg);
+                }
             }
         }
     }

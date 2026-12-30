@@ -311,26 +311,29 @@ impl GitWorktree {
         Ok(self.worktree_paths_for_branch(branch)?.into_iter().next())
     }
 
-    /// Every registered checkout path holding `branch`; `worktree add --force`
-    /// can register one branch more than once.
+    /// Registered checkout paths holding `branch`. Git 2.36+ lists all of
+    /// them; the older Git fallback can identify at most one.
     fn worktree_paths_for_branch(&self, branch: &str) -> Result<Vec<PathBuf>> {
-        let mut output = run_git(&self.repo_path, ["worktree", "list", "--porcelain", "-z"])?;
-        let mut separator = 0;
+        let output = run_git(&self.repo_path, ["worktree", "list", "--porcelain", "-z"])?;
+        let wanted = format!("refs/heads/{branch}");
         if !output.status.success() {
-            // Git older than 2.36 has no `-z`.
-            output = run_git(&self.repo_path, ["worktree", "list", "--porcelain"])?;
-            separator = b'\n';
-        }
-        if !output.status.success() {
+            // Pre-2.36 parse-options reports this in the C locale (set by run_git).
+            if output.status.code() == Some(129)
+                && output.stdout.is_empty()
+                && output
+                    .stderr
+                    .starts_with(b"error: unknown switch `z'\nusage: git worktree ")
+            {
+                return self.legacy_worktree_paths_for_branch(&wanted);
+            }
             return Err(GitError::WorktreeCommandFailed(format!(
-                "git worktree list --porcelain: {}",
+                "git worktree list --porcelain -z: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
-        let wanted = format!("refs/heads/{branch}");
         let mut raw_path: Option<&[u8]> = None;
         let mut paths = Vec::new();
-        for field in output.stdout.split(|byte| *byte == separator) {
+        for field in output.stdout.split(|byte| *byte == 0) {
             if let Some(bytes) = field.strip_prefix(b"worktree ") {
                 raw_path = Some(bytes);
             } else if field.strip_prefix(b"branch ") == Some(wanted.as_bytes()) {
@@ -340,6 +343,45 @@ impl GitWorktree {
             }
         }
         Ok(paths)
+    }
+
+    fn legacy_worktree_paths_for_branch(&self, wanted: &str) -> Result<Vec<PathBuf>> {
+        let listing = run_git(&self.repo_path, ["worktree", "list", "--porcelain"])?;
+        if !listing.status.success() {
+            return Err(super::command_failed(&listing));
+        }
+        // Pre-2.36 Git prints paths verbatim. An embedded newline can create
+        // extra fields, but it cannot hide Git's own `branch` line. Only use
+        // this listing to rule out ownership, never to extract a pathname.
+        if !listing
+            .stdout
+            .split(|&byte| byte == b'\n')
+            .any(|line| line.strip_prefix(b"branch ") == Some(wanted.as_bytes()))
+        {
+            return Ok(Vec::new());
+        }
+
+        // Available since Git 2.23. Use ref-filter's NUL framing to identify
+        // the checkout. Older Git errors here rather than risking a deletion.
+        let owner = run_git(
+            &self.repo_path,
+            [
+                "for-each-ref",
+                "--sort=refname",
+                "--count=1",
+                "--format=%(refname)%00%(worktreepath)%00",
+                "--",
+                wanted,
+            ],
+        )?;
+        if !owner.status.success() {
+            return Err(super::command_failed(&owner));
+        }
+        Ok(vec![legacy_worktree_path(
+            &listing.stdout,
+            &owner.stdout,
+            wanted,
+        )?])
     }
 
     /// Unlock and prune the one entry git ties to the branch being deleted.
@@ -455,6 +497,32 @@ impl GitWorktree {
         }
         Ok(())
     }
+}
+
+fn legacy_worktree_path(listing: &[u8], owner: &[u8], wanted: &str) -> Result<PathBuf> {
+    let unconfirmed = || {
+        GitError::WorktreeCommandFailed(format!("could not confirm the checkout path for {wanted}"))
+    };
+    let bytes = owner
+        .strip_prefix(wanted.as_bytes())
+        .and_then(|tail| tail.strip_prefix(b"\0"))
+        .and_then(|tail| tail.strip_suffix(b"\0\n"))
+        .filter(|path| !path.contains(&0))
+        .ok_or_else(unconfirmed)?;
+    // ref-filter can also report the bare main repository for its HEAD ref.
+    // Git always prints the main record first, so veto that exact pathname.
+    if listing
+        .strip_prefix(b"worktree ")
+        .and_then(|tail| tail.strip_prefix(bytes))
+        .is_some_and(|tail| tail.starts_with(b"\nbare\n"))
+    {
+        return Err(unconfirmed());
+    }
+    let path = path_from_git_bytes(bytes, "worktree path")?;
+    if !path.is_absolute() {
+        return Err(unconfirmed());
+    }
+    Ok(path)
 }
 
 /// Only a confirmed absence may reap; a `stat` error could hide a live checkout.
@@ -659,6 +727,32 @@ mod tests {
             Some("upstream")
         );
         assert_eq!(git_wt.pick_remote_for_branch("does-not-exist"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_listing_uses_only_the_independently_framed_checkout_path() {
+        let listing = b"worktree /repo.git\nbare\n\nworktree /checkout\nwith spaces \n\
+                        HEAD 0000000000000000000000000000000000000000\nbranch refs/heads/topic\n\n";
+        let wanted = "refs/heads/topic";
+        assert_eq!(
+            legacy_worktree_path(
+                listing,
+                b"refs/heads/topic\0/checkout\nwith spaces \0\n",
+                wanted
+            )
+            .unwrap(),
+            Path::new("/checkout\nwith spaces ")
+        );
+        // Neither the text listing alone nor a ref-filter match for a
+        // different ref or the bare main repository may supply a path.
+        for owner in [
+            &b""[..],
+            b"refs/heads/topic/child\0/another-checkout\0\n",
+            b"refs/heads/topic\0/repo.git\0\n",
+        ] {
+            assert!(legacy_worktree_path(listing, owner, wanted).is_err());
+        }
     }
 
     #[test]
