@@ -1338,9 +1338,18 @@ function withMissingStarts(rows: ActivityRow[], held: Map<string, number>): Acti
   return out;
 }
 
+/** A row a streaming agent appends per chunk. It never settles a prompt or completes a tool. */
+export const isChunkRow = (row: ActivityRow) => row.kind === "message" || row.kind === "thinking";
+
 /** Merge server rows by id, appending unseen ones. */
 export function mergeServerRows(existing: ActivityRow[], incoming: ActivityRow[]): ActivityRow[] {
   if (incoming.length === 0) return existing;
+  const only = incoming[0]!;
+  // A lone chunk is found from the tail, without indexing every row held.
+  if (incoming.length === 1 && isChunkRow(only)) {
+    const at = existing.findLastIndex((r) => r.id === only.id);
+    return at === -1 ? existing.concat(only) : existing.with(at, mergeServerRow(existing[at]!, only));
+  }
   const indexById = new Map<string, number>();
   existing.forEach((r, i) => indexById.set(r.id, i));
   incoming = withMissingStarts(incoming, indexById);
