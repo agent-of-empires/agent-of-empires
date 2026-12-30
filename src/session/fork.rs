@@ -660,7 +660,7 @@ pub fn terminal_fork_seed(
         return Err(unqualified(Some(parent), &parent.session_id));
     };
     // An absence report leaves the binding known. An id pinned since is the user's assertion.
-    if matches!(source.resume_intent, crate::session::ResumeIntent::Default)
+    if !matches!(source.resume_intent, crate::session::ResumeIntent::Use(_))
         && source
             .launch_reported_unwritten(&parent.session_id)
             .is_some()

@@ -3309,6 +3309,15 @@ sandbox = "pane_scoped"
                 ..
             }
         ));
+        // Clearing the target asserts nothing about the recorded id.
+        absent.resume_intent = crate::session::ResumeIntent::Cleared;
+        assert!(matches!(
+            refusal(&absent),
+            crate::session::fork::ForkDenied::UnqualifiedParent {
+                preallocated: true,
+                ..
+            }
+        ));
         absent.resume_intent = crate::session::ResumeIntent::Use("minted".into());
         absent.resume_binding = absent.agent_session_binding.clone();
         assert!(matches!(
