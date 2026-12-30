@@ -133,6 +133,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
         `launch environment: ${launchEnv.map(([key, value]) => `${key}=${displayEnvValue(value)}`).join(", ")}`,
       );
     if (launch.aliases?.length) details.push(`aliases: ${launch.aliases.join(", ")}`);
+    if (launch.fork) details.push(`fork: ${launch.fork.args}`);
     const argv = launch.managed_argv;
     if (argv) {
       for (const [label, list] of [
@@ -210,6 +211,9 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
   const acp = agent.acp;
   if (acp) {
     details.push(`Provides ACP agent ${acp.id} (${acp.display_name}) through proxy ${acp.proxy.command}`);
+    if (acp.structured_fork !== undefined) {
+      details.push(`ACP Structured view fork: ${acp.structured_fork ? "yes" : "no"}`);
+    }
     if (acp.aliases?.length) details.push(`ACP aliases: ${acp.aliases.join(", ")}`);
     if (acp.adapter_args?.length) details.push(`ACP adapter arguments: ${acp.adapter_args.map(displayArg).join(" ")}`);
     if (acp.adapter) {
@@ -252,6 +256,9 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
       details.push(`ACP modes: ${acp.profile.modes.map((m) => `${m.id} (${m.approval_class})`).join(", ")}`);
     }
     if (acp.profile?.initial_mode) details.push(`ACP initial mode: ${acp.profile.initial_mode}`);
+    if (acp.transcript_shared_with_cli !== undefined) {
+      details.push(`ACP conversation resumable in the agent's CLI: ${acp.transcript_shared_with_cli ? "yes" : "no"}`);
+    }
     details.push(
       `ACP failure policy: ${acp.failure_policy === "refuse" ? "refuse the session" : "start on the neutral boot"}`,
     );

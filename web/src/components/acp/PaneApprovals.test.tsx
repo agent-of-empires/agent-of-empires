@@ -3,7 +3,7 @@
 // the endpoint answers it through the agent's plugin, so the POST body is the pin.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { PaneApprovals } from "./PaneApprovals";
 import type { PendingApprovalSummary } from "../../lib/types";
@@ -64,7 +64,8 @@ describe("PaneApprovals", () => {
     fireEvent.click(allow);
 
     const retry = await screen.findByRole("button", { name: /Retry Allow/ });
-    expect(document.activeElement).toBe(retry);
+    // Retry shows one step before the effect that focuses it.
+    await waitFor(() => expect(document.activeElement).toBe(retry));
   });
 
   it("keeps focus elsewhere when the accepted card turns into Retry", async () => {
@@ -76,13 +77,16 @@ describe("PaneApprovals", () => {
     );
     render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);
 
-    fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
+    const allow = screen.getByRole("button", { name: /Allow/ });
+    allow.focus();
+    fireEvent.click(allow);
     const elsewhere = document.createElement("button");
     document.body.appendChild(elsewhere);
     elsewhere.focus();
-    release();
+    // Runs the focus effect too, so a stolen focus shows.
+    await act(async () => release());
 
-    await screen.findByRole("button", { name: /Retry Allow/ });
+    screen.getByRole("button", { name: /Retry Allow/ });
     expect(document.activeElement).toBe(elsewhere);
     elsewhere.remove();
   });
@@ -121,8 +125,8 @@ describe("PaneApprovals", () => {
     expect(deny.getAttribute("aria-disabled")).toBe("true");
     expect(document.activeElement).toBe(deny);
 
-    release();
-    expect((await screen.findByTestId("pane-approval-error")).textContent).toBe("that approval is no longer pending");
+    await act(async () => release());
+    expect(screen.getByTestId("pane-approval-error").textContent).toBe("that approval is no longer pending");
     expect(deny.getAttribute("aria-disabled")).toBeNull();
     expect(document.activeElement).toBe(deny);
   });
@@ -147,7 +151,7 @@ describe("PaneApprovals", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    expect((await screen.findByTestId("pane-approval-error")).textContent).toBe("Session not found");
+    await waitFor(() => expect(screen.getByTestId("pane-approval-error").textContent).toBe("Session not found"));
     expect(screen.getByTestId("pane-approval")).toBeTruthy();
   });
 
@@ -157,7 +161,9 @@ describe("PaneApprovals", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    expect((await screen.findByTestId("pane-approval-error")).textContent).toBe("Server is in read-only mode");
+    await waitFor(() =>
+      expect(screen.getByTestId("pane-approval-error").textContent).toBe("Server is in read-only mode"),
+    );
   });
 
   it("turns a wake failure into a retry for that choice and preserves it across refresh", async () => {
@@ -172,7 +178,7 @@ describe("PaneApprovals", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    expect((await screen.findByTestId("pane-approval-error")).textContent).toContain("not woken");
+    await waitFor(() => expect(screen.getByTestId("pane-approval-error").textContent).toContain("not woken"));
     expect(screen.getByRole("button", { name: /Retry Allow/ })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /^Deny$/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /^Allow$/ })).toBeNull();
@@ -205,9 +211,11 @@ describe("PaneApprovals", () => {
 
     const allow = screen.getByRole("button", { name: /Allow/ });
     allow.focus();
-    fireEvent.click(allow);
+    await act(async () => {
+      fireEvent.click(allow);
+    });
 
-    const status = await screen.findByTestId("pane-approval-error");
+    const status = screen.getByTestId("pane-approval-error");
     expect(status.textContent).toContain("not confirmed");
     expect(status.getAttribute("role")).toBe("status");
     expect(status.getAttribute("aria-live")).toBe("polite");

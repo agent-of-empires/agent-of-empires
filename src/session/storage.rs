@@ -1190,13 +1190,21 @@ pub fn acquire_recovery_identity_lock() -> Result<StorageFlock> {
 /// rekeying finishes. Keeping it separate from lifecycle locks limits its
 /// scope to title writers while still covering cross-profile moves.
 pub fn acquire_session_title_lock(instance_id: &str) -> Result<StorageFlock> {
+    let name = session_title_lock_name(instance_id)?;
+    acquire_storage_flock(&get_app_dir()?, &name)
+}
+
+pub fn try_acquire_session_title_lock(instance_id: &str) -> Result<Option<StorageFlock>> {
+    let name = session_title_lock_name(instance_id)?;
+    try_acquire_storage_flock(&get_app_dir()?, &name)
+}
+
+fn session_title_lock_name(instance_id: &str) -> Result<String> {
     super::validate_instance_id(instance_id)
         .context("refusing session title lock for invalid instance id")?;
-    acquire_storage_flock(
-        &get_app_dir()?,
-        &format!("{SESSION_TITLE_LOCK_PREFIX}{instance_id}.lock"),
-    )
+    Ok(format!("{SESSION_TITLE_LOCK_PREFIX}{instance_id}.lock"))
 }
+
 pub struct TerminalHandoffDriver {
     session_id: String,
     _flock: StorageFlock,
@@ -1863,6 +1871,16 @@ pub struct WorkspaceOrdering {
 #[error("{0}")]
 pub struct ProfileMoveRejected(&'static str);
 
+const MEMBERSHIP_CHANGED_WHILE_PENDING: &str =
+    "group membership changed while the cross-profile move was pending";
+
+impl ProfileMoveRejected {
+    /// The Group's Sessions changed after the caller collected them.
+    pub fn is_membership_change(&self) -> bool {
+        self.0 == MEMBERSHIP_CHANGED_WHILE_PENDING
+    }
+}
+
 #[derive(Debug)]
 pub struct ProfileMoveCommit {
     pub source: (Vec<Instance>, Vec<Group>),
@@ -2243,12 +2261,14 @@ impl Storage {
         )
     }
 
+    /// The title of another Session that works in `checkout`.
     pub fn checkout_claimed_elsewhere(
         selected: &Path,
         id: &str,
         checkout: &Path,
         include_descendants: bool,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
+        let mut claimant = None;
         Self::any_peer_claim(selected, id, |row| {
             let paths = std::iter::once(row.project_path)
                 .chain(row.pre_trash_project_path)
@@ -2262,6 +2282,7 @@ impl Storage {
                         if path == checkout
                             || (include_descendants && path.starts_with(checkout)) =>
                     {
+                        claimant = Some(row.title);
                         return Ok(true);
                     }
                     Ok(_) => {}
@@ -2274,7 +2295,8 @@ impl Storage {
                 }
             }
             Ok(false)
-        })
+        })?;
+        Ok(claimant)
     }
 
     pub fn any_peer_claim(
@@ -2690,6 +2712,23 @@ impl Storage {
         self.load_complete_with_groups_inner(None)
     }
 
+    pub fn try_load_complete_with_groups(&self) -> Result<Option<(Vec<Instance>, Vec<Group>)>> {
+        let files = self
+            .files
+            .as_deref()
+            .context("profile store is not bound")?;
+        let (file, _) = files
+            .directory
+            .open_lock(std::ffi::OsStr::new(STORAGE_LOCK_FILENAME))?;
+        match FileExt::try_lock_shared(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let _flock = StorageFlock { file };
+        self.read_complete_bundle(files, None).map(Some)
+    }
+
     pub fn load_complete_with_groups_cached(
         &self,
         cache: &mut SessionsFileCache,
@@ -2713,6 +2752,14 @@ impl Storage {
             .directory
             .open_lock(std::ffi::OsStr::new(STORAGE_LOCK_FILENAME))?;
         let _flock = acquire_open_storage_shared_flock(file, &path)?;
+        self.read_complete_bundle(files, cache)
+    }
+
+    fn read_complete_bundle(
+        &self,
+        files: &ProfileFiles,
+        cache: Option<&mut SessionsFileCache>,
+    ) -> Result<(Vec<Instance>, Vec<Group>)> {
         let instances = match cache {
             Some(cache) => self.load_cached_instances(files, ReadPolicy::Complete(files), cache)?,
             None => self.load_instances(ReadPolicy::Complete(files))?,
@@ -2747,6 +2794,32 @@ impl Storage {
         self.files
             .as_ref()
             .is_some_and(|files| files.sessions.is_alias() || files.groups.is_alias())
+    }
+
+    pub fn verify_exclusive_profile_data(&self) -> Result<()> {
+        let own = self
+            .files
+            .as_deref()
+            .context("profile store is not bound")?;
+        own.verify_current(&self.sessions_path)?;
+        anyhow::ensure!(
+            !self.has_data_file_aliases(),
+            "Profile data contains aliases"
+        );
+        for profile in super::list_profiles()? {
+            if profile == self.profile() {
+                continue;
+            }
+            let path = super::get_profile_dir_path(&profile)?.join("sessions.json");
+            let other = ProfileFiles::open(&path, ProfileRootPolicy::Canonical)?;
+            for target in [&own.sessions, &own.groups] {
+                anyhow::ensure!(
+                    !target.same_target(&other.sessions)? && !target.same_target(&other.groups)?,
+                    "Profile data is shared with another profile"
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn verify_bound_profile(&self) -> Result<()> {
@@ -2846,7 +2919,8 @@ impl Storage {
 
     /// Serialize both files before writing groups, then sessions, under the storage locks. A
     /// change to the groups alone leaves the sessions file alone, and a failed sessions write
-    /// restores the groups; notifications follow each write.
+    /// restores the groups; notifications follow each write. An unchanged
+    /// save is still written, which drops the corrupt rows its read set aside.
     pub fn update<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut Vec<Instance>, &mut Vec<Group>) -> Result<R>,
@@ -2864,6 +2938,7 @@ impl Storage {
     }
 
     /// Return the committed rows and groups without rereading after releasing the flock.
+    /// Unchanged rows are not written again unless the file is missing.
     pub fn update_with_snapshot<F, R>(&self, f: F) -> Result<(R, Vec<Instance>, Vec<Group>)>
     where
         F: FnOnce(&mut Vec<Instance>, &mut Vec<Group>) -> Result<R>,
@@ -2964,7 +3039,7 @@ impl Storage {
     {
         let (mut instances, mut groups) = self.load_bundle(policy)?;
         let groups_before = groups.clone();
-        let instances_before = serde_json::to_vec_pretty(&instances)?;
+        let rows_before = instances.clone();
         let observed = super::lifecycle::observing().then(|| {
             let profile = super::config::effective_profile(&self.profile);
             let before = super::lifecycle::rows_of(&instances, &profile);
@@ -2975,7 +3050,13 @@ impl Storage {
         // Serialization failure must leave both files untouched.
         let instances_buf = serde_json::to_vec_pretty(&instances)?;
         let groups_changed = groups != groups_before;
-        let instances_changed = instances_buf != instances_before;
+        let saves_unchanged = !groups_changed
+            && match policy {
+                ReadPolicy::Complete(files) => files.sessions.stamp()?.is_none(),
+                _ => true,
+            };
+        let write_sessions =
+            saves_unchanged || instances_buf != serde_json::to_vec_pretty(&rows_before)?;
         let write_groups = |groups: &[Group]| -> Result<()> {
             let buf = serde_json::to_vec_pretty(groups)?;
             let path = self.sessions_path.with_file_name("groups.json");
@@ -2993,7 +3074,7 @@ impl Storage {
         // Groups first: partial commits leave orphan groups, not missing targets. A group the
         // rows are leaving keeps its place and its hide until they are written.
         let mut staged = groups.clone();
-        if instances_changed {
+        if write_sessions {
             for old in &groups_before {
                 match staged.iter_mut().find(|group| group.path == old.path) {
                     Some(group) => group.hidden_at = group.hidden_at.or(old.hidden_at),
@@ -3006,7 +3087,7 @@ impl Storage {
             #[cfg(test)]
             test_crash_point("update-groups");
         }
-        if instances_changed || !groups_changed {
+        if write_sessions {
             if let Err(error) = self.replace_sessions(policy, &instances_buf) {
                 if groups_changed {
                     write_groups(&groups_before).with_context(|| {
@@ -3015,10 +3096,13 @@ impl Storage {
                 }
                 return Err(error);
             }
+            self.file_watch.notify_local_change(&self.sessions_path);
+        }
+        // A skipped write syncs too: an earlier replacement may have failed to.
+        if write_sessions || !groups_changed {
             if let Some(files) = self.profile_files(policy) {
                 files.sessions.sync_parent()?;
             }
-            self.file_watch.notify_local_change(&self.sessions_path);
         }
         if staged != groups {
             if let Err(error) = write_groups(&groups) {
@@ -3266,10 +3350,7 @@ impl Storage {
                 }
             }
             if locked_members != ids {
-                return Err(ProfileMoveRejected(
-                    "group membership changed while the cross-profile move was pending",
-                )
-                .into());
+                return Err(ProfileMoveRejected(MEMBERSHIP_CHANGED_WHILE_PENDING).into());
             }
         }
         {
@@ -5006,6 +5087,43 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_update_saves_unchanged_sessions_only_when_the_file_is_missing() -> Result<()> {
+        let root = tempdir()?;
+        let storage = Storage::new_for_test_path("unchanged", root.path().join("sessions.json"));
+        storage.update(|rows, _| {
+            let mut row = Instance::new("kept", "/tmp/kept");
+            for tool in ["codex", "gemini", "opencode"] {
+                row.prior_tool_session_ids
+                    .insert(tool.into(), Default::default());
+            }
+            rows.push(row);
+            Ok(())
+        })?;
+
+        let failure = storage.fail_writes_for_test();
+        let ((), rows, _) = storage.update_with_snapshot(|_, _| Ok(()))?;
+        assert_eq!(rows.len(), 1);
+        assert!(storage
+            .update_with_snapshot(|rows, _| {
+                rows[0].title = "renamed".into();
+                Ok(())
+            })
+            .is_err());
+        drop(failure);
+
+        super::super::anchored_fs::FAIL_SYNC_ONCE.set(Some(root.path().to_path_buf()));
+        assert!(
+            storage.update_with_snapshot(|_, _| Ok(())).is_err(),
+            "a skipped write still syncs the folder"
+        );
+
+        fs::remove_file(storage.sessions_path())?;
+        storage.update_with_snapshot(|_, _| Ok(()))?;
+        assert_eq!(fs::read(storage.sessions_path())?, b"[]");
+        Ok(())
+    }
+
+    #[test]
     fn locked_update_concurrent_writers_lose_no_updates() {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("counter.txt");
@@ -5862,6 +5980,17 @@ mod tests {
             (fs::read(&storage.sessions_path)?, fs::read(&groups_path)?),
             before
         );
+
+        let _failure = storage.fail_writes_for_test();
+        storage.update(|_instances, groups| {
+            groups.push(Group::new("added-group", "added/path"));
+            Ok(())
+        })?;
+        assert!(
+            storage.update(|_instances, _groups| Ok(())).is_err(),
+            "an unchanged save still writes the sessions file"
+        );
+        assert_eq!(fs::read(&storage.sessions_path)?, before.0);
         Ok(())
     }
 

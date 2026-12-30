@@ -18,6 +18,8 @@ type Props = {
   | {
       toStructured: false;
       sessionId: string;
+      /** The user confirmed; the switch request has not been sent yet. */
+      onConfirm?: () => void;
       /** The switch succeeded; the caller closes the dialog. */
       onSwitched: () => void;
     }
@@ -30,6 +32,7 @@ export function SwitchViewDialog(props: Props) {
     <ToTerminalDialog
       sessionTitle={props.sessionTitle}
       sessionId={props.sessionId}
+      onConfirm={props.onConfirm}
       onSwitched={props.onSwitched}
       onCancel={props.onCancel}
     />
@@ -124,11 +127,13 @@ type Check =
 function ToTerminalDialog({
   sessionTitle,
   sessionId,
+  onConfirm,
   onSwitched,
   onCancel,
 }: {
   sessionTitle: string;
   sessionId: string;
+  onConfirm?: () => void;
   onSwitched: () => void;
   onCancel: () => void;
 }) {
@@ -160,6 +165,7 @@ function ToTerminalDialog({
     if (check.status !== "ready" || !plan || !canConfirm || switching) return;
     setSwitching(true);
     setError(null);
+    onConfirm?.();
     const { context, reason } = check.data;
     const result = await acpDisable(sessionId, plan.conversation, { context, reason });
     if (result.ok) return onSwitched();

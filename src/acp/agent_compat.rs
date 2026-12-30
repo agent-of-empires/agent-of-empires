@@ -265,11 +265,18 @@ impl StartupErrorDetail {
             ),
             Self::MissingAgentInfo {
                 expected_package,
+                required,
                 install_command,
                 ..
-            } => format!(
-                "The connector did not report its package version. aoe requires {expected_package} >={CLAUDE_AGENT_ACP_MIN_VERSION}. Run: {install_command}",
-            ),
+            } => {
+                let requirement = required
+                    .as_ref()
+                    .map(|min| format!(" >={min}"))
+                    .unwrap_or_default();
+                format!(
+                    "The connector did not report its package version. aoe requires {expected_package}{requirement}. Run: {install_command}",
+                )
+            }
             Self::MismatchedAgentName {
                 expected,
                 received,
@@ -342,6 +349,7 @@ pub fn validate(expected: ExpectedAgent, init: &InitializeResponse) -> Result<()
         if policy.fail_on_missing_agent_info {
             return Err(StartupError::MissingAgentInfo {
                 expected_package: policy.expected_name.unwrap_or("(unspecified)").to_string(),
+                required: policy.min_version.as_ref().map(ToString::to_string),
                 install_command,
                 auto_install,
             });
@@ -369,6 +377,7 @@ pub fn validate(expected: ExpectedAgent, init: &InitializeResponse) -> Result<()
                         .expected_name
                         .unwrap_or(info.name.as_str())
                         .to_string(),
+                    required: Some(min.to_string()),
                     install_command,
                     auto_install,
                 });
@@ -690,12 +699,6 @@ mod tests {
             (ClaudeAgentAcp, Some((CLAUDE, "999.0.0")), None),
             (ClaudeAgentAcp, Some((CLAUDE, "0.103.0+build")), None),
             (ClaudeAgentAcp, Some((CLAUDE, "v0.103.0")), None),
-            (ClaudeAgentAcp, None, Some("missing_agent_info")),
-            (
-                ClaudeAgentAcp,
-                Some((CLAUDE, "")),
-                Some("missing_agent_info"),
-            ),
             (
                 ClaudeAgentAcp,
                 Some((CLAUDE, "not-semver")),
@@ -715,7 +718,6 @@ mod tests {
             ),
             (OpenCode, Some(("OpenCode", OPENCODE_MIN_VERSION)), None),
             (OpenCode, Some(("OpenCode", "1.17.9")), None),
-            (OpenCode, None, Some("missing_agent_info")),
             (
                 OpenCode,
                 Some(("opencode", OPENCODE_MIN_VERSION)),
@@ -817,6 +819,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn missing_agent_info_reports_the_launched_adapters_minimum() {
+        for (agent, package, minimum) in [
+            (
+                ExpectedAgent::ClaudeAgentAcp,
+                CLAUDE,
+                CLAUDE_AGENT_ACP_MIN_VERSION,
+            ),
+            (ExpectedAgent::OpenCode, "OpenCode", OPENCODE_MIN_VERSION),
+        ] {
+            for info in [None, Some((package, "  "))] {
+                let err = validate(agent, &init(info)).unwrap_err();
+                assert_eq!(err.kind(), "missing_agent_info");
+                assert!(
+                    err.user_message()
+                        .contains(&format!("{package} >={minimum}")),
+                    "{agent:?}: {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_agent_info_stored_before_required_version_still_reads() {
+        let detail: StartupErrorDetail = serde_json::from_value(serde_json::json!({
+            "kind": "missing_agent_info",
+            "expected_package": "OpenCode",
+            "install_command": "install",
+        }))
+        .expect("an old event reads");
+        assert!(detail
+            .user_message()
+            .contains("requires OpenCode. Run: install"));
+        let written = serde_json::to_value(&detail).expect("serializes");
+        assert!(written.get("required").is_none(), "{written}");
     }
 
     #[test]

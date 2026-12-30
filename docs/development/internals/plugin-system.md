@@ -16,7 +16,9 @@ Host architecture and security boundaries. Plugin authors want [Writing plugins]
 | Host-rendered UI state | `ui_state.rs` |
 | Automation policy | `automation_policy.rs` |
 
-`src/plugin/mod.rs` owns a lazily loaded process-wide registry; reloading it after a config change updates the CLI, TUI, and web views from one `PluginView`. The standalone `aoe-plugin-api` crate is the source of truth for `aoe-plugin.toml`, and parsing is strict: unknown fields, unsupported API versions, invalid ids, and malformed contributions are rejected. `api_version` describes the manifest schema; `aoe_version` constrains the host application.
+`src/plugin/mod.rs` owns a lazily loaded process-wide registry. The selected
+Daemon serves its active command catalog; CLI discovery does not read the
+Client's registry. The standalone `aoe-plugin-api` crate is the source of truth for `aoe-plugin.toml`, and parsing is strict: unknown fields, unsupported API versions, invalid ids, and malformed contributions are rejected. `api_version` describes the manifest schema; `aoe_version` constrains the host application.
 
 Per-plugin settings live under `[plugins."<id>".settings]` in `config.toml` and per-session metadata in `Instance.plugin_meta[<id>]`. Disabling preserves both. Uninstall removes external plugin configuration; stale staged settings must not recreate it or alter a replacement installation.
 
@@ -73,11 +75,15 @@ Every worker needs `runtime.worker`; other capabilities gate host RPCs and are c
 
 ## Contributions
 
-Static manifest contributions are collected from active plugins: settings join the single settings schema and keep plugin ownership, themes resolve within the plugin directory, commands and keybindings are namespaced with core names taking precedence (a plugin command is grafted onto the clap tree as a flat top-level verb, or nested under its `[[command_groups]]` verb, in `src/cli/graft.rs`), status definitions are validated but not rendered by any surface yet, the `pane`, `home-pane`, and `composer-action` slots render typed worker state, and a `page` slot serves its declared HTML entry. `agent_integrations` connects an agent tool to the generic session status and prompt protocol; optional launch metadata expose plugin-provided agents to the CLI, TUI, and dashboard while the host keeps session lifecycle and secure argument handling.
+Static manifest contributions are collected from active plugins: settings join the single settings schema and keep plugin ownership, themes resolve within the plugin directory, commands and keybindings are namespaced with core names taking precedence, status definitions are validated but not rendered by any surface yet, the `pane`, `home-pane`, and `composer-action` slots render typed worker state, and a `page` slot serves its declared HTML entry. `agent_integrations` connects an agent tool to the generic session status and prompt protocol; optional launch metadata expose plugin-provided agents to the CLI, TUI, and dashboard while the host keeps session lifecycle and secure argument handling.
+
+`src/cli/graft.rs` builds flat and grouped aliases only from the selected
+Daemon's catalog entries with [supported CLI opt-in](../../plugin-api.md#cli-invocation-api_version--75).
+Core help and shell completions stay offline.
 
 An `acp` table on an agent integration (API 37, `acp.agent.provide`) adds the plugin's agent to the ACP registry as a `ResolvedAcpAgent` in `src/acp/resolved_agent.rs`, launched behind its declared proxy; the declaration is in the [Plugin API reference](../../plugin-api.md#acp-agent-contribution-api-37).
 
-API 21 agent declarations are resolved against an owned registry snapshot. Built-in agents and configured custom agents retain precedence. A declared OMP capture backend uses the selected pane-scoped context; unsupported contexts never start capture. OMP session capture belongs to its plugin, which publishes the session id through the hook sidecar; core keeps OMP launch, pane detection and store routing, and captures nothing on the plugin's behalf.
+API 21 agent declarations are resolved against an owned registry snapshot. Built-in agents and configured custom agents retain precedence. A declared OMP capture backend uses the selected pane-scoped context; unsupported contexts never start capture. OMP session capture belongs to its plugin, which publishes the session id through the hook sidecar; core keeps OMP launch and store routing, and captures nothing on the plugin's behalf. Core holds no OMP pane adapter: the integration's declared pane rules read the screen, and a host without the plugin reads no pane-derived status. A launch-only fallback does not mask declared rules in content-only captures, and its missing parser is not counted as a pane detector.
 
 Host-rendered slots run no plugin code in a frontend: workers publish typed state, the host stores the latest generation, and the web or daemon-connected TUI renders it; generation ids stop a stopped worker's late cleanup from deleting a newer worker's state. Pane actions return to the worker as JSON-RPC notifications. A `page` is the exception: its own HTML and inline script run in a sandboxed frame with an opaque origin, never on the dashboard origin.
 

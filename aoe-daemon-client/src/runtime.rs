@@ -163,11 +163,20 @@ pub struct RuntimeInfo {
     /// Supports Terminal start with selection fencing and physical pane admission.
     #[serde(default)]
     pub cli_terminal_start: bool,
+    /// Supports local-only, running-only Terminal attach.
+    #[serde(default)]
+    pub cli_terminal_attach: bool,
     /// Supports the Daemon-owned Terminal restart batch.
     #[serde(default)]
     pub cli_terminal_restart_all: bool,
     #[serde(default)]
     pub cli_orphan_session_cleanup: bool,
+    #[serde(default)]
+    pub cli_session_import_per_target: bool,
+    #[serde(default)]
+    pub cli_set_session_id: bool,
+    #[serde(default)]
+    pub cli_worktree_cleanup_guarded: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,

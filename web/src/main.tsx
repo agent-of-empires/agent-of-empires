@@ -1,8 +1,9 @@
-// Import order matters: logging, then token capture, then legacy URL redirect.
+// Import order matters: logging, then token and code capture, then legacy URL redirect.
 import "./logging-init";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./lib/token";
+import "./lib/deviceCode";
 import "./lib/legacySessionRedirect";
 import { BrowserRouter } from "react-router-dom";
 import App from "./App";
@@ -13,6 +14,7 @@ import { installFileEditGuards } from "./lib/fileEditGuard";
 import { markIosStandalone } from "./lib/editingFocus";
 import { recordStoredSessions } from "./hooks/useOrphanSweep";
 import { warnOfStaleIosInstall } from "./lib/staleIosInstall";
+import { fillCachedCountColours } from "./lib/theme";
 import "./index.css";
 
 if ("serviceWorker" in navigator) {
@@ -25,6 +27,7 @@ markIosStandalone();
 recordStoredSessions();
 warnOfStaleIosInstall();
 installFileEditGuards();
+fillCachedCountColours();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

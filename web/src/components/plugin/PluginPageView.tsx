@@ -23,7 +23,7 @@ import { PageDictation } from "./PageDictation";
 import { usePageSpeech } from "./usePageSpeech";
 import { pageBackRef } from "../../lib/pageBackFocus";
 import { isDeepLinkValue } from "../../lib/pluginHref";
-import { usePluginPages } from "../../lib/pluginUiContext";
+import { usePluginPages, usePluginUiRead } from "../../lib/pluginUiContext";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 import { openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
@@ -223,6 +223,7 @@ export function PluginPageView({
   banner,
 }: Props) {
   const pages = usePluginPages();
+  const readUiState = usePluginUiRead();
   const page = pages?.find((p) => p.plugin_id === pluginId && p.id === pageId);
   const opensLinks = page?.capabilities.includes("browser_open") ?? false;
   const link = page?.deep_link && isDeepLinkValue(rawLink) ? rawLink : null;
@@ -249,6 +250,7 @@ export function PluginPageView({
   // Each keyed by its frame, so the next one starts hidden and unexpired.
   const [loadedNonce, setLoadedNonce] = useState<string | null>(null);
   const [stalledNonce, setStalledNonce] = useState<string | null>(null);
+  const viewRef = useRef<HTMLDivElement | null>(null);
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   // A frame's second load is a new document behind the same window, so it no longer holds the handshake.
   const loads = useRef(0);
@@ -256,7 +258,7 @@ export function PluginPageView({
   const port = useRef<MessagePort | null>(null);
   // The modes the page last heard in `context`, so a re-render with the same ones sends nothing.
   const pushedModes = useRef<string | null>(null);
-  // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity.
+  // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity unless the page hands it the nonce.
   const nonce = useRef<string | null>(null);
   // Sent over the open port alone, so a speech call through the window with it comes from the document that has the port, or from one that document gave it to.
   const tapNonce = useRef<string | null>(null);
@@ -490,6 +492,7 @@ export function PluginPageView({
       // A call that outlives its frame must not open a menu over the next one.
       const live: PageHost = {
         workerRequests: host.workerRequests,
+        readUiState,
         openSession: host.openSession,
         openMenu: (r) =>
           port.current === channel ? host.openMenu({ ...r, source: page.title }) : Promise.resolve(null),
@@ -557,7 +560,21 @@ export function PluginPageView({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, webLinks, webImages, speech, speechCalls]);
+  }, [
+    page,
+    pluginId,
+    pageId,
+    readOnly,
+    cityhall,
+    pageUpdated,
+    theme,
+    host,
+    webLinks,
+    webImages,
+    speech,
+    speechCalls,
+    readUiState,
+  ]);
 
   useEffect(
     () =>
@@ -581,7 +598,12 @@ export function PluginPageView({
     }
   };
 
-  const reopen = () => {
+  const reopen = ({ currentTarget }: { currentTarget: HTMLButtonElement }) => {
+    // The button goes away, so the view keeps the keyboard's place. A lasting tabindex would take the focus on any click.
+    if (document.activeElement === currentTarget && viewRef.current) {
+      viewRef.current.tabIndex = -1;
+      viewRef.current.focus({ preventScroll: true });
+    }
     setLost(false);
     setAttempt((a) => a + 1);
   };
@@ -663,7 +685,16 @@ export function PluginPageView({
   }
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden bg-surface-900" data-testid="plugin-page-view">
+    <div
+      ref={viewRef}
+      onBlur={({ target, currentTarget }) => {
+        // The window losing the focus blurs it too, but it stays the active element.
+        if (target === currentTarget && document.activeElement !== currentTarget)
+          currentTarget.removeAttribute("tabindex");
+      }}
+      className="flex-1 flex flex-col overflow-hidden bg-surface-900 outline-none"
+      data-testid="plugin-page-view"
+    >
       <PageHeader
         title={page?.title ?? pageId}
         onBack={onBack}
@@ -724,10 +755,11 @@ function PageHeader({
     <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
       <button
         ref={pageBackRef}
+        data-page-back=""
         type="button"
         onClick={onBack}
         aria-label="Back"
-        className="w-10 h-10 shrink-0 flex items-center justify-center rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
+        className="relative tap-44 w-10 h-10 shrink-0 flex items-center justify-center rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
       >
         <ChevronLeft className="size-5" strokeWidth={1.75} aria-hidden />
       </button>

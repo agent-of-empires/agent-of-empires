@@ -10,6 +10,7 @@ export function SidebarModal({
   title,
   subtitle,
   locked = false,
+  layer = "z-[60]",
   returnFocusTo,
   onCancel,
   children,
@@ -20,6 +21,7 @@ export function SidebarModal({
   title: string;
   subtitle?: ReactNode;
   locked?: boolean;
+  layer?: string;
   /** Takes focus on close when the control that opened the modal is gone, like a removed menu item. */
   returnFocusTo?: RefObject<HTMLElement | null>;
   onCancel: () => void;
@@ -51,7 +53,7 @@ export function SidebarModal({
 
   return (
     <ModalFrame
-      layer="z-[60]"
+      layer={layer}
       rootProps={{ "data-testid": `${testId}-backdrop`, role: "dialog", "aria-modal": true, "aria-label": label }}
       panelProps={{ "data-testid": testId, ref: panelRef, tabIndex: -1 }}
       panelClassName="md:max-w-sm md:max-h-[90vh]"

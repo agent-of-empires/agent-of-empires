@@ -5170,6 +5170,7 @@ mod tests {
             tool: "helper".into(),
             provider_versions: vec![">=1".into()],
             acp: Some(AcpDeclaration {
+                structured_fork: None,
                 id: "helper-acp".into(),
                 aliases: Vec::new(),
                 display_name: "Helper".into(),
@@ -5197,6 +5198,7 @@ mod tests {
                 }),
                 profile: AcpProfile::default(),
                 failure_policy: AcpFailurePolicy::Refuse,
+                transcript_shared_with_cli: None,
             }),
             ..Default::default()
         }

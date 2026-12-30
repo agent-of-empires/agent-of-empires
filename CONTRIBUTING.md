@@ -113,7 +113,11 @@ macOS and the queue runs it, unless the PR already passed macOS on that head.
 When adding macOS-specific code or tests outside its covered paths, extend the sensitive-file list in
 [macos-gate.cjs](.github/scripts/macos-gate.cjs). To force a run, add
 `ci-macos` and re-run the `macOS gate` job. The first merge-queue entry skips
-macOS when its PR already passed it on the same head, label or not.
+macOS when its PR already passed it on the same head, label or not. So does an
+entry whose group must use GitHub's Macs because a fork or Dependabot PR is in
+it, unless its own PR changes `.github/` or has the `ci-macos` label. A fault
+that shows only on macOS, and only together with changes merged or queued since
+that test, is then found on `main`.
 
 On pushes to `main` one commit at a time runs macOS and only the newest waits;
 the commits in between show it as skipped
@@ -124,8 +128,8 @@ affect ([change-gate.cjs](.github/scripts/change-gate.cjs)). A rename counts
 under both its old and new path. Markdown, `docs/`
 and `website/` files are docs, except Markdown under `.github/`, `web/src/`
 and `web/tests/helpers/`, which counts as code, and under `acp-worker/`, which
-counts as a web change. Docs-only PRs skip
-every web job and Rust test leg. PRs with no change to a non-Markdown file under `web/` and none under
+counts as a web change. PRs with only docs or files of the phone app (`mobile/`) skip
+every web job and Rust test leg; [mobile.yml](.github/workflows/mobile.yml) tests the app. PRs with no change to a non-Markdown file under `web/` and none under
 `acp-worker/` or `.github/` (Markdown included) skip Vitest, Bundle Analysis
 and mocked Playwright.
 PRs that change only `web/` files outside `web/src/` and `web/tests/helpers/`
@@ -175,7 +179,8 @@ agent-specific code to core where the plan moves that behavior into a plugin
 (#5308, #5289), is a blocking finding even when it is locally correct; name the
 conflicting issue or ADR in the review. Behavior the plan keeps in core, such as
 pane fallback while a plugin can be missing or disabled (#5289), is not blocking
-under this rule.
+under this rule; after a tool's cutover lands, its pane read belongs to the
+plugin.
 
 When the findings are few, none blocks under this rubric, and each fix is small,
 the reviewer may push the fixes to the PR branch instead of waiting on the

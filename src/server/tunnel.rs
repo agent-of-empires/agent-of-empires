@@ -1093,18 +1093,22 @@ impl Drop for FunnelStartGuard {
             return;
         }
         // Cancelled mid-start: there's no task to await in, so block here, bounded and reaped
-        // by `run_with_timeout`. A detached thread could die with the Daemon before it ran.
-        let run = |args: &[String]| {
-            crate::process::run_with_timeout(
+        // by the run. A detached thread could die with the Daemon before it ran.
+        let run = |args: &[String], retain| {
+            crate::process::run_with_timeout_retaining(
                 std::process::Command::new(&self.program)
                     .args(args)
                     .stdin(std::process::Stdio::null()),
                 FUNNEL_OFF_TIMEOUT,
+                retain,
             )
         };
-        let status = run(&["funnel".into(), "status".into(), "--json".into()])
-            .ok()
-            .flatten();
+        let status = run(
+            &["funnel".into(), "status".into(), "--json".into()],
+            STATUS_RETAIN,
+        )
+        .ok()
+        .flatten();
         let ownership = funnel_ownership(status.as_ref(), self.port, self.https_port);
         if ownership != FunnelOwnership::Ours {
             if let Some(why) = skip_reason(&ownership) {
@@ -1116,7 +1120,7 @@ impl Drop for FunnelStartGuard {
             }
             return;
         }
-        match run(&funnel_off_args(self.https_port)) {
+        match run(&funnel_off_args(self.https_port), OFF_RETAIN) {
             Ok(Some(out)) if out.status.success() => {
                 info!(target: "serve.tunnel", "Turned off the Tailscale Funnel a cancelled start switched on")
             }
@@ -1128,6 +1132,19 @@ impl Drop for FunnelStartGuard {
         }
     }
 }
+
+/// A Tailscale status is kept whole, with no size limit: without it, a route AoE created stays in
+/// place.
+const STATUS_RETAIN: [crate::process::Retain; 2] = [
+    crate::process::Retain::All(usize::MAX),
+    crate::process::Retain::Head(0),
+];
+
+/// Turning a route off needs only the start of its diagnostic.
+pub(crate) const OFF_RETAIN: [crate::process::Retain; 2] = [
+    crate::process::Retain::Head(0),
+    crate::process::Retain::Head(8192),
+];
 
 /// The HTTPS port `--tailnet` serves on.
 const TAILNET_HTTPS_PORT: u16 = 443;
@@ -1234,19 +1251,20 @@ fn remove_tailnet_route(
     budget: std::time::Duration,
 ) -> Result<bool, String> {
     let deadline = std::time::Instant::now() + budget;
-    let run = |args: &[&str]| {
+    let run = |args: &[&str], retain| {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             return Ok(None);
         }
-        crate::process::run_with_timeout(
+        crate::process::run_with_timeout_retaining(
             std::process::Command::new(program)
                 .args(args)
                 .stdin(std::process::Stdio::null()),
             left,
+            retain,
         )
     };
-    let status = match run(&["serve", "status", "--json"]) {
+    let status = match run(&["serve", "status", "--json"], STATUS_RETAIN) {
         Ok(Some(out)) if out.status.success() => out,
         Ok(Some(out)) => return Err(format!("serve status exited {:?}", out.status.code())),
         Ok(None) => return Err("serve status timed out".into()),
@@ -1258,7 +1276,10 @@ fn remove_tailnet_route(
     if !tailnet_route_is_ours(Some(&status), port, vhost) {
         return Ok(false);
     }
-    match run(&["serve", &format!("--https={TAILNET_HTTPS_PORT}"), "off"]) {
+    match run(
+        &["serve", &format!("--https={TAILNET_HTTPS_PORT}"), "off"],
+        OFF_RETAIN,
+    ) {
         Ok(Some(out)) if out.status.success() => Ok(true),
         Ok(Some(out)) => Err(format!(
             "exit {:?}: {}",
@@ -2152,27 +2173,15 @@ fn tailscale_funnel_cap_sync_with(
     if cancel.is_cancelled() {
         return FunnelCapability::TimedOut;
     }
-    use std::io::{Read, Seek};
-    let out = (|| -> std::io::Result<_> {
-        let mut stdout = tempfile::tempfile()?;
-        let Some(status) = crate::process::run_status_with_timeout_process_group(
-            std::process::Command::new(program)
-                .args(["status", "--json"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::from(stdout.try_clone()?))
-                .stderr(std::process::Stdio::null()),
-            timeout,
-            Some(cancel),
-        )?
-        else {
-            return Ok(None);
-        };
-        stdout.rewind()?;
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes)?;
-        Ok(Some((status, bytes)))
-    })();
-    let (status, stdout) = match out {
+    let out = crate::process::run_owned_process_group(
+        std::process::Command::new(program)
+            .args(["status", "--json"])
+            .stdin(std::process::Stdio::null()),
+        timeout,
+        cancel,
+        STATUS_RETAIN,
+    );
+    let out = match out {
         Ok(Some(out)) => out,
         Ok(None) => {
             debug!(target: "serve.tunnel", "tailscale_funnel_cap_sync: timed out or cancelled");
@@ -2183,15 +2192,15 @@ fn tailscale_funnel_cap_sync_with(
             return FunnelCapability::NotEnabled;
         }
     };
-    if !status.success() {
+    if !out.status.success() {
         debug!(
             target: "serve.tunnel",
-            exit = ?status.code(),
+            exit = ?out.status.code(),
             "tailscale_funnel_cap_sync: tailscale status --json non-zero"
         );
         return FunnelCapability::NotEnabled;
     }
-    let Ok(parsed): Result<serde_json::Value, _> = serde_json::from_slice(&stdout) else {
+    let Ok(parsed): Result<serde_json::Value, _> = serde_json::from_slice(&out.stdout) else {
         debug!(target: "serve.tunnel", "tailscale_funnel_cap_sync: JSON parse failed");
         return FunnelCapability::NotEnabled;
     };
@@ -3537,6 +3546,33 @@ esac
         let err = result.expect_err("an unparsable status must be an error");
         assert!(err.contains("valid JSON"), "{err}");
         assert_eq!(argv_log(dir.path()), ["serve status --json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_status_over_the_capture_limit_still_removes_the_route() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("tailscale");
+        // The route follows 65 MiB of blanks, which JSON allows.
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$2\" = status ] || exit 0\nhead -c 68157440 /dev/zero | tr '\\0' ' '\necho '{TAILNET_ROUTE}'\n",
+            dir.path().join("argv.log").display()
+        );
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let result = remove_tailnet_route(
+            fake.as_os_str(),
+            8081,
+            "node.ts.net:443",
+            std::time::Duration::from_secs(30),
+        );
+        assert_eq!(result, Ok(true));
+        assert_eq!(
+            argv_log(dir.path()),
+            ["serve status --json", "serve --https=443 off"]
+        );
     }
 
     #[cfg(unix)]

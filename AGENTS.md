@@ -63,13 +63,13 @@ under PID 1, each holding several GB of memory with no consumer.
 - Keep OS-specific behavior in `src/process/{macos,linux}.rs`.
 - Breaking changes do not need compatibility shims unless explicitly requested.
 - Write an error a user sees in plain words: what happened, what became of their
-  Session or message, and what to do next. For example, "Claude Code stopped
-  responding. Your conversation is saved. Press Start fresh to continue in a new
-  one.", not "stdout eof (native; established)".
+  Session or message, and what to do next. For example, "The agent stopped
+  responding. Your conversation is saved. Press Retry to start it again.", not
+  "stdout eof (native; established)".
 - Name only buttons and commands that are there at that moment, and claim only what is
   known.
-- Keep internal terms, ids and the raw cause out of the sentence. Put them in the log,
-  or in a detail below it.
+- Keep internal terms, internal ids and the raw cause out of the sentence. Put them in
+  the log, or in a detail below it.
 
 Settings are declared once on their `Config` field with `#[setting(...)]`.
 Read `docs/development/adding-settings.md` before adding one; do not create
@@ -192,7 +192,8 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
   example pane detection, which a plugin's declared rules replace for status only
   for a Session whose launch declaration matches an enabled declaration, while
   mode and prompt-box readiness stay core's, per
-  [ADR 0008](docs/adr/0008-agent-integrations-are-plugins.md)). A PR that
+  [ADR 0008](docs/adr/0008-agent-integrations-are-plugins.md); OMP's cutover has
+  landed, so its pane read now requires its plugin). A PR that
   contradicts an agreed migration plan is a blocking finding even when it is
   locally correct; name the issue or ADR it conflicts with.
 

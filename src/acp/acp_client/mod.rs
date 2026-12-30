@@ -30,7 +30,7 @@ mod recovery_tests;
 mod reset;
 mod resolve_command;
 mod runner;
-mod session_identity;
+pub(in crate::acp) mod session_identity;
 mod session_sandbox;
 mod spawn;
 mod steer;
@@ -79,7 +79,7 @@ use crate::acp::terminal_handler::TerminalManager;
 use crate::daemon::PromptAttachmentKind;
 use agent_client_protocol::v1::schema::{
     AudioContent, BlobResourceContents, ContentBlock, EmbeddedResource, EmbeddedResourceResource,
-    ImageContent, McpServer, TextContent,
+    ImageContent, McpServer, TextContent, TextResourceContents,
 };
 use agent_client_protocol::ByteStreams;
 use std::collections::HashMap;
@@ -135,19 +135,20 @@ pub struct AcpClient {
     inbound: Option<mpsc::Receiver<Event>>,
     cmd_tx: Option<mpsc::Sender<ClientCmd>>,
     pending_responders: PendingResponders,
-    /// Kills an in-proc agent when the client drops.
     _child: Option<Arc<Mutex<tokio::process::Child>>>,
-    /// The pinned adapter version's lease, released once the in-proc agent has exited.
-    _adapter_lease: Option<spawn::AdapterLease>,
+    /// Before `_agent`, so that Prime's cleanup still finds its tree.
+    _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
+    /// Kills an in-proc agent when the client drops.
+    _agent: Option<spawn::InProcAgent>,
     /// The detached runner this client launched, which its lease owns.
     runner_pid: Option<u32>,
     pub native_store: Option<crate::session::ExecutionBinding>,
     connection_shutdown: tokio_util::sync::CancellationToken,
     connection_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
     turns: Arc<TurnTracker>,
+    claims: Arc<aoe_ingress::Claims>,
     /// Prompts accepted before the session exists.
     pre_assignment: Arc<PreAssignment>,
     /// Shared with the connection; `send_prompt` queues behind it during an adopted turn.
@@ -189,8 +190,13 @@ struct SessionState {
     terminals: TerminalManager,
     terminal_claim: Arc<TerminalClaim>,
     cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
-    rate_limit_rejections: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    rate_limit_rejections: Arc<rate_limit::CapturedWindows>,
+    /// Deadline per window that has no reset and no turn yet.
+    unowned_windows: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    /// When the report that last set each window's state was received, in epoch ms.
+    window_set_at: Arc<std::sync::Mutex<HashMap<String, i64>>>,
     turns: Arc<TurnTracker>,
+    claims: Arc<aoe_ingress::Claims>,
     /// The pinned execution's card headers; unset falls back to the profile's.
     tool_presentations: std::sync::OnceLock<Arc<agent_profiles::ToolPresentations>>,
     /// Holding its write lock stalls every cancel send.
@@ -255,7 +261,10 @@ impl Default for SessionState {
             terminal_claim: Arc::new(TerminalClaim::new()),
             cancel_deadline: Arc::default(),
             rate_limit_rejections: Arc::default(),
+            unowned_windows: Arc::default(),
+            window_set_at: Arc::default(),
             turns: Arc::default(),
+            claims: Arc::default(),
             tool_presentations: std::sync::OnceLock::new(),
             #[cfg(test)]
             cancel_send_gate: Arc::default(),
@@ -428,7 +437,7 @@ impl Launch {
             cmd_tx: Some(cmd_tx),
             pending_responders,
             _child: child,
-            _adapter_lease: None,
+            _agent: None,
             runner_pid: None,
             native_store: None,
             connection_shutdown: shutdown,
@@ -437,6 +446,7 @@ impl Launch {
             control_loss: None,
             reattach: None,
             turns: self.state.turns.clone(),
+            claims: self.state.claims.clone(),
             pre_assignment,
             carried_prompts: self.carried_prompts,
         };
@@ -456,7 +466,7 @@ impl AcpClient {
             cmd_tx,
             pending_responders: Arc::new(Mutex::new(HashMap::new())),
             _child: None,
-            _adapter_lease: None,
+            _agent: None,
             runner_pid: None,
             native_store: None,
             connection_shutdown: tokio_util::sync::CancellationToken::new(),
@@ -465,6 +475,7 @@ impl AcpClient {
             control_loss: None,
             reattach: None,
             turns: Arc::default(),
+            claims: Arc::default(),
             pre_assignment: Arc::new(PreAssignment::new(true)),
             carried_prompts: CarriedPrompts::default(),
         };
@@ -531,6 +542,18 @@ impl AcpClient {
             .await
             .expect("recorder drain")
             .expect("recorder acknowledgement");
+    }
+
+    /// Whether the proxy owns the usage limit, so core must not read it from text.
+    pub(crate) fn handles_rate_limit(&self) -> bool {
+        self.claims
+            .handles(crate::acp::aoe_meta::Primitive::RateLimit)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn test_claim_rate_limit(&self) {
+        let claimed = [crate::acp::aoe_meta::Primitive::RateLimit];
+        self.claims.claim(claimed.into_iter().collect());
     }
 
     /// Attached and stdio clients have none.
@@ -748,6 +771,7 @@ impl AcpClient {
             mode: ConnectMode::Fresh {
                 stored_acp_session_id: config.stored_acp_session_id.clone(),
                 seed_history_replay: config.seed_history_replay,
+                require_load: config.require_load,
                 fork_from: config.fork_from.clone(),
                 prior_conversation: config.prior_conversation,
                 logged_subagents: config.logged_subagents.clone(),
@@ -831,7 +855,7 @@ impl AcpClient {
         let transport = ByteStreams::new(write_half.compat_write(), read_half.compat());
         let events = mpsc::channel(64);
         let (mut client, ready_rx) = launch.start(events, transport, Some(child.clone()), None);
-        client._adapter_lease = spawn::AdapterLease::hold(adapter_lease, &child);
+        client._agent = Some(spawn::InProcAgent::hold(adapter_lease, &child));
         client._prime_runtime = prime_runtime.map(|mut guard| {
             guard.1 = Some(child.clone());
             guard
@@ -1119,10 +1143,21 @@ impl AcpClient {
                 PromptAttachmentKind::Resource => {
                     // The bytes never leave the daemon; the uri only names them.
                     let uri = format!("attachment:///{}", att.id);
-                    let blob = BlobResourceContents::new(data, uri).mime_type(mime);
-                    ContentBlock::Resource(EmbeddedResource::new(
-                        EmbeddedResourceResource::BlobResourceContents(blob),
-                    ))
+                    let is_text = mime.starts_with("text/") || mime == "application/json";
+                    let text = if is_text {
+                        String::from_utf8(att.data.clone()).ok()
+                    } else {
+                        None
+                    };
+                    let contents = match text {
+                        Some(text) => EmbeddedResourceResource::TextResourceContents(
+                            TextResourceContents::new(text, uri).mime_type(mime),
+                        ),
+                        None => EmbeddedResourceResource::BlobResourceContents(
+                            BlobResourceContents::new(data, uri).mime_type(mime),
+                        ),
+                    };
+                    ContentBlock::Resource(EmbeddedResource::new(contents))
                 }
             });
         }

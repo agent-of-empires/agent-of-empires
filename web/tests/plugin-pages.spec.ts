@@ -288,6 +288,21 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(settings).toBeInViewport({ ratio: 1 });
   });
 
+  test("a long session list leaves a sidebar page's row in view", async ({ page }) => {
+    await mockApis(page, [{ ...PAGE, placement: "sidebar" }]);
+    await mockSessionsList(page, () =>
+      Array.from({ length: 40 }, (_, i) => ({ id: `s${i}`, title: `Session ${i}`, project_path: "/tmp/kit" })),
+    );
+    await page.goto("/");
+    const row = page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button", { name: "Board" });
+    const last = page.getByRole("link", { name: /Session 39/ });
+    await expect(row).toBeInViewport({ ratio: 1 });
+    await expect(last).not.toBeInViewport();
+    await last.scrollIntoViewIfNeeded();
+    await expect(last).toBeInViewport({ ratio: 1 });
+    await expect(row).toBeInViewport({ ratio: 1 });
+  });
+
   test("a sidebar page is a sidebar row on a wide screen and a drawer row on a phone; a header page stays in the header", async ({
     page,
   }) => {
@@ -307,7 +322,7 @@ test.describe("Plugin pages (#4460)", () => {
     );
     await page.goto("/session/sess-a");
     const banner = page.getByRole("banner");
-    const sidebarRow = page.getByRole("navigation", { name: "Sidebar actions" }).getByRole("button", { name: "Stats" });
+    const sidebarRow = page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button", { name: "Stats" });
     await expect(sidebarRow).toBeVisible();
     await expect(banner.getByRole("button", { name: "Board", exact: true })).toBeVisible();
     await expect(banner.getByRole("button", { name: "Stats", exact: true })).toHaveCount(0);
@@ -397,7 +412,7 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(anyDesk).toHaveCount(0);
 
     pages = [{ ...desk, hidden: false }, other];
-    const row = page.getByRole("navigation", { name: "Sidebar actions" }).getByRole("button", { name: "Desk" });
+    const row = page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button", { name: "Desk" });
     await expect(row).toBeVisible();
     await expect(row).toHaveAttribute("aria-current", "page");
 
@@ -406,7 +421,7 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
     // An open sidebar becomes the phone's pushed drawer, whose scrim covers its menu button.
     await page.getByRole("banner").getByRole("button", { name: "Toggle sidebar" }).click();
-    await expect(page.getByRole("navigation", { name: "Sidebar actions" })).toBeHidden();
+    await expect(page.getByRole("navigation", { name: "Plugin pages" })).toBeHidden();
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByTestId("topbar-menu").click();
     await expect(page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button")).toHaveText(["Stats"]);
@@ -961,6 +976,26 @@ test.describe("Plugin pages (#4460)", () => {
     for (const name of ["Show session below", "Close session"]) {
       await expect(pane.getByRole("button", { name })).toBeInViewport({ ratio: 1 });
     }
+  });
+
+  test("Reopen leaves the focus on the page view, and Tab goes on from there", async ({ page }) => {
+    await mockApis(page, [PAGE]);
+    // The first document replaces itself, which loses the page; the reopened one stays.
+    let served = 0;
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({
+        contentType: "text/html",
+        body: served++ ? "<p>reopened</p>" : "<script>onload = () => setTimeout(() => location.reload())</script>",
+      }),
+    );
+    await page.goto("/plugins/acme.kit/board");
+    await page.getByRole("button", { name: "Reopen" }).press("Enter");
+    const view = page.getByTestId("plugin-page-view");
+    await expect(view).toBeFocused();
+    await expect(page.frameLocator('[data-testid="plugin-page-frame"]').getByText("reopened")).toBeVisible();
+    await page.keyboard.press("Tab");
+    await expect(page.getByTestId("plugin-page-frame")).toBeFocused();
+    await expect(view).not.toHaveAttribute("tabindex");
   });
 
   test("split pane offers Retry when the Trash read for the opened session fails", async ({ page }) => {

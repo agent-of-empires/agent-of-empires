@@ -1,7 +1,7 @@
 // Structured view conversation surface. assistant-ui renders the thread shell;
 // state lives in AcpRuntime and is only fed to assistant-ui, never owned by it.
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ThreadPrimitive } from "@assistant-ui/react";
 import { ChevronDown } from "lucide-react";
 
@@ -10,6 +10,7 @@ import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useWebSettings } from "../../hooks/useWebSettings";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
+import { requestComposerPrefill } from "../../lib/composerPrefill";
 import { visibleSessionNotices, type ElicitationResolution } from "../../lib/acpTypes";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { connectionRetriesExhausted, isNewSessionStarting, notRunningCopy } from "./startupWait";
@@ -51,6 +52,7 @@ import { PromptBlockedNote } from "../PromptBlockedNote";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
 import { sessionState, type SessionState } from "./sessionState";
 import { OfflineCard, StartFailedLine, StoppedCard } from "./StateCard";
+import { useSandboxRequired } from "../../hooks/useSandboxRequired";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
 import { useServerDown } from "../../lib/connectionState";
@@ -64,6 +66,7 @@ import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
 import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 import { NeedsYouBar } from "./NeedsYouBar";
+import { PROMPT_BAR_CLEARANCE, PromptBar } from "./PromptBar";
 import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
@@ -117,6 +120,8 @@ interface Props {
   acpAgent: string | null;
   /** `hasStartedBefore(session)`. */
   startedBefore?: boolean;
+  /** A durable Session stop from the list row. */
+  sessionStopped?: boolean;
   acpProvider: string | null;
   /** Start this Session, for a queued row's "Start and send". */
   onStartSession?: () => void;
@@ -252,7 +257,7 @@ export function StructuredViewRoot({ active = true, children }: { active?: boole
       <div
         aria-hidden="true"
         data-pane-frame
-        className={`pointer-events-none absolute inset-0 z-10 ring-inset ${coarse ? "" : "ring-1 ring-surface-700/40"}`}
+        className={`pointer-events-none absolute inset-0 z-20 ring-inset ${coarse ? "" : "ring-1 ring-surface-700/40"}`}
       />
       {children}
     </div>
@@ -309,6 +314,8 @@ function AcpChrome({
   const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}:${state.startupError !== null}`);
   // Until the offline card says otherwise; it reports when its Reconnect leaves or enters the screen.
   const [offlineCardInView, setOfflineCardInView] = useState(true);
+  // Only a stop is known to need a launch: an absent Worker may be one the Daemon has yet to reattach.
+  const hostRefused = useSandboxRequired(workerDown && state.workerStopped && view.isSandboxed === false);
   const session = sessionState({
     agent: agentName(state.agent ?? acpAgent),
     incompatible: state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
@@ -324,6 +331,7 @@ function AcpChrome({
     waitingFor: startingAgent,
     workerStarting,
     workerDown,
+    hostRefused,
     stopped:
       pickWorkerStoppedVariant({
         workerStopped: state.workerStopped,
@@ -341,7 +349,9 @@ function AcpChrome({
     messagesContentRef,
     atBottom,
     isCoarse,
+    keyboardOpen,
     scrollToBottom,
+    scrollToMessage,
     requestEarlierHistory,
   } = useTranscriptScroll({
     sessionId,
@@ -353,8 +363,17 @@ function AcpChrome({
     hasEverOpened: ctx.hasEverOpened,
     localInflight: state.inflightPromptIds.length > 0,
   });
-  const focusAfterLeaving = () =>
-    focusAfterCard(document.getElementById(`conversation-composer-${sessionId}`), viewportRef.current, isCoarse);
+  const focusAfterLeaving = useCallback(
+    () => focusAfterCard(document.getElementById(`conversation-composer-${sessionId}`), viewportRef.current, isCoarse),
+    [sessionId, viewportRef, isCoarse],
+  );
+  // Jump to latest goes away at the end, and Start once refused, each with its focus.
+  const keepFocus = useCallback(
+    (button: HTMLButtonElement) => () => {
+      if (document.activeElement === button) focusAfterLeaving();
+    },
+    [focusAfterLeaving],
+  );
 
   return (
     <StructuredViewRoot active={view.active}>
@@ -390,6 +409,7 @@ function AcpChrome({
           tool={view.tool}
           state={state}
           acpWorkerState={acpWorkerState}
+          sessionStopped={view.sessionStopped}
           trashedAt={view.trashedAt}
           archivedAt={view.archivedAt}
           snoozedUntil={view.snoozedUntil}
@@ -422,8 +442,12 @@ function AcpChrome({
             data-testid="acp-viewport"
             {...(feedOnly ? { "data-focus-fallback": "transcript" } : {})}
             tabIndex={0}
-            className="flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none]"
+            className={`flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none] ${PROMPT_BAR_CLEARANCE}`}
           >
+            {/* A phone's keyboard leaves too little of the conversation to cover any. */}
+            {!keyboardOpen && (
+              <PromptBar viewportRef={viewportRef} contentRef={messagesContentRef} onGo={scrollToMessage} />
+            )}
             <div ref={messagesContentRef} data-phone-transcript className={`${TRANSCRIPT_COLUMN} px-4 py-6`}>
               {!readOnly && (
                 <ThreadPrimitive.Empty>
@@ -596,12 +620,15 @@ function AcpChrome({
                   restartFailure={state.restartFailure}
                   canRestart={!!view.canRestartAgent}
                   canSend={!view.serverReadOnly && !serverDown}
+                  hostRefused={hostRefused}
+                  startRef={keepFocus}
                 />
               )}
             </div>
           </ThreadPrimitive.Viewport>
-          {isCoarse && !atBottom && (
+          {!atBottom && (
             <button
+              ref={keepFocus}
               type="button"
               onClick={scrollToBottom}
               data-testid="acp-jump-to-bottom"
@@ -714,6 +741,7 @@ function ComposerDock({
     <>
       <UsageLimitSection
         sessionId={sessionId}
+        sessionTitle={view.sessionTitle?.(sessionId)}
         currentTool={view.tool ?? ""}
         authStatus={state.authStatus}
         agent={state.agent ?? acpAgent}
@@ -723,7 +751,7 @@ function ComposerDock({
         poolExhausted={view.rateLimitPoolExhausted}
         retriesExhausted={state.rateLimitRetriesExhausted}
         settingsHref={view.settingsHref ?? null}
-        onPrefill={(text) => setPrimerPrefill({ id: `rate-limit-recovery-${Date.now()}`, text })}
+        onPrefill={(text) => requestComposerPrefill(sessionId, text, "before")}
       />
 
       <QueuedPromptsStrip
@@ -888,6 +916,7 @@ function ComposerDock({
           pendingAttachments={ctx.pendingAttachments}
           composerFieldRef={ctx.composerFieldRef}
           setPendingAttachments={ctx.setPendingAttachments}
+          clearSentAttachments={ctx.clearSentAttachments}
           primerPrefill={primerPrefill}
           queuedPrompts={state.queuedPrompts}
           editQueuedPrompt={ctx.editQueuedPrompt}

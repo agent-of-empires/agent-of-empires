@@ -122,6 +122,8 @@ struct StreamEnd {
     agent_unresponsive: bool,
     rate_limited: bool,
     startup_failed: bool,
+    /// A missing sign-in ended the connection; the crash-loop notice must keep saying so.
+    auth_required: bool,
     superseded: bool,
     established: bool,
 }
@@ -274,7 +276,8 @@ impl<S: BroadcastSink> Drain<S> {
             self.recovery = None;
             // Without a replacement the prompts end silently: the stop already closed the turn.
             let carried = lease.carried_prompts();
-            let Some(config) = self.approve_respawn(&lease).await else {
+            let cause = end.auth_required.then_some(StartupCause::AuthRequired);
+            let Some(config) = self.approve_respawn(&lease, cause).await else {
                 if let Some(carried) = carried {
                     carried.clear();
                 }
@@ -309,7 +312,9 @@ impl<S: BroadcastSink> Drain<S> {
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.stored_acp_session_id = Some(acp_session_id.clone());
                             spawn_config.seed_history_replay = false;
+                            spawn_config.require_load = false;
                         }
+                        crate::acp::mcp_stamp::McpStamp::establish_reload(&self.session_id);
                         if self.clear_pending_context_reset() {
                             self.notify.notify_waiters();
                         }
@@ -527,8 +532,9 @@ impl<S: BroadcastSink> Drain<S> {
                     "stored_session_rejected" => end.startup_failed = true,
                     _ => {}
                 },
-                Event::AgentStartupError { .. } if !established => {
-                    end.startup_failed = true;
+                Event::AgentStartupError { cause, .. } => {
+                    end.startup_failed |= !established;
+                    end.auth_required |= *cause == Some(StartupCause::AuthRequired);
                 }
                 Event::AcpSessionAssigned { .. } => {
                     established = true;
@@ -1014,7 +1020,11 @@ impl<S: BroadcastSink> Drain<S> {
     }
 
     /// Decide whether the closed worker respawns, publishing why when it does not.
-    async fn approve_respawn(&self, lease: &Lease) -> Option<SpawnConfig> {
+    async fn approve_respawn(
+        &self,
+        lease: &Lease,
+        cause: Option<StartupCause>,
+    ) -> Option<SpawnConfig> {
         let session_id = &self.session_id;
         match restart_decision(&self.workers, &self.lifecycle, session_id, lease).await {
             RestartDecision::Respawn(config) => {
@@ -1036,12 +1046,16 @@ impl<S: BroadcastSink> Drain<S> {
                     window_secs = RESTART_WINDOW.as_secs(),
                     "restart budget burned; parking session"
                 );
-                let mut error = Event::startup_error(format!(
-                    "ACP agent crashed more than {} times in {}s; \
+                let mut error = Event::AgentStartupError {
+                    message: format!(
+                        "ACP agent crashed more than {} times in {}s; \
                          not respawning. Use the web dashboard to retry.",
-                    MAX_RESPAWNS_IN_WINDOW,
-                    RESTART_WINDOW.as_secs()
-                ));
+                        MAX_RESPAWNS_IN_WINDOW,
+                        RESTART_WINDOW.as_secs()
+                    ),
+                    cause,
+                    scheduled_wake: false,
+                };
                 if self.publish_owned(lease, &mut error).await.is_err() {
                     return None;
                 }
@@ -1230,11 +1244,19 @@ impl<S: BroadcastSink> Drain<S> {
         .ok();
         self.refuse_if_dismissed(&config).await;
         let cancelled = lock_recover(&self.lifecycle).cancel_requested(&respawn_lease);
-        let Some(mcp_notices) = refreshed.filter(|_| cancelled.is_none()) else {
+        let Some(refreshed) = refreshed.filter(|_| cancelled.is_none()) else {
             if lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease) {
                 self.finish_cancelled(&respawn_lease, previous).await;
             }
             return None;
+        };
+        let mcp_notices = match refreshed {
+            Ok(notices) => notices,
+            Err(error) => {
+                self.fail_launch(&respawn_lease, previous, &config, error)
+                    .await;
+                return None;
+            }
         };
         for notice in mcp_notices {
             self.publish(notice);
@@ -1547,7 +1569,7 @@ impl<S: BroadcastSink> Drain<S> {
         session_id: &str,
         config: &mut SpawnConfig,
         runtime: crate::acp::mcp_rewrite::RuntimeUse,
-    ) -> Vec<Event> {
+    ) -> Result<Vec<Event>, AcpError> {
         let agent = config.agent_key.clone();
         let profile = config.source_profile.clone().unwrap_or_default();
         let config_path = config.config_path.clone();
@@ -1615,7 +1637,7 @@ impl<S: BroadcastSink> Drain<S> {
             config.host_environment = host_environment;
         }
 
-        let resolved_mcp = resolve_mcp_servers(
+        let resolution = resolve_mcp_servers(
             McpAgent {
                 key: discovery_key(config.sandbox_info.is_some(), &config.agent_key, native),
                 adapter: native,
@@ -1630,6 +1652,8 @@ impl<S: BroadcastSink> Drain<S> {
             McpHostEnv {
                 session_env: config.host_environment.clone(),
                 native_config_override: claude_config_dir,
+                configured_env: config.base_host_environment.clone(),
+                launched: None,
             },
             McpSandboxScope {
                 sandbox_info: config.sandbox_info.as_ref(),
@@ -1637,12 +1661,14 @@ impl<S: BroadcastSink> Drain<S> {
                 runtime,
             },
             "MCP re-resolution on respawn failed",
-        )
-        .await;
+        );
+        let (resolved_mcp, unanswered) =
+            crate::acp::mcp_rewrite::noting_unanswered(resolution).await;
+        super::launch::commit_mcp_stamp(session_id, resolved_mcp.stamp.as_ref(), unanswered)?;
         let notices = resolved_mcp.notices();
         config.mcp_servers = resolved_mcp.servers;
         config.mcp_credentials = resolved_mcp.credentials;
-        notices
+        Ok(notices)
     }
 
     /// Route an archived, trashed or purged row through the stop path, so the cancellation retires
@@ -1716,9 +1742,11 @@ impl<S: BroadcastSink> Drain<S> {
             );
             let mut events = Vec::new();
             if !publish_rejection(&e, |event| events.push(event)) {
-                events.push(Event::startup_error(format!(
-                    "ACP agent respawn failed: {e}"
-                )));
+                events.push(Event::AgentStartupError {
+                    message: format!("ACP agent respawn failed: {e}"),
+                    cause: e.startup_cause(),
+                    scheduled_wake: false,
+                });
             }
             if let Ok(last) = self
                 .with_drain_writes(respawn_lease, events.len(), false, |_, enqueue| {
@@ -2990,10 +3018,21 @@ mod tests {
         let established = Event::AcpSessionAssigned {
             acp_session_id: "acp-1".into(),
         };
+        let signed_out = Event::AgentStartupError {
+            message: "request refused".into(),
+            cause: Some(StartupCause::AuthRequired),
+            scheduled_wake: false,
+        };
         let cases = [
             ("s-rl", rate_limited, false, false),
             ("s-startup", vec![startup_error.clone()], false, true),
-            ("s-crash", vec![established, startup_error], true, false),
+            (
+                "s-crash",
+                vec![established.clone(), startup_error],
+                true,
+                false,
+            ),
+            ("s-auth", vec![established, signed_out], true, false),
         ];
         for (id, events, expect_crash_message, startup_failure) in cases {
             let sink = VecSink::new();
@@ -3047,13 +3086,22 @@ mod tests {
                     "{id}: {event:?} must reach the sink"
                 );
             }
-            let crash_messages = published
+            let crash_causes: Vec<_> = published
                 .iter()
-                .filter(|ev| {
-                    matches!(ev, Event::AgentStartupError { message, .. } if message.contains("crashed more than"))
+                .filter_map(|ev| match ev {
+                    Event::AgentStartupError { message, cause, .. }
+                        if message.contains("crashed more than") =>
+                    {
+                        Some(cause.clone())
+                    }
+                    _ => None,
                 })
-                .count();
-            assert_eq!(crash_messages, usize::from(expect_crash_message), "{id}");
+                .collect();
+            let expected_causes: Vec<_> = expect_crash_message
+                .then(|| (id == "s-auth").then_some(StartupCause::AuthRequired))
+                .into_iter()
+                .collect();
+            assert_eq!(crash_causes, expected_causes, "{id}");
         }
     }
 
@@ -3545,6 +3593,73 @@ mod tests {
             .expect("drain task must finish")
             .unwrap();
         assert_eq!(*steps.lock().unwrap(), ["install pi-acp", "launch"]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_held_reload_respawn_launches_only_with_every_rewriter_answering() {
+        use crate::acp::mcp_rewrite::test_support::{
+            FailingRewriter, RecordingRewriter, SlotGuard,
+        };
+        use crate::acp::mcp_stamp::McpStamp;
+
+        for (answers, expected) in [(false, 0), (true, 1)] {
+            let _home = isolate_home();
+            let _slot = SlotGuard::install(if answers {
+                RecordingRewriter::returning(vec![])
+            } else {
+                Arc::new(FailingRewriter)
+            });
+            let control =
+                Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+            control.alive(4242);
+            let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = launches.clone();
+            let sup = Supervisor::new(VecSink::new())
+                .with_process_control(control)
+                .with_launcher(Arc::new(move |_, _| {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async { Err(AcpError::Spawn("dial deadline".into())) })
+                }));
+            // Without its row the toggles are unreadable, which refuses on its own.
+            let mut row = crate::session::Instance::new("s-held", "/tmp");
+            row.id = "s-held".into();
+            crate::session::Storage::new_unwatched(&row.source_profile)
+                .unwrap()
+                .update(|rows, _| {
+                    *rows = vec![row];
+                    Ok(())
+                })
+                .unwrap();
+            let approved = McpStamp {
+                fingerprint: crate::acp::mcp_stamp::Fingerprint {
+                    stdio: "approved".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            approved.save("s-held").unwrap();
+            McpStamp::hold_reload("s-held", false).unwrap();
+            save_attested_test_record("s-held", 4242, 0);
+            let config = runner_config(worker_registry::socket_path_for("s-held").unwrap());
+            let identity = Some(attested_test_identity(4242, 0));
+            let lease = sup.test_install_runner("s-held", config, identity).await;
+            let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
+            let drain = sup.start_drain_task("s-held".into(), lease, inbound_rx, None);
+            drop(inbound_tx);
+            tokio::time::timeout(Duration::from_secs(5), drain)
+                .await
+                .expect("drain task must finish")
+                .unwrap();
+
+            assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), expected);
+            assert_eq!(
+                McpStamp::load("s-held"),
+                Some(approved),
+                "answers={answers}"
+            );
+            assert!(McpStamp::reload_held("s-held"));
+        }
     }
 
     /// A failed respawn with no stop retires only its replacement and keeps
@@ -4376,7 +4491,9 @@ exit 0
             exported_default_store: Some(false),
         });
 
-        Drain::<VecSink>::refresh_launch_env("s-withdraw", &mut config, Default::default()).await;
+        Drain::<VecSink>::refresh_launch_env("s-withdraw", &mut config, Default::default())
+            .await
+            .unwrap();
         assert!(!config
             .host_environment
             .iter()
@@ -4422,7 +4539,9 @@ exit 0
 
         let mut config = runner_config(worker_registry::socket_path_for("s-plugin").unwrap());
         config.cwd = temp.path().to_path_buf();
-        Drain::<VecSink>::refresh_launch_env("s-plugin", &mut config, Default::default()).await;
+        Drain::<VecSink>::refresh_launch_env("s-plugin", &mut config, Default::default())
+            .await
+            .unwrap();
 
         let [McpServer::Http(server)] = config.mcp_servers.as_slice() else {
             panic!("one plugin entry expected: {:?}", config.mcp_servers);

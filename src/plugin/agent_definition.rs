@@ -218,6 +218,11 @@ impl<'a> DefinitionData<'a> {
             } else {
                 crate::tmux::status_detection::detect_hook_only_status
             },
+            pane_detection: if status || entry.detection.is_some() {
+                crate::agents::PaneDetection::NativeOnly
+            } else {
+                crate::agents::PaneDetection::HookOnly
+            },
             container_env: &self.environment,
             launch_env: &self.launch_env,
             hook_config: entry.hooks.as_ref().map(|hooks| AgentHookConfig {
@@ -234,8 +239,15 @@ impl<'a> DefinitionData<'a> {
             native_store: entry.store.as_ref(),
             sidecar_hooks: None,
             session_support: support,
-            fork_strategy: ForkStrategy::Unsupported,
-            fork_host_only: false,
+            fork_strategy: launch
+                .fork
+                .as_ref()
+                .map_or(ForkStrategy::Unsupported, |fork| {
+                    ForkStrategy::Template(&fork.args)
+                }),
+            // A fork runs on the host and AoE copies no declared agent's conversation there.
+            fork_host_only: launch.fork.is_some(),
+            structured_fork: false,
             host_only: launch.host_only,
             mounts_hook_dir: false,
             send_keys_enter_delay_ms: launch.send_keys_enter_delay_ms.unwrap_or(0),

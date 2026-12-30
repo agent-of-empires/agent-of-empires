@@ -315,6 +315,7 @@ export type IncompatibleAgentDetail =
   | {
       kind: "missing_agent_info";
       expected_package: string;
+      required?: string;
       install_command: string;
       auto_install: boolean;
     }
@@ -713,7 +714,8 @@ export type StartupCause =
   | { kind: "sandbox_config_unreadable"; path: string; repair?: string }
   | { kind: "adapter_setup_failed"; adapter: string; repair?: string }
   | { kind: "agent_cli_missing"; agent: string }
-  | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason; repair?: string };
+  | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason; repair?: string }
+  | { kind: "auth_required" };
 
 /** Mirrors `AdapterUnavailable`; a newer Daemon's reason arrives as `unknown`. */
 export type AdapterUnavailableReason =
@@ -731,6 +733,7 @@ const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
   "adapter_setup_failed",
   "agent_cli_missing",
   "adapter_unavailable",
+  "auth_required",
 ];
 
 /** `error` of the 409 a launch held until the sandbox login exists answers with. */
@@ -767,7 +770,7 @@ export interface AcpState {
   sessionAssigned: boolean;
   /** This dashboard restarted a start still in progress; its own stop doesn't read as a stopped Worker. Not persisted. */
   restartInFlight: boolean;
-  /** Counts restarts ended by assignment, startup error or another stop, so a late acknowledgement is ignored. */
+  /** Advances at startup/agent boundaries so late restart acknowledgements cannot affect a new start. */
   restartEpoch: number;
   /** Why a restart failed after its stop, which unmounts the startup line; the stopped banner shows it. Not persisted. */
   restartFailure: string | null;
@@ -1108,6 +1111,8 @@ export interface ActivityRow {
   /** On a server row shown with this browser's Not sent label: that label's `promptSeq`, null when it has none. Shown
    *  rows only, never stored. */
   browserLabel?: number | null;
+  /** On a server row whose Not sent label was dismissed. Shown rows only, never stored. */
+  neverSent?: true;
   /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
    *  it does. */
   unconfirmed?: true;
@@ -1676,8 +1681,12 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
       next.rateLimit = null;
     }
     next.promptFailed ||= event.Stopped.reason === "prompt_failed" || event.Stopped.reason === "prompt_rejected";
-    // A restart stops the old Worker as `user_stopped`; any other stop ends the restart.
-    if (event.Stopped.reason !== "user_stopped") endRestart(next);
+    // A restart stops its old Worker as `user_stopped`. Force-end before assignment drops the turn,
+    // not the ongoing start (a Retry can follow a historic assignment).
+    const awaitingAssignment = !state.sessionAssigned || (state.restartInFlight && state.retriedError !== null);
+    if (event.Stopped.reason !== "user_stopped" && !(event.Stopped.reason === "user_forced" && awaitingAssignment)) {
+      endRestart(next);
+    }
     if (event.Stopped.reason === "user_stopped") {
       next.workerStopped = !state.restartInFlight;
       next.workerRestarting = false;
@@ -1725,10 +1734,12 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     const cause = event.AgentStartupError.cause;
     // A kind from a newer Daemon reads as none, as an old client would see it.
     next.startupCause = cause && STARTUP_CAUSE_KINDS.includes(cause.kind) ? cause : null;
-    // A diagnosed cause gets its own banner, which doesn't compare with a Retry's error. An unreadable
-    // config is also published before the Retry's 500, which must still find the error it retried.
+    // A diagnosed cause gets its own banner, which doesn't compare with a Retry's error; a missing
+    // sign-in does compare. An unreadable config is also published before the Retry's 500, which must
+    // still find the error it retried.
+    const comparable = !next.startupCause || next.startupCause.kind === "auth_required";
     const retried =
-      next.startupCause?.kind === "sandbox_config_unreadable" || (state.restartInFlight && !next.startupCause)
+      next.startupCause?.kind === "sandbox_config_unreadable" || (state.restartInFlight && comparable)
         ? state.retriedError
         : null;
     endRestart(next);
@@ -1875,7 +1886,7 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     next.lastErrorEvidence = null;
     next.interactionError = null;
     next.integrationLost = null;
-    next.retriedError = null;
+    endRestart(next);
     next.lastAgentSwitch = { from, to, reason, at: now };
     // The switch emits Stopped { user_stopped } first; keep its banner hidden through the handshake.
     next.workerStopped = false;

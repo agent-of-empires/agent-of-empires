@@ -187,6 +187,42 @@ fn error_body_policy_exposes_hook_failures_only_to_local_owner() {
     }
 }
 #[test]
+fn maintenance_refusals_explain_the_operation_without_a_remote_body() {
+    for (code, guidance) in [
+        (ApiErrorCode::ResumeTargetRefused, "conversation ID"),
+        (ApiErrorCode::ImportRefused, "import mode"),
+        (ApiErrorCode::StaleTarget, "fresh preview"),
+    ] {
+        let remote = daemon_status_message(code.status(), Some(code), "");
+        assert!(remote.contains(guidance), "{remote}");
+        let local = daemon_status_message(
+            code.status(),
+            Some(code),
+            r#"{"message":"Exact local detail"}"#,
+        );
+        assert_eq!(local, "Exact local detail");
+    }
+}
+
+#[test]
+fn unconfirmed_outcome_does_not_claim_a_commit() {
+    let code = ApiErrorCode::OutcomeUnconfirmed;
+    let message = daemon_status_message(code.status(), Some(code), "");
+    assert!(message.contains("unconfirmed"));
+    assert!(!message.contains("committed"));
+}
+
+#[test]
+fn committed_outcome_accepts_missing_revision_but_rejects_stale_epoch() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(RUNTIME_EPOCH_HEADER, HeaderValue::from_static("current"));
+    assert!(validate_receipt_epoch(&headers, "current").is_ok());
+    assert!(validate_receipt_epoch(&headers, "previous").is_err());
+    headers.append(RUNTIME_EPOCH_HEADER, HeaderValue::from_static("current"));
+    assert!(validate_receipt_epoch(&headers, "current").is_err());
+}
+
+#[test]
 fn mutation_receipt_requires_an_unambiguous_current_cursor() {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(RUNTIME_EPOCH_HEADER, HeaderValue::from_static("current"));

@@ -123,6 +123,9 @@ test("two quick clicks on + start two shells, and none starts while the running 
   await page.getByTestId("pane-toggle-terminal").click();
   const tabs = page.locator('[data-testid^="pane-tab-terminal:home:"]');
   await expect(tabs).toHaveCount(1);
+  // The first shell's start asks for the list once more, which must not count as a click's.
+  const started = () => calls.indexOf("POST?index=0");
+  await expect.poll(() => started() >= 0 && calls.includes("GET", started())).toBe(true);
   const lists = () => calls.filter((c) => c === "GET").length;
   const before = lists();
   const answer = Promise.withResolvers<void>();
@@ -161,6 +164,22 @@ test("focus put back into a closing shell moves to the tab that takes its place"
   answer.resolve();
   await expect(tab(1)).toHaveCount(0);
   await expect(tab(2)).toBeFocused();
+});
+
+test("a shell that is still starting leaves the focus where the user moved it", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const { held, sockets } = await boot(page, "/settings");
+  const answer = Promise.withResolvers<void>();
+  held.POST = answer.promise;
+  await page.getByTestId("pane-toggle-terminal").click();
+  await expect(page.getByText("Starting terminal...")).toBeVisible();
+  const search = page.getByPlaceholder("Search settings...");
+  await search.click();
+  answer.resolve();
+  // The socket opens after the terminal had its chance to take the focus.
+  await expect.poll(() => sockets.size).toBe(1);
+  await expect(page.locator("[data-page-terminal-panel] textarea")).toBeAttached();
+  await expect(search).toBeFocused();
 });
 
 test("picking the other mode of the shell on screen leaves it ready to type", async ({ page }) => {
