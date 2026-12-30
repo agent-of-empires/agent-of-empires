@@ -84,4 +84,16 @@ test("a tapped notification opens its session in the same page, and an unsaved f
   await expectPhoneView(page, "Agent");
   await expect(page).toHaveURL(/focus=1/);
   expect(page.context().pages()).toHaveLength(1);
+
+  // Its own address again leaves nothing, so an unsaved file is not asked about.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openReviewPane(page, "files");
+  await page.getByRole("button", { name: "notes.txt", exact: true }).click();
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await editor.fill("still here");
+  await page.locator("header").getByRole("button", { name: "More options" }).click();
+  await tap("/session/one");
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await expect(editor).toHaveValue("still here");
+  expect(questions).toBe(3);
 });

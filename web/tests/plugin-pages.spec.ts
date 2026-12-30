@@ -1222,7 +1222,9 @@ test.describe("Plugin pages (#4460)", () => {
 const { port1, port2 } = new MessageChannel();
 port1.onmessage = (e) => {
   const m = e.data;
-  if (m.event === "context" || m.event === "link") parent.postMessage({ kind: "link", event: m.event, link: m.data.link }, "*");
+  if (m.event !== "context" && m.event !== "link") return;
+  document.querySelector("p").textContent = "card " + m.data.link;
+  parent.postMessage({ kind: "link", event: m.event, link: m.data.link }, "*");
 };
 parent.postMessage({ aoeBridge: 1, id: 1, method: "ready", params: { nonce: location.hash.slice(1) } }, "*", [port2]);
 parent.postMessage({ kind: "referrer", value: document.referrer }, "*");
@@ -1320,8 +1322,9 @@ parent.postMessage({ kind: "referrer", value: document.referrer }, "*");
       await page.keyboard.press("ControlOrMeta+k");
       await page.getByPlaceholder("Search actions, sessions, settings…").fill("card");
     };
-    const tap = (link: string, seq: number) => {
-      const detail = `/plugins/acme.kit/board?link=${link}&push=${seq}`;
+    // The app hands over the plain address, the same one for each notification about a card.
+    const tap = (link: string) => {
+      const detail = `/plugins/acme.kit/board?link=${link}`;
       window.dispatchEvent(
         new CustomEvent("aoe-app-open", { cancelable: true, detail: window.location.origin + detail }),
       );
@@ -1329,24 +1332,31 @@ parent.postMessage({ kind: "referrer", value: document.referrer }, "*");
 
     await page.goto("/plugins/acme.kit/board");
     const seen = ["context:null"];
+    const entries = () => page.evaluate(() => window.history.length);
+    const before = await entries();
     await expect.poll(() => linkReports(page)).toEqual(seen);
-    for (const open of ["search", "tap", "search"]) {
-      if (open === "tap") await page.evaluate(`(${tap})("one", 1)`);
+    const shown = page.frameLocator('[data-testid="plugin-page-frame"]').locator("p");
+    for (const open of ["search", "tap", "tap", "search"]) {
+      // The page moved on inside, which the address does not show.
+      await shown.evaluate((card) => (card.textContent = "another card"));
+      if (open === "tap") await page.evaluate(`(${tap})("one")`);
       else {
         await search();
         await found.click();
       }
       seen.push("link:one");
+      await expect(shown).toHaveText("card one");
       await expect.poll(() => linkReports(page)).toEqual(seen);
     }
-    await page.evaluate(`(${tap})("two", 2)`);
+    expect(await entries(), "the same address again adds nothing for Back").toBe(before + 1);
+    await page.evaluate(`(${tap})("two")`);
     await expect.poll(() => linkReports(page)).toEqual([...seen, "link:two"]);
 
     // Right after one another: the later one opens, and the search does not stay over it.
     await search();
     await found.evaluate((option, tap) => {
       (option as HTMLElement).click();
-      window.eval(`(${tap})("three", 3)`);
+      window.eval(`(${tap})("three")`);
     }, tap.toString());
     await expect.poll(() => linkReports(page)).toEqual([...seen, "link:two", "link:three"]);
     await expect(page).toHaveURL(/link=three/);

@@ -1664,7 +1664,7 @@ function AppContent({
         window.open(detail.path, "_blank");
         return;
       }
-      navigate(detail.path);
+      if (detail.path !== currentPath()) navigate(detail.path);
       // See handleSelectSession: a mobile sidebar left open would cover the destination.
       if (window.innerWidth < 768) setSidebarOpen(false);
     };
@@ -2362,9 +2362,9 @@ function AppContent({
     if (here && !singlePane && rightSheetOpen && !setDockCollapsed("right", true)) return;
     // The sheet with a Session's own questions is what its notification is about.
     if (!closeModals(here ? "[data-needs-you]" : undefined)) return here ? reloadDocument() : replaceDocument(path);
-    if (focused) navigate(path);
-    // A plugin's page listens to it, for a card it was asked to show before.
-    else if (!here) requestNavigate(path);
+    // Also when it is open already: a plugin's page listens, as it may have moved on from the card of its address.
+    if (!focused) requestNavigate(path);
+    else if (!here) navigate(path);
     setRightPanelView("agent");
     setAgentTabFor(selectedFile);
     setRightMaximized(false);
