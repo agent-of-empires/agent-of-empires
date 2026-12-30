@@ -1115,23 +1115,10 @@ fn render_help_overlay(
 ) {
     let is_tunnel = mode == ServeMode::Tunnel;
     let width = 72.min(area.width.saturating_sub(4));
-    let height = (if is_tunnel { 22 } else { 15 }).min(area.height.saturating_sub(2));
-    let dialog_area = centered_rect(area, width, height);
-
+    let inner_width = width.saturating_sub(2);
     let heading = Style::default()
         .fg(theme.accent)
         .add_modifier(Modifier::BOLD);
-    frame.render_widget(Clear, dialog_area);
-    let block = Block::default()
-        .style(Style::default().bg(theme.background))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border))
-        .title(format!(" {} help ", view_title()))
-        .title_style(heading);
-    let inner = block.inner(dialog_area);
-    frame.render_widget(block, dialog_area);
-
     let text = Style::default().fg(theme.text);
     let restart = restart_help(effect);
     let mut shortcuts = Vec::new();
@@ -1159,7 +1146,7 @@ fn render_help_overlay(
         let mut rows = Vec::new();
         crate::tui::markdown::wrap_line_into(
             Line::styled(desc.to_string(), text),
-            inner.width.saturating_sub(KEY_COL),
+            inner_width.saturating_sub(KEY_COL),
             &mut rows,
         );
         for (i, row) in rows.into_iter().enumerate() {
@@ -1186,7 +1173,24 @@ fn render_help_overlay(
         "  Press any key to close",
         Style::default().fg(theme.dimmed),
     ));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+
+    let wrap = Wrap { trim: false };
+    let height: usize = lines
+        .iter()
+        .map(|line| crate::tui::components::text::wrapped_line_count_with(line, inner_width, wrap))
+        .sum();
+    let dialog_area = centered_rect(area, width, height as u16 + 2);
+    frame.render_widget(Clear, dialog_area);
+    let block = Block::default()
+        .style(Style::default().bg(theme.background))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .title(format!(" {} help ", view_title()))
+        .title_style(heading);
+    let inner = block.inner(dialog_area);
+    frame.render_widget(block, dialog_area);
+    frame.render_widget(Paragraph::new(lines).wrap(wrap), inner);
 }
 
 /// Split `https://host/?token=XYZ` into base URL and token for narrow screens.

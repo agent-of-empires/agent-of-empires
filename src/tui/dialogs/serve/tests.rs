@@ -1778,9 +1778,11 @@ fn c_or_a_click_copies_the_link_only_while_its_row_shows() {
     }
 
     view.show_help = true;
-    let help = text(&screen(&view, 80, 24));
-    for line in ["Copy the link, while a code", "Press any key to close"] {
-        assert!(help.contains(line), "{help}");
+    for (width, height) in [(80, 24), (62, 28), (61, 24)] {
+        let help = text(&screen(&view, width, height));
+        for line in ["Copy the link, while a code", "Press any key to close"] {
+            assert!(help.contains(line), "{help}");
+        }
     }
     view.handle_key(key('c'));
     assert!(!view.show_help && view.pending.is_none());
