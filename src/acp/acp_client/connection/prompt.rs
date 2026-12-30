@@ -1106,6 +1106,10 @@ impl Session {
                     }
                     return Ok(Flow::Continue);
                 }
+                // An untargeted Cancel can certify the actor's exact turn at submission.
+                let local_stop = respond_to.is_some()
+                    && expect.is_none_or(|expected| expected == turn.identity)
+                    && self.shared.turns.current() == Some(turn.identity);
                 if let Some(outcome) = self.shared.turns.begin_cancel(expect).refusal() {
                     if let Some(reply) = respond_to {
                         let _ = reply.send(Ok(outcome));
@@ -1177,7 +1181,8 @@ impl Session {
                 }
                 if turn.stop_scope.is_none() {
                     turn.stop_scope = scope;
-                    turn.exact_stop_submitted = expect == Some(turn.identity);
+                    turn.exact_stop_submitted =
+                        local_stop && self.shared.turns.current() == Some(turn.identity);
                 }
                 if let Some(reply) = respond_to {
                     let _ = reply.send(Ok(CancelOutcome::Requested));

@@ -1263,7 +1263,6 @@ async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
     use crate::process::worker_registry::RegistryBusy;
     use crate::session::Storage;
 
-    let (_trace, logs) = crate::server::test_helpers::capture_logs();
     with_managed(|scope| {
         Box::pin(async move {
             let mut runner = Runner::new(scope).await;
@@ -1383,16 +1382,14 @@ async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
             .unwrap_or_else(|_| {
                 let current = scope.state.acp_supervisor.current_lease(&id);
                 panic!(
-                    "no retained Load after SDK close: lease={}, Child wait pending={}, sender still open={}, replacement requests={:?}\n{}",
+                    "no retained Load after SDK close: lease={}, Child wait pending={}, replacement requests={:?}",
                     match current {
                         Some(lease) if lease == runner.client.lease => "original",
                         Some(_) => "replacement",
                         None => "none",
                     },
                     runner.client.lease.owned_child_wait_pending(),
-                    actual.test_event_queue().upgrade().is_some(),
                     replacement_peer.requests(),
-                    String::from_utf8_lossy(&logs.lock().unwrap()),
                 );
             });
             let lease = scope.state.acp_supervisor.current_lease(&id).unwrap();
