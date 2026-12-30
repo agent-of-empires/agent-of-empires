@@ -1221,6 +1221,10 @@ impl SettingsView {
         plugin_changed || toast_changed || suggestions_changed
     }
 
+    pub(in crate::tui) fn take_suggestions_change(&mut self) -> bool {
+        self.suggestions.take_mutated()
+    }
+
     /// Whether to leave for the dismissed list, which shows the Profile Home does.
     pub(in crate::tui) fn take_dismissed(&mut self, home_profile: Option<&str>) -> bool {
         if !self.suggestions.take_dismissed() {
@@ -1357,6 +1361,7 @@ impl SettingsView {
         };
         self.select_category(hit.category);
         if hit.category == SettingsCategory::SUGGESTIONS {
+            self.rebuild_fields();
             self.suggestions.jump(&hit.field_ident);
             self.focus = SettingsFocus::Fields;
             self.close_search();
@@ -1451,6 +1456,49 @@ fn plugin_enabled_changes(
         }
     }
     changes
+}
+
+#[cfg(test)]
+mod suggestions_search_tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_search_jump_cannot_reset_or_toggle_a_hidden_field() {
+        let (_temp, _guard, mut view) = super::test_util::fresh_view();
+        view.scope = SettingsScope::Profile;
+        view.rebuild_categories_for_scope();
+        view.select_category(SettingsCategory::SANDBOX);
+        view.rebuild_fields();
+        view.selected_field = view
+            .fields
+            .iter()
+            .position(|field| field.ident() == "sandbox.enabled_by_default")
+            .unwrap();
+        let before = serde_json::to_value(&view.profile_config).unwrap();
+        view.categories
+            .push(CategoryRow::Tab(SettingsCategory::SUGGESTIONS));
+        view.search_hits = vec![SearchHit {
+            category: SettingsCategory::SUGGESTIONS,
+            plugin_id: None,
+            field_ident: "homepage".into(),
+            field_label: "Show on homepage".into(),
+            category_label: "Suggestions",
+            value_display: String::new(),
+        }];
+        view.jump_to_selected_search_hit();
+        for code in [
+            crossterm::event::KeyCode::Char('r'),
+            crossterm::event::KeyCode::Char(' '),
+        ] {
+            view.handle_key(crossterm::event::KeyEvent::new(
+                code,
+                crossterm::event::KeyModifiers::CONTROL,
+            ));
+        }
+        assert_eq!(serde_json::to_value(&view.profile_config).unwrap(), before);
+        assert!(!view.has_changes);
+    }
 }
 
 #[cfg(test)]

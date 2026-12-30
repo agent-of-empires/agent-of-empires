@@ -1,6 +1,7 @@
 //! The Profile's suggestion source switches. Each change saves through the Daemon at once.
 
 use std::sync::mpsc::TryRecvError;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -10,14 +11,13 @@ use ratatui::{
 use serde_json::{json, Value};
 
 use crate::daemon::suggestions::{Provider, Snapshot};
-use crate::plugin::suggestions::AGENT_PROVIDER_ID;
-use crate::tui::components::text::{rendered_width, wrapped_line_count};
+use crate::plugin::suggestions::{AGENT_PROVIDER_ID, REFRESH_MINUTES as INTERVALS};
+use crate::tui::components::text::{rendered_width, wrapped_line_count_with};
 use crate::tui::styles::Theme;
 use crate::tui::suggestions::{ago_label, plain_line};
 use crate::tui::worker::Worker;
 
-/// The refresh intervals the Daemon accepts.
-const INTERVALS: [u32; 5] = [5, 15, 30, 60, 120];
+const RELOAD_EVERY: Duration = Duration::from_secs(2);
 /// Where the kind checkboxes start, after their `Show:` label.
 const KIND_INDENT: u16 = 10;
 
@@ -37,6 +37,7 @@ struct Request {
 
 struct Response {
     profile: String,
+    saved: bool,
     result: Result<Snapshot, String>,
     /// Shown over the reloaded values when a change had no effect.
     notice: Option<String>,
@@ -74,14 +75,27 @@ fn failed(error: crate::daemon::DaemonClientError, writing: bool) -> String {
             code: Some(ApiErrorCode::ProfileMismatch),
             ..
         } => "The Daemon now serves another Profile. Nothing was saved.".into(),
-        error @ DaemonClientError::Status { .. } => plain_line(&error.to_string()),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::ReadOnly),
+            ..
+        } => "The Daemon is read-only. Nothing was changed.".into(),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::CityhallMode),
+            ..
+        } => "CityHall does not allow this change. Nothing was changed.".into(),
+        DaemonClientError::Status { .. } => {
+            "The Daemon refused this request. Press r to reload before trying again.".into()
+        }
         _ if writing => "Could not confirm the change was saved. Press r to check.".into(),
         _ => "Could not load suggestion settings. Press r to try again.".into(),
     }
 }
 
 #[cfg(not(test))]
-async fn execute(request: &Request) -> Result<(Snapshot, Option<String>), String> {
+async fn execute(
+    request: &Request,
+    saved: &mut bool,
+) -> Result<(Snapshot, Option<String>), String> {
     let unreachable = |error: &dyn std::fmt::Display| {
         tracing::warn!(target: "tui.settings", error = %error, "no daemon for suggestion settings");
         String::from("Could not reach the Daemon. Press r to try again.")
@@ -112,12 +126,16 @@ async fn execute(request: &Request) -> Result<(Snapshot, Option<String>), String
                 }),
         }
         .map_err(|e| failed(e, true))?;
-        // The plugin republishes on its own time; give it a moment before reading.
-        if matches!(change, Change::Fix(_)) {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        }
+        *saved = true;
     }
-    let mut snapshot = client.suggestions().await.map_err(|e| failed(e, false))?;
+    let mut snapshot = client.suggestions().await.map_err(|e| {
+        let error = failed(e, false);
+        if *saved {
+            format!("The request was accepted, but settings could not be reloaded. {error}")
+        } else {
+            error
+        }
+    })?;
     if snapshot
         .profile
         .as_deref()
@@ -138,8 +156,9 @@ fn worker() -> Worker<Request, Response> {
         .enable_all()
         .build();
     Worker::spawn("aoe-suggestion-settings", move |request: Request| {
+        let mut saved = false;
         let outcome = match &runtime {
-            Ok(runtime) => runtime.block_on(execute(&request)),
+            Ok(runtime) => runtime.block_on(execute(&request, &mut saved)),
             Err(error) => Err(error.to_string()),
         };
         let (result, notice) = match outcome {
@@ -148,6 +167,7 @@ fn worker() -> Worker<Request, Response> {
         };
         Response {
             profile: request.profile,
+            saved,
             result,
             notice,
         }
@@ -159,6 +179,7 @@ fn worker() -> Worker<Request, Response> {
 fn worker() -> Worker<Request, Response> {
     Worker::spawn("aoe-suggestion-settings", |request: Request| Response {
         profile: request.profile,
+        saved: false,
         result: Err("No Daemon in unit tests".into()),
         notice: None,
     })
@@ -169,6 +190,9 @@ pub(super) struct SuggestionsSettings {
     worker: Worker<Request, Response>,
     busy: bool,
     reload: bool,
+    last_attempt: Instant,
+    mutated: bool,
+    refused_while_busy: bool,
     data: Option<Snapshot>,
     error: Option<String>,
     selected: Item,
@@ -186,6 +210,9 @@ impl SuggestionsSettings {
             worker: worker(),
             busy: false,
             reload: true,
+            last_attempt: Instant::now(),
+            mutated: false,
+            refused_while_busy: false,
             data: None,
             error: None,
             selected: Item::Homepage,
@@ -203,6 +230,7 @@ impl SuggestionsSettings {
             self.profile = profile.into();
             self.data = None;
             self.error = None;
+            self.refused_while_busy = false;
             self.selected = Item::Homepage;
             self.hits.clear();
             self.reload = true;
@@ -219,11 +247,14 @@ impl SuggestionsSettings {
             Ok(response) => {
                 self.busy = false;
                 changed = true;
+                self.mutated |= response.saved;
                 if response.profile == self.profile {
                     match response.result {
                         Ok(snapshot) => {
                             self.data = Some(snapshot);
-                            self.error = response.notice;
+                            if !self.refused_while_busy {
+                                self.error = response.notice;
+                            }
                             if !self.items().contains(&self.selected) {
                                 self.selected = Item::Homepage;
                             }
@@ -239,7 +270,7 @@ impl SuggestionsSettings {
             }
             _ => {}
         }
-        if self.reload && !self.busy {
+        if (self.reload || self.last_attempt.elapsed() >= RELOAD_EVERY) && !self.busy {
             self.reload = false;
             self.send(None);
             changed = true;
@@ -247,8 +278,13 @@ impl SuggestionsSettings {
         changed
     }
 
+    pub(super) fn take_mutated(&mut self) -> bool {
+        std::mem::take(&mut self.mutated)
+    }
+
     fn send(&mut self, change: Option<Change>) {
         self.busy = true;
+        self.last_attempt = Instant::now();
         self.worker.request(Request {
             profile: self.profile.clone(),
             daemon: self.data.as_ref().and_then(|d| d.daemon.clone()),
@@ -367,8 +403,13 @@ impl SuggestionsSettings {
 
     fn change(&mut self, mut change: Change) {
         if self.busy {
+            self.refused_while_busy = true;
+            self.error =
+                Some("A request is still running. Wait for it to finish, then try again.".into());
             return;
         }
+        self.refused_while_busy = false;
+        self.error = None;
         if let Change::Prefs(body) | Change::Source(body) = &mut change {
             body["expected_profile"] = self.profile.clone().into();
         }
@@ -472,7 +513,11 @@ impl SuggestionsSettings {
             },
             KeyCode::Enter => self.activate(false),
             KeyCode::Char(' ') => self.activate(true),
-            KeyCode::Char('r') => self.reload = true,
+            KeyCode::Char('r') => {
+                self.refused_while_busy = false;
+                self.error = None;
+                self.reload = true;
+            }
             _ => return false,
         }
         true
@@ -520,6 +565,9 @@ impl SuggestionsSettings {
     }
 
     pub(super) fn hint(&self) -> &'static str {
+        if self.busy {
+            return "Updating… wait before changing another setting";
+        }
         if self.data.is_none() {
             return "r reload · Esc back";
         }
@@ -586,7 +634,10 @@ impl SuggestionsSettings {
         };
         let height = |text: &str| {
             text.lines()
-                .map(|line| wrapped_line_count(&Line::raw(line), inner.width) as u16)
+                .map(|line| {
+                    wrapped_line_count_with(&Line::raw(line), inner.width, Wrap { trim: false })
+                        as u16
+                })
                 .sum::<u16>()
         };
         let draw = |frame: &mut Frame, text: &str, style: Style, area: Rect| {
@@ -717,6 +768,7 @@ mod tests {
             tx.send((request.daemon, request.change)).unwrap();
             Response {
                 profile: request.profile,
+                saved: false,
                 result: Err("Refused".into()),
                 notice: None,
             }
@@ -767,6 +819,18 @@ mod tests {
             }
             assert_eq!(sent(&rx), expected);
         }
+    }
+
+    #[test]
+    fn a_second_switch_while_busy_is_refused_visibly() {
+        let (mut pane, rx) = pane();
+        pane.activate(true);
+        assert!(matches!(sent(&rx), Change::Prefs(_)));
+        pane.select(Item::Sidebar);
+        pane.activate(true);
+        assert!(pane.error.as_deref().unwrap().contains("still running"));
+        assert!(pane.hint().contains("wait"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

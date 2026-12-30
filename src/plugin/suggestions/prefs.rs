@@ -3,7 +3,7 @@
 use super::*;
 
 /// Refresh intervals the Settings select offers, in minutes.
-pub(crate) const REFRESH_MINUTES: [u32; 5] = [5, 15, 30, 60, 120];
+pub const REFRESH_MINUTES: [u32; 5] = [5, 15, 30, 60, 120];
 
 /// Partial update of the profile's suggestion preferences.
 #[derive(Debug, Default, serde::Deserialize)]

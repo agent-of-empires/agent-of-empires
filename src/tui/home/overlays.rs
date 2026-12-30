@@ -23,8 +23,12 @@ impl HomeView {
             return false;
         };
         let changed = view.tick_status();
+        if view.take_suggestions_change() {
+            self.suggestions_feed.reload();
+        }
+        let old_error = view.error_message.clone();
         if !view.take_dismissed(self.active_profile.as_deref()) {
-            return changed;
+            return changed || view.error_message != old_error;
         }
         self.settings_view = None;
         self.drop_telemetry_ask_if_answered();
