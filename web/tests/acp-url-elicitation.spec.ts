@@ -110,7 +110,6 @@ test.describe("on a phone", () => {
       },
     });
     await openStructuredSession(page, mock);
-    // The phone's needs-you bar also leads here; the card in the transcript is enough.
     const card = page.getByRole("alertdialog", { name: "Question from the agent" });
     const postgres = card.getByRole("radio", { name: "Postgres" });
     const typed = card.getByPlaceholder("Type your answer");
