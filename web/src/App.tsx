@@ -2403,10 +2403,12 @@ function AppContent({
   const openProjectFile = useLatestRef(handleOpenProjectFile);
   const deferOpenFile = useCallback(() => {
     const at = openings.current;
+    const session = activeSessionIdRef.current;
     return (path: string) => {
-      if (openings.current === at) openProjectFile.current(path);
+      // Not in another Session either, whose file is not this one.
+      if (openings.current === at && activeSessionIdRef.current === session) openProjectFile.current(path);
     };
-  }, [openProjectFile]);
+  }, [openProjectFile, activeSessionIdRef]);
 
   // The tree path the open file's viewer resolved it to: a path through a symlink lands elsewhere in the tree.
   const openTreePath = useRef<ResolvedTreePath | null>(null);

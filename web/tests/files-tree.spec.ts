@@ -3,6 +3,8 @@
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
+import { clickSidebarSession } from "./helpers/sidebar";
+import { mockSessionsList } from "./helpers/sessions";
 import { openPanelsByDefault } from "./helpers/apiMocks";
 import { diffFileResponse, diffFilesResponse, mockDiffFiles } from "./helpers/diffMocks";
 import { pickPhoneView } from "./helpers/phoneViews";
@@ -174,4 +176,33 @@ test("a new file does not replace a file opened from another tab while the Daemo
   await answered;
   await expect(page.getByTestId("main-view-tabs")).toContainText("app.rs");
   await expect(page.getByTestId("main-view-tabs")).not.toContainText("new.rs");
+});
+
+test("a new file that lands after a Session switch does not open in the new Session", async ({ page }) => {
+  await mockTerminalApis(page);
+  await mockSessionsList(page, () => ["one", "two"].map((id) => ({ id, title: id, project_path: "/tmp/project" })));
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.addInitScript(() =>
+    window.localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true })),
+  );
+  const created = Promise.withResolvers<void>();
+  await page.route("**/api/sessions/*/files", async (r) => {
+    if (r.request().method() !== "POST") return r.fallback();
+    await created.promise;
+    await r.fulfill({ status: 204 });
+  });
+
+  await page.goto("/session/one");
+  await page.getByTestId("pane-menu-toggle").click();
+  await page.getByTestId("pane-toggle-files").click();
+  await page.getByRole("button", { name: "New file" }).click();
+  await page.getByRole("textbox", { name: "File name" }).fill("new.rs");
+  await page.getByRole("textbox", { name: "File name" }).press("Enter");
+  await clickSidebarSession(page, "two");
+  await expect(page).toHaveURL(/\/session\/two/);
+
+  const answered = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/files"));
+  created.resolve();
+  await answered;
+  await expect(page.getByTestId("main-view-tabs")).toHaveCount(0);
 });
