@@ -2835,10 +2835,14 @@ done
         .collect::<Vec<_>>();
     let terminals_before = native_terminals();
     assert_eq!(terminals_before.len(), 1, "the actual first prompt owns one Native terminal");
-    assert!(matches!(
-        client.actual().force_cancel(None).await.unwrap(),
-        crate::acp::acp_client::ForceStopOutcome::Idle
-    ));
+    let (respond_to, submitted) = oneshot::channel();
+    client.actual().test_command_sender().send(ClientCmd::ForceStop {
+        expect: None,
+        respond_to,
+    }).await.unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(3), submitted)
+        .await.unwrap().unwrap().unwrap();
+    assert!(matches!(outcome, crate::acp::acp_client::commands::ForceStopOutcome::Idle));
     client.cancel_prompt(None).await.unwrap();
     // Force stop and a later Cancel must reach Native transport without
     // inventing a second private terminal. Flush commands, not events.

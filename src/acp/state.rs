@@ -2582,7 +2582,7 @@ impl AcpState {
 
     /// An idle-dormant session can wake after a prompt failure without a live
     /// channel. This does not authorize delivery or establish a conversation.
-    pub(crate) fn accepts_dormant_queue_wake(&self) -> bool {
+    pub fn accepts_dormant_queue_wake(&self) -> bool {
         matches!(
             self.sidebar_phase,
             SidebarPhase::Idle | SidebarPhase::PromptFailed
