@@ -898,40 +898,47 @@ fn accept_at_original(inst: &mut Instance, original: &Path) -> RestoreOutcome {
     }
 }
 
-/// The result for a checkout that Restore did not move itself. Without the session's mark on what is
-/// there, the row stops owning it: a later delete keeps the files and the branch, and nothing looks
-/// for a checkout of that branch elsewhere.
+/// The result for a checkout that Restore did not move itself. The row goes to the checkout with
+/// the session's mark. Without one it stops owning what is at its path: a later delete keeps the
+/// files and the branch, and nothing looks for a checkout of that branch elsewhere.
 fn left_in_place(inst: &mut Instance, from: PathBuf, degraded: Option<String>) -> RestoreOutcome {
-    let to = PathBuf::from(&inst.project_path);
-    // Nothing there: a checkout that moved with git still has the mark.
-    let checkout = if to.exists() {
-        Some(to.clone())
-    } else {
-        marked_record(inst)
+    let mut disowned = None;
+    if is_managed_single_worktree(inst) {
+        // `git worktree move` takes the mark along.
+        let marked = marked_record(inst)
             .ok()
             .flatten()
             .and_then(|admin| recorded_path(&admin).ok().flatten())
-    };
-    let unverified = is_managed_single_worktree(inst)
-        && !is_protected_default_branch(inst)
-        && !checkout.is_some_and(|path| is_verified_checkout(inst, &path));
-    let disowned = unverified.then(|| {
-        if let Some(info) = inst.worktree_info.as_mut() {
-            info.managed_by_aoe = false;
+            .filter(|path| is_verified_checkout(inst, path));
+        match marked {
+            Some(path) if !is_same_path(&path, Path::new(&inst.project_path)) => {
+                discard_sandbox_container_after_move(&inst.id, is_sandboxed(inst));
+                inst.project_path = path.to_string_lossy().into_owned();
+            }
+            Some(_) => {}
+            None => {
+                disowned = Some(format!(
+                    "aoe cannot confirm that {} holds the checkout it made, so deleting this \
+                     session will keep the files there and the branch",
+                    inst.project_path
+                ));
+                if let Some(info) = inst.worktree_info.as_mut() {
+                    info.managed_by_aoe = false;
+                }
+            }
         }
-        format!(
-            "aoe cannot confirm that {} holds the checkout it made, so deleting this session will \
-             keep those files and the branch",
-            to.display()
-        )
-    });
+    }
     match degraded
         .into_iter()
         .chain(disowned)
         .reduce(|first, second| format!("{first}. {second}"))
     {
         None => RestoreOutcome::NoChange,
-        warning => RestoreOutcome::Restored { from, to, warning },
+        warning => RestoreOutcome::Restored {
+            from,
+            to: PathBuf::from(&inst.project_path),
+            warning,
+        },
     }
 }
 
@@ -2843,6 +2850,8 @@ mod tests {
         }
     }
 
+    /// Restore goes by the session's mark, also on a default branch and after `git worktree move`:
+    /// a row left on an empty path would be given whatever checkout of its branch is found next.
     #[test]
     fn purge_removes_relocated_worktree() {
         let _app_guard = crate::session::test_support::isolate_app_dir();

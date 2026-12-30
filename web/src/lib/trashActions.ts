@@ -26,7 +26,10 @@ export interface Notifier {
 /** One notice for what emptying the trash left on disk, from each entry's messages. */
 export function keptFilesNotice(entries: string[][]): string | null {
   const kept = entries.flatMap((messages) => {
-    const first = messages.find((message) => /\b(kept|preserved|retained)\b/.test(message));
+    // A branch name can hold any of these words.
+    const first = messages.find(
+      (message) => /\b(kept|preserved|retained)\b/.test(message) && !/^Branch '.*deleted$/.test(message),
+    );
     return first ? [first] : [];
   });
   if (kept.length === 0) return null;

@@ -35,7 +35,7 @@ afterEach(() => vi.clearAllMocks());
 
 describe("keptFilesNotice", () => {
   it("counts the entries that left something on disk and ignores what was removed", () => {
-    const removed = ["Worktree removed", "Branch 'a' deleted"];
+    const removed = ["Worktree removed", "Branch 'fix/kept-files' deleted", "Branch 'b' (retained) deleted"];
     const kept = ["Files at /a and the branch were kept", "Branch 'b' kept; its worktree was preserved"];
     expect(keptFilesNotice([removed])).toBeNull();
     expect(keptFilesNotice([removed, kept])).toBe(kept[0]);
