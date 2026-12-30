@@ -236,16 +236,23 @@ fn edited_attachments(worktree_path: &Path, statuses: Option<&git2::Statuses>) -
     for entry in statuses.into_iter().flatten() {
         let path = Path::new(entry.path().unwrap_or_default());
         let marker = path.file_name() == Some(attached_files::MARKER.as_ref());
-        if marker && entry.status().is_ignored() && !path.starts_with(attached_files::DIR) {
-            moved.extend(path.parent().map(Path::to_path_buf));
+        // `changed` looks at every directory directly in the folder itself.
+        let dir = path.parent().unwrap_or(path);
+        let known = dir.parent() == Some(attached_files::DIR.as_ref());
+        if marker && entry.status().is_ignored() && !known {
+            moved.push(dir.to_path_buf());
         }
     }
     match attached_files::changed(worktree_path, moved) {
         Ok(files) => {
             let entry = |file: &PathBuf| {
                 let marker = file.with_file_name(attached_files::MARKER);
-                let (file, marker) = (file.display(), marker.display());
-                format!("modified {file} (hidden from git; delete {marker} to commit or stash it)")
+                let shown = file.display();
+                if *file == marker {
+                    return format!("modified {shown} (it can hide files; delete it to see them)");
+                }
+                let marker = marker.display();
+                format!("modified {shown} (hidden from git; delete {marker} to commit or stash it)")
             };
             files.iter().map(entry).collect()
         }

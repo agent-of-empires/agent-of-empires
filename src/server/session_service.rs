@@ -2160,15 +2160,16 @@ impl SessionService {
             // Only of files that stay: another Session can get the number of one that is deleted.
             root.numbers = saved.keep();
             let (service, owner) = (Arc::clone(self), id.to_string());
-            let record = async move { service.record_attached(&owner, root).await };
-            let recorded = self.work.run("acp.attached_files", record).await;
-            if !matches!(recorded, Ok(Ok(()))) {
-                tracing::warn!(
-                    target: "acp.supervisor",
-                    session = %id,
-                    "directories of attached files not recorded: {recorded:?}"
-                );
-            }
+            // The agent has the prompt, so the answer doesn't wait. A shutdown does.
+            self.work.spawn("acp.attached_files", async move {
+                if let Err(error) = service.record_attached(&owner, root).await {
+                    tracing::warn!(
+                        target: "acp.supervisor",
+                        session = %owner,
+                        "directories of attached files not recorded: {error:#}"
+                    );
+                }
+            });
         }
         if !journaled && outcome.is_ok() {
             self.consume_default_instructions_after_acceptance(id, submission.clone())

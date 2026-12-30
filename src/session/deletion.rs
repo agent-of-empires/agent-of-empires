@@ -1756,7 +1756,7 @@ fn remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
             "perform_deletion: attached files not deleted: {error:#}"
         );
         errors.push(format!(
-            "The attached files could not be deleted. Check the owner and permissions of \
+            "The attached files could not be deleted. Check the owner or permissions of \
              {path}{changed}."
         ));
     }
@@ -6046,16 +6046,20 @@ mod tests {
             refused("q3.xlsx (hidden from git; delete .aoe-attachments/3/.gitignore to commit");
             // The marker moves with its directory, and so git hides the file there too.
             let dir = edited.parent().unwrap();
-            for moved in [".aoe-attachments/final", "report", "a/b"] {
-                std::fs::create_dir_all(worktree.join("a")).unwrap();
-                std::fs::rename(dir, worktree.join(moved)).unwrap();
-                refused(&format!("{moved}/q3.xlsx"));
-                std::fs::rename(worktree.join(moved), dir).unwrap();
-            }
-            std::fs::remove_dir(worktree.join("a")).unwrap();
-            // Git hides the file with an altered marker too.
             let marker = edited.with_file_name(".gitignore");
             let text = std::fs::read_to_string(&marker).unwrap();
+            for moved in [".aoe-attachments/final", ".aoe-attachments/a/3", "a/b"] {
+                let to = worktree.join(moved);
+                std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                std::fs::rename(dir, &to).unwrap();
+                refused(&format!("{moved}/q3.xlsx"));
+                let altered = text.replace("/.gitignore", "*.tmp\n/.gitignore");
+                std::fs::write(to.join(".gitignore"), altered).unwrap();
+                refused(&format!("{moved}/.gitignore"));
+                std::fs::write(to.join(".gitignore"), &text).unwrap();
+                std::fs::rename(to, dir).unwrap();
+            }
+            // Git hides the file with an altered marker too.
             for altered in [format!("{text}\n"), format!("\n{text}")] {
                 std::fs::write(&marker, altered).unwrap();
                 refused("3/.gitignore");

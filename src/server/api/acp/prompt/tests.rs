@@ -2848,6 +2848,8 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
     assert_eq!(std::fs::read(files.join("1/cells.zip")).unwrap(), b"cells");
     let mut root = AttachmentRoot::new(project.path()).unwrap();
     root.numbers = [1].into();
+    let drain = || tokio::time::timeout(Duration::from_secs(5), state.runtime.work.drain());
+    drain().await.unwrap();
     assert_eq!(recorded(), [root.clone()]);
 
     // An agent that is gone gets no prompt, and sending it again saves the file again.
@@ -2857,6 +2859,7 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(!files.join("2").exists());
     // Another Session can get that number, so it is not this one's.
+    drain().await.unwrap();
     assert_eq!(recorded(), [root]);
 }
 

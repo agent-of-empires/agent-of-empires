@@ -113,7 +113,7 @@ impl AttachmentRoot {
     pub(crate) fn remove(&self, session_id: &str) -> Result<(), Failure> {
         // The worktree moves when another Session in it gets a project.
         let now = match &self.admin {
-            Some(admin) => GitWorktree::worktree_of(admin).map_err(|e| (admin.clone(), e))?,
+            Some(admin) => GitWorktree::worktree_of(admin).map_err(|e| (admin.join("gitdir"), e))?,
             None => None,
         };
         let folder = now.as_ref().unwrap_or(&self.checkout).join(&self.path);
@@ -203,9 +203,13 @@ fn marked_session(marker: &[u8]) -> Option<&str> {
 fn marked_file(marker: &[u8], session_id: &str) -> Option<String> {
     let text = std::str::from_utf8(marker).ok()?;
     let text = text.strip_prefix(&marker_head(session_id))?;
-    let (_, name) = text.split_once(&format!("\n/{MARKER}\n/"))?;
+    let (saved, name) = text.split_once(&format!("\n/{MARKER}\n/"))?;
     let name = name.strip_suffix('\n')?;
-    (name == file_name(Some(name))).then(|| name.to_string())
+    // A line that was added would hide something else.
+    let (size, hash) = saved.split_once(" bytes, SHA-256 ")?;
+    let hashed = hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let whole = size.parse::<usize>().is_ok() && hashed && name == file_name(Some(name));
+    whole.then(|| name.to_string())
 }
 
 /// The end of `name`, without what a path or a shell treats specially. Composed, as git on macOS
@@ -271,15 +275,14 @@ fn remove_from(folder: &Path, session_id: &str, numbers: &BTreeSet<u32>) -> Resu
         let (file, removed) = match saved_file(&worktree, &dir) {
             Ok(Saved::File(name, text)) if marked_session(&text) == Some(session_id) => {
                 let file = dir.join(name);
-                let removed = match is_unchanged(&worktree, &file, session_id, &text) {
-                    Ok(true) => discard(&worktree, &file),
+                match is_unchanged(&worktree, &file, session_id, &text) {
+                    Ok(true) => (file.clone(), discard(&worktree, &file)),
                     // Without its marker, git shows the changed file.
-                    Ok(false) => discard(&worktree, &marker),
-                    Err(error) => Err(error),
-                };
-                (file, removed)
+                    Ok(false) => (marker.clone(), discard(&worktree, &marker)),
+                    Err(error) => (file, Err(error)),
+                }
             }
-            Ok(Saved::Altered) if own => (marker, Err(anyhow::anyhow!("the marker was changed"))),
+            Ok(Saved::Altered(_)) if own => (marker, Err(anyhow::anyhow!("the marker changed"))),
             Err(error) if own => (marker, Err(error)),
             _ => continue,
         };
@@ -292,18 +295,19 @@ fn remove_from(folder: &Path, session_id: &str, numbers: &BTreeSet<u32>) -> Resu
 enum Saved {
     /// The saved file's name, and the marker.
     File(String, Vec<u8>),
-    /// It can still hide a file from git.
-    Altered,
+    /// The marker, which can still hide a file from git.
+    Altered(Vec<u8>),
     Unmarked,
 }
 
 fn saved_file(worktree: &AnchoredDir, dir: &Path) -> Result<Saved> {
     let path = dir.join(MARKER);
-    let text = worktree.read_regular(&path, 1024)?.unwrap_or_default();
+    // Room for rules that an agent adds.
+    let text = worktree.read_regular(&path, 64 * 1024)?.unwrap_or_default();
     let name = marked_session(&text).and_then(|session_id| marked_file(&text, session_id));
     Ok(match name {
         Some(name) => Saved::File(name, text),
-        None if worktree.regular_lookup(&path)?.is_some() => Saved::Altered,
+        None if worktree.regular_lookup(&path)?.is_some() => Saved::Altered(text),
         None => Saved::Unmarked,
     })
 }
@@ -335,12 +339,15 @@ pub(crate) fn changed(folder: &Path, moved: Vec<PathBuf>) -> Result<Vec<PathBuf>
     for dir in dirs {
         let (name, marker) = match saved_file(&worktree, &dir)? {
             Saved::File(name, marker) => (name, marker),
-            // Any other directory can have a `.gitignore` of its own.
-            Saved::Altered if number(&dir).is_some() && dir.parent() == Some(DIR.as_ref()) => {
-                changed.push(dir.join(MARKER));
+            Saved::Altered(marker) => {
+                // Any other directory can have a `.gitignore` of its own.
+                let numbered = number(&dir).is_some() && dir.parent() == Some(DIR.as_ref());
+                if numbered || marked_session(&marker).is_some() {
+                    changed.push(dir.join(MARKER));
+                }
                 continue;
             }
-            _ => continue,
+            Saved::Unmarked => continue,
         };
         let session_id = marked_session(&marker).unwrap_or_default();
         let file = dir.join(name);
@@ -494,9 +501,14 @@ pub(crate) mod tests {
         }
         // An altered marker still hides the file, so that isn't deleted either.
         let marker = save_in(repo.path(), "session", name).with_file_name(MARKER);
-        std::fs::write(&marker, "/a.csv\n").unwrap();
-        let (path, _) = root.remove("session").unwrap_err();
-        assert!(path.ends_with(marker.strip_prefix(repo.path()).unwrap()));
+        let text = std::fs::read_to_string(&marker).unwrap();
+        let added = text.replace("/.gitignore", "*.tmp\n/.gitignore");
+        let cut = text.replace("SHA-256 ", "");
+        for altered in ["/a.csv\n", &added, &cut] {
+            std::fs::write(&marker, altered).unwrap();
+            let (path, _) = root.remove("session").unwrap_err();
+            assert!(path.ends_with(marker.strip_prefix(repo.path()).unwrap()));
+        }
         std::fs::remove_dir_all(marker.parent().unwrap()).unwrap();
         root.remove("session").unwrap();
         set_mode(&closed, 0o700);
