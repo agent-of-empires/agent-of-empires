@@ -4977,6 +4977,30 @@ async fn prepare_agent_session_inner(
                 Ok(resumed) => resumed,
                 Err(response) => return response,
             };
+        // The reconciler launches a plain Start, so a refused first start is approved here.
+        if restart.is_none() {
+            let session_id = id.clone();
+            let approved = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+                let refused = crate::session::initial_launch::pending(&session_id)?.is_some();
+                if refused {
+                    crate::session::initial_launch::explicit_start(&session_id)?;
+                }
+                Ok(refused)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result);
+            match approved {
+                Ok(true) => state.acp_supervisor.note_explicit_retry(&id),
+                Ok(false) => {}
+                Err(error) => {
+                    return crate::server::api::api_error_with_code_header(
+                        ApiErrorCode::StartFailed,
+                        error.to_string(),
+                    )
+                }
+            }
+        }
     }
     let structured = instance.is_structured();
     if structured && restart.is_some() {
@@ -5065,6 +5089,8 @@ async fn prepare_agent_session_inner(
         .or(expected_generation);
     let worker_restart = restart.clone();
     let explicit_restart = matches!(restart_origin, RestartOrigin::Explicit);
+    // Start and Restart approve a new first-start setup; Ensure, which opens a pane, does not.
+    let explicit_start = explicit_restart && preparation != AgentPreparation::Ensure;
     let worker_state = state.clone();
     let worker_claim = failover_claim.clone();
     let worker_send = send_admission.clone();
@@ -5452,6 +5478,13 @@ async fn prepare_agent_session_inner(
                         &profile,
                         expected_terminal_profile.as_deref(),
                     )?;
+                    if !explicit_start {
+                        crate::session::initial_launch::check(
+                            &row.id,
+                            row.lifecycle_generation,
+                            None,
+                        )?;
+                    }
                     restart_before = Some(Box::new(row.clone()));
                     row.source_profile.clone_from(&profile);
                     admit_restart(
@@ -5501,6 +5534,10 @@ async fn prepare_agent_session_inner(
                     revival = target;
                 }
                 crate::session::config::enforce_sandbox(row.is_sandboxed())?;
+                if !explicit_start {
+                    // Refused before the reservation, so the row stays as it is.
+                    crate::session::initial_launch::check(&row.id, row.lifecycle_generation, None)?;
+                }
                 let generation = row.try_acquire_lifecycle_reservation(
                     LifecycleOperation::Launch,
                     Instance::LIFECYCLE_RESERVATION_TTL,
@@ -5511,6 +5548,7 @@ async fn prepare_agent_session_inner(
                 row.last_error.clear();
                 row.last_error_evidence = None;
                 if row.is_structured() {
+                    // The reconciler launches this one, so the approval ends here.
                     row.status = Status::Idle;
                     row.release_lifecycle_reservation_if_owned(
                         LifecycleOperation::Launch,
@@ -5570,6 +5608,9 @@ async fn prepare_agent_session_inner(
                 &started.id,
                 launch_hook_gate::Stage::BeforeSandboxRetirement,
             ));
+        }
+        if explicit_start {
+            started.clear_initial_plugins();
         }
         let reservation = match started.prepare_reserved_launch_hooks(
             store,
@@ -5714,9 +5755,17 @@ async fn prepare_agent_session_inner(
                             if let Some(target) = &imported {
                                 target.check(&native, row, generation)?;
                             }
+                            if explicit_start {
+                                crate::session::initial_launch::explicit_start(&row.id)?;
+                            }
                             Ok(())
                         },
                     ).map(|outcome| (outcome, None))
+                } else if explicit_start {
+                    started.finish_reserved_launch_with_receipt(
+                        &native, size, options, reservation, hooks,
+                        |row| crate::session::initial_launch::explicit_start(&row.id),
+                    )
                 } else {
                     started.finish_reserved_launch(&native, size, options, reservation, hooks)
                         .map(|outcome| (outcome, None))
@@ -5966,6 +6015,15 @@ async fn prepare_agent_session_inner(
                     ApiErrorCode::StartFailed,
                     refusal.to_string(),
                 )
+            } else if let Some(refusal) =
+                crate::server::session_spawn::initial_launch_refusal(&error)
+            {
+                use crate::session::initial_launch::Refused;
+                let code = match refusal {
+                    Refused::ChangedSetup => ApiErrorCode::PluginsChanged,
+                    Refused::Unreadable { .. } => ApiErrorCode::StartFailed,
+                };
+                crate::server::api::api_error_with_code_header(code, refusal.to_string())
             } else if error.is::<crate::session::NativeStoreUnavailable>()
                 || error.is::<crate::session::LaunchFinalizationPending>()
             {

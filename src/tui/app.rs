@@ -562,7 +562,10 @@ impl App {
                 })
             }
             Err(error) => {
-                tracing::warn!(target: "tui.startup", %error, "could not start agent detection")
+                tracing::warn!(target: "tui.startup", %error, "could not start agent detection");
+                if force && !self.home.plugin_ui.sends_no_revision() {
+                    self.home.plugin_ui.recheck_registry();
+                }
             }
         }
     }
@@ -578,12 +581,14 @@ impl App {
 
     fn poll_tool_detection(&mut self) -> bool {
         if let Some(rx) = self.available_tools_rx.as_mut() {
+            let mut registry_applied = false;
             match rx.try_recv() {
                 Ok(DetectedTools {
                     tools,
                     plugin_revision,
                 }) => {
-                    if plugin_revision.is_some() {
+                    registry_applied = plugin_revision.is_some();
+                    if registry_applied {
                         self.home.plugin_revision = plugin_revision;
                     }
                     if let Some(dialog) = self.home.no_agents_dialog.as_mut() {
@@ -602,6 +607,13 @@ impl App {
                     return self.finish_startup_dialogs(rechecking);
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+            }
+            if !registry_applied
+                && self.tool_detection.as_ref().is_some_and(|d| d.forced)
+                && !self.home.plugin_ui.sends_no_revision()
+            {
+                // Retry a failed reload on the next successful snapshot, even at the same revision.
+                self.home.plugin_ui.recheck_registry();
             }
             self.available_tools_rx = None;
             self.tool_detection = None;
@@ -6416,6 +6428,120 @@ mod tests {
             app.poll_plugin_ui();
             assert!(app.available_tools_rx.is_none(), "same revision");
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn creation_waits_for_an_acknowledged_reload_and_matching_detection() {
+        use crate::tui::dialogs::{DialogResult, NewSessionData, NewSessionDialog};
+        use crate::tui::session_feed::SessionFeedResult;
+
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::get_profile_dir("test").unwrap();
+        crate::session::config::update_config(|config| {
+            config.acp.structured_view = crate::session::config::StructuredView::Off;
+        })
+        .unwrap();
+        let tools = || AvailableTools::with_tools(&["claude"]);
+        let mut app = App::new(
+            "test",
+            tools(),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        app.suppress_first_run_dialogs = true;
+        let mut capture = app.home.session_feed.creation_capture_for_test();
+        app.home
+            .session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(std::sync::Arc::new(
+                crate::tui::home::tests::fixture_snapshot(Vec::new(), "test", "test", 1),
+            )));
+        app.home.apply_session_feed();
+        let path = temp.path().display().to_string();
+        let mut form = NewSessionDialog::new(tools(), Vec::new(), "test", vec!["test".into()]);
+        form.set_path(path.clone());
+        form.set_title("Kept title".into());
+        form.set_group("work".into());
+        form.focus_title();
+        app.home.new_dialog = Some(form);
+        let submit = |app: &mut App| {
+            let form = app.home.new_dialog.as_mut().expect("retained form");
+            let DialogResult::Submit(data) = form.handle_key(KeyEvent::from(KeyCode::Enter)) else {
+                panic!("the form must allow another submit");
+            };
+            assert_eq!(
+                (data.title.as_str(), data.path.as_str(), data.group.as_str()),
+                ("Kept title", path.as_str(), "work")
+            );
+            app.home.request_creation(data, None, None, false);
+        };
+        let mut detection = None;
+        for stage in [
+            "first probe gap",
+            "failed probe",
+            "blocked reload",
+            "failed reload",
+            "blocked matching detection",
+        ] {
+            match stage {
+                "failed probe" => {
+                    app.home.plugin_ui.seed_failed_refresh();
+                    app.home.apply_plugin_ui_updates();
+                }
+                "blocked reload" | "blocked matching detection" => {
+                    app.home.plugin_ui.seed_registry_revision("boot:1");
+                    app.home.apply_plugin_ui_updates();
+                    assert!(
+                        app.home.plugin_ui.take_registry_moved(),
+                        "{stage}: recheck is due"
+                    );
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    detection = Some(tx);
+                    app.available_tools_rx = Some(rx);
+                    app.tool_detection = Some(ToolDetection {
+                        cancel: Default::default(),
+                        thread: None,
+                        forced: true,
+                    });
+                    app.poll_tool_detection();
+                }
+                "failed reload" => {
+                    detection
+                        .take()
+                        .unwrap()
+                        .send(DetectedTools {
+                            tools: tools(),
+                            plugin_revision: None,
+                        })
+                        .unwrap();
+                    app.poll_tool_detection();
+                }
+                _ => {}
+            }
+            submit(&mut app);
+            assert!(capture().is_none(), "{stage}: no unstamped request");
+            assert!(app.home.creating_stub_id.is_none(), "{stage}: no stub");
+            assert!(app.home.new_dialog.is_some(), "{stage}: the form stays");
+        }
+        detection
+            .take()
+            .unwrap()
+            .send(DetectedTools {
+                tools: tools(),
+                plugin_revision: Some("boot:1".into()),
+            })
+            .unwrap();
+        app.poll_tool_detection();
+        submit(&mut app);
+        let (body, _reply) = capture().expect("the matching detection permits creation");
+        assert_eq!(body.plugin_revision.as_deref(), Some("boot:1"));
+        assert_eq!(body.title.as_deref(), Some("Kept title"));
+        app.home
+            .request_creation(NewSessionData::default(), None, None, false);
+        assert!(capture().is_none(), "one create despite another submit");
     }
 
     #[tokio::test]

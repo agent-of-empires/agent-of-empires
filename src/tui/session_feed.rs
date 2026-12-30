@@ -2906,6 +2906,22 @@ impl SessionFeed {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn creation_capture_for_test(
+        &mut self,
+    ) -> impl FnMut() -> Option<(CreateSessionBody, HeldReply)> {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<SessionCommand>(COMMAND_CAPACITY);
+        self.commands = Some(sender);
+        set_grant(&self.grant, true);
+        move || {
+            let command = receiver.try_recv().ok()?;
+            let CommandRequest::Create(body) = command.request else {
+                panic!("expected creation");
+            };
+            Some((*body, HeldReply(command.result)))
+        }
+    }
+
     /// Answers the queued creation with `failure` and returns the body it was sent with.
     #[cfg(test)]
     pub(crate) fn creation_failure_driver_for_test(

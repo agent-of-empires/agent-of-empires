@@ -582,7 +582,11 @@ fn starts_structured_in_tui(config: &crate::session::Config, tool: &str) -> bool
 fn compute_structured_capable(tool: &str, config: &crate::session::Config) -> bool {
     // Shared with `session_switch_view_target`.
     config.acp.structured_view.is_offered()
-        && crate::session::builder::structured::tool_acp_capable(tool, config)
+        && crate::session::builder::structured::tool_acp_capable(
+            tool,
+            config,
+            &crate::acp::AgentRegistry::with_defaults(),
+        )
 }
 
 /// Build label/value pairs for non-default inherited sandbox settings.
@@ -1364,16 +1368,21 @@ impl NewSessionDialog {
 
     /// An agent refresh drops whatever waited on an answer, so it is asked again.
     pub(crate) fn interrupt_submit(&mut self) {
-        self.waiting_message = None;
         let gone = self.unavailable_agent.as_deref() == Some(self.selected_tool());
         let retry = if gone {
             ""
         } else {
             " Press Enter to try again."
         };
-        self.error_message = Some(format!(
+        self.refuse_submit(format!(
             "The agent setup changed, so no session was created.{retry}"
         ));
+    }
+
+    /// Keep the entered values and allow another submit after the refusal.
+    pub(crate) fn refuse_submit(&mut self, reason: impl Into<String>) {
+        self.waiting_message = None;
+        self.error_message = Some(reason.into());
     }
 
     /// Preselect a tool by name. No-op when the tool is not available.
@@ -3559,8 +3568,10 @@ impl NewSessionDialog {
         let profile = self.selected_profile().to_string();
         let config = self.resolve_config_for_path(&profile);
         let path = path_input::expand_tilde(self.path.value().trim());
+        let registry = crate::acp::AgentRegistry::with_snapshot(&self.form_registry);
         let choice = crate::session::builder::structured::StructuredChoice {
             tool: self.selected_tool(),
+            plugins: &self.form_registry,
             agent_name: self.fork_agent_name.as_deref(),
             command_override: self.command_override.value(),
             sandboxed: self.sandbox_enabled,
@@ -3578,9 +3589,9 @@ impl NewSessionDialog {
                 )
             },
         };
-        if let Err(e) =
-            crate::session::builder::structured::validate_structured_choice(&choice, &config)
-        {
+        if let Err(e) = crate::session::builder::structured::validate_structured_choice(
+            &choice, &config, &registry,
+        ) {
             self.error_message = Some(e.to_string());
             self.reveal(|fields| fields.structured);
             return false;

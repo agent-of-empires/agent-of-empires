@@ -409,6 +409,7 @@ pub(super) async fn resolve_canonical_fork_seed(
     state: &Arc<AppState>,
     body: &CreateSessionBody,
     source_id: &str,
+    plugins: Arc<crate::plugin::PluginRegistry>,
 ) -> Result<crate::session::ForkSeed, axum::response::Response> {
     let _namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
@@ -532,7 +533,7 @@ pub(super) async fn resolve_canonical_fork_seed(
         .clone()
         .unwrap_or_else(|| state.served_profile().clone());
     let structured_fork_capable = body.view == Some(crate::session::View::Structured)
-        && request_structured_fork_capable(&profile, body).await;
+        && request_structured_fork_capable(&profile, body, plugins).await;
     let instances = state.instances.read().await;
     let source = instances
         .iter()
@@ -679,6 +680,7 @@ pub(crate) async fn default_view_for(
     project_path: &std::path::Path,
     tool: &str,
     agent_name: Option<&str>,
+    plugins: Arc<crate::plugin::PluginRegistry>,
 ) -> crate::session::View {
     let profile = profile.to_string();
     let project_path = project_path.to_path_buf();
@@ -697,7 +699,11 @@ pub(crate) async fn default_view_for(
         config
             .acp
             .starts_structured_for(agent, crate::session::config::AutoView::Terminal)
-            && crate::session::builder::structured::tool_acp_capable(agent, &config)
+            && crate::session::builder::structured::tool_acp_capable(
+                agent,
+                &config,
+                &crate::acp::AgentRegistry::with_snapshot(&plugins),
+            )
     })
     .await
     .unwrap_or(false);
@@ -724,6 +730,7 @@ pub(super) fn names_a_fork_source(body: &CreateSessionBody) -> bool {
 pub(crate) async fn resolve_omitted_view(
     body: &CreateSessionBody,
     profile: &str,
+    plugins: Arc<crate::plugin::PluginRegistry>,
 ) -> crate::session::View {
     if names_a_fork_source(body) {
         return crate::session::View::Terminal;
@@ -733,13 +740,18 @@ pub(crate) async fn resolve_omitted_view(
         std::path::Path::new(&body.path),
         &body.tool,
         body.agent_name.as_deref(),
+        plugins,
     )
     .await
 }
 
 /// Why a Structured-view create cannot start: its adapter resolves nowhere. Judged in the
 /// create's own context, with the hooks and launch directory it will launch with.
-async fn missing_structured_adapter(body: &CreateSessionBody, profile: &str) -> Option<String> {
+async fn missing_structured_adapter(
+    body: &CreateSessionBody,
+    profile: &str,
+    plugins: Arc<crate::plugin::PluginRegistry>,
+) -> Option<String> {
     let profile = profile.to_string();
     let project_path = std::path::PathBuf::from(&body.path);
     // These launch in a directory provisioned later, not `body.path`.
@@ -760,6 +772,7 @@ async fn missing_structured_adapter(body: &CreateSessionBody, profile: &str) -> 
         );
         let choice = StructuredChoice {
             tool: &tool,
+            plugins: &plugins,
             agent_name: agent_name.as_deref(),
             command_override: &command_override,
             sandboxed,
@@ -775,7 +788,11 @@ async fn missing_structured_adapter(body: &CreateSessionBody, profile: &str) -> 
                 )
             },
         };
-        match validate_structured_choice(&choice, &config) {
+        match validate_structured_choice(
+            &choice,
+            &config,
+            &crate::acp::AgentRegistry::with_snapshot(&plugins),
+        ) {
             Err(StructuredChoiceError::AdapterMissing(msg)) => Some(msg),
             _ => None,
         }
@@ -794,12 +811,10 @@ pub(crate) fn agent_is_acp_capable(
     project_path: &std::path::Path,
     tool: &str,
     agent_name: Option<&str>,
+    registry: &crate::acp::AgentRegistry,
 ) -> bool {
     let resolved = acp_agent_key(tool, agent_name);
-    if crate::acp::AgentRegistry::with_defaults()
-        .for_tool(resolved)
-        .is_some()
-    {
+    if registry.for_tool(resolved).is_some() {
         return true;
     }
     // Keyed off `resolved`, not `tool`: an explicit `agent_name` can point at a
@@ -816,22 +831,39 @@ pub(crate) fn agent_is_acp_capable(
         .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(resolved, cmd).is_ok())
         // A custom agent inheriting a registry-backed base spawns through that
         // base adapter, so report it capable up front.
-        || crate::acp::inherited_acp_base(resolved, &session.agent_detect_as).is_some()
+        || registry.inherited_base(resolved, &session.agent_detect_as).is_some()
 }
 
 /// [`crate::session::fork::structured_fork_capable_in`] for a create request's
 /// agent, off the async runtime because a custom agent reads config.
-async fn request_structured_fork_capable(profile: &str, body: &CreateSessionBody) -> bool {
+async fn request_structured_fork_capable(
+    profile: &str,
+    body: &CreateSessionBody,
+    plugins: Arc<crate::plugin::PluginRegistry>,
+) -> bool {
     let profile = profile.to_string();
     let project_path = std::path::PathBuf::from(&body.path);
     let tool = body.tool.clone();
     let agent_name = body.agent_name.clone();
     tokio::task::spawn_blocking(move || {
-        crate::session::fork::structured_fork_capable_in(
+        let registry = crate::acp::AgentRegistry::with_snapshot(&plugins);
+        let resolved = acp_agent_key(&tool, agent_name.as_deref());
+        if registry.builtin_row(resolved).is_some() {
+            return crate::session::fork::structured_fork_capable(
+                &registry,
+                &tool,
+                agent_name.as_deref(),
+            );
+        }
+        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
             &profile,
             &project_path,
+        );
+        crate::session::fork::configured_structured_fork_capable(
+            &registry,
             &tool,
             agent_name.as_deref(),
+            &config.session,
         )
     })
     .await
@@ -855,8 +887,9 @@ pub(crate) fn session_tool_identity(
     tool: &str,
     profile: &str,
     project_path: &std::path::Path,
+    plugins: &Arc<crate::plugin::PluginRegistry>,
 ) -> bool {
-    validate_session_tool_identity(tool, profile, project_path)
+    validate_session_tool_identity(tool, profile, project_path, plugins)
 }
 
 /// The first free pool account for a structured host session on `tool`, `tool` itself
@@ -900,8 +933,9 @@ pub(crate) fn validate_session_tool_identity(
     tool: &str,
     profile: &str,
     project_path: &std::path::Path,
+    plugins: &Arc<crate::plugin::PluginRegistry>,
 ) -> bool {
-    if crate::agents::get_agent(tool).is_some() {
+    if crate::agents::get_agent_with_snapshot(tool, plugins).is_some() {
         return true;
     }
 
@@ -919,7 +953,12 @@ pub(crate) fn validate_session_tool_identity(
                 .custom_agents
                 .get(tool)
                 .is_some_and(|command| !command.trim().is_empty())
-                || crate::plugin::agent_integration::agent_command(tool, custom_agents).is_some()
+                || crate::plugin::agent_integration::declared_agent(
+                    Arc::clone(plugins),
+                    tool,
+                    custom_agents,
+                )
+                .is_some()
         }
         Err(e) => {
             tracing::warn!(
@@ -1932,12 +1971,32 @@ pub(crate) async fn create_session_with(
     } else {
         None
     };
-    let shown = body.plugin_revision.as_deref();
-    if shown.is_some_and(|shown| shown != crate::server::api::plugins::plugin_revision(&state)) {
-        return crate::server::api::api_error_with_code_header(
-            crate::daemon::ApiErrorCode::PluginsChanged,
-            "The agent setup changed, so no session was created. Check your choices and create it again.",
-        );
+    let (registry_identity, plugins) = crate::plugin::registry_snapshot();
+    let accepted_plugins = if let Some(shown) = body.plugin_revision.as_deref() {
+        let acceptance = crate::session::initial_launch::Acceptance {
+            daemon_epoch: state.runtime.epoch().to_owned(),
+            registry: registry_identity,
+        };
+        if shown
+            != format!(
+                "{}:{}",
+                acceptance.daemon_epoch, acceptance.registry.revision
+            )
+        {
+            return plugins_changed_response();
+        }
+        Some((acceptance, Arc::clone(&plugins)))
+    } else {
+        None
+    };
+    macro_rules! check_accepted_plugins {
+        () => {
+            if accepted_plugins.as_ref().is_some_and(|(acceptance, _)| {
+                acceptance.check(Some(state.runtime.epoch())).is_err()
+            }) {
+                return plugins_changed_response();
+            }
+        };
     }
     if !level_elevated && body.mcp_access.is_some_and(|level| !level.is_inherit()) {
         return crate::server::api::api_error_with_code_header(
@@ -1947,7 +2006,9 @@ pub(crate) async fn create_session_with(
     }
     if let Some(check) = level_check {
         let level = body.mcp_access.unwrap_or_default();
-        if !check(level, body.parent_session_id.clone()).await {
+        let allowed = check(level, body.parent_session_id.clone()).await;
+        check_accepted_plugins!();
+        if !allowed {
             return api_error(
                 StatusCode::FORBIDDEN,
                 "out_of_scope",
@@ -1969,14 +2030,17 @@ pub(crate) async fn create_session_with(
         )
     });
     let namespace = state.profile_namespace.read().await;
+    check_accepted_plugins!();
     let default_profile = state.served_profile().to_string();
-    let (mut body, mut resolution_warnings) = match super::cli_create::resolve_cli_creation(
+    let resolved = super::cli_create::resolve_cli_creation(
         &state,
         body,
         &default_profile,
+        Arc::clone(&plugins),
     )
-    .await
-    {
+    .await;
+    check_accepted_plugins!();
+    let (mut body, mut resolution_warnings) = match resolved {
         Ok(resolved) => resolved,
         Err(error) if error.is::<crate::server::session_spawn::SessionBuildPanicked>() => {
             tracing::error!(target: "http.api.sessions", %error, "CLI creation resolution failed");
@@ -2019,13 +2083,14 @@ pub(crate) async fn create_session_with(
     if sandbox_omitted && !state.cityhall_mode {
         let profile = body.profile.clone().unwrap_or(default_profile.clone());
         let path = std::path::PathBuf::from(&body.path);
-        body.sandbox = match tokio::task::spawn_blocking(move || {
+        let sandbox = tokio::task::spawn_blocking(move || {
             super::cli_create::default_sandbox(&profile, &path)
         })
         .await
         .map_err(anyhow::Error::from)
-        .flatten()
-        {
+        .flatten();
+        check_accepted_plugins!();
+        body.sandbox = match sandbox {
             Ok(sandbox) => Some(sandbox),
             Err(error) => {
                 return api_error(
@@ -2096,7 +2161,9 @@ pub(crate) async fn create_session_with(
             std::path::Path::new(&body.path),
             &body.tool,
             body.agent_name.as_deref(),
+            &crate::acp::AgentRegistry::with_snapshot(&plugins),
         ) {
+            check_accepted_plugins!();
             return api_error(
                 StatusCode::BAD_REQUEST,
                 "cityhall_agent_not_acp",
@@ -2118,7 +2185,9 @@ pub(crate) async fn create_session_with(
         return resp;
     }
 
-    let sandboxed_source = match sandboxed_fork_source(&state, &body).await {
+    let sandboxed_source = sandboxed_fork_source(&state, &body).await;
+    check_accepted_plugins!();
+    let sandboxed_source = match sandboxed_source {
         Ok(source) => source.and_then(|source| {
             let inherited = source.sandbox;
             body.sandbox = Some(true);
@@ -2181,13 +2250,14 @@ pub(crate) async fn create_session_with(
                 "pull_latest_image requires sandbox",
             );
         }
-        if let Some(refusal) = crate::server::api::create_pull_refusal(
+        let refusal = crate::server::api::create_pull_refusal(
             &state,
             body.sandbox_image.as_deref(),
             body.profile.as_deref(),
         )
-        .await
-        {
+        .await;
+        check_accepted_plugins!();
+        if let Some(refusal) = refusal {
             return refusal;
         }
     }
@@ -2248,6 +2318,7 @@ pub(crate) async fn create_session_with(
             })
         })
         .await;
+        check_accepted_plugins!();
         match published {
             // The session may be created in another profile than the one the
             // suggestion lives in; keep the latter so the link survives.
@@ -2295,10 +2366,12 @@ pub(crate) async fn create_session_with(
         &body.tool,
         validation_profile,
         std::path::Path::new(&body.path),
+        &plugins,
     ) {
+        check_accepted_plugins!();
         // A configured custom agent of that name would have resolved above.
-        let registry = crate::plugin::registry();
-        if let Some(message) = missing_plugin_message(&registry, &body.tool) {
+        let registry = &plugins;
+        if let Some(message) = missing_plugin_message(registry, &body.tool) {
             return crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::AgentUnavailable,
                 message,
@@ -2306,7 +2379,7 @@ pub(crate) async fn create_session_with(
         }
         // Create takes only a tool name, so match a held agent by tool alone.
         let message = crate::plugin::agent_integration::remote_held_catalog(
-            &registry,
+            registry,
             crate::agents::builtin_tool_names(),
             std::iter::empty(),
         )
@@ -2326,7 +2399,9 @@ pub(crate) async fn create_session_with(
     // it as a preference.
     let implicit_view = body.view.is_none();
     if body.view.is_none() {
-        body.view = Some(resolve_omitted_view(&body, validation_profile).await);
+        body.view =
+            Some(resolve_omitted_view(&body, validation_profile, Arc::clone(&plugins)).await);
+        check_accepted_plugins!();
     }
     let account_pinned = body.view == Some(crate::session::View::Structured)
         && pins_account(
@@ -2335,6 +2410,7 @@ pub(crate) async fn create_session_with(
             derived || !body.command_override.trim().is_empty(),
         )
         .await;
+    check_accepted_plugins!();
     let requested_tool = body.tool.clone();
     if !derived
         && !account_pinned
@@ -2343,9 +2419,10 @@ pub(crate) async fn create_session_with(
         && body.command_override.trim().is_empty()
         && body.agent_name.as_deref().is_none_or(str::is_empty)
     {
-        if let Some(tool) =
-            first_free_pool_account(&state, &body.tool, validation_profile, &body.path).await
-        {
+        let tool =
+            first_free_pool_account(&state, &body.tool, validation_profile, &body.path).await;
+        check_accepted_plugins!();
+        if let Some(tool) = tool {
             body.tool = tool;
         }
     }
@@ -2355,6 +2432,7 @@ pub(crate) async fn create_session_with(
     if body.view == Some(crate::session::View::Structured) {
         if let Some(parent_id) = fork_from_id(&body) {
             let instances = state.instances.read().await;
+            check_accepted_plugins!();
             match structured_fork_agent_name(
                 &instances,
                 parent_id,
@@ -2379,7 +2457,10 @@ pub(crate) async fn create_session_with(
     // opens terminal. Judged here, before the policy refusal below, because the policy only
     // governs Sessions that actually run ACP.
     if implicit_view && !importing && body.view == Some(crate::session::View::Structured) {
-        if let Some(msg) = missing_structured_adapter(&body, validation_profile).await {
+        let missing =
+            missing_structured_adapter(&body, validation_profile, Arc::clone(&plugins)).await;
+        check_accepted_plugins!();
+        if let Some(msg) = missing {
             resolution_warnings.push(format!("{msg}; using terminal view"));
             body.view = Some(crate::session::View::Terminal);
             // The pool order places structured sessions only.
@@ -2404,12 +2485,22 @@ pub(crate) async fn create_session_with(
         let project_path = std::path::PathBuf::from(&body.path);
         let tool = body.tool.clone();
         let agent_name = body.agent_name.clone();
+        let registry = crate::acp::AgentRegistry::with_snapshot(&plugins);
         let acp_capable = tokio::task::spawn_blocking(move || {
-            agent_is_acp_capable(&profile, &project_path, &tool, agent_name.as_deref())
+            agent_is_acp_capable(
+                &profile,
+                &project_path,
+                &tool,
+                agent_name.as_deref(),
+                &registry,
+            )
         })
         .await
         .unwrap_or(false);
-        if acp_capable && !crate::server::api::agent_policy().await.allows(agent_key) {
+        check_accepted_plugins!();
+        let allowed = !acp_capable || crate::server::api::agent_policy().await.allows(agent_key);
+        check_accepted_plugins!();
+        if !allowed {
             return api_error(
                 StatusCode::FORBIDDEN,
                 "agent_not_allowed",
@@ -2422,7 +2513,9 @@ pub(crate) async fn create_session_with(
     // A structured session whose adapter resolves nowhere could only fail to
     // start, so refuse it before anything is provisioned.
     if (body.view == Some(crate::session::View::Structured) && !implicit_view) || importing {
-        let missing = missing_structured_adapter(&body, validation_profile).await;
+        let missing =
+            missing_structured_adapter(&body, validation_profile, Arc::clone(&plugins)).await;
+        check_accepted_plugins!();
         if let Some(msg) = missing {
             return api_error(StatusCode::BAD_REQUEST, "acp_adapter_missing", msg);
         }
@@ -2456,6 +2549,7 @@ pub(crate) async fn create_session_with(
                     && (!state.cityhall_mode || i.is_structured())
             })
             .cloned();
+        check_accepted_plugins!();
         let Some(parent) = parent else {
             return api_error(
                 StatusCode::BAD_REQUEST,
@@ -2501,13 +2595,16 @@ pub(crate) async fn create_session_with(
                 "Importing a session cannot use scratch, a worktree, extra repos, or a sandbox",
             );
         }
-        let listed = match crate::server::api::acp::importable_sessions(
+        check_accepted_plugins!();
+        let listed = crate::server::api::acp::importable_sessions_with_acceptance(
             &state,
             &body.tool,
             validation_profile,
+            accepted_plugins.as_ref(),
         )
-        .await
-        {
+        .await;
+        check_accepted_plugins!();
+        let listed = match listed {
             Ok(list) => list.sessions,
             Err(e) => return crate::server::api::acp::list_error_response(e),
         };
@@ -2551,7 +2648,11 @@ pub(crate) async fn create_session_with(
             // A structured fork needs a live ACP connection. Reject it here, or
             // the post-build capability check silently downgrades it to a
             // non-forked terminal session, dropping the fork.
-            if structured && !request_structured_fork_capable(validation_profile, &body).await {
+            let capable = !structured
+                || request_structured_fork_capable(validation_profile, &body, Arc::clone(&plugins))
+                    .await;
+            check_accepted_plugins!();
+            if !capable {
                 return api_error(
                     StatusCode::BAD_REQUEST,
                     "fork_unsupported",
@@ -2561,7 +2662,9 @@ pub(crate) async fn create_session_with(
             let parents = if structured {
                 Vec::new()
             } else {
-                match stored_fork_parents(&state, validation_profile.to_string()).await {
+                let parents = stored_fork_parents(&state, validation_profile.to_string()).await;
+                check_accepted_plugins!();
+                match parents {
                     Ok(parents) => parents,
                     Err(response) => return response,
                 }
@@ -2573,6 +2676,7 @@ pub(crate) async fn create_session_with(
                     };
                     (fork_toggles, fork_workspace) = if structured {
                         let rows = state.instances.read().await;
+                        check_accepted_plugins!();
                         fork_parent(parent_id, true, &rows).map(inherited)
                     } else {
                         fork_parent(parent_id, false, &parents).map(inherited)
@@ -2616,7 +2720,10 @@ pub(crate) async fn create_session_with(
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
-        fork_seed = match resolve_canonical_fork_seed(&state, &body, source_id).await {
+        let seed =
+            resolve_canonical_fork_seed(&state, &body, source_id, Arc::clone(&plugins)).await;
+        check_accepted_plugins!();
+        fork_seed = match seed {
             Ok(seed) => Some(seed),
             Err(response) => return response,
         };
@@ -2635,15 +2742,20 @@ pub(crate) async fn create_session_with(
         let profile = validation_profile.to_string();
         let path = std::path::PathBuf::from(&body.path);
         let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
+        let registry = crate::acp::AgentRegistry::with_snapshot(&plugins);
         let refusal = tokio::task::spawn_blocking(move || {
-            crate::session::fork::sandbox_fork_refusal_in(
-                &profile,
-                &path,
+            let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                &profile, &path,
+            );
+            crate::session::fork::sandbox_fork_refusal_for(
+                &registry,
                 &tool,
                 agent_name.as_deref(),
+                &config.session,
             )
         })
         .await;
+        check_accepted_plugins!();
         match refusal {
             Ok(None) => {}
             Ok(Some(reason)) => {
@@ -2685,7 +2797,9 @@ pub(crate) async fn create_session_with(
         .as_ref()
         .map_or_else(Default::default, |r| Arc::clone(&r.progress));
 
+    check_accepted_plugins!();
     let mut spec = crate::server::session_spawn::StructuredSessionSpec {
+        accepted_plugins,
         title: body.title,
         title_typed: body.title_typed,
         size: body.size,
@@ -2751,15 +2865,25 @@ pub(crate) async fn create_session_with(
         spec.session_id = Some(crate::session::generate_id());
     }
     let wizard = matches!(via, crate::plugin::suggestions::StartedVia::Wizard);
-    let link = match claim_suggestion_link(
+    let claimed = claim_suggestion_link(
         &state,
         spec.suggestion.as_ref(),
         spec.session_id.as_deref().unwrap_or_default(),
         via,
         auto_start.as_ref(),
     )
-    .await
+    .await;
+    if spec
+        .accepted_plugins
+        .as_ref()
+        .is_some_and(|(acceptance, _)| acceptance.check(Some(state.runtime.epoch())).is_err())
     {
+        if let Ok(link) = claimed {
+            settle_suggestion_link(&state, link.as_ref(), false).await;
+        }
+        return plugins_changed_response();
+    }
+    let link = match claimed {
         Ok(link) => link,
         Err(response) => return response,
     };
@@ -2855,6 +2979,16 @@ pub(crate) async fn create_session_with(
                     "Repository hook configuration changed; review it again",
                 );
             }
+            if let Some(refusal) = crate::server::session_spawn::initial_launch_refusal(&e) {
+                return match refusal {
+                    crate::session::initial_launch::Refused::ChangedSetup => plugins_changed_response(),
+                    _ => api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "create_failed",
+                        "The first start of this session could not be recorded, so no session was created. Check that AoE can write to its data folder, then create it again.",
+                    ),
+                };
+            }
             if e.is::<crate::session::NativeStoreUnavailable>()
                 || e.is::<crate::session::LaunchFinalizationPending>()
             {
@@ -2888,6 +3022,13 @@ pub(crate) async fn create_session_with(
             }
         }
     }
+}
+
+fn plugins_changed_response() -> axum::response::Response {
+    crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::PluginsChanged,
+        "The agent setup changed, so no session was created. Check your choices and create it again.",
+    )
 }
 
 pub(super) fn create_failure_response(
@@ -3019,7 +3160,8 @@ pub(super) fn create_failure(
     // be frozen into the replay map: recording it would make every later attempt on that
     // key short-circuit on the first refusal for a whole FAILURE_TTL. `HooksNeedTrust` is
     // the same contract, and so is each refusal this branch added.
-    if e.downcast_ref::<HooksNeedTrust>().is_some()
+    if crate::server::session_spawn::initial_launch_refusal(e).is_some()
+        || e.downcast_ref::<HooksNeedTrust>().is_some()
         || e.downcast_ref::<CreationTrustChanged>().is_some()
         || sandbox_refusal(e).is_some()
         || e.downcast_ref::<crate::server::session_service::CreationCancelled>()

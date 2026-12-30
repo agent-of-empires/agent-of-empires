@@ -179,7 +179,9 @@ impl NativeStateBoundary {
                 continue;
             };
             let mut classified = false;
-            if let Some(agent) = super::resolve_executed_agent(tool, None, config) {
+            if let Some(agent) =
+                super::resolve_executed_agent(tool, None, config, crate::plugin::registry())
+            {
                 for mount in agent_config_mounts()
                     .iter()
                     .filter(|mount| mount.tool_name == agent.name)

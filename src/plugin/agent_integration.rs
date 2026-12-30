@@ -691,6 +691,22 @@ impl DeclaredAgent {
         result
     }
 
+    /// Dispatch under a caller's immutable, already-validated registry snapshot.
+    /// Unlike `dispatch_with_host_terminal_grant`, this takes no global registry
+    /// guard, so a first-launch birth gate can validate and spawn without recursion.
+    pub(crate) fn dispatch_with_host_terminal_grant_from<T>(
+        &self,
+        registry: &super::PluginRegistry,
+        dispatch: impl FnOnce(bool) -> T,
+    ) -> T {
+        let prepared = &self.registry.all()[self.plugin_index];
+        let approved = !self.is_host_terminal_takeover()
+            || registry.active().any(|plugin| {
+                plugin.id() == prepared.id() && plugin.manifest_hash == prepared.manifest_hash
+            });
+        dispatch(approved)
+    }
+
     pub fn plugin_id(&self) -> &str {
         self.registry.all()[self.plugin_index].id()
     }
@@ -983,6 +999,18 @@ pub fn declared_agent<'a>(
     if custom_names.into_iter().any(|name| name == tool) {
         return None;
     }
+    let (plugin_index, entry_index) = declared_agent_index(&registry, tool)?;
+    Some(DeclaredAgent {
+        registry,
+        plugin_index,
+        entry_index,
+    })
+}
+
+pub(crate) fn declared_agent_index(
+    registry: &super::PluginRegistry,
+    tool: &str,
+) -> Option<(usize, usize)> {
     if let Some(builtin) = reserved_builtin(tool) {
         for plugin in registry.active().filter(|plugin| {
             plugin
@@ -1012,12 +1040,7 @@ pub fn declared_agent<'a>(
             }
         }
     }
-    let (plugin_index, entry_index) = selected?;
-    Some(DeclaredAgent {
-        registry,
-        plugin_index,
-        entry_index,
-    })
+    selected
 }
 
 fn claims_host_terminal(plugin_id: &str, entry: &AgentIntegrationContribution) -> bool {

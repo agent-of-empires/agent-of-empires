@@ -698,7 +698,9 @@ pub async fn plugin_commands(State(state): State<std::sync::Arc<AppState>>) -> R
 
 /// The plugin registry of this Daemon boot, which a restart or a reload replaces.
 pub(crate) fn plugin_revision(state: &AppState) -> String {
-    format!("{}:{}", state.runtime.epoch(), plugin::registry_revision())
+    // Loads the registry first: a revision read before that would be refused at create.
+    let revision = plugin::registry_identity().revision;
+    format!("{}:{revision}", state.runtime.epoch())
 }
 
 /// `GET /api/plugins/ui-state`: the plugin host's aggregated UI-state snapshot

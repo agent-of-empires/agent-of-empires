@@ -69,10 +69,6 @@ impl HomeView {
             }
             return Err(Box::new(request));
         }
-        // Kept with the request, so a retry is judged against what was first accepted.
-        if data.plugin_revision.is_none() {
-            data.plugin_revision.clone_from(&self.plugin_revision);
-        }
         // The daemon owns the creation, so a disconnected runtime must refuse
         // before a placeholder claims a row that nothing will ever commit.
         if !self.session_feed.mutations_available() {
@@ -89,6 +85,23 @@ impl HomeView {
         };
         if self.refuse_missing_creation_profile(&data.profile) {
             return Err(Box::new(request));
+        }
+        // Stamp once: recovery keeps the revision the first request accepted.
+        if data.plugin_revision.is_none() {
+            // CityHall has no plugin snapshot; an older Daemon explicitly sends no revision.
+            if self.plugin_revision.is_none()
+                && !self.session_feed.cityhall_mode()
+                && !self.plugin_ui.sends_no_revision()
+            {
+                let message = "Agent setup is still loading, so no session was created. Press Enter to try again.";
+                if let Some(dialog) = &mut self.new_dialog {
+                    dialog.refuse_submit(message);
+                } else {
+                    self.flash_status(message);
+                }
+                return Err(Box::new(request));
+            }
+            data.plugin_revision.clone_from(&self.plugin_revision);
         }
         // Pre-resolve the title with the same logic the daemon's builder runs,
         // so the placeholder and the committed row agree (otherwise an empty

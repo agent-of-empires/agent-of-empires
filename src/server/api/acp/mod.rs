@@ -34,7 +34,7 @@ pub use history::{
     acp_context_primer, acp_files, acp_replay, acp_task_output, acp_worker_log,
     list_importable_sessions,
 };
-pub(crate) use history::{importable_sessions, list_error_response, read_log_tail};
+pub(crate) use history::{importable_sessions_with_acceptance, list_error_response, read_log_tail};
 pub use install::{agent_install_info, install_agent};
 pub(crate) use pane::{
     published as pane_published_approval, resolve as pane_answer, PaneAnswer, PaneApprovals,

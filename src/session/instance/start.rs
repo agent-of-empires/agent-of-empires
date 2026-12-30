@@ -8,6 +8,7 @@ pub(super) mod test_support {
 
     #[derive(Clone, Copy)]
     pub(in crate::session::instance) enum FinalizePhase {
+        BeforeBirth,
         Before,
         After,
     }
@@ -243,6 +244,12 @@ impl Instance {
             )?
         };
 
+        // Direct Start is explicit; create uses its pre-minted reservation instead.
+        if let Err(error) = crate::session::initial_launch::explicit_start(&self.id) {
+            self.fail_reserved_launch(storage, generation, &error, None, None);
+            return Err(error);
+        }
+        self.clear_initial_plugins();
         // Hooks may invoke aoe; retain the token, not the flocks, across them.
         drop(lifecycle_lock);
         drop(title_lock);
@@ -1016,17 +1023,47 @@ impl Instance {
                     &prepared.launch_env.pane,
                     &prepared.launch_env.container,
                     scope.as_ref(),
-                    |command| match prepared
-                        .execution
-                        .as_ref()
-                        .map(|execution| &execution.agent)
-                    {
-                        Some(super::execution::NativeAgent::Declared(agent)) => agent
-                            .dispatch_with_host_terminal_grant(|approved| {
-                                retain_declaration = approved;
-                                command.spawn()
-                            }),
-                        _ => command.spawn(),
+                    |command| {
+                        #[cfg(test)]
+                        test_support::observe(self, test_support::FinalizePhase::BeforeBirth);
+                        let bound = crate::session::initial_launch::pending(&self.id)?.is_some();
+                        let declared = prepared.execution.as_ref().and_then(|execution| {
+                            match &execution.agent {
+                                super::execution::NativeAgent::Declared(agent) => Some(agent),
+                                _ => None,
+                            }
+                        });
+                        if bound {
+                            let plugins = self.launch_plugins();
+                            // Lock order: journal, registry, then synchronous dispatch.
+                            // Snapshot grant validation must not acquire the registry again.
+                            crate::session::initial_launch::with_birth(
+                                &self.id,
+                                self.lifecycle_generation,
+                                || match declared {
+                                    Some(agent) => agent.dispatch_with_host_terminal_grant_from(
+                                        &plugins,
+                                        |approved| {
+                                            anyhow::ensure!(
+                                                approved,
+                                                crate::session::initial_launch::Refused::ChangedSetup
+                                            );
+                                            retain_declaration = approved;
+                                            command.spawn().map_err(anyhow::Error::new)
+                                        },
+                                    ),
+                                    None => command.spawn().map_err(anyhow::Error::new),
+                                },
+                            )
+                        } else {
+                            match declared {
+                                Some(agent) => agent.dispatch_with_host_terminal_grant(|approved| {
+                                    retain_declaration = approved;
+                                    command.spawn().map_err(anyhow::Error::new)
+                                }),
+                                None => command.spawn().map_err(anyhow::Error::new),
+                            }
+                        }
                     },
                 )?
                 .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
@@ -1146,6 +1183,13 @@ impl Instance {
                 omp_capture_metadata,
                 canonicalized || prepared.require_conversation_publication,
             )?;
+            match crate::session::initial_launch::complete(&self.id, generation) {
+                Ok(()) => self.clear_initial_plugins(),
+                Err(error) => {
+                    tracing::warn!(target: "session.lifecycle", session = %self.id, %error,
+                        "accepted terminal launch retained its first-start approval; a future launch still requires it");
+                }
+            }
 
             #[cfg(test)]
             test_support::observe(self, test_support::FinalizePhase::After);
@@ -1159,6 +1203,12 @@ impl Instance {
             Ok((outcome, probe))
         })();
         result.map_err(|error| {
+            // A setup error after reload is a first-start refusal, not permission
+            // for the next recovery attempt to prepare from the new registry.
+            let error =
+                crate::session::initial_launch::check(&self.id, self.lifecycle_generation, None)
+                    .err()
+                    .unwrap_or(error);
             let prior = prepared.expected_conversation;
             let born = match born {
                 Some(probe) => Some((probe, prior)),

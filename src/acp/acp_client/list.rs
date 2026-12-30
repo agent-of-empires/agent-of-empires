@@ -37,6 +37,26 @@ pub enum ListSessionsError {
     Timeout(&'static str),
     #[error("{0}")]
     Failed(String),
+    #[error("{0}")]
+    InitialLaunchRefused(#[source] anyhow::Error),
+}
+
+impl From<super::AcpError> for ListSessionsError {
+    fn from(error: super::AcpError) -> Self {
+        match error {
+            super::AcpError::InitialLaunchRefused(error) => Self::InitialLaunchRefused(error),
+            error => Self::Failed(error.to_string()),
+        }
+    }
+}
+
+fn check_acceptance(config: &SpawnConfig) -> Result<(), ListSessionsError> {
+    if let Some(acceptance) = config.initial_acceptance.as_ref() {
+        acceptance
+            .check(None)
+            .map_err(ListSessionsError::InitialLaunchRefused)?;
+    }
+    Ok(())
 }
 
 /// Native sessions in the agent's own store that `owned` does not exclude, up to
@@ -49,21 +69,38 @@ pub async fn list_native_sessions(
 }
 
 async fn list_with_timeout(
-    mut config: SpawnConfig,
+    config: SpawnConfig,
     owned: &Owned,
     step_timeout: Duration,
 ) -> Result<ImportableList, ListSessionsError> {
-    // As at launch: the pinned adapter drives the user's agent CLI, not its own bundled one.
-    super::inject_agent_cli_env(&mut config)
-        .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
-    // Import can come before any Session start, which is where the adapter installs.
-    if let Some(adapter) = super::adapter_needing_setup(&config).await {
-        super::install_pinned_adapter(&adapter)
-            .await
-            .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
+    let config = prepare_list(config).await?;
+    list_prepared(config, owned, step_timeout).await
+}
+
+async fn prepare_list(mut config: SpawnConfig) -> Result<SpawnConfig, ListSessionsError> {
+    check_acceptance(&config)?;
+    let prepared = async {
+        // As at launch: the pinned adapter drives the user's agent CLI, not its bundled one.
+        super::inject_agent_cli_env(&mut config)?;
+        // Do not hold the registry lock over adapter setup.
+        if let Some(adapter) = super::adapter_needing_setup(&config).await {
+            super::install_pinned_adapter(&adapter).await?;
+        }
+        Ok::<(), super::AcpError>(())
     }
-    let (mut child, _, _prime_runtime, lease) =
-        spawn_subprocess(&config).map_err(|e| ListSessionsError::Failed(e.to_string()))?;
+    .await;
+    // A changed setup wins even when installation failed while it was changing.
+    check_acceptance(&config)?;
+    prepared?;
+    Ok(config)
+}
+
+async fn list_prepared(
+    config: SpawnConfig,
+    owned: &Owned,
+    step_timeout: Duration,
+) -> Result<ImportableList, ListSessionsError> {
+    let (mut child, _, _prime_runtime, lease) = spawn_subprocess(&config)?;
     let stdio = (child.stdin.take(), child.stdout.take());
     let child = std::sync::Arc::new(tokio::sync::Mutex::new(child));
     let _agent = super::spawn::InProcAgent::hold(lease, &child);
@@ -208,6 +245,35 @@ done
     }
 
     const LISTING: &str = r#"{"loadSession":true,"sessionCapabilities":{"list":{}}}"#;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_registry_change_after_list_setup_refuses_before_adapter_birth() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(dir.path());
+        let registry = crate::plugin::install_test_registry(Vec::new());
+        let marker = dir.path().join("adapter-started");
+        let script = dir.path().join("agent.sh");
+        std::fs::write(&script, "printf started > adapter-started\n").unwrap();
+        let mut config = reset_fake_spawn_config(&script, dir.path());
+        config.initial_acceptance = Some(crate::session::initial_launch::Acceptance::capture(
+            "daemon",
+        ));
+        let config = prepare_list(config).await.unwrap();
+        // Explicit boundary after asynchronous setup and its recheck, before physical spawn.
+        drop(registry);
+        let error = list_prepared(config, &Owned::default(), STEP_TIMEOUT)
+            .await
+            .unwrap_err();
+        let ListSessionsError::InitialLaunchRefused(error) = error else {
+            panic!("expected a typed first-start refusal, got {error}");
+        };
+        assert!(matches!(
+            error.downcast_ref::<crate::session::initial_launch::Refused>(),
+            Some(crate::session::initial_launch::Refused::ChangedSetup)
+        ));
+        assert!(!marker.exists(), "the unapproved adapter must never run");
+    }
 
     async fn run(dir: &std::path::Path) -> Result<ImportableList, ListSessionsError> {
         run_owned(dir, &Owned::default()).await

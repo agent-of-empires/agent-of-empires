@@ -121,6 +121,7 @@ pub(super) async fn resolve_cli_creation(
     state: &super::AppState,
     mut body: CreateSessionBody,
     default_profile: &str,
+    plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
 ) -> Result<(CreateSessionBody, Vec<String>)> {
     let Some(mut options) = body.cli.take() else {
         return Ok((body, Vec::new()));
@@ -184,6 +185,7 @@ pub(super) async fn resolve_cli_creation(
             inherited_tool,
             inherited_sandbox,
             &default_profile,
+            plugins,
         )
     })
     .await
@@ -256,9 +258,11 @@ pub(crate) fn resolve_offer_tool(
     explicit_tool: &str,
     inherited_tool: Option<&str>,
     config: &crate::session::Config,
+    plugin_registry: &std::sync::Arc<crate::plugin::PluginRegistry>,
 ) -> Result<String> {
-    let normalize_tool = |name: &str| crate::agents::resolve_tool_name(name).map(str::to_owned);
-    let plugin_registry = crate::plugin::registry();
+    let normalize_tool = |name: &str| {
+        crate::agents::resolve_tool_name_with_snapshot(name, plugin_registry).map(str::to_owned)
+    };
     let configured_custom_agents: Vec<&str> = config
         .session
         .custom_agents
@@ -268,14 +272,14 @@ pub(crate) fn resolve_offer_tool(
         .collect();
     let plugin_tool = |command: &str| {
         crate::plugin::agent_integration::resolve_declared_tool(
-            &plugin_registry,
+            plugin_registry,
             command,
             configured_custom_agents.iter().copied(),
         )
     };
     let plugin_name = |name: &str| {
         crate::plugin::agent_integration::resolve_declared_name(
-            &plugin_registry,
+            plugin_registry,
             name,
             configured_custom_agents.iter().copied(),
         )
@@ -304,16 +308,21 @@ pub(crate) fn resolve_offer_tool(
         };
         return Ok(resolved);
     }
-    let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents_with_snapshot(
+        &config.session,
+        plugin_registry,
+    );
     let resolved = match inherited_tool {
-        Some(tool) => crate::agents::resolve_inherited_tool(
+        Some(tool) => crate::agents::resolve_inherited_tool_with_snapshot(
             &config.session,
             tool.to_owned(),
             available.available_list(),
+            plugin_registry,
         )?,
-        None => match crate::agents::resolve_session_default(
+        None => match crate::agents::resolve_session_default_with_snapshot(
             &config.session,
             available.available_list(),
+            plugin_registry,
         ) {
             Ok(tool) => tool,
             Err(crate::agents::DefaultToolError::Unresolved { name, .. }) => name,
@@ -350,6 +359,7 @@ fn resolve_host_creation(
     inherited_tool: Option<String>,
     inherited_sandbox: Option<Option<InheritedSandbox>>,
     default_profile: &str,
+    plugin_registry: std::sync::Arc<crate::plugin::PluginRegistry>,
 ) -> Result<(CreateSessionBody, Vec<String>)> {
     let profile = body.profile.as_deref().unwrap_or(default_profile);
     let mut warnings = Vec::new();
@@ -502,7 +512,6 @@ fn resolve_host_creation(
         .filter(|(_, command)| !command.trim().is_empty())
         .map(|(name, _)| name.as_str())
         .collect();
-    let plugin_registry = crate::plugin::registry();
     let unknown_tool = |description: &str| {
         unknown_agent_message(
             description,
@@ -577,7 +586,9 @@ fn resolve_host_creation(
     };
     // The bundled agent is not a registered tool, so the substring match below would
     // turn its name into the agent that owns its alias. Name it exactly first.
-    let normalize_tool = |name: &str| crate::agents::resolve_tool_name(name).map(str::to_owned);
+    let normalize_tool = |name: &str| {
+        crate::agents::resolve_tool_name_with_snapshot(name, &plugin_registry).map(str::to_owned)
+    };
     let explicit_tool = !body.tool.trim().is_empty() || options.command.is_some();
     if let Some(command) = options.command.as_deref() {
         if config
@@ -654,27 +665,31 @@ fn resolve_host_creation(
             };
         }
     } else {
-        let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
+        let available = crate::tmux::AvailableTools::detect_with_custom_agents_with_snapshot(
+            &config.session,
+            &plugin_registry,
+        );
         body.tool = match inherited_tool {
-            Some(tool) => crate::agents::resolve_inherited_tool(
+            Some(tool) => crate::agents::resolve_inherited_tool_with_snapshot(
                 &config.session,
                 tool,
                 available.available_list(),
+                &plugin_registry,
             )?,
-            None => {
-                crate::agents::resolve_session_default(&config.session, available.available_list())
-                    .map_err(|error| match error {
-                        crate::agents::DefaultToolError::Unresolved {
-                            held: Some(held), ..
-                        } => anyhow::Error::new(DefaultAgentUnresolved(format!(
-                            "{held}{default_fix}"
-                        ))),
-                        crate::agents::DefaultToolError::Unresolved { name, held: None } => {
-                            unresolved_tool(&name, true)
-                        }
-                        crate::agents::DefaultToolError::NoneAvailable(error) => error,
-                    })?
-            }
+            None => crate::agents::resolve_session_default_with_snapshot(
+                &config.session,
+                available.available_list(),
+                &plugin_registry,
+            )
+            .map_err(|error| match error {
+                crate::agents::DefaultToolError::Unresolved {
+                    held: Some(held), ..
+                } => anyhow::Error::new(DefaultAgentUnresolved(format!("{held}{default_fix}"))),
+                crate::agents::DefaultToolError::Unresolved { name, held: None } => {
+                    unresolved_tool(&name, true)
+                }
+                crate::agents::DefaultToolError::NoneAvailable(error) => error,
+            })?,
         };
     }
     // Every selection path lands here with its canonical tool, so this one check
@@ -693,13 +708,15 @@ fn resolve_host_creation(
                 crate::tmux::is_binary_on_path(&binary),
                 "Configured agent binary is unavailable on the Daemon host: {binary}"
             );
-        } else if let Some(agent) = crate::agents::get_agent(&body.tool).filter(|_| {
-            !config
-                .session
-                .custom_agents
-                .get(&body.tool)
-                .is_some_and(|command| !command.trim().is_empty())
-        }) {
+        } else if let Some(agent) =
+            crate::agents::get_agent_with_snapshot(&body.tool, &plugin_registry).filter(|_| {
+                !config
+                    .session
+                    .custom_agents
+                    .get(&body.tool)
+                    .is_some_and(|command| !command.trim().is_empty())
+            })
+        {
             anyhow::ensure!(
                 crate::tmux::is_agent_available(agent),
                 "Agent '{}' is not installed on the Daemon host. Install with: {}",
@@ -746,6 +763,7 @@ fn resolve_host_creation(
         let profile_hooks = crate::session::config::profile_config::resolve_config(profile)?.hooks;
         let choice = StructuredChoice {
             tool: &body.tool,
+            plugins: &plugin_registry,
             agent_name: body.agent_name.as_deref(),
             command_override: &body.command_override,
             sandboxed: body.sandbox == Some(true),
@@ -763,7 +781,11 @@ fn resolve_host_creation(
                 )
             },
         };
-        if let Err(error) = validate_structured_choice(&choice, &config) {
+        if let Err(error) = validate_structured_choice(
+            &choice,
+            &config,
+            &crate::acp::AgentRegistry::with_snapshot(&plugin_registry),
+        ) {
             if matches!(
                 error,
                 crate::session::builder::structured::StructuredChoiceError::NotCapable(_)
@@ -798,7 +820,11 @@ fn resolve_host_creation(
                 && config
                     .acp
                     .starts_structured_for(agent, crate::session::config::AutoView::Terminal)
-                && crate::session::builder::structured::tool_acp_capable(agent, &config)
+                && crate::session::builder::structured::tool_acp_capable(
+                    agent,
+                    &config,
+                    &crate::acp::AgentRegistry::with_snapshot(&plugin_registry),
+                )
         }
     };
     if body.agent_effort.is_some() && !starts_structured {
@@ -930,7 +956,14 @@ provider_versions = ["^18"]
                     "path": home.path(), "tool": tool, "command_override": "false"
                 }))
                 .unwrap();
-                let result = resolve_host_creation(body, Default::default(), None, None, "default");
+                let result = resolve_host_creation(
+                    body,
+                    Default::default(),
+                    None,
+                    None,
+                    "default",
+                    crate::plugin::registry(),
+                );
                 if configured.trim().is_empty() {
                     assert!(result
                         .err()
@@ -973,10 +1006,17 @@ provider_versions = ["^18"]
         let created = |path: &std::path::Path| {
             let body: CreateSessionBody =
                 serde_json::from_value(serde_json::json!({ "path": path, "tool": "" })).unwrap();
-            resolve_host_creation(body, Default::default(), None, None, "default")
-                .expect("an implicit tool creation resolves")
-                .0
-                .tool
+            resolve_host_creation(
+                body,
+                Default::default(),
+                None,
+                None,
+                "default",
+                crate::plugin::registry(),
+            )
+            .expect("an implicit tool creation resolves")
+            .0
+            .tool
         };
         assert_eq!(created(&repo), "project-agent");
         assert_eq!(created(home.path()), "profile-agent");
@@ -994,7 +1034,8 @@ provider_versions = ["^18"]
         ] {
             let mut config = crate::session::Config::default();
             config.session.default_tool = Some(default.into());
-            let resolved = resolve_offer_tool("", None, &config).unwrap();
+            let resolved =
+                resolve_offer_tool("", None, &config, &crate::plugin::registry()).unwrap();
             assert_eq!(resolved, tool, "{default}");
         }
     }
@@ -1007,15 +1048,23 @@ provider_versions = ["^18"]
         let home = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(home.path());
         let config = crate::session::Config::default();
-        let err = resolve_offer_tool("aoe-agent", None, &config).unwrap_err();
+        let err =
+            resolve_offer_tool("aoe-agent", None, &config, &crate::plugin::registry()).unwrap_err();
         assert!(err.to_string().contains("retired"), "{err}");
 
         let body: CreateSessionBody =
             serde_json::from_value(serde_json::json!({ "path": home.path(), "tool": "aoe-agent" }))
                 .unwrap();
-        let err = resolve_host_creation(body, Default::default(), None, None, "default")
-            .err()
-            .expect("retired tool is refused");
+        let err = resolve_host_creation(
+            body,
+            Default::default(),
+            None,
+            None,
+            "default",
+            crate::plugin::registry(),
+        )
+        .err()
+        .expect("retired tool is refused");
         assert!(err.to_string().contains("retired"), "{err}");
 
         for command in [
@@ -1031,9 +1080,16 @@ provider_versions = ["^18"]
                 command: Some(command.into()),
                 ..Default::default()
             };
-            let err = resolve_host_creation(body, options, None, None, "default")
-                .err()
-                .expect("retired command is refused");
+            let err = resolve_host_creation(
+                body,
+                options,
+                None,
+                None,
+                "default",
+                crate::plugin::registry(),
+            )
+            .err()
+            .expect("retired command is refused");
             assert!(err.to_string().contains("retired"), "{command}: {err}");
         }
     }
@@ -1066,8 +1122,15 @@ provider_versions = ["^18"]
             ..Default::default()
         };
         let body = serde_json::from_value(request).unwrap();
-        resolve_host_creation(body, options, None, None, "default")
-            .map(|(body, _)| body.sandbox == Some(true))
+        resolve_host_creation(
+            body,
+            options,
+            None,
+            None,
+            "default",
+            crate::plugin::registry(),
+        )
+        .map(|(body, _)| body.sandbox == Some(true))
     }
 
     /// Everything but a plain session in the project itself keeps the default.
@@ -1291,9 +1354,10 @@ mod parent_sandbox_tests {
                 "cli": {},
             }))
             .unwrap();
-            let (plain, _) = resolve_cli_creation(&state, plain, "default")
-                .await
-                .unwrap();
+            let (plain, _) =
+                resolve_cli_creation(&state, plain, "default", crate::plugin::registry())
+                    .await
+                    .unwrap();
             assert_eq!(plain.sandbox == Some(true), !source_sandboxed);
 
             let fork: CreateSessionBody = serde_json::from_value(json!({
@@ -1302,7 +1366,10 @@ mod parent_sandbox_tests {
                 "cli": { "fork_source": "source-id" },
             }))
             .unwrap();
-            let (fork, _) = resolve_cli_creation(&state, fork, "default").await.unwrap();
+            let (fork, _) =
+                resolve_cli_creation(&state, fork, "default", crate::plugin::registry())
+                    .await
+                    .unwrap();
             assert_eq!(fork.fork_session_id.as_deref(), Some("source-id"));
             assert_eq!(fork.tool, "fork-agent");
             assert_eq!(fork.sandbox == Some(true), source_sandboxed);
@@ -1353,7 +1420,9 @@ mod parent_sandbox_tests {
         }))
         .unwrap();
 
-        let (resolved, _) = resolve_cli_creation(&state, body, "test").await.unwrap();
+        let (resolved, _) = resolve_cli_creation(&state, body, "test", crate::plugin::registry())
+            .await
+            .unwrap();
         assert_eq!(
             resolved.fork_session_id.as_deref(),
             Some("boxed-src-session")

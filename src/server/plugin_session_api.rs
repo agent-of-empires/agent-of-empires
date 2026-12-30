@@ -618,6 +618,7 @@ async fn admit_and_create(
     };
 
     let spec = StructuredSessionSpec {
+        accepted_plugins: None,
         title: req.title,
         title_typed: false,
         size: None,

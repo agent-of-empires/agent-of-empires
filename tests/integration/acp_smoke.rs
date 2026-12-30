@@ -31,6 +31,7 @@ async fn shim_agent_round_trips_approval_allow() {
     let cwd = std::env::temp_dir();
     let config = SpawnConfig {
         launch_lease: None,
+        initial_acceptance: None,
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
         wrapper_substitution: None,
@@ -162,6 +163,7 @@ async fn shim_agent_round_trips_a_question_option_list() {
 
     let config = SpawnConfig {
         launch_lease: None,
+        initial_acceptance: None,
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
         generation: 0,
@@ -289,6 +291,7 @@ async fn shim_agent_sees_a_dismissed_question_as_cancelled() {
 
     let config = SpawnConfig {
         launch_lease: None,
+        initial_acceptance: None,
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
         generation: 0,
@@ -394,6 +397,7 @@ async fn shim_agent_round_trips_fs() {
     let cwd = temp.path().to_path_buf();
     let config = SpawnConfig {
         launch_lease: None,
+        initial_acceptance: None,
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
         wrapper_substitution: None,

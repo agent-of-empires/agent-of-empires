@@ -16,6 +16,7 @@ fn saving_during_creation_never_persists_the_display_placeholder() {
         _guard,
         _temp,
     } = setup_creation_test_env();
+    view.plugin_revision = Some("boot:1".into());
     let _driver = view.session_feed.command_driver_for_test();
     view.session_feed
         .publish_for_test(creation_snapshot(vec![], "test", 1));
@@ -66,6 +67,7 @@ fn session_actions_refuse_the_creating_stub() {
         _guard,
         _temp,
     } = setup_creation_test_env();
+    view.plugin_revision = Some("boot:1".into());
     // Structured view so a delete would otherwise open its dialog here, making
     // the refusal the fence's doing rather than the view-mode guard's.
     view.view_mode = ViewMode::Structured;
@@ -165,6 +167,7 @@ fn a_cancellation_before_the_daemon_names_the_creation_is_delivered_later() {
         _guard,
         _temp,
     } = setup_creation_test_env();
+    view.plugin_revision = Some("boot:1".into());
     let mut driven = view.session_feed.creation_driver_for_test();
     view.session_feed
         .publish_for_test(creation_snapshot(vec![], "test", 1));
@@ -241,6 +244,7 @@ fn refused_create_after_early_cancel_settles_without_a_stub_or_daemon_id() {
         _guard,
         _temp,
     } = setup_creation_test_env();
+    view.plugin_revision = Some("boot:1".into());
     let mut reject = view.session_feed.creation_rejection_driver_for_test();
     view.session_feed
         .publish_for_test(creation_snapshot(vec![], "test", 1));
@@ -322,6 +326,7 @@ fn creation_receipt_waits_for_applied_snapshot_and_retries_profile_loading_witho
             _guard,
             _temp,
         } = setup_creation_test_env();
+        view.plugin_revision = Some("boot:1".into());
         let storage = Storage::new_unwatched(profile).unwrap();
         let mut receipt_driver = view.session_feed.creation_receipt_driver_for_test();
         view.session_feed
@@ -437,6 +442,7 @@ fn retrying_a_snapshot_preserves_one_creation_stub_and_never_resubmits_or_cancel
         _guard,
         _temp,
     } = setup_creation_test_env();
+    view.plugin_revision = Some("boot:1".into());
     let mut driver = view.session_feed.creation_driver_for_test();
     view.session_feed
         .publish_for_test(creation_snapshot(vec![], "test", 1));
@@ -519,6 +525,7 @@ async fn unknown_creation_uses_current_canonical_authority_after_reconnection_no
         _guard,
         _temp,
     } = setup_creation_test_env();
+    view.plugin_revision = Some("boot:1".into());
     let storage = Storage::new_unwatched("other").unwrap();
     let mut driver = view.session_feed.creation_driver_for_test();
     view.session_feed
@@ -607,6 +614,7 @@ fn a_hook_failure_offers_retry_create_without_setup_or_cancel() {
             _guard,
             _temp,
         } = setup_creation_test_env();
+        view.plugin_revision = Some("boot:1".into());
         let mut fail = view.session_feed.creation_failure_driver_for_test();
         view.session_feed
             .publish_for_test(creation_snapshot(vec![], "test", 1));
@@ -684,6 +692,7 @@ fn changed_plugins_reopen_the_form_and_a_retry_keeps_the_accepted_revision() {
         _guard,
         _temp,
     } = setup_creation_test_env();
+    view.plugin_revision = Some("boot:1".into());
     let mut fail = view.session_feed.creation_failure_driver_for_test();
     view.session_feed
         .publish_for_test(creation_snapshot(vec![], "test", 1));
@@ -696,22 +705,55 @@ fn changed_plugins_reopen_the_form_and_a_retry_keeps_the_accepted_revision() {
     ));
     let changed = || CommandFailure::PluginsChanged("changed".into());
 
-    view.plugin_revision = Some("boot:1".into());
     view.request_creation(creation_data(&project_dir, "A", "test"), None, None, false);
     assert_eq!(fail(changed()).plugin_revision.as_deref(), Some("boot:1"));
     view.apply_creation_results();
     assert!(view.new_dialog.is_some() && view.info_dialog.is_none());
     assert!(view.creating_stub_id.is_none());
 
-    view.new_dialog = None;
-    view.request_creation(creation_data(&project_dir, "B", "test"), None, None, false);
-    fail(CommandFailure::CreateHookFailed("exit 3".into()));
-    view.apply_creation_results();
-    view.plugin_revision = Some("boot:2".into());
-    view.handle_key(key(KeyCode::Enter), None);
-    assert_eq!(fail(changed()).plugin_revision.as_deref(), Some("boot:1"));
-    view.apply_creation_results();
-    assert!(view.new_dialog.is_none() && view.info_dialog.is_some());
+    for (answer, skip) in [(KeyCode::Enter, false), (KeyCode::Char('s'), true)] {
+        view.new_dialog = None;
+        view.info_dialog = None;
+        view.plugin_revision = Some("boot:1".into());
+        view.request_creation(creation_data(&project_dir, "B", "test"), None, None, false);
+        fail(CommandFailure::CreateHookFailed("exit 3".into()));
+        view.apply_creation_results();
+        view.plugin_revision = Some("boot:2".into());
+        view.handle_key(key(answer), None);
+        let retried = fail(changed());
+        assert_eq!(retried.plugin_revision.as_deref(), Some("boot:1"));
+        assert_eq!(retried.skip_on_create, skip);
+        view.apply_creation_results();
+        assert!(view.new_dialog.is_none() && view.info_dialog.is_some());
+    }
+}
+
+#[test]
+#[serial]
+fn cityhall_and_an_older_daemon_can_create_without_a_plugin_revision() {
+    for cityhall in [false, true] {
+        let CreationTestEnv {
+            mut view,
+            project_dir,
+            _guard,
+            _temp,
+        } = setup_creation_test_env();
+        let mut capture = view.session_feed.creation_capture_for_test();
+        view.session_feed.set_cityhall_for_test(cityhall);
+        if !cityhall {
+            view.plugin_ui.seed_registry_revision("");
+            view.apply_plugin_ui_updates();
+        }
+        view.request_creation(
+            creation_data(&project_dir, "Legacy", "test"),
+            None,
+            None,
+            false,
+        );
+        let (body, _reply) = capture().expect("compatible creation");
+        assert_eq!(body.plugin_revision, None, "CityHall: {cityhall}");
+        assert!(capture().is_none());
+    }
 }
 
 /// A resubmit refused before it is sent reopens the recovery dialog with the same request,
@@ -727,6 +769,7 @@ fn a_refused_resubmit_keeps_the_recovery_dialog_and_its_request() {
             _guard,
             _temp,
         } = setup_creation_test_env();
+        view.plugin_revision = Some("boot:1".into());
         let mut fail = view.session_feed.creation_failure_driver_for_test();
         view.session_feed
             .publish_for_test(creation_snapshot(vec![], "test", 1));
@@ -819,6 +862,7 @@ fn a_resubmit_reviews_trust_again_once_the_hooks_change() {
             _guard,
             _temp,
         } = setup_creation_test_env();
+        view.plugin_revision = Some("boot:1".into());
         let mut fail = view.session_feed.creation_failure_driver_for_test();
         view.session_feed
             .publish_for_test(creation_snapshot(vec![], "test", 1));
@@ -927,6 +971,7 @@ fn a_paste_over_the_setup_failed_dialog_goes_nowhere() {
             _guard,
             _temp,
         } = setup_creation_test_env();
+        view.plugin_revision = Some("boot:1".into());
         let mut fail = view.session_feed.creation_failure_driver_for_test();
         view.session_feed
             .publish_for_test(creation_snapshot(vec![], "test", 1));
@@ -996,6 +1041,7 @@ fn a_skipped_or_unreviewable_repo_trust_sends_a_refusal() {
             _guard,
             _temp,
         } = setup_creation_test_env();
+        view.plugin_revision = Some("boot:1".into());
         let mut fail = view.session_feed.creation_failure_driver_for_test();
         view.session_feed
             .publish_for_test(creation_snapshot(vec![], "test", 1));

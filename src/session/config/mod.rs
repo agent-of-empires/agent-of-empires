@@ -2472,6 +2472,14 @@ pub fn is_resolvable_agent_config_dir(dir: &str) -> bool {
 impl SessionConfig {
     /// Resolve the explicit command, custom command, or installed plugin agent command.
     pub fn resolve_tool_command(&self, tool: &str) -> String {
+        self.resolve_tool_command_with_plugins(tool, crate::plugin::registry())
+    }
+
+    pub fn resolve_tool_command_with_plugins(
+        &self,
+        tool: &str,
+        plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
+    ) -> String {
         self.agent_command_override
             .get(tool)
             .filter(|command| !command.trim().is_empty())
@@ -2483,13 +2491,15 @@ impl SessionConfig {
                     .cloned()
             })
             .or_else(|| {
-                crate::plugin::agent_integration::agent_command(
+                crate::plugin::agent_integration::declared_agent(
+                    plugins,
                     tool,
                     self.custom_agents
                         .iter()
                         .filter(|(_, command)| !command.trim().is_empty())
                         .map(|(name, _)| name.as_str()),
                 )
+                .and_then(|agent| agent.contribution().command.clone())
             })
             .unwrap_or_default()
     }
@@ -2497,11 +2507,19 @@ impl SessionConfig {
     /// The launch command when no per-session override is set: explicit
     /// override, custom command, active plugin agent command, then built-in binary.
     pub fn launch_command_for(&self, tool: &str) -> String {
-        let resolved = self.resolve_tool_command(tool);
+        self.launch_command_for_plugins(tool, crate::plugin::registry())
+    }
+
+    pub fn launch_command_for_plugins(
+        &self,
+        tool: &str,
+        plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
+    ) -> String {
+        let resolved = self.resolve_tool_command_with_plugins(tool, plugins.clone());
         if !resolved.is_empty() {
             return resolved;
         }
-        crate::agents::get_agent(tool)
+        crate::agents::get_agent_with_snapshot(tool, &plugins)
             .map(|agent| agent.binary.to_string())
             .unwrap_or_default()
     }

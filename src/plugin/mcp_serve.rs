@@ -359,6 +359,27 @@ pub async fn session_plugin_entries(ctx: &McpRewriteContext) -> (Vec<PluginServe
         return (Vec::new(), Vec::new());
     }
     let served = crate::acp::mcp_rewrite::served_servers(ctx).await;
+    entries_for_served(ctx, served)
+}
+
+pub(crate) async fn session_plugin_entries_from(
+    ctx: &McpRewriteContext,
+    rewriter: Option<&dyn crate::acp::mcp_rewrite::McpRewriter>,
+) -> (Vec<PluginServed>, Vec<String>) {
+    if ctx.ignores_mcp_servers {
+        return (Vec::new(), Vec::new());
+    }
+    let served = match rewriter {
+        Some(rewriter) => rewriter.served_servers(ctx).await,
+        None => Vec::new(),
+    };
+    entries_for_served(ctx, served)
+}
+
+fn entries_for_served(
+    ctx: &McpRewriteContext,
+    served: Vec<ServedServer>,
+) -> (Vec<PluginServed>, Vec<String>) {
     let refs = minting_refs(ctx.env_refs);
     let endpoint = crate::session::mcp::daemon_endpoint::daemon_endpoint();
     match plugin_route(endpoint.as_deref(), ctx.sandbox_socket()) {

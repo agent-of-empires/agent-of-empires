@@ -308,6 +308,11 @@ impl PluginUiState {
             .filter(|seen| !seen.is_empty())
     }
 
+    /// A successful snapshot from an older Daemon explicitly omitted the revision.
+    pub(crate) fn sends_no_revision(&self) -> bool {
+        self.registry_revision.as_deref() == Some("")
+    }
+
     /// Makes the next poll count as a change, so the plugins are reloaded.
     pub(crate) fn recheck_registry(&mut self) {
         self.registry_revision = None;
@@ -324,6 +329,13 @@ impl PluginUiState {
                 "aoe-plugin-ui-seeded",
                 PluginUiUpdate::snapshot(snapshot, true, None),
             ),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_failed_refresh(&mut self) {
+        self.poller = Some(PluginUiPoller {
+            worker: Worker::seeded_for_test("aoe-plugin-ui-failed", PluginUiUpdate::failed()),
         });
     }
 

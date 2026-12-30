@@ -139,10 +139,8 @@ pub(crate) fn definition(tool: &str) -> Option<&'static AgentDef<'static>> {
 }
 
 /// Whether an approved declaration for the bundled `tool` supersedes its fallback.
-pub(crate) fn taken_over(registry: &std::sync::Arc<super::PluginRegistry>, tool: &str) -> bool {
-    contains(tool)
-        && super::agent_integration::declared_agent(registry.clone(), tool, std::iter::empty())
-            .is_some()
+pub(crate) fn taken_over(registry: &super::PluginRegistry, tool: &str) -> bool {
+    contains(tool) && super::agent_integration::declared_agent_index(registry, tool).is_some()
 }
 
 #[cfg(test)]

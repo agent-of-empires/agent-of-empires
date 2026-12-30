@@ -186,6 +186,17 @@ impl<T> RwLockSafe<T> for RwLock<T> {
     }
 }
 
+/// A registry revision is meaningful only within the process that published it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryIdentity {
+    pub incarnation: uuid::Uuid,
+    pub revision: u64,
+}
+
+static REGISTRY_INCARNATION: std::sync::LazyLock<uuid::Uuid> =
+    std::sync::LazyLock::new(uuid::Uuid::new_v4);
+
 static REGISTRY: RwLock<Option<Arc<PluginRegistry>>> = RwLock::new(None);
 static REGISTRY_RELOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static REGISTRY_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -206,6 +217,10 @@ pub fn hold_registry() -> std::sync::RwLockReadGuard<'static, Option<Arc<PluginR
 }
 
 pub fn registry() -> Arc<PluginRegistry> {
+    global_registry()
+}
+
+fn global_registry() -> Arc<PluginRegistry> {
     if let Some(reg) = REGISTRY.read_safe().as_ref() {
         return reg.clone();
     }
@@ -222,6 +237,43 @@ pub fn registry() -> Arc<PluginRegistry> {
     agent_integration::install_pane_rules(&reg);
     bump_registry_revision();
     reg
+}
+
+fn ensure_global_registry() {
+    // End the read before initialization, which may need the write lock.
+    let missing = REGISTRY.read_safe().is_none();
+    if missing {
+        drop(global_registry());
+    }
+}
+
+/// Atomically capture the live registry and its process-qualified revision.
+/// This deliberately ignores any caller-pinned launch context.
+pub fn registry_snapshot() -> (RegistryIdentity, Arc<PluginRegistry>) {
+    ensure_global_registry();
+    let guard = hold_registry();
+    let identity = registry_identity_held(&guard);
+    (
+        identity,
+        guard.as_ref().expect("registry initialized").clone(),
+    )
+}
+
+/// The current global identity, not a caller's pinned launch context.
+pub fn registry_identity() -> RegistryIdentity {
+    ensure_global_registry();
+    registry_identity_held(&hold_registry())
+}
+
+/// Read the revision without recursively acquiring the registry lock. A waiting
+/// writer can make a recursive read deadlock even while the first read is held.
+pub(crate) fn registry_identity_held(
+    _guard: &std::sync::RwLockReadGuard<'_, Option<Arc<PluginRegistry>>>,
+) -> RegistryIdentity {
+    RegistryIdentity {
+        incarnation: *REGISTRY_INCARNATION,
+        revision: registry_revision(),
+    }
 }
 
 pub fn active_plugin_themes() -> Vec<(String, PathBuf)> {
@@ -377,6 +429,51 @@ command = {command}
         );
     })
     .unwrap();
+}
+
+#[cfg(test)]
+mod initial_launch_tests {
+    use super::*;
+
+    #[test]
+    fn registry_replacement_serializes_with_initial_launch_birth() {
+        use crate::session::initial_launch::{self, Acceptance, Refused};
+        use std::sync::mpsc::{sync_channel, TryRecvError};
+        use std::time::Duration;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _registry = install_test_registry(Vec::new());
+        let accepted = Acceptance::capture("daemon");
+        initial_launch::record("session", 7, &accepted).unwrap();
+        let replacement = Arc::new(PluginRegistry::from_test_plugins(Vec::new()));
+        std::thread::scope(|scope| {
+            let (contended_tx, contended_rx) = sync_channel(0);
+            let (done_tx, done_rx) = sync_channel(0);
+            initial_launch::with_birth("session", 7, || {
+                scope.spawn(move || {
+                    let mut slot =
+                        crate::session::test_support::write_reporting_contention(&REGISTRY, || {
+                            contended_tx.send(()).unwrap()
+                        })
+                        .unwrap();
+                    *slot = Some(replacement);
+                    bump_registry_revision();
+                    drop(slot);
+                    done_tx.send(()).unwrap();
+                });
+                contended_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert_eq!(done_rx.try_recv(), Err(TryRecvError::Empty));
+                Ok(())
+            })
+            .unwrap();
+            done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+        let error = initial_launch::check("session", 7, None).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Refused>(),
+            Some(Refused::ChangedSetup)
+        ));
+    }
 }
 
 #[cfg(test)]

@@ -605,7 +605,7 @@ impl Session {
             extra_env,
             container_env,
             scope,
-            std::process::Command::spawn,
+            |command| command.spawn().map_err(anyhow::Error::new),
         )
     }
 
@@ -620,7 +620,7 @@ impl Session {
         extra_env: &[PaneEnvMutation],
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
-        spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<std::process::Child>,
+        spawn: impl FnOnce(&mut std::process::Command) -> Result<std::process::Child>,
     ) -> Result<Option<crate::session::LegacyToolObservation>> {
         if self.exists_live() {
             return Ok(None);

@@ -614,6 +614,8 @@ impl Instance {
                 };
             }
         };
+        let explicit_start =
+            options.restart || options.resume_policy == ResumeAttemptPolicy::ExplicitTerminalStart;
         let mut promoted_restart = false;
         if !options.restart {
             use crate::tmux::utils::PaneProbe;
@@ -669,6 +671,15 @@ impl Instance {
                 self.fail_reserved_launch(storage, generation, &error, None, None);
                 return Err(error);
             }
+        }
+        // Implicit sends can arrive here too; only a requested restart or explicit
+        // Start replaces the decision. A promoted dead-pane restart does not.
+        if explicit_start {
+            if let Err(error) = crate::session::initial_launch::explicit_start(&self.id) {
+                self.fail_reserved_launch(storage, generation, &error, None, None);
+                return Err(error);
+            }
+            self.clear_initial_plugins();
         }
         self.resume_reserved_launch(
             storage,
@@ -882,6 +893,10 @@ impl Instance {
             title_lock,
             lifecycle_lock,
         } = reservation;
+        if let Err(error) = self.check_initial_plugins(generation) {
+            self.fail_reserved_launch(storage, generation, &error, None, None);
+            return Err(error);
+        }
         if restart {
             if let Err(error) = self.capture_before_restart_in(storage) {
                 self.fail_reserved_launch(storage, generation, &error, None, None);
@@ -2367,6 +2382,196 @@ command = "prime-agent"
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn an_initial_launch_reload_immediately_before_terminal_birth_starts_nothing() {
+        use crate::session::instance::start::test_support::{FinalizeObserver, FinalizePhase};
+
+        crate::tmux::test_helpers::require_tmux!();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let root = tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _env = isolate_resume_environment(root.path());
+        let marker = root.path().join("agent-started");
+        let _agent = install_fake_claude(
+            root.path(),
+            &format!(
+            "#!/bin/sh\ncase \"$1\" in --help|--version) exit 1 ;; esac\ntouch {}\nexec sleep 60\n",
+            crate::session::environment::shell_escape_script_word(&marker.to_string_lossy()),
+        ),
+        );
+        crate::session::config::update_config(|config| {
+            config.systemd.enabled = false;
+            config.session.agent_hooks = false;
+            config.session.smart_rename = false;
+        })
+        .unwrap();
+        let mut instance = Instance::new("initial-terminal-birth", root.path().to_str().unwrap());
+        instance.tool = "claude".into();
+        instance.command = "claude".into();
+        let (identity, plugins) = crate::plugin::registry_snapshot();
+        instance.bind_initial_plugins(plugins);
+        let storage = crate::session::Storage::new_unwatched(&instance.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(instance.clone());
+                Ok(())
+            })
+            .unwrap();
+        let accepted = crate::session::initial_launch::Acceptance {
+            daemon_epoch: "terminal-daemon".into(),
+            registry: identity,
+        };
+        crate::session::initial_launch::record(
+            &instance.id,
+            instance.lifecycle_generation + 1,
+            &accepted,
+        )
+        .unwrap();
+        let pending = crate::session::initial_launch::pending(&instance.id).unwrap();
+        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = reached.clone();
+        let _observer = FinalizeObserver::install(instance.id.clone(), move |_, phase| {
+            if matches!(phase, FinalizePhase::BeforeBirth) {
+                assert!(!observed.replace(true), "the refused birth must not retry");
+                crate::plugin::reload_registry();
+            }
+        });
+        let session = instance.tmux_session().unwrap();
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
+        let result = instance.orchestrate_resume_launch_in(
+            &storage,
+            None,
+            true,
+            ResumeLaunchOptions {
+                resume_policy: ResumeAttemptPolicy::Allow,
+                restart: false,
+                discard_sandbox_container: false,
+                conversation_carry: None,
+            },
+        );
+        let error = result.unwrap_err();
+        assert!(
+            reached.get(),
+            "terminal setup must reach the native spawn callback"
+        );
+        assert!(
+            error.is::<crate::session::initial_launch::Refused>(),
+            "{error:#}"
+        );
+        assert!(
+            !session.exists(),
+            "the accepted native command was never dispatched"
+        );
+        assert!(!marker.exists());
+        assert_eq!(
+            crate::session::initial_launch::pending(&instance.id).unwrap(),
+            pending
+        );
+        let stored = storage.load().unwrap().remove(0);
+        assert_eq!(stored.status, Status::Stopped);
+        assert!(stored.lifecycle_reservation.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn a_proven_terminal_birth_survives_failed_first_start_approval_cleanup() {
+        use crate::session::instance::start::test_support::{FinalizeObserver, FinalizePhase};
+        use std::os::unix::fs::PermissionsExt;
+
+        crate::tmux::test_helpers::require_tmux!();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let root = tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _env = isolate_resume_environment(root.path());
+        let _agent = install_fake_claude(
+            root.path(),
+            "#!/bin/sh\ncase \"$1\" in --help|--version) exit 1 ;; esac\nexec sleep 60\n",
+        );
+        crate::session::config::update_config(|config| {
+            config.systemd.enabled = false;
+            config.session.agent_hooks = false;
+            config.session.smart_rename = false;
+        })
+        .unwrap();
+        let mut instance = Instance::new("initial-terminal-cleanup", root.path().to_str().unwrap());
+        instance.tool = "claude".into();
+        instance.command = "claude".into();
+        let (identity, plugins) = crate::plugin::registry_snapshot();
+        instance.bind_initial_plugins(plugins);
+        let storage = crate::session::Storage::new_unwatched(&instance.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(instance.clone());
+                Ok(())
+            })
+            .unwrap();
+        let generation = instance.lifecycle_generation + 1;
+        crate::session::initial_launch::record(
+            &instance.id,
+            generation,
+            &crate::session::initial_launch::Acceptance {
+                daemon_epoch: "terminal-daemon".into(),
+                registry: identity,
+            },
+        )
+        .unwrap();
+        let pending = crate::session::initial_launch::pending(&instance.id).unwrap();
+        let journal = crate::session::get_app_dir()
+            .unwrap()
+            .join("initial-launch-admissions.json");
+        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = reached.clone();
+        let _observer = FinalizeObserver::install(instance.id.clone(), move |_, phase| {
+            if matches!(phase, FinalizePhase::Before) {
+                assert!(!observed.replace(true), "only one accepted physical birth");
+                std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o400)).unwrap();
+            }
+        });
+        let session = instance.tmux_session().unwrap();
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
+        let outcome = instance
+            .orchestrate_resume_launch_in(
+                &storage,
+                None,
+                true,
+                ResumeLaunchOptions {
+                    resume_policy: ResumeAttemptPolicy::Allow,
+                    restart: false,
+                    discard_sandbox_container: false,
+                    conversation_carry: None,
+                },
+            )
+            .expect("cleanup failure must not report a live accepted agent as unstarted");
+        assert!(
+            reached.get(),
+            "the physical receipt preceded failed cleanup"
+        );
+        assert!(matches!(outcome, StartOutcome::Fresh));
+        assert!(session.exists());
+        assert!(!session.is_pane_dead());
+        assert_eq!(
+            crate::session::initial_launch::pending(&instance.id).unwrap(),
+            pending
+        );
+        let stored = storage.load().unwrap().remove(0);
+        assert_ne!(stored.status, Status::Stopped);
+        assert_ne!(stored.status, Status::Error);
+        assert!(stored.lifecycle_reservation.is_none());
+        crate::plugin::reload_registry();
+        assert!(
+            crate::session::initial_launch::check(&instance.id, generation, None)
+                .unwrap_err()
+                .is::<crate::session::initial_launch::Refused>()
+        );
+        assert!(
+            session.exists(),
+            "a retained future-birth gate does not stop accepted A"
+        );
+    }
+
     fn isolate_resume_environment(
         root: &std::path::Path,
     ) -> crate::session::test_support::EnvGuard {
@@ -2376,6 +2581,7 @@ command = "prime-agent"
             ("CLAUDE_CONFIG_DIR", root.join(".claude")),
         ];
         let guard = crate::session::test_support::EnvGuard::set(&roots);
+        crate::session::test_support::initialize_first_start_approvals();
         crate::session::config::update_app_state(|state| {
             state.has_acknowledged_agent_hooks = true;
         })

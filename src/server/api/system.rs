@@ -405,7 +405,8 @@ pub async fn list_agents(
         let agent_detect_as = &config.session.agent_detect_as;
         let tools = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
         let available = tools.available_list();
-        let acp_registry = crate::acp::AgentRegistry::with_defaults();
+        let registry = crate::plugin::registry();
+        let acp_registry = crate::acp::AgentRegistry::with_snapshot(&registry);
         // Global config, not `config` above: the allowlist is an operator
         // control and a profile override must not widen it (#3241).
         let policy = crate::acp::agent_policy::AgentPolicy::load();
@@ -440,7 +441,6 @@ pub async fn list_agents(
                 }
             })
             .collect::<Vec<_>>();
-        let registry = crate::plugin::registry();
         let plugin_agents = crate::plugin::agent_integration::catalog(
             &registry,
             crate::agents::builtin_tool_names(),
@@ -543,8 +543,14 @@ pub async fn list_agents(
         };
         for agent in agents.iter_mut() {
             if agent.acp_capable {
-                agent.acp_installed =
-                    adapter_installed(&agent.name, &config, &host_environment, &|| false);
+                agent.acp_installed = adapter_installed(
+                    &agent.name,
+                    &config,
+                    &host_environment,
+                    &|| false,
+                    &registry,
+                    &acp_registry,
+                );
                 if !agent.acp_installed {
                     let spec = acp_registry
                         .paired_agent(&agent.name)
@@ -560,6 +566,8 @@ pub async fn list_agents(
                 create_config.as_ref().unwrap_or(&config),
                 create_environment.as_deref().unwrap_or(&host_environment),
                 &hooks_apply,
+                &registry,
+                &acp_registry,
             );
         }
         // After the adapter checks, so a held agent stays unready for a structured create too.

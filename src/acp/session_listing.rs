@@ -11,7 +11,35 @@ pub async fn list_agent_sessions(
     profile: &str,
     owned: &Owned,
 ) -> Result<ImportableList, ListSessionsError> {
-    let mut spec = in_proc_spec(&AgentRegistry::with_defaults(), agent)?;
+    list_agent_sessions_impl(agent, profile, owned, AgentRegistry::with_defaults(), None).await
+}
+
+/// Resolve the adapter and its declared environment only from the accepted registry.
+pub async fn list_agent_sessions_with_acceptance(
+    agent: &str,
+    profile: &str,
+    owned: &Owned,
+    acceptance: crate::session::initial_launch::Acceptance,
+    plugins: &crate::plugin::PluginRegistry,
+) -> Result<ImportableList, ListSessionsError> {
+    list_agent_sessions_impl(
+        agent,
+        profile,
+        owned,
+        AgentRegistry::with_snapshot(plugins),
+        Some(acceptance),
+    )
+    .await
+}
+
+async fn list_agent_sessions_impl(
+    agent: &str,
+    profile: &str,
+    owned: &Owned,
+    registry: AgentRegistry,
+    initial_acceptance: Option<crate::session::initial_launch::Acceptance>,
+) -> Result<ImportableList, ListSessionsError> {
+    let mut spec = in_proc_spec(&registry, agent)?;
     // A pinned adapter is checked at spawn, against the profile's launch environment.
     if spec.adapter_ref().is_none() && !crate::acp::command_lookup::command_present(&spec) {
         return Err(ListSessionsError::NotInstalled);
@@ -29,7 +57,7 @@ pub async fn list_agent_sessions(
     })
     .await
     .map_err(|e| ListSessionsError::Failed(format!("config load task failed: {e}")))?;
-    list_with_spec(agent, spec, &cfg, profile, owned).await
+    list_with_spec(agent, spec, &cfg, profile, owned, initial_acceptance).await
 }
 
 /// The adapter spec to list from.
@@ -48,6 +76,7 @@ async fn list_with_spec(
     cfg: &crate::session::Config,
     profile: &str,
     owned: &Owned,
+    initial_acceptance: Option<crate::session::initial_launch::Acceptance>,
 ) -> Result<ImportableList, ListSessionsError> {
     // `session/list` touches no cwd; the spawn only needs an existing one.
     let tmp = tempfile::tempdir().map_err(|e| ListSessionsError::Failed(e.to_string()))?;
@@ -63,6 +92,7 @@ async fn list_with_spec(
     .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
     let config = SpawnConfig {
         launch_lease: None,
+        initial_acceptance,
         wrapper_substitution: None,
         agent_key: agent.to_string(),
         tool: agent.to_string(),
@@ -176,7 +206,7 @@ done
             ],
             ..Default::default()
         };
-        let list = list_with_spec("pi", spec, &cfg, "", &Owned::default())
+        let list = list_with_spec("pi", spec, &cfg, "", &Owned::default(), None)
             .await
             .unwrap();
         assert_eq!(list.sessions[0].session_id, "pi-wrapper");

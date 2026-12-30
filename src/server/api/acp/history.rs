@@ -625,6 +625,42 @@ pub(crate) async fn importable_sessions(
     agent: &str,
     profile: &str,
 ) -> Result<crate::session::import::ImportableList, crate::acp::acp_client::ListSessionsError> {
+    importable_sessions_with_acceptance(state, agent, profile, None).await
+}
+
+/// Re-list a create import against the same setup the user accepted, before a Session exists.
+pub(crate) async fn importable_sessions_with_acceptance(
+    state: &AppState,
+    agent: &str,
+    profile: &str,
+    accepted: Option<&(
+        crate::session::initial_launch::Acceptance,
+        Arc<crate::plugin::PluginRegistry>,
+    )>,
+) -> Result<crate::session::import::ImportableList, crate::acp::acp_client::ListSessionsError> {
+    let check = || {
+        if let Some((acceptance, _)) = accepted {
+            acceptance
+                .check(Some(state.runtime.epoch()))
+                .map_err(crate::acp::acp_client::ListSessionsError::InitialLaunchRefused)?;
+        }
+        Ok::<(), crate::acp::acp_client::ListSessionsError>(())
+    };
+    check()?;
+    let result = importable_sessions_impl(state, agent, profile, accepted).await;
+    check()?;
+    result
+}
+
+async fn importable_sessions_impl(
+    state: &AppState,
+    agent: &str,
+    profile: &str,
+    accepted: Option<&(
+        crate::session::initial_launch::Acceptance,
+        Arc<crate::plugin::PluginRegistry>,
+    )>,
+) -> Result<crate::session::import::ImportableList, crate::acp::acp_client::ListSessionsError> {
     use crate::acp::acp_client::ListSessionsError;
     use crate::session::import::{retain_importable, worktree_dir_markers, Owned};
     if !crate::server::api::agent_policy().await.allows(agent) {
@@ -639,14 +675,28 @@ pub(crate) async fn importable_sessions(
         Owned::new(&instances, markers)
     };
     if !matches!(agent, "claude" | "claude-code") {
-        let listed =
-            crate::acp::session_listing::list_agent_sessions(agent, profile, &owned).await?;
+        let listed = match accepted {
+            Some((acceptance, plugins)) => {
+                crate::acp::session_listing::list_agent_sessions_with_acceptance(
+                    agent,
+                    profile,
+                    &owned,
+                    acceptance.clone(),
+                    plugins,
+                )
+                .await?
+            }
+            None => {
+                crate::acp::session_listing::list_agent_sessions(agent, profile, &owned).await?
+            }
+        };
         return Ok(retain_importable(listed.sessions, &owned, listed.truncated));
     }
-    if !crate::session::claude_import::disk_import_allowed(
-        &crate::acp::AgentRegistry::with_defaults(),
-        agent,
-    ) {
+    let registry = match accepted {
+        Some((_, plugins)) => crate::acp::AgentRegistry::with_snapshot(plugins),
+        None => crate::acp::AgentRegistry::with_defaults(),
+    };
+    if !crate::session::claude_import::disk_import_allowed(&registry, agent) {
         return Err(ListSessionsError::Unsupported);
     }
     let scanned = tokio::task::spawn_blocking(crate::session::claude_import::scan_sessions)
@@ -661,12 +711,30 @@ pub(crate) async fn importable_sessions(
 
 pub(crate) fn list_error_response(e: crate::acp::acp_client::ListSessionsError) -> Response {
     use crate::acp::acp_client::ListSessionsError as E;
+    // Follow the source chain rather than flattening the precommit refusal into list_failed.
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+    while let Some(error) = source {
+        if let Some(refusal) = error.downcast_ref::<crate::session::initial_launch::Refused>() {
+            return match refusal {
+                crate::session::initial_launch::Refused::ChangedSetup => {
+                    crate::server::api::api_error_with_code_header(
+                        crate::daemon::ApiErrorCode::PluginsChanged,
+                        "The agent setup changed, so no session was created. Check your choices and create it again.",
+                    )
+                }
+                _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
+        }
+        source = error.source();
+    }
     let (status, code) = match &e {
         E::UnknownAgent => (StatusCode::BAD_REQUEST, "unknown_agent"),
         E::NotInstalled => (StatusCode::BAD_REQUEST, "agent_not_installed"),
         E::NotAllowed => (StatusCode::FORBIDDEN, "agent_not_allowed"),
         E::Unsupported => (StatusCode::UNPROCESSABLE_ENTITY, "list_unsupported"),
-        E::Timeout(_) | E::Failed(_) => (StatusCode::BAD_GATEWAY, "list_failed"),
+        E::Timeout(_) | E::Failed(_) | E::InitialLaunchRefused(_) => {
+            (StatusCode::BAD_GATEWAY, "list_failed")
+        }
     };
     crate::server::api::api_error(status, code, e.to_string())
 }

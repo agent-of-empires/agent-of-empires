@@ -8,6 +8,9 @@ use thiserror::Error;
 pub enum AcpError {
     #[error("agent spawn failed: {0}")]
     Spawn(String),
+    /// Preserve the durable first-start refusal through runner and supervisor mapping.
+    #[error("{0}")]
+    InitialLaunchRefused(#[source] anyhow::Error),
     /// The agent refused to start for want of a login.
     #[error("agent spawn failed: {0}")]
     AuthRequired(String),

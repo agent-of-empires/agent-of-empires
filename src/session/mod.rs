@@ -24,6 +24,7 @@ pub mod fork;
 mod groups;
 pub mod idle_reap;
 pub mod import;
+pub mod initial_launch;
 mod instance;
 
 #[derive(Debug, thiserror::Error)]
@@ -1658,6 +1659,7 @@ mod tests {
     fn test_drift_none_when_release_empty() {
         let temp = isolate_app_dir();
         let release = release_dir_in(&temp);
+        fs::remove_dir_all(app_dir(&temp)).unwrap();
         fs::create_dir_all(&release).unwrap();
         // Release dir exists but has no content; user has no prior state
         // to lose visibility of, so don't nag them.
@@ -1668,6 +1670,7 @@ mod tests {
     #[serial_test::serial]
     fn test_drift_fires_when_release_populated_and_dev_absent() {
         let temp = isolate_app_dir();
+        fs::remove_dir_all(app_dir(&temp)).unwrap();
         let release = release_dir_in(&temp);
         fs::create_dir_all(release.join("profiles")).unwrap();
 
