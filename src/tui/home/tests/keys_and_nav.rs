@@ -833,17 +833,20 @@ fn enter_in_the_form_while_an_extension_answer_is_saved_submits_nothing() {
 
 #[test]
 #[serial]
-fn a_sessions_palette_row_ends_with_its_state_and_marks_the_typed_word() {
+fn a_sessions_palette_row_ends_with_its_state_and_is_found_by_it() {
     use crate::tui::dialogs::test_render::{draw, find, text};
 
-    let mut env = create_test_env_with_sessions(3);
+    let mut env = create_test_env_with_sessions(4);
     let long = "Cache per profile, 日本語日本語日本語 and more words than fit into one row";
     let hours_ago = crate::time::Timestamp::now() - crate::time::Duration::hours(3);
-    for (index, title, status) in [
-        (0, long, Status::Waiting),
-        (1, "Cache fix", Status::Error),
-        (2, "Cache notes", Status::Idle),
-    ] {
+    // The long title takes the place of the age.
+    let rows = [
+        (long, Status::Idle, "Idle"),
+        ("Cache notes", Status::Idle, "Idle · 3h"),
+        ("Cache fix", Status::Error, "Error"),
+        ("Cache build", Status::Waiting, "Waiting"),
+    ];
+    for (index, (title, status, _)) in rows.into_iter().enumerate() {
         let id = env.view.instances().nth(index).unwrap().id.clone();
         env.view.mutate_instance(&id, |inst| {
             inst.title = title.into();
@@ -851,25 +854,33 @@ fn a_sessions_palette_row_ends_with_its_state_and_marks_the_typed_word() {
             inst.idle_entered_at = (status == Status::Idle).then_some(hours_ago);
         });
     }
-    let open = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
-    env.view.handle_key(open, None);
-    for c in "cache".chars() {
-        env.view.handle_key(key(KeyCode::Char(c)), None);
-    }
     let theme = crate::tui::styles::load_theme("empire");
-    for (width, is_narrow) in [(100, false), (46, true)] {
+    for (query, width, found) in [("cache", 100, 4), ("cache", 46, 4), ("waiting", 100, 1)] {
+        env.view.command_palette = None;
+        let open = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+        env.view.handle_key(open, None);
+        for c in query.chars() {
+            env.view.handle_key(key(KeyCode::Char(c)), None);
+        }
         let palette = env.view.command_palette.as_mut().unwrap();
         let screen = draw(width, 24, |frame, theme| {
             palette.render(frame, frame.area(), theme)
         });
         let shown = text(&screen);
-        assert!(shown.contains("Idle · 3h"), "{shown}");
-        assert_eq!(shown.contains("Jump to session: "), !is_narrow, "{shown}");
-        for (state, color) in [("Waiting", theme.waiting), ("Error", theme.error)] {
-            let at = find(&screen, state);
-            assert_eq!(screen[at].fg, color, "{state}");
+        assert_eq!(shown.matches("Cache ").count(), found, "{shown}");
+        assert_eq!(shown.contains("Jump to session: "), width == 100, "{shown}");
+        for (title, _, state) in &rows[rows.len() - found..] {
+            let (x, y) = find(&screen, &title[..9]);
+            let row = shown
+                .lines()
+                .nth(y.into())
+                .unwrap()
+                .trim_end_matches([' ', '│']);
+            assert!(row.ends_with(&format!("  {state}")), "{shown}");
+            let marked = screen[(x + 4, y)].modifier;
+            let is_marked = marked.contains(ratatui::style::Modifier::UNDERLINED);
+            assert_eq!(is_marked, query == "cache");
         }
-        let marked = screen[find(&screen, "Cache per")].modifier;
-        assert!(marked.contains(ratatui::style::Modifier::UNDERLINED));
+        assert_eq!(screen[find(&screen, "Waiting")].fg, theme.waiting);
     }
 }

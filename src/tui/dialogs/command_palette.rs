@@ -758,7 +758,8 @@ impl CommandPaletteDialog {
         frame.render_widget(Paragraph::new(footer_left), chunks[3]);
     }
 
-    /// A command with its key, or a session with its state and the typed words marked.
+    /// A command with its key, or a session with its state and the typed words marked. A title that
+    /// needs the room takes the place of the state's age.
     fn entry_line(
         &self,
         cmd: &PaletteCommand,
@@ -770,10 +771,14 @@ impl CommandPaletteDialog {
         let (title, right) = match &cmd.state {
             Some(state) => {
                 let name = cmd.title.strip_prefix(JUMP_TO_SESSION);
-                let name = name.filter(|_| width < NARROW_COLS);
-                let text = self.with_age(Some(state.text), state.at);
+                let name = name.filter(|_| width < NARROW_COLS).unwrap_or(&cmd.title);
+                let mut text = self.with_age(Some(state.text), state.at);
+                // The mark before the title and the gap after it take two columns each.
+                if name.width() + text.width() + 4 > width {
+                    text = state.text.into();
+                }
                 (
-                    marked(name.unwrap_or(&cmd.title), self.query(), style),
+                    marked(name, self.query(), style),
                     Span::styled(text, Style::default().fg(state.color(theme))),
                 )
             }
@@ -887,19 +892,23 @@ fn haystack(cmd: &PaletteCommand) -> String {
 fn marked(text: &str, query: &str, style: Style) -> Vec<Span<'static>> {
     use unicode_normalization::char::is_combining_mark;
     use unicode_normalization::UnicodeNormalization;
+    use unicode_segmentation::UnicodeSegmentation;
 
-    let fold = |c: char| {
-        c.nfd()
+    let fold = |letter: &str| {
+        letter
+            .nfd()
             .filter(|c| !is_combining_mark(*c))
             .flat_map(char::to_lowercase)
             .collect::<String>()
     };
-    let query: String = query.chars().map(fold).collect();
+    let query = fold(query);
     let words: Vec<&str> = query
         .split_whitespace()
         .filter(|word| word.chars().count() > 1)
         .collect();
-    let folded: Vec<(usize, String)> = text.char_indices().map(|(at, c)| (at, fold(c))).collect();
+    // Whole letters: an accent in a span of its own isn't drawn.
+    let letters = text.grapheme_indices(true);
+    let folded: Vec<(usize, String)> = letters.map(|(at, letter)| (at, fold(letter))).collect();
     let word_len = |start: usize| {
         let ends = words.iter().filter_map(|word| {
             let mut rest = *word;
@@ -1102,9 +1111,12 @@ mod tests {
 
     #[test]
     fn typed_words_are_marked_whatever_their_case_and_accents() {
-        let marked = marked("Caf\u{e9}, CACHE", "cafe cache", Style::default());
-        let marked: Vec<&str> = marked.iter().map(|span| &*span.content).collect();
-        assert_eq!(marked, ["Caf\u{e9}", ", ", "CACHE"]);
+        // An accent can also be a character of its own.
+        for cafe in ["Caf\u{e9}", "Cafe\u{301}"] {
+            let marked = marked(&format!("{cafe}, CACHE"), "cafe cache", Style::default());
+            let marked: Vec<&str> = marked.iter().map(|span| &*span.content).collect();
+            assert_eq!(marked, [cafe, ", ", "CACHE"]);
+        }
     }
 
     #[test]
