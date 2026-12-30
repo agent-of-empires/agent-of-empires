@@ -2748,7 +2748,6 @@ pub(super) fn sample_memory() -> super::metrics::MemorySample {
         total_bytes,
         available_bytes,
         psi_mem_some_avg10: None,
-        psi_io_some_avg10: None,
         // SAFETY: the pressure level is a uint32_t.
         macos_pressure_level: unsafe {
             sysctl_value::<u32>(c"kern.memorystatus_vm_pressure_level")
