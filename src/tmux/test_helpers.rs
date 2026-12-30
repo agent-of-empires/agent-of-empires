@@ -242,6 +242,16 @@ pub fn wait_for_pane_command(pane_id: &str, expected: &str) {
     }
 }
 
+/// The processes of a pane started with `sleep`. On macOS an exec changes the audit token a proof
+/// holds, so one taken from the shell reads as exited once the shell has become `sleep`.
+pub fn capture_sleeping_pane(pane_id: &str) -> crate::process::CapturedProcessTree {
+    wait_for_pane_command(pane_id, "sleep");
+    let pid = pane_field(pane_id, "#{pane_pid}")
+        .parse()
+        .expect("pane pid");
+    crate::process::CapturedProcessTree::capture(pid).expect("capture sleeping pane")
+}
+
 pub fn wait_for_pane_text(pane_id: &str, expected: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {

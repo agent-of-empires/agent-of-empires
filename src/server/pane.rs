@@ -1301,9 +1301,7 @@ mod tests {
         tool.create_with_size("/tmp", "sleep 600", None, "default", &row.id, "probe")?;
         let panes = crate::tmux::batch_pane_metadata()?;
         let identity = crate::tmux::ToolSession::legacy_identity(panes.get(&name).unwrap())?;
-        let proof = crate::process::CapturedProcessTree::capture(
-            identity.pane_pid.expect("live tool fixture"),
-        )?;
+        let proof = crate::tmux::test_helpers::capture_sleeping_pane(&identity.pane_id);
         let _interruption =
             crate::tmux::ToolSession::interrupt_retirement_after_prepare_for_test(&row.id);
         assert!(tool
@@ -1600,9 +1598,7 @@ mod tests {
                 .status()?
                 .success());
             let replacement_id = pane_field(tool.session_name(), "#{session_id}");
-            let replacement = crate::process::CapturedProcessTree::capture(
-                pane_field(tool.session_name(), "#{pane_pid}").parse()?,
-            )?;
+            let replacement = crate::tmux::test_helpers::capture_sleeping_pane(tool.session_name());
             drop(state);
             // Reconstruct the real native admission state from persisted rows,
             // with no remembered target or usable tool configuration.
@@ -1672,10 +1668,9 @@ mod tests {
                 } else {
                     tool.create_with_size("/tmp", "sleep 600", None, "default", &row.id, "probe")?;
                 }
-                let panes = crate::tmux::batch_pane_metadata()?;
-                Some(crate::process::CapturedProcessTree::capture(
-                    panes.get(tool.session_name()).unwrap().pane_pid.unwrap(),
-                )?)
+                Some(crate::tmux::test_helpers::capture_sleeping_pane(
+                    tool.session_name(),
+                ))
             } else {
                 None
             };
