@@ -3160,8 +3160,8 @@ pub(super) fn process_snapshot() -> Vec<super::metrics::ProcessRecord> {
                 pid,
                 ppid,
                 start_id,
-                rss_bytes: rss_pages.max(0) as u64 * page,
-                cpu_seconds: (utime + stime) as f64 / hz,
+                rss_bytes: Some(rss_pages.max(0) as u64 * page),
+                cpu_seconds: Some((utime + stime) as f64 / hz),
             })
         })
         .collect()

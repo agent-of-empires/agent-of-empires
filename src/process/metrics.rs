@@ -143,8 +143,8 @@ pub(super) struct ProcessRecord {
     pub(super) pid: u32,
     pub(super) ppid: u32,
     pub(super) start_id: u64,
-    pub(super) rss_bytes: u64,
-    pub(super) cpu_seconds: f64,
+    pub(super) rss_bytes: Option<u64>,
+    pub(super) cpu_seconds: Option<f64>,
 }
 
 /// Cumulative host CPU `(total, idle)` ticks, load averages, swap `(total, used)` bytes.
@@ -234,7 +234,7 @@ impl MetricsSampler {
         self.last_host_cpu = host_cpu;
         self.last_process_cpu = processes
             .iter()
-            .map(|p| ((p.pid, p.start_id), p.cpu_seconds))
+            .filter_map(|p| Some(((p.pid, p.start_id), p.cpu_seconds?)))
             .collect();
         let duration_ms = now.elapsed().as_secs_f64() * 1000.0;
         span.record("duration_ms", duration_ms);
@@ -297,18 +297,17 @@ fn host_figures(
         .filter_map(|pid| by_pid.get(pid))
         .map(|p| p.rss_bytes)
         .sum();
-    let cpu_fraction = elapsed.filter(|v| *v > 0.0).map(|seconds| {
-        pids.iter()
-            .filter_map(|pid| by_pid.get(pid))
-            .filter_map(|p| {
-                let old = previous.get(&(p.pid, p.start_id))?;
-                Some((p.cpu_seconds - old).max(0.0))
-            })
-            .sum::<f64>()
-            / seconds
-            / logical_cpus() as f64
+    let cpu_fraction = elapsed.filter(|v| *v > 0.0).and_then(|seconds| {
+        let mut delta = 0.0;
+        for p in pids.iter().filter_map(|pid| by_pid.get(pid)) {
+            let current = p.cpu_seconds?;
+            if let Some(old) = previous.get(&(p.pid, p.start_id)) {
+                delta += (current - old).max(0.0);
+            }
+        }
+        Some(delta / seconds / logical_cpus() as f64)
     });
-    (cpu_fraction, Some(rss_bytes), Some(pids.len()))
+    (cpu_fraction, rss_bytes, Some(pids.len()))
 }
 
 fn aggregate_agents(
@@ -490,8 +489,8 @@ mod tests {
             pid,
             ppid: 1,
             start_id,
-            rss_bytes: 0,
-            cpu_seconds: 0.0,
+            rss_bytes: Some(0),
+            cpu_seconds: Some(0.0),
         }
     }
 
@@ -511,6 +510,18 @@ mod tests {
             window_activity: None,
             window_size: None,
         }
+    }
+
+    #[test]
+    fn an_unreadable_member_keeps_the_count_but_not_fabricated_totals() {
+        let mut records = [record(100, 1), record(101, 2), record(102, 3)];
+        records[1].rss_bytes = None;
+        records[1].cpu_seconds = None;
+        let by_pid = records.iter().map(|p| (p.pid, p)).collect();
+        assert_eq!(
+            host_figures(&[100, 101, 102], &by_pid, Some(1.0), &HashMap::new()),
+            (None, None, Some(3))
+        );
     }
 
     #[test]

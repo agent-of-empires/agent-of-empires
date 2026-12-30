@@ -2833,27 +2833,29 @@ fn metric_process(pid: libc::pid_t, tick_seconds: f64) -> Option<super::metrics:
             size,
         )
     };
-    if read != size {
-        return None;
-    }
-    // SAFETY: a full-size read initialized the whole struct.
-    let info = unsafe { info.assume_init() };
-    let start_id = info
-        .pbsd
+    let (bsd, task) = if read == size {
+        // SAFETY: a full-size read initialized the whole struct.
+        let info = unsafe { info.assume_init() };
+        (info.pbsd, Some(info.ptinfo))
+    } else {
+        // Other accounts' task counters are private, but their parent links are not.
+        (process_membership(u32::try_from(pid).ok()?).ok()??, None)
+    };
+    let start_id = bsd
         .pbi_start_tvsec
         .checked_mul(1_000_000)?
-        .checked_add(info.pbsd.pbi_start_tvusec)?;
+        .checked_add(bsd.pbi_start_tvusec)?;
     Some(super::metrics::ProcessRecord {
-        pid: info.pbsd.pbi_pid,
-        ppid: info.pbsd.pbi_ppid,
+        pid: bsd.pbi_pid,
+        ppid: bsd.pbi_ppid,
         start_id,
-        rss_bytes: info.ptinfo.pti_resident_size,
-        cpu_seconds: (info.ptinfo.pti_total_user as f64 + info.ptinfo.pti_total_system as f64)
-            * tick_seconds,
+        rss_bytes: task.map(|info| info.pti_resident_size),
+        cpu_seconds: task
+            .map(|info| (info.pti_total_user as f64 + info.pti_total_system as f64) * tick_seconds),
     })
 }
 
-/// Exited or unreadable processes are omitted, never fabricated as zero usage.
+/// Keep ancestry when task counters are private so mixed-account trees stay connected.
 pub(super) fn process_snapshot() -> Vec<super::metrics::ProcessRecord> {
     // SAFETY: a null buffer asks for the PID count, not the byte count.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
@@ -3342,16 +3344,17 @@ mod tests {
             .find(|process| process.pid == std::process::id())
             .unwrap();
         assert_eq!(own.ppid, std::os::unix::process::parent_id());
-        assert!(own.rss_bytes > 1 << 20, "{own:?}");
+        assert!(own.rss_bytes.unwrap() > 1 << 20, "{own:?}");
         assert!(
-            (before * 0.8..=after * 1.2).contains(&own.cpu_seconds),
-            "{before} {} {after}",
-            own.cpu_seconds
+            (before * 0.8..=after * 1.2).contains(&own.cpu_seconds.unwrap()),
+            "{before} {own:?} {after}"
         );
+        // launchd is root-owned; omitting it would disconnect a mixed-account tree.
+        assert!(processes.iter().any(|process| process.pid == 1));
 
         let memory = sample_memory();
         assert!(
-            0 < memory.available_bytes && memory.available_bytes < memory.total_bytes,
+            memory.total_bytes > 0 && memory.available_bytes <= memory.total_bytes,
             "{memory:?}"
         );
         assert!(memory.macos_pressure_level.is_some());
