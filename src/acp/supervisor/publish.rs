@@ -666,6 +666,7 @@ pub(super) fn detach_orphaned_background_agents_on<S: BroadcastSink>(
             &Event::WorkflowRunFinished {
                 run_id,
                 status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                inferred: true,
             },
         );
     }

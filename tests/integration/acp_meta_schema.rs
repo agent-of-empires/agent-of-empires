@@ -21,6 +21,12 @@ fn schema_and_runtime_agree_on_fields_by_version() {
         (3, "turn_error", json!({"kind": "other"}), false),
         (4, "turn_error", json!({"kind": "other"}), true),
         (
+            3,
+            "workflow_run",
+            json!({"id": "w", "state": "ended", "status": "failed"}),
+            false,
+        ),
+        (
             4,
             "workflow_run",
             json!({"id": "w", "state": "ended", "status": "failed"}),
@@ -30,8 +36,21 @@ fn schema_and_runtime_agree_on_fields_by_version() {
             5,
             "workflow_run",
             json!({"id": "w", "state": "ended", "status": "failed"}),
+            false,
+        ),
+        (
+            6,
+            "workflow_run",
+            json!({"id": "w", "state": "ended", "status": "failed"}),
             true,
         ),
+        (
+            5,
+            "workflow_run",
+            json!({"id": "w", "state": "ended"}),
+            true,
+        ),
+        (6, "output_redacted", json!(true), true),
         (4, "output_redacted", json!(true), false),
         (5, "output_redacted", json!(true), true),
     ] {

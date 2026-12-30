@@ -556,7 +556,7 @@ export type AcpEvent =
     }
   | { WorkflowRunStarted: { run_id: string; started_at?: string | null } }
   | { WorkflowRunProgress: { run_id: string; progress: WorkflowProgress } }
-  | { WorkflowRunFinished: { run_id: string; status?: BackgroundTaskStatus } }
+  | { WorkflowRunFinished: { run_id: string; status?: BackgroundTaskStatus; inferred?: boolean } }
   | { PromptRejected: { reason: string; text: string; attachments?: PromptAttachmentRefWire[] } }
   | { PromptHandoffFailed: FailedHandoff }
   | { AgentSwitched: { from: string; to: string; reason: string } }
@@ -683,6 +683,8 @@ export interface ReducedState {
     progress?: WorkflowProgress | null;
     finished?: boolean;
     status?: BackgroundTaskStatus;
+    /** Missing means false (authoritative producer outcome). */
+    inferred?: boolean;
   }[];
   /** The subagent roster, kept for children older than the replay tail. */
   subagents?: SubagentRecord[];
@@ -903,6 +905,8 @@ export interface LifecycleRun {
   finished: boolean;
   /** Null on a finished run whose end reported no outcome. */
   status: BackgroundTaskStatus | null;
+  /** True when the daemon inferred this terminal state before the producer confirmed it. Missing means authoritative. */
+  inferred?: boolean;
 }
 
 /** Wire mirror of the Rust `SessionNotice` (src/acp/state.rs). */
@@ -2076,16 +2080,27 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     return next;
   }
   if ("WorkflowRunFinished" in event) {
-    const { run_id: runId, status } = event.WorkflowRunFinished;
+    const { run_id: runId, status, inferred } = event.WorkflowRunFinished;
     const run = next.lifecycleRuns.find((r) => r.runId === runId && !r.finished);
-    if (!run) return next;
-    let drop = 1 - MAX_FINISHED_BACKGROUND_TASKS;
-    const runs = next.lifecycleRuns.filter((r) => {
-      if (r.finished) drop++;
-      return r !== run;
-    });
-    runs.push({ ...run, finished: true, status: status ?? null });
-    next.lifecycleRuns = drop > 0 ? runs.filter((r) => !(r.finished && drop-- > 0)) : runs;
+    if (run) {
+      let drop = 1 - MAX_FINISHED_BACKGROUND_TASKS;
+      const runs = next.lifecycleRuns.filter((r) => {
+        if (r.finished) drop++;
+        return r !== run;
+      });
+      runs.push({ ...run, finished: true, status: status ?? null, ...(inferred && { inferred: true }) });
+      next.lifecycleRuns = drop > 0 ? runs.filter((r) => !(r.finished && drop-- > 0)) : runs;
+      return next;
+    }
+    if (!inferred) {
+      const inferredRun = next.lifecycleRuns.find((r) => r.runId === runId && r.finished && r.inferred);
+      if (inferredRun) {
+        next.lifecycleRuns = next.lifecycleRuns.map((r) =>
+          r === inferredRun ? { ...r, inferred: undefined, status: status ?? null } : r,
+        );
+        return next;
+      }
+    }
     return next;
   }
   // Remaining events carry no client control state.
@@ -2266,6 +2281,7 @@ export function applyReducedState(
       progress: r.progress ?? null,
       finished: r.finished ?? false,
       status: r.status ?? null,
+      ...(r.inferred && { inferred: true }),
     })),
     subagents,
     backgroundAgents: holds("background_agents")

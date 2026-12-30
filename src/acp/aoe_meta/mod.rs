@@ -664,9 +664,9 @@ impl Envelope {
         if let Some(run) = &self.workflow_run {
             validate_run("workflow_run", &run.id, run.state, run.ttl_ms)?;
             if run.status.is_some() {
-                if self.v < 5 {
+                if self.v < 6 {
                     return Err(EnvelopeError::Malformed(
-                        "workflow_run.status needs v 5".into(),
+                        "workflow_run.status needs v 6".into(),
                     ));
                 }
                 if run.state == RunState::Started {
@@ -813,7 +813,7 @@ pub fn schema_json() -> String {
 }
 
 /// Matches `Envelope::validate`: v3 has no presentation role, presentation limits,
-/// `rate_limit` or `turn_error`. v5 adds `output_redacted` and `workflow_run.status`.
+/// `rate_limit` or `turn_error`. v5 adds `output_redacted`; v6 adds `workflow_run.status`.
 fn split_versions(schema: &mut serde_json::Value) {
     let defs = &mut schema["$defs"];
     let mut v3 = defs["ToolPresentation"].clone();
@@ -840,13 +840,20 @@ fn split_versions(schema: &mut serde_json::Value) {
         "tool_presentation": v3, "rate_limit": absent.clone(), "turn_error": absent
     }});
     envelope["else"] = serde_json::json!({"properties": {"tool_presentation": v4}});
-    envelope["allOf"] = serde_json::json!([{
-        "if": {"properties": {"v": {"maximum": 4}}},
-        "then": {"properties": {
-            "output_redacted": {"type": "null"},
-            "workflow_run": {"properties": {"status": {"type": "null"}}}
-        }}
-    }]);
+    envelope["allOf"] = serde_json::json!([
+        {
+            "if": {"properties": {"v": {"maximum": 4}}},
+            "then": {"properties": {
+                "output_redacted": {"type": "null"}
+            }}
+        },
+        {
+            "if": {"properties": {"v": {"maximum": 5}}},
+            "then": {"properties": {
+                "workflow_run": {"properties": {"status": {"type": "null"}}}
+            }}
+        }
+    ]);
 }
 
 #[cfg(test)]
@@ -866,6 +873,11 @@ mod tests {
             (
                 "valid",
                 json!({"aoe": {"proxy": {"plugin_id": "p.claude", "protocol_version": 2, "primitive_schema_version": 4, "handles": []}}}),
+                Ok(Some("p.claude")),
+            ),
+            (
+                "current schema",
+                json!({"aoe": {"proxy": {"plugin_id": "p.claude", "protocol_version": 2, "primitive_schema_version": 6, "handles": ["workflow_run"]}}}),
                 Ok(Some("p.claude")),
             ),
             (
@@ -1038,17 +1050,22 @@ mod tests {
             ),
             (
                 "run ended with an outcome",
-                json!({"v": 5, "key": "k", "workflow_run": {"id": "w", "state": "ended", "status": "failed"}}),
+                json!({"v": 6, "key": "k", "workflow_run": {"id": "w", "state": "ended", "status": "failed"}}),
                 None,
+            ),
+            (
+                "run outcome on a v5 frame",
+                json!({"v": 5, "key": "k", "workflow_run": {"id": "w", "state": "ended", "status": "failed"}}),
+                Some("needs v 6"),
             ),
             (
                 "run outcome on a v4 frame",
                 json!({"v": 4, "key": "k", "workflow_run": {"id": "w", "state": "ended", "status": "failed"}}),
-                Some("needs v 5"),
+                Some("needs v 6"),
             ),
             (
                 "run outcome on start",
-                json!({"v": 5, "key": "k", "workflow_run": {"id": "w", "state": "started", "ttl_ms": 5, "status": "failed"}}),
+                json!({"v": 6, "key": "k", "workflow_run": {"id": "w", "state": "started", "ttl_ms": 5, "status": "failed"}}),
                 Some("only allowed on ended"),
             ),
             (

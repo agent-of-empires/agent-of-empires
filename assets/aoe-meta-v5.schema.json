@@ -318,13 +318,6 @@
             "properties": {
               "output_redacted": {
                 "type": "null"
-              },
-              "workflow_run": {
-                "properties": {
-                  "status": {
-                    "type": "null"
-                  }
-                }
               }
             }
           }
@@ -537,7 +530,7 @@
       ]
     },
     "TaskOutcome": {
-      "description": "How an ended background task or workflow run finished.",
+      "description": "How an ended background task finished.",
       "type": "string",
       "enum": [
         "completed",
@@ -570,17 +563,6 @@
           "anyOf": [
             {
               "$ref": "#/$defs/RunProgress"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "status": {
-          "description": "How the run finished, on `ended` only.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TaskOutcome"
             },
             {
               "type": "null"

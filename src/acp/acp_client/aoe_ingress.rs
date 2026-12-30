@@ -380,6 +380,7 @@ fn finish_events(open: Vec<(LeaseNamespace, String)>) -> Vec<Event> {
             LeaseNamespace::WorkflowRun => Some(Event::WorkflowRunFinished {
                 run_id: id,
                 status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                inferred: true,
             }),
             LeaseNamespace::Explicit => None,
         })
@@ -472,6 +473,52 @@ mod tests {
         assert!(i.leases.working(3800), "a repeated started renews");
         ids(i.ingest(frame("d", task("k4", "ended", None)), true, 0, 3000));
         assert!(!i.leases.working(3001), "ended releases at once");
+    }
+
+    #[test]
+    fn an_expired_workflow_does_not_wait_for_a_follow_up() {
+        let i = ingress(true);
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        let mut seq = 0;
+        let mut record = |events: Vec<Event>| {
+            for event in events {
+                seq += 1;
+                store.record("s", seq, &event).unwrap();
+            }
+        };
+        let admitted = |raw| {
+            let Ingested::Deliver(frames) = i.ingest(frame("a", raw), true, 0, 0) else {
+                panic!("expected delivery");
+            };
+            frames
+                .iter()
+                .filter_map(|f| f.lifecycle.as_ref())
+                .flat_map(super::super::update_events::lifecycle_events)
+                .collect()
+        };
+        record(admitted(
+            json!({"v":6,"key":"start","workflow_run":{"id":"w","state":"started","ttl_ms":1000}}),
+        ));
+        record(vec![Event::Stopped {
+            reason: "end_turn".into(),
+            initiator: None,
+        }]);
+        assert_eq!(store.holds_live_work("s"), Some(true));
+        record(i.lapsed_events(1000));
+        assert_eq!(store.holds_live_work("s"), Some(false));
+        record(admitted(
+            json!({"v":6,"key":"end","workflow_run":{"id":"w","state":"ended","status":"failed"}}),
+        ));
+        assert_eq!(
+            store.holds_live_work("s"),
+            Some(true),
+            "the producer may still reply"
+        );
+        record(vec![Event::Stopped {
+            reason: "end_turn".into(),
+            initiator: None,
+        }]);
+        assert_eq!(store.holds_live_work("s"), Some(false));
     }
 
     #[test]
@@ -656,7 +703,11 @@ mod tests {
             .iter()
             .map(|e| match e {
                 Event::BackgroundTaskFinished { task_id, .. } => format!("task:{task_id}"),
-                Event::WorkflowRunFinished { run_id, .. } => format!("run:{run_id}"),
+                Event::WorkflowRunFinished {
+                    run_id,
+                    inferred: true,
+                    ..
+                } => format!("run:{run_id}"),
                 _ => panic!("unexpected event"),
             })
             .collect();

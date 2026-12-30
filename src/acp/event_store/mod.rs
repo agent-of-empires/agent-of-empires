@@ -1593,6 +1593,7 @@ mod tests {
             "WorkflowRunFinished" => Event::WorkflowRunFinished {
                 run_id: "w-1".into(),
                 status: None,
+                inferred: false,
             },
             "WorkflowRunProgress" => Event::WorkflowRunProgress {
                 run_id: "w-1".into(),

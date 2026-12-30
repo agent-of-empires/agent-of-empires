@@ -282,6 +282,7 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
                 &Event::WorkflowRunFinished {
                     run_id,
                     status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                    inferred: true,
                 },
             )
             .1
@@ -518,6 +519,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 &Event::WorkflowRunFinished {
                     run_id,
                     status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                    inferred: true,
                 },
             )
             .1

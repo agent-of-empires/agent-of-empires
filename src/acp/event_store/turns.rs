@@ -946,9 +946,8 @@ impl EventStore {
         self.has_unhandled_finish(session_id)
     }
 
-    /// A background task, workflow run or agent finished after the latest `Stopped`, so the
-    /// agent's follow-up turn is still pending. Old finishes expire so a turn
-    /// that never came cannot hold the runner forever.
+    /// A background task, reported workflow run or agent finished after the latest
+    /// `Stopped`, so a follow-up turn may be pending. Old finishes expire.
     fn has_unhandled_finish(&self, session_id: &str) -> Option<bool> {
         let stale_cutoff =
             crate::time::Timestamp::now().as_millis() - BACKGROUND_AGENT_STALE_AFTER_MS;
@@ -957,8 +956,9 @@ impl EventStore {
                 "SELECT EXISTS (
                      SELECT 1 FROM acp_events
                      WHERE session_id = ?1
-                       AND discriminant IN ('BackgroundTaskFinished', 'WorkflowRunFinished',
-                                            'BackgroundAgentCompleted')
+                       AND (discriminant IN ('BackgroundTaskFinished', 'BackgroundAgentCompleted')
+                            OR (discriminant = 'WorkflowRunFinished'
+                                AND COALESCE(json_extract(event_json, '$.WorkflowRunFinished.inferred'), 0) = 0))
                        AND created_at >= ?2
                        AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
                                            WHERE session_id = ?1
@@ -1359,9 +1359,10 @@ mod tests {
             run_id: "w".into(),
             started_at: None,
         };
-        let run_finished = Event::WorkflowRunFinished {
+        let run_finished = |inferred| Event::WorkflowRunFinished {
             run_id: "w".into(),
-            status: None,
+            status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+            inferred,
         };
         // (events, holds live work)
         let cases = [
@@ -1378,11 +1379,42 @@ mod tests {
             (
                 vec![
                     user_prompt("go"),
-                    run_started,
+                    run_started.clone(),
                     stopped("prompt_complete"),
-                    run_finished,
+                    run_finished(true),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    user_prompt("go"),
+                    run_started.clone(),
+                    stopped("prompt_complete"),
+                    run_finished(false),
                 ],
                 true,
+            ),
+            (
+                vec![
+                    user_prompt("go"),
+                    run_started.clone(),
+                    stopped("prompt_complete"),
+                    run_finished(true),
+                    run_finished(false),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    user_prompt("go"),
+                    run_started,
+                    stopped("prompt_complete"),
+                    run_finished(true),
+                    run_finished(false),
+                    agent_chunk("done"),
+                    stopped("prompt_complete"),
+                ],
+                false,
             ),
             (
                 vec![

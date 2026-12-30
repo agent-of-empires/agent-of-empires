@@ -450,6 +450,50 @@ describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
       s = fold(s, finished("unknown"), { WorkflowRunFinished: { run_id: "b2", status: "completed" } });
       expect(s.lifecycleRuns).toEqual(before);
     });
+
+    it.each(["failed", "completed", "stopped", "killed", undefined] as const)(
+      "keeps first producer outcome %s after inference, including after a snapshot",
+      (status) => {
+        const end = (inferred: boolean, outcome: BackgroundTaskStatus | undefined): AcpEvent => ({
+          WorkflowRunFinished: { run_id: "a", inferred, status: outcome },
+        });
+        for (const inferred of [true, false]) {
+          const prefix = fold(emptyAcpState(), started("a"), started("b"), end(inferred, "stopped"), started("c"));
+          const snapshot: ReducedState = {
+            ...reduced(false),
+            lifecycle_runs: [
+              { run_id: "b" },
+              { run_id: "a", finished: true, status: "stopped", ...(inferred && { inferred: true }) },
+              { run_id: "c" },
+            ],
+          };
+          const full = fold(prefix, end(false, status));
+          const cold = fold(applyReducedState(emptyAcpState(), snapshot), end(false, status));
+          expect(cold.lifecycleRuns).toEqual(full.lifecycleRuns);
+          expect(ids(full)).toEqual(["b", "a", "c"]);
+          expect(full.lifecycleRuns[1]).toMatchObject({
+            finished: true,
+            status: inferred ? (status ?? null) : "stopped",
+          });
+          expect(full.lifecycleRuns[1]?.inferred).toBeFalsy();
+          expect(fold(full, end(false, "failed"), end(true, "stopped")).lifecycleRuns).toEqual(full.lifecycleRuns);
+        }
+      },
+    );
+
+    it("caps inferred finishes and preserves open runs when A finishes last", () => {
+      const end = (run_id: string): AcpEvent => ({
+        WorkflowRunFinished: { run_id, status: "stopped", inferred: true },
+      });
+      let s = fold(emptyAcpState(), started("a"), started("open-first"));
+      for (let i = 1; i <= MAX_FINISHED_BACKGROUND_TASKS; i++) s = fold(s, started(`b${i}`), end(`b${i}`));
+      s = fold(s, started("open-second"), end("a"));
+      expect(s.lifecycleRuns).toHaveLength(MAX_FINISHED_BACKGROUND_TASKS + 2);
+      expect(openIds(s)).toEqual(["open-first", "open-second"]);
+      expect(ids(s)).not.toContain("b1");
+      expect(s.lifecycleRuns.at(-1)).toMatchObject({ runId: "a", inferred: true });
+      expect(fold(s, finished("a")).lifecycleRuns.at(-1)).toMatchObject({ runId: "a", status: "failed" });
+    });
   });
 
   it("N prompts steered into one turn are all closed by its single Stopped", () => {

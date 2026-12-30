@@ -2249,7 +2249,10 @@ fn acp_body(acp: &str) -> String {
 
 #[test]
 fn acp_declaration_is_gated_and_round_trips() {
-    let body = acp_body(ACP);
+    let body = acp_body(&ACP.replace(
+        "primitive_schema_version = 3",
+        "primitive_schema_version = 6",
+    ));
     let parsed = parse(37, &body);
     let acp = parsed.agent_integrations[0].acp.as_ref().unwrap();
     assert_eq!(acp.id, "example");
@@ -2287,7 +2290,7 @@ fn acp_declaration_rejects_bad_fields() {
         ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
         ("protocol_version = 2", "protocol_version = 3", "protocol_version"),
         ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
-        ("primitive_schema_version = 3", "primitive_schema_version = 6", "primitive_schema_version"),
+        ("primitive_schema_version = 3", "primitive_schema_version = 7", "primitive_schema_version"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
         ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),
