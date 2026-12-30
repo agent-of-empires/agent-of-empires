@@ -292,7 +292,8 @@ mod tests {
         window_style(session)
     }
 
-    /// The program asks as its first act, while a hook of the user holds the creating queue.
+    /// The program asks as its first act, and only its answer lets the user's hook, and with it
+    /// the creating queue, go on.
     #[test]
     #[serial_test::serial]
     fn an_agent_finds_the_theme_of_its_client_at_its_first_question() {
@@ -300,12 +301,18 @@ mod tests {
         let (home, _app_dir) = zinc_home();
         set_themes("zinc", "light");
         let _keep = start_named("theme_hooks".to_owned(), SessionKind::Agent);
-        tmux(&["set-hook", "-g", "after-new-session", "run-shell 'sleep 1'"]);
-        let answer = home.path().join("answer");
+        let [answer, gate] = ["answer", "gate"].map(|name| home.path().join(name));
+        let hold = format!(
+            "run-shell 'for i in $(seq 500); do [ -e {} ] && break; sleep .02; done'",
+            gate.display()
+        );
+        tmux(&["set-hook", "-g", "after-new-session", &hold]);
         let ask = format!(
             "stty raw -echo min 0 time 50; printf '\\033]11;?\\033\\\\'; \
-             {{ dd bs=1 count=23 2>/dev/null; printf ' %s' \"$COLORFGBG\"; }} > {}; sleep 60",
-            answer.display()
+             {{ dd bs=1 count=23 2>/dev/null; printf ' %s' \"$COLORFGBG\"; }} > {}; \
+             : > {}; sleep 60",
+            answer.display(),
+            gate.display()
         );
         let session = TmuxTestSession::from_name(format!("{SESSION_PREFIX}theme_{ID}"));
         let created = Session::from_name(session.name()).create_with_pane_spawn(
@@ -319,15 +326,11 @@ mod tests {
             PromptOrigin::Dashboard,
             std::process::Command::spawn,
         );
+        std::fs::write(&gate, "").unwrap();
         tmux(&["set-hook", "-gu", "after-new-session"]);
         created.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let read = || std::fs::read_to_string(&answer).unwrap_or_default();
-        while !read().contains(';') || !read().ends_with("15") {
-            assert!(Instant::now() < deadline, "{:?}", read());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(read(), "\u{1b}]11;rgb:fafa/f9f9/f5f5 0;15");
+        let answer = std::fs::read_to_string(&answer).unwrap();
+        assert_eq!(answer, "\u{1b}]11;rgb:fafa/f9f9/f5f5 0;15");
         assert_eq!(synced(&session), style_of("light"), "no view held it yet");
     }
 
@@ -447,6 +450,7 @@ mod tests {
         tmux(&["new-window", "-d", "-t", &behind, "sleep 60"]);
         assert!(Session::from_name(window.name()).steal_size_owner("live-1"));
         assert_eq!(synced(&window), style_of("zinc"));
+        assert_eq!(pane_field(&behind, "#{window-style}"), style_of("zinc"));
         let wait_attached = |want| {
             let deadline = Instant::now() + Duration::from_secs(5);
             while Session::from_name(window.name()).is_attached() != Some(want) {
