@@ -46,6 +46,18 @@ export function movedSelection<T extends Selection>(
   return { ...file, path: next, repoName: undefined, external: true, kept: true };
 }
 
+/** The tree path a file viewer resolved the open file to, once it loaded it. */
+export interface ResolvedTreePath {
+  sessionId: string;
+  path: string;
+  tree: string | null;
+}
+
+/** `seen`'s tree path when it is about `file` in `sessionId`: only the file viewer, for external files, reports one. */
+export function resolvedTreePath(file: Selection, seen: ResolvedTreePath | null, sessionId: string | null) {
+  return file.external && seen?.sessionId === sessionId && seen.path === file.path ? seen.tree : null;
+}
+
 /** Whether deleting tree entry `entry` removes the selection: its own path, or the tree path it resolved to. */
 export function deletedBy(
   file: Selection,

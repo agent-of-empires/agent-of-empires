@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { deletedBy, movedSelection, reopenedSelection, repoFolder, treePathOf } from "./treeSelection";
+import {
+  deletedBy,
+  movedSelection,
+  reopenedSelection,
+  repoFolder,
+  resolvedTreePath,
+  treePathOf,
+} from "./treeSelection";
 
 const session = {
   project_path: "/ws/",
@@ -55,5 +62,13 @@ describe("tree selection", () => {
     ["another folder", "lib", false],
   ])("closes a file opened through a link when %s is deleted, and only then", (_, entry, closed) => {
     expect(deletedBy({ path: "link/a.rs", external: true }, entry, folderOf, "src/a.rs")).toBe(closed);
+  });
+
+  it("uses a viewer's resolved tree path only for that same file of that Session", () => {
+    const seen = { sessionId: "s1", path: "link.txt", tree: "real.txt" };
+    expect(resolvedTreePath({ path: "link.txt", external: true }, seen, "s1")).toBe("real.txt");
+    // A Diff pick of the same name, or the same name in another Session, is another file.
+    expect(resolvedTreePath({ path: "link.txt" }, seen, "s1")).toBeNull();
+    expect(resolvedTreePath({ path: "link.txt", external: true }, seen, "s2")).toBeNull();
   });
 });

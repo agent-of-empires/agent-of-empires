@@ -364,7 +364,15 @@ import { hasStartedBefore } from "./components/acp/startupWait";
 import { DiffPane } from "./components/DiffPane";
 import { FilesPane, type FileTreeProps } from "./components/FilesPane";
 import { isWithin } from "./lib/treePath";
-import { deletedBy, movedSelection, reopenedSelection, repoFolder, treePathOf } from "./components/files/treeSelection";
+import {
+  deletedBy,
+  movedSelection,
+  reopenedSelection,
+  repoFolder,
+  resolvedTreePath,
+  treePathOf,
+  type ResolvedTreePath,
+} from "./components/files/treeSelection";
 import { FileContentViewer } from "./components/diff/FileContentViewer";
 import { MainViewTabs } from "./components/MainViewTabs";
 import { OPEN_HEADER_MENU_EVENT, type OverflowItem } from "./components/OverflowMenu";
@@ -2403,23 +2411,24 @@ function AppContent({
   );
 
   // The tree path the open file's viewer resolved it to: a path through a symlink lands elsewhere in the tree.
-  const openTreePath = useRef<{ path: string; tree: string | null } | null>(null);
+  const openTreePath = useRef<ResolvedTreePath | null>(null);
   const handleFileTreePath = useCallback(
     (tree: string | null) => {
-      if (selectedFilePath) openTreePath.current = { path: selectedFilePath, tree };
+      if (selectedFilePath && activeSessionId)
+        openTreePath.current = { sessionId: activeSessionId, path: selectedFilePath, tree };
     },
-    [selectedFilePath],
+    [selectedFilePath, activeSessionId],
   );
 
   const handleTreeEntryDeleted = useCallback(
     (path: string) => {
       if (treeSessionActive())
         setSelectedFile((file) => {
-          const resolved = file && openTreePath.current?.path === file.path ? openTreePath.current.tree : null;
+          const resolved = file && resolvedTreePath(file, openTreePath.current, activeSessionIdRef.current);
           return file && deletedBy(file, path, treeFolderOf, resolved) ? null : file;
         });
     },
-    [treeSessionActive, treeFolderOf],
+    [treeSessionActive, treeFolderOf, activeSessionIdRef],
   );
 
   const filesReadOnly = caps.readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at;
