@@ -564,15 +564,23 @@ test("in an older dashboard an answer that is no list means unreachable, unless 
   }
 });
 
-test("the dashboard's own switcher opens the app's list, every time it is tapped", () => {
+test("the dashboard's own switcher and Settings open the app's, every time they are tapped", () => {
   const { sent, first, renamed, app, context } = page(async () => new Response());
   assert.deepEqual(first, [{ kind: "connecting" }, { kind: "look", look: LIGHT }]);
   app.hasSwitcher();
   app.openServers();
   app.openServers();
+  app.hasSettings();
+  app.openSettings();
   assert.deepEqual(
     sent.map((text) => readMessage(text, "k")),
-    [{ kind: "switcher" }, { kind: "open-servers" }, { kind: "open-servers" }],
+    [
+      { kind: "switcher" },
+      { kind: "open-servers" },
+      { kind: "open-servers" },
+      { kind: "settings" },
+      { kind: "open-settings" },
+    ],
   );
   const name = '"; alert(1); "';
   vm.runInContext(renameScript(name), context);
@@ -675,6 +683,7 @@ test("a page made anew, for a scanned code, starts without Back, also when it do
 test("a page that goes on after Back says again what it is", async () => {
   const { sent, app, heard, read } = page(async () => Response.json({ sessions: [{ status: "Waiting" }] }));
   app.hasSwitcher();
+  app.hasSettings();
   app.pageIs("connected");
   await read("/api/sessions");
   sent.length = 0;
@@ -683,7 +692,7 @@ test("a page that goes on after Back says again what it is", async () => {
   heard.pageshow!({ persisted: true });
   assert.deepEqual(
     sent.map((text) => readMessage(text, "k")),
-    [{ kind: "connecting" }, { kind: "switcher" }, { kind: "sessions", waiting: 1 }],
+    [{ kind: "connecting" }, { kind: "switcher" }, { kind: "settings" }, { kind: "sessions", waiting: 1 }],
   );
 });
 

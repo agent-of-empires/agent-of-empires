@@ -77,6 +77,8 @@ export function bridgeScript(key: string, serverName: string, theme: PageTheme |
     serverName: ${JSON.stringify(serverName)},
     openServers: function () { post({ kind: "open-servers" }); },
     hasSwitcher: function () { switcher = true; post({ kind: "switcher" }); },
+    openSettings: function () { post({ kind: "open-settings" }); },
+    hasSettings: function () { settings = true; post({ kind: "settings" }); },
     pageIs: pageIs,
     setCount: function (badge, badgeAt) { post({ kind: "count", badge: badge, badgeAt: badgeAt }); }
   };
@@ -99,12 +101,14 @@ export function bridgeScript(key: string, serverName: string, theme: PageTheme |
   // A page that loads again is neither signed in nor signed out, and has no switcher, until it says so.
   post({ kind: "connecting" });
   var switcher = false;
+  var settings = false;
   var other = false;
   // Back from another document the page can go on where it was, without running this again.
   window.addEventListener("pageshow", function (event) {
     if (!event.persisted) return;
     post({ kind: "connecting" });
     if (switcher) post({ kind: "switcher" });
+    if (settings) post({ kind: "settings" });
     if (other) post({ kind: "other" });
     if (last) post(JSON.parse(last));
   });
@@ -463,6 +467,9 @@ export type BridgeMessage =
   | { kind: "size"; by: SizeStep }
   /** The page has its own button for the list of servers. */
   | { kind: "switcher" }
+  | { kind: "open-settings" }
+  /** The page's Settings lead to the app's. */
+  | { kind: "settings" }
   /** The page is no dashboard. */
   | { kind: "other" }
   | { kind: "look"; look: Look }
@@ -495,6 +502,8 @@ export function readMessage(data: string, key: string): BridgeMessage | null {
     case "unreachable":
     case "open-servers":
     case "switcher":
+    case "open-settings":
+    case "settings":
     case "other":
       return { kind: message.kind };
     case "went":

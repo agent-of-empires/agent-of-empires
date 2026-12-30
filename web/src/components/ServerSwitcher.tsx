@@ -11,7 +11,7 @@ import { useContextMenu } from "./useContextMenu";
 
 const TITLE = "Switch server";
 
-function Initial({ name, className }: { name: string; className: string }) {
+export function Initial({ name, className }: { name: string; className: string }) {
   return (
     <span
       aria-hidden
@@ -58,6 +58,7 @@ export function ServerSwitcher(props: Props) {
 function AppSwitcher({ name }: { name: string }) {
   useEffect(() => {
     phoneApp()?.hasSwitcher();
+    phoneApp()?.hasSettings?.();
   }, []);
   return (
     <div className={SLOT}>

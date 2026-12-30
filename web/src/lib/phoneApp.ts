@@ -24,6 +24,10 @@ interface PhoneApp {
   openServers: () => void;
   /** Until a page says that it has a button for the list, the app shows one above it. */
   hasSwitcher: () => void;
+  /** Missing in older apps, whose settings open only from their list. */
+  openSettings?: () => void;
+  /** Until a page says that its Settings lead to the app's, the app keeps a row for them in its list. */
+  hasSettings?: () => void;
   /** Missing in the first apps, which guess it from this page's requests. */
   pageIs?: (state: PageState) => void;
   /** Only where a page gets no microphone from its web view, as on a Mac. Rejects with a sentence for the user. */
