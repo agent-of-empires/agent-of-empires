@@ -110,7 +110,7 @@ export function usePluginUpdates(
   const manualChecks = useRef(0);
   // Moved on by a new installation and by a lost or changed Daemon: older answers no longer apply.
   const subject = useRef(0);
-  const [daemonChanges, setDaemonChanges] = useState(0);
+  const [rereads, setRereads] = useState(0);
   const installedKey = installedKeyOf(plugins);
   useLayoutEffect(() => {
     subject.current += 1;
@@ -125,7 +125,7 @@ export function usePluginUpdates(
     });
     const offChanged = onDaemonChanged(() => {
       forget();
-      setDaemonChanges((n) => n + 1);
+      setRereads((n) => n + 1);
     });
     return () => {
       offDown();
@@ -148,7 +148,7 @@ export function usePluginUpdates(
     };
     // `installedKey` is what `plugins` changes that matters here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [installedKey, daemonChanges]);
+  }, [installedKey, rereads]);
 
   const clearBadge = (id: string) =>
     setLastCheck((last) => {
@@ -165,24 +165,25 @@ export function usePluginUpdates(
     setError(null);
     try {
       const res = await fetchPluginUpdates();
-      if (asked !== subject.current) return;
-      if (res.kind === "ok") {
-        // Another tab's later check may already be in the shared cache.
-        const shared = res.saved ? await fetchCachedPluginUpdates() : null;
-        if (asked !== subject.current) return;
-        const byId = new Map(shared?.updates.map((u) => [u.id, u]));
-        // A failed attempt keeps the shared badge and still says it failed.
-        const merged = res.updates.map((u) => {
-          const known = byId.get(u.id);
-          return known && u.error ? { ...known, error: u.error } : (known ?? u);
-        });
-        manualChecks.current += 1;
-        setLastCheck({ at: Date.now(), updates: checkedAgainst(merged, plugins) });
-        announceChange();
-      } else {
-        // The last check that worked still stands.
-        setError(res.message);
+      // The last check that worked still stands.
+      if (res.kind !== "ok") return setError(res.message);
+      // Another tab's later check may already be in the shared cache.
+      const shared = res.saved && asked === subject.current ? await fetchCachedPluginUpdates() : null;
+      if (asked !== subject.current) {
+        // Too late to show as it is: read what the Daemon holds now.
+        setRereads((n) => n + 1);
+        if (!res.saved) setError("Plugins or the Daemon changed during the check. Check again.");
+        return;
       }
+      const byId = new Map(shared?.updates.map((u) => [u.id, u]));
+      // A failed attempt keeps the shared badge and still says it failed.
+      const merged = res.updates.map((u) => {
+        const known = byId.get(u.id);
+        return known && u.error ? { ...known, error: u.error } : (known ?? u);
+      });
+      manualChecks.current += 1;
+      setLastCheck({ at: Date.now(), updates: checkedAgainst(merged, plugins) });
+      announceChange();
     } finally {
       setChecking(false);
     }

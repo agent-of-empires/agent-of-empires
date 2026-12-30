@@ -1017,7 +1017,6 @@ impl PluginManagerDialog {
             return;
         }
         self.initial_update_cache = InitialUpdateCache::Done;
-        self.updates.clear();
         self.info = None;
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
@@ -1309,13 +1308,27 @@ impl PluginManagerDialog {
                     true
                 }
                 Ok(Ok(statuses)) => {
-                    let outdated = statuses.iter().filter(|s| s.needs_update).count();
-                    let errors = statuses.iter().filter(|s| s.error.is_some()).count();
                     // outdated() skips builtins, so an empty result means no
                     // external plugins; "all up to date" would read as if the
                     // builtin rows had been checked.
                     let empty = statuses.is_empty();
-                    self.updates = statuses.into_iter().map(|s| (s.id.clone(), s)).collect();
+                    // A failed attempt keeps what is known and still counts as an error.
+                    self.updates = statuses
+                        .into_iter()
+                        .map(|mut s| {
+                            if s.error.is_some() {
+                                if let Some(known) = self.updates.remove(&s.id) {
+                                    s = UpdateStatus {
+                                        error: s.error,
+                                        ..known
+                                    };
+                                }
+                            }
+                            (s.id.clone(), s)
+                        })
+                        .collect();
+                    let outdated = self.updates.values().filter(|s| s.needs_update).count();
+                    let errors = self.updates.values().filter(|s| s.error.is_some()).count();
                     self.info = Some(if empty {
                         "No external plugins installed.".to_string()
                     } else {
@@ -2638,21 +2651,46 @@ mod cached_updates_tests {
         );
     }
 
+    fn known_update() -> UpdateStatus {
+        UpdateStatus {
+            id: "acme.demo".into(),
+            source: "gh:acme/demo".into(),
+            current: "1.0.0".into(),
+            available: Some("1.1.0".into()),
+            needs_update: true,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_check_keeps_the_known_badge() {
+        let _home = isolate_app_dir();
+        let mut dialog = PluginManagerDialog::new();
+        dialog.updates.insert("acme.demo".into(), known_update());
+        let (tx, rx) = oneshot::channel();
+        dialog.pending = Some(Pending::Updates(rx));
+        let failed = UpdateStatus {
+            available: None,
+            needs_update: false,
+            error: Some("offline".into()),
+            ..known_update()
+        };
+        assert!(tx.send(Ok(vec![failed])).is_ok());
+
+        dialog.tick();
+
+        assert!(dialog.updates["acme.demo"].needs_update);
+        assert_eq!(
+            dialog.info.as_deref(),
+            Some("1 update(s) available, 1 check error(s).")
+        );
+    }
+
     #[test]
     fn a_lost_daemon_takes_the_badges_and_the_running_check_with_it() {
         let _home = isolate_app_dir();
         let mut dialog = PluginManagerDialog::new();
-        dialog.updates.insert(
-            "acme.demo".into(),
-            UpdateStatus {
-                id: "acme.demo".into(),
-                source: "gh:acme/demo".into(),
-                current: "1.0.0".into(),
-                available: Some("1.1.0".into()),
-                needs_update: true,
-                error: None,
-            },
-        );
+        dialog.updates.insert("acme.demo".into(), known_update());
         let (late, rx) = oneshot::channel();
         dialog.pending = Some(Pending::Updates(rx));
 

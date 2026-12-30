@@ -504,9 +504,13 @@ describe("updates", () => {
     await act(async () => {
       setServerDown(false);
       noteDaemonChanged();
-      manual.resolve({ kind: "ok", saved: false, updates: [update] });
     });
     await waitFor(() => expect(result.current.updates[EXAMPLE.id]?.available).toBe("3"));
+
+    // The late answer is not shown, but what the check saved is read.
+    api.fetchCachedPluginUpdates.mockResolvedValue({ ...cached, updates: [{ ...update, available: "4" }] });
+    await act(async () => manual.resolve({ kind: "ok", saved: true, updates: [update] }));
+    await waitFor(() => expect(result.current.updates[EXAMPLE.id]?.available).toBe("4"));
   });
 
   it("a failed check keeps the shared badge and says it failed", async () => {
