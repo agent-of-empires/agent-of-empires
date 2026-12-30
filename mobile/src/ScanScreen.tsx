@@ -130,7 +130,8 @@ function MacScanner({ onCode }: { onCode: (data: string) => void }) {
                 style={styles.entry}
                 onPress={() => {
                   setPicked(id);
-                  setFailed(false);
+                  // The same one again does not start again.
+                  if (id !== shown) setFailed(false);
                   setOpen(false);
                 }}
               >

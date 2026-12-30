@@ -90,10 +90,14 @@ private final class CameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDe
   @MainActor var onCode: (String) -> Void = { _ in }
   @MainActor var onFailed: (Error?) -> Void = { _ in }
 
+  /// The newest `show`. An older one fails for a camera that is no longer shown.
+  @MainActor private var asked = 0
   private let frames = AVCaptureVideoDataOutput()
   private let queue = DispatchQueue(label: "aoe.mac-camera", qos: .userInitiated)
   /// Only on `queue`.
   private var nextRead = Date.distantPast
+  /// Only on `queue`: the `show` that came last there.
+  private var running = 0
 
   override init() {
     super.init()
@@ -103,16 +107,23 @@ private final class CameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDe
       self, selector: #selector(broke), name: AVCaptureSession.runtimeErrorNotification, object: session)
   }
 
-  func show(_ device: AVCaptureDevice?) {
+  @MainActor func show(_ device: AVCaptureDevice?) {
+    asked += 1
+    let mine = asked
     queue.async { [self] in
+      running = mine
       do {
         try use(device)
         device == nil ? session.stopRunning() : session.startRunning()
         DispatchQueue.main.async { self.onStarted() }
       } catch {
-        DispatchQueue.main.async { self.onFailed(error) }
+        fail(mine, error)
       }
     }
+  }
+
+  private func fail(_ which: Int, _ error: Error?) {
+    DispatchQueue.main.async { if which == self.asked { self.onFailed(error) } }
   }
 
   private func use(_ device: AVCaptureDevice?) throws {
@@ -128,7 +139,8 @@ private final class CameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDe
 
   @objc private func broke(_ note: Notification) {
     let error = note.userInfo?[AVCaptureSessionErrorKey] as? Error
-    DispatchQueue.main.async { self.onFailed(error) }
+    // Once another camera runs, the error was the one's before it.
+    queue.async { [self] in if !session.isRunning { fail(running, error) } }
   }
 
   func captureOutput(_: AVCaptureOutput, didOutput frame: CMSampleBuffer, from _: AVCaptureConnection) {

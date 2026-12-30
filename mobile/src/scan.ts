@@ -1,4 +1,4 @@
-import { parseServer, withScheme, type Server } from "./servers.ts";
+import { parseServer, readAddress, withScheme, type Server } from "./servers.ts";
 
 export type Scanned =
   | {
@@ -18,15 +18,12 @@ const NOT_OURS = "This is not a sign-in code from aoe.";
 /** Reads a QR code or a pasted link. Only the links aoe makes pass, `/login#code=…` and `/?token=…`, as another page
  *  could ask for the passphrase in a server's name. */
 export function readScan(text: string, servers: readonly Server[]): Scanned {
-  let url: URL;
-  try {
-    url = new URL(text.trim());
-  } catch {
-    return { ok: false, error: NOT_OURS };
-  }
+  const read = readAddress(text);
+  if (!read.ok) return { ok: false, error: NOT_OURS };
+  const { url } = read;
   const oneTime = url.pathname === "/login" && !url.search && /^#code=[a-z]{4}-?[a-z]{4}$/i.test(url.hash);
   const token = url.pathname === "/" && !url.hash && /^\?token=[\w-]+$/.test(url.search);
-  if (!(oneTime || token) || url.username || url.password) return { ok: false, error: NOT_OURS };
+  if (!(oneTime || token)) return { ok: false, error: NOT_OURS };
   if (url.protocol !== "https:" && url.hostname !== "localhost") {
     return {
       ok: false,
@@ -44,9 +41,11 @@ export function readTyped(address: string, code: string, servers: readonly Serve
   const letters = code.replace(/\s/g, "");
   if (!letters) return /[#?&](code|token)=/.test(address) ? readScan(withScheme(address), servers) : null;
   if (!/^[a-z]{4}-?[a-z]{4}$/i.test(letters)) return { ok: false, error: "A code has 8 letters, such as BCDF-GHJK." };
-  try {
-    return readScan(`${new URL(withScheme(address)).origin}/login#code=${letters}`, servers);
-  } catch {
-    return { ok: false, error: "That is not a web address." };
-  }
+  const read = readAddress(address);
+  if (!read.ok) return read;
+  // The code goes there without another question, so nothing in the address may name a second one.
+  const { origin, href } = read.url;
+  if (![`${origin}/`, `${origin}/login`].includes(href))
+    return { ok: false, error: `With a code, enter only the server's address: ${origin}` };
+  return readScan(`${origin}/login#code=${letters}`, servers);
 }

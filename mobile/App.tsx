@@ -24,7 +24,7 @@ import { askToLoad, Failed, ServerPage, type ServerPageHandle } from "./src/Serv
 import { AddServer, Initial, ServerSheet, type Panel } from "./src/ServerSheet";
 import { Sized, SizeProvider } from "./src/Sized";
 import { ListScreen } from "./src/ListScreen";
-import { listLink, readList, type SentList } from "./src/listLink.ts";
+import { hearLinks, listLink, readList, type SentList } from "./src/listLink.ts";
 import { keyboardState, type KeyboardState } from "./src/keyboard.ts";
 import { clearServer, coverPages, forgetMicrophone, onMac, setWindowTitle } from "./src/mac.ts";
 import { lookAt } from "./src/lookAt.ts";
@@ -386,14 +386,7 @@ function Home() {
 
   // A list that was sent to this device opens the app by its link.
   const [sentLink, setSentLink] = useState<string | null>(null);
-  useEffect(() => {
-    void Linking.getInitialURL().then(
-      (url) => setSentLink(url ?? null),
-      () => {},
-    );
-    const heard = Linking.addEventListener("url", ({ url }) => setSentLink(url));
-    return () => heard.remove();
-  }, []);
+  useEffect(() => hearLinks(Linking, setSentLink), []);
   useEffect(() => {
     if (!sentLink || !servers) return;
     setSentLink(null);
@@ -588,7 +581,12 @@ function Home() {
         {adding && (
           <View style={[StyleSheet.absoluteFill, styles.cover]}>
             {adding.by === "list" ? (
-              <ListScreen key={listLink(adding.list.add)} list={adding.list} onAdd={addList} onDone={listDone} />
+              <ListScreen
+                key={adding.list.add.map((s) => s.origin).join()}
+                list={adding.list}
+                onAdd={addList}
+                onDone={listDone}
+              />
             ) : (
               <ScanScreen
                 pasted={adding.by === "link" ? adding.found : null}
@@ -618,11 +616,13 @@ function Home() {
           void push?.phone.rename(origin, name).catch(() => {});
         }}
         onRemove={remove}
-        onSend={() =>
-          void Share.share({ url: listLink(servers) }).catch(() =>
+        onSend={() => {
+          const sent = listLink(servers);
+          if (!sent.ok) return Alert.alert("Not sent", sent.error);
+          void Share.share({ url: sent.link }).catch(() =>
             Alert.alert("Not sent", "The list could not be shared. Your servers are unchanged."),
-          )
-        }
+          );
+        }}
         sharing={sharing}
         onSharing={saveSharing}
         onLookAtSpeech={lookAtSpeech}

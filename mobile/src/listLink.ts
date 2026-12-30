@@ -1,6 +1,7 @@
 import { isOrigin, parseServer, type Server } from "./servers.ts";
 
 const START = "aoe://servers#";
+const MOST = 100;
 
 export type SentList =
   | {
@@ -13,12 +14,38 @@ export type SentList =
   | { ok: false; error: string };
 
 /** The list for another device of the same person: names and addresses, and nothing that signs in. */
-export const listLink = (servers: readonly Server[]): string =>
-  START +
-  encodeURIComponent(
-    // An address of this device itself means another one there.
-    JSON.stringify(servers.filter((s) => s.origin.startsWith("https://")).map((s) => [s.origin, s.name])),
+export function listLink(servers: readonly Server[]): { ok: true; link: string } | { ok: false; error: string } {
+  // An address of this device itself means another one there.
+  const sent = servers.filter((s) => s.origin.startsWith("https://")).map((s) => [s.origin, s.name]);
+  if (sent.length === 0) return { ok: false, error: "Only servers with an https address can be sent." };
+  if (sent.length > MOST) return { ok: false, error: `A list can have ${MOST} servers. This one has ${sent.length}.` };
+  return { ok: true, link: START + encodeURIComponent(JSON.stringify(sent)) };
+}
+
+/** The links that open the app. The one it was started with can come after a newer one, and is old then. */
+export function hearLinks(
+  from: {
+    getInitialURL: () => Promise<string | null | undefined>;
+    addEventListener: (type: "url", heard: (event: { url: string }) => void) => { remove: () => void };
+  },
+  onLink: (link: string) => void,
+): () => void {
+  let newer = false;
+  const heard = from.addEventListener("url", ({ url }) => {
+    newer = true;
+    onLink(url);
+  });
+  from.getInitialURL().then(
+    (url) => {
+      if (url && !newer) onLink(url);
+    },
+    () => {},
   );
+  return () => {
+    newer = true;
+    heard.remove();
+  };
+}
 
 /** Null for anything but a sent list. It may come from anybody, so nothing is added before its addresses were shown. */
 export function readList(text: string, servers: readonly Server[]): SentList | null {
@@ -31,7 +58,7 @@ export function readList(text: string, servers: readonly Server[]): SentList | n
   } catch {
     return damaged;
   }
-  if (!Array.isArray(sent) || sent.length === 0 || sent.length > 100) return damaged;
+  if (!Array.isArray(sent) || sent.length === 0 || sent.length > MOST) return damaged;
   const read: SentList = { ok: true, add: [], known: [], refused: [] };
   for (const entry of sent) {
     const [origin, name] = Array.isArray(entry) ? (entry as unknown[]) : [];

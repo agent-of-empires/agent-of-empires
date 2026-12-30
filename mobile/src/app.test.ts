@@ -17,7 +17,7 @@ import { keyboardState, type KeyboardState } from "./keyboard.ts";
 import { leadsTo, linkTarget, windowTarget } from "./links.ts";
 import { openingView } from "./opening.ts";
 import { parseServer, readStoredServers, serverList, type Server } from "./servers.ts";
-import { listLink, readList } from "./listLink.ts";
+import { hearLinks, listLink, readList } from "./listLink.ts";
 import { readScan, readTyped } from "./scan.ts";
 import { countWaiting } from "./sessions.ts";
 import { PAGE_COLORS, readStoredLooks, type Look } from "./theme.ts";
@@ -131,16 +131,76 @@ test("an address with a code signs in like a scan, also a pasted link, and an ad
   }
 });
 
+test("an address that looks like another server's is refused, with a code and without", () => {
+  const other = "https://other.example";
+  for (const address of [
+    "https://work.example.ts.net@other.example",
+    "work.example.ts.net:443@other.example",
+    "https://work.example.ts.net:x@other.example/login#code=BCDF-GHJK",
+    "https://work.example.ts.net\t.other.example",
+    "https://work.example.ts.net\u200b.other.example",
+    "https://work\u00ad.example.ts.net",
+    "https://other.example/\u202eten.st.elpmaxe.krow//:sptth",
+  ]) {
+    assert.equal(readTyped(address, "BCDF-GHJK", [HOME])?.ok, false, address);
+    assert.equal(readTyped(address, "", [HOME])?.ok ?? parseServer(address, "", [HOME]).ok, false, address);
+  }
+  // Only the code goes on without another question.
+  for (const more of [
+    "/https://work.example.ts.net",
+    "/@work.example.ts.net",
+    "\\@work.example.ts.net",
+    "?work",
+    "#work",
+  ]) {
+    assert.equal(readTyped(other + more, "BCDF-GHJK", [HOME])?.ok, false, more);
+  }
+  assert.ok(readTyped(`${other}/login`, "BCDF-GHJK", [HOME])?.ok);
+  const refused = parseServer("https://work.example.ts.net@other.example", "", []);
+  assert.match(refused.ok ? "" : refused.error, /leads to other\.example/);
+});
+
+test("a list is sent only as another device can read it", () => {
+  const many = (n: number) => Array.from({ length: n }, (_, i) => ({ origin: `https://s${i}.example`, name: `s${i}` }));
+  const full = listLink([...many(100), { origin: "http://localhost:8080", name: "here" }]);
+  const read = full.ok ? readList(full.link, []) : null;
+  assert.equal(read?.ok && read.add.length, 100);
+  for (const servers of [[], [{ origin: "http://localhost:8080", name: "here" }], many(101)]) {
+    assert.equal(listLink(servers).ok, false, `${servers.length}`);
+  }
+});
+
+test("the link that started the app is dropped when a newer one came first", async () => {
+  for (const newer of [null, "aoe://servers#new"]) {
+    const heard: string[] = [];
+    const first = Promise.withResolvers<string | null>();
+    let send = (_: { url: string }) => {};
+    const from = {
+      getInitialURL: () => first.promise,
+      addEventListener: (_: "url", on: typeof send) => ((send = on), { remove: () => {} }),
+    };
+    hearLinks(from, (link) => heard.push(link));
+    if (newer) send({ url: newer });
+    first.resolve("aoe://servers#old");
+    await first.promise;
+    assert.deepEqual(heard, [newer ?? "aoe://servers#old"]);
+  }
+});
+
 test("a sent list holds no sign-in, adds nothing twice, and says what it can't add", () => {
   const work = { origin: "https://work.example.ts.net", name: "work & play" };
   const local = { origin: "http://localhost:8080", name: "here" };
-  assert.deepEqual(readList(` ${listLink([HOME, work, local, work])}\n`, [HOME]), {
+  const link = (servers: Server[]) => {
+    const sent = listLink(servers);
+    return sent.ok ? sent.link : assert.fail(sent.error);
+  };
+  assert.deepEqual(readList(` ${link([HOME, work, local, work])}\n`, [HOME]), {
     ok: true,
     add: [work],
     known: [HOME],
     refused: [],
   });
-  const other = readList(listLink([{ origin: `${HOME.origin}:8443`, name: "second" }]), [HOME]);
+  const other = readList(link([{ origin: `${HOME.origin}:8443`, name: "second" }]), [HOME]);
   assert.ok(other?.ok && other.add.length === 0 && other.refused.length === 1);
   const forged = (...entries: unknown[]) => `aoe://servers#${encodeURIComponent(JSON.stringify(entries))}`;
   for (const text of [

@@ -69,7 +69,7 @@ swift test --package-path modules/aoe-push   # opens a message made by aoe's Rus
 - The list of servers goes to another device as an `aoe://servers` link with names and addresses, no sign-in
   (`src/listLink.ts`). Anybody can make such a link, so it adds nothing before its addresses were shown.
 - On a Mac the scan shows the cameras by name, its own first and an iPhone last (`modules/aoe-mac`). Nothing of the
-  picture is kept. In an earlier build, `src/ScanScreen.tsx` uses `expo-camera`, which takes the iPhone's when one is near.
+  picture is kept.
 - A server signs in on its own page, in the app's web view. The app never sees a passphrase, and drops a scanned code or
   token once its page has loaded. It stores the servers' names, addresses and colors, which one was used last, and its
   own settings.
