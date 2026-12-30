@@ -301,19 +301,16 @@ export function LiveTerminalView(props: Props) {
     return highlightsFreeTextOption(rows.slice(top).map(stripAnsi), freeText, wrapped);
   }, [freeText, frame]);
   // A new policy object revokes write admission, so only these fences replace it.
-  const { connectionId } = live.state;
-  const policyRef = useRef({ readOnly, errorHeld, sessionId: session.id, surface, terminalIndex, connectionId });
+  const policyRef = useRef({ readOnly, errorHeld, sessionId: session.id, surface, terminalIndex });
   useLayoutEffect(() => {
-    policyRef.current = { readOnly, errorHeld, sessionId: session.id, surface, terminalIndex, connectionId };
+    policyRef.current = { readOnly, errorHeld, sessionId: session.id, surface, terminalIndex };
     if (readOnly) inputRef.current?.blur();
-  }, [readOnly, errorHeld, session.id, surface, terminalIndex, connectionId]);
+  }, [readOnly, errorHeld, session.id, surface, terminalIndex]);
   const awaitingStart = ensureAfterStart && session.status === "Starting";
-  const listedLaunch = agent?.agent_launch_at;
-  const attachedLaunch = live.state.transport ? live.state.agentLaunchAt : undefined;
-  const startRef = useRef({ status: session.status, awaitingStart, listedLaunch, attachedLaunch });
+  const startRef = useRef({ status: session.status, awaitingStart });
   useLayoutEffect(() => {
-    startRef.current = { status: session.status, awaitingStart, listedLaunch, attachedLaunch };
-  }, [session.status, awaitingStart, listedLaunch, attachedLaunch]);
+    startRef.current = { status: session.status, awaitingStart };
+  }, [session.status, awaitingStart]);
   useLayoutEffect(
     () => () => {
       policyRef.current.readOnly = true;
@@ -496,18 +493,18 @@ export function LiveTerminalView(props: Props) {
     setEnsureError(null);
   }
   const lastEnsuredSessionIdRef = useRef<string | null>(null);
+  const { captureSocket } = live;
   const captureWriteAdmission = useCallback(() => {
     const policy = policyRef.current;
-    const { listedLaunch } = startRef.current;
+    const sameSocket = captureSocket();
     return () =>
       policyRef.current === policy &&
-      (startRef.current.listedLaunch === listedLaunch ||
-        startRef.current.listedLaunch === startRef.current.attachedLaunch) &&
+      sameSocket() &&
       !policy.readOnly &&
       policy.sessionId === session.id &&
       policy.surface === surface &&
       policy.terminalIndex === terminalIndex;
-  }, [session.id, surface, terminalIndex]);
+  }, [session.id, surface, terminalIndex, captureSocket]);
 
   const uploadPastedImage = useCallback(
     async (file: File, canWrite: () => boolean) => {

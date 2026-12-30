@@ -39,7 +39,6 @@ export type LiveFrame = Omit<FrameMessage, "type" | "seq" | "pane0"> & {
 
 export interface LiveTerminalState {
   connected: boolean;
-  connectionId: number;
   reconnecting: boolean;
   retryCount: number;
   frame: LiveFrame | null;
@@ -60,7 +59,6 @@ export interface LiveTerminalState {
 
 const INITIAL_STATE: LiveTerminalState = {
   connected: false,
-  connectionId: 0,
   reconnecting: false,
   retryCount: 0,
   frame: null,
@@ -272,7 +270,6 @@ export function useLiveTerminal(
       // A replaced socket's onclose returns early, so its ownership must not outlive it here.
       setState((prev) => ({
         ...prev,
-        connectionId: prev.connectionId + 1,
         launchAtDial: agentRef.current?.launchAt,
         isOwner: false,
         ownerKnown: false,
@@ -749,8 +746,15 @@ export function useLiveTerminal(
     redialNow(true);
   }, [redialNow]);
 
+  const captureSocket = useCallback(() => {
+    const socket = wsRef.current;
+    return () =>
+      socket !== null && socket === wsRef.current && socket.readyState <= WebSocket.OPEN && !readOnlyRef.current;
+  }, []);
+
   return {
     state,
+    captureSocket,
     sendData,
     sendPaste,
     submitPaste,

@@ -636,22 +636,15 @@ describe("read-only live consumers with the real socket and terminal", () => {
     ["read-only", "revoked clipboard"],
     ["read-only", ""],
     ["reconnect", "old clipboard"],
+    ["Restart", "old clipboard"],
+    ["first launch", "first clipboard"],
   ])(
-    "reports the cancelled toolbar paste across a %s round trip and never replays %j on the next gesture",
+    "keeps a pending toolbar paste on its original socket across %s and never replays %j on the next gesture",
     async (change, oldText) => {
       using notice = vi.spyOn(toastBus, "reportInfo");
       Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
-      let finish!: (text: string) => void;
-      let started!: () => void;
-      const clipboardStarted = new Promise<void>((resolve) => {
-        started = resolve;
-      });
-      const readText = vi.fn<() => Promise<string>>().mockImplementationOnce(() => {
-        started();
-        return new Promise<string>((resolve) => {
-          finish = resolve;
-        });
-      });
+      const clipboard = Promise.withResolvers<string>();
+      const readText = vi.fn<() => Promise<string>>().mockReturnValueOnce(clipboard.promise);
       Object.defineProperty(navigator, "clipboard", { value: { readText }, configurable: true });
       const session = makeSession({ id: `revoked-clipboard-${oldText.length}` });
       const view = render(<TerminalView session={session} readOnly={false} />);
@@ -660,19 +653,29 @@ describe("read-only live consumers with the real socket and terminal", () => {
       socket.open();
       socket.deliver({ type: "size_owner", is_owner: true });
       fireEvent.click(screen.getByRole("button", { name: "Paste from clipboard" }));
-      await clipboardStarted;
+      expect(readText).toHaveBeenCalledOnce();
       if (change === "reconnect") await retrySocket();
-      else {
+      else if (change === "Restart") {
+        socket.disconnect(4001);
+        fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+        await waitFor(() => expect(FakeWS.sockets).toHaveLength(2));
+        FakeWS.sockets[1]!.open();
+        FakeWS.sockets[1]!.deliver({ type: "size_owner", is_owner: true });
+      } else if (change === "first launch") {
+        to({ agent_launch_at: originalLaunch })(view, session);
+      } else {
         view.rerender(<TerminalView session={session} readOnly />);
         view.rerender(<TerminalView session={session} readOnly={false} />);
       }
-      await act(async () => {
-        finish(oldText);
-      });
-      expect(notice).toHaveBeenCalledTimes(1);
-      expect(FakeWS.sockets).toHaveLength(change === "reconnect" ? 2 : 1);
+      await act(async () => clipboard.resolve(oldText));
       const pastes = () => FakeWS.sockets.flatMap((ws) => ws.controls()).filter(({ type }) => type === "paste");
+      if (change === "first launch") {
+        expect(pastes()).toEqual([{ type: "paste", text: oldText, submit: false }]);
+        return;
+      }
       expect(pastes()).toEqual([]);
+      expect(notice).toHaveBeenCalledTimes(1);
+      expect(FakeWS.sockets).toHaveLength(change === "read-only" ? 1 : 2);
       expect(screen.queryByRole("dialog", { name: /^Compose a message/ })).toBeNull();
       readText.mockResolvedValueOnce("fresh clipboard");
       fireEvent.click(screen.getByRole("button", { name: "Paste from clipboard" }));
