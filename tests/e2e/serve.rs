@@ -2778,7 +2778,7 @@ fn serve_debug_log_keeps_sign_in_and_push_secrets_out() {
     let port = h.start_daemon_with(&["--passphrase", CANARY]);
     let (_, token) = loopback_serve_endpoint(&h).expect("serve endpoint");
 
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
+    let (binding, cookie) = tokio::runtime::Runtime::new().unwrap().block_on(async {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let binding = URL_SAFE_NO_PAD.encode([0x5Au8; 32]);
         let post = |path: &str, body: serde_json::Value| {
@@ -2794,18 +2794,23 @@ fn serve_debug_log_keeps_sign_in_and_push_secrets_out() {
             .iter()
             .filter_map(|value| value.to_str().ok()?.split(';').next())
             .find(|cookie| cookie.starts_with("aoe_session="))
-            .expect("session cookie");
+            .expect("session cookie")
+            .to_string();
         let body = serde_json::json!({
             "endpoint": format!("https://fcm.googleapis.com/fcm/send/{CANARY}"),
             "keys": { "p256dh": CANARY, "auth": CANARY },
         });
         let subscribed = post("/api/push/subscribe", body)
-            .header("cookie", cookie)
+            .header("cookie", &cookie)
             .header("x-aoe-device-binding", &binding)
             .send()
             .await
             .expect("subscribe");
         assert_eq!(subscribed.status(), reqwest::StatusCode::NO_CONTENT);
+        (
+            binding,
+            cookie.strip_prefix("aoe_session=").unwrap().to_string(),
+        )
     });
 
     let debug_log = app_dir_in(h.home_path()).join("debug.log");
@@ -2821,6 +2826,8 @@ fn serve_debug_log_keeps_sign_in_and_push_secrets_out() {
     assert!(log.contains("passphrase login successful"));
     assert!(!log.contains(CANARY), "the log leaks the canary");
     assert!(!log.contains(&token), "the log leaks the serve token");
+    assert!(!log.contains(&binding), "the log leaks the device binding");
+    assert!(!log.contains(&cookie), "the log leaks the session cookie");
 }
 
 #[cfg(feature = "web")]

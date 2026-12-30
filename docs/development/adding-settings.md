@@ -1,8 +1,8 @@
 # Adding a Setting
 
-Settings are single-source: a field is declared once on its `Config` sub-struct, and the TUI, web dashboard, server validation, profile and repo overrides, and `config.toml` all derive from that declaration. In the common case, adding one is a single edit.
+Settings are single-source: a field is declared once on its `Config` sub-struct, and the TUI, web dashboard, server validation, profile and repo overrides, and `config.toml` all derive from that declaration. A field with an open web or repo policy also needs an entry in the policy test's allowlist.
 
-## The one-edit case
+## Add a field
 
 Add the field to the relevant `#[derive(SettingsSection)]` struct (in `src/session/config/mod.rs`, `src/sound/config.rs`, or `src/status_hooks.rs`) with a doc comment and a `#[setting(...)]` annotation:
 
@@ -13,13 +13,15 @@ Add the field to the relevant `#[derive(SettingsSection)]` struct (in `src/sessi
 pub my_setting: bool,
 ```
 
+In `src/session/config/settings_schema/registry.rs`, add fields allowed without web step-up to `WEB` and fields allowed in repo config to `REPO` in `web_and_repo_writable_settings_are_listed`. These exact allowlists make new open policies require an explicit choice. Web policies that require step-up or refuse writes need no `WEB` entry; fields refused in repo config need no `REPO` entry.
+
 The `SettingsSection` derive turns it into a `FieldDescriptor` in `settings_schema::schema()` (its `default` comes from the section's `Default` impl), and from there the TUI builds its row (`src/tui/settings/fields.rs`), the web renders the matching control from `GET /api/settings/schema`, the server validates PATCH leaves against the field's `web_write` policy and `validation` rule, profile and repo overrides merge generically, and `config.toml` round-trips through serde. Run `cargo xtask gen-settings-keys` to refresh `web/src/lib/generated/settingsKeys.ts` (CI fails if it is stale; a renamed field then fails `tsc` wherever the dashboard still reads the old name), then `cargo test` and `cargo build --features web`; the field is live everywhere.
 
 ## Section and widget
 
 The section comes from the struct's `#[setting_section(name = "...", category = "...")]`: `name` is the `[section]` table in `config.toml`, `category` adds a grouping term for command-palette search, and an optional `repo_default = "allow" | "deny"` sets the repo-config policy its fields inherit.
 
-A new section struct is not the one-edit case: add it to `build_schema` in `settings_schema/registry.rs`, which every surface and the PATCH policy read, and add its section name to a page's `sections` in `settings_schema/layout.rs`. Use `tui_sections` instead when the web page intentionally uses bespoke controls and only the TUI renders the schema fields. Placement alone does not draw the web controls: a new web page needs its body in `SettingsView.tsx`, and an existing page that renders fixed sections (Defaults renders only `session` and `acp`; Sandbox renders only `sandbox`) also needs its body to render the new section.
+A new section struct needs two more entries: add it to `build_schema` in `settings_schema/registry.rs`, which every surface and the PATCH policy read, and add its section name to a page's `sections` in `settings_schema/layout.rs`. Use `tui_sections` instead when the web page intentionally uses bespoke controls and only the TUI renders the schema fields. Placement alone does not draw the web controls: a new web page needs its body in `SettingsView.tsx`, and an existing page that renders fixed sections (Defaults renders only `session` and `acp`; Sandbox renders only `sandbox`) also needs its body to render the new section.
 
 `SETTINGS_GROUPS` in `settings_schema/layout.rs` is the shared page order, grouping, labels, aliases and section placement for both interfaces. The TUI reads it directly. Run `cargo xtask gen-settings-layout` after changing it to regenerate `web/src/lib/generated/settingsLayout.ts`; CI rejects a stale generated file. Do not maintain a second page list in either interface.
 
