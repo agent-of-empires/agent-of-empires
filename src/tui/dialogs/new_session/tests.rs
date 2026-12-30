@@ -1281,7 +1281,11 @@ fn a_fork_that_keeps_its_sandbox_ignores_the_dialogs_own_settings() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_fork_left_on_the_host_without_a_runtime_stays_in_its_folder() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    crate::session::update_config(|config| config.worktree.enabled = true).unwrap();
     let mut dialog = single_tool_dialog();
     dialog.docker_available = false;
     dialog.worktree_enabled = true;
@@ -1289,6 +1293,10 @@ fn a_fork_left_on_the_host_without_a_runtime_stays_in_its_folder() {
     dialog.keep_fork_sandboxed();
     let data = submitted(dialog.build_submit_result());
     assert!(!data.sandbox && !data.worktree_enabled);
+
+    dialog.reload_config_defaults();
+    let data = submitted(dialog.build_submit_result());
+    assert!(!data.sandbox && !data.worktree_enabled, "after a reload");
 }
 
 /// A structured fork's child must run the ACP `session/fork` handshake, so the

@@ -925,13 +925,13 @@ impl NewSessionDialog {
 
     /// Call after [`Self::set_fork_from`] for a sandboxed source whose sandbox the fork keeps.
     pub fn keep_fork_sandboxed(&mut self) {
+        self.fork_source_sandboxed = Some(self.selected_tool().to_string());
         self.leave_worktree_off_for_terminal_fork();
         // Without a runtime the Sandbox row is hidden, so a Terminal view fork could never
         // be turned back to the host.
         if self.terminal_fork() && !self.docker_available {
             return;
         }
-        self.fork_source_sandboxed = Some(self.selected_tool().to_string());
         self.fork_leaves_sandbox = false;
         self.sandbox_dirty = true;
         self.set_sandbox_enabled(true);
@@ -1604,8 +1604,10 @@ impl NewSessionDialog {
         self.worktree_dirty = false;
         self.sandbox_dirty = false;
         if self.fork_source_sandboxed.is_some() && !self.selected_tool_host_only() {
-            self.sandbox_enabled = true;
-            self.sandbox_dirty = true;
+            if self.docker_available || !self.terminal_fork() {
+                self.sandbox_enabled = true;
+                self.sandbox_dirty = true;
+            }
             self.leave_worktree_off_for_terminal_fork();
         }
 
