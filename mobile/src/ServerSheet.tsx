@@ -1,4 +1,4 @@
-import { useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useState, type ReactNode, type RefObject } from "react";
 import { KeyboardAvoidingView, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { staysHere } from "./listLink.ts";
@@ -20,7 +20,7 @@ const TITLE: Record<Panel, string> = {
   list: "Switch server",
   add: "Add server",
   manage: "Manage servers",
-  settings: "Settings",
+  settings: "This app",
   speech: "Speech",
   theme: "Theme",
 };
@@ -41,6 +41,7 @@ export function ServerSheet(props: {
   onPick: (origin: string) => void;
   onAdd: AddTyped;
   entered: RefObject<number>;
+  typed: RefObject<Typed | null>;
   onScan: () => void;
   onRename: (origin: string, name: string) => void;
   onRemove: (server: Server) => void;
@@ -99,8 +100,8 @@ export function ServerSheet(props: {
                   <Text style={styles.name}>Manage servers</Text>
                 </Pressable>
                 <Pressable accessibilityRole="button" style={styles.row} onPress={() => onPanel("settings")}>
-                  <Text style={styles.icon}>☰</Text>
-                  <Label name="Settings">
+                  <DevicesIcon />
+                  <Label name="This app">
                     {several && (
                       <Text style={styles.detail} numberOfLines={3}>
                         Theme: {themeName(theming, servers)}
@@ -114,9 +115,6 @@ export function ServerSheet(props: {
             )}
             {panel === "settings" && (
               <>
-                <Text style={[styles.detail, styles.note]}>
-                  Kept on this phone. Browsers and other phones don't get them.
-                </Text>
                 <Pressable
                   accessibilityRole="button"
                   style={[styles.row, styles.card]}
@@ -168,7 +166,9 @@ export function ServerSheet(props: {
                 list={props.onListThemes}
               />
             )}
-            {panel === "add" && <AddServer onAdd={props.onAdd} entered={props.entered} onScan={props.onScan} />}
+            {panel === "add" && (
+              <AddServer onAdd={props.onAdd} typed={props.typed} entered={props.entered} onScan={props.onScan} />
+            )}
             {panel === "manage" && (
               <>
                 {servers.map((server) => (
@@ -350,16 +350,39 @@ function ManagedServer(props: {
   );
 }
 
+/** The dashboard's "tablet-smartphone" icon, without a package of icons for one. */
+function DevicesIcon() {
+  const styles = useStyles(makeStyles);
+  return (
+    <View aria-hidden style={styles.devices}>
+      <View style={styles.tablet} />
+      <View style={styles.phone} />
+    </View>
+  );
+}
+
+/** What stands in the form for a server. */
+export interface Typed {
+  address: string;
+  code: string;
+  name: string;
+}
+
 export function AddServer(props: {
   onAdd: AddTyped;
+  /** What the form starts with, once, after a way back to it. */
+  typed: RefObject<Typed | null>;
   /** Counts what is typed. */
   entered: RefObject<number>;
   onScan: () => void;
 }) {
   const styles = useStyles(makeStyles);
-  const [address, setAddress] = useState("");
-  const [code, setCode] = useState("");
-  const [name, setName] = useState("");
+  const [address, setAddress] = useState(props.typed.current?.address ?? "");
+  const [code, setCode] = useState(props.typed.current?.code ?? "");
+  const [name, setName] = useState(props.typed.current?.name ?? "");
+  useEffect(() => {
+    props.typed.current = null;
+  }, [props.typed]);
   useEntered(props.entered, `${address}${code}${name}`.trim() !== "");
   const { adding, problem, run } = useAdding();
   const submit = () => void run((left) => props.onAdd(address, code, name, left));
@@ -451,7 +474,6 @@ const makeStyles = (colors: Colors) =>
       justifyContent: "center",
       backgroundColor: colors.raised,
     },
-    note: { marginTop: 8, marginLeft: 4 },
     card: { marginTop: 12, paddingHorizontal: 14, borderRadius: 14, backgroundColor: colors.raised },
     head: { flexDirection: "row", alignItems: "center", paddingLeft: 16, paddingRight: 12, paddingTop: 12 },
     title: { flex: 1, color: colors.text, fontSize: 18, fontWeight: "600" },
@@ -464,6 +486,19 @@ const makeStyles = (colors: Colors) =>
       backgroundColor: colors.line,
     },
     icon: { width: 28, color: colors.dim, fontSize: 20, textAlign: "center" },
+    devices: { width: 28, height: 20, paddingLeft: 9 },
+    tablet: { width: 14, height: 20, borderWidth: 1.5, borderRadius: 3, borderColor: colors.dim },
+    phone: {
+      position: "absolute",
+      left: 4,
+      bottom: 0,
+      width: 10,
+      height: 13,
+      borderWidth: 1.5,
+      borderRadius: 2.5,
+      borderColor: colors.dim,
+      backgroundColor: colors.sheet,
+    },
     content: { paddingHorizontal: 16, paddingBottom: 16 },
     row: { flexDirection: "row", alignItems: "center", gap: 12, minHeight: 56 },
     line: { height: 1, marginVertical: 4, backgroundColor: colors.line },

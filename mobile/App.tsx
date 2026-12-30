@@ -21,7 +21,7 @@ import {
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { ScanScreen, type Found } from "./src/ScanScreen";
 import { askToLoad, Failed, ServerPage, type ServerPageHandle } from "./src/ServerPage";
-import { AddServer, Initial, ServerSheet, type Panel } from "./src/ServerSheet";
+import { AddServer, Initial, ServerSheet, type Panel, type Typed } from "./src/ServerSheet";
 import { Sized, SizeProvider } from "./src/Sized";
 import { ListScreen } from "./src/ListScreen";
 import { Cover } from "./src/MacPanel";
@@ -95,8 +95,15 @@ function useKeyboard(): KeyboardState {
 /** What covers the pages while servers are added. */
 type Adding =
   | { by: "camera" }
-  | { by: "link"; found: Found }
-  | { by: "list"; list: Extract<SentList, { ok: true }>; before: { panel: Panel | null; adding: Adding | null } };
+  | { by: "link"; found: Found; typed: Typed }
+  | { by: "list"; list: Extract<SentList, { ok: true }>; before: Before };
+
+/** What Cancel of a list goes back to. */
+interface Before {
+  panel: Panel | null;
+  adding: Adding | null;
+  typed: Typed | null;
+}
 
 function Home() {
   const keyboard = useKeyboard();
@@ -115,6 +122,7 @@ function Home() {
   const scanning = adding !== null;
   useEffect(() => coverPages(panel !== null || scanning), [panel, scanning]);
   const entered = useRef(0);
+  const typedBefore = useRef<Typed | null>(null);
   const [sharing, setSharing] = useState<Sharing>(EACH_ITS_OWN);
   const [theming, setTheming] = useState<Theming>(EACH_ITS_THEME);
   // Part of a page's key: the dashboard reads a code only while it loads.
@@ -318,14 +326,14 @@ function Home() {
     setAdding(next);
   };
 
-  const openList = (sent: Extract<SentList, { ok: true }>) =>
-    startAdding({ by: "list", list: sent, before: adding?.by === "list" ? adding.before : { panel, adding } });
+  const openList = (sent: Extract<SentList, { ok: true }>, typed: Typed | null = null) =>
+    startAdding({ by: "list", list: sent, before: adding?.by === "list" ? adding.before : { panel, adding, typed } });
 
   const add = async (address: string, code: string, name: string, left: AbortSignal): Promise<string | null> => {
     const sent = readList(address, list.now());
     if (sent && !sent.ok) return sent.error;
     if (sent) {
-      openList(sent);
+      openList(sent, { address, code, name });
       return null;
     }
     const typed = readTyped(address, code, list.now(), onMac);
@@ -335,7 +343,7 @@ function Home() {
       const found = { ...typed, server: known ? server : { ...server, name: name.trim() || server.name } };
       if (code.trim()) return acceptScan(found, left);
       // It may have come from somebody else, so its address is shown first.
-      startAdding({ by: "link", found });
+      startAdding({ by: "link", found, typed: { address, code, name } });
       return null;
     }
     const parsed = parseServer(address, name, list.now());
@@ -598,7 +606,7 @@ function Home() {
                 aoe
               </Text>
               <Text style={styles.welcomeText}>Add the computer your agents run on.</Text>
-              <AddServer onAdd={add} entered={entered} onScan={scan} />
+              <AddServer onAdd={add} typed={typedBefore} entered={entered} onScan={scan} />
             </ScrollView>
           </KeyboardAvoidingView>
         )}
@@ -611,6 +619,7 @@ function Home() {
                 list={adding.list}
                 onAdd={addList}
                 onCancel={() => {
+                  typedBefore.current = adding.before.typed;
                   setAdding(adding.before.adding);
                   setPanel(adding.before.panel);
                 }}
@@ -625,6 +634,7 @@ function Home() {
                 entered={entered}
                 onAccept={acceptScan}
                 onCancel={() => {
+                  if (adding.by === "link") typedBefore.current = adding.typed;
                   setAdding(null);
                   if (current) setPanel("add");
                 }}
@@ -642,6 +652,7 @@ function Home() {
         open={current?.origin ?? null}
         onPick={show}
         onAdd={add}
+        typed={typedBefore}
         entered={entered}
         onScan={scan}
         onRename={(origin, name) => {
