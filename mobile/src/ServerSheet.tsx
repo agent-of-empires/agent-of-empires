@@ -1,6 +1,7 @@
-import { useState, type ReactNode } from "react";
+import { useState, type ReactNode, type RefObject } from "react";
 import { KeyboardAvoidingView, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
+import { staysHere } from "./listLink.ts";
 import { onMac } from "./mac.ts";
 import type { Server } from "./servers.ts";
 import { describe, type ServerState } from "./sessions.ts";
@@ -10,7 +11,7 @@ import { themeName, type AppTheme, type Theming } from "./sharedTheme.ts";
 import type { OwnSpeech, Problem, Sharing } from "./speech.ts";
 import { useStyles, type Colors, type Look } from "./theme.ts";
 import { ThemeSettings } from "./ThemeSettings";
-import { useAdding } from "./useAdding.ts";
+import { useAdding, useEntered } from "./useAdding.ts";
 
 export type Panel = "list" | "add" | "manage" | "settings" | "speech" | "theme";
 
@@ -38,6 +39,7 @@ export function ServerSheet(props: {
   open: string | null;
   onPick: (origin: string) => void;
   onAdd: AddTyped;
+  entered: RefObject<boolean>;
   onScan: () => void;
   onRename: (origin: string, name: string) => void;
   onRemove: (server: Server) => void;
@@ -179,7 +181,7 @@ export function ServerSheet(props: {
                   list={props.onListThemes}
                 />
               )}
-              {panel === "add" && <AddServer onAdd={props.onAdd} onScan={props.onScan} />}
+              {panel === "add" && <AddServer onAdd={props.onAdd} entered={props.entered} onScan={props.onScan} />}
               {panel === "manage" && (
                 <>
                   {servers.map((server) => (
@@ -190,12 +192,15 @@ export function ServerSheet(props: {
                       onRemove={() => props.onRemove(server)}
                     />
                   ))}
-                  <Text style={styles.detail}>A new name stays on this device.</Text>
+                  <Text style={styles.detail}>Renaming changes it only on this device.</Text>
                   <View style={styles.line} />
                   <Pressable accessibilityRole="button" style={styles.row} onPress={props.onSend}>
                     <Text style={styles.icon}>↗</Text>
                     <Label name="Send this list to another device">
-                      <Text style={styles.detail}>Names and addresses only. You sign in there again.</Text>
+                      <Text style={styles.detail}>
+                        Names and addresses only. You sign in there again.
+                        {servers.some(staysHere) && " Addresses that only work on this device are left out."}
+                      </Text>
                     </Label>
                   </Pressable>
                 </>
@@ -303,11 +308,17 @@ function ManagedServer(props: { server: Server; onRename: (name: string) => void
   );
 }
 
-export function AddServer(props: { onAdd: AddTyped; onScan: () => void }) {
+export function AddServer(props: {
+  onAdd: AddTyped;
+  /** Set while something is typed. */
+  entered: RefObject<boolean>;
+  onScan: () => void;
+}) {
   const styles = useStyles(makeStyles);
   const [address, setAddress] = useState("");
   const [code, setCode] = useState("");
   const [name, setName] = useState("");
+  useEntered(props.entered, `${address}${code}${name}`.trim() !== "");
   const { adding, problem, run } = useAdding();
   const submit = () => void run((left) => props.onAdd(address, code, name, left));
   // A Mac has a keyboard, and holding a phone up to its camera is the harder way.

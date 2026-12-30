@@ -16,7 +16,21 @@ export function withScheme(address: string): string {
 
 /** What a text can hold without showing it. The URL parser drops most of them. */
 const HIDDEN =
-  /[\s\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0]/;
+  /[\s\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\u{e0000}-\u{e0fff}]/u;
+
+/** A name as it shows, without what a text can hide. */
+export function cleanName(name: string): string {
+  return name
+    .replace(new RegExp(HIDDEN, "gu"), (hidden) => (/\s/.test(hidden) ? " " : ""))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Whether two names look the same to a person. */
+export function sameName(one: string, other: string): boolean {
+  const seen = (name: string) => cleanName(name.normalize("NFKC")).toLowerCase();
+  return seen(one) === seen(other);
+}
 
 /** Refuses an address that looks like another server's than the one it leads to. */
 export function readAddress(address: string): { ok: true; url: URL } | { ok: false; error: string } {
@@ -52,7 +66,7 @@ export function parseServer(address: string, name: string, existing: readonly Se
   // The first part of a name says enough, that of an address of numbers does not.
   const isNumbers = /^[\d.]+$|^\[/.test(url.hostname);
   const short = isNumbers ? url.host : url.hostname.split(".")[0] || url.hostname;
-  const taken = existing.some((s) => s.name.toLowerCase() === short.toLowerCase());
+  const taken = existing.some((s) => sameName(s.name, short));
   const label = name.trim() || (taken ? url.host : short);
   return { ok: true, server: { origin: url.origin, name: label }, firstUrl: url.href };
 }

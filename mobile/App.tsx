@@ -24,7 +24,7 @@ import { askToLoad, Failed, ServerPage, type ServerPageHandle } from "./src/Serv
 import { AddServer, Initial, ServerSheet, type Panel } from "./src/ServerSheet";
 import { Sized, SizeProvider } from "./src/Sized";
 import { ListScreen } from "./src/ListScreen";
-import { hearLinks, listLink, readList, type SentList } from "./src/listLink.ts";
+import { listLink, readList, type SentList } from "./src/listLink.ts";
 import { keyboardState, type KeyboardState } from "./src/keyboard.ts";
 import { clearServer, coverPages, forgetMicrophone, onMac, setWindowTitle } from "./src/mac.ts";
 import { lookAt } from "./src/lookAt.ts";
@@ -92,7 +92,10 @@ function useKeyboard(): KeyboardState {
 }
 
 /** What covers the pages while servers are added. */
-type Adding = { by: "camera" } | { by: "link"; found: Found } | { by: "list"; list: Extract<SentList, { ok: true }> };
+type Adding =
+  | { by: "camera" }
+  | { by: "link"; found: Found }
+  | { by: "list"; list: Extract<SentList, { ok: true }>; before: { panel: Panel | null; adding: Adding | null } };
 
 function Home() {
   const keyboard = useKeyboard();
@@ -110,6 +113,7 @@ function Home() {
   useEffect(() => coverPages(panel !== null), [panel]);
   const [adding, setAdding] = useState<Adding | null>(null);
   const scanning = adding !== null;
+  const entered = useRef(false);
   const [sharing, setSharing] = useState<Sharing>(EACH_ITS_OWN);
   const [theming, setTheming] = useState<Theming>(EACH_ITS_THEME);
   // Part of a page's key: the dashboard reads a code only while it loads.
@@ -313,14 +317,17 @@ function Home() {
     setAdding(next);
   };
 
+  const openList = (sent: Extract<SentList, { ok: true }>) =>
+    startAdding({ by: "list", list: sent, before: adding?.by === "list" ? adding.before : { panel, adding } });
+
   const add = async (address: string, code: string, name: string, left: AbortSignal): Promise<string | null> => {
     const sent = readList(address, list.now());
     if (sent && !sent.ok) return sent.error;
     if (sent) {
-      startAdding({ by: "list", list: sent });
+      openList(sent);
       return null;
     }
-    const typed = readTyped(address, code, list.now());
+    const typed = readTyped(address, code, list.now(), onMac);
     if (typed && !typed.ok) return typed.error;
     if (typed) {
       const { server, known } = typed;
@@ -375,7 +382,7 @@ function Home() {
     const refused = sent.flatMap(({ origin }, i) =>
       problems[i] ? [{ address: new URL(origin).host, why: problems[i] }] : [],
     );
-    if (refused.length > 0) setAdding({ by: "list", list: { ok: true, add: [], known: added, refused } });
+    if (refused.length > 0) openList({ ok: true, add: [], known: added, refused });
     else listDone();
     return null;
   };
@@ -386,13 +393,30 @@ function Home() {
 
   // A list that was sent to this device opens the app by its link.
   const [sentLink, setSentLink] = useState<string | null>(null);
-  useEffect(() => hearLinks(Linking, setSentLink), []);
+  useEffect(() => {
+    const heard = Linking.addEventListener("url", ({ url }) => setSentLink(url));
+    Linking.getInitialURL().then(
+      (first) => setSentLink((newer) => newer ?? first ?? null),
+      () => {},
+    );
+    return () => heard.remove();
+  }, []);
   useEffect(() => {
     if (!sentLink || !servers) return;
     setSentLink(null);
     const sent = readList(sentLink, servers);
-    if (sent?.ok) startAdding({ by: "list", list: sent });
-    else if (sent) Alert.alert("Can't read the list", sent.error);
+    if (!sent) return;
+    if (!sent.ok) return Alert.alert("Can't read the list", sent.error);
+    if (!entered.current) return openList(sent);
+    const open = () => {
+      // The servers may have changed while it asked.
+      const now = readList(sentLink, list.now());
+      if (now?.ok) openList(now);
+    };
+    Alert.alert("Open the list that was sent?", "What you have entered here is dropped.", [
+      { text: "Cancel", style: "cancel" },
+      { text: "Open", onPress: open },
+    ]);
   }, [sentLink, servers]);
 
   const go = async (origin: string, link: string) => {
@@ -573,7 +597,7 @@ function Home() {
                 aoe
               </Text>
               <Text style={styles.welcomeText}>Add the computer your agents run on.</Text>
-              <AddServer onAdd={add} onScan={scan} />
+              <AddServer onAdd={add} entered={entered} onScan={scan} />
             </ScrollView>
           </KeyboardAvoidingView>
         )}
@@ -581,12 +605,22 @@ function Home() {
         {adding && (
           <View style={[StyleSheet.absoluteFill, styles.cover]}>
             {adding.by === "list" ? (
-              <ListScreen key={JSON.stringify(adding.list)} list={adding.list} onAdd={addList} onDone={listDone} />
+              <ListScreen
+                key={JSON.stringify(adding.list)}
+                list={adding.list}
+                onAdd={addList}
+                onCancel={() => {
+                  setAdding(adding.before.adding);
+                  setPanel(adding.before.panel);
+                }}
+                onDone={listDone}
+              />
             ) : (
               <ScanScreen
                 pasted={adding.by === "link" ? adding.found : null}
                 servers={servers}
                 signedIn={(origin) => states[origin]?.kind === "ready"}
+                entered={entered}
                 onAccept={acceptScan}
                 onCancel={() => {
                   setAdding(null);
@@ -605,6 +639,7 @@ function Home() {
         open={current?.origin ?? null}
         onPick={show}
         onAdd={add}
+        entered={entered}
         onScan={scan}
         onRename={(origin, name) => {
           list.change((all) => all.map((s) => (s.origin === origin ? { ...s, name } : s)));

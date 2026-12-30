@@ -1,11 +1,12 @@
 import { CameraView, useCameraPermissions } from "expo-camera";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type RefObject } from "react";
 import { Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { MacCamera, type MacCameraInfo } from "./MacCamera";
+import { onMac } from "./mac.ts";
 import { readScan, type Scanned } from "./scan.ts";
 import type { Server } from "./servers.ts";
 import { useStyles, type Colors } from "./theme.ts";
-import { useAdding } from "./useAdding.ts";
+import { useAdding, useEntered } from "./useAdding.ts";
 
 export type Found = Extract<Scanned, { ok: true }>;
 /** What is wrong with it in words, or null. */
@@ -17,6 +18,8 @@ export function ScanScreen(props: {
   pasted: Found | null;
   servers: readonly Server[];
   signedIn: (origin: string) => boolean;
+  /** Set while a code waits for an answer. */
+  entered: RefObject<boolean>;
   onAccept: Accept;
   onCancel: () => void;
 }) {
@@ -24,11 +27,12 @@ export function ScanScreen(props: {
   const [permission, ask] = useCameraPermissions();
   const [broken, setBroken] = useState(false);
   const [scanned, setScanned] = useState<Scanned | null>(props.pasted);
+  useEntered(props.entered, !!scanned?.ok);
   useEffect(() => {
     if (!props.pasted && permission && !permission.granted && permission.canAskAgain) void ask();
   }, [permission, ask]);
   // It reports a code in view again and again: the first one counts.
-  const onCode = (data: string) => setScanned((first) => first ?? readScan(data, props.servers));
+  const onCode = (data: string) => setScanned((first) => first ?? readScan(data, props.servers, onMac));
 
   if (scanned?.ok) {
     return (

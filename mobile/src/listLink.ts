@@ -1,9 +1,10 @@
-import { isOrigin, parseServer, type Server } from "./servers.ts";
+import { cleanName, isOrigin, parseServer, sameName, type Server } from "./servers.ts";
 
 const START = "aoe://servers#";
-const MOST = 100;
+export const MOST = 20;
 /** An address of this device itself means another one there. */
 const ITSELF = /(^|\.)localhost\.?$|^127\.[\d.]+$|^\[::1\]$/;
+export const staysHere = (server: Server) => ITSELF.test(new URL(server.origin).hostname);
 
 export type SentList =
   | {
@@ -17,35 +18,10 @@ export type SentList =
 
 /** The list for another device of the same person: names and addresses, and nothing that signs in. */
 export function listLink(servers: readonly Server[]): { ok: true; link: string } | { ok: false; error: string } {
-  const sent = servers.filter((s) => !ITSELF.test(new URL(s.origin).hostname)).map((s) => [s.origin, s.name]);
+  const sent = servers.filter((s) => !staysHere(s)).map((s) => [s.origin, s.name]);
   if (sent.length === 0) return { ok: false, error: "These addresses only work on this device." };
   if (sent.length > MOST) return { ok: false, error: `A list can have ${MOST} servers. This one has ${sent.length}.` };
   return { ok: true, link: START + encodeURIComponent(JSON.stringify(sent)) };
-}
-
-/** The links that open the app. The one it was started with can come after a newer one, and is old then. */
-export function hearLinks(
-  from: {
-    getInitialURL: () => Promise<string | null | undefined>;
-    addEventListener: (type: "url", heard: (event: { url: string }) => void) => { remove: () => void };
-  },
-  onLink: (link: string) => void,
-): () => void {
-  let newer = false;
-  const heard = from.addEventListener("url", ({ url }) => {
-    newer = true;
-    onLink(url);
-  });
-  from.getInitialURL().then(
-    (url) => {
-      if (url && !newer) onLink(url);
-    },
-    () => {},
-  );
-  return () => {
-    newer = true;
-    heard.remove();
-  };
 }
 
 /** Null for anything but a sent list. It may come from anybody, so nothing is added before its addresses were shown. */
@@ -60,17 +36,36 @@ export function readList(text: string, servers: readonly Server[]): SentList | n
     return damaged;
   }
   if (!Array.isArray(sent) || sent.length === 0 || sent.length > MOST) return damaged;
-  const read: SentList = { ok: true, add: [], known: [], refused: [] };
+  const entries: Server[] = [];
   for (const entry of sent) {
     const [origin, name] = Array.isArray(entry) ? (entry as unknown[]) : [];
     if (typeof origin !== "string" || typeof name !== "string" || !isOrigin(origin) || !origin.startsWith("https://"))
       return damaged;
+    entries.push({ origin, name });
+  }
+  const read: SentList = { ok: true, add: [], known: [], refused: [] };
+  for (const { origin, name } of entries) {
     const known = servers.find((s) => s.origin === origin);
     if (known) read.known.push(known);
     if (known || read.add.some((s) => s.origin === origin)) continue;
-    const parsed = parseServer(origin, name.replace(/\s+/g, " ").slice(0, 60), [...servers, ...read.add]);
-    if (parsed.ok) read.add.push(parsed.server);
-    else read.refused.push({ address: new URL(origin).host, why: parsed.error });
+    const { host } = new URL(origin);
+    const parsed = parseServer(origin, "", [...servers, ...read.add]);
+    if (!parsed.ok) {
+      read.refused.push({ address: host, why: parsed.error });
+      continue;
+    }
+    // Later the app shows the name alone, so it can't be one that belongs to another server, nor another's address.
+    const label = [...cleanName(name)].slice(0, 60).join("").trim();
+    const taken = [
+      ...[...servers, ...read.add].map((s) => s.name),
+      ...[...servers, ...entries]
+        .filter((s) => s.origin !== origin)
+        .flatMap((s) => {
+          const url = new URL(s.origin);
+          return [url.host, url.hostname];
+        }),
+    ];
+    read.add.push({ origin, name: label && !taken.some((other) => sameName(other, label)) ? label : host });
   }
   return read;
 }

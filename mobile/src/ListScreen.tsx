@@ -9,6 +9,7 @@ import { useAdding } from "./useAdding.ts";
 export function ListScreen(props: {
   list: Extract<SentList, { ok: true }>;
   onAdd: (servers: Server[], left: AbortSignal) => Promise<null>;
+  onCancel: () => void;
   onDone: () => void;
 }) {
   const styles = useStyles(makeStyles);
@@ -49,7 +50,7 @@ export function ListScreen(props: {
             label={adding ? "Looking for aoe…" : several ? `Add ${add.length} servers` : "Add server"}
             onPress={() => void run((left) => props.onAdd(add, left))}
           />
-          <Button label="Cancel" onPress={props.onDone} />
+          <Button label="Cancel" onPress={props.onCancel} />
         </>
       ) : (
         <Button main label="Done" onPress={props.onDone} />
@@ -62,8 +63,8 @@ function Entry({ name, address }: { name: string; address: string }) {
   const styles = useStyles(makeStyles);
   return (
     <View>
-      <Text style={styles.address}>{name}</Text>
-      <Text style={styles.text}>{address}</Text>
+      <Text style={styles.address}>{address}</Text>
+      {name !== address && <Text style={styles.text}>{name}</Text>}
     </View>
   );
 }

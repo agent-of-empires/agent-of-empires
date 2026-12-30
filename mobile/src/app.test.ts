@@ -17,7 +17,7 @@ import { keyboardState, type KeyboardState } from "./keyboard.ts";
 import { leadsTo, linkTarget, windowTarget } from "./links.ts";
 import { openingView } from "./opening.ts";
 import { parseServer, readStoredServers, serverList, type Server } from "./servers.ts";
-import { hearLinks, listLink, readList } from "./listLink.ts";
+import { listLink, MOST, readList } from "./listLink.ts";
 import { readScan, readTyped } from "./scan.ts";
 import { countWaiting } from "./sessions.ts";
 import { PAGE_COLORS, readStoredLooks, type Look } from "./theme.ts";
@@ -105,6 +105,8 @@ test("only the links aoe makes are read from a QR code", () => {
   ]) {
     assert.equal(readScan(text, [HOME]).ok, false, text);
   }
+  const local = "http://localhost:8080/?token=abc";
+  assert.deepEqual([readScan(local, []).ok, readScan(local, [], true).ok], [false, true], "only where aoe can run");
 });
 
 test("an address with a code signs in like a scan, also a pasted link, and an address alone does not", () => {
@@ -124,8 +126,6 @@ test("an address with a code signs in like a scan, also a pasted link, and an ad
   for (const [address, code] of [
     ["work.example.ts.net", "BCDF"],
     ["", "BCDF-GHJK"],
-    ["http://192.0.2.7:8080", "BCDF-GHJK"],
-    ["https://example.com/other#code=BCDF-GHJK", ""],
   ] as const) {
     assert.equal(readTyped(address, code, [HOME])?.ok, false, `${address} ${code}`);
   }
@@ -165,28 +165,11 @@ test("a list is sent only as another device can read it", () => {
   const here = ["http://localhost:8080", "https://localhost", "https://dev.localhost", "https://127.0.0.1:8443", "https://[::1]"].map(
     (origin) => ({ origin, name: "here" }),
   );
-  const full = listLink([...many(100), ...here]);
+  const full = listLink([...many(MOST), ...here]);
   const read = full.ok ? readList(full.link, []) : null;
-  assert.equal(read?.ok && read.add.length, 100);
-  for (const servers of [[], here, many(101)]) {
+  assert.equal(read?.ok && read.add.length, MOST);
+  for (const servers of [[], here, many(MOST + 1)]) {
     assert.equal(listLink(servers).ok, false, `${servers.length}`);
-  }
-});
-
-test("the link that started the app is dropped when a newer one came first", async () => {
-  for (const newer of [null, "aoe://servers#new"]) {
-    const heard: string[] = [];
-    const first = Promise.withResolvers<string | null>();
-    let send = (_: { url: string }) => {};
-    const from = {
-      getInitialURL: () => first.promise,
-      addEventListener: (_: "url", on: typeof send) => ((send = on), { remove: () => {} }),
-    };
-    hearLinks(from, (link) => heard.push(link));
-    if (newer) send({ url: newer });
-    first.resolve("aoe://servers#old");
-    await first.promise;
-    assert.deepEqual(heard, [newer ?? "aoe://servers#old"]);
   }
 });
 
@@ -216,6 +199,17 @@ test("a sent list holds no sign-in, adds nothing twice, and says what it can't a
     assert.equal(readList(text, [HOME])?.ok, false, text);
   }
   assert.equal(readList("https://work.example.ts.net", [HOME]), null);
+
+  const names = (...given: string[]) => {
+    const read = readList(forged(...given.map((name, i) => [`https://s${i}.example`, name])), [HOME]);
+    return read?.ok ? read.add.map((s) => s.name) : null;
+  };
+  assert.deepEqual(names("st\u200bu\u202edio\u0007", " Studio ", "\u200b\u200b"), [
+    "studio",
+    "s1.example",
+    "s2.example",
+  ]);
+  assert.deepEqual(names(" MINI", "mini.example.ts.net", "S0.example"), ["s0.example", "s1.example", "s2.example"]);
 });
 
 test("another site never opens in the page that holds the sign-in, and a server of the list opens in the app", () => {

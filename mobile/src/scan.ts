@@ -16,15 +16,15 @@ export type Scanned =
 const NOT_OURS = "This is not a sign-in code from aoe.";
 
 /** Reads a QR code or a pasted link. Only the links aoe makes pass, `/login#code=…` and `/?token=…`, as another page
- *  could ask for the passphrase in a server's name. */
-export function readScan(text: string, servers: readonly Server[]): Scanned {
+ *  could ask for the passphrase in a server's name. `mac` lets `localhost` pass, where aoe can run on the device. */
+export function readScan(text: string, servers: readonly Server[], mac = false): Scanned {
   const read = readAddress(text);
   if (!read.ok) return { ok: false, error: NOT_OURS };
   const { url } = read;
   const oneTime = url.pathname === "/login" && !url.search && /^#code=[a-z]{4}-?[a-z]{4}$/i.test(url.hash);
   const token = url.pathname === "/" && !url.hash && /^\?token=[\w-]+$/.test(url.search);
   if (!(oneTime || token)) return { ok: false, error: NOT_OURS };
-  if (url.protocol !== "https:" && url.hostname !== "localhost") {
+  if (url.protocol !== "https:" && !(mac && url.hostname === "localhost")) {
     return {
       ok: false,
       error: "This server's address is not encrypted (http). In the terminal app, use Internet (HTTPS) or Tailscale.",
@@ -37,9 +37,9 @@ export function readScan(text: string, servers: readonly Server[]): Scanned {
 }
 
 /** What was typed or pasted, when it signs in: aoe's own link, or an address with a code. Null for an address alone. */
-export function readTyped(address: string, code: string, servers: readonly Server[]): Scanned | null {
+export function readTyped(address: string, code: string, servers: readonly Server[], mac = false): Scanned | null {
   const letters = code.replace(/\s/g, "");
-  if (!letters) return /[#?&](code|token)=/.test(address) ? readScan(withScheme(address), servers) : null;
+  if (!letters) return /[#?&](code|token)=/.test(address) ? readScan(withScheme(address), servers, mac) : null;
   if (!/^[a-z]{4}-?[a-z]{4}$/i.test(letters)) return { ok: false, error: "A code has 8 letters, such as BCDF-GHJK." };
   const read = readAddress(address);
   if (!read.ok) return read;
@@ -47,5 +47,5 @@ export function readTyped(address: string, code: string, servers: readonly Serve
   const { origin, href } = read.url;
   if (![`${origin}/`, `${origin}/login`].includes(href))
     return { ok: false, error: `With a code, enter only the server's address: ${origin}` };
-  return readScan(`${origin}/login#code=${letters}`, servers);
+  return readScan(`${origin}/login#code=${letters}`, servers, mac);
 }
