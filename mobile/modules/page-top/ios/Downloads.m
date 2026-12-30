@@ -46,8 +46,6 @@ static NSURL *allFolders(void) {
   static dispatch_once_t once;
   dispatch_once(&once, ^{
     running = [NSMutableSet new];
-    // What is left when the app was closed under an open share sheet.
-    [NSFileManager.defaultManager removeItemAtURL:allFolders() error:nil];
   });
   AoePageDownload *one = [AoePageDownload new];
   one->_page = page;
@@ -114,6 +112,8 @@ static BOOL sameServer(NSURL *a, NSURL *b) {
 @implementation RNCWebViewImpl (Downloads)
 
 + (void)load {
+  // What is left when the app was closed under an open share sheet.
+  [NSFileManager.defaultManager removeItemAtURL:allFolders() error:nil];
   AoeReplace(self, @[
     @"webView:decidePolicyForNavigationAction:decisionHandler:",
     @"webView:decidePolicyForNavigationResponse:decisionHandler:"

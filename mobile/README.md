@@ -72,6 +72,7 @@ swift test --package-path modules/aoe-push   # opens a message made by aoe's Rus
   the server is removed from the list (`modules/aoe-mac/ios/ServerData.swift`). The server still lists the device as
   signed in until that runs out, unless you sign out in its dashboard first. A cookie that a sign-in in front
   of aoe set for a whole domain stays while another server in the list uses it, and one of a parent domain always does.
+  WebKit's cache goes for all servers at once, and the others load again what they need.
 - Every server's page stays loaded. Only the one in front may record, save a file, show a dialog, open a link outside or
   open the list. A dialog names its server (`modules/page-top`).
 - A server asks once before it uses the microphone. No page gets the camera.

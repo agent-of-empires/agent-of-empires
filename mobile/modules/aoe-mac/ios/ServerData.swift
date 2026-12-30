@@ -35,7 +35,17 @@ final class ServerData: NSObject, WKNavigationDelegate {
     _ = await page.clearOnce()
     // The server's page has just closed, and can still store a last draft.
     try? await Task.sleep(nanoseconds: 1_000_000_000)
+    await clearCache()
     return await page.clearOnce()
+  }
+
+  /// Pictures and answers, which aoe lets a page keep for up to a year. For all servers, as WebKit can't tell those of one
+  /// main domain apart: the others load again what they need.
+  private static func clearCache() async {
+    let kinds: Set<String> = [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache]
+    await WKWebsiteDataStore.default().removeData(ofTypes: kinds, modifiedSince: .distantPast)
+    // Of the app's own requests (src/lookAt.ts).
+    URLCache.shared.removeAllCachedResponses()
   }
 
   /// An empty page at the server's address, without asking the server.
