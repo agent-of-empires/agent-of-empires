@@ -23,10 +23,13 @@ pub fn pinned_adapter_block(
 }
 
 pub fn command_present(spec: &crate::acp::AgentSpec) -> bool {
-    command_present_with(spec, &Config::load_or_warn())
+    command_present_with(spec, Config::load_or_warn)
 }
 
-pub fn command_present_with(spec: &crate::acp::AgentSpec, config: &Config) -> bool {
+pub fn command_present_with<C: std::borrow::Borrow<Config>>(
+    spec: &crate::acp::AgentSpec,
+    config: impl FnOnce() -> C,
+) -> bool {
     let command = spec.command.as_str();
     if command.contains("${aoe_data_dir}") {
         return crate::session::get_app_dir()
@@ -42,7 +45,7 @@ pub fn command_present_with(spec: &crate::acp::AgentSpec, config: &Config) -> bo
         std::path::Path::new(command).exists()
     } else {
         if let Some(adapter) = spec.adapter_ref() {
-            return pinned_adapter_block(&adapter, config).is_none();
+            return pinned_adapter_block(&adapter, config().borrow()).is_none();
         }
         find_in_path(command).is_some()
     }

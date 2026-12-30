@@ -877,7 +877,7 @@ async fn doctor(
     let mut agent_entries: Vec<AgentDoctorEntry> = Vec::new();
     for row in &rows {
         let (name, spec) = (&row.id, &row.spec);
-        let command_present = command_present_with(spec, &config);
+        let command_present = command_present_with(spec, || &config);
         let version = check_version(
             &registry,
             &config,
