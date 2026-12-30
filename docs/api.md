@@ -525,8 +525,8 @@ sandbox and outlive the Daemon. `index` is 0 to 31, 0 by default; shell 0 is the
 Any signed-in caller may use them, without re-entering the passphrase, as with paired terminals. Plugin and
 session credentials can't. A read-only server answers 403 `read_only` and CityHall mode 403 `cityhall_mode`, an
 index out of range 400. Errors of `POST`, as `AoE-Error-Code` too: 409 `session_not_running` with
-`only_if_running`, and 500 `terminal_failed`. `/container-terminal` also answers 409
-`sandbox_container_in_use`, as `AoE-Error-Code` too, and starts nothing, when the sandbox container would
+`only_if_running`, and 500 `terminal_failed`. Both `POST /container-terminal` and its `live-ws` upgrade answer 409
+`sandbox_container_in_use`, as `AoE-Error-Code` too, and start nothing, when the sandbox container would
 have to be started, restarted or rebuilt while the session's agent is starting or running, or when the
 container changes while the terminal opens. Apple Container reports a container's name as its ID, so a
 replacement under the same name is not detected there.

@@ -1110,15 +1110,6 @@ pub async fn ensure_container_terminal(
             if let Some(response) = lifecycle_rejection(&state, &error) {
                 return response;
             }
-            if error.is::<crate::session::ContainerHeldByWorker>()
-                || error.is::<crate::session::AgentStillStarting>()
-                || error.is::<crate::session::ContainerNotAttachable>()
-            {
-                return crate::server::api::api_error_with_code_header(
-                    crate::daemon::ApiErrorCode::SandboxContainerInUse,
-                    error.to_string(),
-                );
-            }
             if error.is::<crate::session::NativeStoreUnavailable>() {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
