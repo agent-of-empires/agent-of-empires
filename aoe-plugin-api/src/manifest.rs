@@ -3494,6 +3494,41 @@ impl PluginManifest {
                         ),
                     );
                 }
+                if let Some(turns) = &launch.startup_turns {
+                    check(
+                        self.api_version >= 75,
+                        format!(
+                            "agent_integrations[{i}].launch.startup_turns requires api_version >= 75"
+                        ),
+                    );
+                    for (field, list) in [
+                        ("value_options", &turns.value_options),
+                        ("optional_value_options", &turns.optional_value_options),
+                        ("switches", &turns.switches),
+                    ] {
+                        check(
+                            managed_list_ok(list.iter(), managed_option_ok),
+                            format!(
+                                "agent_integrations[{i}].launch.startup_turns.{field} must hold at most 64 distinct entries of at most 64 bytes, each [A-Za-z0-9][-A-Za-z0-9_]* (options start with - or --)"
+                            ),
+                        );
+                    }
+                    let lists = [
+                        &turns.value_options,
+                        &turns.optional_value_options,
+                        &turns.switches,
+                    ];
+                    check(
+                        (0..lists.len()).all(|left| {
+                            (left + 1..lists.len()).all(|right| {
+                                !lists[left].iter().any(|flag| lists[right].contains(flag))
+                            })
+                        }),
+                        format!(
+                            "agent_integrations[{i}].launch.startup_turns declares an option in more than one list"
+                        ),
+                    );
+                }
                 if let Some(model) = &launch.oneshot_cheap_model {
                     check(
                         declaration_word_ok(model) && model.len() <= 128 && !model.starts_with('-'),

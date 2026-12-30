@@ -441,7 +441,10 @@ async fn run(
                 command @ (cli::acp::AcpCommands::Kill { .. }
                 | cli::acp::AcpCommands::Restart { .. }
                 | cli::acp::AcpCommands::Stop { all: false, .. }),
-        }) => return exit_zero(cli::acp::run(command).await),
+        }) => {
+            let profile = cli.profile.as_deref().unwrap_or_default();
+            return exit_zero(cli::acp::run(profile, command).await);
+        }
         Some(Commands::Session {
             command: command @ cli::session::SessionCommands::Attach(_),
         }) => {
@@ -560,7 +563,7 @@ async fn run(
         // state.toml, and on a pre-v021 install v021 strips [app_state] from
         // config.toml without copying it, dropping every other key.
         Some(Commands::Hooks { command }) => cli::hooks::run(&profile, command),
-        Some(Commands::Acp { command }) => cli::acp::run(command).await,
+        Some(Commands::Acp { command }) => cli::acp::run(&profile, command).await,
         Some(Commands::AcpRunner(args)) => agent_of_empires::process::runner::run(*args).await,
         None => {
             let drift_msg = debug_namespace_drift.as_ref().map(|(release, dev)| {

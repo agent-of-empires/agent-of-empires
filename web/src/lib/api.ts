@@ -1125,6 +1125,11 @@ export interface PluginAgentLaunch {
     hook_disabling?: string[];
     hook_disabling_unless?: { option: string; contains: string }[];
   };
+  startup_turns?: {
+    value_options?: string[];
+    optional_value_options?: string[];
+    switches?: string[];
+  };
   fork?: { args: string };
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;

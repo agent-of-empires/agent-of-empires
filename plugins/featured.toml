@@ -204,4 +204,4 @@ versions = {"0.2.3" = "sha256:a1d7d6371a092dcefd6a5562a5af292d58be47c0b36a5c5e0e
 # https://github.com/agent-of-empires/plugin-prime-agent/tree/v0.1.0 @ f4e1233f623771884464d7f6bb561efe11e9a4a9
 [plugins."agent-of-empires.prime-agent"]
 source = "gh:agent-of-empires/plugin-prime-agent"
-versions = {"0.1.0" = "sha256:12c3b709a6b9e2599a7770327df4bf02f75cebc196ec6fa224bc8abf6e87f4e2"}
+versions = {"0.1.0" = "sha256:12c3b709a6b9e2599a7770327df4bf02f75cebc196ec6fa224bc8abf6e87f4e2", "0.1.1" = "sha256:f50de35e81214d25e3bfd1e6d8d9ae7905d72a261ce3353cdcfba308c5628545"}
