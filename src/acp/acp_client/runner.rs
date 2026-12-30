@@ -4,7 +4,7 @@ use tracing::{info, warn};
 
 use super::errors::AcpError;
 use super::resolve_command::{on_agent_path, resolve_agent_command, Unresolved};
-use super::session_sandbox::{build_sandbox_docker_argv, SessionSandbox};
+use super::session_sandbox::{build_sandbox_docker_argv, SandboxArgv, SessionSandbox};
 use super::spawn::{
     apply_claude_store_route, apply_env_filter, host_environment_denyreason, prepend_path_dirs,
     ProxySpec, SpawnConfig,
@@ -148,6 +148,14 @@ fn carrier_environment(config: &SpawnConfig, sandboxed: bool) -> Vec<(String, St
         })
         .cloned()
         .collect()
+}
+
+/// The runner is `docker exec`'s parent: it needs the variables that reach the engine
+/// holding the container, then the values the `-e KEY` flags read, which win as they do
+/// at create.
+fn apply_sandbox_runner_env(cmd: &mut std::process::Command, sandbox: &SandboxArgv) {
+    cmd.envs(crate::containers::ambient_routing_env());
+    cmd.envs(sandbox.inherit_env.iter().map(|(key, value)| (key, value)));
 }
 
 /// A Worker started for a bare adapter name that resolved nowhere can only exit
@@ -509,11 +517,7 @@ pub(super) async fn spawn_runner_detached(
         );
     }
     if let Some(s) = &sandbox_argv {
-        // docker reads each `-e KEY` value from its own process env, so set
-        // them on the runner, which is docker's parent.
-        for (key, value) in &s.inherit_env {
-            cmd.env(key, value);
-        }
+        apply_sandbox_runner_env(cmd.as_std_mut(), s);
     } else if let Some(dir) = &config.artifact_dir {
         // On the host, so point at the host dir; the sandbox path exports the
         // fixed container mount in build_sandbox_docker_argv (#2587).
@@ -715,6 +719,34 @@ mod tests {
 
     use crate::session::test_support::EnvGuard;
     use std::ffi::OsString;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_sandboxed_runner_reaches_the_configured_engine() {
+        let _env = EnvGuard::set(&[
+            ("CONTAINER_HOST", "unix:///second/podman.sock"),
+            ("DOCKER_HOST", "tcp://ambient:2375"),
+        ]);
+        let sandbox = SandboxArgv {
+            docker_binary: "podman".into(),
+            docker_args: Vec::new(),
+            exec_prefix_len: 0,
+            inherit_env: vec![("DOCKER_HOST".into(), "tcp://configured:2375".into())],
+            target_env: None,
+        };
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.env_clear().args([
+            "-c",
+            "printf '%s\\n%s' \"$CONTAINER_HOST\" \"$DOCKER_HOST\"",
+        ]);
+        apply_sandbox_runner_env(&mut cmd, &sandbox);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "unix:///second/podman.sock\ntcp://configured:2375"
+        );
+    }
 
     const XDG: &str = "XDG_RUNTIME_DIR";
     const BUS: &str = "DBUS_SESSION_BUS_ADDRESS";

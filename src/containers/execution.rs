@@ -53,6 +53,14 @@ const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "SSH_AUTH_SOCK",
 ];
 
+/// The Daemon's variables that pick the engine a runtime CLI talks to, for a child whose
+/// environment is cleared.
+pub(crate) fn ambient_routing_env() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+    RUNTIME_ROUTING_KEYS
+        .iter()
+        .filter_map(|&key| std::env::var_os(key).map(|value| (key, value)))
+}
+
 impl RuntimeExecutionSnapshot {
     fn runtime(&self) -> ContainerRuntime {
         match self.kind {
