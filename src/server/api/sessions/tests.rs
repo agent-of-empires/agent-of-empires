@@ -14085,6 +14085,11 @@ async fn a_refused_agent_switch_leaves_the_session_on_its_agent() -> anyhow::Res
         assert_eq!(state.as_deref(), left, "{case}: the container");
         if protects_left {
             assert_eq!(stored.left_sandbox_pins, row.left_sandbox_pins, "{case}");
+            // This fake answers a label with the running state; the real guest is this agent's.
+            let docker = root.path().join("runtime-bin/docker");
+            let script = std::fs::read_to_string(&docker)?
+                .replace("case \"$*\" in ", "case \"$*\" in *Config.Labels*) ;; ");
+            std::fs::write(&docker, script)?;
             let saved = stored.clone();
             tokio::task::spawn_blocking(move || {
                 let mut saved = saved;

@@ -51,6 +51,13 @@ pub(super) enum LeftContainerCheck {
     Recreate,
 }
 
+/// `local://podman` names no store: whether the one `left` saved is not the one `now` saved.
+fn in_other_store(left: &crate::session::SandboxPin, now: &crate::session::SandboxPin) -> bool {
+    left.store
+        .as_ref()
+        .is_some_and(|saved| now.store.as_ref().is_none_or(|now| !saved.is_same(now)))
+}
+
 const UNCHECKED_CONTAINERS: &str =
     "AoE could not check which container this session has, so it removed none. Check that the \
      container engine is running, then try again.";
@@ -636,7 +643,8 @@ impl Instance {
         let before = std::mem::replace(&mut self.sandbox_pin, pin);
         if let Some(now) = &self.sandbox_pin {
             let elsewhere = |left: &crate::session::SandboxPin| {
-                left.container_id != now.container_id && !left.runtime.same_endpoint(&now.runtime)
+                left.container_id != now.container_id
+                    && (!left.runtime.same_endpoint(&now.runtime) || in_other_store(left, now))
             };
             (self.left_sandbox_pins).retain(|left| left.container_id != now.container_id);
             if let Some(mut before) = before.filter(elsewhere) {
@@ -707,15 +715,30 @@ impl Instance {
         if let (true, Some(_), Some(name)) = (recreate, &usual, parked) {
             return Err(two_kept_containers(&container.name, name));
         }
+        // A left one that has the usual name is back.
+        let returned = self
+            .left_sandbox_pins
+            .iter()
+            .any(|left| usual.as_ref() == Some(&left.container_id));
+        // Start replaces one built for another agent, so it stays listed for its settle to keep.
+        let replaced_at_start =
+            recreate && returned && !matches!(self.built_for_other_tool(container), Ok(false));
+        // `local://podman` names no store: only the saved one can say what is gone.
+        let store_here = here.podman_store();
+        let reaches = |left: &crate::session::SandboxPin| {
+            left.runtime.same_endpoint(&here)
+                && (here.endpoint != "local://podman"
+                    || matches!((&left.store, &store_here), (Some(saved), Some(now)) if saved.is_same(now)))
+        };
         // A set-aside one stays listed until it has the usual name again.
         let stays = |left: &crate::session::SandboxPin| {
+            let is_usual = usual.as_ref() == Some(&left.container_id);
             !missing.contains(&left.container_id.as_str())
                 && (asides.iter().any(|(_, id)| *id == left.container_id)
-                    || usual.as_ref() != Some(&left.container_id)
-                        && !left.runtime.same_endpoint(&here))
+                    || is_usual && replaced_at_start
+                    || !is_usual && !reaches(left))
         };
-        let changed = !self.left_sandbox_pins.iter().all(stays);
-        if changed {
+        if !self.left_sandbox_pins.iter().all(stays) {
             self.left_sandbox_pins.retain(stays);
             store.update(|rows, _| {
                 if let Some(row) = rows.iter_mut().find(|row| row.id == self.id) {
@@ -740,7 +763,7 @@ impl Instance {
                 }
             }
         }
-        Ok(changed || recreate && parked.is_some())
+        Ok(recreate && (returned || parked.is_some()))
     }
 
     /// The name of a left container that is set aside.
@@ -772,6 +795,7 @@ impl Instance {
         let mut places = Vec::new();
         let mut parked = Vec::new();
         let mut unnamed_here = false;
+        let mut other_storage = false;
         for left in &self.left_sandbox_pins {
             let observed = now.and_then(|now| {
                 now.parked_for_warning
@@ -780,21 +804,35 @@ impl Instance {
             });
             if let Some(observed) = observed {
                 parked.push(format!("\"{}\"", observed.name));
-            } else if now.is_some_and(|now| left.runtime.same_endpoint(&now.runtime)) {
+            } else if now.is_some_and(|now| {
+                left.runtime.same_endpoint(&now.runtime) && !in_other_store(left, now)
+            }) {
                 unnamed_here = true;
             } else {
                 let local = left.runtime.endpoint.starts_with("local://");
+                let storage = (left.store.as_ref())
+                    .filter(|_| now.is_some_and(|now| left.runtime.same_endpoint(&now.runtime)))
+                    .map(|store| format!(" with storage in {}", store.graph_root));
+                other_storage |= storage.is_some();
                 places.push(format!(
-                    "{}{} (container ID {})",
+                    "{}{}{} (container ID {})",
                     if local { "local " } else { "" },
                     left.runtime.place(),
+                    storage.unwrap_or_default(),
                     left.container_id
                 ));
             }
         }
         let elsewhere = match places.as_slice() {
             [] => None,
-            [place] => Some((format!("its old one was built on {place}"), "that address")),
+            [place] => Some((
+                format!("its old one was built on {place}"),
+                if other_storage {
+                    "that storage"
+                } else {
+                    "that address"
+                },
+            )),
             _ => Some((
                 format!("its old ones were built on {}", places.join(" and ")),
                 "one of those addresses",
@@ -2729,6 +2767,97 @@ mod tests {
             instance.record_sandbox_pin(Some(pin));
             assert_eq!(instance.left_container_count, count, "{at}");
         }
+    }
+
+    /// `local://podman` names no store, so only the saved one can give up a left container.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_left_container_stays_until_its_own_podman_store_answers() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Podman
+        })
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        // `current` picks the store, as an edited storage.conf would. A file is a container:
+        // its name, holding its ID.
+        let script = format!(
+            "#!/bin/sh\ncd '{}'\nstore=$(cat current)\nfor target do :; done\ncase \"$*\" in \
+             *ServiceIsRemote*) echo false;; *GraphRoot*) [ ! -e mute ] && \
+             printf '%s\\nrun\\noverlay\\n{{}}\\n' $store;; ps*) ls $store;; *agent-tool*) ;; \
+             *) cat $store/$target 2>/dev/null || {{ echo 'no such container' >&2; exit 1; }};; \
+             esac\n",
+            root.path().display()
+        );
+        let podman = root.path().join("podman");
+        std::fs::write(&podman, script).unwrap();
+        std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::path_prepended(root.path())
+            .and_unset(&["CONTAINERS_STORAGE_CONF"]);
+
+        let mut row = sandboxed_instance("claude");
+        let container = DockerContainer::from_session_id(&row.id);
+        let runtime = crate::containers::RuntimeExecutionSnapshot::capture(
+            &crate::containers::get_container_runtime(),
+        )
+        .unwrap();
+        let pin = |store: &str, id: &str| crate::session::SandboxPin {
+            runtime: runtime.clone(),
+            container_id: id.into(),
+            store: Some(crate::containers::PodmanStore {
+                graph_root: store.into(),
+                run_root: "run".into(),
+                driver: "overlay".into(),
+                options: Vec::new(),
+            }),
+            parked_for_warning: Vec::new(),
+        };
+        for (store, id) in [("a", "guest-a"), ("b", "guest-b")] {
+            std::fs::create_dir(root.path().join(store)).unwrap();
+            std::fs::write(root.path().join(store).join(&container.name), id).unwrap();
+        }
+        // Left while the session ran elsewhere, and now back on a local Podman.
+        row.sandbox_pin = Some(pin("b", "guest-b"));
+        row.left_sandbox_pins = vec![pin("a", "guest-a")];
+
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        // (configured store, whether it says which one it is, check, leaves containers alone,
+        // the left one stays)
+        use LeftContainerCheck::{Recreate, Start};
+        for (current, mute, check, spares, stays) in [
+            ("b", false, Start, false, true),
+            ("b", false, Recreate, false, true),
+            ("b", true, Recreate, false, true),
+            ("a", false, Recreate, true, false),
+        ] {
+            std::fs::write(root.path().join("current"), current).unwrap();
+            let _ = std::fs::remove_file(root.path().join("mute"));
+            if mute {
+                std::fs::write(root.path().join("mute"), "").unwrap();
+            }
+            let case = format!("{current} mute={mute}");
+            let spared = row
+                .forget_left_container_here(&storage, &container, check)
+                .unwrap();
+            assert_eq!(spared, spares, "{case}");
+            assert_eq!(!row.left_sandbox_pins.is_empty(), stays, "{case}");
+        }
+
+        // A start in another store leaves the container behind, and says where.
+        row.sandbox_pin = Some(pin("a", "guest-a"));
+        row.record_sandbox_pin(Some(pin("b", "guest-b")));
+        assert_eq!(row.left_sandbox_pins, [pin("a", "guest-a")]);
+        let warning = row.left_container_warning().unwrap();
+        assert!(
+            warning.contains("storage in a (container ID guest-a)"),
+            "{warning}"
+        );
+        // One with no saved store is not said to be built elsewhere.
+        row.left_sandbox_pins[0].store = None;
+        let warning = row.left_container_warning().unwrap();
+        assert!(!warning.contains("built on"), "{warning}");
     }
 
     #[test]

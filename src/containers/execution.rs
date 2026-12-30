@@ -55,7 +55,7 @@ pub struct PodmanStore {
 
 impl PodmanStore {
     /// Options say how a store is mounted, not which one it is.
-    fn is_same(&self, other: &Self) -> bool {
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
         (&self.graph_root, &self.run_root, &self.driver)
             == (&other.graph_root, &other.run_root, &other.driver)
     }
@@ -406,6 +406,32 @@ impl RuntimeExecutionSnapshot {
             stderr.trim()
         );
         Ok(output.status.success())
+    }
+
+    /// Deletes exactly the stopped container `id`, whatever holds the session's names. `false`
+    /// when it is not there.
+    pub fn remove_stopped_container(&self, id: &str) -> anyhow::Result<bool> {
+        use super::error::DockerError;
+        let asking = self.asking();
+        let exists = || asking.does_container_exist_with_command(id, &mut self.command(&[]));
+        if !exists()? {
+            return Ok(false);
+        }
+        // Without force, so the runtime refuses one that is running.
+        match self
+            .runtime()
+            .base
+            .remove_with_command(id, false, &mut self.command(&[]))
+        {
+            Ok(()) | Err(DockerError::ContainerNotFound(_)) => Ok(true),
+            // The engine can remove it and the command still fail.
+            Err(error) if matches!(exists(), Ok(false)) => {
+                tracing::warn!(target: "containers.runtime", %error, container = %id,
+                    "removed the pinned sandbox container despite an error");
+                Ok(true)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Checks that the recorded container is stopped, and with `release` deletes it: its folder

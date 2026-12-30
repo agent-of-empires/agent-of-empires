@@ -216,23 +216,23 @@ pub(crate) fn purge_pinned_sandbox_containers(
     if !row.is_sandboxed() {
         return Vec::new();
     }
-    let purge = |pin, removed: &mut bool| {
-        purge_container(row, &pinned_elsewhere(Some(pin))?, remove, removed)
+    let purge = |pin, left, removed: &mut bool| {
+        purge_container(row, &pinned_elsewhere(Some(pin))?, left, remove, removed)
     };
     let mut messages: Vec<_> = (row.sandbox_pin.iter())
-        .filter_map(|pin| purge(pin, pin_removed))
+        .filter_map(|pin| purge(pin, false, pin_removed))
         .collect();
-    messages.extend((row.left_sandbox_pins.iter()).filter_map(|pin| purge(pin, &mut false)));
+    messages.extend((row.left_sandbox_pins.iter()).filter_map(|pin| purge(pin, true, &mut false)));
     messages
 }
 
 fn purge_container(
     row: &super::Instance,
     pin: &SandboxPin,
+    left: bool,
     remove: bool,
     pin_removed: &mut bool,
 ) -> Option<String> {
-    let name = DockerContainer::generate_name(&row.id);
     let deadline = std::time::Instant::now() + RECORDED_STOP_BUDGET;
     let route = &pin.runtime;
     let removed = route
@@ -241,6 +241,11 @@ fn purge_container(
             if !remove {
                 return Ok(false);
             }
+            // A left one is one container, not whatever holds the session's names there.
+            if left {
+                return route.remove_stopped_container(&pin.container_id);
+            }
+            let name = DockerContainer::generate_name(&row.id);
             route.release_stopped_slot(&name, &pin.container_id, true, true)
         });
     match removed {
@@ -253,8 +258,9 @@ fn purge_container(
                 "could not stop or remove the pinned sandbox container");
             Some(format!(
                 "AoE could not remove this session's sandbox container from {}, so it may still \
-                 be there. Remove the container {name} there.",
-                pin.runtime.place()
+                 be there. Remove the container with ID {} there.",
+                pin.runtime.place(),
+                pin.container_id
             ))
         }
     }
@@ -970,6 +976,54 @@ mod tests {
 
     /// A pinned container that cannot be released costs the configured runtime nothing, and a
     /// purge only reports it.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_purge_of_a_left_container_touches_only_that_one() {
+        use crate::session::test_support::{container_file_names, container_files_runtime};
+        let _app = crate::session::test_support::isolate_app_dir();
+        // (what the removal does, whether the user asked to remove)
+        for (removal, remove) in [(":", true), ("exit 1", true), (":", false)] {
+            let root = tempfile::tempdir().unwrap();
+            let id = "0123456789abcdef";
+            let name = DockerContainer::generate_name(id);
+            let (_, pinned) = container_files_runtime(&root.path().join("pinned"), removal);
+            // The left container, and another one under the usual name.
+            for container in [name.as_str(), "parked"] {
+                std::fs::write(pinned.join(container), "true").unwrap();
+            }
+            let (_ambient, _) = container_files_runtime(&root.path().join("ambient"), ":");
+            let (mut pin, _) =
+                crate::session::test_support::fake_sandbox_pin(root.path(), "parked", 0, "");
+            pin.runtime.program = root.path().join("pinned/runtime-bin/docker");
+            let mut row = crate::session::Instance::new("purged", "/tmp/p");
+            row.id = id.into();
+            row.sandbox_info = Some(
+                serde_json::from_value(serde_json::json!({
+                    "enabled": true, "image": "fixture", "container_name": name,
+                }))
+                .unwrap(),
+            );
+            row.left_sandbox_pins = vec![pin];
+
+            let message = purge_pinned_sandbox_containers(&row, remove, &mut false).concat();
+
+            let case = format!("{removal} remove={remove}: {message}");
+            let mut kept = vec![name.clone()];
+            if !remove || removal != ":" {
+                kept.insert(0, "parked".into());
+                kept.sort();
+            }
+            assert_eq!(container_file_names(&pinned), kept, "{case}");
+            let usual = std::fs::read_to_string(pinned.join(&name)).unwrap();
+            assert_eq!(usual.trim(), "true", "{case}");
+            if removal != ":" {
+                assert!(message.contains("parked"), "{case}");
+                assert!(!message.contains(&name), "{case}");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]

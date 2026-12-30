@@ -993,7 +993,7 @@ mod tests {
         type Pin = Option<(&'static str, &'static str)>;
         type Case = (&'static str, Pin, Pin, Pin, usize, bool, Pin);
         #[rustfmt::skip]
-        let cases: [Case; 13] = [
+        let cases: [Case; 14] = [
             ("moved", Some((OLD, "old")), None, None, 0, false, Some((OLD, "old"))),
             ("gone here", Some((HERE, "old")), None, None, 0, false, None),
             ("other address of one engine", Some((OLD, "old")), None, Some((HERE, "old")), 0, true, None),
@@ -1007,6 +1007,7 @@ mod tests {
             ("start next to a set-aside one", Some((HERE, "new")), Some((HERE, "left")), Some((BOTH, "left")), 0, true, Some((HERE, "left"))),
             // Both addresses reach the construction runtime's one resource store.
             ("start through an alias next to a set-aside one", Some((HERE, "new")), Some((ALIAS, "left")), Some((BOTH, "left")), 0, true, Some((ALIAS, "left"))),
+            ("recreate after the set-aside one was removed", Some((HERE, "new")), Some((ALIAS, "left")), Some((BOTH, "left")), 0, true, Some((ALIAS, "left"))),
             ("recreate next to a set-aside one", Some((OLD, "new")), Some((OLD, "left")), Some((BOTH, "left")), 1, true, Some((OLD, "left"))),
         ];
         for (case, pinned, left, here, recreates, reused, left_after) in cases {
@@ -1121,6 +1122,22 @@ mod tests {
                     .unwrap();
                     let _third =
                         crate::session::test_support::EnvGuard::set(&[("DOCKER_HOST", THIRD)]);
+                    // Recreate before any start has seen the removal.
+                    let recreates = case.starts_with("recreate after");
+                    let mut row = row;
+                    if recreates {
+                        let native = store.clone();
+                        row = tokio::task::spawn_blocking(move || {
+                            let generation = row.lifecycle_generation;
+                            let discard = crate::session::OldContainer::Discard;
+                            row.clear_reserved_restart_container(&*native, generation, discard)
+                                .unwrap();
+                            row
+                        })
+                        .await
+                        .unwrap();
+                        assert!(!runtime.path().join("resources/new").exists(), "{case}");
+                    }
                     let exclusion = LaunchExclusion::acquire(state, &row.id, false)
                         .await
                         .unwrap();
@@ -1130,9 +1147,11 @@ mod tests {
                     let row =
                         crate::server::test_support::load_instances_from_disk_for_test("default")
                             .remove(0);
-                    assert!(row.left_sandbox_pins.is_empty());
-                    assert!(row.left_container_warning().is_none());
-                    assert_eq!(row.sandbox_pin.unwrap().container_id, "new");
+                    assert!(row.left_sandbox_pins.is_empty(), "{case}");
+                    assert!(row.left_container_warning().is_none(), "{case}");
+                    let now = row.sandbox_pin.unwrap().container_id;
+                    let expected = if recreates { "built-original" } else { "new" };
+                    assert_eq!(now, expected, "{case}");
                 }
             } else {
                 // The address of the session's container is never one to go back to.
@@ -1215,6 +1234,77 @@ mod tests {
             );
             assert_eq!(row.sandbox_pin.map(|pin| pin.container_id), container_id);
             assert_eq!(row.left_sandbox_pins, [left]);
+        }
+    }
+
+    /// Recreate meets the left container under the usual name, built for the previous agent.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn recreate_keeps_a_returned_container_that_the_start_replaces() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let (runtime, _path) = construction_runtime();
+        let _host = crate::session::test_support::EnvGuard::set(&[("DOCKER_HOST", "fake://here")]);
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut instance = construction_instance(&project);
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let pin = |endpoint: &str, id: &str| {
+            let (mut pin, _) =
+                crate::session::test_support::fake_sandbox_pin(runtime.path(), id, 0, "");
+            pin.runtime.endpoint = endpoint.into();
+            pin
+        };
+        let returned = pin("fake://here", "returned");
+        instance.sandbox_pin = Some(pin("fake://old", "old"));
+        instance.left_sandbox_pins = vec![returned.clone()];
+        let sandbox = instance.sandbox_info.as_mut().unwrap();
+        sandbox.container_id = Some("old".into());
+        let name = sandbox.container_name.clone();
+        seed_running_resource(runtime.path(), "returned", &name);
+        let guest = runtime.path().join("resources/returned");
+        std::fs::write(guest.join("agent"), "previous-agent").unwrap();
+
+        let (state, store) = native(&instance).await;
+        let native = store.clone();
+        tokio::task::spawn_blocking(move || {
+            let generation = instance.lifecycle_generation;
+            let discard = crate::session::OldContainer::Discard;
+            instance
+                .clear_reserved_restart_container(&*native, generation, discard)
+                .unwrap();
+        })
+        .await
+        .unwrap();
+
+        // The first Start replaces it, the second one runs beside it.
+        for start in 0..2 {
+            let row =
+                crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+            assert!(row.left_sandbox_pins.contains(&returned), "{start}");
+            let exclusion = LaunchExclusion::acquire(state.clone(), &row.id, false)
+                .await
+                .unwrap();
+            ensure_container_for_session(store.clone(), row, exclusion)
+                .await
+                .unwrap();
+
+            let row =
+                crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+            assert!(row.left_sandbox_pins.contains(&returned), "{start}");
+            assert_eq!(
+                row.sandbox_pin.as_ref().unwrap().container_id,
+                "built-original"
+            );
+            let parked = std::fs::read_to_string(guest.join("name")).unwrap();
+            assert_ne!(parked, name, "{start}");
+            let warning = row.left_container_warning().unwrap();
+            assert!(warning.contains(&format!("\"{parked}\"")), "{warning}");
         }
     }
 
