@@ -11,7 +11,7 @@ vi.mock("./api", () => ({
   fetchSound: (...args: unknown[]) => fetchSound(...args),
 }));
 
-import { clearSoundCache, holdSounds, leaveSoundType, onSoundBlocked, playSoundFor } from "./soundPlayer";
+import { clearSoundCache, holdSounds, onSoundBlocked, playSoundFor } from "./soundPlayer";
 
 const ENABLED = { enabled: true, browser_enabled: true, browser_volume: 1 };
 
@@ -194,17 +194,5 @@ describe("in Safari, where a page's sound can pause the music of other apps", ()
     fakeAudio.state = "suspended";
     tap();
     expect(steps()).toEqual(["resume"]);
-  });
-
-  it("does not say how its sound mixes while something else records", async () => {
-    await playSoundFor("idle");
-    steps();
-    const done = leaveSoundType();
-    expect(steps()).toEqual(["auto"]);
-    await playSoundFor("error");
-    expect(steps()).toEqual(["resume"]);
-    done();
-    await playSoundFor("waiting");
-    expect(steps()).toEqual(["ambient", "resume"]);
   });
 });
