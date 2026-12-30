@@ -1148,6 +1148,10 @@ mod tests {
         let name = ToolSession::generate_name(ID, unique.name(), "probe");
         let _guard = TmuxTestSession::from_name(&name);
         let tool = ToolSession { name };
+        let _diag = crate::test_diag::on_panic(
+            "a refused owner change",
+            crate::tmux::test_helpers::server_state,
+        );
         tool.create_with_size("/tmp", "sleep 600", None, "default", ID, "probe")
             .unwrap();
         let panes = crate::tmux::batch_pane_metadata().unwrap();
@@ -1220,6 +1224,10 @@ mod tests {
         let name = ToolSession::generate_name(ID, unique.name(), "probe");
         let _guard = TmuxTestSession::from_name(&name);
         let tool = ToolSession { name };
+        let _diag = crate::test_diag::on_panic(
+            "a refused server or token",
+            crate::tmux::test_helpers::server_state,
+        );
         tool.create_with_size("/tmp", "sleep 600", None, "default", ID, "probe")
             .unwrap();
         let panes = crate::tmux::batch_pane_metadata().unwrap();
@@ -1287,6 +1295,10 @@ mod tests {
         let name = ToolSession::generate_name(ID, unique.name(), "probe");
         let _guard = TmuxTestSession::from_name(&name);
         let tool = ToolSession { name };
+        let _diag = crate::test_diag::on_panic(
+            "a refused old receipt",
+            crate::tmux::test_helpers::server_state,
+        );
         tool.create_with_size("/tmp", "sleep 600", None, "default", ID, "probe")
             .unwrap();
         let panes = crate::tmux::batch_pane_metadata().unwrap();

@@ -1525,6 +1525,10 @@ mod tests {
                 birth: crate::process::process_birth_identity(root_pid)?
                     .ok_or_else(|| anyhow::anyhow!("original root vanished before its barrier"))?,
             };
+            let _diag = crate::test_diag::on_panic(
+                "a tool stop that recovers its debt",
+                crate::tmux::test_helpers::server_state,
+            );
             // Freeze a root-only proof before allowing the resistant child to
             // exist. Removing the original root later must not settle that child.
             std::fs::write(&start, "start\n")?;
@@ -1654,6 +1658,10 @@ mod tests {
                 vec![row.clone()],
             );
             let (tool, _guard, original) = prepare_tool_retirement(&row)?;
+            let _diag = crate::test_diag::on_panic(
+                "a stop beside a replacement",
+                crate::tmux::test_helpers::server_state,
+            );
             assert!(crate::tmux::tmux_command()
                 .args(["kill-session", "-t", tool.session_name()])
                 .status()?
@@ -1731,6 +1739,10 @@ mod tests {
         crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
         let row = crate::session::Instance::new("parent cleanup debt", "/tmp");
         let (tool, _guard, original) = prepare_tool_retirement(&row)?;
+        let _diag = crate::test_diag::on_panic(
+            "a whole row cleanup",
+            crate::tmux::test_helpers::server_state,
+        );
         assert!(crate::tmux::tmux_command()
             .args(["kill-session", "-t", tool.session_name()])
             .status()?
@@ -1766,6 +1778,10 @@ mod tests {
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let store = crate::session::Storage::open_unwatched("default")?;
         let (tool, _guard, original) = prepare_tool_retirement(&row)?;
+        let _diag = crate::test_diag::on_panic(
+            "a launch over a debt",
+            crate::tmux::test_helpers::server_state,
+        );
         let click = row.start_tool_with_size_in("probe", None, &store, None, None, true);
         assert!(click.err().unwrap().is::<crate::session::PaneNotRunning>());
         assert!(!original.all_exited()?, "a click does not finish the stop");

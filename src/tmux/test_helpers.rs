@@ -48,19 +48,23 @@ fn wait_for_settled_server() -> Result<(), String> {
     crate::tmux::wait_for_settled_server(std::time::Duration::from_secs(5))
 }
 
-/// The server's answer to `list-sessions`, for a failure's diagnostics. Bounded like any tmux
+/// The server's panes and their processes, for a failure's diagnostics. Bounded like any tmux
 /// command, since a panic that unwinds into it would otherwise wait on a stuck server.
 pub fn server_state() -> String {
-    match crate::tmux::run_tmux_command_with_timeout(
-        crate::tmux::tmux_command().arg("list-sessions"),
-    ) {
+    const PANE_STATE: &str = "#{session_name} #{pane_id} pid=#{pane_pid} command=#{pane_current_command} dead=#{pane_dead}";
+    match crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_command().args([
+        "list-panes",
+        "-a",
+        "-F",
+        PANE_STATE,
+    ])) {
         Ok(out) => format!(
-            "tmux list-sessions: {}, stdout {:?}, stderr {:?}",
+            "tmux list-panes: {}, stdout {:?}, stderr {:?}",
             out.status,
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         ),
-        Err(error) => format!("tmux list-sessions: {error}"),
+        Err(error) => format!("tmux list-panes: {error}"),
     }
 }
 
