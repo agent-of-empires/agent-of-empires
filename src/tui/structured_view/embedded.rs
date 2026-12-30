@@ -826,7 +826,7 @@ mod retained_tests {
                 },
             )
             .unwrap();
-        inst.trash();
+        crate::session::trash::mark_and_trash(&mut inst);
         assert!(matches!(
             crate::session::trash::relocate_worktree_to_trash(&mut inst),
             crate::session::trash::RelocateOutcome::Relocated { .. },

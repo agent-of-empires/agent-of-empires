@@ -1329,7 +1329,7 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
                 - Instance::LIFECYCLE_RESERVATION_TTL
                 - crate::time::Duration::seconds(1),
         )?;
-        row.trash();
+        crate::session::trash::mark_and_trash(&mut row);
         let mut generation = row.lifecycle_generation;
         let stamp = row.trashed_at;
         let trash_id = row.trash_lifecycle_id.clone();
@@ -12936,10 +12936,15 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
             let spare = spare.to_str().unwrap();
             run_git(&bare, &["worktree", "add", "-f", spare, branch]);
         }
-        row.trash();
+        // Older versions did not mark the checkout.
+        if branch == "main" || case.starts_with("older trash") {
+            row.trash();
+        } else {
+            crate::session::trash::mark_and_trash(&mut row);
+        }
         let holding = crate::session::trash::trash_holding_path(&original, &row.id).unwrap();
         if branch == "main" || case.starts_with("older trash") {
-            // Trash does not move a default branch, and older versions did not mark the checkout.
+            // Trash does not move a default branch; an older version did.
             std::fs::create_dir_all(holding.parent().unwrap())?;
             git.move_worktree(&original, &holding)?;
             row.pre_trash_project_path = Some(row.project_path.clone());
@@ -13037,7 +13042,7 @@ async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> a
                 ),
                 "{case}: {refused:?}"
             );
-            assert!(!crate::session::trash::trashed_worktree_location_is_verified(&row));
+            assert!(!crate::session::trash::can_stay_in_place(&row));
         }
         let unrelated = original.join("unrelated");
         if !matches!(case, "returned" | "stale consent" | "row changed") {

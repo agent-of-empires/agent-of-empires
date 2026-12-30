@@ -907,6 +907,8 @@ pub async fn trash_session(
         };
         let native = &retirement.native;
         let store: &dyn crate::session::SessionStore = native;
+        // No checkout may move between its mark and the trash intent.
+        let identity = crate::session::acquire_session_identity_lock()?;
         let title = crate::session::acquire_session_title_lock(&worker_id)?;
         let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&worker_id)?;
         let instance = store.update(|rows, _| {
@@ -935,9 +937,10 @@ pub async fn trash_session(
                 LifecycleOperation::Trash, Instance::LIFECYCLE_RESERVATION_TTL, crate::time::Timestamp::now(),
             )?;
             retirement.generation = Some(row.lifecycle_generation);
-            row.trash();
+            crate::session::trash::mark_and_trash(row);
             Ok(Some((row.clone(), retrying)))
         })?;
+        drop(identity);
         let Some((mut instance, retrying)) = instance else {
             return Ok((crate::session::trash::RelocateOutcome::Skipped, None));
         };
@@ -992,7 +995,7 @@ pub async fn trash_session(
         };
         let terminal = !retrying
             || matches!(outcome, crate::session::trash::RelocateOutcome::Relocated { .. })
-            || crate::session::trash::trashed_worktree_location_is_verified(&instance)
+            || crate::session::trash::can_stay_in_place(&instance)
             || crate::session::trash::trashed_worktree_paths_are_missing(&instance);
         let outcome = if retrying && !terminal && matches!(outcome, crate::session::trash::RelocateOutcome::Skipped) {
             crate::session::trash::RelocateOutcome::Failed {

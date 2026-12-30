@@ -654,7 +654,7 @@ async fn trashed_row_healing_lands_through_the_native_daemon_snapshot() {
         created_at: crate::time::Timestamp::now(),
         base_branch: None,
     });
-    instance.trash();
+    crate::session::trash::mark_and_trash(&mut instance);
     let id = instance.id.clone();
     let holding = crate::session::trash::trash_holding_path(&recorded, &id).unwrap();
     // The move landed, but a crash lost the new path.

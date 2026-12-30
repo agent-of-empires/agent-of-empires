@@ -2178,18 +2178,23 @@ mod tests {
         let app_dir = crate::session::get_app_dir()?;
         crate::tmux::tool_retirement::initialize(&app_dir)?;
         crate::session::purge_owners::initialize(&app_dir)?;
+        let main_repo = app_dir.join("main");
+        let repo = git2::Repository::init(&main_repo)?;
+        let signature = git2::Signature::now("Test", "test@example.com")?;
+        let tree = repo.find_tree(repo.index()?.write_tree()?)?;
+        repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?;
         let checkout = app_dir.join("checkout");
         std::fs::create_dir_all(checkout.join(".git"))?;
         let mut row = crate::session::Instance::new("trashed", &checkout.to_string_lossy());
         row.source_profile = "default".into();
         row.worktree_info = Some(crate::session::WorktreeInfo {
             branch: "trashed".into(),
-            main_repo_path: "/nonexistent/main".into(),
+            main_repo_path: main_repo.to_string_lossy().into_owned(),
             managed_by_aoe: true,
             created_at: crate::time::Timestamp::now(),
             base_branch: None,
         });
-        row.trash();
+        crate::session::trash::mark_and_trash(&mut row);
         let id = row.id.clone();
         let due = crate::session::trash::rows_needing_reconcile(std::slice::from_ref(&row));
         assert_eq!(due, std::slice::from_ref(&id));

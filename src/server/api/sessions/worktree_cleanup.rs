@@ -830,7 +830,7 @@ mod tests {
                 - crate::time::Duration::seconds(1),
         )
         .unwrap();
-        row.trash();
+        crate::session::trash::mark_and_trash(&mut row);
         let mut uncommitted = row.clone();
         assert!(matches!(
             crate::session::trash::relocate_worktree_to_trash(&mut uncommitted),

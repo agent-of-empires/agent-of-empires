@@ -336,15 +336,6 @@ impl GitWorktree {
         Ok(paths)
     }
 
-    /// The checkout holding `branch` unless it is confirmed absent. A stale
-    /// entry whose checkout is gone is skipped; `delete_branch` reaps those.
-    pub(crate) fn live_checkout_for_branch(&self, branch: &str) -> Result<Option<PathBuf>> {
-        Ok(self
-            .worktree_paths_for_branch(branch)?
-            .into_iter()
-            .find(|path| !checkout_confirmed_absent(path.try_exists())))
-    }
-
     /// Unlock and prune the one entry git ties to the branch being deleted.
     /// Git allows one worktree per branch, so this never reaches another live
     /// session's worktree (the over-reap #2414's lock prevents).
@@ -724,69 +715,5 @@ mod tests {
         assert!(!checkout_confirmed_absent(Err(Error::from(
             ErrorKind::PermissionDenied
         ))));
-    }
-
-    #[test]
-    fn live_checkout_for_branch_ignores_vanished_and_absent() {
-        let (dir, _repo) = init_repo();
-        let main = dir.path();
-        let git = GitWorktree::new(main.to_path_buf()).unwrap();
-
-        let live = main.join("wt-live");
-        run_git(
-            main,
-            &["worktree", "add", "-b", "live", live.to_str().unwrap()],
-        );
-        let gone = main.join("wt-gone");
-        run_git(
-            main,
-            &["worktree", "add", "-b", "gone", gone.to_str().unwrap()],
-        );
-        git.lock_worktree(&gone).unwrap();
-        std::fs::remove_dir_all(&gone).unwrap();
-
-        // One branch registered twice: the vanished entry is listed first.
-        let dup_gone = main.join("wt-dup-a");
-        run_git(
-            main,
-            &["worktree", "add", "-b", "dup", dup_gone.to_str().unwrap()],
-        );
-        let dup_live = main.join("wt-dup-b");
-        run_git(
-            main,
-            &[
-                "worktree",
-                "add",
-                "--force",
-                dup_live.to_str().unwrap(),
-                "dup",
-            ],
-        );
-        git.lock_worktree(&dup_gone).unwrap();
-        std::fs::remove_dir_all(&dup_gone).unwrap();
-        let listed = git.worktree_paths_for_branch("dup").unwrap();
-        assert_eq!(listed.len(), 2);
-        assert!(!listed[0].exists() && listed[1].exists(), "{listed:?}");
-        assert_eq!(
-            git.live_checkout_for_branch("dup")
-                .unwrap()
-                .unwrap()
-                .canonicalize()
-                .unwrap(),
-            dup_live.canonicalize().unwrap()
-        );
-
-        for (branch, held) in [("live", true), ("gone", false), ("absent", false)] {
-            let found = git.live_checkout_for_branch(branch).unwrap();
-            assert_eq!(found.is_some(), held, "{branch}");
-        }
-        assert_eq!(
-            git.live_checkout_for_branch("live")
-                .unwrap()
-                .unwrap()
-                .canonicalize()
-                .unwrap(),
-            live.canonicalize().unwrap()
-        );
     }
 }

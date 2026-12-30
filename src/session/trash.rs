@@ -29,8 +29,8 @@ use crate::session::Instance;
 /// cross-device copy that git refuses.
 const TRASH_DIR_NAME: &str = ".aoe-trash";
 
-/// In the admin directory of a checkout that Trash moved: the id of its session. Git keeps the
-/// directory when the checkout moves, so another worktree at the holding path does not have it.
+/// In the admin directory of a session's checkout: the id of that session. Git keeps the directory
+/// when the checkout moves, so another worktree at the same path does not have it.
 const TRASH_MARKER: &str = "aoe-trash-session";
 
 /// Where a trashed session's worktree is parked. `None` when `original` has no
@@ -137,45 +137,85 @@ fn is_protected_default_branch_cached(inst: &Instance, cache: &mut ProtectedBran
     hit
 }
 
-/// Whether a managed worktree's directory has outlived its registration, so
-/// `git worktree move` can only ever answer "not a working tree".
-///
-/// A linked worktree carries a `.git` file naming its admin dir under the main
-/// repo. Pruning that admin dir (or deleting the file) strands the checkout:
-/// the directory is still there, git no longer knows about it, and no retry
-/// changes that. Two `stat`s, no spawn, no error-string sniffing.
-///
-/// Resolution goes through [`crate::git::cleanup::read_linked_worktree_gitdir`]
-/// so the pointer is read the same way everywhere: aoe rewrites every managed
-/// worktree's pointer to a relative target in `create_worktree`, so resolving
-/// it against the process directory instead of the worktree would read a live
-/// checkout as stranded and refuse to relocate it for good.
-///
-/// Only a definite absence counts as gone, for the `.git` entry and for the
-/// admin dir it names. Anything else unreadable is treated as present, since
-/// this decides whether to stop retrying and the sweep runs once per launch, so
-/// guessing "stranded" from a transient stat error suppresses the relocation
-/// until the app is started again.
-fn is_stranded_checkout(worktree: &Path) -> bool {
-    let link = worktree.join(".git");
-    let metadata = match std::fs::symlink_metadata(&link) {
-        Ok(metadata) => metadata,
-        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
-    };
-    if metadata.is_dir() {
-        // A repo of its own, not a linked worktree; nothing to strand.
-        return false;
+fn is_sandboxed(inst: &Instance) -> bool {
+    inst.sandbox_info.as_ref().is_some_and(|s| s.enabled)
+}
+
+/// Trash the row, after recording which checkout is the session's. The mark has to be there before
+/// the trash intent is saved: a retry or a purge does not trust what it finds at a path. A row that
+/// is in the trash already gets no new mark.
+pub fn mark_and_trash(inst: &mut Instance) {
+    if !inst.is_trashed() {
+        if let Err(error) = mark_checkout(inst) {
+            tracing::warn!(
+                target: "session.trash",
+                session = %inst.id,
+                path = %inst.project_path,
+                "could not mark the session's checkout: {error}"
+            );
+        }
     }
-    // `Path::exists` reports false for every error, so a permission or I/O blip on the admin dir
-    // would read a live checkout as stranded.
-    match crate::git::cleanup::read_linked_worktree_gitdir(worktree) {
-        Some(admin) => matches!(admin.try_exists(), Ok(false)),
-        None => false,
+    inst.trash();
+}
+
+/// Mark the checkout at `project_path`, if its `.git` file and git's record name each other.
+fn mark_checkout(inst: &Instance) -> std::io::Result<()> {
+    use std::io::Write;
+    if !is_managed_single_worktree(inst) {
+        return Ok(());
+    }
+    let path = Path::new(&inst.project_path);
+    let Some(admin) = checkout_record(inst, path) else {
+        return Ok(());
+    };
+    // While another record has the mark, the files here are a replacement.
+    if !is_recorded_at(&admin, path) || marked_record(inst)?.is_some_and(|marked| marked != admin) {
+        return Ok(());
+    }
+    // `create_new`: a session that shares the checkout keeps its mark.
+    match std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(admin.join(TRASH_MARKER))
+    {
+        Ok(mut marker) => {
+            let written = marker
+                .write_all(inst.id.as_bytes())
+                .and_then(|()| marker.sync_all());
+            if written.is_err() {
+                let _ = std::fs::remove_file(admin.join(TRASH_MARKER));
+            }
+            written?;
+            std::fs::File::open(&admin)?.sync_all()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
-fn is_sandboxed(inst: &Instance) -> bool {
-    inst.sandbox_info.as_ref().is_some_and(|s| s.enabled)
+fn is_recorded_at(admin: &Path, path: &Path) -> bool {
+    recorded_path(admin)
+        .ok()
+        .flatten()
+        .is_some_and(|recorded| is_same_path(&recorded, path))
+}
+
+/// Whether `path` is this session's checkout: its `.git` file and the record with the session's
+/// mark name each other. A path or a branch proves nothing.
+fn is_verified_checkout(inst: &Instance, path: &Path) -> bool {
+    checkout_record(inst, path)
+        .is_some_and(|admin| is_marked(inst, &admin) && is_recorded_at(&admin, path))
+}
+
+/// Whether a retried Trash may finish with the files at `project_path` left there: they are the
+/// session's checkout, or nothing moves or removes them.
+pub fn can_stay_in_place(inst: &Instance) -> bool {
+    let path = Path::new(&inst.project_path);
+    !is_managed_single_worktree(inst)
+        || is_verified_checkout(inst, path)
+        || (path.exists() && is_protected_default_branch(inst))
+        || (path.exists()
+            && crate::session::deletion::paths_in_use_except(&[&inst.id]).covers(path))
 }
 
 /// Move a freshly-trashed session's managed worktree into the holding area and
@@ -232,6 +272,18 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
             reason: format!("trash holding path {} already exists", target.display()),
         };
     }
+    let moved_back = moved_back_record(inst, &current).filter(|admin| is_marked(inst, admin));
+    if moved_back.is_none() && !is_verified_checkout(inst, &current) {
+        return RelocateOutcome::Failed {
+            reason: format!(
+                "aoe cannot confirm that {} holds this session's checkout, so Trash did not move \
+                 anything. A permanent delete keeps the files there and the branch. If Trash is \
+                 unfinished, move anything there somewhere else (a worktree with `git worktree \
+                 move`) and retry Trash",
+                current.display()
+            ),
+        };
+    }
     if ensure_sandbox_container_released(&inst.id, is_sandboxed(inst)) {
         return RelocateOutcome::Failed {
             reason: "sandbox container still holds the worktree; stop the session first"
@@ -259,15 +311,7 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
             };
         }
     }
-    // Before the move, so that a crash cannot leave the checkout in the trash without it.
-    if let Some(admin) = checkout_record(inst, &current) {
-        if let Err(e) = std::fs::write(admin.join(TRASH_MARKER), &inst.id) {
-            return RelocateOutcome::Failed {
-                reason: format!("mark the checkout in {}: {e}", admin.display()),
-            };
-        }
-    }
-    let warning = if let Some(admin) = moved_back_record(inst, &current) {
+    let warning = if let Some(admin) = moved_back {
         match return_to_holding(&git, &admin, &current, &target) {
             Ok(warning) => warning,
             Err(e) => {
@@ -355,7 +399,7 @@ fn holding_matches_registered_worktree(inst: &Instance, holding: &Path, original
         })
 }
 
-pub fn trashed_worktree_location_is_verified(inst: &Instance) -> bool {
+fn trashed_worktree_location_is_verified(inst: &Instance) -> bool {
     if !is_managed_single_worktree(inst) {
         return true;
     }
@@ -617,6 +661,17 @@ fn unproven_checkout_advice(inst: &Instance, holding: &Path, retry_with: Retry) 
             remove_record(inst, &path)
         );
     }
+    // Without a mark, no files here can be proved to be the checkout.
+    if matches!(retry_with, Retry::Trash)
+        && matches!(marked_record(inst), Ok(None))
+        && (occupied || holding.exists())
+    {
+        return format!(
+            "{why}. Move the files at {original} and {} somewhere else (a worktree with `git \
+             worktree move`) and retry Trash",
+            holding.display()
+        );
+    }
     if occupied && matches!(holding_record(inst), Ok(None)) {
         return format!(
             "{why}. Move those files somewhere else and the session's checkout to {original}, both \
@@ -718,19 +773,32 @@ fn finish_record(inst: &Instance, recorded: &Path) -> String {
     )
 }
 
-/// Whether the files at `holding` are this session's checkout: its marked record and their `.git`
-/// file name each other. The mark goes away with a record that git pruned, so a `.git` file that
-/// names one proves nothing: any other worktree of the repository can have it too.
+/// [`is_verified_checkout`] for the holding area. The mark goes away with a record that git pruned,
+/// so a `.git` file that names one proves nothing: any other worktree of the repository can have it.
 fn holds_own_checkout(inst: &Instance, holding: &Path) -> bool {
     let repo = inst.worktree_info.as_ref().map(|info| &info.main_repo_path);
     if repo.is_some_and(|repo| git2::Repository::open(repo).is_err()) {
         // A purge fails without the repository, and removes nothing.
         return true;
     }
-    holding_record(inst).is_ok_and(|admin| {
-        admin.is_some_and(|admin| {
-            is_marked(inst, &admin) && checkout_record(inst, holding) == Some(admin)
-        })
+    is_verified_checkout(inst, holding)
+}
+
+/// Says why a purge keeps the files at a trashed session's original path, when nothing proves that
+/// they are its checkout. The holding area is [`left_holding_without_git`]'s.
+pub(crate) fn unverified_checkout(inst: &Instance) -> Option<String> {
+    let path = Path::new(&inst.project_path);
+    let unproven = inst.is_trashed()
+        && is_managed_single_worktree(inst)
+        && !is_holding_path(path, &inst.id)
+        && path.exists()
+        && !is_verified_checkout(inst, path);
+    unproven.then(|| {
+        format!(
+            "Files at {} and the branch were kept: aoe cannot confirm that they are this session's \
+             checkout. Check the files before you delete them",
+            path.display()
+        )
     })
 }
 
@@ -1192,25 +1260,15 @@ fn plan_trashed_reconcile_cached(
         if holding_matches_registered_worktree(inst, &holding, &original) {
             return ReconcilePlan::PointAtHolding { holding, original };
         }
-        // Terminal state for a relocation that can never succeed.
-        if is_stranded_checkout(&current) {
-            tracing::warn!(
-                target: "session.trash",
-                session = %inst.id,
-                path = %current.display(),
-                "trashed worktree is no longer registered with its repo; leaving it in place"
-            );
-            return ReconcilePlan::Nothing;
-        }
-        // Relocating answers the same until the user settles git's record. A checkout that the user
-        // took out of the trash goes back only when they retry Trash.
-        if unsaved_move(inst).is_some() || is_moved_back_by_hand(inst, &current) {
-            return ReconcilePlan::Nothing;
-        }
         // A default branch's checkout is never relocated, so planning the move would reserve the
         // row, take its flock, and write twice on every sweep for a relocation that always answers
         // Skipped.
         if is_protected_default_branch_cached(inst, cache) {
+            return ReconcilePlan::Nothing;
+        }
+        // Only a checkout with the session's mark moves on its own. One that the user took out of the
+        // trash goes back when they retry Trash.
+        if !is_verified_checkout(inst, &current) {
             return ReconcilePlan::Nothing;
         }
         // A pane that survived a failed Trash teardown must not lose its checkout. A pending
@@ -1235,16 +1293,15 @@ fn plan_trashed_reconcile_cached(
 /// it mutated the instance (the caller must then persist).
 ///
 /// Two jobs, both idempotent:
-///   - Backfill: a managed worktree trashed before relocation existed (no
-///     `pre_trash_project_path`, worktree still in the active dir) is relocated
-///     into the holding area now.
+///   - Backfill: a marked checkout that Trash could not move yet is relocated into the holding
+///     area now.
 ///   - Heal-after-crash: if `project_path` no longer exists on disk but the
 ///     deterministic holding path does, the move landed but the second persist
 ///     was lost; repoint `project_path` and set `pre_trash_project_path`.
 ///
 /// Best-effort and non-fatal: a git failure logs and leaves the row as-is. A
-/// checkout the repo no longer registers never reaches the move at all, since
-/// the plan step treats it as terminal (#3611).
+/// checkout without the session's mark, such as one the repo no longer registers,
+/// never reaches the move (#3611).
 pub fn reconcile_trashed_location(inst: &mut Instance) -> bool {
     match plan_trashed_reconcile(inst) {
         ReconcilePlan::Nothing => false,
@@ -1740,7 +1797,7 @@ mod tests {
         }
         let (_tmp, mut inst) = default_branch_worktree_instance();
         let original = inst.project_path.clone();
-        inst.trash();
+        mark_and_trash(&mut inst);
         assert_eq!(plan_trashed_reconcile(&inst), ReconcilePlan::Nothing);
         assert!(!reconcile_trashed_location(&mut inst));
 
@@ -1771,7 +1828,7 @@ mod tests {
             })
             .unwrap();
         let original = inst.project_path.clone();
-        inst.trash();
+        mark_and_trash(&mut inst);
 
         let out = relocate_worktree_to_trash(&mut inst);
         assert!(
@@ -1810,7 +1867,7 @@ mod tests {
                     })
                     .unwrap();
             }
-            inst.trash();
+            mark_and_trash(&mut inst);
 
             let out = relocate_worktree_to_trash(&mut inst);
             assert!(
@@ -1853,7 +1910,7 @@ mod tests {
         }
         let (_tmp, mut inst) = real_worktree_instance();
         let original = inst.project_path.clone();
-        inst.trash();
+        mark_and_trash(&mut inst);
 
         let out = relocate_worktree_to_trash(&mut inst);
         assert!(
@@ -1930,7 +1987,7 @@ mod tests {
             return;
         }
         let (_tmp, mut inst) = real_worktree_instance();
-        inst.trash();
+        mark_and_trash(&mut inst);
         let original = inst.project_path.clone();
         let holding = trash_holding_path(Path::new(&original), &inst.id).unwrap();
         let aside = format!("{original}-aside");
@@ -2008,7 +2065,7 @@ mod tests {
         }
         for (path_saved, deleted) in [(true, false), (false, false), (true, true), (false, true)] {
             let (_tmp, mut inst) = real_worktree_instance();
-            inst.trash();
+            mark_and_trash(&mut inst);
             let original = inst.project_path.clone();
             relocate_worktree_to_trash(&mut inst);
             let holding = inst.project_path.clone();
@@ -2087,7 +2144,7 @@ mod tests {
                 created_at: Timestamp::now(),
                 base_branch: None,
             });
-            inst.trash();
+            mark_and_trash(&mut inst);
             let moved = relocate_worktree_to_trash(&mut inst);
             assert!(
                 matches!(moved, RelocateOutcome::Relocated { .. }),
@@ -2194,7 +2251,7 @@ mod tests {
         for prune_admin_dir in [true, false] {
             let (_tmp, mut inst) = real_worktree_instance();
             let original = PathBuf::from(&inst.project_path);
-            inst.trash();
+            mark_and_trash(&mut inst);
             if prune_admin_dir {
                 // The shape #3611 reports: the `.git` file survives and still
                 // names an admin dir that is no longer there.
@@ -2230,7 +2287,7 @@ mod tests {
             return;
         }
         let (_tmp, mut inst) = real_worktree_instance();
-        inst.trash();
+        mark_and_trash(&mut inst);
         let bin = tempfile::tempdir().unwrap();
         let path = std::env::join_paths(
             std::iter::once(bin.path().to_path_buf())
@@ -2267,7 +2324,7 @@ mod tests {
             return;
         }
         let (_tmp, mut inst) = real_worktree_instance();
-        inst.trash();
+        mark_and_trash(&mut inst);
         let suffix = format!("_{}", crate::util::truncate_id(&inst.id, 8));
         assert_eq!(plan_trashed_reconcile(&inst), ReconcilePlan::Relocate);
         for name in [
@@ -2306,7 +2363,7 @@ mod tests {
         }
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
         let (_tmp, mut inst) = real_worktree_instance();
-        inst.trash();
+        mark_and_trash(&mut inst);
         let snapshot = inst.clone();
         let original = inst.project_path.clone();
         storage
@@ -2353,7 +2410,7 @@ mod tests {
         let _tmux = no_tmux_server();
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
         let (_tmp, mut inst) = real_worktree_instance();
-        inst.trash();
+        mark_and_trash(&mut inst);
         let id = inst.id.clone();
         let snapshot = inst.clone();
         storage
@@ -2412,7 +2469,7 @@ mod tests {
         let _tmux = no_tmux_server();
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
         let mut plain = Instance::new("plain", "/tmp/plain");
-        plain.trash();
+        mark_and_trash(&mut plain);
         storage
             .update(|instances, _groups| {
                 instances.push(plain.clone());
@@ -2423,7 +2480,7 @@ mod tests {
         let mut originals = Vec::new();
         for _ in 0..2 {
             let (tmp, mut inst) = real_worktree_instance();
-            inst.trash();
+            mark_and_trash(&mut inst);
             originals.push((inst.id.clone(), inst.project_path.clone()));
             keeps.push(tmp);
             storage
@@ -2502,7 +2559,7 @@ mod tests {
                     .unwrap();
                 assert!(output.status.success(), "{output:?}");
             }
-            inst.trash();
+            mark_and_trash(&mut inst);
             let mut saved = inst.clone();
             let moved = relocate_worktree_to_trash(&mut saved);
             assert!(
@@ -2590,6 +2647,100 @@ mod tests {
         }
     }
 
+    /// Trash saved its intent, then stopped before the checkout moved. Another checkout of the
+    /// branch at the path is not the session's, also once git has no record of the first one.
+    #[test]
+    #[serial_test::serial]
+    fn a_replacement_is_not_adopted_after_trash_stopped_before_the_move() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+        if !git_available() {
+            return;
+        }
+        let (tmp, mut inst) = real_worktree_instance();
+        mark_and_trash(&mut inst);
+        let original = PathBuf::from(&inst.project_path);
+        let info = inst.worktree_info.clone().unwrap();
+        let git = GitWorktree::new(PathBuf::from(&info.main_repo_path)).unwrap();
+        let moved = tmp.path().join("moved");
+        git.move_worktree(&original, &moved).unwrap();
+        let output = std::process::Command::new("git")
+            .args(["worktree", "add", "-f"])
+            .args([original.to_str().unwrap(), &info.branch])
+            .current_dir(&info.main_repo_path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        std::fs::write(original.join("sentinel"), b"replacement").unwrap();
+
+        // With the first record, and after it was removed.
+        for pruned in [false, true] {
+            if pruned {
+                git.remove_worktree(&moved, true).unwrap();
+            }
+            assert_eq!(plan_trashed_reconcile(&inst), ReconcilePlan::Nothing);
+            let retried = relocate_worktree_to_trash(&mut inst.clone());
+            assert!(
+                matches!(retried, RelocateOutcome::Failed { .. }),
+                "{pruned}: {retried:?}"
+            );
+            assert!(!can_stay_in_place(&inst), "{pruned}");
+        }
+        // A retry must not mark it either.
+        mark_and_trash(&mut inst);
+        assert!(!is_verified_checkout(&inst, &original));
+        let result = purge(&inst);
+        assert!(result.success, "{:?}", result.errors);
+        assert!(original.join("sentinel").exists());
+        assert!(git.branch_exists(&info.branch).unwrap());
+    }
+
+    /// The saved holding path and git's record are both gone, as after `mv` and a prune. The branch
+    /// is merged, so only the missing proof keeps it.
+    #[test]
+    #[serial_test::serial]
+    fn purge_keeps_the_branch_of_a_moved_checkout_that_git_pruned() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+        if !git_available() {
+            return;
+        }
+        let (tmp, mut inst) = real_worktree_instance();
+        mark_and_trash(&mut inst);
+        assert!(matches!(
+            relocate_worktree_to_trash(&mut inst),
+            RelocateOutcome::Relocated { .. }
+        ));
+        let info = inst.worktree_info.clone().unwrap();
+        let git = GitWorktree::new(PathBuf::from(&info.main_repo_path)).unwrap();
+        let moved = tmp.path().join("moved");
+        std::fs::rename(&inst.project_path, &moved).unwrap();
+        std::fs::write(moved.join("sentinel"), b"uncommitted").unwrap();
+        git.unlock_worktree(Path::new(&inst.project_path));
+        git.prune_worktrees().unwrap();
+
+        // Also a retry, which finds nothing again.
+        for _ in 0..2 {
+            let result = purge(&inst);
+            assert!(result.success, "{:?}", result.errors);
+            assert!(git.branch_exists(&info.branch).unwrap(), "{result:?}");
+            assert!(moved.join("sentinel").exists());
+        }
+    }
+
+    fn purge(inst: &Instance) -> crate::session::deletion::DeletionResult {
+        crate::session::deletion::perform_deletion(&crate::session::deletion::DeletionRequest {
+            session_id: inst.id.clone(),
+            instance: inst.clone(),
+            delete_worktree: true,
+            delete_branch: true,
+            delete_sandbox: false,
+            force_delete: true,
+            detach_hooks: true,
+            keep_scratch: false,
+        })
+    }
+
     #[test]
     fn purge_removes_relocated_worktree() {
         let _app_guard = crate::session::test_support::isolate_app_dir();
@@ -2600,7 +2751,7 @@ mod tests {
             return;
         }
         let (_tmp, mut inst) = real_worktree_instance();
-        inst.trash();
+        mark_and_trash(&mut inst);
         assert!(matches!(
             relocate_worktree_to_trash(&mut inst),
             RelocateOutcome::Relocated { .. }
@@ -2625,19 +2776,15 @@ mod tests {
             !holding.exists(),
             "relocated worktree should be gone after purge"
         );
+        let info = inst.worktree_info.as_ref().unwrap();
+        let git = GitWorktree::new(PathBuf::from(&info.main_repo_path)).unwrap();
+        assert!(!git.branch_exists(&info.branch).unwrap(), "{result:?}");
     }
 
-    /// Regression: a trashed worktree is relocated + re-locked, then its holding
-    /// checkout is cleared out of band (a manual `.aoe-trash` cleanup, a partial
-    /// prior delete) AND the session's stored `project_path` has diverged from
-    /// git's registered path (a reconcile heal-back / lost persist). The
-    /// worktree cleanup then can't unlock the locked entry by the stored path,
-    /// and `git worktree prune` skips it, so the branch stays "used by worktree"
-    /// and the purge used to fail with only a `Branch:` error, stranding the row
-    /// in the trash forever. The scoped `delete_branch` self-heal must reap the
-    /// entry git names for this branch and let the purge succeed.
+    /// The holding checkout is gone and the row points back at the original path, while git still
+    /// has the locked record.
     #[test]
-    fn purge_recovers_when_project_path_diverged_and_locked_entry_survives() {
+    fn purge_succeeds_and_keeps_the_branch_of_a_checkout_that_is_gone() {
         let _app_guard = crate::session::test_support::isolate_app_dir();
         crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
         if !git_available() {
@@ -2647,7 +2794,7 @@ mod tests {
         let branch = inst.worktree_info.as_ref().unwrap().branch.clone();
         let main_repo = PathBuf::from(&inst.worktree_info.as_ref().unwrap().main_repo_path);
         let original = inst.project_path.clone();
-        inst.trash();
+        mark_and_trash(&mut inst);
         assert!(matches!(
             relocate_worktree_to_trash(&mut inst),
             RelocateOutcome::Relocated { .. }
@@ -2658,8 +2805,7 @@ mod tests {
         // Divergence: the row now points back at the (gone) pre-move original,
         // while git's registered path for the still-locked entry is `holding`.
         inst.project_path = original;
-        // Holding checkout removed out of band; the locked admin entry remains,
-        // so a plain prune cannot reap it and the branch is still held.
+        // Holding checkout gone without git: it may have been moved, so purge must keep the branch.
         std::fs::remove_dir_all(&holding).unwrap();
         let git = GitWorktree::new(main_repo.clone()).unwrap();
         git.prune_worktrees().unwrap();
@@ -2682,13 +2828,10 @@ mod tests {
         );
         assert!(
             result.success,
-            "purge must recover from the stranded locked entry: {:?}",
+            "the hourly purge must not fail on it again (#3171): {:?}",
             result.errors
         );
-        assert!(
-            !git.branch_exists(&branch).unwrap(),
-            "branch must be deleted once the orphan entry is reaped"
-        );
+        assert!(git.branch_exists(&branch).unwrap());
     }
 
     /// Regression (#the-d-key): trashing must run the sandbox container-stop
@@ -2706,7 +2849,7 @@ mod tests {
             return;
         }
         let (_tmp, mut inst) = real_worktree_instance();
-        inst.trash();
+        mark_and_trash(&mut inst);
         let original = PathBuf::from(&inst.project_path);
 
         use std::cell::Cell;
@@ -2762,7 +2905,7 @@ mod tests {
         }
         let (_tmp, mut inst) = real_worktree_instance();
         let original = inst.project_path.clone();
-        inst.trash();
+        mark_and_trash(&mut inst);
         assert!(matches!(
             relocate_worktree_to_trash(&mut inst),
             RelocateOutcome::Relocated { .. }

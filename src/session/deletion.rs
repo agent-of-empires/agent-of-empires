@@ -2180,7 +2180,7 @@ fn stage_collect_preserved_worktrees(
             Some(kept)
         } else {
             // Pruning would cut off a checkout that the user moved, and any commit only its branch has.
-            crate::session::trash::left_holding_without_git(instance).map(|holding| {
+            let left = crate::session::trash::left_holding_without_git(instance).map(|holding| {
                 let why = if holding.exists() {
                     format!(
                         "Files at {} and the branch were kept: git does not confirm that the files \
@@ -2192,7 +2192,8 @@ fn stage_collect_preserved_worktrees(
                 };
                 let settle = crate::session::trash::settle_record(instance, &holding);
                 format!("{why}. {settle}")
-            })
+            });
+            left.or_else(|| crate::session::trash::unverified_checkout(instance))
         };
         if let Some(kept) = kept {
             if preserved_worktree_paths.insert(path) {
@@ -2282,6 +2283,37 @@ fn cleanup_options(request: &DeletionRequest, allow_root_cleanup: bool) -> Workt
     }
 }
 
+/// `None` when the branch is gone already.
+fn kept_branch_of_missing_checkout(main_repo: &Path, branch: &str, path: &Path) -> Option<String> {
+    use super::environment::shell_escape;
+    let git = GitWorktree::new(main_repo.to_path_buf());
+    if git
+        .as_ref()
+        .is_ok_and(|git| matches!(git.branch_exists(branch), Ok(false)))
+    {
+        return None;
+    }
+    let recorded = git.and_then(|git| git.worktree_path_for_branch(branch));
+    let next = match recorded {
+        // The command would delete a checkout that is there.
+        Ok(Some(recorded)) if recorded.exists() => {
+            format!("git records it checked out at {}", recorded.display())
+        }
+        Ok(Some(recorded)) => format!(
+            "once you no longer need it, run `git -C {} worktree remove -f -f {}` and delete the \
+             branch",
+            shell_escape(&main_repo.to_string_lossy()),
+            shell_escape(&recorded.to_string_lossy())
+        ),
+        _ => "delete it with git once you no longer need it".to_string(),
+    };
+    Some(format!(
+        "Branch '{branch}' kept: there was no checkout at {} to remove, so it may have been moved; \
+         {next}",
+        path.display()
+    ))
+}
+
 fn stage_remove_worktrees_and_branches(
     request: &DeletionRequest,
     repos: &[super::WorkspaceRepo],
@@ -2307,8 +2339,9 @@ fn stage_remove_worktrees_and_branches(
         tracing::debug!(target: "session.delete", branch = %b, main_repo = %r.display(), "perform_deletion: branch_to_delete resolved");
     }
 
-    // A branch is eligible only after its own checkout was removed.
+    // A branch is eligible only after this attempt removed its own checkout.
     let mut main_worktree_removed = false;
+    let mut missing_checkout = None;
     // Keyed by worktree path, not repo name: two workspace repos can share a
     // name, and the path is what uniquely identifies the removed worktree.
     let mut removed_session_worktrees: std::collections::HashSet<PathBuf> =
@@ -2318,10 +2351,19 @@ fn stage_remove_worktrees_and_branches(
         if let Some(wt_info) = &request.instance.worktree_info {
             if wt_info.managed_by_aoe {
                 let worktree_path = PathBuf::from(&request.instance.project_path);
-                if !preserved_worktree_paths.contains(&worktree_path) {
+                // Nothing there is not a removal: the checkout may have been moved. A trashed
+                // session's record of it then stays too.
+                let present = worktree_path.exists();
+                let preserved = preserved_worktree_paths.contains(&worktree_path);
+                if !present && !preserved {
+                    missing_checkout = Some(worktree_path.clone());
+                }
+                if !preserved {
                     let main_repo = PathBuf::from(&wt_info.main_repo_path);
 
                     match GitWorktree::new(main_repo.clone()) {
+                        // An absent checkout may only have been moved, so its record stays.
+                        Ok(_) if !present => {}
                         Ok(git_wt) => {
                             if let Err(errs) = remove_managed_worktree(
                                 &git_wt,
@@ -2361,7 +2403,9 @@ fn stage_remove_worktrees_and_branches(
                 continue;
             }
             let main_repo = PathBuf::from(&repo.main_repo_path);
+            let present = worktree_path.exists();
             match GitWorktree::new(main_repo.clone()) {
+                Ok(_) if !present => {}
                 Ok(git_wt) => {
                     match remove_managed_worktree(
                         &git_wt,
@@ -2492,25 +2536,25 @@ fn stage_remove_worktrees_and_branches(
             ));
         } else if main_worktree_removed {
             match GitWorktree::new(main_repo.clone()) {
-                Ok(git_wt) => {
-                    if let Ok(Some(path)) = git_wt.live_checkout_for_branch(&branch) {
-                        tracing::debug!(target: "session.delete", branch = %branch, path = %path.display(), "perform_deletion: branch held by a live worktree, keeping it");
-                        messages.push(format!(
-                            "Branch '{branch}' kept; checked out at {}",
-                            path.display()
-                        ));
-                    } else if let Err(e) = git_wt.delete_branch(&branch) {
-                        tracing::debug!(target: "session.delete", branch = %branch, error = %e, "perform_deletion: delete_branch returned error");
-                        errors.push(format!("Branch: {}", e));
-                    } else {
-                        messages.push(format!("Branch '{}' deleted", branch));
-                    }
-                }
+                Ok(git_wt) => match git_wt.worktree_path_for_branch(&branch) {
+                    // Also a record without a directory: that checkout may only have been moved.
+                    Ok(Some(path)) => messages.push(format!(
+                        "Branch '{branch}' kept; git records it checked out at {}",
+                        path.display()
+                    )),
+                    Ok(None) => match git_wt.delete_branch(&branch) {
+                        Ok(()) => messages.push(format!("Branch '{}' deleted", branch)),
+                        Err(e) => errors.push(format!("Branch: {}", e)),
+                    },
+                    Err(e) => errors.push(format!("Branch: {}", e)),
+                },
                 Err(e) => {
                     tracing::debug!(target: "session.delete", main_repo = %main_repo.display(), error = %e, "perform_deletion: GitWorktree::new failed");
                     errors.push(format!("Branch: {}", e));
                 }
             }
+        } else if let Some(path) = missing_checkout {
+            messages.extend(kept_branch_of_missing_checkout(&main_repo, &branch, &path));
         } else {
             tracing::debug!(target: "session.delete",
                 "perform_deletion: skipping branch deletion (worktree preserved or not removed)"
@@ -2539,7 +2583,7 @@ fn stage_remove_worktrees_and_branches(
             // removed.
             if !removed_session_worktrees.contains(&PathBuf::from(&repo.worktree_path)) {
                 messages.push(format!(
-                    "Branch '{}' ({}) kept; its worktree was preserved",
+                    "Branch '{}' ({}) kept; its worktree was not removed",
                     repo.branch, repo.name
                 ));
                 continue;
@@ -2556,10 +2600,12 @@ fn stage_remove_worktrees_and_branches(
                 continue;
             }
             if let Ok(git_wt) = GitWorktree::new(main_repo) {
-                if let Ok(Some(path)) = git_wt.live_checkout_for_branch(&repo.branch) {
-                    tracing::debug!(target: "session.delete", branch = %repo.branch, path = %path.display(), "perform_deletion: workspace branch held by a live worktree, keeping it");
+                let recorded = git_wt.worktree_path_for_branch(&repo.branch);
+                if let Err(e) = &recorded {
+                    errors.push(format!("Branch ({}): {}", repo.name, e));
+                } else if let Ok(Some(path)) = recorded {
                     messages.push(format!(
-                        "Branch '{}' ({}) kept; checked out at {}",
+                        "Branch '{}' ({}) kept; git records it checked out at {}",
                         repo.branch,
                         repo.name,
                         path.display()
@@ -5078,7 +5124,7 @@ mod tests {
                 result
                     .messages
                     .iter()
-                    .any(|m| m.contains("kept; checked out at")),
+                    .any(|m| m.contains("git records it checked out at")),
                 "messages: {:?}",
                 result.messages
             );
@@ -5387,7 +5433,7 @@ mod tests {
                 }
                 owner.source_profile = "priority".into();
                 if case != "not trashed" {
-                    owner.trash();
+                    crate::session::trash::mark_and_trash(&mut owner);
                 }
                 FAIL_HIDE_FOR_PURGE.with(|fail| fail.set(case == "trashed, not moved"));
                 Storage::new_unwatched("priority")
