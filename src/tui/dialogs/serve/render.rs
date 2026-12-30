@@ -839,11 +839,17 @@ fn render_active(
             None,
         ));
     }
-    if let Some((code, _)) = one_time {
+    if let Some((code, link)) = one_time {
         rows.push((
             1,
             labeled("Code: ", code.clone(), accent.bold()),
             Some(("Code: ", code.chars().count() as u16, code.clone())),
+        ));
+        const COPY: &str = "click to copy";
+        rows.push((
+            1,
+            labeled("Link: ", COPY.to_owned(), accent),
+            Some(("Link: ", COPY.len() as u16, link.to_owned())),
         ));
     }
     let qr_at = rows.len();
@@ -877,7 +883,7 @@ fn render_active(
     }
     if one_time.is_some() {
         let (height, note) = wrapped(Line::styled(
-            "Works once, for two minutes. A new one follows.",
+            "Works once, for two minutes. Don't send it to anyone. A new one follows.",
             dimmed,
         ));
         rows.push((height, note, None));
@@ -1427,11 +1433,19 @@ mod tests {
         assert!(draws_qr(&buf));
         assert!(!screen.contains("token"), "{screen}");
         assert!(screen.contains("URL: https://host.tailnet.ts.net/ "));
+        let link = "https://host.tailnet.ts.net/login#code=BCDF-GHJK";
+        assert!(view
+            .mouse
+            .borrow()
+            .copies
+            .iter()
+            .any(|((_, copied), _)| copied == link));
         for width in [80, 40] {
             let screen = small(&view, width);
             for shown in [
                 "Open the address on any device and type the code, then choose Allow here.",
                 "Code: BCDF-GHJK",
+                "Link: click to copy",
                 "Make the window larger to see a QR code.",
                 "A new one follows.",
                 "URL: https://host.tailnet.ts.net/ ",

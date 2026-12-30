@@ -29,6 +29,7 @@ for (const size of [
           id: "one",
           code: CODE,
           address: "https://aoe.example.com",
+          link: `https://aoe.example.com/login#code=${CODE}`,
           qr_svg: SVG,
           expires_in_secs: 120,
         },
@@ -46,6 +47,7 @@ for (const size of [
     const dialog = page.getByTestId("add-device");
     await expect(dialog.getByRole("img")).toBeInViewport({ ratio: 1 });
     await expect(dialog.getByText(CODE)).toBeInViewport({ ratio: 1 });
+    await expect(dialog.getByRole("button", { name: "Copy link" })).toBeInViewport({ ratio: 1 });
     state = claimed;
     await expect(dialog.getByTestId("add-device-number")).toHaveText("47");
     await dialog.getByRole("button", { name: "Allow" }).click();

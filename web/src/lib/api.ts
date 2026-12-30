@@ -3467,6 +3467,8 @@ export interface NewDeviceCode {
   id: string;
   code: string;
   address: string;
+  /** What the QR code holds. */
+  link: string;
   /** Null from a Daemon built without the dashboard. */
   qr_svg: string | null;
   expires_in_secs: number;
