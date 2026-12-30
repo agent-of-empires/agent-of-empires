@@ -70,14 +70,21 @@ function useRoomAboveComposer(ref: RefObject<HTMLElement | null>, open: boolean,
     };
     const sizes = new ResizeObserver(fit);
     fit();
+    // A lazy or new view mounts its composer under an open menu, which no size change reports.
+    const mounts = new MutationObserver(() => {
+      // A streaming terminal mutates all the time: with no composer at all, do nothing.
+      if (!watched?.isConnected && document.querySelector("[data-composer-bar]")) fit();
+    });
+    mounts.observe(document.body, { childList: true, subtree: true });
     viewport?.addEventListener("resize", fit);
     viewport?.addEventListener("scroll", fit);
     return () => {
       sizes.disconnect();
+      mounts.disconnect();
       viewport?.removeEventListener("resize", fit);
       viewport?.removeEventListener("scroll", fit);
     };
-    // The items change with the Session, which is when a composer may first appear.
+    // The items change with the Session, which may show another kept view's composer.
   }, [ref, open, items]);
 }
 

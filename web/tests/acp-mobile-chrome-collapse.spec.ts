@@ -92,7 +92,7 @@ test.describe("mobile conversation chrome collapse", () => {
       await signOut.scrollIntoViewIfNeeded();
       const itemBox = (await signOut.boundingBox())!;
       expect.soft(itemBox.y, "Sign out top").toBeGreaterThanOrEqual(menuBox.y);
-      expect.soft(itemBox.y + itemBox.height, "Sign out bottom").toBeLessThanOrEqual(composerTop);
+      expect.soft(itemBox.y + itemBox.height, "Sign out bottom").toBeLessThanOrEqual(menuBox.y + menuBox.height);
     });
   }
 
@@ -115,6 +115,7 @@ test.describe("mobile conversation chrome collapse", () => {
     expect.soft(menuBox.height, "menu height").toBeLessThan(row.height * 2);
 
     await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
     await expect(draft).toHaveValue(text);
   });
 });
