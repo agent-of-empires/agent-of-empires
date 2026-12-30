@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { fetchSpeech, sendSpeechFixes, type SpeechStatus, type SpeechText } from "../lib/api";
 import { dictate, fixesIn, NOTHING_DICTATED } from "../lib/speechFixes";
 import { microphoneInUse, NoSound, startRecorder, type Recorder } from "../lib/speechRecorder";
@@ -72,15 +72,29 @@ export function useDictation(
   /** What cancel brings back. */
   const original = useRef({ text: "", caret: 0 });
 
-  const learn = (status: SpeechStatus | "refused" | null) => {
+  /** The reads of the status so far, and the newest whose answer counted. An older one says nothing any more. */
+  const reads = useRef({ asked: 0, counted: 0 });
+  const readsAreOld = () => {
+    reads.current.counted = reads.current.asked;
+  };
+  const learn = (status: SpeechStatus | "refused" | null, read: number) => {
+    if (!status || read <= reads.current.counted) return;
+    reads.current.counted = read;
     if (status === "refused") return setOffered(false);
-    if (!status) return;
     setConfigured(!!status.connection);
+    // Opened by a tap that came before this answer.
+    if (status.connection) setSetupOpen(false);
+  };
+  const look = () => {
+    const read = ++reads.current.asked;
+    return fetchSpeech().then((status) => {
+      learn(status, read);
+      return status;
+    });
   };
   /** Another tab may have changed the Speech server since, so each recording asks. */
   const policy = async () => {
-    const status = await fetchSpeech();
-    learn(status);
+    const status = await look();
     if (!status) return null;
     const connection = status === "refused" ? null : status.connection;
     const suggestions = status === "refused" ? null : status.suggestions;
@@ -106,9 +120,17 @@ export function useDictation(
   };
   useEffect(() => {
     if (!enabled) return;
-    void fetchSpeech().then(learn);
+    void look();
     return drop;
   }, [enabled]);
+  // Speech may have been set up elsewhere meanwhile: in another tab, or in the phone app's own settings.
+  const lookAgain = useEffectEvent(() => void look());
+  useEffect(() => {
+    if (!enabled || configured) return;
+    const again = () => lookAgain();
+    window.addEventListener("focus", again);
+    return () => window.removeEventListener("focus", again);
+  }, [enabled, configured]);
   // `scope` names the text being written into; another one drops the recording.
   useEffect(() => drop, [scope]);
 
@@ -168,6 +190,7 @@ export function useDictation(
     enter("idle");
     if (!result.ok) {
       if (result.code === "speech_not_configured") {
+        readsAreOld();
         setConfigured(false);
         setSetupOpen(true);
       }
@@ -304,8 +327,11 @@ export function useDictation(
     },
     closeSetup: (connected: boolean) => {
       setSetupOpen(false);
-      if (connected) setConfigured(true);
-      void fetchSpeech().then(learn);
+      if (connected) {
+        readsAreOld();
+        setConfigured(true);
+      }
+      void look();
     },
   };
 }

@@ -137,7 +137,7 @@ export function TerminalSwitcherButton(props: TerminalSwitcherProps) {
       {open &&
         placement &&
         createPortal(
-          <div ref={menuRef} style={placement.position} className="z-50">
+          <div ref={menuRef} data-closes-on-escape style={placement.position} className="z-50">
             <TerminalSwitcherMenu {...props} maxHeight={placement.maxHeight} onDone={() => setOpen(false)} />
           </div>,
           document.body,
@@ -156,7 +156,7 @@ export function TerminalSwitcherOverlay({ onClose, ...props }: TerminalSwitcherP
   });
   return (
     <div className="fixed inset-x-0 top-[15vh] z-50 flex justify-center px-4 pointer-events-none">
-      <div ref={ref} className="pointer-events-auto">
+      <div ref={ref} data-closes-on-escape className="pointer-events-auto">
         <TerminalSwitcherMenu {...props} onDone={onClose} />
       </div>
     </div>

@@ -918,7 +918,8 @@ pub async fn update_settings(
         SettingsLayer::Profile(name) => Some(name),
         SettingsLayer::Machine => None,
     };
-    save_settings_patch(
+    let unused_sessions = patch.0.pointer("/session/unused_sessions").is_some();
+    let response = save_settings_patch(
         state.clone(),
         namespace,
         profile,
@@ -927,7 +928,14 @@ pub async fn update_settings(
         loopback,
         WriteStamp::from_headers(&headers),
     )
-    .await
+    .await;
+    if unused_sessions {
+        // So the list a Client reads next has the marks this setting gives. A tmux that hangs
+        // doesn't hold up the answer.
+        let look = crate::server::unused::look(&state);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), look).await;
+    }
+    response
 }
 
 /// Stage an exposure change that must outlive the Daemon serving this request.
@@ -1447,7 +1455,9 @@ pub async fn apply_cityhall_bundle(
         }
     };
     if bundle.plugins.is_empty() {
+        let writing = state.acp_supervisor.mcp_write();
         let applied = tokio::task::spawn_blocking(move || {
+            let _writing = writing;
             crate::session::cityhall_bundle::apply_base(&bundle)
         })
         .await;

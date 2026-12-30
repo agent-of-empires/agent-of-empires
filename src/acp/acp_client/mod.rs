@@ -64,7 +64,10 @@ pub use resolve_command::{
 pub(crate) use runner::wrap_in_scope;
 pub use session_sandbox::{effective_launch_env, SessionSandbox};
 pub(crate) use session_sandbox::{known_container_workdir, SandboxLayout};
-pub(crate) use spawn::{host_environment_denyreason, provider_env_denyreason};
+pub(crate) use spawn::{
+    allowlisted_env_pairs_for, host_environment_denyreason, prepend_path_dirs,
+    provider_env_denyreason,
+};
 pub use spawn::{ProxyFailurePolicy, ProxySpec, SpawnConfig};
 pub use turns::{CancelClaim, CancelOutcome, StopClaim, TurnProbe, TurnTracker};
 
@@ -79,7 +82,7 @@ use crate::acp::terminal_handler::TerminalManager;
 use crate::daemon::PromptAttachmentKind;
 use agent_client_protocol::v1::schema::{
     AudioContent, BlobResourceContents, ContentBlock, EmbeddedResource, EmbeddedResourceResource,
-    ImageContent, McpServer, TextContent,
+    ImageContent, McpServer, TextContent, TextResourceContents,
 };
 use agent_client_protocol::ByteStreams;
 use std::collections::HashMap;
@@ -135,16 +138,16 @@ pub struct AcpClient {
     inbound: Option<mpsc::Receiver<Event>>,
     cmd_tx: Option<mpsc::Sender<ClientCmd>>,
     pending_responders: PendingResponders,
-    /// Kills an in-proc agent when the client drops.
     _child: Option<Arc<Mutex<tokio::process::Child>>>,
-    /// The pinned adapter version's lease, released once the in-proc agent has exited.
-    _adapter_lease: Option<spawn::AdapterLease>,
+    /// Before `_agent`, so that Prime's cleanup still finds its tree.
+    _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
+    /// Kills an in-proc agent when the client drops.
+    _agent: Option<spawn::InProcAgent>,
     /// The detached runner this client launched, which its lease owns.
     runner_pid: Option<u32>,
     pub native_store: Option<crate::session::ExecutionBinding>,
     connection_shutdown: tokio_util::sync::CancellationToken,
     connection_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
     turns: Arc<TurnTracker>,
@@ -437,7 +440,7 @@ impl Launch {
             cmd_tx: Some(cmd_tx),
             pending_responders,
             _child: child,
-            _adapter_lease: None,
+            _agent: None,
             runner_pid: None,
             native_store: None,
             connection_shutdown: shutdown,
@@ -466,7 +469,7 @@ impl AcpClient {
             cmd_tx,
             pending_responders: Arc::new(Mutex::new(HashMap::new())),
             _child: None,
-            _adapter_lease: None,
+            _agent: None,
             runner_pid: None,
             native_store: None,
             connection_shutdown: tokio_util::sync::CancellationToken::new(),
@@ -771,6 +774,7 @@ impl AcpClient {
             mode: ConnectMode::Fresh {
                 stored_acp_session_id: config.stored_acp_session_id.clone(),
                 seed_history_replay: config.seed_history_replay,
+                require_load: config.require_load,
                 fork_from: config.fork_from.clone(),
                 prior_conversation: config.prior_conversation,
                 logged_subagents: config.logged_subagents.clone(),
@@ -854,7 +858,7 @@ impl AcpClient {
         let transport = ByteStreams::new(write_half.compat_write(), read_half.compat());
         let events = mpsc::channel(64);
         let (mut client, ready_rx) = launch.start(events, transport, Some(child.clone()), None);
-        client._adapter_lease = spawn::AdapterLease::hold(adapter_lease, &child);
+        client._agent = Some(spawn::InProcAgent::hold(adapter_lease, &child));
         client._prime_runtime = prime_runtime.map(|mut guard| {
             guard.1 = Some(child.clone());
             guard
@@ -949,7 +953,10 @@ impl AcpClient {
     /// split context or double-load a busy session. `in_flight_turn` lets the
     /// runner's cached completion finish the adopted turn, with a resume-idle
     /// fallback so the UI cannot stay "thinking".
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Adoption takes an existing session identity alongside transport and launch context"
+    )]
     pub async fn attach(
         socket_path: PathBuf,
         cwd: PathBuf,
@@ -1142,10 +1149,21 @@ impl AcpClient {
                 PromptAttachmentKind::Resource => {
                     // The bytes never leave the daemon; the uri only names them.
                     let uri = format!("attachment:///{}", att.id);
-                    let blob = BlobResourceContents::new(data, uri).mime_type(mime);
-                    ContentBlock::Resource(EmbeddedResource::new(
-                        EmbeddedResourceResource::BlobResourceContents(blob),
-                    ))
+                    let is_text = mime.starts_with("text/") || mime == "application/json";
+                    let text = if is_text {
+                        String::from_utf8(att.data.clone()).ok()
+                    } else {
+                        None
+                    };
+                    let contents = match text {
+                        Some(text) => EmbeddedResourceResource::TextResourceContents(
+                            TextResourceContents::new(text, uri).mime_type(mime),
+                        ),
+                        None => EmbeddedResourceResource::BlobResourceContents(
+                            BlobResourceContents::new(data, uri).mime_type(mime),
+                        ),
+                    };
+                    ContentBlock::Resource(EmbeddedResource::new(contents))
                 }
             });
         }

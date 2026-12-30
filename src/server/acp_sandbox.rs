@@ -386,17 +386,25 @@ case "$1" in
     exec) exit 1 ;;
     run)
         shift
-        name= workdir= generation= agent= fingerprint=
+        name= workdir= generation= agent= fingerprint= mounts=
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 --name) name=$2; shift 2 ;;
                 -w) workdir=$2; shift 2 ;;
+                -v)
+                    case "$2" in
+                        /*:*)
+                            target=${2#*:}
+                            mounts="$mounts${mounts:+,}{\"Type\":\"bind\",\"Source\":\"${2%%:*}\",\"Destination\":\"${target%%:*}\",\"RW\":true}" ;;
+                    esac
+                    shift 2 ;;
                 --label)
                     case "$2" in
                         com.agent-of-empires.sandbox-store-generation=*) generation=${2#*=} ;;
                         com.agent-of-empires.agent-tool=*) agent=${2#*=} ;;
                         com.agent-of-empires.mount-fingerprint=*) fingerprint=${2#*=} ;;
                         com.agent-of-empires.workspace-root=*) wsroot=${2#*=} ;;
+                        com.agent-of-empires.shared-credential-mounts=*) shared=${2#*=} ;;
                     esac
                     shift 2 ;;
                 *) shift ;;
@@ -416,6 +424,8 @@ case "$1" in
         printf '%s' "$agent" > "$resource/agent"
         printf '%s' "$fingerprint" > "$resource/fingerprint"
         if [ -n "${wsroot+x}" ]; then printf '%s' "$wsroot" > "$resource/root"; fi
+        if [ -n "${shared+x}" ]; then printf '%s' "$shared" > "$resource/shared"; fi
+        printf '[%s]' "$mounts" > "$resource/mounts"
         printf '%s' true > "$resource/running"
         printf '%s\n' "$id"
         ;;
@@ -951,11 +961,13 @@ mod tests {
         seed_running_resource(runtime.path(), "old", &name);
         let resource = runtime.path().join("resources/old");
         std::fs::write(resource.join("running"), "false").unwrap();
-        std::fs::write(
-            resource.join("mounts"),
-            r#"[{"Type":"bind","Source":"/nonexistent/elsewhere","Destination":"/workspace/project","RW":true}]"#,
-        )
-        .unwrap();
+        let mounts = serde_json::json!([
+            {"Type": "bind", "Source": "/nonexistent/elsewhere",
+             "Destination": "/workspace/project", "RW": true},
+            {"Type": "bind", "Source": claude.join("sandbox-v2/.credentials.json"),
+             "Destination": "/root/.claude/.credentials.json", "RW": true},
+        ]);
+        std::fs::write(resource.join("mounts"), mounts.to_string()).unwrap();
         let (_state, store) = native(&instance).await;
         let launch = |mut instance: Instance, store: Arc<NativeSessionStore>| async move {
             tokio::task::spawn_blocking(move || {
@@ -1000,6 +1012,76 @@ mod tests {
         preflight(instance.clone(), store.clone()).await.unwrap();
         assert!(launch(instance, store).await.unwrap());
         assert!(!resource.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_stopped_container_is_reused_only_with_the_credential_bind_the_launch_selects() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let app = crate::session::test_support::isolate_app_dir();
+        let claude = app.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let login = crate::session::sandbox_login::claude::fixtures::credential(u64::MAX / 2);
+        std::fs::write(claude.join(".credentials.json"), &login).unwrap();
+        let (runtime, _path) = construction_runtime();
+        // `security` misses, so no test reads the Keychain.
+        let security = runtime.path().join("bin/security");
+        std::fs::write(&security, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut instance = construction_instance(&project);
+        instance.tool = "claude".into();
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let (_state, store) = native(&instance).await;
+        let managed = claude.join("sandbox-v2");
+        let private = managed.join(&instance.id).join(".credentials.json");
+        let running = runtime.path().join("resources/built-original/running");
+        let mut placed_on_create = false;
+        // The explicit file bound over the credential, and whether a container is created.
+        for (step, (explicit, creates)) in [
+            (Some("explicit.json"), true),
+            (Some("explicit.json"), false),
+            (Some("other.json"), true),
+            (None, true),
+            (None, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let extra_volumes = explicit
+                .map(|name| {
+                    let source = managed.join(name);
+                    std::fs::create_dir_all(&managed).unwrap();
+                    std::fs::write(&source, &login).unwrap();
+                    format!("{}:/root/.claude/.credentials.json", source.display())
+                })
+                .into_iter()
+                .collect::<Vec<_>>();
+            crate::session::config::update_config(|config| {
+                config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                config.sandbox.extra_volumes = extra_volumes;
+            })
+            .unwrap();
+            if step > 0 {
+                std::fs::write(&running, "false").unwrap();
+            }
+            let (launched, _, created) = construct_for_test(store.clone(), instance).await;
+            instance = launched;
+            assert_eq!(created, creates, "step {step}");
+            match step {
+                0 => {
+                    placed_on_create = private.is_file();
+                    std::fs::write(&private, &login).unwrap();
+                }
+                1 | 2 => assert_eq!(std::fs::read_to_string(&private).unwrap(), login),
+                _ => {}
+            }
+        }
+        assert!(placed_on_create);
     }
 
     #[cfg(unix)]

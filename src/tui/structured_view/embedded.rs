@@ -604,6 +604,7 @@ impl EmbeddedView {
     /// shows. A pending approval re-grabs focus on the next reconcile.
     pub fn activate(&mut self) {
         self.active = true;
+        self.state.set_opened(true);
         if matches!(self.state.focus, super::input::Focus::Transcript) {
             self.state.focus = super::input::Focus::Composer;
         }
@@ -616,6 +617,7 @@ impl EmbeddedView {
     /// leaving it up would paint an unclosable panel over the home preview.
     pub fn deactivate(&mut self) {
         self.active = false;
+        self.state.set_opened(false);
         self.state.close_plugin_pane();
     }
 
@@ -821,6 +823,7 @@ mod retained_tests {
                     output: Vec::new(),
                     completed_at: at,
                     async_subagent: false,
+                    output_redacted: false,
                 },
             )
             .unwrap();
@@ -1014,6 +1017,7 @@ mod retained_tests {
                 output: Vec::new(),
                 completed_at: at,
                 async_subagent: false,
+                output_redacted: false,
             },
         );
         state.transcript.set_rows(model.into_rows());
@@ -1173,6 +1177,7 @@ mod retained_tests {
                         output: blocks,
                         completed_at: at,
                         async_subagent: false,
+                        output_redacted: false,
                     },
                 );
                 state.transcript.set_rows(model.into_rows());
@@ -1312,6 +1317,7 @@ mod retained_tests {
                         output: blocks.clone(),
                         completed_at: crate::time::Timestamp::now(),
                         async_subagent: false,
+                        output_redacted: false,
                     },
                 );
                 state.transcript.set_rows(model.into_rows());

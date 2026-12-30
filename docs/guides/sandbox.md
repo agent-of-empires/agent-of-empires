@@ -43,7 +43,7 @@ environment = ["ANTHROPIC_API_KEY"]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions (except `aoe add --fork-from` and a Structured view fork of a sandboxed session, which inherit the source session's sandbox, and the TUI's Structured view fork of a host session, which asks to run on the host instead). Overridable per project. `aoe add --no-sandbox` skips it for one non-fork session. If the sandbox is on this way but no container runtime is available, `aoe add` and the MCP `create_session` tool create a host session without a warning, unless `required` is on. |
+| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions (except `aoe add --fork-from` and a Structured view fork of a sandboxed session, which inherit the source session's sandbox, the TUI's Terminal view fork of a sandboxed Claude session, which opens with the sandbox on, and the TUI's Structured view fork of a host session, which asks to run on the host instead). Overridable per project. `aoe add --no-sandbox` skips it for one non-fork session. If the sandbox is on this way but no container runtime is available, `aoe add` and the MCP `create_session` tool create a host session without a warning, unless `required` is on. |
 | `required` | `false` | Refuse to create or start a session outside a sandbox (see [Requiring a sandbox](#requiring-a-sandbox)). Global only, and the dashboard can't change it |
 | `default_image` | (unset) | Image to run. Unset runs the [`aoe-sandbox` image](#available-images) tagged with your AoE version |
 | `allow_image_pull` | `true` | Let the web dashboard and the TUI pull a newer sandbox image on the host through the Daemon, as the daemon user. Off, they show the pull command to run instead. Global only, and the dashboard can't turn it on; pulling is always blocked in read-only and CityHall mode |
@@ -75,7 +75,7 @@ AoE creates containers with `--init`, so PID 1 is a small init that cleans up or
 required = true
 ```
 
-With `required` on in the global `config.toml`, the Daemon refuses to create or start a session outside a sandbox, whether the request comes from the CLI, the TUI, the web dashboard, MCP or a plugin. No profile, project or repository can turn it off. A new session that names no choice is sandboxed, and without a working container runtime it fails instead of falling back to the host. `POST /api/sessions` still has to ask for one with `"sandbox": true`, except for a Structured view fork of a sandboxed session. `aoe add --fork-from`, and Structured view Fork in the dashboard and the TUI, follow their source session, so forking a host session is refused. A plugin's `sessions.create` and a suggestion's Start are always sandboxed, including from a preset saved with the sandbox off.
+With `required` on in the global `config.toml`, the Daemon refuses to create or start a session outside a sandbox, whether the request comes from the CLI, the TUI, the web dashboard, MCP or a plugin. No profile, project or repository can turn it off. A new session that names no choice is sandboxed, and without a working container runtime it fails instead of falling back to the host. `POST /api/sessions` still has to ask for one with `"sandbox": true`, except for a Structured view fork of a sandboxed session. `aoe add --fork-from`, and Structured view Fork in the dashboard and the TUI, follow their source session, so forking a host session is refused. A Terminal view fork of a host Claude session is refused too, while one of a sandboxed Claude session works. A plugin's `sessions.create` and a suggestion's Start are always sandboxed, including from a preset saved with the sandbox off.
 
 Only `required` itself is read for this, so a mistake elsewhere in `config.toml` does not block host sessions. A `config.toml` that cannot be parsed, or a `required` that is not `true` or `false`, refuses them, since it may hold the requirement.
 
@@ -244,14 +244,40 @@ store in it. Inside one session, a store holds the files of one agent. When
 that ran one of them in a sandbox is switched to the other, AoE refuses to start,
 restart or switch it before it stops or removes anything. The message names both
 agents and the directory. Two names for one agent, such as `claude` and a custom
-agent that runs Claude, can share a store.
+agent that runs Claude, can share a store. A custom agent that is later set to run
+a different agent is refused in the same way.
 
-Either switch the session back, or give the new agent its own directory in
-`session.agent_config_dir`. It then gets a new store there, without the session's
-earlier conversation; the old store is kept. A session where both agents already
-ran in one store, which earlier versions allowed, is refused for both until one of
-them has its own directory. A refused session keeps its files: AoE does not move,
-refresh or delete its store, and `aoe migrate` leaves it pending.
+Either switch the session back, or start a new session for the other agent, which
+needs no setting. You can also give that agent its own directory in
+`session.agent_config_dir`, but the entry is not only for this session: every
+sandbox session that uses it moves to the new directory the next time its stopped
+container starts, and leaves its earlier conversation behind. The old stores are
+kept. An entry belongs to one agent name, so a custom agent has its own, and a
+profile can set its own too. Host sessions also use the entry, except that a Claude
+conversation stays in the directory it recorded. A refused session keeps its files:
+AoE does not move, refresh or delete its store, and `aoe migrate` leaves it pending.
+
+v1.31.0 let two agents run in one store. An agent that AoE recorded setting up in
+that store can go on using it. The other one is refused if it has no such record;
+giving it its own directory does not affect the first agent. If both have one, both
+go on sharing the store.
+
+When several agents were set to one directory, a v1.31.0 record names all of them and
+not the one that ran. It still counts for one agent in two cases:
+
+- AoE still has a terminal conversation recorded for that agent in the store.
+- v1.31.0 moved an existing session to its own store, and saved with it a command that
+  runs the agent directly, such as `claude --model opus`, or a built-in agent without a
+  custom command. This covers only the agent the session was set to at that time.
+
+The name of the agent is not enough, because `session.agent_detect_as` could have had it
+run another one. A saved command that is a wrapper, sets variables first or uses shell
+syntax does not tell either. A session that v1.31.0 created has no saved command, so there
+only a recorded conversation counts. In all other cases AoE refuses that store to every
+agent without a record of its own, even if its settings never changed. Start a new
+session, or give the agent its own directory as above. The old files are kept. A record
+that names a single agent always counts, so agents that each use their own directory, as
+they do by default, are not affected.
 
 An agent that already has a conversation in the session cannot find it after its
 directory changes. In Structured view it starts a new conversation. In a terminal,
@@ -312,11 +338,11 @@ When the shared file holds no credential, the next start or refresh seeds it fro
 
 Claude Code empties both tokens after failed authentication, making the shared file eligible for seeding again (in `host_seed` mode). Simultaneous refreshes can still conflict: the losing container may empty the shared file and lose the winner's new token.
 
-To seed from a new host login, stop every Claude sandbox, delete only `sandbox-v2/.credentials.json`, and start one. Older containers are recreated when stopped; a running one must be stopped before relaunch. `/logout` in any sandbox revokes all sandboxes' tokens but cannot remove the mounted file; log in again to replace the revoked credential.
+To seed from a new host login, stop every Claude sandbox, delete only `sandbox-v2/.credentials.json`, and start one. Older containers are recreated when stopped; a running one must be stopped before relaunch. A stopped container is also recreated when an `extra_volumes` change puts another file over the credential. `/logout` in any sandbox revokes all sandboxes' tokens but cannot remove the mounted file; log in again to replace the revoked credential.
 
 AoE reads at most 1 MiB of the shared file, the host `.credentials.json` and the Keychain entry. A host file or Keychain entry over that cap is never seeded. A shared file over the cap, or one AoE cannot read, is kept as it is: AoE neither seeds nor merges into it. With `separate_login` a launch then waits with "sandbox login required" and `aoe sandbox login` refuses the file. To start over, stop every Claude sandbox, delete `sandbox-v2/.credentials.json`, then start one (`host_seed`) or log in again (`separate_login`).
 
-A session's own copy from an earlier layout (`sandbox-v2/<instance-id>/.credentials.json`) over the cap is never folded in. With `host_seed`, while the shared file holds no usable credential and the session's launch authenticates with it (no variable such as `ANTHROPIC_API_KEY` selects another route), that session refuses to start with an error that names the copy and the cap. The same holds when the shared file is itself over the cap or unreadable: the error then names both files. AoE leaves both files as they are either way, and a launch that authenticates another way still starts. Delete the copy (and an unusable shared file) to seed from the host login, or delete an unusable shared file, switch to `separate_login` and run `aoe sandbox login`. A refused start, restart or recreate keeps the existing container. When a stopped session has yet to move to its private store and could be refused this way, `aoe migrate` leaves it and its container unchanged, whichever way it authenticates, and names the file to delete; its next start decides.
+A session's own copy from an earlier layout (`sandbox-v2/<instance-id>/.credentials.json`) over the cap is never folded in. With `host_seed`, while the shared file holds no usable credential and the session's launch authenticates with it (no variable such as `ANTHROPIC_API_KEY` selects another route), that session refuses to start with an error that names the copy and the cap. The same holds for a copy AoE cannot read, and when the shared file is itself over the cap or unreadable: the error then names both files. A copy that does hold a usable login is also protected: when the shared file holds none and AoE cannot add that login to it (the shared file is over the cap, unreadable or not writable, or the merged file would be over the cap), the session refuses to start. Then stop the other sandboxes, delete only the shared file, and start the session to seed it from the copy. AoE leaves both files as they are either way, and a launch that authenticates another way still starts. For a copy AoE cannot read, make it readable if its permissions are the cause, or delete it (and an unusable shared file) to seed from the host login, or delete an unusable shared file, switch to `separate_login` and run `aoe sandbox login`. A refused start, restart or recreate keeps the existing container. When a stopped session has yet to move to its private store and could be refused this way, `aoe migrate` leaves it and its container unchanged, whichever way it authenticates, and names what to delete; its next start decides.
 
 #### Separate sandbox login
 

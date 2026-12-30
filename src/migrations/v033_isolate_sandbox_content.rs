@@ -211,6 +211,13 @@ pub(crate) fn structured_reset_pending(instance: &crate::session::Instance, agen
     })
 }
 
+pub(crate) fn terminal_reset_pending(instance: &crate::session::Instance, agent: &str) -> bool {
+    instance
+        .sandbox_content_resets
+        .iter()
+        .any(|reset| reset.tool == instance.tool && reset.agent == agent && reset.terminal.pending)
+}
+
 pub(crate) struct AcpLaunchContext {
     pub(crate) profile: String,
     pub(crate) stored_session_id: Option<String>,
@@ -317,11 +324,7 @@ pub(crate) fn prepare_terminal_launch_context(
     instance: &mut crate::session::Instance,
     agent: &str,
 ) -> Result<Option<(String, Vec<String>)>> {
-    if !instance.is_sandboxed()
-        || !instance.sandbox_content_resets.iter().any(|reset| {
-            reset.tool == instance.tool && reset.agent == agent && reset.terminal.pending
-        })
-    {
+    if !instance.is_sandboxed() || !terminal_reset_pending(instance, agent) {
         return Ok(None);
     }
     let generation = instance.lifecycle_generation;
@@ -1048,14 +1051,80 @@ fn row_roots(
     container_config::sandbox_content_roots(tool, Some(command), &config.session, home, id)
 }
 
+/// The agent of the conversation `tool` has in the `launched` stores, and those
+/// stores.
+fn recorded_agent(
+    row: &Value,
+    tool: &str,
+    launched: &[ContentRoot],
+) -> Result<Option<(&'static str, Vec<PathBuf>)>> {
+    let conversation = match row.get("tool").and_then(Value::as_str) {
+        Some(current) if current == tool => Some(row),
+        _ => row
+            .get("prior_tool_session_ids")
+            .and_then(|prior| prior.get(tool)),
+    };
+    let execution = conversation
+        .and_then(|slot| slot.pointer("/agent_session_binding/execution"))
+        .filter(|execution| !execution.is_null())
+        .map(crate::session::ExecutionBinding::deserialize)
+        .transpose()?
+        .filter(|execution| execution.filesystem == "host");
+    let Some(execution) = execution else {
+        return Ok(None);
+    };
+    let holds = |path: &PathBuf| execution.stores.iter().any(|store| store.starts_with(path));
+    let paths: Vec<_> = launched.iter().map(|root| root.path.clone()).collect();
+    let paths: Vec<_> = paths.into_iter().filter(holds).collect();
+    let ran = crate::agents::native_definition(&execution.agent);
+    Ok(ran
+        .filter(|_| !paths.is_empty())
+        .map(|ran| (ran.name, paths)))
+}
+
+/// The agent v1.31.0 ran `tool` as, when the row saved in its receipt proves it. It
+/// saved the command only for the current tool of a session it moved, and ran a
+/// built-in one with an empty command by its own binary. The tool's name proves
+/// nothing, as the settings could have it run another agent.
+fn planned_agent(planned: &Value, tool: &str) -> Option<&'static str> {
+    if planned.get("tool").and_then(Value::as_str) != Some(tool) {
+        return None;
+    }
+    match planned.get("command").and_then(Value::as_str)? {
+        "" => crate::agents::native_definition(tool).map(|agent| agent.name),
+        command => crate::session::Instance::directly_run_agent(tool, command),
+    }
+}
+
+/// The agent that ran `receipt`'s tool, when its plan names several. Only history
+/// tells: the conversation in the store, or the command saved in the plan.
+fn receipt_agent(
+    row: &Value,
+    receipt: &Receipt,
+    launched: &[ContentRoot],
+) -> Result<Option<&'static str>> {
+    Ok(match recorded_agent(row, &receipt.tool, launched)? {
+        Some((ran, _)) => Some(ran),
+        None => planned_agent(&receipt.retired_identity, &receipt.tool),
+    })
+}
+
 /// Refuse `launched`, the roots of one agent, when the session `row` already
 /// has another agent in one of them. Its history is the finished transactions
 /// of the stores still in place, which also know an agent that left no
 /// conversation, and the agents the row names. Those count at the directory
-/// each is set to now, unless every transaction of the agent was elsewhere.
+/// each is set to now, unless every transaction of the agent was elsewhere or
+/// the tool has its own.
+/// An agent with its own transaction in a store may stay: v1.31.0 let two share
+/// one, and an agent refused here never gets a transaction.
+///
+/// A transaction of v1.31.0 can name several agents. Unless [`receipt_agent`]
+/// knows which one ran, its store may hold the files of any of them, so it
+/// refuses every agent without its own transaction.
 fn refuse_second_agent(
     app: &Path,
     row: &Value,
+    tool: &str,
     launched: &[ContentRoot],
     home: &Path,
     config: &crate::session::Config,
@@ -1066,42 +1135,59 @@ fn refuse_second_agent(
     };
     let mut earlier = Vec::new();
     let mut published = Vec::new();
+    let mut finished = BTreeSet::new();
+    let mut own = Vec::new();
     let id = row.get("id").and_then(Value::as_str);
     for receipt in committed_receipts(app, id.context("sandbox row has no id")?)? {
-        let roots = row_roots(&receipt.retired_identity, &receipt.tool, home, config)?;
-        let Some(agent) = agent_of(&roots) else {
-            continue;
-        };
+        let resolved = receipt_agent(row, &receipt, launched)?;
         for part in receipt.roots {
             if part.published.is_none() {
                 continue;
             }
+            let roles = part.root.roles.iter();
+            let named: BTreeSet<_> = roles
+                .filter_map(|role| container_config::content_role_agent(role))
+                .collect();
+            let single = named.first().filter(|_| named.len() == 1).copied();
+            let ran = single.or(resolved);
             if identity(&part.root.path)? == part.published {
-                earlier.push((agent, part.root.path.clone()));
+                let agents = ran.map_or_else(|| named.into_iter().collect(), |ran| vec![ran]);
+                earlier.push((agents, part.root.path.clone()));
+                if ran == Some(agent) {
+                    own.push(part.root.path.clone());
+                }
             }
-            published.push((agent, part.root.path));
+            published.extend(ran.map(|ran| (ran, part.root.path)));
+            finished.insert(receipt.tool.clone());
         }
     }
     for tool in row_tools(row) {
+        if let Some((ran, paths)) = recorded_agent(row, &tool, launched)? {
+            earlier.extend(paths.into_iter().map(|path| (vec![ran], path)));
+            continue;
+        }
         let roots = row_roots(row, &tool, home, config)?;
         let Some(agent) = agent_of(&roots) else {
             continue;
         };
-        let known = published.iter().any(|(other, _)| *other == agent);
+        let known = finished.contains(&tool) || published.iter().any(|(other, _)| *other == agent);
         for root in roots {
             let used = (agent, root.path);
             if !known || published.contains(&used) {
-                earlier.push(used);
+                earlier.push((vec![used.0], used.1));
             }
         }
     }
-    for root in launched {
-        let other = |(other, path): &&(&str, PathBuf)| *other != agent && *path == root.path;
+    for root in launched.iter().filter(|root| !own.contains(&root.path)) {
+        let other = |(agents, path): &&(Vec<&str>, PathBuf)| {
+            *path == root.path && agents.iter().any(|other| *other != agent)
+        };
         if let Some((earlier, _)) = earlier.iter().find(other) {
             return Err(container_config::SharedConfigDir {
                 folder: root.host.clone(),
-                earlier,
+                earlier: earlier.clone(),
                 launched: agent,
+                tool: tool.to_owned(),
             }
             .into());
         }
@@ -1149,7 +1235,14 @@ pub(crate) fn check_launched_agent(
         &instance.id,
     )?;
     let row = serde_json::to_value(instance)?;
-    refuse_second_agent(&crate::session::get_app_dir()?, &row, &roots, &home, config)
+    refuse_second_agent(
+        &crate::session::get_app_dir()?,
+        &row,
+        tool,
+        &roots,
+        &home,
+        config,
+    )
 }
 
 /// The command `row` stores for `tool`: its own when `tool` is the row's
@@ -2657,7 +2750,7 @@ fn migrate_target_with(
     {
         return Ok(false);
     }
-    if let Err(refused) = refuse_second_agent(app, &row, &roots, home, &config) {
+    if let Err(refused) = refuse_second_agent(app, &row, tool, &roots, home, &config) {
         // A journal kept here would refuse the separate directory too. One that
         // began publishing is finished instead.
         if !forget_journal(app, id, tool)? {
@@ -3030,7 +3123,7 @@ fn unlaunched_refusal(id: &str, starts: bool) -> Result<Option<String>> {
         let tool = row.get("tool").and_then(Value::as_str).unwrap_or_default();
         let roots = row_roots(&row, tool, &home, &config)?;
         if starts {
-            if let Err(error) = refuse_second_agent(&app, &row, &roots, &home, &config) {
+            if let Err(error) = refuse_second_agent(&app, &row, tool, &roots, &home, &config) {
                 let shared = error.downcast::<container_config::SharedConfigDir>()?;
                 return Ok(Some(shared.not_moved()));
             }
@@ -5783,19 +5876,103 @@ mod tests {
         assert_eq!(launch(), 2);
     }
 
+    /// v1.31.0 refused no second agent and certified a store for every agent set
+    /// to its directory, so only a launch that added one left a receipt. That
+    /// receipt has the whole row only when v1.31.0 `moved` an existing store.
+    fn admit_as_v1_31(
+        instance: &crate::session::Instance,
+        launched: &str,
+        moved: bool,
+        config: &crate::session::Config,
+    ) {
+        let app = crate::session::get_app_dir().unwrap();
+        let home = dirs::home_dir().unwrap();
+        let row = serde_json::to_value(instance).unwrap();
+        let mut root = row_roots(&row, launched, &home, config).unwrap().remove(0);
+        for tool in ["claude", "codex"] {
+            let other = row_roots(&row, tool, &home, config).unwrap().remove(0);
+            if other.path == root.path && !root.roles.contains(&other.roles[0]) {
+                root.roles.extend(other.roles);
+            }
+        }
+        root.roles.sort();
+        let roots = [root];
+        if roots_ready(&app, &instance.id, launched, &roots).unwrap() {
+            return;
+        }
+        let minimal = serde_json::json!({"id": instance.id, "tool": launched});
+        let planned = if moved { &row } else { &minimal };
+        let (path, mut receipt) = checked_receipt(&app, planned, launched, &roots).unwrap();
+        fs::create_dir_all(&roots[0].path).unwrap();
+        receipt.roots[0].published = identity(&roots[0].path).unwrap();
+        receipt.phase = Phase::Committed;
+        certify_receipt(&app, &receipt).unwrap();
+        archive_receipt(&path, &receipt).unwrap();
+    }
+
+    #[test]
+    fn only_a_saved_command_names_the_agent_v1_31_ran() {
+        let session = |tool: &str| serde_json::json!({"id": "s", "tool": tool});
+        // A session v1.31.0 created, then the parked tool of one it moved.
+        assert_eq!(planned_agent(&session("claude"), "claude"), None);
+        let mut parked = session("codex");
+        parked["command"] = "".into();
+        assert_eq!(planned_agent(&parked, "claude"), None);
+
+        for (tool, command, agent) in [
+            ("claude", "", Some("claude")),
+            ("work", "", None),
+            ("work", "claude", Some("claude")),
+            ("work", "codex --model x", Some("codex")),
+            ("work", "\"claude\" --model x", Some("claude")),
+            ("work", "'claude'", Some("claude")),
+            ("claude", "'claude'", Some("claude")),
+            ("claude", "codex", None),
+            ("claude", "wrap claude", None),
+            ("work", "wrap claude", None),
+            ("work", "'wrap claude'", None),
+            ("work", "env claude", None),
+            ("work", "FOO=1 claude", None),
+            ("work", "FOO=1 'claude'", None),
+            ("work", "/opt/claude", None),
+            ("work", "claude; codex", None),
+            ("work", "'claude'; codex", None),
+            ("work", "claude 'x", None),
+        ] {
+            let mut planned = session(tool);
+            planned["command"] = command.into();
+            planned["detect_as"] = tool.into();
+            assert_eq!(planned_agent(&planned, tool), agent, "{tool}: {command}");
+        }
+    }
+
     /// Each session has its own store in a shared config directory, so only a
     /// session that ran another agent there is refused, even one that left no
     /// conversation. `+` starts another session, `-` gives the tool its own
-    /// directory, `=` the shared one again, `!` marks a refusal.
+    /// directory, `=` the shared one again, `~` has the custom agents run Codex,
+    /// `!` marks a refusal. v1.31.0 creates the store at `*`, at `@` with a recorded
+    /// conversation, moves the store of a parked agent at `&`, and that of a session
+    /// with a saved Claude command at `^`.
     #[test]
     #[serial_test::serial]
     fn a_store_is_refused_only_to_a_second_agent_of_its_own_session() {
         for launches in [
             "codex +claude +codex",
-            "claude codex! claude",
             "codex claude! -claude codex",
-            "claude work claude",
             "-codex claude =codex! claude",
+            "@claude @codex claude codex! claude -codex",
+            "-codex @claude =@codex claude codex",
+            "-codex *claude =*codex claude codex!",
+            "*claude claude! codex! -claude",
+            "*claude *codex claude! codex!",
+            "@claude -view claude codex!",
+            "work ~work! claude codex!",
+            "@work work codex! ~work! claude",
+            "*view view! ~view! claude! -view",
+            "~@work *claude work claude!",
+            "-view &claude claude!",
+            "^claude claude codex!",
+            "^view view claude codex!",
         ] {
             let temporary = tempfile::tempdir().unwrap();
             let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
@@ -5805,32 +5982,69 @@ mod tests {
             let point = |tool: &str, folder: &str| {
                 crate::session::config::update_config(|config| {
                     let session = &mut config.session;
-                    session.custom_agents.insert("work".into(), "claude".into());
+                    for custom in ["work", "view"] {
+                        session.custom_agents.insert(custom.into(), "wrap".into());
+                    }
                     let folder = home.join(folder).to_str().unwrap().to_owned();
                     session.agent_config_dir.insert(tool.into(), folder);
                 })
                 .unwrap();
             };
-            for tool in ["claude", "codex", "work"] {
+            let work_runs = |agent: &str| {
+                crate::session::config::update_config(|config| {
+                    for custom in ["work", "view"] {
+                        let runs = &mut config.session.agent_execution_as;
+                        runs.insert(custom.into(), agent.into());
+                    }
+                })
+                .unwrap();
+            };
+            for tool in ["claude", "codex", "work", "view"] {
                 point(tool, ".claude");
             }
+            work_runs("claude");
             let new = || crate::session::Instance::new("s", project.to_str().unwrap());
             let mut instance = new();
             for launch in launches.split(' ') {
-                let tool = launch.trim_matches(['+', '-', '=', '!']);
+                let tool = launch.trim_matches(['+', '-', '=', '~', '*', '@', '&', '^', '!']);
                 if launch.starts_with('+') {
                     instance = new();
                 } else if launch.starts_with('-') {
                     point(tool, "own");
                 } else if launch.starts_with('=') {
                     point(tool, ".claude");
+                } else if launch.starts_with('~') {
+                    work_runs("codex");
                 }
-                let mut next = instance.clone();
-                next.swap_tool(tool);
                 let config = crate::session::Config::load().unwrap();
-                let selection = container_config::ContainerAgentSelection::new(tool, None);
-                let admitted = check_launched_agent(&next, selection, &config)
-                    .and_then(|()| admit_fresh_instance(&next).map(drop));
+                let mut next = instance.clone();
+                if launch.starts_with('&') {
+                    next.detect_as = "codex".into();
+                    admit_as_v1_31(&next, tool, true, &config);
+                    continue;
+                }
+                if next.tool != tool {
+                    next.command.clear();
+                }
+                next.swap_tool(tool);
+                if launch.starts_with('^') {
+                    next.command = "claude --model x".into();
+                    next.detect_as = "codex".into();
+                    admit_as_v1_31(&next, tool, true, &config);
+                    instance = next;
+                    continue;
+                }
+                let selection = container_config::ContainerAgentSelection::new(
+                    tool,
+                    (!next.command.is_empty()).then_some(next.command.as_str()),
+                );
+                let admitted = if launch.contains(['*', '@']) {
+                    admit_as_v1_31(&next, tool, false, &config);
+                    Ok(())
+                } else {
+                    check_launched_agent(&next, selection, &config)
+                        .and_then(|()| admit_fresh_instance(&next).map(drop))
+                };
                 let refused = admitted
                     .as_ref()
                     .is_err_and(|error| error.is::<container_config::SharedConfigDir>());
@@ -5843,9 +6057,36 @@ mod tests {
                     refused || admitted.is_ok(),
                     "{launches}: {launch}: {admitted:?}"
                 );
-                // A refused switch changes nothing.
+                if let (true, "work" | "view", Err(error)) = (refused, tool, &admitted) {
+                    let error = error.to_string();
+                    let named = format!("(`{tool}`) cannot use the folder");
+                    let fix = format!("Give `{tool}` its own folder");
+                    assert!(error.contains(&named) && error.contains(&fix), "{error}");
+                    let unknown = error.contains("set it up for Claude Code and Codex");
+                    assert_eq!(unknown, tool == "view", "{error}");
+                }
+                // A refused switch changes nothing. A minimal v1.31 receipt
+                // has neither a saved conversation nor its binding.
                 if !refused {
-                    next.agent_session_id = Some(tool.to_owned());
+                    next.agent_session_id = (!launch.contains('*')).then(|| tool.to_owned());
+                    if launch.contains('*') {
+                        next.agent_session_binding = None;
+                    }
+                    let root = instance_roots(&next).unwrap().remove(0);
+                    if launch.contains('@') {
+                        next.agent_session_binding = serde_json::from_value(serde_json::json!({
+                            "session_id": tool,
+                            "execution": {
+                                "agent": container_config::root_agent(&root),
+                                "stores": [root.path],
+                                "cwd": project,
+                                "cwd_filesystem": "host",
+                                "filesystem": "host",
+                            },
+                            "provenance": "observed",
+                        }))
+                        .unwrap();
+                    }
                     instance = next;
                 }
             }

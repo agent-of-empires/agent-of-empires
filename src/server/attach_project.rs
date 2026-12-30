@@ -133,11 +133,7 @@ pub(crate) async fn attach_project(
                 // The conversion replaces the container. A hook runs for the moved project,
                 // so what waits for one is left to the restart.
                 let mut moved = instance.clone();
-                moved.moves_to = Some(if plan.moves_session {
-                    plan.workspace_dir().to_path_buf()
-                } else {
-                    PathBuf::from(&instance.project_path)
-                });
+                moved.moves_to = Some(plan.settings_checkout(&instance).to_path_buf());
                 moved.preflight_relaunch(storage, true)?;
             }
             Ok((instance, plan, restarts, original_identity))
@@ -496,6 +492,7 @@ async fn spawn_worker(
             claude_store_pin: inst.selected_claude_store_pin(),
             proxy: None,
             account: crate::server::acp_reconciler::launch_account(inst),
+            minted_host_env: None,
         }
     };
 
@@ -616,8 +613,8 @@ mod tests {
         assert!(stored.load().unwrap()[0].workspace_info.is_none());
     }
 
-    /// A login only the hook brings is left to the restart, which runs it for the moved project,
-    /// and one the user's settings pass on is not refused for what the project left says.
+    /// A login only the hook brings is left to the restart, which runs it for the moved project.
+    /// A workspace is not refused for a settings file in its own directory, which no launch reads.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -635,33 +632,41 @@ mod tests {
             let runs = home.path().join("runs");
             let _key =
                 (!hooked).then(|| test_support::EnvGuard::set(&[("ANTHROPIC_API_KEY", "sk-host")]));
+            let workspace = tempfile::tempdir()?;
             if !hooked {
-                // Only Claude's adapter passes the host's key on.
-                row.agent_name = Some("wrapper".into());
-                let dir = main.path().join(".agent-of-empires");
-                std::fs::create_dir(&dir)?;
-                let remap = "[session.agent_detect_as]\nwrapper = \"codex\"\n";
-                std::fs::write(dir.join("config.toml"), remap)?;
-                let git = |args: &[&str]| crate::git::test_support::run_git(main.path(), args);
-                git(&["add", "."]);
-                git(&["commit", "-m", "remap"]);
+                let settings = |dir: &Path, text: &str| {
+                    let dir = dir.join(".agent-of-empires");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("config.toml"), text).unwrap();
+                };
+                settings(main.path(), "[sandbox]\nmount_ssh = false\n");
+                settings(workspace.path(), "[sandbox\n");
+                let first = workspace.path().join("first");
+                crate::git::GitWorktree::new(main.path().into())?
+                    .create_worktree("feature", &first, true, None)?;
+                row.project_path = workspace.path().to_str().unwrap().into();
+                let repos = [("first", main.path())];
+                let info = crate::acp::mcp_rewrite::test_support::workspace_info;
+                row.workspace_info = Some(info(workspace.path(), &repos));
             }
             crate::session::update_config(|config| {
-                let remaps = &mut config.session.agent_detect_as;
-                remaps.insert("wrapper".into(), "claude".into());
                 let path = runs.display();
                 let hook =
                     format!("echo $AOE_PROJECT_PATH >> '{path}'; echo ANTHROPIC_API_KEY=key");
                 config.host_hooks.before_start = hooked.then_some(hook).into_iter().collect();
             })?;
+            // The launcher below starts no container, which would prepare the store.
+            test_support::admit_sandbox_store(&row);
             support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-            let state = support::build_test_app_state(vec![row.clone()]);
+            let launcher = support::succeeding_launcher();
+            let state = support::build_test_app_state_with_launcher(vec![row.clone()], launcher);
             support::refresh_canonical_metadata_for_test(&state).await;
             state.acp_supervisor.test_insert_worker(&row.id).await;
 
             let refuse = ExistingBranch::Refuse;
             let result = attach_project(&state, &row.id, added.path(), refuse, false).await;
-            assert!(result.is_ok(), "hooked={hooked}: {result:?}");
+            let restarted = matches!(result, Ok((_, WorkerOutcome::Restarted)));
+            assert!(restarted, "hooked={hooked}: {result:?}");
             let runs = std::fs::read_to_string(&runs).unwrap_or_default();
             let left = main.path().display().to_string();
             assert!(!runs.lines().any(|path| path == left), "{runs}");

@@ -7,7 +7,7 @@ AoE is the client of the [Agent Client Protocol](https://agentclientprotocol.com
 ![The structured view rendering an agent's plan, tool-call cards, and a pending approval](assets/structured-view/overview.png)
 
 - **[Quickstart](structured-view/quickstart.md)**: the default path, Pi through `pi-acp`, and the companion plugin.
-- **[Interface](structured-view/interface.md)**: surfaces, keybinds, composer (including voice mode), queued prompts, timeline grouping.
+- **[Interface](structured-view/interface.md)**: surfaces, keybinds, composer, queued prompts, timeline grouping.
 - **[Modes, approvals & model controls](structured-view/controls.md)**: permission modes, approval cards, notifications, model selectors.
 - **[Troubleshooting](structured-view/troubleshooting.md)**: the security model and a field guide to each failure mode.
 - Contributors: [Structured View Internals](development/internals/structured-view.md).
@@ -146,11 +146,11 @@ aoe acp doctor --fix --adapter codex-acp        # install one bundled adapter in
 aoe acp doctor --fix --all-adapters             # install every bundled adapter and every plugin-declared one
 ```
 
-`--adapter` also takes an agent id. `--fix` prints a manual-install hint for adapters that neither aoe bundles nor a plugin declares. The report lists each plugin-declared adapter with its plugin id and whether it is installed.
+`--adapter` also takes an agent id. Each agent's row in the report says how to get a missing command and whether the version a session on this host would run is too old. When your config, a plugin, an exported variable the agent gets, such as an API key, a relative folder on `PATH`, or a running Daemon with another `PATH`, `HOME` or `XDG_*` folder can make a session run another copy, the row only notes the version it found, and the session checks it at start. Doctor asks the Daemon which `PATH` and variables it would give the agent and which versions of its own adapters it runs, and reads your shell's when no Daemon runs. Such a row is marked `[-- ]` when that version is below the minimum, and doesn't change the exit code. An `agent_config_dir` counts only for Claude, Codex, OpenCode and Pi, and only when every name that starts the agent has one, `agent_detect_as` agents included. When your profile's `agent_command_override` replaces an adapter aoe installs for a plugin, the row notes that too. When your profile's `agent_acp_cmd` or `agent_detect_as` replaces every name of a plugin's agent (its id, its tool, its aliases, and `claude-code` for `claude`), doctor doesn't check that row's minimum version. Names that `acp.allowed_agents` refuses don't count for any agent. A version manager that picks a version per folder is read from the folder you run doctor in. The report lists each plugin-declared adapter with its plugin id as installed, not installed, or installed at the first session start.
 
 `--fix` installs a pinned adapter under the [app directory](guides/configuration.md#file-locations) at `acp-worker/adapter-versions/<adapter>/<version>/`, and a plugin-declared one under `acp-worker/plugin-adapters/<plugin_id>/<agent_id>/<binary>/<version>/`, the same install a Session start runs, without sudo or a global npm install.
 
-It exits 0 when Node and at least one agent are usable, 1 when neither is, and 2 for anything in between, including an outdated or unavailable agent. Pass `--json` for machine-readable output; it uses the same exit codes. Install the native CLIs (opencode / gemini / vibe / omp / kimi / prime-agent) through their own channels.
+It exits 0 when Node and at least one agent are usable, 1 when neither is, and 2 for anything in between, including an agent known to be outdated or unavailable. Pass `--json` for machine-readable output; it uses the same exit codes. Install the native CLIs (opencode / gemini / vibe / omp / kimi / prime-agent) through their own channels.
 
 ## Choosing the view per session
 

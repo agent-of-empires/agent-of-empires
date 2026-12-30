@@ -577,9 +577,15 @@ pub struct AttachPlan {
 }
 
 impl AttachPlan {
-    /// The directory the session ends up working in.
-    pub fn workspace_dir(&self) -> &Path {
-        &self.workspace_dir
+    /// Where the relaunch reads the project settings: a worktree takes them from its main
+    /// checkout, which exists before the attachment does.
+    pub fn settings_checkout<'a>(&'a self, instance: &'a super::Instance) -> &'a Path {
+        match &self.conversion {
+            Conversion::Append { .. } => instance.repo_config_path(),
+            Conversion::MoveIn { primary, .. } | Conversion::WorktreePrimary { primary, .. } => {
+                Path::new(&primary.main_repo_path)
+            }
+        }
     }
 
     /// The session's own worktree, when attaching moves it.
@@ -2596,7 +2602,7 @@ mod tests {
             !plan.moves_session,
             "an existing workspace is not moved, so nothing has to be stopped"
         );
-        assert_eq!(plan.workspace_dir(), workspace);
+        assert_eq!(plan.workspace_dir, workspace);
 
         let storage = Storage::open_unwatched("attach-append").unwrap();
         storage
@@ -2720,7 +2726,7 @@ mod tests {
             Some(generation - 1),
         );
         assert!(rejected.is_err(), "a foreign generation must be refused");
-        assert!(!plan.workspace_dir().exists());
+        assert!(!plan.workspace_dir.exists());
 
         let outcome = attach_planned(&storage, &inst.id, &inst, plan, Some(generation))
             .expect("the conversion's own stop must not reject its attach");
@@ -2799,7 +2805,7 @@ mod tests {
         );
 
         // A concurrent workspace must not be adopted as the attachment's own.
-        let blocker = plan.workspace_dir().join("frontend");
+        let blocker = plan.workspace_dir.join("frontend");
         std::fs::create_dir_all(&blocker).unwrap();
         std::fs::write(blocker.join("in-the-way.txt"), "x").unwrap();
 
@@ -2912,7 +2918,7 @@ mod tests {
             .directory_identity()
             .unwrap();
         let planned = plan(&instance, profile, &incoming, ExistingBranch::Refuse).unwrap();
-        let preferred = planned.workspace_dir().to_owned();
+        let preferred = planned.workspace_dir.to_owned();
         let storage = super::super::Storage::new_unwatched(profile).unwrap();
         storage
             .update(|rows, _| {
@@ -3272,7 +3278,7 @@ mod tests {
         )
         .unwrap();
         let branch = plan.added_branch.branch.clone();
-        let workspace = plan.workspace_dir().to_path_buf();
+        let workspace = plan.workspace_dir.to_path_buf();
         let Err(error) = execute(&instance, plan) else {
             panic!("the malformed submodule file must fail attachment");
         };

@@ -656,6 +656,7 @@ async fn admit_and_create(
         idempotency_key: None,
         profile: deps.profile.clone(),
         created_by_plugin: None,
+        created_from: Default::default(),
         plugin_create_idempotency: None,
         suggestion: None,
         pending_initial_turn: req.initial_turn.as_ref().map(|t| {
@@ -1380,6 +1381,7 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
                     output: Vec::new(),
                     completed_at: now,
                     async_subagent: false,
+                    output_redacted: false,
                 });
             }
         }
@@ -3330,6 +3332,7 @@ mod tests {
                 idle: now,
                 rate_limit: now,
                 terminal_repair: now,
+                ..Default::default()
             },
             &mut Default::default(),
             &mut Default::default(),

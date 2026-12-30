@@ -140,6 +140,8 @@ pub enum RefusedLaunch {
     NotStarted,
     /// Refused before the restart touched anything.
     NothingChanged,
+    /// The same for a restart onto another agent, which a plain restart would not retry.
+    NothingSwitched,
     /// Refused after the restart may have stopped the agent.
     NotRestarted,
 }
@@ -282,6 +284,10 @@ impl std::fmt::Display for LaunchSettingsRefused {
             RefusedLaunch::NothingChanged => (
                 "The session was not restarted, and nothing changed.",
                 "restart the session",
+            ),
+            RefusedLaunch::NothingSwitched => (
+                "The session was not restarted, and nothing changed.",
+                "switch again",
             ),
             RefusedLaunch::NotRestarted => {
                 ("The session was not restarted.", "restart the session")
@@ -464,16 +470,12 @@ impl Instance {
     }
 
     /// Whether this session should render as "dormant" (worker auto-stopped
-    /// for inactivity, resumable) rather than with its raw `status`. This is
-    /// the single source of the deliberate-stop-vs-dormant precedence: a
-    /// deliberate Stop also sets `idle_dormant_since` (see `stop_session`),
-    /// so `Status::Stopped` must win here and keep showing the neutral
-    /// "Stopped" dot; only a non-stopped row carrying the dormant marker
-    /// (the idle-reaper's output) presents as dormant. The reaper only ever
-    /// marks structured rows, so this is structured-only in practice. See
-    /// #2250 and `idle_dormant_since`.
+    /// for inactivity, resumable) rather than with its raw `status`. A
+    /// deliberate Stop also sets `idle_dormant_since`, and a deletion keeps
+    /// it, so both statuses win here. The reaper only ever marks structured
+    /// rows, so this is structured-only in practice. See #2250.
     pub fn is_shown_dormant(&self) -> bool {
-        self.is_idle_dormant() && self.status != Status::Stopped
+        self.is_idle_dormant() && !matches!(self.status, Status::Stopped | Status::Deleting)
     }
 
     /// Mark the session archived. Archived sessions sink below the active rows
@@ -515,7 +517,9 @@ impl Instance {
     }
 
     pub fn unarchive(&mut self) {
-        self.archived_at = None;
+        if self.archived_at.take().is_some() {
+            self.restart_unused_count();
+        }
         self.idle_dormant_since = None;
     }
 
@@ -585,7 +589,9 @@ impl Instance {
     /// Restore a trashed session back to its prior bucket (active or
     /// archived, depending on the preserved sibling flags). Idempotent.
     pub fn untrash(&mut self) {
-        self.trashed_at = None;
+        if self.trashed_at.take().is_some() {
+            self.restart_unused_count();
+        }
         self.failed_purge = None;
         self.trash_lifecycle_id = None;
     }
@@ -675,7 +681,9 @@ impl Instance {
     }
 
     pub fn unsnooze(&mut self) {
-        self.snoozed_until = None;
+        if self.snoozed_until.take().is_some() {
+            self.restart_unused_count();
+        }
     }
 
     /// Mark a managed session ignored: it stays live and present, but drops
@@ -800,6 +808,7 @@ impl Instance {
         self.ignored_at = None;
         self.snoozed_until = None;
         self.hidden_at = None;
+        self.restart_unused_count();
     }
 
     pub fn unpin(&mut self) {
@@ -855,6 +864,24 @@ impl Instance {
     /// while `Starting` is bounded by the ~3s `last_start_time` guard in
     /// `update_status_with_metadata_inner` and then re-resolves.
     pub fn has_recent_activity(&self, window: std::time::Duration) -> bool {
+        // Only a bundled fallback without a pane detector (such as OMP) borrows
+        // shown_status for activity; other agents keep their stored status.
+        let is_fallback = crate::tmux::is_bundled_fallback_without_pane_detector(
+            &crate::tmux::status_rules::detection_tool(
+                &self.source_profile,
+                &self.tool,
+                &self.detect_as,
+            ),
+        );
+        let shown = if is_fallback {
+            self.shown_status()
+        } else {
+            self.status
+        };
+        if shown != self.status {
+            // A live session AoE cannot read is never idle.
+            return true;
+        }
         matches!(
             self.status,
             Status::Running | Status::Waiting | Status::Starting | Status::Creating

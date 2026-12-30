@@ -53,8 +53,8 @@ pub(crate) use view::{
 };
 pub(in crate::server::api) use worker::rate_limit_resume_probe;
 pub use worker::{
-    get_option_catalog, list_acp_agents, restart_acp, shutdown_acp, spawn_acp, stop_acp_worker,
-    switch_acp_agent, switch_acp_provider,
+    get_option_catalog, list_acp_agents, list_acp_launches, restart_acp, shutdown_acp, spawn_acp,
+    stop_acp_worker, switch_acp_agent, switch_acp_provider,
 };
 
 /// Startup-error banner text for a failed detached structured-view spawn.
@@ -307,6 +307,7 @@ pub(crate) fn spawn_request_for(
         claude_store_pin: instance.selected_claude_store_pin(),
         proxy: None,
         account: crate::server::acp_reconciler::launch_account(instance),
+        minted_host_env: None,
     }
 }
 
@@ -381,12 +382,13 @@ async fn refuse_unlaunchable(
     })
 }
 
-/// The refusal of a launch whose agent was already stopped for it. `outcome` says what changed.
-fn stopped_launch_error_response(error: &anyhow::Error, outcome: &str) -> Response {
+/// The refusal of a launch whose agent was already stopped for it. `outcome` says what changed,
+/// `next` what retries it.
+fn stopped_launch_error_response(error: &anyhow::Error, outcome: &str, next: &str) -> Response {
     match error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
         Some(refused) => crate::server::api::api_error_with_code_header(
             crate::daemon::ApiErrorCode::StartFailed,
-            refused.explain(outcome, "restart the session"),
+            refused.explain(outcome, next),
         ),
         None => launch_error_response("sandbox container ensure", error),
     }

@@ -62,7 +62,7 @@ pub struct AgentIntegrationContribution {
     /// only for a reserved-namespace takeover whose store equals the fallback's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<AgentStoreDeclaration>,
-    /// Requires API 75: the shared rotating credential every sandbox of the
+    /// Requires API 76: the shared rotating credential every sandbox of the
     /// agent mounts. Honoured only as the bundled fallback declares it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<AgentCredentialDeclaration>,
@@ -85,10 +85,26 @@ pub struct AgentStoreDeclaration {
     /// A recorded conversation keeps its store when config later moves it.
     #[serde(default = "pin_per_conversation_default")]
     pub pin_per_conversation: bool,
-    /// Requires API 75: a conversation's file, relative to the store, where `*`
-    /// is the folder that holds it and `{session_id}` its conversation id.
+    /// Requires API 75: where one conversation sits in the store, as
+    /// `<dir>/{cwd}/{id}<suffix>`. `{cwd}` is the agent's working directory with
+    /// every character other than ASCII alphanumerics and `-` replaced by `-`.
+    /// A sandboxed Structured view fork copies this file into the new session's store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation_files: Option<String>,
+    pub transcript: Option<String>,
+}
+
+/// The parts of [`AgentStoreDeclaration::transcript`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptLayout<'a> {
+    pub directory: &'a str,
+    pub suffix: &'a str,
+}
+
+impl AgentStoreDeclaration {
+    pub fn transcript_layout(&self) -> Option<TranscriptLayout<'_>> {
+        let (directory, suffix) = self.transcript.as_deref()?.split_once("/{cwd}/{id}")?;
+        Some(TranscriptLayout { directory, suffix })
+    }
 }
 
 fn pin_per_conversation_default() -> bool {
@@ -126,7 +142,7 @@ pub const TOOL_PRESENTATION_OMIT_ARG_MAX: usize = 48;
 
 /// The only `compat.capability_min_versions` key the host enforces: it floors `_session/steering`.
 pub const ACP_STEERING_CAPABILITY: &str = "steering";
-pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 4;
+pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 5;
 
 /// How a plugin supplies an agent's ACP adapter and proxy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,6 +158,10 @@ pub struct AcpDeclaration {
     /// Requires API 42: the adapter command's arguments, passed verbatim with no shell.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adapter_args: Vec<String>,
+    /// Requires API 75: whether the adapter supports `session/fork`. Absent keeps the
+    /// answer of the bundled agent this entry takes over, else no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_fork: Option<bool>,
     #[serde(default, skip_serializing_if = "AcpEnv::is_empty")]
     pub env: AcpEnv,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,6 +169,9 @@ pub struct AcpDeclaration {
     #[serde(default, skip_serializing_if = "AcpProfile::is_empty")]
     pub profile: AcpProfile,
     pub failure_policy: AcpFailurePolicy,
+    /// Requires API 75: the adapter's session id is the id the agent's CLI resumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_shared_with_cli: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -303,6 +326,8 @@ pub const AGENT_DISPLAY_NAME_MAX: usize = 40;
 pub const AGENT_PROFILE_LIST_MAX: usize = 32;
 pub const AGENT_PROFILE_STRING_MAX: usize = 128;
 pub const AGENT_PROFILE_REGEX_MAX: usize = 256;
+/// Bytes a profile regex may compile to.
+pub const AGENT_PROFILE_REGEX_SIZE_MAX: usize = 1 << 20;
 pub const AGENT_FREE_TEXT_LABELS_MAX: usize = 8;
 pub const AGENT_FREE_TEXT_SELECTED_MAX: usize = 4;
 pub const AGENT_MCP_TITLE_SEPARATOR_MAX: usize = 4;
@@ -361,6 +386,50 @@ pub struct AgentProfileDeclaration {
     pub sign_in: Option<AgentSignInDeclaration>,
     /// Hints shown for a startup error whose message contains `match`, ignoring case.
     pub startup_error_hints: Vec<AgentStartupErrorHint>,
+    /// The banner dropped from a terminal capture before auto-naming. Requires API 75. Left out
+    /// when unset, since an older Client refuses a preview with a field it does not know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_banner: Option<AgentStartupBannerDeclaration>,
+}
+
+/// An agent's startup banner, as regexes matched ignoring case.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentStartupBannerDeclaration {
+    /// Nothing is dropped unless the captured text matches this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
+    /// Leading lines that match any of these are dropped.
+    pub lines: Vec<String>,
+}
+
+/// The compiled patterns of a startup banner.
+pub struct StartupBannerMatcher {
+    pub gate: Option<regex::Regex>,
+    pub lines: regex::RegexSet,
+}
+
+impl AgentStartupBannerDeclaration {
+    /// The compiled patterns, or the name of the field that does not compile.
+    pub fn matcher(&self) -> Result<StartupBannerMatcher, &'static str> {
+        let gate = self
+            .gate
+            .as_deref()
+            .map(|gate| {
+                regex::RegexBuilder::new(gate)
+                    .case_insensitive(true)
+                    .size_limit(AGENT_PROFILE_REGEX_SIZE_MAX)
+                    .build()
+            })
+            .transpose()
+            .map_err(|_| "gate")?;
+        let lines = regex::RegexSetBuilder::new(&self.lines)
+            .case_insensitive(true)
+            .size_limit(AGENT_PROFILE_REGEX_SIZE_MAX)
+            .build()
+            .map_err(|_| "lines")?;
+        Ok(StartupBannerMatcher { gate, lines })
+    }
 }
 
 /// How a user signs an agent in.
@@ -794,6 +863,15 @@ pub struct AgentLaunchDeclaration {
     /// means a bundled or the host's generic table, not "accept anything".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_argv: Option<ManagedArgvDeclaration>,
+    /// Requires API 75: the agent reads bare positional words as startup turns.
+    /// Present makes positional words turns; absent means the agent has none.
+    /// A takeover without this table keeps its bundled fallback's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_turns: Option<AgentStartupTurnsDeclaration>,
+    /// Requires API 75: how the agent forks a conversation. Absent means a
+    /// bundled agent's own fork, else no fork.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<AgentForkDeclaration>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub container_env: BTreeMap<String, String>,
     /// Environment this provider's launch adds on the host and in a container.
@@ -869,12 +947,59 @@ pub const MANAGED_ARGV_LIST_MAX: usize = 64;
 /// Bytes per `managed_argv` token.
 pub const MANAGED_ARGV_TOKEN_MAX: usize = 64;
 
+/// How an agent's command-line options consume words, so the host can find
+/// the bare positional startup turns among them. Unknown long options fail
+/// open and consume a following non-flag word.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentStartupTurnsDeclaration {
+    /// Options whose value is the next word, even a flag-shaped one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_options: Vec<String>,
+    /// Options whose value is optional: the next word is theirs unless it
+    /// starts with `-`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_value_options: Vec<String>,
+    /// Options that take no value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switches: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentYoloDeclaration {
-    Flag { flag: String },
+    Flag {
+        flag: String,
+    },
     Always,
-    Env { key: String, value: String },
+    Env {
+        key: String,
+        value: String,
+    },
+    /// Requires API 76: two generations of the agent's launch interface, picked
+    /// against the installed binary's `--help` (`legacy` when help lists
+    /// `legacy_help_flag`, `--fork` by default, and `current` for any other
+    /// nonempty answer). The arms must not nest.
+    EitherGeneration {
+        /// A flag the legacy generation's help lists and the current one does
+        /// not; when absent the host uses `--fork`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy_help_flag: Option<String>,
+        legacy: Box<AgentYoloDeclaration>,
+        current: Box<AgentYoloDeclaration>,
+    },
+}
+
+impl AgentYoloDeclaration {
+    /// The help flag that distinguishes the legacy generation, when declared.
+    pub fn legacy_help_flag(&self) -> Option<&str> {
+        match self {
+            Self::EitherGeneration {
+                legacy_help_flag, ..
+            } => legacy_help_flag.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -892,6 +1017,18 @@ pub enum AgentResumeDeclaration {
     },
 }
 
+/// How an agent forks a conversation into a new session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentForkDeclaration {
+    /// Launch arguments: flags, one `{parent}` and at most one `{child}`, each
+    /// as a flag's value. The host mints `{child}` under `capture.preassign`;
+    /// without `{child}` the agent mints the child id.
+    pub args: String,
+}
+
+pub const AGENT_FORK_ARGS_MAX: usize = 128;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentCaptureBackend {
@@ -906,6 +1043,9 @@ pub enum AgentCaptureBackend {
     Kimi,
     Pi,
     PrimeAgent,
+    /// Deprecated: kept for manifests that still ask for it; the bundled OMP
+    /// fallback still launches through it. New declarations use
+    /// `extension_sidecar`, a store declaration and `startup_turns`.
     Omp,
 }
 
@@ -1028,7 +1168,7 @@ pub struct AgentSandboxMount {
     /// Files written into the container home from a named host seed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub home_seed_files: Vec<AgentHomeSeedFile>,
-    /// Requires API 75: JSON files whose host-home paths are rewritten to the
+    /// Requires API 76: JSON files whose host-home paths are rewritten to the
     /// container home as they are copied into the store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrite_home_paths: Option<AgentRewriteHomePaths>,

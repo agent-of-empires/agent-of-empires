@@ -628,11 +628,8 @@ pub async fn mint_plugin_page_ticket(
 /// raw manifests.
 #[derive(Serialize)]
 struct PluginCommandView {
-    fqid: String,
-    plugin_id: String,
-    id: String,
-    title: String,
-    description: String,
+    #[serde(flatten)]
+    entry: crate::daemon::PluginCommandEntry,
     keybinds: Vec<String>,
     action: Option<aoe_plugin_api::ClientAction>,
 }
@@ -657,12 +654,40 @@ pub async fn plugin_commands(State(state): State<std::sync::Arc<AppState>>) -> R
                 .filter(|kb| kb.command == c.id || kb.command == fqid)
                 .map(|kb| kb.key.clone())
                 .collect();
+            use crate::daemon::{
+                PluginCliContext, PluginCliGroup, PluginCliSupport, PluginCommandEntry,
+                PLUGIN_CLI_VERSION,
+            };
+            let cli = c.cli.map(|context| PluginCliSupport {
+                version: PLUGIN_CLI_VERSION,
+                context: match context {
+                    aoe_plugin_api::CommandCliContext::Daemon => PluginCliContext::Daemon,
+                    aoe_plugin_api::CommandCliContext::Session => PluginCliContext::Session,
+                },
+                verb: c.id.clone(),
+                group: c
+                    .group
+                    .as_deref()
+                    .and_then(|id| {
+                        p.manifest
+                            .command_groups
+                            .iter()
+                            .find(|group| group.id == id)
+                    })
+                    .map(|group| PluginCliGroup {
+                        verb: group.id.clone(),
+                        about: group.about.clone(),
+                    }),
+            });
             commands.push(PluginCommandView {
-                fqid: fqid.clone(),
-                plugin_id: plugin_id.clone(),
-                id: c.id.clone(),
-                title: c.title.clone(),
-                description: c.description.clone(),
+                entry: PluginCommandEntry {
+                    fqid,
+                    plugin_id: plugin_id.clone(),
+                    id: c.id.clone(),
+                    title: c.title.clone(),
+                    description: c.description.clone(),
+                    cli,
+                },
                 keybinds,
                 action: c.action.clone(),
             });
@@ -691,10 +716,19 @@ pub async fn plugin_ui_state(
     } else {
         crate::session::Config::default()
     };
-    let pages: Vec<_> = registry
+    let mut pages: Vec<_> = registry
         .active()
         .flat_map(|p| p.pages(&config, &registry))
         .collect();
+    if let Some(host) = &state.plugin_host {
+        let workers = host.worker_names(&registry).await;
+        for page in pages.iter_mut().filter(|page| page.search) {
+            page.search_worker = workers.get(&page.plugin_id).cloned();
+        }
+    } else {
+        // No worker runs, so nobody answers a search.
+        pages.iter_mut().for_each(|page| page.search = false);
+    }
     // Only the terminal app lists these. A dashboard must not wait for tmux, and its plugin pages
     // must not learn about each other's.
     let mut terminal_pages = Vec::new();
@@ -1123,15 +1157,56 @@ pub async fn invoke_plugin_provider_call(
 }
 
 #[derive(Deserialize)]
-pub struct InvokeCommandBody {
-    /// The session the command is invoked from. Forwarded to the worker so a
-    /// per-session command scopes its work, and validated to exist first.
-    pub session_id: String,
+pub struct PageSearchQuery {
+    pub q: String,
 }
 
-/// `POST /api/plugins/commands/{fqid}/invoke`: dispatch an action-less plugin
-/// command to its worker as a fixed `plugin.command.invoke` fire-and-forget
-/// notification.
+/// `GET /api/plugins/{id}/pages/{page_id}/search`: what the page's plugin finds for the typed text.
+/// Closed in CityHall like the search in conversations; with `--read-only` no plugin runs, so
+/// nobody answers.
+pub async fn search_plugin_page(
+    State(state): State<std::sync::Arc<AppState>>,
+    Path((id, page_id)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<PageSearchQuery>,
+) -> Response {
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let Some(host) = state.plugin_host.as_ref() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_host",
+            "Plugin host is not running",
+        );
+    };
+    match plugin::page_search::search_active(host.as_ref(), &id, &page_id, &query.q).await {
+        Ok(found) => Json(found).into_response(),
+        Err(error) => super::api_error_with_code_header(error.api_code(), error.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum InvokeCommandBody {
+    Cli(crate::daemon::PluginCliRequest),
+    Ui(UiCommandInvocation),
+}
+
+#[derive(Deserialize)]
+pub struct UiCommandInvocation {
+    session_id: String,
+    #[serde(default, rename = "cli", deserialize_with = "reject_cli_field")]
+    _cli: (),
+}
+
+fn reject_cli_field<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "CLI fields cannot appear in a UI invocation",
+    ))
+}
+
+/// `POST /api/plugins/commands/{fqid}/invoke`: run a CLI request for a result,
+/// or queue the existing `plugin.command.invoke` notification for a UI request.
 ///
 /// This is the invocation path for a command with no client `action` (the
 /// GitHub plugin's `status` / `refresh`), which the palette and keybinds cannot
@@ -1156,8 +1231,13 @@ pub async fn invoke_plugin_command(
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    // Plugin ids contain dots, so resolve fqid against the registry rather
-    // than string-splitting it.
+    let body = match body {
+        InvokeCommandBody::Cli(request) => {
+            return invoke_cli_command(&state, &fqid, request.cli).await
+        }
+        InvokeCommandBody::Ui(body) => body,
+    };
+    // Preserve the FQID lookup for UI notifications. CLI calls use structured identity.
     let mut resolved: Option<(String, bool)> = None;
     for p in plugin::registry().active() {
         let plugin_id = p.id().to_string();
@@ -1211,6 +1291,162 @@ pub async fn invoke_plugin_command(
             crate::daemon::ApiErrorCode::NoWorker,
             format!("No running worker for plugin {plugin_id}"),
         )
+    }
+}
+
+async fn invoke_cli_command(
+    state: &AppState,
+    fqid: &str,
+    request: crate::daemon::PluginCliInvocation,
+) -> Response {
+    use crate::daemon::{
+        plugin_cli_argv_fits, ApiErrorCode as Code, PluginCliResult, PLUGIN_CLI_DEADLINE,
+        PLUGIN_CLI_VERSION,
+    };
+    use crate::plugin::worker_requests::{WorkerRef, WorkerRequestError};
+    use aoe_plugin_api::CommandCliContext;
+    use tokio::time::Instant;
+
+    let deadline = Instant::now() + PLUGIN_CLI_DEADLINE;
+    let refuse = api_error_with_code_header;
+    if request.version != PLUGIN_CLI_VERSION {
+        return refuse(
+            Code::PluginCliUnsupported,
+            "This plugin command invocation version is not supported.",
+        );
+    }
+    if !plugin_cli_argv_fits(&request.argv) {
+        return refuse(
+            Code::PluginCliArguments,
+            "Use at most 128 arguments totaling 16 KiB.",
+        );
+    }
+
+    let registry = plugin::registry();
+    let target = registry
+        .get(&request.plugin_id)
+        .filter(|p| p.active())
+        .and_then(|plugin| {
+            let command = plugin
+                .manifest
+                .commands
+                .iter()
+                .find(|command| command.id == request.command_id)?;
+            Some((plugin, command))
+        });
+    let Some((plugin, command)) = target.filter(|_| request.fqid() == fqid) else {
+        return refuse(
+            Code::UnknownCommand,
+            "The selected plugin no longer offers this command.",
+        );
+    };
+
+    match (
+        command.cli,
+        command.action.is_some(),
+        request.session_id.as_deref(),
+    ) {
+        (None, _, _) | (_, true, _) => {
+            return refuse(
+                Code::PluginCliUnsupported,
+                "This plugin command is not available from the CLI.",
+            );
+        }
+        (Some(CommandCliContext::Daemon), false, None)
+        | (Some(CommandCliContext::Session), false, Some(_)) => {}
+        (_, false, _) => {
+            return refuse(
+                Code::PluginCliContext,
+                "The command's Session context does not match the request.",
+            );
+        }
+    }
+
+    let Some(host) = &state.plugin_host else {
+        return refuse(
+            Code::NoHost,
+            "Plugin workers are unavailable on this Daemon.",
+        );
+    };
+    let worker = WorkerRef {
+        plugin_id: plugin.id(),
+        manifest_hash: &plugin.manifest_hash,
+    };
+    let session_id = request.session_id.as_deref();
+    let mut params = json!({ "command_id": request.command_id, "argv": request.argv });
+    if let Some(id) = session_id {
+        params["session_id"] = id.into();
+    }
+    let context = async {
+        let Some(id) = session_id else {
+            return Ok(None);
+        };
+        let instances = state.instances.read().await;
+        if !instances.iter().any(|session| session.id == id) {
+            return Err(WorkerRequestError::ContextGone);
+        }
+        Ok(Some(instances))
+    };
+    let reply = host
+        .request_active_worker(worker, "plugin.command.run", params, deadline, context)
+        .await;
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(WorkerRequestError::NoWorker | WorkerRequestError::QueueFull) => {
+            return refuse(
+                Code::NoWorker,
+                "The plugin worker is not available to run this command.",
+            );
+        }
+        Err(WorkerRequestError::Superseded) => {
+            return refuse(
+                Code::UnknownCommand,
+                "The plugin command changed before it could run.",
+            );
+        }
+        Err(WorkerRequestError::MethodNotFound) => {
+            return refuse(
+                Code::PluginCliUnsupported,
+                "The plugin worker does not support CLI commands.",
+            );
+        }
+        Err(WorkerRequestError::ContextGone) => {
+            return refuse(
+                Code::UnknownSession,
+                "That Session does not exist on this Daemon.",
+            );
+        }
+        Err(WorkerRequestError::AdmissionTimeout) => {
+            return refuse(
+                Code::PluginCliAdmissionTimeout,
+                "The Daemon timed out before sending the command.",
+            );
+        }
+        Err(WorkerRequestError::Timeout) => {
+            return refuse(
+                Code::PluginCliTimeout,
+                "The plugin command timed out. Its outcome is unknown.",
+            );
+        }
+        Err(WorkerRequestError::WorkerGone) => {
+            return refuse(
+                Code::PluginCliWorkerGone,
+                "The plugin worker stopped before answering. The command's outcome is unknown.",
+            );
+        }
+        Err(WorkerRequestError::Rejected) => {
+            return refuse(
+                Code::PluginCliReply,
+                "The plugin worker did not return a command result.",
+            );
+        }
+    };
+    match serde_json::from_value::<PluginCliResult>(reply) {
+        Ok(result) if result.valid() => Json(result).into_response(),
+        _ => refuse(
+            Code::PluginCliReply,
+            "The plugin worker returned an invalid command result.",
+        ),
     }
 }
 
@@ -1410,6 +1646,9 @@ pub async fn set_plugin_enabled(
     }
 }
 
+/// The user waits for the view meanwhile.
+const LINK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `POST /api/plugins/{id}/pages/{page_id}/terminal`: the tmux session of the page's terminal view,
 /// started if it isn't running, or again with `restart`. Only a local owner can use a tmux session,
 /// so only one may start it.
@@ -1420,7 +1659,7 @@ pub async fn open_plugin_page_terminal(
     Json(body): Json<PluginPageTerminalBody>,
 ) -> Response {
     use crate::daemon::ApiErrorCode;
-    use plugin::page_terminal::{open, OpenError};
+    use plugin::page_terminal::{find, open};
     if state.read_only {
         return super::read_only_response();
     }
@@ -1433,37 +1672,98 @@ pub async fn open_plugin_page_terminal(
             "Only the Daemon's owner on its own machine can open a plugin's terminal view",
         );
     }
+    let mut link = None;
+    if let Some(wanted) = &body.link {
+        let registry = plugin::registry();
+        let page_plugin = match find(&registry, &id, &page_id) {
+            Ok((plugin, _)) => plugin,
+            Err(error) => return page_terminal_error(&id, error),
+        };
+        if !page_plugin.manifest.page_deep_link(&page_id)
+            || !aoe_plugin_api::deep_link_value_ok(wanted)
+        {
+            return super::api_error_with_code_header(
+                ApiErrorCode::PluginLinkInvalid,
+                "This page can't open that link",
+            );
+        }
+        let params = json!({ "page_id": page_id, "link": wanted });
+        link = Some((page_plugin.manifest_hash.clone(), params));
+    }
     let size = body.size.map(|s| (s.cols.get(), s.rows.get()));
     let plugin = id.clone();
     let opened = tokio::task::spawn_blocking(move || {
         open(&id, &page_id, size, body.restart, body.only_if_running)
     });
-    match opened.await {
-        Ok(Ok((tmux_session, created, input_pane))) => Json(PluginPageTerminal {
-            tmux_session,
-            input_pane,
-            status: if created {
-                crate::daemon::TerminalTargetStatus::Created
-            } else {
-                crate::daemon::TerminalTargetStatus::Exists
-            },
-        })
-        .into_response(),
-        Ok(Err(e @ OpenError::Unknown)) => {
-            super::api_error_with_code_header(ApiErrorCode::PluginTerminalNotFound, e.to_string())
+    let opened = match opened.await {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(error)) => return page_terminal_error(&plugin, error),
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    };
+    // Only now, and only for a program that runs: the plugin keeps the link for its view, and the next
+    // open, which can be without a link, would show it. An update in between can have opened the view
+    // of another manifest than the one the link was checked against.
+    let link_refused = match link {
+        Some((checked, params)) if opened.input_pane.is_some() => {
+            opened.manifest_hash != checked
+                || !hand_over_link(&state, &plugin, &checked, params).await
         }
-        Ok(Err(e @ OpenError::Inactive)) => {
-            super::api_error_with_code_header(ApiErrorCode::PluginInactive, e.to_string())
+        _ => false,
+    };
+    Json(PluginPageTerminal {
+        tmux_session: opened.tmux_session,
+        input_pane: opened.input_pane,
+        status: if opened.created {
+            crate::daemon::TerminalTargetStatus::Created
+        } else {
+            crate::daemon::TerminalTargetStatus::Exists
+        },
+        link_refused,
+    })
+    .into_response()
+}
+
+/// Gives the plugin the link for its terminal view. `manifest_hash` is of the manifest that takes it.
+/// False when the worker doesn't confirm it.
+async fn hand_over_link(
+    state: &AppState,
+    plugin_id: &str,
+    manifest_hash: &str,
+    params: serde_json::Value,
+) -> bool {
+    let Some(host) = &state.plugin_host else {
+        return false;
+    };
+    let worker = WorkerRef {
+        plugin_id,
+        manifest_hash,
+    };
+    let method = "plugin.page.terminal_link";
+    match host
+        .request_worker(worker, method, params, LINK_TIMEOUT)
+        .await
+    {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(target: "plugin.host", plugin = plugin_id, %error, "plugin did not take the link for its terminal view");
+            false
         }
-        Ok(Err(e @ OpenError::NotRunning(_))) => {
-            super::api_error_with_code_header(ApiErrorCode::SessionNotRunning, e.to_string())
-        }
-        Ok(Err(OpenError::Failed(e))) => {
-            tracing::warn!(target: "plugin.host", %plugin, "plugin terminal view failed: {e:#}");
-            super::api_error_with_code_header(ApiErrorCode::PluginTerminalFailed, format!("{e:#}"))
-        }
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
     }
+}
+
+fn page_terminal_error(plugin: &str, error: plugin::page_terminal::OpenError) -> Response {
+    use crate::daemon::ApiErrorCode;
+    use plugin::page_terminal::OpenError;
+    let code = match &error {
+        OpenError::Unknown => ApiErrorCode::PluginTerminalNotFound,
+        OpenError::Inactive => ApiErrorCode::PluginInactive,
+        OpenError::NotRunning(_) => ApiErrorCode::SessionNotRunning,
+        OpenError::Failed(e) => {
+            tracing::warn!(target: "plugin.host", %plugin, "plugin terminal view failed: {e:#}");
+            ApiErrorCode::PluginTerminalFailed
+        }
+    };
+    super::api_error_with_code_header(code, format!("{error:#}"))
 }
 
 /// `POST /api/plugins/{id}/worker/restart`: reload plugins and replace the
@@ -1678,6 +1978,7 @@ fn spawn_bundle_job(
     auto_update_complete: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> bool {
     let task_state = state.clone();
+    let mcp_state = state.clone();
     spawn_tracked_job(
         state,
         PluginJobKind::Install,
@@ -1687,8 +1988,12 @@ fn spawn_bundle_job(
                 let _ = rx.await;
             }
             let mut report = match base {
-                Some(bundle) => match tokio::task::spawn_blocking(move || {
-                    crate::session::cityhall_bundle::apply_base(&bundle)
+                Some(bundle) => match tokio::task::spawn_blocking({
+                    let writing = mcp_state.acp_supervisor.mcp_write();
+                    move || {
+                        let _writing = writing;
+                        crate::session::cityhall_bundle::apply_base(&bundle)
+                    }
                 })
                 .await
                 {
@@ -2301,6 +2606,216 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    /// Installs `acme.notes`, whose worker writes what it gets to `sent` and whose page `view` runs `terminal`.
+    fn install_notes(sent: &std::path::Path, terminal: &str) {
+        let script = r##"while IFS= read -r line; do
+            printf '%s\n' "$line" >> "$1"
+            id=${line#*\"id\":\"}; id=${id%%\"*}
+            case "$line" in
+                *notes.find*) answer='"result":{"total":7,"results":[{"title":"Cache","link":"n.1"},{}]}';;
+                *n.refused*) answer='"error":{"code":1,"message":"no"}';;
+                *) answer='"result":{}';;
+            esac
+            echo "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",$answer}"
+        done"##;
+        let command = json!(["sh", "-c", script, "sh", sent.to_str().unwrap()]);
+        let view = plugin::plugins_dir().unwrap().join("acme.notes/bin/view");
+        std::fs::create_dir_all(view.parent().unwrap()).unwrap();
+        std::fs::write(&view, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&view, mode).unwrap();
+        let page = |id: &str, extra: &str| {
+            format!(
+                "\n[[ui]]\nslot = \"page\"\nid = \"{id}\"\ntitle = \"Notes\"\nentry = \"x.html\"\n\
+                 deep_link = true\nsearch = \"notes.find\"\n{extra}"
+            )
+        };
+        plugin::install_test_plugin(
+            "acme.notes",
+            75,
+            &["runtime.worker", "search.provide", "process.spawn"],
+            &format!(
+                "{command}\n\n[[provider_calls]]\nname = \"notes.find\"\n\n\
+                 [[settings]]\nkey = \"more\"\ntype = \"bool\"\ndefault = true\n{}{}{}",
+                page("notes", ""),
+                page("off", "visible_when = \"more\"\n"),
+                page("view", &format!("terminal = {terminal}\n")),
+            ),
+        );
+    }
+
+    #[cfg(unix)]
+    /// The active plugin of [`install_notes`], and its running host.
+    async fn notes_plugin(
+        sent: &std::path::Path,
+    ) -> (
+        std::sync::Arc<AppState>,
+        std::sync::Arc<plugin::host::PluginHost>,
+    ) {
+        install_notes(sent, "[\"bin/view\"]");
+        let registry = plugin::reload_registry();
+        let state =
+            crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
+                let dir = crate::session::get_app_dir().unwrap();
+                let work = state.runtime.work.clone();
+                state.plugin_host =
+                    Some(plugin::host::PluginHost::new(&dir, "default", None, work).unwrap());
+            });
+        let host = state.plugin_host.clone().unwrap();
+        host.start(&registry).await;
+        // The time a slow machine takes to start it must not count in the tests.
+        let worker = WorkerRef {
+            plugin_id: "acme.notes",
+            manifest_hash: &registry.get("acme.notes").unwrap().manifest_hash,
+        };
+        let limit = std::time::Duration::from_secs(30);
+        let ready = host.request_worker(worker, "ready", json!({}), limit).await;
+        ready.unwrap();
+        std::fs::write(sent, "").unwrap();
+        (state, host)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_search_asks_the_plugin_of_a_page_that_is_shown() {
+        let _reload = plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let sent = tempfile::NamedTempFile::new().unwrap();
+        let (state, host) = notes_plugin(sent.path()).await;
+        let search = |state: &std::sync::Arc<AppState>, page: &str| {
+            let q = " Cache ".to_string();
+            let page = Path(("acme.notes".to_string(), page.to_string()));
+            let query = axum::extract::Query(PageSearchQuery { q });
+            search_plugin_page(State(state.clone()), page, query)
+        };
+        let cityhall = crate::server::test_support::build_test_app_state_cityhall(Vec::new());
+        for (state, page, status) in [
+            (&cityhall, "notes", StatusCode::FORBIDDEN),
+            (&state, "other", StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(search(state, page).await.status(), status, "{page}");
+        }
+        // Off, and then in a file that can't be read, where its default must not count.
+        let config = crate::session::get_app_dir().unwrap().join("config.toml");
+        let mut text = std::fs::read_to_string(&config).unwrap_or_default();
+        for (more, readable) in [
+            ("\n[plugins.\"acme.notes\".settings]\nmore = false\n", true),
+            ("broken =\n", false),
+        ] {
+            text.push_str(more);
+            std::fs::write(&config, &text).unwrap();
+            assert_eq!(crate::session::Config::load().is_ok(), readable);
+            let hidden: serde_json::Value = decode(search(&state, "off").await).await;
+            assert_eq!(hidden, json!({ "total": 0, "results": [] }));
+        }
+        let found: serde_json::Value = decode(search(&state, "notes").await).await;
+        let results = json!([{ "title": "Cache", "link": "n.1" }]);
+        assert_eq!(found, json!({ "total": 7, "results": results }));
+        // One line: the hidden page's search never reached the plugin.
+        let received = std::fs::read_to_string(sent.path()).unwrap();
+        host.shutdown().await;
+        let received: serde_json::Value = serde_json::from_str(&received).unwrap();
+        let asked = json!({ "page_id": "notes", "query": "Cache", "limit": 50 });
+        assert_eq!(received["params"], asked);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_plugin_gets_a_link_only_once_its_view_is_open() {
+        crate::tmux::test_helpers::require_tmux!();
+        let _reload = plugin::ReloadRegistryOnDrop;
+        let home = crate::session::test_support::isolate_app_dir();
+        let sent = tempfile::NamedTempFile::new().unwrap();
+        let (state, host) = notes_plugin(sent.path()).await;
+        let open = |page: &str, body: serde_json::Value| {
+            let owner = Some(axum::Extension(Principal::LocalPeer { uid: 1000 }));
+            let page = Path(("acme.notes".to_string(), page.to_string()));
+            let body = Json(serde_json::from_value(body).unwrap());
+            open_plugin_page_terminal(State(state.clone()), owner, page, body)
+        };
+        let received = || std::fs::read_to_string(sent.path()).unwrap();
+        let no_view = open("notes", json!({ "link": "n.1" })).await.status();
+        assert_eq!(no_view, StatusCode::NOT_FOUND);
+        let bad = open("view", json!({ "link": "a/b" })).await;
+        let code = crate::daemon::ApiErrorCode::from_headers(bad.status(), bad.headers(), true);
+        assert_eq!(code, Some(crate::daemon::ApiErrorCode::PluginLinkInvalid));
+        let ended = json!({ "link": "n.2", "only_if_running": true });
+        assert_eq!(open("view", ended).await.status(), StatusCode::CONFLICT);
+        {
+            let gone = home.path().join("gone");
+            let _no_tmux = crate::session::test_support::EnvGuard::set(&[("PATH", &gone)]);
+            let refused = open("view", json!({ "link": "n.3" })).await.status();
+            assert_eq!(refused, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        // Nothing of the refused opens is left for this one to show.
+        let opened: PluginPageTerminal = decode(open("view", json!({})).await).await;
+        let _view = crate::tmux::test_helpers::TmuxTestSession::from_name(&opened.tmux_session);
+        assert_eq!(received(), "");
+
+        let opened: PluginPageTerminal = decode(open("view", json!({ "link": "n.4" })).await).await;
+        assert!(!opened.link_refused);
+        let request: serde_json::Value = serde_json::from_str(&received()).unwrap();
+        assert_eq!(request["method"], "plugin.page.terminal_link");
+        assert_eq!(
+            request["params"],
+            json!({ "page_id": "view", "link": "n.4" })
+        );
+        let opened: PluginPageTerminal =
+            decode(open("view", json!({ "link": "n.refused" })).await).await;
+        host.shutdown().await;
+        assert!(opened.link_refused);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_updated_plugin_gets_no_link_of_before_and_its_new_worker_another_name() {
+        crate::tmux::test_helpers::require_tmux!();
+        let _reload = plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let sent = tempfile::NamedTempFile::new().unwrap();
+        let (state, host) = notes_plugin(sent.path()).await;
+        let named = async || {
+            let headers = axum::http::HeaderMap::new();
+            let answer = plugin_ui_state(State(state.clone()), None, headers).await;
+            let body: serde_json::Value = decode(answer).await;
+            let mut pages = body["pages"].as_array().unwrap().iter();
+            let page = pages
+                .find(|page| page["plugin_id"] == "acme.notes")
+                .unwrap();
+            page["search_worker"].as_str().map(str::to_owned)
+        };
+        let old = named().await;
+        assert!(old.is_some());
+
+        // The update is on disk, and the Daemon has not read it yet.
+        install_notes(sent.path(), "[\"bin/view\", \"new\"]");
+        let owner = Some(axum::Extension(Principal::LocalPeer { uid: 1000 }));
+        let page = Path(("acme.notes".to_string(), "view".to_string()));
+        let body = Json(serde_json::from_value(json!({ "link": "n.1" })).unwrap());
+        let answer = open_plugin_page_terminal(State(state.clone()), owner, page, body).await;
+        let opened: PluginPageTerminal = decode(answer).await;
+        let _view = crate::tmux::test_helpers::TmuxTestSession::from_name(&opened.tmux_session);
+        assert!(opened.link_refused);
+        assert_eq!(std::fs::read_to_string(sent.path()).unwrap(), "");
+
+        // Until the old worker is replaced, nobody can answer for the new version.
+        let registry = plugin::reload_registry();
+        assert_eq!(named().await, None);
+        host.restart_worker("acme.notes", &registry).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let new = loop {
+            let name = named().await;
+            if name.is_some() || tokio::time::Instant::now() > deadline {
+                break name;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        host.shutdown().await;
+        assert!(new.is_some());
+        assert_ne!(new, old);
     }
 
     #[cfg(unix)]
@@ -2929,6 +3444,7 @@ mod tests {
                     size: None,
                     restart: false,
                     only_if_running: false,
+                    link: None,
                 }),
             )
             .await;
@@ -3504,6 +4020,249 @@ id = "voice"
             .expect("save state");
         let state_saved = snapshot().await;
         assert_eq!(config_revision(&state_saved), config_revision(&configured));
+    }
+
+    fn cli_plugin(id: &str, command: &str, cli: &str) -> plugin::registry::LoadedPlugin {
+        let manifest = format!(
+            "id = \"{id}\"\nname = \"CLI test\"\nversion = \"1.0.0\"\napi_version = 75\n\
+             [[commands]]\nid = \"{command}\"\n{cli}"
+        );
+        plugin::registry::LoadedPlugin {
+            manifest: PluginManifest::from_toml_str(&manifest).unwrap(),
+            manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
+            enabled: true,
+            granted: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+        }
+    }
+
+    fn cli_state(read_only: bool, cityhall: bool) -> std::sync::Arc<AppState> {
+        let mut session = crate::session::Instance::new("CLI", "/tmp");
+        session.id = "test-session".into();
+        crate::server::test_support::build_test_app_state_with_policy_configured(
+            vec![session],
+            Vec::new(),
+            Vec::new(),
+            Some("test-token".into()),
+            |state| {
+                state.read_only = read_only;
+                state.cityhall_mode = cityhall;
+                state.plugin_host = Some(
+                    plugin::host::PluginHost::new(
+                        &crate::session::get_app_dir().unwrap(),
+                        "default",
+                        None,
+                        state.runtime.work.clone(),
+                    )
+                    .unwrap(),
+                );
+            },
+        )
+    }
+
+    async fn command_route(
+        app: axum::Router,
+        token: &str,
+        fqid: Option<&str>,
+        body: serde_json::Value,
+    ) -> Response {
+        use tower::ServiceExt;
+        let req = if let Some(fqid) = fqid {
+            axum::http::Request::post(format!("/api/plugins/commands/{fqid}/invoke"))
+        } else {
+            axum::http::Request::get("/api/plugins/commands")
+        };
+        let mut req = req
+            .header("host", "127.0.0.1")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                54321,
+            ))));
+        app.oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cli_command_selects_structured_identity_even_when_the_fqid_collides() {
+        let _dir = AppDirEnvGuard::new();
+        let state = cli_state(false, false);
+        let host = state.plugin_host.as_ref().unwrap();
+        let mut plain = cli_plugin("acme.cli", "repo.status", "cli = \"daemon\"");
+        plain.manifest.commands.push(
+            cli_plugin("acme.cli", "legacy", "")
+                .manifest
+                .commands
+                .remove(0),
+        );
+        let scoped = cli_plugin("acme.cli.repo", "status", "cli = \"session\"");
+        let mut plain_stdin = host
+            .register_test_inbound(plain.id(), &plain.manifest_hash)
+            .await;
+        let mut scoped_stdin = host
+            .register_test_inbound(scoped.id(), &scoped.manifest_hash)
+            .await;
+        let _registry = plugin::install_test_registry(vec![plain, scoped]);
+        let app = crate::server::test_support::build_router_for_test(state.clone());
+
+        for (plugin_id, command_id, session, target) in [
+            ("acme.cli", "repo.status", None, &mut plain_stdin),
+            (
+                "acme.cli.repo",
+                "status",
+                Some("test-session"),
+                &mut scoped_stdin,
+            ),
+        ] {
+            let argv = json!(["hello world", "", "é", "--flag"]);
+            let mut payload =
+                json!({"version":1,"plugin_id":plugin_id,"command_id":command_id,"argv":argv});
+            let mut params = json!({"command_id":command_id,"argv":argv});
+            if let Some(id) = session {
+                payload["session_id"] = json!(id);
+                params["session_id"] = json!(id);
+            }
+            let response = command_route(
+                app.clone(),
+                "test-token",
+                Some("plugin.acme.cli.repo.status"),
+                json!({"cli":payload}),
+            );
+            let worker = async {
+                let frame = target.recv().await.unwrap().line();
+                let call: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                assert_eq!(call["method"], "plugin.command.run");
+                assert_eq!(call["params"], params);
+                assert!(
+                    host.answer_test_request(
+                        plugin_id,
+                        &frame,
+                        Ok(json!({"stdout":"yes","stderr":"note","exit_code":124}))
+                    )
+                    .await
+                );
+            };
+            let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(response, worker)
+            })
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let response = command_route(
+            app.clone(),
+            "test-token",
+            Some("plugin.acme.cli.legacy"),
+            json!({"session_id":"test-session"}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let call: serde_json::Value =
+            serde_json::from_str(&plain_stdin.try_recv().unwrap().line()).unwrap();
+        assert_eq!(
+            call,
+            json!({"jsonrpc":"2.0","method":"plugin.command.invoke","params":{"command":"plugin.acme.cli.legacy","session_id":"test-session"}})
+        );
+        assert!(scoped_stdin.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cli_command_refusals_do_not_queue_worker_frames() {
+        use crate::daemon::ApiErrorCode as Code;
+        let _dir = AppDirEnvGuard::new();
+        let plain = cli_plugin("acme.cli", "status", "cli = \"daemon\"");
+        let scoped = cli_plugin("acme.scoped", "status", "cli = \"session\"");
+        let mut disabled = cli_plugin("acme.disabled", "status", "cli = \"daemon\"");
+        disabled.enabled = false;
+        let state = cli_state(false, false);
+        let host = state.plugin_host.as_ref().unwrap();
+        let mut plain_rx = host
+            .register_test_inbound(plain.id(), &plain.manifest_hash)
+            .await;
+        let mut scoped_rx = host
+            .register_test_inbound(scoped.id(), &scoped.manifest_hash)
+            .await;
+        let mut disabled_rx = host
+            .register_test_inbound(disabled.id(), &disabled.manifest_hash)
+            .await;
+        let _registry = plugin::install_test_registry(vec![plain, scoped, disabled]);
+        let route = crate::server::test_support::build_router_for_test;
+        let app = route(state.clone());
+        let payload = |plugin: &str| json!({"cli":{"version":1,"plugin_id":plugin,"command_id":"status","argv":[]}});
+        let mut with_session = payload("acme.cli");
+        with_session["cli"]["session_id"] = json!("test-session");
+        let mut missing_session = payload("acme.scoped");
+        missing_session["cli"]["session_id"] = json!("missing-session");
+        let mut too_many = payload("acme.cli");
+        too_many["cli"]["argv"] = json!(vec![""; 129]);
+        let mut oversized = payload("acme.cli");
+        oversized["cli"]["argv"] = json!(["é".repeat(8193)]);
+        for (plugin, body, expected) in [
+            ("acme.cli", with_session, Code::PluginCliContext),
+            (
+                "acme.scoped",
+                payload("acme.scoped"),
+                Code::PluginCliContext,
+            ),
+            ("acme.scoped", missing_session, Code::UnknownSession),
+            ("acme.cli", payload("acme.scoped"), Code::UnknownCommand),
+            (
+                "acme.disabled",
+                payload("acme.disabled"),
+                Code::UnknownCommand,
+            ),
+            ("acme.cli", too_many, Code::PluginCliArguments),
+            ("acme.cli", oversized, Code::PluginCliArguments),
+        ] {
+            let response = command_route(
+                app.clone(),
+                "test-token",
+                Some(&format!("plugin.{plugin}.status")),
+                body,
+            )
+            .await;
+            assert_eq!(
+                Code::from_headers(response.status(), response.headers(), false),
+                Some(expected)
+            );
+        }
+        let fqid = Some("plugin.acme.cli.status");
+        let denied = command_route(app.clone(), "wrong", fqid, payload("acme.cli")).await;
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let read_only = route(cli_state(true, false));
+        let catalog = command_route(read_only.clone(), "test-token", None, json!(null)).await;
+        assert_eq!(catalog.status(), StatusCode::OK);
+        let cityhall = route(cli_state(false, true));
+        let blocked_catalog =
+            command_route(cityhall.clone(), "test-token", None, json!(null)).await;
+        assert_eq!(
+            Code::from_headers(blocked_catalog.status(), blocked_catalog.headers(), false),
+            Some(Code::CityhallMode)
+        );
+        for (app, expected) in [(read_only, Code::ReadOnly), (cityhall, Code::CityhallMode)] {
+            let response = command_route(app, "test-token", fqid, payload("acme.cli")).await;
+            assert_eq!(
+                Code::from_headers(response.status(), response.headers(), false),
+                Some(expected)
+            );
+        }
+
+        let mut mixed = payload("acme.cli");
+        mixed["session_id"] = json!("test-session");
+        let response = command_route(app, "test-token", fqid, mixed).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(plain_rx.try_recv().is_err());
+        assert!(scoped_rx.try_recv().is_err());
+        assert!(disabled_rx.try_recv().is_err());
     }
 
     fn install_lazy_plugin(id: &str) {
@@ -4090,6 +4849,7 @@ id = "voice"
                 "url": "/api/plugins/acme.board/pages/board",
                 "capabilities": [],
                 "deep_link": false,
+                "search": false,
                 "placement": "header",
                 "split_view": false,
                 "web_images": false,

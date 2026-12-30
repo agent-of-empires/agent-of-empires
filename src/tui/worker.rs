@@ -12,6 +12,21 @@ use std::thread;
 type Handler<Req, Res> = Box<dyn FnMut(Req) -> Res + Send>;
 type LoopState<Req, Res> = (mpsc::Receiver<Req>, mpsc::Sender<Res>, Handler<Req, Res>);
 
+/// A failed spawn or a panic in `work` arrives as `Disconnected`.
+pub(crate) fn spawn_once<T: Send + 'static>(
+    name: &str,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> mpsc::Receiver<Result<T, String>> {
+    let (tx, rx) = mpsc::channel();
+    let run = move || {
+        let _ = tx.send(work());
+    };
+    if let Err(error) = thread::Builder::new().name(name.to_string()).spawn(run) {
+        tracing::warn!(target: "tui.worker", worker = name, %error, "could not start the worker thread");
+    }
+    rx
+}
+
 pub struct Worker<Req, Res> {
     name: String,
     request_tx: mpsc::Sender<Req>,

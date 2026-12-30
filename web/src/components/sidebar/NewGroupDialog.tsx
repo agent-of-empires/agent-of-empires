@@ -107,6 +107,8 @@ export function NewGroupDialog({
       heading="New group"
       title={profiles.length > 1 ? profile : "with its sessions"}
       locked={busy}
+      // Over Help, under the command palette.
+      layer="z-[55]"
       onCancel={onCancel}
     >
       <form

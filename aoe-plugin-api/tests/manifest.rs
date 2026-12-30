@@ -136,9 +136,6 @@ fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
     };
     let ok = body("EXAMPLE_HOME", ".example", true);
     assert!(parse(68, &ok).agent_integrations[0].store.is_some());
-    let files = |pattern: &str| format!("{ok}conversation_files = \"{pattern}\"\n");
-    let named = files("chats/*/{session_id}.jsonl");
-    assert!(parse(75, &named).agent_integrations[0].store.is_some());
     for (api, text, expected) in [
         (67, ok.clone(), "store requires api_version >= 68"),
         (
@@ -157,17 +154,81 @@ fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
             body("EXAMPLE_HOME", ".example", false),
             "store.pin_per_conversation",
         ),
-        (74, named, "store.conversation_files requires"),
-        (75, files("chats/{session_id}"), "store.conversation_files"),
-        (75, files("*/../*/{session_id}"), "store.conversation_files"),
-        (
-            75,
-            files("/chats/*/{session_id}"),
-            "store.conversation_files",
-        ),
-        (75, files("chats/*/latest"), "store.conversation_files"),
     ] {
         let errors = invalid(api, &text);
+        assert!(
+            errors.iter().any(|e| e.contains(expected)),
+            "{expected}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn store_transcript_needs_api_75_and_one_shape() {
+    let body = |transcript: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.store]\nconfig_dir_env = \"EXAMPLE_HOME\"\n\
+             default_dir = \".example\"\ntranscript = \"{transcript}\"\n"
+        )
+    };
+    let parsed = parse(75, &body("a/b/{cwd}/{id}.jsonl"));
+    let store = parsed.agent_integrations[0].store.as_ref().unwrap();
+    let layout = store.transcript_layout().unwrap();
+    assert_eq!((layout.directory, layout.suffix), ("a/b", ".jsonl"));
+    let errors = invalid(74, &body("projects/{cwd}/{id}.jsonl"));
+    let want = "store.transcript requires api_version >= 75";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    for transcript in [
+        "{cwd}/{id}.jsonl",
+        "projects/{id}.jsonl",
+        "projects/{cwd}/{id}",
+        "projects/{cwd}/{id}.a/b",
+        "projects/{cwd}/{id}.{cwd}",
+        "../projects/{cwd}/{id}.jsonl",
+        "{cwd}/x/{cwd}/{id}.jsonl",
+    ] {
+        let errors = invalid(75, &body(transcript));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("store.transcript must be")),
+            "{transcript}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn startup_turns_need_api_75_and_disjoint_option_lists() {
+    let body = |tables: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch.startup_turns]\n{tables}\n"
+        )
+    };
+    let valid = "value_options = [\"--model\"]\noptional_value_options = [\"--resume\"]\nswitches = [\"--yolo\"]";
+    let manifest = parse(75, &body(valid));
+    let turns = manifest.agent_integrations[0]
+        .launch
+        .as_ref()
+        .unwrap()
+        .startup_turns
+        .as_ref()
+        .unwrap();
+    assert_eq!(turns.value_options, ["--model"]);
+    assert_eq!(turns.optional_value_options, ["--resume"]);
+    assert_eq!(turns.switches, ["--yolo"]);
+    let overlap = "value_options = [\"--model\"]\nswitches = [\"--model\"]";
+    for (api, tables, expected) in [
+        (74, valid, "launch.startup_turns requires api_version >= 75"),
+        (75, overlap, "declares an option in more than one list"),
+        (
+            75,
+            "switches = [\"--bad option\"]",
+            "startup_turns.switches",
+        ),
+    ] {
+        let errors = invalid(api, &body(tables));
         assert!(
             errors.iter().any(|e| e.contains(expected)),
             "{expected}: {errors:?}"
@@ -1222,7 +1283,6 @@ fn agent_profile_round_trips_and_rejects_unknown_fields() {
     for extra in [
         "key = \"x\"\n",
         "oneshot_gate = \"x\"\n",
-        "fullscreen_probe = \"x\"\n",
         "native_config_agent = \"x\"\n",
     ] {
         let body = PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}"));
@@ -1341,6 +1401,54 @@ fn agent_profile_help_needs_api_74_and_is_bounded() {
     ] {
         let errors = invalid(74, &with(extra));
         assert!(errors.iter().any(|e| e.contains(want)), "{extra}: {errors:?}");
+    }
+}
+
+#[test]
+fn agent_profile_startup_banner_needs_api_75_and_is_bounded() {
+    let with = |banner: &str| {
+        PROFILE.replace(
+            "todos = true\n",
+            &format!("todos = true\nstartup_banner = {banner}\n"),
+        )
+    };
+    let lines = |n: usize| format!("{{ lines = [{}] }}", vec!["\"a\""; n].join(", "));
+    let ok = with("{ lines = [\"^[│╭]\"] }");
+    parse(75, &ok);
+    parse(75, &with(&lines(32)));
+    parse(
+        75,
+        &with(&format!("{{ lines = [\"{}\"] }}", "a".repeat(256))),
+    );
+    let unset =
+        serde_json::to_value(aoe_plugin_api::agent_integration::AgentProfileDeclaration::default())
+            .unwrap();
+    assert!(unset.get("startup_banner").is_none());
+    let errors = invalid(74, &ok);
+    let want = "startup_banner requires api_version >= 75";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    let mut cases = vec![(lines(0), "startup_banner"), (lines(33), "startup_banner")];
+    for bad in ["", "a\\u001b", &"é".repeat(129)] {
+        cases.push((format!("{{ lines = [\"{bad}\"] }}"), "startup_banner.lines"));
+        let gated = format!("{{ gate = \"{bad}\", lines = [\"a\"] }}");
+        cases.push((gated, "startup_banner.gate"));
+    }
+    cases.extend([
+        (
+            "{ lines = [\"a\", \"(unclosed\"] }".into(),
+            "startup_banner.lines has an invalid pattern `(unclosed`: error: unclosed group",
+        ),
+        (
+            "{ gate = \"(unclosed\", lines = [\"a\"] }".into(),
+            "startup_banner.gate has an invalid pattern `(unclosed`: error: unclosed group",
+        ),
+    ]);
+    for (banner, want) in cases {
+        let errors = invalid(75, &with(&banner));
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{banner}: {errors:?}"
+        );
     }
 }
 
@@ -2226,7 +2334,7 @@ fn acp_declaration_rejects_bad_fields() {
         ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
         ("protocol_version = 2", "protocol_version = 3", "protocol_version"),
         ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
-        ("primitive_schema_version = 3", "primitive_schema_version = 5", "primitive_schema_version"),
+        ("primitive_schema_version = 3", "primitive_schema_version = 6", "primitive_schema_version"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
         ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),
@@ -2318,6 +2426,23 @@ fn acp_agent_cli_needs_api_75_and_a_bare_binary_and_allowed_env() {
 }
 
 #[test]
+fn acp_structured_fork_requires_api_75() {
+    let body = acp_body(&ACP.replace(
+        "[agent_integrations.acp.proxy]",
+        "structured_fork = true\n[agent_integrations.acp.proxy]",
+    ));
+    let acp = parse(75, &body).agent_integrations[0].acp.clone().unwrap();
+    assert_eq!(acp.structured_fork, Some(true));
+    let errors = invalid(74, &body);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("structured_fork requires api_version >= 75")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn acp_initial_mode_requires_api_60() {
     let body = acp_body(&ACP.replace(
         "[[agent_integrations.acp.profile.modes]]",
@@ -2331,12 +2456,26 @@ fn acp_initial_mode_requires_api_60() {
 }
 
 #[test]
+fn acp_transcript_shared_with_cli_requires_api_75() {
+    let body = acp_body(&ACP.replace(
+        "[agent_integrations.acp]\n",
+        "[agent_integrations.acp]\ntranscript_shared_with_cli = false\n",
+    ));
+    let acp = parse(75, &body).agent_integrations[0].acp.clone().unwrap();
+    assert_eq!(acp.transcript_shared_with_cli, Some(false));
+    let errors = invalid(74, &body);
+    let want = "acp.transcript_shared_with_cli requires api_version >= 75";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+}
+
+#[test]
 fn a_capability_is_gated_on_its_version() {
     for (capability, version) in [
         ("session.transcript.provide", 47),
         ("speech.input", 74),
         ("suggestions.read", 75),
         ("suggestions.write", 75),
+        ("search.provide", 75),
     ] {
         let body = format!("capabilities = [\"{capability}\"]\n");
         let errors = invalid(version - 1, &body);
@@ -2433,7 +2572,7 @@ fn managed_argv_requires_api_72_and_strict_tokens() {
         ),
         (
             "switches = [\"--continue\"]\nselector_flags = [\"--continue\"]",
-            "selector or resume flag",
+            "selector, resume or fork flag",
         ),
     ] {
         let errors = invalid(72, &declaration(bad));
@@ -2443,6 +2582,112 @@ fn managed_argv_requires_api_72_and_strict_tokens() {
         );
     }
     assert!(PluginManifest::from_toml_str(&manifest(72, &declaration("unknown = []"))).is_err());
+}
+
+#[test]
+fn fork_requires_api_75_and_a_flag_only_template() {
+    let declaration = |args: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch.managed_argv]\nswitches = [\"--verbose\"]\n\
+             [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--resume\"\n\
+             [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+             host = \"pane_scoped\"\nsandbox = \"unsupported\"\n\
+             [agent_integrations.launch.fork]\nargs = \"{args}\"\n"
+        )
+    };
+    parse(75, &declaration("--fork {parent}"));
+    let preassigned = |args: &str| {
+        declaration(args)
+            .replace(
+                "kind = \"flag\"\nflag = \"--resume\"",
+                "kind = \"flag_pair\"\nexisting = \"--resume\"\nnew_session = \"--session-id\"",
+            )
+            .replace(
+                "sandbox = \"unsupported\"",
+                "sandbox = \"unsupported\"\npreassign = true",
+            )
+    };
+    let captured = |caps: &str, body: String| {
+        format!(
+            "capabilities = [{caps}]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"worker\"]\n\
+             {body}[agent_integrations.session_id]\nmethod = \"example.session_id\"\n"
+        )
+    };
+    let worker = "\"runtime.worker\"";
+    let granted = "\"runtime.worker\", \"session.write\"";
+    let minting = "--resume {parent} --fork-session --session-id {child}";
+    let takeover = |body: String| body.replace("\"example\"", "\"claude\"");
+    parse(75, &captured(granted, preassigned(minting)));
+    parse(75, &takeover(preassigned(minting)));
+    let bare =
+        takeover("[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n".into());
+    parse(74, &captured(worker, bare.clone()));
+    for body in [
+        declaration("--fork {parent}"),
+        preassigned(minting),
+        takeover(preassigned(minting)),
+        bare,
+    ] {
+        let errors = invalid(75, &captured(worker, body));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("session.write capability")),
+            "{errors:?}"
+        );
+    }
+    for body in [declaration(minting), takeover(declaration(minting))] {
+        let errors = invalid(75, &captured(granted, body));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("capture.preassign = true")),
+            "{errors:?}"
+        );
+    }
+    for args in ["--fork {parent}", minting] {
+        let unsupported = preassigned(args).replace(
+            "host = \"pane_scoped\"\nsandbox = \"unsupported\"",
+            "host = \"unsupported\"\nsandbox = \"pane_scoped\"",
+        );
+        let errors = invalid(75, &captured(granted, unsupported));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("fork requires launch.capture.host")),
+            "{args}: {errors:?}"
+        );
+    }
+    let long = format!("--{} {{parent}}", "a".repeat(130));
+    for (version, args, want) in [
+        (74, "--fork {parent}", "fork requires api_version >= 75"),
+        (75, "", "fork.args must be"),
+        (75, "--fork", "fork.args must be"),
+        (75, "{parent} --fork", "fork.args must be"),
+        (75, "fork {parent}", "fork.args must be"),
+        (75, "--fork={parent}", "fork.args must be"),
+        (75, "--fork {parent} {child}", "fork.args must be"),
+        (75, "--fork {parent} --from {parent}", "fork.args must be"),
+        (75, "--fork {parent} --id {other}", "fork.args must be"),
+        (75, "--fork {parent} --x;ls", "fork.args must be"),
+        (75, long.as_str(), "fork.args must be"),
+        (75, "--verbose {parent}", "selector, resume or fork flag"),
+        (75, "--fork {parent} --id {child}", "requires session_id"),
+    ] {
+        let errors = invalid(version, &declaration(args));
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{args}: {errors:?}"
+        );
+    }
+    let uncaptured = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+                      [agent_integrations.launch.fork]\nargs = \"--fork {parent}\"\n";
+    let errors = invalid(75, uncaptured);
+    assert!(
+        errors.iter().any(|e| e.contains("requires launch.capture")),
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -2567,7 +2812,7 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
 }
 
 #[test]
-fn credential_declarations_are_pointers_under_one_subtree_from_api_75() {
+fn credential_declarations_are_pointers_under_one_subtree_from_api_76() {
     let fields = [
         ("mount", "\".agent\""),
         ("file", "\"auth.json\""),
@@ -2597,11 +2842,22 @@ fn credential_declarations_are_pointers_under_one_subtree_from_api_75() {
         )
     };
     let valid = body("", "");
-    assert!(parse(75, &valid).agent_integrations[0].credential.is_some());
-    for old in [73, 74] {
-        assert!(invalid(old, &valid)
-            .iter()
-            .any(|m| m.contains("rewrite_home_paths require api_version >= 75")));
+    assert!(parse(76, &valid).agent_integrations[0].credential.is_some());
+    let credential_only = valid.replace(
+        "rewrite_home_paths = { files = [\"plugins/a.json\"], keys = [\"installPath\"] }\n",
+        "",
+    );
+    let rewrite_only = valid
+        .split("[agent_integrations.credential]")
+        .next()
+        .unwrap();
+    for declaration in [valid.as_str(), credential_only.as_str(), rewrite_only] {
+        parse(76, declaration);
+        for old in [73, 74, 75] {
+            assert!(invalid(old, declaration)
+                .iter()
+                .any(|m| m.contains("rewrite_home_paths require api_version >= 76")));
+        }
     }
     for (key, value, want) in [
         (
@@ -2631,25 +2887,86 @@ fn credential_declarations_are_pointers_under_one_subtree_from_api_75() {
             "argv[0] must be the integration's command",
         ),
     ] {
-        let errors = invalid(75, &body(key, value));
+        let errors = invalid(76, &body(key, value));
         assert!(
             errors.iter().any(|e| e.contains(want)),
             "{key}={value}: {errors:?}"
         );
     }
+    let rejected = format!("{credential_only}rejected_output = [\"bad code\"]\n");
+    assert_eq!(
+        parse(76, &rejected).agent_integrations[0]
+            .credential
+            .as_ref()
+            .unwrap()
+            .login
+            .as_ref()
+            .unwrap()
+            .rejected_output,
+        ["bad code"]
+    );
+    assert!(invalid(75, &rejected)
+        .iter()
+        .any(|e| e.contains("rewrite_home_paths require api_version >= 76")));
     for bad in [
         "[\"  \"]".to_string(),
+        r#"["bad\tcode"]"#.to_string(),
         format!("[\"{}\"]", "x".repeat(129)),
         format!("[{}]", ["\"no\""; 9].join(",")),
     ] {
-        let errors = invalid(75, &format!("{valid}rejected_output = {bad}\n"));
+        let errors = invalid(76, &format!("{valid}rejected_output = {bad}\n"));
         assert!(
             errors.iter().any(|e| e.contains("rejected_output must")),
             "{bad}: {errors:?}"
         );
     }
     let rewrites_credential = valid.replace("plugins/a.json", "auth.json");
-    assert!(invalid(75, &rewrites_credential)
+    assert!(invalid(76, &rewrites_credential)
         .iter()
         .any(|e| e.contains("not the credential file")));
+}
+
+#[test]
+fn either_generation_yolo_requires_api_76_and_flat_arms() {
+    let body = "[[agent_integrations]]\ntool = \"opencode\"\ncommand = \"opencode\"\n\
+                [agent_integrations.launch]\noneshot_flag = \"run\"\n\
+                [agent_integrations.launch.yolo]\nkind = \"either_generation\"\n\
+                legacy_help_flag = \"--fork\"\n\
+                [agent_integrations.launch.yolo.legacy]\nkind = \"env\"\nkey = \"PERM\"\nvalue = \"1\"\n\
+                [agent_integrations.launch.yolo.current]\nkind = \"flag\"\nflag = \"--auto\"\n";
+    let manifest = parse(76, body);
+    let launch = manifest.agent_integrations[0].launch.as_ref().unwrap();
+    assert!(matches!(
+        launch.yolo,
+        Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::EitherGeneration { .. })
+    ));
+    assert_eq!(
+        launch
+            .yolo
+            .as_ref()
+            .and_then(|yolo| yolo.legacy_help_flag()),
+        Some("--fork")
+    );
+    assert_eq!(launch.oneshot_flag.as_deref(), Some("run"));
+    assert!(invalid(75, body)
+        .iter()
+        .any(|m| m.contains("either_generation requires api_version >= 76")));
+    let nested = body.replace(
+        "kind = \"flag\"\nflag = \"--auto\"",
+        "kind = \"either_generation\"\n[agent_integrations.launch.yolo.current.legacy]\nkind = \"flag\"\nflag = \"-a\"\n[agent_integrations.launch.yolo.current.current]\nkind = \"flag\"\nflag = \"--auto\"",
+    );
+    assert!(invalid(76, &nested)
+        .iter()
+        .any(|m| m.contains("launch.yolo is invalid")));
+    let bad_marker = body.replace(
+        "legacy_help_flag = \"--fork\"",
+        "legacy_help_flag = \"fork\"",
+    );
+    assert!(invalid(76, &bad_marker)
+        .iter()
+        .any(|m| m.contains("launch.yolo is invalid")));
+    let bad_subcommand = body.replace("oneshot_flag = \"run\"", "oneshot_flag = \"run -x\"");
+    assert!(invalid(76, &bad_subcommand)
+        .iter()
+        .any(|m| m.contains("oneshot_flag")));
 }

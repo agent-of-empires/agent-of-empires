@@ -15,6 +15,8 @@ impl HomeView {
 
     pub fn apply_plugin_ui_updates(&mut self) -> bool {
         let changed = self.plugin_ui.apply_pending();
+        // At once: a key that comes next must not open a result of a worker that is gone.
+        let changed = self.update_palette_pages() || changed;
         let mut invoke_changed = false;
         if let Some(result) = self.plugin_ui.poll_invoke() {
             invoke_changed = true;
@@ -1534,6 +1536,7 @@ impl HomeView {
                             let _ = self.refresh_after_stale_move();
                         }
                     },
+                    NamespaceOutcome::ArchivedUnused(outcome) => self.unused_archived(outcome),
                 },
             }
         }

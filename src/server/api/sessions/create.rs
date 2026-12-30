@@ -88,7 +88,7 @@ pub(super) fn resolve_create_fork_seed(
     crate::session::fork::terminal_fork_seed(
         Some(parent),
         crate::session::capture::generate_session_uuid(),
-        parents[index].is_sandboxed(),
+        &parents[index],
     )
     .map_err(|denied| (denied, Some(index)))
 }
@@ -161,47 +161,177 @@ fn elect_fork_parent<'a>(
     Ok((index, parent))
 }
 
-pub(super) fn create_body_has_conflicting_sources(body: &CreateSessionBody) -> bool {
-    [
-        &body.import_acp_session_id,
-        &body.fork_from,
-        &body.fork_session_id,
-    ]
-    .into_iter()
-    .filter(|value| {
-        value
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-    })
-    .take(2)
-    .count()
-        == 2
+/// Whether an id names something. ACP ids are opaque, so an explicit Structured create keeps
+/// any non-empty one; otherwise a blank one is none.
+fn names_an_id(view: Option<crate::session::View>, id: &str) -> bool {
+    match view {
+        Some(crate::session::View::Structured) => !id.is_empty(),
+        _ => !id.trim().is_empty(),
+    }
 }
 
-/// What a Structured fork takes from a sandboxed source.
+/// The `fork_from` parent a create names.
+fn fork_from_id(body: &CreateSessionBody) -> Option<&str> {
+    body.fork_from
+        .as_deref()
+        .filter(|id| names_an_id(body.view, id))
+}
+
+pub(super) fn create_body_has_conflicting_sources(body: &CreateSessionBody) -> bool {
+    [
+        body.import_acp_session_id
+            .as_deref()
+            .is_some_and(|id| names_an_id(body.view, id)),
+        fork_from_id(body).is_some(),
+        body.fork_session_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty()),
+    ]
+    .into_iter()
+    .filter(|named| *named)
+    .count()
+        > 1
+}
+
+/// What a fork takes from a sandboxed source.
 struct SandboxedForkSource {
-    store: std::path::PathBuf,
     sandbox: super::cli_create::InheritedSandbox,
+    /// Only for a Structured view fork: a Terminal view one takes these with its seed.
+    structured: Option<StructuredForkSource>,
+}
+
+struct StructuredForkSource {
+    store: std::path::PathBuf,
     mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
     workspace: Option<crate::session::WorkspaceInfo>,
 }
 
-/// The sandboxed session a Structured fork copies, or `None` when the source runs on the host
-/// or no row records it. Any host row recording a `fork_from` conversation makes it a host one.
+fn non_blank(id: &Option<String>) -> Option<String> {
+    id.as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn refuse_own_sandbox_settings(body: &CreateSessionBody) -> Result<(), axum::response::Response> {
+    let own: Vec<&str> = [
+        ("`sandbox: false`", body.sandbox == Some(false)),
+        ("a sandbox image", non_blank(&body.sandbox_image).is_some()),
+        ("extra env", !body.extra_env.is_empty()),
+        ("hook env", !body.hook_env.is_empty()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    if own.is_empty() {
+        return Ok(());
+    }
+    Err(api_error(
+        StatusCode::BAD_REQUEST,
+        "fork_unsupported",
+        format!(
+            "A fork of a sandboxed session takes that session's sandbox, image and env, but this request also sets {}. Nothing was created. Leave that out and fork again.",
+            own.join(", ")
+        ),
+    ))
+}
+
+async fn stored_fork_parents(
+    state: &Arc<AppState>,
+    profile: String,
+) -> Result<Vec<Instance>, axum::response::Response> {
+    let file_watch = state.file_watch.clone();
+    match tokio::task::spawn_blocking(move || {
+        crate::session::Storage::new(&profile, file_watch)?.load()
+    })
+    .await
+    {
+        Ok(Ok(parents)) => Ok(parents),
+        _ => Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            "Cannot load conversation provenance",
+        )),
+    }
+}
+
+/// [`sandboxed_fork_source`] for a Terminal view fork asked into a sandbox. It takes only from a
+/// sandboxed source whose agent names its conversation file; the seed judges every other one.
+async fn sandboxed_terminal_fork_source(
+    state: &Arc<AppState>,
+    body: &CreateSessionBody,
+) -> Result<Option<SandboxedForkSource>, axum::response::Response> {
+    if body.sandbox != Some(true) {
+        return Ok(None);
+    }
+    let source_id = non_blank(&body.fork_session_id);
+    let parent_id = non_blank(&body.fork_from);
+    let rows = if let Some(id) = &source_id {
+        let rows = state.instances.read().await;
+        rows.iter().filter(|row| row.id == *id).cloned().collect()
+    } else if parent_id.is_some() {
+        let profile = body
+            .profile
+            .clone()
+            .unwrap_or_else(|| state.served_profile().to_string());
+        stored_fork_parents(state, profile).await?
+    } else {
+        return Ok(None);
+    };
+    let (tool, path) = (body.tool.clone(), body.path.clone());
+    let new_folder = body.scratch || create_body_uses_worktree(body);
+    let checked = tokio::task::spawn_blocking(move || {
+        let source = match &parent_id {
+            Some(parent) if source_id.is_none() => fork_parent(parent, false, &rows),
+            _ => rows.first(),
+        }
+        .filter(|row| {
+            row.is_sandboxed() && crate::session::fork::named_conversation_execution(row).is_some()
+        })?;
+        let refusal = crate::session::conversation_carry::terminal_fork_source_refusal(
+            source,
+            &tool,
+            std::path::Path::new(&path),
+            new_folder,
+        );
+        Some(refusal.map(|()| super::cli_create::InheritedSandbox::from(source)))
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(target: "http.api.sessions", %error, "fork source check failed");
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Internal server error",
+        )
+    })?;
+    let Some(sandbox) = checked
+        .transpose()
+        .map_err(|reason| api_error(StatusCode::BAD_REQUEST, "fork_unsupported", reason))?
+    else {
+        return Ok(None);
+    };
+    if body.cli.is_none() {
+        refuse_own_sandbox_settings(body)?;
+    }
+    Ok(Some(SandboxedForkSource {
+        sandbox,
+        structured: None,
+    }))
+}
+
+/// The sandboxed session a fork copies, or `None` when the source runs on the host or no row
+/// records it. For a Structured view fork, any host row recording a `fork_from` conversation
+/// makes it a host one.
 async fn sandboxed_fork_source(
     state: &Arc<AppState>,
     body: &CreateSessionBody,
 ) -> Result<Option<SandboxedForkSource>, axum::response::Response> {
     if body.view != Some(crate::session::View::Structured) {
-        return Ok(None);
+        return sandboxed_terminal_fork_source(state, body).await;
     }
-    let named = |id: &Option<String>| {
-        id.as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-    };
-    let (source_id, parent_id) = (named(&body.fork_session_id), named(&body.fork_from));
+    let parent_id = fork_from_id(body).map(str::to_owned);
+    let source_id = non_blank(&body.fork_session_id);
     let mut rows: Vec<Instance> = state
         .instances
         .read()
@@ -224,25 +354,7 @@ async fn sandboxed_fork_source(
     if rows.is_empty() || rows.iter().any(|row| !row.is_sandboxed()) {
         return Ok(None);
     }
-    let own: Vec<&str> = [
-        ("`sandbox: false`", body.sandbox == Some(false)),
-        ("a sandbox image", named(&body.sandbox_image).is_some()),
-        ("extra env", !body.extra_env.is_empty()),
-        ("hook env", !body.hook_env.is_empty()),
-    ]
-    .into_iter()
-    .filter_map(|(name, set)| set.then_some(name))
-    .collect();
-    if !own.is_empty() {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "fork_unsupported",
-            format!(
-                "A fork of a sandboxed session takes that session's sandbox, image and env, but this request also sets {}. Nothing was created. Leave that out and fork again.",
-                own.join(", ")
-            ),
-        ));
-    }
+    refuse_own_sandbox_settings(body)?;
     rows.sort_by(|a, b| a.id.cmp(&b.id));
     let tool = body.tool.clone();
     let picked = tokio::task::spawn_blocking(move || {
@@ -256,10 +368,12 @@ async fn sandboxed_fork_source(
                         None
                     }
                     Ok(store) => Some(SandboxedForkSource {
-                        store,
                         sandbox: row.into(),
-                        mcp_toggles: row.mcp_toggles.clone(),
-                        workspace: row.workspace_info.clone(),
+                        structured: Some(StructuredForkSource {
+                            store,
+                            mcp_toggles: row.mcp_toggles.clone(),
+                            workspace: row.workspace_info.clone(),
+                        }),
                     }),
                     Err(reason) => {
                         refusal.get_or_insert(reason);
@@ -402,7 +516,7 @@ pub(super) async fn resolve_canonical_fork_seed(
         return crate::session::fork::terminal_fork_seed(
             source.fork_parent_ref().ok().flatten(),
             crate::session::capture::generate_session_uuid(),
-            source.is_sandboxed(),
+            &source,
         )
         .map_err(|denied| {
             api_error(
@@ -442,7 +556,8 @@ pub(super) async fn resolve_canonical_fork_seed(
             "A fork must match the source session's tool, view and agent",
         ));
     }
-    let parent_id = if source.is_structured() {
+    let structured = source.is_structured();
+    let parent_id = if structured {
         if !structured_fork_capable {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
@@ -466,7 +581,11 @@ pub(super) async fn resolve_canonical_fork_seed(
     } else {
         source.agent_session_id.as_deref()
     }
-    .filter(|id| crate::session::capture::is_valid_session_id(id))
+    // ACP ids are opaque; the Terminal grammar guards the agent's fork flag.
+    .filter(|id| match structured {
+        true => !id.is_empty(),
+        false => crate::session::capture::is_valid_session_id(id),
+    })
     .ok_or_else(|| {
         api_error(
             StatusCode::BAD_REQUEST,
@@ -592,9 +711,7 @@ pub(crate) async fn default_view_for(
 /// Whether a create names a fork source, which picks its own view rather than the Agent's
 /// configured default.
 pub(super) fn names_a_fork_source(body: &CreateSessionBody) -> bool {
-    body.fork_from
-        .as_deref()
-        .is_some_and(|id| !id.trim().is_empty())
+    fork_from_id(body).is_some()
         || body
             .fork_session_id
             .as_deref()
@@ -1704,6 +1821,15 @@ pub(crate) async fn create_session_with(
         sandbox_omitted,
         requested,
     } = origin;
+    // Judged on the view as requested, before an omitted one is resolved.
+    if body.view != Some(crate::session::View::Structured) {
+        for id in [&mut body.fork_from, &mut body.import_acp_session_id] {
+            *id = id
+                .take()
+                .map(|id| id.trim().to_owned())
+                .filter(|id| !id.is_empty());
+        }
+    }
     if let Some(key) = body.idempotency_key.as_deref() {
         if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX_LEN {
             return api_error(
@@ -1976,14 +2102,23 @@ pub(crate) async fn create_session_with(
         .claim_creation_profile(body.profile.as_deref().unwrap_or(&default_profile));
     drop(namespace);
 
+    // Before the fork source is looked up: opening an unknown profile's store creates it.
+    if let Some(resp) = body
+        .profile
+        .as_deref()
+        .and_then(crate::server::api::unknown_profile_response)
+    {
+        return resp;
+    }
+
     let sandboxed_source = match sandboxed_fork_source(&state, &body).await {
-        Ok(source) => source.map(|source| {
+        Ok(source) => source.and_then(|source| {
             let inherited = source.sandbox;
             body.sandbox = Some(true);
             body.sandbox_image = Some(inherited.image).filter(|image| !image.trim().is_empty());
             body.extra_env = inherited.extra_env;
             body.hook_env = inherited.hook_env;
-            (source.store, source.mcp_toggles, source.workspace)
+            source.structured
         }),
         Err(response) => return response,
     };
@@ -2092,14 +2227,6 @@ pub(crate) async fn create_session_with(
             return api_error(StatusCode::BAD_REQUEST, "validation_failed", msg);
         }
     }
-    if let Some(resp) = body
-        .profile
-        .as_deref()
-        .and_then(crate::server::api::unknown_profile_response)
-    {
-        return resp;
-    }
-
     if let Some(origin) = body.suggestion.clone() {
         let host = state.plugin_host.clone();
         let published = tokio::task::spawn_blocking(move || {
@@ -2219,12 +2346,7 @@ pub(crate) async fn create_session_with(
     // A structured fork runs the agent that recorded the conversation, so the
     // policy and capability checks below judge that agent.
     if body.view == Some(crate::session::View::Structured) {
-        if let Some(parent_id) = body
-            .fork_from
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(parent_id) = fork_from_id(&body) {
             let instances = state.instances.read().await;
             match structured_fork_agent_name(
                 &instances,
@@ -2245,7 +2367,7 @@ pub(crate) async fn create_session_with(
     let importing = body
         .import_acp_session_id
         .as_deref()
-        .is_some_and(|id| !id.trim().is_empty());
+        .is_some_and(|id| !id.is_empty());
     // A defaulted view is a preference, not a request: an Agent whose adapter is missing
     // opens terminal. Judged here, before the policy refusal below, because the policy only
     // governs Sessions that actually run ACP.
@@ -2357,7 +2479,6 @@ pub(crate) async fn create_session_with(
     if let Some(import_id) = body
         .import_acp_session_id
         .as_deref()
-        .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         let bad = |msg: &str| api_error(StatusCode::BAD_REQUEST, "validation_failed", msg);
@@ -2373,17 +2494,21 @@ pub(crate) async fn create_session_with(
                 "Importing a session cannot use scratch, a worktree, extra repos, or a sandbox",
             );
         }
+        let import_cwd = body.path.trim();
         let listed = match crate::server::api::acp::importable_sessions(
             &state,
             &body.tool,
             validation_profile,
+            Some(crate::acp::session_listing::ImportLaunch {
+                project: import_cwd.into(),
+                command_override: body.command_override.clone(),
+            }),
         )
         .await
         {
             Ok(list) => list.sessions,
             Err(e) => return crate::server::api::acp::list_error_response(e),
         };
-        let import_cwd = body.path.trim();
         let Some(imported) = listed
             .into_iter()
             .find(|session| session.session_id == import_id && session.cwd == import_cwd)
@@ -2405,23 +2530,21 @@ pub(crate) async fn create_session_with(
     // markers; a terminal seed pre-pins the child id and the Fork intent.
     let mut fork_toggles = crate::session::mcp::mcp_toggle::McpToggles::new();
     let mut fork_workspace = None;
-    let mut fork_seed = match body
-        .fork_from
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let structured = body.view == Some(crate::session::View::Structured);
+    let mut fork_seed = match fork_from_id(&body)
+        // An ACP session id is opaque and reaches the adapter unchanged.
+        .map(|id| if structured { id } else { id.trim() })
     {
         Some(parent_id) => {
             // `build_fork_flags` fails closed on an invalid id, which would
             // otherwise start a fresh, non-forked session with no error.
-            if !crate::session::capture::is_valid_session_id(parent_id) {
+            if !structured && !crate::session::capture::is_valid_session_id(parent_id) {
                 return api_error(
                     StatusCode::BAD_REQUEST,
                     "fork_invalid",
                     "fork_from is not a valid session id",
                 );
             }
-            let structured = body.view == Some(crate::session::View::Structured);
             // A structured fork needs a live ACP connection. Reject it here, or
             // the post-build capability check silently downgrades it to a
             // non-forked terminal session, dropping the fork.
@@ -2435,21 +2558,9 @@ pub(crate) async fn create_session_with(
             let parents = if structured {
                 Vec::new()
             } else {
-                let profile = validation_profile.to_string();
-                let file_watch = state.file_watch.clone();
-                match tokio::task::spawn_blocking(move || {
-                    crate::session::Storage::new(&profile, file_watch)?.load()
-                })
-                .await
-                {
-                    Ok(Ok(parents)) => parents,
-                    _ => {
-                        return api_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "storage_error",
-                            "Cannot load conversation provenance",
-                        );
-                    }
+                match stored_fork_parents(&state, validation_profile.to_string()).await {
+                    Ok(parents) => parents,
+                    Err(response) => return response,
                 }
             };
             match resolve_create_fork_seed(parent_id, structured, &parents) {
@@ -2516,10 +2627,40 @@ pub(crate) async fn create_session_with(
             .unwrap_or_default();
     }
 
+    // The source passed under its own profile; the fork launches under this one.
+    if sandboxed_source.is_some() {
+        let profile = validation_profile.to_string();
+        let path = std::path::PathBuf::from(&body.path);
+        let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
+        let refusal = tokio::task::spawn_blocking(move || {
+            crate::session::fork::sandbox_fork_refusal_in(
+                &profile,
+                &path,
+                &tool,
+                agent_name.as_deref(),
+            )
+        })
+        .await;
+        match refusal {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                return api_error(StatusCode::BAD_REQUEST, "fork_unsupported", reason);
+            }
+            Err(error) => {
+                tracing::error!(target: "http.api.sessions", %error, "fork check failed");
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "Internal server error",
+                );
+            }
+        }
+    }
+
     if let Some(crate::session::ForkSeed::Structured { source_store, .. }) = &mut fork_seed {
-        if let Some((store, toggles, workspace)) = sandboxed_source {
-            *source_store = Some(store);
-            (fork_toggles, fork_workspace) = (toggles, workspace);
+        if let Some(source) = sandboxed_source {
+            *source_store = Some(source.store);
+            (fork_toggles, fork_workspace) = (source.mcp_toggles, source.workspace);
         } else if sandbox {
             return api_error(
                 StatusCode::BAD_REQUEST,
@@ -2578,6 +2719,7 @@ pub(crate) async fn create_session_with(
         // Never decoded from the request body: only the plugin host path
         // stamps these, through create_structured_session (#2897).
         created_by_plugin: None,
+        created_from: body_prompt_origin,
         plugin_create_idempotency: None,
         suggestion: body.suggestion,
         pending_initial_turn: initial_turn,
@@ -3059,6 +3201,16 @@ pub(super) fn public_create_session_error(e: &anyhow::Error) -> (&'static str, S
         .find_map(|cause| cause.downcast_ref::<crate::session::fork::ForkIntoSandboxUnsupported>())
     {
         return ("fork_unsupported", refused.to_string());
+    }
+    if let Some(refused) = e.downcast_ref::<crate::session::fork::ForkHostSourceIntoSandbox>() {
+        return ("fork_unsupported", refused.to_string());
+    }
+    if let Some(refused) = e.downcast_ref::<crate::session::fork::ForkUnrecordedSourceIntoSandbox>()
+    {
+        return ("fork_unsupported", refused.to_string());
+    }
+    if let Some(refused) = e.downcast_ref::<crate::session::conversation_carry::ForkCopyRefusal>() {
+        return ("fork_unsupported", refused.not_created());
     }
     use crate::containers::error::DockerError;
     use crate::session::builder::BuildRefusal;

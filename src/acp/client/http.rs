@@ -1142,20 +1142,6 @@ impl HttpClient {
         Ok(())
     }
 
-    /// Wait for the one-shot and canonical title publication.
-    pub async fn smart_rename(&self, session_id: &str) -> Result<(), HttpError> {
-        let url = format!(
-            "{}/api/sessions/{}/smart-rename",
-            self.endpoint.base_url,
-            path_segment(session_id)?
-        );
-        let timeout =
-            crate::daemon::deadlines::RENAME_DEADLINE + std::time::Duration::from_secs(15);
-        let res = self.execute(self.http.post(&url).timeout(timeout)).await?;
-        check_status(res, session_id)?;
-        Ok(())
-    }
-
     /// `POST /api/sessions/{id}/acp/mode`: set the active session
     /// permission mode (an ACP `session/set_mode` round-trip). The new
     /// mode echoes back over the WebSocket as `CurrentModeChanged`;
@@ -1327,6 +1313,50 @@ impl HttpClient {
         self.daemon_client_with(false).await
     }
 
+    /// Pick the passphrase session up front when configured; the caller will not replay a request.
+    pub async fn single_attempt_daemon_client(
+        &self,
+    ) -> Result<crate::daemon::DaemonClient, HttpError> {
+        if !passphrase_session::can_login(&self.endpoint) {
+            return Ok(self.endpoint.daemon_client()?);
+        }
+        let endpoint = self.endpoint.clone();
+        let cache = self.passphrase_session.clone();
+        let cached = tokio::task::spawn_blocking(move || cache.get(&endpoint))
+            .await
+            .map_err(|_| HttpError::Transport)?;
+        let session = match cached {
+            Some(session) => session,
+            None => match passphrase_session::login(&self.endpoint, &self.passphrase_session).await
+            {
+                Ok(session) => session,
+                Err(HttpError::Server {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) if self.endpoint.has_token() => {
+                    return Ok(self.endpoint.daemon_client()?);
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        Ok(crate::daemon::DaemonClient::with_session_and_bearer(
+            &self.endpoint.base_url,
+            &session.cookie,
+            &session.binding_secret,
+            self.endpoint.bearer_token(),
+        )?)
+    }
+
+    /// A later invocation may log in again. Do not replay the refused request.
+    pub async fn forget_passphrase_session(&self) {
+        if passphrase_session::can_login(&self.endpoint) {
+            let endpoint = self.endpoint.clone();
+            let cache = self.passphrase_session.clone();
+            let cleanup = tokio::task::spawn_blocking(move || cache.invalidate(&endpoint));
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(100), cleanup).await;
+        }
+    }
+
     pub async fn runtime_mutation_client(
         &self,
     ) -> Result<
@@ -1457,6 +1487,13 @@ impl HttpClient {
         let response = check_status(response, "<about>")?;
         let about = crate::daemon::decode_json::<MessageTimesAbout>(response).await?;
         Ok(about.acp_show_message_times)
+    }
+
+    pub async fn acp_launches(&self) -> Result<crate::acp::version_probe::AcpLaunches, HttpError> {
+        let url = format!("{}/api/acp/launches", self.endpoint.base_url);
+        let response = self.execute(self.http.get(&url)).await?;
+        let response = check_status(response, "<acp-launches>")?;
+        Ok(crate::daemon::decode_json(response).await?)
     }
 
     /// The daemon's notice display policy, for the same reason as

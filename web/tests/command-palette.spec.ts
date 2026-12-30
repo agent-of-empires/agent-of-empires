@@ -1,4 +1,5 @@
 import { test, expect, pressShortcut } from "./helpers/mockedTest";
+import { installSidebarMocks } from "./helpers/sidebarMocks";
 
 test.describe("Command palette", () => {
   test("enter executes selected action", async ({ page }) => {
@@ -9,6 +10,26 @@ test.describe("Command palette", () => {
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("Enter");
     await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
+  });
+
+  test("a long title leaves room for the branch that tells two sessions apart", async ({ page }) => {
+    const title = "The same long title, word for word, ".repeat(4);
+    await installSidebarMocks(page, {
+      sessions: ["one", "two"].map((id) => ({ id, title, project_path: "/src/widgets", branch: `branch-${id}` })),
+    });
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto("/");
+    await pressShortcut(page, "ControlOrMeta+k");
+    await page.getByPlaceholder("Search actions, sessions, settings…").fill("branch-two");
+    const branch = page.getByRole("option").locator("mark", { hasText: "branch-two" });
+    const cut = await branch.evaluate((mark) => {
+      const right = (element: Element) => element.getBoundingClientRect().right;
+      let room = Infinity;
+      for (let box = mark.parentElement; box && box.role !== "dialog"; box = box.parentElement)
+        room = Math.min(room, right(box));
+      return right(mark) - room;
+    });
+    expect(cut).toBeLessThanOrEqual(0);
   });
 
   test("mobile: the session list's search pill opens the palette", async ({ page }) => {

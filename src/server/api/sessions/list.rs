@@ -49,13 +49,13 @@ pub(crate) async fn project_sessions(
     >,
 ) -> Vec<SessionResponse> {
     let instances = state.instances.read().await;
-    let probes = crate::json_probe::Memo::default();
     // Every positional overlay shares this filtered view.
     let scoped_instances: Vec<&Instance> = instances
         .iter()
         // CityHall cannot expose terminal sessions.
         .filter(|inst| !state.cityhall_mode || inst.is_structured())
         .collect();
+    let pinned = crate::session::pinned_workspaces(instances.iter());
     let mut resume_configs: std::collections::HashMap<String, crate::session::ResumeProfileConfig> =
         std::collections::HashMap::new();
     let acp_registry = crate::acp::AgentRegistry::with_defaults();
@@ -96,13 +96,14 @@ pub(crate) async fn project_sessions(
             let mut session = session_response_from_instance_with_plan(
                 &acp_registry,
                 inst,
-                &probes,
                 plan_summary,
                 acp_worker_state,
                 (next_wakeup_at, next_wakeup_reason),
                 active_monitor,
             );
             session.acp_worker_start = acp_worker_start;
+            let unused_since = state.unused.since(inst, &pinned);
+            session.unused_since = unused_since.map(|at| at.to_rfc3339());
             session.access_request = state.access_requests.get(&inst.id).map(Box::new);
             session.plugin_prompts = state.plugin_prompts.for_session(&inst.id);
             // Archived and trashed rows render stopped; skip the resume check.
@@ -204,9 +205,13 @@ pub(crate) async fn project_sessions(
             .as_deref()
             .filter(|name| !name.is_empty())
             .unwrap_or(&inst.tool);
-        let needs_identity = inst.tool != "claude"
-            && matches!(resp.acp_agent.as_deref(), Some("claude" | "claude-code"));
-        if !resp.acp_capable || needs_identity {
+        let needs_identity = resp
+            .acp_agent
+            .as_deref()
+            .is_some_and(|agent| inst.needs_execution_identity(&acp_registry, agent));
+        // Config can replace any adapter but a built-in one, so it decides both ways.
+        let configured_fork = inst.is_structured() && acp_registry.builtin_row(agent_key).is_none();
+        if !resp.acp_capable || needs_identity || configured_fork {
             let cfg = session_cfg_cache.resolve(
                 &inst.source_profile,
                 &inst.repo_config_path().to_string_lossy(),
@@ -214,9 +219,13 @@ pub(crate) async fn project_sessions(
             if !resp.acp_capable {
                 resp.acp_capable = custom_agent_acp_capable(&acp_registry, cfg, agent_key);
             }
-            resp.acp_can_fork = crate::session::fork::offers_structured_fork(inst, cfg);
-            resp.keeps_context =
-                inst.acp_transcript_cli_resumable_with(&inst.effective_acp_agent_with(|| cfg), cfg);
+            resp.acp_can_fork =
+                crate::session::fork::offers_structured_fork(&acp_registry, inst, cfg);
+            resp.keeps_context = inst.acp_transcript_cli_resumable_with(
+                &acp_registry,
+                &inst.effective_acp_agent_with(|| cfg),
+                cfg,
+            );
         }
         // The solo commands of the agent that classifies this session's prompts, resolved as the
         // queue and publication resolve it, so a custom agent's declared reset is advertised.
@@ -270,8 +279,7 @@ pub(crate) async fn project_sessions(
                 }
                 None => profile,
             };
-            resp.agent_profile =
-                crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
+            resp.agent_profile = crate::acp::agent_profiles::to_wire(&profile);
         } else if crate::acp::agent_profiles::resolve_undeclared(agent_key).is_none() {
             // A terminal row's tool a plugin declares: a custom agent of that name shadows it.
             let (session_cfg, _) =
@@ -282,8 +290,7 @@ pub(crate) async fn project_sessions(
                 agent_key,
                 session_cfg,
             );
-            resp.agent_profile =
-                crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
+            resp.agent_profile = crate::acp::agent_profiles::to_wire(&profile);
         }
         // Only a terminal session that could switch needs the setting resolved.
         if resp.acp_capable && !inst.is_structured() {
@@ -1630,6 +1637,7 @@ mod workspace_ordering_tests {
             hidden: false,
             hidden_group: None,
             snoozed_until: None,
+            unused_since: None,
             unread: false,
         }
     }

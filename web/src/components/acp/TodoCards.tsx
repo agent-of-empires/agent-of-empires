@@ -14,6 +14,7 @@ import {
   spanTimes,
   statusFor,
   useToolCardExpansion,
+  WithheldReply,
   type Status,
   type ToolCardProps,
 } from "./ToolCardChrome";
@@ -180,6 +181,7 @@ export function TodoGroupCard({ items }: { items: ToolCardProps[] }) {
   const latestFailed = latestAttempt.result?.kind === "tool_error";
   const latestStopped = latestAttempt.result?.kind === "tool_stopped";
   const running = snapshots.some((s) => !s.result);
+  const withheld = snapshots.filter((s) => s.result?.outputRedacted).length;
   const status: Status = running ? "running" : latestFailed ? "err" : latestStopped ? "stopped" : "ok";
 
   return (
@@ -192,6 +194,11 @@ export function TodoGroupCard({ items }: { items: ToolCardProps[] }) {
         <>
           <span>updated {snapshots.length} times</span>
           <Breakdown todos={preview.todos} />
+          {withheld > 0 && !open && (
+            <span className="ml-2 text-text-dim">
+              · {withheld} {withheld === 1 ? "reply" : "replies"} withheld
+            </span>
+          )}
         </>
       }
       expanded={open}
@@ -203,6 +210,7 @@ export function TodoGroupCard({ items }: { items: ToolCardProps[] }) {
           {snapshots.map((s) => (
             <ToolIdProvider key={s.tool.id} id={s.tool.id}>
               <TodoUpdateCard tool={s.tool} result={s.result} todos={s.todos} />
+              <WithheldReply result={s.result} />
             </ToolIdProvider>
           ))}
         </div>

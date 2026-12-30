@@ -111,8 +111,8 @@ pub use resume::{
 };
 pub use resume::{LaunchIndeterminateCause, ManagedResumeCause};
 pub use sid_persist::{
-    persist_session_to_storage, persist_session_with_storage, CaptureCommit, SidPersistOutcome,
-    SidWrite,
+    persist_session_guarded, persist_session_to_storage, persist_session_with_storage,
+    CaptureCommit, SidPersistOutcome, SidWrite,
 };
 pub use start::{LaunchSidOutcome, StartOutcome};
 pub use status::PassiveStatusPatch;
@@ -854,6 +854,12 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<Timestamp>,
 
+    /// The unused count (`session::unused`) starts here when this is later than the last use. Set
+    /// by Unarchive, Restore, a pin and the end of a Snooze, and by the Daemon for a Session that
+    /// is opened, at work or kept. Additive: no migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused_reset_at: Option<Timestamp>,
+
     /// Unread marker: a session that needs attention. Set automatically when a
     /// turn finishes (`Running -> Idle`) and also by the manual `u` toggle;
     /// cleared by engaging with the session (open/attach, enter live-send,
@@ -957,6 +963,13 @@ pub struct Instance {
     /// needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_plugin: Option<String>,
+
+    /// The client that created this session. Its launches start with that client's theme.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::daemon::PromptOrigin::is_unknown"
+    )]
+    pub created_from: crate::daemon::PromptOrigin,
 
     /// Create-idempotency record for a plugin-created session, persisted
     /// atomically with the row itself (same `Storage::update`). Scoped to
@@ -1385,8 +1398,8 @@ pub struct Instance {
     /// destructive steps of this launch: the come-up itself does not mint again.
     #[serde(skip)]
     before_start_minted_for_launch: bool,
-    /// Where this session works once a project attachment has removed its container and moved
-    /// it. The login check of its relaunch reads the project settings there.
+    /// The main checkout whose project settings the relaunch reads, on the copy of a row a
+    /// project attachment checks before it removes the container.
     #[serde(skip)]
     pub moves_to: Option<PathBuf>,
     /// The next come-up replaces the container it finds, running or not, once its
@@ -1425,6 +1438,9 @@ pub struct Instance {
     pi_extension_launched: bool,
     #[serde(skip)]
     pub identity_publisher_launched: bool,
+    /// The routed store the last host hook approval check compared.
+    #[serde(skip)]
+    checked_hook_root: Option<std::path::PathBuf>,
     /// Absolute transcript path this Pi pane last published. Pi indexes
     /// sessions by their starting cwd, so this is what resumes a conversation
     /// whose managed worktree has since moved; the id alone would resolve to

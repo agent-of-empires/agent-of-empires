@@ -18,6 +18,8 @@ import { NoSound, startRecorder, type RecorderEvents } from "../../lib/speechRec
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import type { ComposerField } from "./composerField";
 import { Composer } from "./Composer";
+// Composer loads it on demand, which can take longer than `waitFor` waits.
+import "../SpeechSetup";
 
 const { skillIndexRef, entriesRef } = vi.hoisted(() => ({
   skillIndexRef: { current: { labelsByKey: new Map<string, Set<string>>() } as SkillIndex },
@@ -181,6 +183,18 @@ describe("toolbar and send", () => {
       expect(props.clearSentAttachments).not.toHaveBeenCalled();
     },
   );
+
+  it("stores a waiting draft when the page is asked whether it may close, and still sends it", () => {
+    const enqueuePrompt = vi.fn();
+    const { textarea, rerender } = mount({ enqueuePrompt, queueClearState: "pending" });
+    fireEvent.change(textarea(), { target: { value: "waiting draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+
+    fireEvent(window, new Event("beforeunload", { cancelable: true }));
+    expect(Object.values(window.localStorage).join()).toContain("waiting draft");
+    rerender(<Harness enqueuePrompt={enqueuePrompt} />);
+    expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("waiting draft", undefined);
+  });
 
   it("sends a waiting draft once a dictation started during Clear ends having written nothing", async () => {
     vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => null, cancel: () => {} });
@@ -928,6 +942,24 @@ describe("draft persistence", () => {
     expect(textarea().value).toBe("hello");
     unmount();
     expect(stored("sess-refused")).toBe("hello");
+  });
+
+  it("asks before unload only while the draft cannot be stored", async () => {
+    const { textarea } = await mountSession("sess-full");
+    fireEvent.change(textarea(), { target: { value: "unsaved words" } });
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    });
+    onTestFinished(() => full.mockRestore());
+    const leave = () => {
+      const event = new Event("beforeunload", { cancelable: true });
+      act(() => void window.dispatchEvent(event));
+      return event.defaultPrevented;
+    };
+    expect(leave()).toBe(true);
+    full.mockRestore();
+    expect(leave()).toBe(false);
+    expect(stored("sess-full")).toBe("unsaved words");
   });
 
   it("flushes a pending write on unmount", async () => {
