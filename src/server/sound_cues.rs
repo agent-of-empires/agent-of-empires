@@ -191,7 +191,7 @@ mod tests {
             old: Status::Running,
             new,
             at: Timestamp::now(),
-            committed_at: std::time::Instant::now(),
+            publication_fence: crate::session::status_change::PublicationFence::capture(),
             restores_prior: false,
             boot_seed: false,
         }

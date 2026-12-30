@@ -187,7 +187,7 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>) {
             Next::Change(change) => {
                 match state
                     .runtime
-                    .publish_after_detached(&state, change.committed_at)
+                    .publish_after_detached(&state, change.publication_fence)
                     .await
                 {
                     Ok(published) => frame_for(&change, &published).into_iter().collect(),
@@ -224,7 +224,7 @@ mod tests {
             old: Status::Running,
             new,
             at: Timestamp::now(),
-            committed_at: std::time::Instant::now(),
+            publication_fence: crate::session::status_change::PublicationFence::capture(),
             restores_prior: false,
             boot_seed: false,
         }

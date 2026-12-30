@@ -2,6 +2,7 @@
 //! unread marks, and stored session ids.
 
 use crate::server::push::{publish_boot_seed, publish_status_change, StatusChange};
+use crate::session::status_change::PublicationFence;
 use crate::session::Instance;
 use crate::session::Status;
 use std::sync::Arc;
@@ -766,7 +767,7 @@ async fn listen_to_acp_events(
             _ => true,
         };
 
-        let mut canonical_changed = false;
+        let mut publication_fence = None;
         // Acquire `instances` once for both branches. Releases before
         // the (potentially blocking) sessions.json save.
         let (profile_to_save, unread_profile, idle_stamp) = {
@@ -793,18 +794,12 @@ async fn listen_to_acp_events(
                     && inst.acp_load_session_capable != Some(capable)
                 {
                     inst.acp_load_session_capable = Some(capable);
-                    canonical_changed = true;
+                    publication_fence = Some(PublicationFence::capture());
                 }
             }
 
-            // Snapshotting around the call is exactly "the transition
-            // `apply_status_intent` actually applied": it assigns `status` in
-            // one place and every rejected or no-op path (the trashed /
-            // Deleting / Creating guard, the Stopped guard, the ineligible
-            // HealError guard, `status == target`) leaves it untouched. We hold
-            // the write lock across both reads, so nothing else can move it in
-            // between. A future refactor that makes `apply_status_intent`
-            // assign `status` more than once has to revisit this.
+            // Keep the actual edge for unread detection, and the broadcast's commit fence
+            // for the delayed wake: a status subscriber may project before this listener wakes it.
             let old_status = inst.status;
             let idle_before = inst.last_idle_at;
             let retired = state.acp_supervisor.retired_through(&inst.id);
@@ -818,17 +813,20 @@ async fn listen_to_acp_events(
                         retired,
                     )
                 });
-            if rolled_back_failure {
-                report_failure_after_rollback(inst, &state.status_tx);
+            let status_fence = if rolled_back_failure {
+                report_failure_after_rollback(inst, &state.status_tx)
             } else if let Some((policy, projected)) = status_update.filter(|_| {
                 live_worker
                     && !retired_before_retry(&state.retry_starting, inst, frame.seq, retired)
             }) {
                 let projected = state.access_requests.hold(&inst.id, projected);
-                apply_status_intent(inst, policy, projected, &state.status_tx);
+                let fence = apply_status_intent(inst, policy, projected, &state.status_tx);
                 settle_retry_starting(&state.retry_starting, inst, old_status);
-            }
-            canonical_changed |= old_status != inst.status;
+                fence
+            } else {
+                None
+            };
+            publication_fence = publication_fence.max(status_fence);
             let unread_profile =
                 should_mark_acp_unread(inst, old_status, crate::session::unread_enabled())
                     .then(|| inst.source_profile.clone());
@@ -839,16 +837,20 @@ async fn listen_to_acp_events(
                 false,
                 live_worker,
             );
-            canonical_changed |= profile_to_save.is_some();
+            if profile_to_save.is_some() {
+                // Identity changed after the status broadcast; that earlier fence cannot
+                // satisfy this separate projected input.
+                publication_fence = Some(PublicationFence::capture());
+            }
             let idle_stamp = inst
                 .last_idle_at
                 .filter(|_| inst.last_idle_at != idle_before)
                 .map(|at| (at, inst.source_profile.clone()));
+            if publication_fence.is_some() {
+                state.note_row_mutation();
+            }
             (profile_to_save, unread_profile, idle_stamp)
         };
-        if canonical_changed {
-            state.note_row_mutation();
-        }
         // Turn-end helpers acquire the same per-session lock.
         if unread_profile.is_some() {
             drop(mutation_guard);
@@ -881,9 +883,10 @@ async fn listen_to_acp_events(
         // the unread write when there is one; otherwise its own write runs off the listener,
         // safe in any order because it only moves forward. The reload overlay keeps the larger
         // in-memory value until it lands.
+        let mut unread_persisted = false;
         if let Some(profile) = unread_profile {
             let lock = state.instance_lock(&frame.session_id).await;
-            persist_and_mirror_unread(
+            unread_persisted = persist_and_mirror_unread(
                 &state.instances,
                 &lock,
                 state.file_watch.clone(),
@@ -945,8 +948,12 @@ async fn listen_to_acp_events(
                 }
             }
         }
-        if canonical_changed {
+        if unread_persisted {
+            // The durable unread mirror commits after the status broadcast, so a status-only
+            // projection must not consume this independent change's wake.
             state.runtime.request_publish();
+        } else if let Some(fence) = publication_fence {
+            state.runtime.request_publish_after(fence);
         }
     }
 }
@@ -1254,13 +1261,14 @@ async fn persist_assigned_observation(
                     }
                     let old = row.status;
                     let idle_before = row.last_idle_at;
-                    apply_status_intent(row, StatusPolicy::Heal, status, &owner.status_tx);
+                    let fence =
+                        apply_status_intent(row, StatusPolicy::Heal, status, &owner.status_tx);
                     settle_retry_starting(&owner.retry_starting, row, old);
-                    if row.status != old {
+                    if let Some(fence) = fence {
                         owner
                             .mutation_epoch
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        owner.runtime.request_publish();
+                        owner.runtime.request_publish_after(fence);
                     }
                     return Ok(row
                         .last_idle_at
@@ -1543,7 +1551,7 @@ pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
     } else {
         boot_head_status(state, id, boot_head).await
     };
-    let changed = {
+    let publication_fence = {
         // Orders the commit against every publish, so one projects it and drains its note.
         let _publication = state.publication.write().await;
         let mut instances = state.instances.write().await;
@@ -1570,20 +1578,20 @@ pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
             return;
         };
         // Consumers may already listen; this corrects the boot row, not a live move.
-        if let Some(prev) = commit_status_seed(inst, projected) {
-            publish_boot_seed(&state.status_tx, inst, prev);
-        }
+        let broadcast = commit_status_seed(inst, projected)
+            .and_then(|prev| publish_boot_seed(&state.status_tx, inst, prev));
         let changed = inst.status != boot_row.status;
         if changed {
             state
                 .runtime
                 .note_boot_seed(id.to_owned(), boot_row.status, inst.status);
+            state.note_row_mutation();
         }
-        changed
+        // A trashed row can move without a broadcast, and still needs its publication.
+        changed.then(|| broadcast.unwrap_or_else(PublicationFence::capture))
     };
-    if changed {
-        state.note_row_mutation();
-        state.runtime.request_publish();
+    if let Some(fence) = publication_fence {
+        state.runtime.request_publish_after(fence);
     }
 }
 
@@ -1727,7 +1735,10 @@ fn take_rolled_back_retry(
 
 /// A rolled-back Retry's new worker failed to start. Its rollback put the Error back first,
 /// so the failure is new and re-arms push's error dwell.
-fn report_failure_after_rollback(inst: &mut Instance, status_tx: &broadcast::Sender<StatusChange>) {
+fn report_failure_after_rollback(
+    inst: &mut Instance,
+    status_tx: &broadcast::Sender<StatusChange>,
+) -> Option<PublicationFence> {
     tracing::info!(
         target: "acp.retry_starting",
         session = %inst.id,
@@ -1738,9 +1749,9 @@ fn report_failure_after_rollback(inst: &mut Instance, status_tx: &broadcast::Sen
         if !inst.is_trashed() {
             crate::server::push::publish_new_failure(status_tx, inst);
         }
-        return;
+        return None;
     }
-    apply_status_intent(inst, StatusPolicy::Authoritative, Status::Error, status_tx);
+    apply_status_intent(inst, StatusPolicy::Authoritative, Status::Error, status_tx)
 }
 
 fn retry_policy(origin: RetryOrigin) -> StatusPolicy {
@@ -1831,17 +1842,14 @@ impl RetryStartingGuard {
             (Status::Starting, Some(earlier)) if !earlier.rolled_back => earlier.origin,
             (Status::Starting, _) => return None,
             _ => {
-                apply_status_intent(
+                let fence = apply_status_intent(
                     inst,
                     retry_policy(origin),
                     Status::Starting,
                     &state.status_tx,
-                );
-                if inst.status != Status::Starting {
-                    return None;
-                }
+                )?;
                 state.note_row_mutation();
-                state.runtime.request_publish();
+                state.runtime.request_publish_after(fence);
                 origin
             }
         };
@@ -2072,28 +2080,32 @@ async fn revert_retry_starting(
             restored = restored.is_some(),
             "Retry launch failed; rolled back its Starting"
         );
-        if let Some(prev) = restored {
-            crate::server::push::publish_retry_rollback(&state.status_tx, inst, prev);
+        let fence = restored.and_then(|prev| {
+            crate::server::push::publish_retry_rollback(&state.status_tx, inst, prev)
+        });
+        if fence.is_some() {
+            state.note_row_mutation();
         }
-        state.note_row_mutation();
         drop(instances);
-        state.runtime.request_publish();
+        if let Some(fence) = fence {
+            state.runtime.request_publish_after(fence);
+        }
     }
 }
 
 /// Fold a projected status into an `Instance` under `policy`. Pure mutation;
 /// callers hold the write lock. Sends a `StatusChange` on
 /// `status_tx` so push notifications and the dashboard see the
-/// transition like any tmux-driven one.
+/// transition like any tmux-driven one. Returns that broadcast's commit fence so a delayed
+/// publication request can share a subscriber's projection of the same change.
 pub(crate) fn apply_status_intent(
     inst: &mut Instance,
     policy: StatusPolicy,
     target: Status,
     status_tx: &broadcast::Sender<StatusChange>,
-) {
-    if let Some(prev) = commit_status_intent(inst, policy, target) {
-        publish_status_change(status_tx, inst, prev);
-    }
+) -> Option<PublicationFence> {
+    commit_status_intent(inst, policy, target)
+        .and_then(|prev| publish_status_change(status_tx, inst, prev))
 }
 
 /// [`apply_status_intent`] without the publish: the status it moved the row from, if it did.
