@@ -229,25 +229,13 @@ mod tests {
         let mut instances = vec![row];
 
         assert_eq!(
-            finalize_restore_commit(
-                &mut instances,
-                "session",
-                generation + 1,
-                "/tmp/restored",
-                &None,
-            ),
+            finalize_restore_commit(&mut instances, "session", generation + 1, &restored,),
             RestoreCommit::Superseded,
         );
         assert!(instances[0].is_trashed());
         assert_eq!(instances[0].status, super::super::Status::Running);
         assert_eq!(
-            finalize_restore_commit(
-                &mut instances,
-                "session",
-                generation,
-                "/tmp/restored",
-                &None,
-            ),
+            finalize_restore_commit(&mut instances, "session", generation, &restored,),
             RestoreCommit::Committed,
         );
         assert!(!instances[0].is_trashed());

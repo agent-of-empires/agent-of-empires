@@ -2795,6 +2795,55 @@ mod tests {
     /// The user removed the session's checkout and made their own worktree of the branch at the path.
     /// Restore may put the session on it, but a later delete keeps it and its branch.
     #[test]
+    #[serial_test::serial]
+    fn a_delete_after_restore_keeps_a_worktree_the_user_made() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+        if !git_available() {
+            return;
+        }
+        // Trash moved the checkout, or left it in place.
+        for moved in [true, false] {
+            let (_tmp, mut inst) = real_worktree_instance();
+            let original = inst.project_path.clone();
+            let info = inst.worktree_info.clone().unwrap();
+            mark_and_trash(&mut inst);
+            if moved {
+                relocate_worktree_to_trash(&mut inst);
+            }
+            let git = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&info.main_repo_path)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{args:?}: {output:?}");
+            };
+            git(&["worktree", "remove", "-f", "-f", &inst.project_path]);
+            git(&["worktree", "add", &original, &info.branch]);
+            std::fs::write(Path::new(&original).join("mine"), b"the user's").unwrap();
+
+            let restored = restore_worktree_location(&mut inst);
+            assert!(
+                !matches!(restored, RestoreOutcome::Failed { .. }),
+                "{restored:?}"
+            );
+            inst.untrash();
+            let result = purge(&inst);
+            assert!(result.success, "{moved}: {:?}", result.errors);
+            assert!(
+                Path::new(&original).join("mine").exists(),
+                "{moved}: {result:?}"
+            );
+            let repo = GitWorktree::new(PathBuf::from(&info.main_repo_path)).unwrap();
+            assert!(
+                repo.branch_exists(&info.branch).unwrap(),
+                "{moved}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn purge_removes_relocated_worktree() {
         let _app_guard = crate::session::test_support::isolate_app_dir();
         crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();

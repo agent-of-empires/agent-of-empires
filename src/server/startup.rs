@@ -2197,7 +2197,8 @@ mod tests {
         });
         crate::session::trash::mark_and_trash(&mut row);
         let id = row.id.clone();
-        let due = crate::session::trash::rows_needing_reconcile(std::slice::from_ref(&row));
+        let due =
+            crate::session::trash::rows_needing_reconcile(std::slice::from_ref(&row), || false);
         assert_eq!(due, std::slice::from_ref(&id));
         let state = crate::server::test_support::build_test_app_state(vec![row]);
         let lock = state.instance_lock(&id).await;
