@@ -240,13 +240,15 @@ for (const [what, open] of Object.entries(WARNINGS)) {
     await page.setViewportSize({ width: 1280, height: 800 });
     const texts = await open(page);
     await expect(page.locator("html")).toHaveAttribute("data-theme", name);
+    // Sample settled hover colors, not the resting colors at the start of a transition.
+    await page.addStyleTag({ content: "* { transition: none !important; }" });
     for (const text of texts) {
       await expect(text).toHaveCSS("color", rgb(cssVars["--color-status-warning-text"]));
       expect((await ink(text)).contrast).toBeGreaterThanOrEqual(4.5);
       // The pointer goes where the text is: a card's click layer may cover a pill, which `hover()` would wait out.
       const box = (await text.boundingBox())!;
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-      await expect.poll(async () => (await ink(text)).contrast).toBeGreaterThanOrEqual(4.5);
+      expect((await ink(text)).contrast).toBeGreaterThanOrEqual(4.5);
       await page.mouse.move(0, 0);
     }
   });
