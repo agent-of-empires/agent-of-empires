@@ -105,6 +105,7 @@ for (const name of Object.keys(THEMES) as Array<keyof typeof THEMES>) {
       agents: [{ ...MOCK_AGENT, lifecycle: { state: "deprecated", since: "2026-06-18", note: "", replacement: null } }],
     });
     await openPanel(page, "Agent");
+    await expect(page.locator("html")).toHaveAttribute("data-theme", name);
     await expectReadable(wizard(page).getByTestId("wizard-agent-deprecated-badge-mock-agent"));
   });
 }
