@@ -9,13 +9,25 @@ use std::path::Path;
 type Object = Map<String, Value>;
 
 pub fn run() -> Result<()> {
-    for path in super::sessions_file::session_files(&crate::session::get_app_dir()?)? {
+    use super::v045_runner_scope_ownership::{migrate_journal, JournalOutcome};
+    let app = crate::session::get_app_dir()?;
+    for path in super::sessions_file::session_files(&app)? {
         migrate_file(&path)?;
     }
-    let app = crate::session::get_app_dir()?;
     let root = crate::session::AnchoredDir::open(&app)?;
     let _identity = crate::session::acquire_session_identity_lock()?;
-    super::v045_runner_scope_ownership::migrate_journal(&root, &app)
+    let path = app.join(crate::session::purge_owners::FILE_NAME);
+    match migrate_journal(&root, &app)? {
+        JournalOutcome::Unchanged => {}
+        JournalOutcome::Rewritten => {
+            tracing::info!(target: "migrations.v092", path = %path.display(), "Removed saved OMP capture state from pending purges");
+        }
+        // It fences deletes until repaired, which is no reason to keep AoE from starting.
+        JournalOutcome::Undecodable(error) => {
+            tracing::warn!(target: "migrations.v092", path = %path.display(), error = %format!("{error:#}"), "Preserved an unreadable pending purge journal; deletes stay refused until it is repaired and aoe migrate has run");
+        }
+    }
+    Ok(())
 }
 
 /// A pending purge can hold the only copy of its session's row.
@@ -129,12 +141,12 @@ fn object<'a>(parent: &'a mut Object, key: &str) -> Option<&'a mut Object> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::session::Instance;
     use serde_json::json;
 
-    pub(crate) fn metadata() -> Value {
+    fn metadata() -> Value {
         json!({
             "layout": {"sessions": "/s", "managed_sessions": "/s", "terminal_sessions": "/t", "kind": "managed"},
             "launched_at_ms": 1, "launch_id": "l", "launch_marker": "m",
@@ -142,7 +154,7 @@ pub(crate) mod tests {
         })
     }
 
-    pub(crate) fn execution(capture: Value) -> Value {
+    fn execution(capture: Value) -> Value {
         json!({
             "launch_id": "l",
             "binding": {
@@ -187,6 +199,60 @@ pub(crate) mod tests {
             let migrated: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
             assert_eq!(migrated, json!([row(Value::Null), other, mixed]));
             assert_eq!(crate::session::migration_backups(&path)?.len(), 1);
+        }
+        Ok(())
+    }
+
+    fn purge_journal(row: &Instance, version: u32, capture: Value) -> String {
+        let mut row = serde_json::to_value(row).unwrap();
+        row["active_execution"] = execution(capture);
+        json!({"version": version, "owners": [{
+            "token": uuid::Uuid::nil(), "session_id": row["id"], "profile": "default",
+            "generation": 0, "protection": {"paths": [], "branches": []},
+            "runner": {"state": "unresolved", "error": "e"}, "additional_protection": null,
+            "request": {
+                "session_id": row["id"], "instance": row, "delete_worktree": false,
+                "delete_branch": false, "delete_sandbox": false, "force_delete": false,
+                "detach_hooks": true, "keep_scratch": true,
+            },
+        }]})
+        .to_string()
+    }
+
+    #[test]
+    fn an_old_purge_journal_decodes_clean_for_migration_and_restore() -> Result<()> {
+        use crate::session::purge_owners::{upcast_journal, JournalInput};
+        let row = Instance::new("omp", "/tmp/repo");
+        let clean = purge_journal(&row, 3, Value::Null);
+        for version in [2, 3] {
+            let old = purge_journal(&row, version, json!({"Omp": metadata()}));
+            for input in [JournalInput::Migration, JournalInput::CompleteBackup] {
+                assert_eq!(upcast_journal(&old, input)?.as_ref(), clean.as_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn startup_cleans_a_pending_purge_and_keeps_a_damaged_journal() -> Result<()> {
+        let row = Instance::new("omp", "/tmp/repo");
+        let old = purge_journal(&row, 3, json!({"Omp": metadata()})).into_bytes();
+        let clean = purge_journal(&row, 3, Value::Null).into_bytes();
+        let mixed = purge_journal(&row, 3, json!({"Omp": null, "Hooks": "/hooks"})).into_bytes();
+        let damaged = [mixed, Vec::new(), b"\xff".to_vec()].map(|bytes| (bytes.clone(), bytes));
+        for (before, after) in [(old, clean)].into_iter().chain(damaged) {
+            let home = tempfile::tempdir()?;
+            let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+            let app = crate::session::get_app_dir()?;
+            let journal = app.join(crate::session::purge_owners::FILE_NAME);
+            std::fs::write(&journal, &before)?;
+            std::fs::write(app.join(".schema_version"), "91")?;
+            crate::migrations::run_migrations()?;
+            assert!(!crate::migrations::has_pending_migrations());
+            assert_eq!(std::fs::read(&journal)?, after);
+            let backups = crate::session::migration_backups(&journal)?;
+            assert_eq!(backups.len(), usize::from(before != after));
         }
         Ok(())
     }

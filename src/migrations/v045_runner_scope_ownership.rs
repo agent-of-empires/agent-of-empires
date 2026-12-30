@@ -137,29 +137,53 @@ pub fn run() -> Result<()> {
             })?;
         }
     }
-    migrate_journal(&root, &app)
+    match migrate_journal(&root, &app)? {
+        JournalOutcome::Unchanged => {}
+        JournalOutcome::Rewritten => {
+            tracing::info!(target: "migrations.v045", "Preserved unresolved legacy purge scope ownership");
+        }
+        JournalOutcome::Undecodable(error) => return Err(error),
+    }
+    Ok(())
 }
 
-pub(super) fn migrate_journal(root: &crate::session::AnchoredDir, app: &Path) -> Result<()> {
+pub(super) enum JournalOutcome {
+    Unchanged,
+    Rewritten,
+    /// The content is bad and left as it was; a lock or file error is an `Err` instead.
+    Undecodable(anyhow::Error),
+}
+
+pub(super) fn migrate_journal(
+    root: &crate::session::AnchoredDir,
+    app: &Path,
+) -> Result<JournalOutcome> {
     let file = root.bind_file(crate::session::purge_owners::FILE_NAME.as_ref())?;
     let (lock, path) = file.open_sidecar()?;
     let _lock = crate::session::acquire_open_storage_flock(lock, &path)?;
-    let Some(raw) = file.read()? else {
-        return Ok(());
+    let Some((mut snapshot, _)) = file.open_read_snapshot()? else {
+        return Ok(JournalOutcome::Unchanged);
     };
-    let encoded = crate::session::purge_owners::upcast_journal(
-        &raw,
-        crate::session::purge_owners::JournalInput::Migration,
-    )?;
-    if encoded.as_ref() != raw.as_bytes() {
-        crate::session::backup_before_migration(
-            &app.join(crate::session::purge_owners::FILE_NAME),
-        )?;
-        file.replace(&encoded)?;
-        file.sync_parent()?;
-        tracing::info!(target: "migrations.v045", "Rewrote the pending purge journal in its current shape");
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut snapshot, &mut raw)?;
+    let encoded = match std::str::from_utf8(&raw)
+        .context("Pending purge ownership is not text")
+        .and_then(|text| {
+            crate::session::purge_owners::upcast_journal(
+                text,
+                crate::session::purge_owners::JournalInput::Migration,
+            )
+        }) {
+        Ok(encoded) => encoded,
+        Err(error) => return Ok(JournalOutcome::Undecodable(error)),
+    };
+    if encoded.as_ref() == raw.as_slice() {
+        return Ok(JournalOutcome::Unchanged);
     }
-    Ok(())
+    crate::session::backup_before_migration(&app.join(crate::session::purge_owners::FILE_NAME))?;
+    file.replace(&encoded)?;
+    file.sync_parent()?;
+    Ok(JournalOutcome::Rewritten)
 }
 
 #[cfg(test)]
