@@ -10,7 +10,7 @@ use anyhow::Result;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::Path;
-use tracing::{info, warn};
+use tracing::info;
 
 const ALWAYS_YOLO: [&str; 2] = ["pi", "prime-agent"];
 /// The session lists, relative to the app directory, that still owe the change, one per line.
@@ -39,20 +39,14 @@ fn run_in(app_dir: &Path, pass: Pass) -> Result<()> {
         if !every_file && !owed.contains(&name) {
             continue;
         }
-        let (content, rows) = match sessions_file::read_rows(&path, "v092") {
-            SessionList::Rows(content, rows) => (content, rows),
+        let content = match sessions_file::read_rows(&path, "v092") {
+            SessionList::Rows(content, _) => content,
             SessionList::Missing => continue,
             SessionList::Unreadable => {
                 owed.insert(name);
                 continue;
             }
         };
-        // A damaged list keeps its bytes for repair.
-        if rows.iter().any(|row| !row.is_object()) {
-            warn!(target: "migrations.v092", path = %path.display(), "Preserved a session list with a damaged row; repair it and run aoe migrate");
-            owed.insert(name);
-            continue;
-        }
         owed.remove(&name);
         let adapters = own_adapters([
             app_dir.join("config.toml"),
@@ -120,18 +114,18 @@ mod tests {
         const CHOSEN: &str = r#"[{"tool":"pi","yolo_mode":true}]"#;
         let app = tempfile::tempdir().unwrap();
         let list = |profile: &str| app.path().join(format!("profiles/{profile}/sessions.json"));
-        for (profile, rows) in [("damaged", "[1]"), ("healthy", "[]")] {
+        for (profile, rows) in [("broken", "[{"), ("healthy", "[]")] {
             std::fs::create_dir_all(list(profile).parent().unwrap()).unwrap();
             std::fs::write(list(profile), rows).unwrap();
         }
         run_in(app.path(), Pass::Upgrade).unwrap();
         // Repaired, and chosen after the upgrade in a list it read.
-        for profile in ["damaged", "healthy"] {
+        for profile in ["broken", "healthy"] {
             std::fs::write(list(profile), CHOSEN).unwrap();
         }
 
         run_in(app.path(), Pass::Recovery).unwrap();
-        let repaired = std::fs::read_to_string(list("damaged")).unwrap();
+        let repaired = std::fs::read_to_string(list("broken")).unwrap();
         let repaired: Value = serde_json::from_str(&repaired).unwrap();
         assert_eq!(repaired[0]["yolo_mode"], json!(false));
         assert_eq!(std::fs::read_to_string(list("healthy")).unwrap(), CHOSEN);
@@ -168,7 +162,7 @@ mod tests {
             (json!({"tool": "claude"}), true),
             (json!({"tool": "omp", "view": "structured"}), true),
         ];
-        let rows: Vec<Value> = cases
+        let mut rows: Vec<Value> = cases
             .iter()
             .map(|(row, _)| {
                 let mut row = row.clone();
@@ -176,6 +170,8 @@ mod tests {
                 row
             })
             .collect();
+        // A damaged row does not keep the others from being cleared.
+        rows.push(json!(1));
         let sessions = work.join("sessions.json");
         std::fs::write(&sessions, Value::from(rows).to_string()).unwrap();
 
