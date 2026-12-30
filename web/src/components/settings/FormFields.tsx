@@ -516,6 +516,8 @@ export function ListField({
             if (e.key === "Enter" && !isImeComposing(e)) submit();
             if (e.key === "Escape") cancel();
           }}
+          // Escape cancels this entry, not the dialog around it.
+          data-owns-escape="open"
           placeholder={placeholder}
           autoFocus
           className={`flex-1 bg-surface-900 border rounded-md px-3 py-1.5 text-sm font-mono text-text-primary placeholder:text-text-dim focus:outline-none ${error ? "border-red-500" : "border-surface-700 focus:border-brand-600"}`}
