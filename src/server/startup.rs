@@ -2184,7 +2184,8 @@ mod tests {
         let tree = repo.find_tree(repo.index()?.write_tree()?)?;
         repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?;
         let checkout = app_dir.join("checkout");
-        std::fs::create_dir_all(checkout.join(".git"))?;
+        crate::git::GitWorktree::new(main_repo.clone())?
+            .create_worktree("trashed", &checkout, true, None)?;
         let mut row = crate::session::Instance::new("trashed", &checkout.to_string_lossy());
         row.source_profile = "default".into();
         row.worktree_info = Some(crate::session::WorktreeInfo {
