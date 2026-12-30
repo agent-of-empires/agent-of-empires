@@ -581,7 +581,7 @@ async fn first_message_stop_keeps_its_exact_prompt_after_a_pane_closes() {
                     Some(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
                 },
             );
-            let events = scope.bind_external_launch(&id, config);
+            let mut events = scope.bind_external_launch(&id, config);
             tokio::time::pause();
             let now = tokio::time::Instant::now();
             assert!(now < grace.deadline);
@@ -604,9 +604,33 @@ async fn first_message_stop_keeps_its_exact_prompt_after_a_pane_closes() {
             assert_eq!(origin.owner, Some(owner));
             assert!(matches!(terminal.metadata.prompt_observation, Some(AcpPromptObservation::Written { .. })));
 
+            let next_epoch = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let frame = events.recv().await.unwrap();
+                    if frame.session_id != id {
+                        continue;
+                    }
+                    match frame.event.as_ref() {
+                        Event::AgentStartupError { message, .. } => {
+                            panic!("replacement could not load the first conversation: {message}");
+                        }
+                        Event::AcpSessionAssigned { acp_session_id, connection_ready: true, .. }
+                            if frame.worker_generation.is_some_and(|epoch| epoch != live.client.lease.epoch()) =>
+                        {
+                            assert_eq!(acp_session_id, &live.sid);
+                            break frame.worker_generation.unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("exact successor commits a ready retained conversation");
             let replacement = scope.observe_external_resume(id, events).await;
+            assert_eq!(replacement.lease.epoch(), next_epoch);
             replacement.ready().await;
-            let receipt = scope.observe_crash_replacement(&live.client, &replacement).await;
+            let receipt = scope
+                .observe_crash_replacement(&live.client, &replacement).await;
             assert_eq!(receipt.session_id(), Some(live.sid.as_str()));
             assert_eq!(live.native.requests(), ["initialize", "session/new", "session/prompt", "session/cancel"]);
             assert_eq!(replacement_peer.requests(), ["initialize", "session/load"]);
