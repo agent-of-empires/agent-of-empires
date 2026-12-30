@@ -345,15 +345,20 @@ function Body({ phase }: { phase: Phase }) {
 
 /** For a new device without a camera: the app and a browser take the link in place of the QR code. */
 function CopyLink({ link }: { link: string }) {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<boolean | null>(null);
   return (
-    <button
-      type="button"
-      className={`${BUTTON_SECONDARY} mt-4 w-full`}
-      onClick={() => void writeClipboard(link).then(setCopied)}
-    >
-      {copied ? "Copied" : "Copy link"}
-    </button>
+    <>
+      <button
+        type="button"
+        className={`${BUTTON_SECONDARY} mt-4 w-full`}
+        onClick={() => void writeClipboard(link).then(setCopied)}
+      >
+        {copied ? "Copied" : "Copy link"}
+      </button>
+      {copied === false && (
+        <p className={`${NOTE_TEXT} mt-2`}>Couldn't copy the link. Type the address and the code instead.</p>
+      )}
+    </>
   );
 }
 

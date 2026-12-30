@@ -71,11 +71,15 @@ it("goes from the passphrase to a code, the number, Allow and signed in", async 
   expect(screen.queryByText(MADE.code)).toBeNull();
   await confirmPassphrase();
   screen.getByText(MADE.code);
-  vi.mocked(writeClipboard).mockResolvedValue(true);
+  vi.mocked(writeClipboard).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  fireEvent.click(screen.getByRole("button", { name: "Copy link" }));
+  await tick();
+  screen.getByText(/Couldn't copy the link/);
   fireEvent.click(screen.getByRole("button", { name: "Copy link" }));
   await tick();
   expect(writeClipboard).toHaveBeenCalledWith(MADE.link);
   screen.getByRole("button", { name: "Copied" });
+  expect(screen.queryByText(/Couldn't copy the link/)).toBeNull();
 
   await tick(1000);
   expect(screen.getByTestId("add-device-number").textContent).toBe("47");
