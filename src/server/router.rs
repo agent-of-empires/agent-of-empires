@@ -322,6 +322,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/smart-rename",
             post(api::force_smart_rename),
         )
+        .route(
+            "/api/sessions/{id}/smart-rename",
+            patch(api::local_smart_rename).layer(read_only.clone()),
+        )
         .route("/api/sessions/{id}/summarize", post(api::summarize_session))
         .route(
             "/api/sessions/{id}/account-targets",

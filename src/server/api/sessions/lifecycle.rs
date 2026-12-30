@@ -1266,30 +1266,87 @@ pub async fn force_smart_rename(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    // CityHall rejects terminal targets before admitting any work.
     if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
         return resp;
     }
     if let Some(resp) = crate::server::api::read_only_block(&state) {
         return resp;
     }
+    request_smart_rename(state, id, None).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LocalSmartRename {
+    profile: String,
+    force: bool,
+}
+
+pub(crate) async fn local_smart_rename(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    principal: Option<axum::Extension<crate::server::principal::Principal>>,
+    Json(local): Json<LocalSmartRename>,
+) -> axum::response::Response {
+    if !principal
+        .as_deref()
+        .is_some_and(|principal| principal.is_local_peer())
+    {
+        return crate::server::api::api_error_with_code_header(
+            ApiErrorCode::LocalOwnerRequired,
+            "The helper requires the local Daemon socket.",
+        );
+    }
+    request_smart_rename(state, id, Some(local)).await
+}
+
+async fn request_smart_rename(
+    state: Arc<AppState>,
+    id: String,
+    local: Option<LocalSmartRename>,
+) -> axum::response::Response {
+    use crate::server::smart_rename::{self, RenameBasis};
 
     let Some((profile, tool, command, config_path, sandboxed, title, structured)) = ({
         let instances = state.instances.read().await;
-        instances.iter().find(|i| i.id == id).map(|i| {
-            (
-                i.source_profile.clone(),
-                i.tool.clone(),
-                i.command.clone(),
-                i.repo_config_path().to_path_buf(),
-                i.is_sandboxed(),
-                i.title.clone(),
-                i.is_structured(),
-            )
-        })
+        let mut matches = instances.iter().filter(|row| row.id == id);
+        matches
+            .next()
+            .filter(|row| {
+                local.as_ref().is_none_or(|request| {
+                    row.source_profile == request.profile && matches.next().is_none()
+                })
+            })
+            .map(|i| {
+                (
+                    i.source_profile.clone(),
+                    i.tool.clone(),
+                    i.command.clone(),
+                    i.repo_config_path().to_path_buf(),
+                    i.is_sandboxed(),
+                    i.title.clone(),
+                    i.is_structured(),
+                )
+            })
     }) else {
+        if local.is_some() && state.cityhall_mode {
+            return crate::server::api::cityhall_response();
+        }
         return crate::server::api::session_not_found();
     };
+
+    if local.is_some() && state.cityhall_mode && !structured {
+        return crate::server::api::cityhall_response();
+    }
+    let basis = local
+        .as_ref()
+        .map(|_| RenameBasis::new(profile.clone(), title.clone(), structured));
+    if let Some(request) = local.filter(|_| !structured) {
+        let result =
+            smart_rename::run_terminal_smart_rename(&state, &profile, &id, request.force, basis)
+                .await;
+        return smart_rename_response(&state, &id, result).await;
+    }
 
     // Manual requests bypass the setting and current-title gates; the worker revalidates all others.
     let resolved = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
@@ -1376,22 +1433,29 @@ pub async fn force_smart_rename(
     }
     state.runtime.bump_projection();
 
-    use crate::server::smart_rename::SmartRenameError;
-    let Err(err) = crate::server::smart_rename::try_smart_rename(
+    let result = smart_rename::run_structured_smart_rename(
         state.clone(),
         id.clone(),
         crate::session::smart_rename::SmartRenameInput {
             first_user_prompt,
             context,
         },
-        // Manual action forces past the smart_rename-disabled gate (#3039).
         true,
+        basis,
     )
-    .await
-    else {
-        return crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await;
+    .await;
+    smart_rename_response(&state, &id, result).await
+}
+
+async fn smart_rename_response(
+    state: &Arc<AppState>,
+    id: &str,
+    result: Result<(), crate::server::smart_rename::SmartRenameError>,
+) -> axum::response::Response {
+    use crate::server::smart_rename::SmartRenameError;
+    let Err(err) = result else {
+        return crate::server::runtime::session_mutation_response(state, id, None::<()>).await;
     };
-    use crate::daemon::ApiErrorCode;
     let (code, message) = match err {
         SmartRenameError::Skipped(_) => (
             ApiErrorCode::SmartRenameSkipped,

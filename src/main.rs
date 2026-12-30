@@ -94,12 +94,15 @@ fn main() -> Result<()> {
             .next()
             .and_then(|value| value.to_str())
             .unwrap_or_default();
-        let _ = tokio::runtime::Runtime::new()?.block_on(
+        anyhow::ensure!(
+            !profile.is_empty() && !session_id.is_empty() && args.next().is_none(),
+            "Usage: aoe __smart-rename [--force] <profile> <id>"
+        );
+        return tokio::runtime::Runtime::new()?.block_on(
             agent_of_empires::session::smart_rename::run_smart_rename_now(
                 profile, session_id, force,
             ),
         );
-        return Ok(());
     }
 
     let mut cli = match Cli::try_parse_from(&argv) {

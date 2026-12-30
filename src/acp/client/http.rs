@@ -1142,8 +1142,13 @@ impl HttpClient {
         Ok(())
     }
 
-    /// Wait for the one-shot and canonical title publication.
-    pub async fn smart_rename(&self, session_id: &str) -> Result<(), HttpError> {
+    /// Wait for the local one-shot and canonical title publication.
+    pub async fn smart_rename_local(
+        &self,
+        profile: &str,
+        session_id: &str,
+        force: bool,
+    ) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/smart-rename",
             self.endpoint.base_url,
@@ -1151,7 +1156,14 @@ impl HttpClient {
         );
         let timeout =
             crate::daemon::deadlines::RENAME_DEADLINE + std::time::Duration::from_secs(15);
-        let res = self.execute(self.http.post(&url).timeout(timeout)).await?;
+        let res = self
+            .execute(
+                self.http
+                    .patch(&url)
+                    .json(&serde_json::json!({ "profile": profile, "force": force }))
+                    .timeout(timeout),
+            )
+            .await?;
         check_status(res, session_id)?;
         Ok(())
     }

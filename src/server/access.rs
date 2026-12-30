@@ -415,6 +415,7 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/stop"),
     ("POST", "/api/sessions/{id}/summarize"),
     ("POST", "/api/sessions/{id}/smart-rename"),
+    ("PATCH", "/api/sessions/{id}/smart-rename"),
     ("POST", "/api/sessions/{id}/trash"),
     // Composer.
     ("POST", "/api/sessions/{id}/paste-image"),
