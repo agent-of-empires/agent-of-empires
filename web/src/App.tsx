@@ -2359,6 +2359,13 @@ function AppContent({
   const clearTreeFocus = useCallback(() => setTreeFocusPath(null), []);
 
   // The `/file` viewer resolves tree paths against the session root.
+  // Counts each change of the open file, and each time its own row shows it again: a New File that settles late
+  // opens only if nothing was opened since it started.
+  const openings = useRef(0);
+  useEffect(() => {
+    openings.current += 1;
+  }, [selectedFile]);
+
   const handleOpenProjectFile = useCallback(
     (path: string) => {
       if (!treeSessionActive()) return;
@@ -2376,6 +2383,7 @@ function AppContent({
         setAgentTabFor(null);
         setTreeFocusPath(null);
         revealMain();
+        openings.current += 1;
       } else if (!openInMain({ path, cited: true, external: true, fromTree: true })) return;
       sheetClosedFor.current = closesSheet ? path : null;
     },
@@ -2391,6 +2399,14 @@ function AppContent({
       isMdUp,
     ],
   );
+
+  const openProjectFile = useLatestRef(handleOpenProjectFile);
+  const deferOpenFile = useCallback(() => {
+    const at = openings.current;
+    return (path: string) => {
+      if (openings.current === at) openProjectFile.current(path);
+    };
+  }, [openProjectFile]);
 
   // The tree path the open file's viewer resolved it to: a path through a symlink lands elsewhere in the tree.
   const openTreePath = useRef<ResolvedTreePath | null>(null);
@@ -2448,7 +2464,7 @@ function AppContent({
   const fileTreeProps: FileTreeProps = {
     readOnly: filesReadOnly,
     selectedPath: selectedTreePath,
-    selection: selectedFile,
+    deferOpen: deferOpenFile,
     focusPath: treeFocusPath,
     onFocused: clearTreeFocus,
     onOpenFile: handleOpenProjectFile,

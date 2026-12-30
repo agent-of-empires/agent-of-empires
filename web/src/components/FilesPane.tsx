@@ -23,7 +23,6 @@ import { DeleteEntryConfirm } from "./files/DeleteEntryConfirm";
 import { normalizePath, isWithin } from "../lib/treePath";
 import { isGitPath, joinPath, parentOf, useFileTree, type TreeRow } from "./files/useFileTree";
 import { useLongPress } from "./sidebar/useLongPress";
-import { useLatestRef } from "../hooks/useLatestRef";
 
 interface Props {
   sessionId: string | null;
@@ -31,8 +30,11 @@ interface Props {
   readOnly?: boolean;
   /** The file open in the main area, highlighted in the tree. */
   selectedPath?: string | null;
-  /** The open file as App holds it, compared by identity: each opening is a new one, also of a file the tree cannot name. */
-  selection?: object | null;
+  /**
+   * Asked as a New File starts: the opener App returns opens it only if nothing else was opened meanwhile. App
+   * decides, since this tree may unmount before the Daemon answers.
+   */
+  deferOpen?: () => (path: string) => void;
   /** A row to focus once listed, or the filter once it is gone; App names it, since the tree may be unmounted. */
   focusPath?: string | null;
   /** The focus request is settled: taken, or dropped because focus moved elsewhere. */
@@ -89,7 +91,7 @@ function ProjectTree({
   sessionId,
   readOnly,
   selectedPath,
-  selection,
+  deferOpen,
   focusPath,
   onFocused,
   onOpenFile,
@@ -102,7 +104,6 @@ function ProjectTree({
     useFileTree(sessionId);
   // Unopened folders are searched through the project index, which skips hidden and ignored files.
   const index = useFilesIndex(sessionId);
-  const selectedNow = useLatestRef(selection);
   const { reload: reloadIndex } = index;
   useEffect(() => {
     const reloads = indexReloads.get(sessionId) ?? new Set();
@@ -250,12 +251,11 @@ function ProjectTree({
       return move(edit.path, fromRoot ? name : joinPath(parentOf(edit.path), name));
     }
     const path = joinPath(edit.parent, name);
-    const selectedBefore = selectedNow.current;
+    const open = edit.kind === "file" ? (deferOpen?.() ?? onOpenFile) : undefined;
     const result = await createSessionEntry(sessionId, path, edit.kind);
     load(parentOf(path));
     if (!result.ok) return fail("create", "created", path, result);
-    // A file the user opened while the Daemon worked, even the same one again, keeps the main area.
-    if (edit.kind === "file" && selectedNow.current === selectedBefore) onOpenFile(path);
+    open?.(path);
   };
 
   const askDelete = (row: TreeRow) => {

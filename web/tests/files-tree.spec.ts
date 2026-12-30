@@ -4,6 +4,7 @@ import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
 import { openPanelsByDefault } from "./helpers/apiMocks";
+import { diffFileResponse, diffFilesResponse, mockDiffFiles } from "./helpers/diffMocks";
 import { pickPhoneView } from "./helpers/phoneViews";
 import { iPhone13 } from "./helpers/viewports";
 
@@ -134,4 +135,43 @@ test("closing a file from the Files sheet by its tab leaves the sheet closed", a
   await page.getByRole("button", { name: "Close a.rs" }).click();
   await expect(page.getByTestId("main-view-tabs")).toHaveCount(0);
   await expect(page.getByTestId("right-dock-sheet-backdrop")).toHaveCount(0);
+});
+
+test("a new file does not replace a file opened from another tab while the Daemon created it", async ({ page }) => {
+  await mockTerminalApis(page);
+  await openPanelsByDefault(page);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.addInitScript(() =>
+    window.localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true })),
+  );
+  await mockDiffFiles(page, diffFilesResponse([{ path: "app.rs" }]));
+  await page.route(/\/api\/sessions\/[^/]+\/diff\/file\?/, (r) =>
+    r.fulfill({ json: diffFileResponse({ path: "app.rs" }, "a\n", "b\n") }),
+  );
+  await page.route("**/api/sessions/*/file?*", (r) =>
+    r.fulfill({ json: { content: "", version: "v1", is_binary: false, truncated: false } }),
+  );
+  const created = Promise.withResolvers<void>();
+  await page.route("**/api/sessions/*/files", async (r) => {
+    if (r.request().method() !== "POST") return r.fallback();
+    await created.promise;
+    await r.fulfill({ status: 204 });
+  });
+
+  await page.goto("/session/pinch-test");
+  await page.getByTestId("pane-menu-toggle").click();
+  await page.getByTestId("pane-toggle-files").click();
+  await page.getByRole("button", { name: "New file" }).click();
+  await page.getByRole("textbox", { name: "File name" }).fill("new.rs");
+  await page.getByRole("textbox", { name: "File name" }).press("Enter");
+  // Diff takes the Files tab's place in its group, so the tree unmounts while the Daemon works.
+  await page.getByTestId("pane-tab-diff").click();
+  await page.getByRole("button", { name: "app.rs" }).click();
+  await expect(page.getByTestId("main-view-tabs")).toContainText("app.rs");
+
+  const answered = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/files"));
+  created.resolve();
+  await answered;
+  await expect(page.getByTestId("main-view-tabs")).toContainText("app.rs");
+  await expect(page.getByTestId("main-view-tabs")).not.toContainText("new.rs");
 });
