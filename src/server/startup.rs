@@ -325,36 +325,53 @@ async fn force_startup_exit(
     std::process::exit(0);
 }
 
-/// Sends READY, then drops `held` to let waiting Clients in. Returns `held` if a signal came first:
-/// they must wait for the next Daemon, and the service manager must not see this one as ready.
+/// How long a stop that reached this start may take to signal it: the service manager answers
+/// it first, and takes an earlier exit for a failure.
+const STOP_SIGNAL_LIMIT: Duration = Duration::from_secs(15);
+
+/// Sends READY, then drops `held` to let waiting Clients in. Returns `held` if a signal or a stop
+/// of the start `attempt` came first: they must wait for the next Daemon, and the service manager
+/// must not see this one as ready.
 async fn hand_off<T>(
     termination: &Termination,
+    attempt: &str,
     held: T,
     mut try_ready: impl FnMut() -> std::io::Result<()>,
 ) -> Option<T> {
     let deadline = tokio::time::Instant::now() + READY_SEND_LIMIT;
     loop {
-        {
+        let admitted = {
             // A signal counts either before the check or after the release. Each try ends at once,
             // so it never waits long for this lock.
             let _ordered = termination.order();
             if termination.token.is_cancelled() {
                 return Some(held);
             }
-            match try_ready() {
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        && tokio::time::Instant::now() < deadline => {}
-                sent => {
-                    drop(held);
-                    if let Err(error) = sent {
-                        tracing::warn!(target: "serve.lifecycle", %error, "sd_notify READY failed");
+            let admission = crate::daemon::lifecycle::admit(attempt);
+            if admission.is_some() {
+                match try_ready() {
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && tokio::time::Instant::now() < deadline => {}
+                    sent => {
+                        drop(held);
+                        if let Err(error) = sent {
+                            tracing::warn!(target: "serve.lifecycle", %error, "sd_notify READY failed");
+                        }
+                        return None;
                     }
-                    return None;
                 }
             }
+            admission.is_some()
+        };
+        if admitted {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        } else if tokio::time::timeout(STOP_SIGNAL_LIMIT, termination.token.cancelled())
+            .await
+            .is_err()
+        {
+            termination.signal();
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -363,11 +380,12 @@ async fn hand_off<T>(
 async fn hand_off_and_schedule_trash<T>(
     state: &Arc<AppState>,
     termination: &Termination,
+    attempt: &str,
     held: T,
     try_ready: impl FnMut() -> std::io::Result<()>,
     sweep: impl Future<Output = ()> + Send + 'static,
 ) -> Option<T> {
-    let retained = hand_off(termination, held, try_ready).await;
+    let retained = hand_off(termination, attempt, held, try_ready).await;
     if retained.is_none() && !state.read_only {
         let state = state.clone();
         let work = state.runtime.work.clone();
@@ -1858,9 +1876,11 @@ pub(crate) async fn start_server(
             }
         }
     };
+    let attempt = progress.attempt().to_owned();
     let retained = hand_off_and_schedule_trash(
         &state,
         &termination,
+        &attempt,
         (progress, transaction),
         try_notify_ready,
         trash_maintenance,
@@ -2255,6 +2275,7 @@ mod tests {
             hand_off_and_schedule_trash(
                 &state,
                 &termination,
+                "",
                 transaction,
                 try_notify_ready,
                 async move {
@@ -2320,7 +2341,7 @@ mod tests {
             let signal = termination.clone();
             let handoff = tokio::spawn(async move {
                 let try_ready = || try_notify_ready().inspect_err(|_| tried.send(()).unwrap());
-                hand_off(&termination, transaction, try_ready).await
+                hand_off(&termination, "", transaction, try_ready).await
             });
             full.recv().await.unwrap();
             if signalled {
@@ -2344,9 +2365,28 @@ mod tests {
         }
     }
 
+    /// The signal of `--stop` can come after the start is ready to say so.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn a_stop_that_has_not_signalled_yet_withholds_ready() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let progress = crate::daemon::lifecycle::StartupProgress::begin();
+        assert!(crate::daemon::lifecycle::stop_starting_process().is_some());
+        let termination = Termination::default();
+        let attempt = progress.attempt().to_owned();
+        let retained = hand_off(&termination, &attempt, progress, || {
+            panic!("READY after the stop")
+        })
+        .await;
+        assert!(retained.is_some());
+        assert!(termination.token.is_cancelled());
+    }
+
     /// A signal on another thread must not land between the check and the lock release.
     #[tokio::test]
+    #[serial_test::serial]
     async fn a_signal_during_the_ready_attempt_counts_after_the_handoff() {
+        let _home = crate::session::test_support::isolate_app_dir();
         struct Held(CancellationToken);
         impl Drop for Held {
             fn drop(&mut self) {
@@ -2356,7 +2396,7 @@ mod tests {
         let termination = Termination::default();
         let token = termination.token.clone();
         let mut signal = None;
-        let retained = hand_off(&termination, Held(token.clone()), || {
+        let retained = hand_off(&termination, "", Held(token.clone()), || {
             let (started, running) = std::sync::mpsc::channel();
             let termination = termination.clone();
             signal = Some(std::thread::spawn(move || {

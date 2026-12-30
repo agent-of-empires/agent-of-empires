@@ -375,7 +375,8 @@ impl Supervised {
         let loaded = h.home_path().join("unit-loaded");
         fs::write(&loaded, "").unwrap();
         let script = format!(
-            "#!/bin/sh\ncase \"$*\" in\n*MainPID*) cat \"$HOME/unit-state\"; exit ;;\n\
+            "#!/bin/sh\ncase \"$*\" in\n*MainPID*) [ ! -e \"$HOME/exits-during-query\" ] ||\n\
+             kill -KILL \"$(cat \"$HOME/exits-during-query\")\"; cat \"$HOME/unit-state\"; exit ;;\n\
              *' stop '*) printf '%s\\n' \"$*\" > \"$HOME/unit-stopped\"\n\
              [ ! -e \"$HOME/stop-hangs\" ] || exec sleep 60; exit ;;\nesac\n\
              [ -e '{}' ] && echo loaded || echo not-found\n",
@@ -665,6 +666,113 @@ async fn a_stop_asks_systemd_while_it_does_not_see_the_daemon_as_ready() {
         let _ = fs::remove_file(home.join("stop-hangs"));
         assert!(daemon.wait().await.unwrap().success(), "{state}");
     }
+}
+
+/// Without a main process, systemd can be about to start the one that just exited again.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[parallel]
+async fn a_stop_cancels_the_restart_of_a_daemon_that_exits_during_the_query() {
+    let service = Supervised::new("autostart_pending_restart");
+    let home = service.h.home_path();
+    let app = app_dir_in(home);
+    stop(service.start_ready().await).await;
+    // The unit once the Daemon is gone: its main process, its state, whether it ran the Daemon
+    // last, and what is expected of aoe.
+    for (main_pid, state, own, asked, noted) in [
+        (0, "activating\nSubState=auto-restart", true, true, false),
+        (
+            0,
+            "activating\nSubState=auto-restart-queued",
+            true,
+            true,
+            false,
+        ),
+        (
+            0,
+            "failed\nSubState=failed-before-auto-restart",
+            true,
+            true,
+            false,
+        ),
+        (0, "activating\nSubState=auto-restart", false, false, true),
+        (0, "deactivating\nSubState=stop", true, false, true),
+        (0, "failed\nSubState=failed", true, false, false),
+        // A successor, which is not this stop's to end.
+        (1, "activating\nSubState=start", false, false, true),
+    ] {
+        let _blocked = block_start(&app);
+        let mut daemon = service.start();
+        wait_for_blocked_start(&app);
+        service.name_unit();
+        let pid = daemon.id().unwrap();
+        let last = if own { pid } else { pid + 1 };
+        service.set_unit_state(main_pid, &format!("{state}\nExecMainPID={last}"));
+        fs::write(home.join("exits-during-query"), pid.to_string()).unwrap();
+        let stop = service.h.spawn_cli(&["serve", "--stop"]);
+        let output = stop.wait_with_output().unwrap();
+        fs::remove_file(home.join("exits-during-query")).unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{state}: {stderr}");
+        let note = stderr.contains("systemd did not confirm");
+        assert_eq!(note, noted, "{state} {own}: {stderr}");
+        let stopped = fs::remove_file(home.join("unit-stopped")).is_ok();
+        assert_eq!(stopped, asked, "{state} {own}");
+        daemon.wait().await.unwrap();
+    }
+}
+
+/// The test is the launcher, so that `--stop` can end it before its detached child takes over.
+#[cfg(target_os = "linux")]
+#[test]
+#[parallel]
+fn a_stop_that_ends_the_launcher_also_ends_its_detached_start() {
+    let mut h = TuiTestHarness::new_in_tmp("autostart_handoff");
+    h.stop_daemon_on_drop();
+    h.run_cli_ok(&["serve", "--core-only"]);
+    h.run_cli_ok(&["serve", "--stop"]);
+    let app = app_dir_in(h.home_path());
+    let transaction = fs::File::options()
+        .write(true)
+        .open(app.join("daemon/transaction.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&transaction).unwrap();
+    let mut launcher = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let birth = agent_of_empires::process::process_birth_identity(launcher.id())
+        .unwrap()
+        .unwrap();
+    let report = format!(
+        "handoff {} {} {} 1",
+        launcher.id(),
+        birth.start_id,
+        birth.boot_id
+    );
+    fs::write(app.join("daemon/startup.progress"), report).unwrap();
+    let stop = h.spawn_cli(&["serve", "--stop"]);
+    wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+        let exited = launcher.try_wait().unwrap();
+        exited.ok_or_else(|| "--stop has not ended the launcher".into())
+    });
+
+    let args = ["serve", "--daemon-child", "--core-only", "--start-attempt"];
+    let mut command = h.cli_command(&[&args[..], &["handoff"]].concat());
+    let mut child = command.stdin(transaction).spawn().unwrap();
+    drop(command);
+    let status = wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+        let exited = child.try_wait().unwrap();
+        exited.ok_or_else(|| "the detached start still runs".into())
+    });
+    assert!(status.success(), "{status}");
+    let output = stop.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    // A child that came up would be stopped too, and named here.
+    let stopped = String::from_utf8_lossy(&output.stdout);
+    let launcher = format!("(PID {})", launcher.id());
+    assert!(stopped.contains(&launcher), "{stopped}");
+    h.run_cli_ok(&["serve", "--core-only"]);
 }
 
 /// The start clears secrets from tmux before the server can watch for a signal.

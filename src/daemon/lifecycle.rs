@@ -3,7 +3,7 @@ use std::future::Future;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -22,6 +22,11 @@ pub struct Lifetime {
 }
 
 const PROGRESS_FILE: &str = "startup.progress";
+/// Names the start that a stop reached.
+const STOP_FILE: &str = "startup.stop";
+
+/// The start that this process reports.
+static ATTEMPT: Mutex<String> = Mutex::new(String::new());
 
 /// Whether [`startup_row`] reports. Off outside the startup repair, because the maintenance
 /// loop runs the same per-row work and would hide a stuck start.
@@ -29,12 +34,33 @@ static REPORT_ROWS: AtomicBool = AtomicBool::new(false);
 
 /// Reports startup progress until dropped, so that whoever waits for this Daemon can tell a
 /// slow start from a stuck one.
-pub struct StartupProgress(());
+pub struct StartupProgress {
+    /// Stays the same when a launcher hands its start to the detached Daemon.
+    attempt: String,
+}
 
 impl StartupProgress {
     pub fn begin() -> Self {
+        Self::report(uuid::Uuid::new_v4().to_string())
+    }
+
+    /// Takes over the start `attempt` from its launcher. `None` if a stop reached it first.
+    pub fn resume(attempt: String) -> Option<Self> {
+        let _admitted = admit(&attempt)?;
+        Some(Self::report(attempt))
+    }
+
+    fn report(attempt: String) -> Self {
+        ATTEMPT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone_from(&attempt);
         report_progress();
-        Self(())
+        Self { attempt }
+    }
+
+    pub fn attempt(&self) -> &str {
+        &self.attempt
     }
 
     /// Call between startup steps.
@@ -53,7 +79,11 @@ impl StartupProgress {
 
 impl Drop for StartupProgress {
     fn drop(&mut self) {
-        if let Ok(path) = lock_path(PROGRESS_FILE) {
+        // A process that took the start over reports for itself.
+        let own = std::process::id().to_string();
+        let taken_over = startup_progress()
+            .is_some_and(|report| report.split_whitespace().nth(1) != Some(own.as_str()));
+        if let (false, Ok(path)) = (taken_over, lock_path(PROGRESS_FILE)) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -76,8 +106,9 @@ fn report_progress() {
             _ => pid.to_string(),
         }
     });
-    let written = lock_path(PROGRESS_FILE)
-        .and_then(|path| Ok(std::fs::write(path, format!("{} {step}", *REPORTER))?));
+    let attempt = ATTEMPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let report = format!("{attempt} {} {step}", *REPORTER);
+    let written = lock_path(PROGRESS_FILE).and_then(|path| Ok(std::fs::write(path, report)?));
     if let Err(error) = written {
         tracing::debug!(target: "serve.lifecycle", %error, "could not report startup progress");
     }
@@ -87,17 +118,56 @@ pub fn startup_progress() -> Option<String> {
     std::fs::read_to_string(lock_path(PROGRESS_FILE).ok()?).ok()
 }
 
-/// The process that last reported startup progress, if it still runs. A killed one leaves its
-/// report behind, and its PID can then belong to any process.
-pub fn starting_process() -> Option<(u32, CapturedProcess)> {
+/// Orders a stop against the takeover and the readiness of a start. Held for a moment only.
+pub struct Admission {
+    _lock: Option<File>,
+}
+
+fn startup_guard() -> Admission {
+    let locked = open_lock("startup.lock").and_then(|file| {
+        file.lock_exclusive()?;
+        Ok(file)
+    });
+    Admission {
+        _lock: locked
+            .inspect_err(|error| {
+                tracing::warn!(target: "serve.lifecycle", %error, "could not lock the startup report");
+            })
+            .ok(),
+    }
+}
+
+/// `None` once a stop reached the start `attempt`.
+pub fn admit(attempt: &str) -> Option<Admission> {
+    let guard = startup_guard();
+    let stopped = lock_path(STOP_FILE).and_then(|path| Ok(std::fs::read_to_string(path)?));
+    (!stopped.is_ok_and(|stopped| stopped == attempt)).then_some(guard)
+}
+
+/// Marks the reported start as stopped. A missing birth-matched handle leaves the stop unconfirmed
+/// and grants no authority to signal the PID or stop its recorded service.
+pub fn stop_starting_process() -> Option<(u32, Option<CapturedProcess>)> {
+    stop_starting_process_with(|| {})
+}
+
+pub(super) fn stop_starting_process_with(
+    before_capture: impl FnOnce(),
+) -> Option<(u32, Option<CapturedProcess>)> {
+    let _guard = startup_guard();
     let report = startup_progress()?;
     let mut fields = report.split_whitespace();
+    let attempt = fields.next()?;
+    let marked = lock_path(STOP_FILE).and_then(|path| Ok(std::fs::write(path, attempt)?));
+    if let Err(error) = marked {
+        tracing::warn!(target: "serve.lifecycle", %error, "could not mark the start as stopped");
+    }
     let pid = fields.next()?.parse().ok()?;
     let birth = ProcessBirthIdentity {
         start_id: fields.next()?.to_owned(),
         boot_id: fields.next()?.to_owned(),
     };
-    Some((pid, CapturedProcess::capture(pid, &birth).ok()??))
+    before_capture();
+    Some((pid, CapturedProcess::capture(pid, &birth).ok().flatten()))
 }
 
 /// Resolves once `progress` has not changed for `limit`.

@@ -52,7 +52,7 @@ pub(super) fn stop_unready_service(service: &super::Service, pid: u32) -> bool {
     };
     let mut query = systemctl(service.manager);
     query.args(["show", "-p", "MainPID", "-p", "ActiveState"]);
-    query.args(["-p", "SubState", "--", unit]);
+    query.args(["-p", "SubState", "-p", "ExecMainPID", "--", unit]);
     let Ok(Some(output)) = super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) else {
         return false;
     };
@@ -64,14 +64,33 @@ pub(super) fn stop_unready_service(service: &super::Service, pid: u32) -> bool {
     let (Some(main_pid), Some(state)) = (property("MainPID"), property("ActiveState")) else {
         return false;
     };
-    // A unit that runs another process does not start this one again, and one that is ready takes
-    // its exit for a success. While systemd runs `ExecStop`, which can be this very command, a stop
-    // request would cancel the start that follows in a `systemctl restart`.
-    if main_pid != pid.to_string()
-        || matches!(state, "active" | "reloading")
-        || property("SubState") == Some("stop")
-    {
+    let pid = pid.to_string();
+    let sub_state = property("SubState");
+    // A unit that is ready takes the exit for a success.
+    if matches!(state, "active" | "reloading") {
         return true;
+    }
+    // Leave another process alone. One that still starts or stops can be this one's successor.
+    if main_pid != pid && main_pid != "0" {
+        return !matches!(state, "activating" | "deactivating");
+    }
+    // While systemd runs `ExecStop`, which can be this very command, a stop request would cancel
+    // the start that follows in a `systemctl restart`. Once the process is gone, a restart can
+    // follow all the same.
+    if sub_state == Some("stop") {
+        return main_pid == pid;
+    }
+    // Without a main process, the unit can be about to start the one that just exited again.
+    if main_pid == "0" {
+        let settled = matches!(state, "inactive" | "failed")
+            && sub_state.is_some_and(|sub_state| !sub_state.ends_with("-before-auto-restart"));
+        if settled {
+            return true;
+        }
+        // Stop the unit only if the process that it ran last is this one.
+        if property("ExecMainPID") != Some(pid.as_str()) {
+            return false;
+        }
     }
     let mut stop = systemctl(service.manager);
     // It succeeds once systemd has queued the stop, which also cancels a restart.
