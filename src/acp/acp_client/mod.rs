@@ -1985,7 +1985,8 @@ impl AcpClient {
         sent
     }
 
-    pub(crate) fn has_carried_work(&self) -> bool {
+    /// Whether this receiver still owns carried input waiting for or in Native dispatch.
+    pub fn has_carried_work(&self) -> bool {
         self.carried_prompts.has_work()
     }
 
