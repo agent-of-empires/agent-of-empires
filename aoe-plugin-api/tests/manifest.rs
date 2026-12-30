@@ -1428,14 +1428,21 @@ fn agent_profile_startup_banner_needs_api_75_and_is_bounded() {
     let want = "startup_banner requires api_version >= 75";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
     let mut cases = vec![(lines(0), "startup_banner"), (lines(33), "startup_banner")];
-    for bad in ["", "(unclosed", "a\\u001b", &"é".repeat(129)] {
+    for bad in ["", "a\\u001b", &"é".repeat(129)] {
         cases.push((format!("{{ lines = [\"{bad}\"] }}"), "startup_banner.lines"));
         let gated = format!("{{ gate = \"{bad}\", lines = [\"a\"] }}");
         cases.push((gated, "startup_banner.gate"));
     }
-    let syntax = "is not a valid regex: regex parse error:\n    (unclosed";
-    cases.push(("{ lines = [\"a\", \"(unclosed\"] }".into(), syntax));
-    cases.push(("{ gate = \"(unclosed\", lines = [\"a\"] }".into(), syntax));
+    cases.extend([
+        (
+            "{ lines = [\"a\", \"(unclosed\"] }".into(),
+            "startup_banner.lines has an invalid pattern `(unclosed`: error: unclosed group",
+        ),
+        (
+            "{ gate = \"(unclosed\", lines = [\"a\"] }".into(),
+            "startup_banner.gate has an invalid pattern `(unclosed`: error: unclosed group",
+        ),
+    ]);
     for (banner, want) in cases {
         let errors = invalid(75, &with(&banner));
         assert!(

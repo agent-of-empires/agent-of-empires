@@ -406,8 +406,8 @@ pub struct StartupBannerMatcher {
 }
 
 impl AgentStartupBannerDeclaration {
-    /// The compiled patterns, or the field that does not compile and why.
-    pub fn matcher(&self) -> Result<StartupBannerMatcher, (&'static str, regex::Error)> {
+    /// The compiled patterns, or the name of the field that does not compile.
+    pub fn matcher(&self) -> Result<StartupBannerMatcher, &'static str> {
         let gate = self
             .gate
             .as_deref()
@@ -418,12 +418,12 @@ impl AgentStartupBannerDeclaration {
                     .build()
             })
             .transpose()
-            .map_err(|error| ("gate", error))?;
+            .map_err(|_| "gate")?;
         let lines = regex::RegexSetBuilder::new(&self.lines)
             .case_insensitive(true)
             .size_limit(AGENT_PROFILE_REGEX_SIZE_MAX)
             .build()
-            .map_err(|error| ("lines", error))?;
+            .map_err(|_| "lines")?;
         Ok(StartupBannerMatcher { gate, lines })
     }
 }

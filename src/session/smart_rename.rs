@@ -1815,22 +1815,18 @@ Patched the race in auth.rs and added a regression test.";
         assert!(stripped.contains("Patched the race in auth.rs"));
     }
 
-    fn strip_with_plugin(id: &str, tool: &str, profile: &str, text: &str) -> String {
-        let manifest = profile_manifest(id, tool, profile);
+    fn strip_with_plugin(profile: &str, text: &str) -> String {
+        let manifest = profile_manifest("aoe.claude", "claude", profile);
         aoe_plugin_api::PluginManifest::from_toml_str(&manifest).expect("valid manifest");
         let registry = test_registry(&[(manifest, true)]);
-        let resolved = crate::acp::agent_profiles::resolve_for(registry, tool, std::iter::empty());
+        let resolved =
+            crate::acp::agent_profiles::resolve_for(registry, "claude", std::iter::empty());
         strip_agent_banner(text, &resolved.profile)
     }
 
     #[test]
     fn strip_agent_banner_takeover_keeps_the_core_banner_unless_it_declares_one() {
-        let inherited = strip_with_plugin(
-            "aoe.claude",
-            "claude",
-            "todos = true\n",
-            CLAUDE_BANNER_TRANSCRIPT,
-        );
+        let inherited = strip_with_plugin("todos = true\n", CLAUDE_BANNER_TRANSCRIPT);
         assert!(inherited
             .trim_start()
             .starts_with("> fix the flaky login redirect test"));
@@ -1838,11 +1834,11 @@ Patched the race in auth.rs and added a regression test.";
         let own = "startup_banner = { lines = [\"^acme ready\"] }\n";
         let text = "ACME Ready\n> fix the flaky login redirect test";
         assert_eq!(
-            strip_with_plugin("aoe.claude", "claude", own, text),
+            strip_with_plugin(own, text),
             "> fix the flaky login redirect test"
         );
         assert_eq!(
-            strip_with_plugin("aoe.claude", "claude", own, CLAUDE_BANNER_TRANSCRIPT),
+            strip_with_plugin(own, CLAUDE_BANNER_TRANSCRIPT),
             CLAUDE_BANNER_TRANSCRIPT
         );
     }
