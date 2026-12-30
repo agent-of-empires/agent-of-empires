@@ -95,14 +95,10 @@ impl AcpOrigin {
         self.session_id == other.session_id
             && self.adapter == other.adapter
             && match (&self.store, &other.store) {
-                (Some(a), Some(b)) => {
-                    let roots = [&self.transcript_root, &other.transcript_root]
-                        .map(|root| root.as_ref().map(DirId::path).filter(|path| path.exists()));
-                    match roots {
-                        [Some(a), Some(b)] => a == b,
-                        _ => same_store(a, b),
-                    }
-                }
+                (Some(a), Some(b)) => match (&self.transcript_root, &other.transcript_root) {
+                    (Some(a), Some(b)) => a.same_directory(b),
+                    _ => same_store(a, b),
+                },
                 (a, b) => a == b,
             }
     }

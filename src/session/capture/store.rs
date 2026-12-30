@@ -142,6 +142,14 @@ impl DirId {
         &self.path
     }
 
+    /// Whether two records name the same directory, without consulting the filesystem.
+    pub(crate) fn same_directory(&self, other: &Self) -> bool {
+        if self.ino == 0 || other.ino == 0 {
+            return self.path == other.path;
+        }
+        self.ino == other.ino && (self.dev == other.dev || self.path == other.path)
+    }
+
     /// Whether `path` is this directory, however reached: not another one under the same
     /// name. A reboot may renumber the device, so there the recorded path also counts.
     pub fn is_at(&self, path: &Path) -> bool {

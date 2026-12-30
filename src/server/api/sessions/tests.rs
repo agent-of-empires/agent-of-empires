@@ -6223,6 +6223,59 @@ fn a_fork_takes_the_origin_that_duplicate_rows_agree_on() {
         }
         crate::session::ForkSeed::Terminal { .. } => panic!("expected Structured seed"),
     }
+
+    let temp = tempfile::tempdir().unwrap();
+    let original = temp.path().join("original");
+    let moved = temp.path().join("moved");
+    std::fs::create_dir(&original).unwrap();
+    let recorded_row = |id: &str, path: &std::path::Path| {
+        let mut row = row(id, None);
+        row.acp_origin = Some(crate::session::AcpOrigin {
+            session_id: "parent-uuid".into(),
+            adapter: None,
+            store: Some(path.to_path_buf()),
+            transcript_root: Some(crate::session::capture::store::DirId::leading_to(path).unwrap()),
+            other_stores: Vec::new(),
+            transcripts: None,
+        });
+        row
+    };
+    let before = recorded_row("before", &original);
+    std::fs::rename(&original, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &original).unwrap();
+    let after = recorded_row("after", &moved);
+    for rows in [
+        [before.clone(), after.clone()],
+        [after.clone(), before.clone()],
+    ] {
+        assert!(!create::origins_disagree("parent-uuid", &rows));
+        match resolve_create_fork_seed("parent-uuid", true, &rows).unwrap() {
+            crate::session::ForkSeed::Structured { origin, .. } => {
+                assert_eq!(
+                    origin
+                        .unwrap()
+                        .refusal(None, Some(&moved), Some(&moved), false),
+                    None,
+                );
+            }
+            crate::session::ForkSeed::Terminal { .. } => panic!("expected Structured seed"),
+        }
+    }
+
+    std::fs::remove_file(&original).unwrap();
+    std::fs::create_dir(&original).unwrap();
+    let replacement = recorded_row("replacement", &original);
+    for saved in [&before, &after] {
+        for rows in [
+            [saved.clone(), replacement.clone()],
+            [replacement.clone(), saved.clone()],
+        ] {
+            assert!(create::origins_disagree("parent-uuid", &rows));
+        }
+    }
+    for rows in [[before.clone(), after.clone()], [after, before]] {
+        assert!(!create::origins_disagree("parent-uuid", &rows));
+    }
 }
 
 /// The disagreement scan is a qualified-row question, and it reads the rows
