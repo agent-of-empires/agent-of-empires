@@ -259,6 +259,24 @@ impl ContainerConfig {
         self.shared_credential_mounts.join(",")
     }
 
+    /// Whether `attached`, a container's binds, serve every shared credential
+    /// destination from this config's source. A runtime can report a path
+    /// through another alias, so the same file also matches.
+    pub(crate) fn shared_credential_sources_attached(&self, attached: &[VolumeMount]) -> bool {
+        self.shared_credential_mounts.iter().all(|target| {
+            let source = |mounts: &[VolumeMount]| {
+                mounts
+                    .iter()
+                    .find(|mount| &mount.container_path == target)
+                    .map(|mount| std::path::PathBuf::from(&mount.host_path))
+            };
+            let (Some(wanted), Some(actual)) = (source(&self.volumes), source(attached)) else {
+                return false;
+            };
+            crate::session::config::container_config::same_credential_source(&actual, &wanted)
+        })
+    }
+
     pub(crate) fn host_path_for_container_path(
         &self,
         container_path: &std::path::Path,

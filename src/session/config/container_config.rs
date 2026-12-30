@@ -1547,17 +1547,22 @@ pub(crate) fn place_shadowed_credential_mountpoints(config: &ContainerConfig) {
         let (Some(shared), Some(store)) = (volume_at(path), volume_at(dir)) else {
             continue;
         };
-        // The final binds can override either side. Only prepare the mountpoint
-        // for the conventional shared file beside AoE's store.
+        // A user entry at the config path replaces AoE's store, and the file
+        // under it is the user's login.
         let store_dir = Path::new(&store.host_path);
-        let (Some(root), Some(name)) = (store_dir.parent(), name.to_str()) else {
+        let Some(name) = name.to_str() else {
             continue;
         };
-        if Path::new(&shared.host_path) != root.join(name) {
+        let Some(managed) = shared_credential_path(store_dir, name) else {
             continue;
-        }
+        };
+        let Some(root) = managed.parent() else {
+            continue;
+        };
         let copy = store_dir.join(name);
-        let folded = shadowed_copy_is_folded(root, store_dir, name);
+        // Another file bound over the copy needs the mountpoint too, and keeps it.
+        let folded = Path::new(&shared.host_path) == managed
+            && shadowed_copy_is_folded(root, store_dir, name);
         if let Err(e) = place_credential_mountpoint(&copy, folded) {
             tracing::warn!(target: "session.profile",
                 "Failed to place credential mountpoint {}: {}", copy.display(), e);
@@ -4283,7 +4288,7 @@ fn selects_shared_credential(
 }
 
 /// Naming the managed file through an alias still uses that file.
-fn same_credential_source(source: &Path, shared: &Path) -> bool {
+pub(crate) fn same_credential_source(source: &Path, shared: &Path) -> bool {
     source == shared
         || std::fs::metadata(source)
             .ok()
@@ -7110,6 +7115,10 @@ mod tests {
         overridden.volumes[0].host_path = explicit.to_string_lossy().into_owned();
         place_shadowed_credential_mountpoints(&overridden);
         assert_eq!(fs::read_to_string(&copy).unwrap(), credential(1));
+        // A first create still needs the mountpoint under that bind.
+        fs::remove_file(&copy).unwrap();
+        place_shadowed_credential_mountpoints(&overridden);
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "");
 
         // The copy stays while the fold has not put its login into the shared file.
         for (unfolded, copy_content) in [
