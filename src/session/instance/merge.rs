@@ -4,6 +4,28 @@
 use super::*;
 
 impl Instance {
+    /// Whether a metadata update still names the same pending fork seed.
+    /// Runtime status and launch generation deliberately do not bind saved bytes.
+    pub(crate) fn same_fork_staging_binding(&self, before: &Self) -> bool {
+        self.fork_pending == before.fork_pending
+            && self.acp_origin == before.acp_origin
+            && self.fork_source_store == before.fork_source_store
+            && self.tool == before.tool
+            && self.agent_name == before.agent_name
+            && self.view == before.view
+            && self
+                .sandbox_info
+                .as_ref()
+                .map(|sandbox| (sandbox.enabled, &sandbox.container_name))
+                == before
+                    .sandbox_info
+                    .as_ref()
+                    .map(|sandbox| (sandbox.enabled, &sandbox.container_name))
+            && self.project_path == before.project_path
+            && self.resume_intent == before.resume_intent
+            && self.resume_binding == before.resume_binding
+    }
+
     pub fn inherit_runtime(&mut self, mut prior: Self, preserve_errors: bool) {
         if preserve_errors {
             self.last_error = prior.last_error.take();
@@ -386,6 +408,9 @@ impl Instance {
         self.agent_provider = None;
         self.import_pending = None;
         self.fork_pending = None;
+        self.fork_staging_receipt = None;
+        self.fork_source_store = None;
+        self.acp_origin = None;
 
         self.agent_name = None;
     }

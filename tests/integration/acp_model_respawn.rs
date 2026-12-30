@@ -62,6 +62,7 @@ fn spawn_config(
         fork_origin: None,
         sandbox_store: None,
         fork_source_store: None,
+        fork_staging: None,
         fork_child: None,
         store_agent: Default::default(),
         seed_history_replay: false,

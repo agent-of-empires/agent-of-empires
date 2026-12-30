@@ -1384,6 +1384,9 @@ async fn persist_agent_switch(
             instance.import_pending = None;
             // The new agent starts its own conversation, which is no fork.
             instance.fork_pending = None;
+            instance.fork_staging_receipt = None;
+            instance.fork_source_store = None;
+            instance.acp_origin = None;
             instance.acp_fork_child = None;
             instance.acp_effort = None;
             if !instance.yolo_mode {

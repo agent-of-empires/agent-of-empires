@@ -6276,6 +6276,135 @@ fn a_fork_takes_the_origin_that_duplicate_rows_agree_on() {
     for rows in [[before.clone(), after.clone()], [after, before]] {
         assert!(!create::origins_disagree("parent-uuid", &rows));
     }
+
+    // A row that recorded only a path must not weaken rows that saw the directory.
+    let (late, kept) = (temp.path().join("late"), temp.path().join("kept"));
+    let unborn = recorded_row("unborn", &late);
+    std::fs::create_dir(&late).unwrap();
+    let seen = recorded_row("seen", &late);
+    std::fs::rename(&late, &kept).unwrap();
+    std::fs::create_dir(&late).unwrap();
+    let other = recorded_row("other", &late);
+    let holds_what_was_seen = |rows: &[crate::session::Instance]| {
+        assert!(!create::origins_disagree("parent-uuid", rows));
+        let Ok(crate::session::ForkSeed::Structured {
+            origin: Some(origin),
+            ..
+        }) = resolve_create_fork_seed("parent-uuid", true, rows)
+        else {
+            panic!("expected a recorded Structured seed");
+        };
+        assert_eq!(origin.refusal(None, Some(&kept), Some(&kept), false), None);
+        assert!(origin
+            .refusal(None, Some(&late), Some(&late), false)
+            .is_some());
+    };
+    for weak in [unborn, row("bare", late.to_str())] {
+        // A pending fork can already persist the weak primary together with known roots.
+        let mut mixed = weak.clone();
+        mixed.acp_origin.as_mut().unwrap().other_stores = vec![crate::session::RecordedStore {
+            store: late.clone(),
+            transcript_root: seen.acp_origin.as_ref().unwrap().transcript_root.clone(),
+        }];
+        let mut contradictory = mixed.clone();
+        contradictory
+            .acp_origin
+            .as_mut()
+            .unwrap()
+            .other_stores
+            .push(crate::session::RecordedStore {
+                store: late.clone(),
+                transcript_root: other.acp_origin.as_ref().unwrap().transcript_root.clone(),
+            });
+        holds_what_was_seen(std::slice::from_ref(&mixed));
+        assert!(create::origins_disagree(
+            "parent-uuid",
+            std::slice::from_ref(&contradictory),
+        ));
+        assert!(contradictory
+            .acp_origin
+            .as_ref()
+            .unwrap()
+            .refusal(None, Some(&kept), Some(&kept), false)
+            .is_some());
+        for rows in [
+            [&weak, &seen],
+            [&seen, &weak],
+            [&weak, &mixed],
+            [&mixed, &weak],
+        ] {
+            holds_what_was_seen(&rows.map(Clone::clone));
+        }
+        for rows in [
+            [&weak, &contradictory],
+            [&contradictory, &weak],
+            [&mixed, &other],
+            [&other, &mixed],
+        ] {
+            assert!(create::origins_disagree(
+                "parent-uuid",
+                &rows.map(Clone::clone)
+            ));
+        }
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            holds_what_was_seen(&order.map(|i| [&weak, &seen, &seen][i].clone()));
+            holds_what_was_seen(&order.map(|i| [&weak, &mixed, &seen][i].clone()));
+            for rows in [
+                [&weak, &seen, &other],
+                [&weak, &mixed, &other],
+                [&weak, &seen, &contradictory],
+            ] {
+                assert!(create::origins_disagree(
+                    "parent-uuid",
+                    &order.map(|i| rows[i].clone()),
+                ));
+            }
+        }
+    }
+
+    // Flatten an earlier merge as well: its still-present alias prevents an absent old
+    // pathname from being mistaken for a source that disappeared altogether.
+    let (first, retained) = (temp.path().join("first"), temp.path().join("retained"));
+    std::fs::create_dir(&first).unwrap();
+    let initial = recorded_row("initial", &first);
+    std::fs::rename(&first, &retained).unwrap();
+    let retained_row = recorded_row("retained", &retained);
+    let mut previous_merge = initial.clone();
+    previous_merge.acp_origin.as_mut().unwrap().other_stores =
+        vec![crate::session::RecordedStore {
+            store: retained.clone(),
+            transcript_root: retained_row
+                .acp_origin
+                .as_ref()
+                .unwrap()
+                .transcript_root
+                .clone(),
+        }];
+    for rows in [[&initial, &previous_merge], [&previous_merge, &initial]] {
+        let rows = rows.map(Clone::clone);
+        assert!(!create::origins_disagree("parent-uuid", &rows));
+        let Ok(crate::session::ForkSeed::Structured {
+            origin: Some(origin),
+            ..
+        }) = resolve_create_fork_seed("parent-uuid", true, &rows)
+        else {
+            panic!("expected a recorded Structured seed");
+        };
+        assert_eq!(
+            origin.refusal(None, Some(&retained), Some(&retained), false),
+            None,
+        );
+        assert!(origin
+            .refusal(None, Some(&late), Some(&late), false)
+            .is_some());
+    }
 }
 
 /// The disagreement scan is a qualified-row question, and it reads the rows

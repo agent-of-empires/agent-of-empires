@@ -2947,6 +2947,66 @@ impl Storage {
             .update_with_snapshot(self, f)
     }
 
+    /// Commit staging proof under the existing metadata fence without waiting.
+    /// The engine supplies a CPU-only seed/launch predicate; no filesystem work
+    /// outside metadata publication belongs in that predicate.
+    pub fn update_fork_staging_receipt(
+        &self,
+        child_id: &str,
+        expected_receipt: Option<&serde_json::Value>,
+        receipt: Option<serde_json::Value>,
+        predicate: impl FnOnce(&Instance) -> Result<()>,
+    ) -> Result<()> {
+        let _mu = self
+            .save_lock
+            .try_lock()
+            .map_err(|_| anyhow!("session metadata is busy"))?;
+        let profile_dir = self
+            .sessions_path
+            .parent()
+            .context("sessions path needs a parent")?;
+        let (transition_file, _) = open_existing_storage_lock_file(
+            app_dir_for_profile_dir(profile_dir),
+            crate::migrations::v027_isolate_sandbox_stores::LOCK,
+        )?;
+        FileExt::try_lock_shared(&transition_file)?;
+        let _transition = StorageFlock {
+            file: transition_file,
+        };
+        let opened;
+        let files = match self.files.as_deref() {
+            Some(files) => files,
+            None => {
+                opened = ProfileFiles::open(&self.sessions_path, ProfileRootPolicy::Canonical)?;
+                &opened
+            }
+        };
+        files.verify_current(&self.sessions_path)?;
+        let (file, _) = files
+            .directory
+            .open_lock(std::ffi::OsStr::new(STORAGE_LOCK_FILENAME))?;
+        FileExt::try_lock_exclusive(&file)?;
+        let _flock = StorageFlock { file };
+        let mut rows = self.load_instances(ReadPolicy::Complete(files))?;
+        let row = rows
+            .iter_mut()
+            .find(|row| row.id == child_id)
+            .context("fork session disappeared")?;
+        anyhow::ensure!(
+            row.fork_staging_receipt.as_ref() == expected_receipt,
+            "fork staging receipt changed"
+        );
+        predicate(row)?;
+        row.fork_staging_receipt = receipt;
+        let bytes = serde_json::to_vec_pretty(&rows)?;
+        files.verify_current(&self.sessions_path)?;
+        files.sessions.replace_preserving_permissions(&bytes)?;
+        files.sessions.sync_parent()?;
+        files.verify_current(&self.sessions_path)?;
+        self.file_watch.notify_local_change(&self.sessions_path);
+        Ok(())
+    }
+
     pub fn acquire_write_transition(&self) -> Result<StorageTransition> {
         let profile_dir = self
             .sessions_path
@@ -3046,6 +3106,17 @@ impl Storage {
             (profile, before)
         });
         let result = f(&mut instances, &mut groups)?;
+        // Cached rows and worker merges never own staging proof. Only the explicit
+        // staging transaction can mint or replace it.
+        for (index, row) in instances.iter_mut().enumerate() {
+            let before = rows_before
+                .get(index)
+                .filter(|before| before.id == row.id)
+                .or_else(|| rows_before.iter().find(|before| before.id == row.id));
+            row.fork_staging_receipt = before
+                .filter(|before| row.same_fork_staging_binding(before))
+                .and_then(|before| before.fork_staging_receipt.clone());
+        }
 
         // Serialization failure must leave both files untouched.
         let instances_buf = serde_json::to_vec_pretty(&instances)?;
@@ -3314,6 +3385,13 @@ impl Storage {
                 candidate.merge_profile_move_user_action_diff(before, after);
             }
             candidate.source_profile.clone_from(&target.profile);
+            if self.profile != target.profile || !candidate.same_fork_staging_binding(source) {
+                candidate.fork_staging_receipt = None;
+            } else {
+                candidate
+                    .fork_staging_receipt
+                    .clone_from(&source.fork_staging_receipt);
+            }
             target_instances.push(candidate);
         }
         if plan.profile.group_move.move_subtree {
@@ -4996,6 +5074,78 @@ mod tests {
 
         let plain = Storage::new("stamp-alpha", svc)?.load()?;
         assert_eq!(plain[0].source_profile, "stamp-alpha");
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn fork_receipt_survives_unknown_format_and_stale_cached_saves() -> Result<()> {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("receipt-stale")?;
+        let mut row = Instance::new("pending", "/tmp/pending");
+        row.fork_pending = Some("parent".into());
+        let stale = row.clone();
+        storage.update(|rows, _| {
+            rows.push(row.clone());
+            Ok(())
+        })?;
+        let unknown = serde_json::json!({"format": "future", "version": 800, "opaque": [1, null]});
+        storage.update_fork_staging_receipt(&row.id, None, Some(unknown.clone()), |_| Ok(()))?;
+        storage.update(|rows, _| {
+            rows[0] = stale.clone();
+            rows[0].title = "cached edit".into();
+            Ok(())
+        })?;
+        assert_eq!(
+            storage.load()?[0].fork_staging_receipt.as_ref(),
+            Some(&unknown)
+        );
+        storage.update(|rows, _| {
+            rows[0].fork_staging_receipt = Some(serde_json::json!({"forged": true}));
+            Ok(())
+        })?;
+        assert_eq!(
+            storage.load()?[0].fork_staging_receipt.as_ref(),
+            Some(&unknown)
+        );
+        assert!(storage
+            .update_fork_staging_receipt(&row.id, None, None, |_| Ok(()))
+            .is_err());
+        assert_eq!(
+            storage.load()?[0].fork_staging_receipt.as_ref(),
+            Some(&unknown)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn fork_receipt_is_invalidated_by_seed_and_agent_changes() -> Result<()> {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("receipt-lifecycle")?;
+        let mut row = Instance::new("pending", "/tmp/pending");
+        row.fork_pending = Some("parent".into());
+        storage.update(|rows, _| {
+            rows.push(row.clone());
+            Ok(())
+        })?;
+        for change in 0..3 {
+            storage.update_fork_staging_receipt(
+                &row.id,
+                None,
+                Some(serde_json::json!({"opaque": true})),
+                |_| Ok(()),
+            )?;
+            storage.update(|rows, _| {
+                match change {
+                    0 => rows[0].fork_pending = Some("another-parent".into()),
+                    1 => rows[0].agent_name = Some("another-agent".into()),
+                    _ => rows[0].fork_pending = None,
+                }
+                Ok(())
+            })?;
+            assert!(storage.load()?[0].fork_staging_receipt.is_none());
+        }
         Ok(())
     }
 

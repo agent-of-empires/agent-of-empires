@@ -793,19 +793,22 @@ impl AcpClient {
                 seed_history_replay: config.seed_history_replay,
                 require_load: config.require_load,
                 fork_from: config.fork_from.clone(),
-                fork_check: config
-                    .fork_origin
-                    .clone()
-                    .filter(|parent| Some(&parent.session_id) == config.fork_from.as_ref())
-                    .map(|mut parent| {
+                fork_check: {
+                    let mut parent = config
+                        .fork_origin
+                        .clone()
+                        .filter(|parent| Some(&parent.session_id) == config.fork_from.as_ref());
+                    let staging = config.fork_staging.clone();
+                    (parent.is_some() || staging.is_some()).then(|| {
                         let sandboxed = config.sandbox_info.is_some();
                         let store = if sandboxed {
                             let source = config.fork_source_store.as_deref().and_then(
                                 crate::session::capture::canonicalize_allowing_missing_leaf,
                             );
-                            // With no copy source on record, only the adapter can be compared.
                             if source.is_none() {
-                                parent.store = None;
+                                if let Some(parent) = &mut parent {
+                                    parent.store = None;
+                                }
                             }
                             source
                         } else {
@@ -817,11 +820,13 @@ impl AcpClient {
                             .map(|(store, layout)| store.join(layout.directory));
                         Box::new(ForkCheck {
                             parent,
+                            staging,
                             store,
                             root,
                             sandboxed,
                         })
-                    }),
+                    })
+                },
                 fork_child: config.fork_child.clone(),
                 fork_proof: config
                     .fork_origin

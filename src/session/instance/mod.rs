@@ -1275,6 +1275,11 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_source_store: Option<PathBuf>,
 
+    /// Private daemon-owned proof of the pending fork's staged parent snapshot.
+    /// Keep unknown envelopes intact; only the staging engine interprets them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_staging_receipt: Option<serde_json::Value>,
+
     /// Set by a structured view agent switch. The next terminal handoff then
     /// runs the new agent's tool with a fresh conversation, and refuses when
     /// the agent has no terminal tool.

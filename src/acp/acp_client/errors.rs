@@ -8,6 +8,8 @@ use thiserror::Error;
 pub enum AcpError {
     #[error("agent spawn failed: {0}")]
     Spawn(String),
+    #[error("{0}")]
+    ForkRefused(String),
     /// The agent refused to start for want of a login.
     #[error("agent spawn failed: {0}")]
     AuthRequired(String),
@@ -114,6 +116,7 @@ impl AcpError {
         use crate::acp::state::StartupCause;
         Some(match self {
             AcpError::AuthRequired(_) => StartupCause::AuthRequired,
+            AcpError::ForkRefused(_) => StartupCause::ForkRefused,
             AcpError::AgentCliMissing { agent, .. } => StartupCause::AgentCliMissing {
                 agent: agent.clone(),
             },

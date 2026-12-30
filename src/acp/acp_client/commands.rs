@@ -180,7 +180,8 @@ pub(super) enum ConnectMode {
 /// What a fork must match before it is sent.
 #[derive(Debug, Clone)]
 pub(super) struct ForkCheck {
-    pub(super) parent: crate::session::AcpOrigin,
+    pub(super) parent: Option<crate::session::AcpOrigin>,
+    pub(super) staging: Option<crate::session::fork_staging::ForkStagingCheck>,
     /// The store the parent conversation is read from: this launch's, or the one a sandboxed
     /// fork was copied from.
     pub(super) store: Option<std::path::PathBuf>,

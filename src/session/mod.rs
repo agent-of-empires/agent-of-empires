@@ -21,6 +21,7 @@ pub mod deletion;
 pub mod diff_base;
 pub mod environment;
 pub mod fork;
+pub mod fork_staging;
 mod groups;
 pub mod idle_reap;
 pub mod import;

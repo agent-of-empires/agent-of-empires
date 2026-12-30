@@ -90,17 +90,38 @@ impl AcpOrigin {
         self
     }
 
+    /// Every saved store, including folders retained by an earlier fork's merge.
+    pub fn recorded_stores(&self) -> impl Iterator<Item = (&Path, Option<&DirId>)> + Clone {
+        self.store
+            .as_deref()
+            .map(|store| (store, self.transcript_root.as_ref()))
+            .into_iter()
+            .chain(
+                self.other_stores
+                    .iter()
+                    .map(|other| (other.store.as_path(), other.transcript_root.as_ref())),
+            )
+    }
+
+    /// Whether it saw any transcript directory, not only its path.
+    pub fn saw_directory(&self) -> bool {
+        self.recorded_stores()
+            .any(|(_, root)| root.is_some_and(DirId::observed))
+    }
+
     /// Whether either record would admit the same launches, so a fork need not choose.
     pub fn agrees_with(&self, other: &Self) -> bool {
         self.session_id == other.session_id
             && self.adapter == other.adapter
-            && match (&self.store, &other.store) {
-                (Some(a), Some(b)) => match (&self.transcript_root, &other.transcript_root) {
-                    (Some(a), Some(b)) => a.same_directory(b),
-                    _ => same_store(a, b),
-                },
-                (a, b) => a == b,
-            }
+            && self.store.is_some() == other.store.is_some()
+            && self.recorded_stores().all(|(a, a_root)| {
+                other
+                    .recorded_stores()
+                    .all(|(b, b_root)| match (a_root, b_root) {
+                        (Some(a), Some(b)) => a.same_directory(b),
+                        _ => same_store(a, b),
+                    })
+            })
     }
 
     /// Why a worker on `adapter` and `store` cannot fork this conversation, for the user. What
@@ -130,12 +151,7 @@ impl AcpOrigin {
             ));
         }
         let mut recorded = self.store.as_deref()?;
-        let others = self
-            .other_stores
-            .iter()
-            .map(|other| (other.store.as_path(), other.transcript_root.as_ref()));
-        let folders = std::iter::once((recorded, self.transcript_root.as_ref())).chain(others);
-        (!may_hold_conversation(folders, store, root)).then(|| {
+        (!may_hold_conversation(self.recorded_stores(), store, root)).then(|| {
             // One path for both: name the transcript directories, which differ.
             let mut store = store;
             if let Some((saved, root)) = self.transcript_root.as_ref().zip(root) {
@@ -189,6 +205,17 @@ fn may_hold_conversation<'a>(
         path.canonicalize()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     };
+    let mut known = folders
+        .clone()
+        .filter_map(|(_, root)| root.filter(|root| root.observed()));
+    let observed = known.clone().next().is_some();
+    while let Some(root) = known.next() {
+        if known.clone().any(|other| !root.same_directory(other)) {
+            return false;
+        }
+    }
+    // A weak historical path cannot admit a replacement for a directory another record saw.
+    let folders = folders.filter(|(_, root)| !observed || root.is_some_and(DirId::observed));
     folders.clone().any(|(recorded, saved)| {
         store.is_some_and(
             |store| match saved.filter(|saved| !gone(saved.path())).zip(root) {

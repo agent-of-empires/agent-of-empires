@@ -138,8 +138,38 @@ impl DirId {
         })
     }
 
+    /// Identity of the handle actually used for a proof-bearing read.
+    pub(crate) fn from_anchor(root: &AnchoredDir) -> Result<Self> {
+        let (dev, ino) = root.identity()?;
+        #[cfg(target_os = "macos")]
+        let dev = dev as u64;
+        anyhow::ensure!(ino != 0, "directory has no observable identity");
+        let path = root.path().canonicalize()?;
+        root.require_current()?;
+        Ok(Self { path, dev, ino })
+    }
+
+    /// A helper identity is useful only when the host can compare both actual handles.
+    pub(crate) fn from_helper(root: &AnchoredDir, dev: u64, ino: u64) -> Result<Self> {
+        let actual = Self::from_anchor(root)?;
+        anyhow::ensure!(
+            ino != 0 && (actual.dev, actual.ino) == (dev, ino),
+            "helper and host directory identities are incomparable"
+        );
+        Ok(actual)
+    }
+
+    pub(crate) fn fork_seed_parts(&self) -> (&Path, u64, u64) {
+        (&self.path, self.dev, self.ino)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether the directory was there to identify, rather than only its path.
+    pub(crate) fn observed(&self) -> bool {
+        self.ino != 0
     }
 
     /// Whether two records name the same directory, without consulting the filesystem.
@@ -193,6 +223,10 @@ pub struct TranscriptDirs {
 }
 
 impl TranscriptDirs {
+    pub(crate) fn fork_seed_parts(&self) -> (&DirId, &[(String, DirId)], bool) {
+        (&self.root, &self.folders, self.held)
+    }
+
     pub fn saw_it(&self) -> bool {
         self.held
     }

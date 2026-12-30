@@ -595,6 +595,10 @@
       "first_launch_names_agent": "boolean",
       "fork_pending": "string",
       "fork_source_store": "string",
+      "fork_staging_receipt": {
+        "format": "string",
+        "version": "number"
+      },
       "group_path": "string",
       "hidden_at": "string",
       "host_terminal_takeover_owner": "string",

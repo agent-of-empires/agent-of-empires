@@ -91,6 +91,8 @@ pub struct SpawnConfig {
     pub sandbox_store: Option<std::path::PathBuf>,
     /// The store a sandboxed fork's parent conversation was copied from.
     pub fork_source_store: Option<std::path::PathBuf>,
+    /// Proof for the actual staged parent transcript, checked again before `session/fork`.
+    pub fork_staging: Option<crate::session::fork_staging::ForkStagingCheck>,
     pub sandbox_info: Option<SandboxInfo>,
     /// Selects the workspace mount layout when re-resolving MCP servers on respawn.
     pub workspace_info: Option<crate::session::WorkspaceInfo>,

@@ -60,6 +60,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         fork_origin: None,
         sandbox_store: None,
         fork_source_store: None,
+        fork_staging: None,
         fork_child: None,
         store_agent: agent.to_string(),
         sandbox_info: None,

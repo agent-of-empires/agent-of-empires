@@ -203,7 +203,10 @@ fn refuse_foreign_fork(
     adapter: Option<&str>,
     label: &str,
 ) -> Result<(), agent_client_protocol::Error> {
-    let Some(message) = check.parent.refusal(
+    let Some(parent) = &check.parent else {
+        return Ok(());
+    };
+    let Some(message) = parent.refusal(
         adapter,
         check.store.as_deref(),
         check.root.as_deref(),
@@ -387,6 +390,7 @@ pub(super) async fn establish(
                 .logged_subagents
                 .lock()
                 .expect("logged subagents mutex poisoned") = logged_subagents;
+            let staging = fork_check.as_ref().and_then(|check| check.staging.clone());
             if let Some(check) = fork_check {
                 refuse_foreign_fork(&check, adapter_name.as_deref(), &label)?;
             }
@@ -397,6 +401,7 @@ pub(super) async fn establish(
                     seed_history_replay,
                     require_load,
                     fork_from,
+                    staging,
                     fork_capable,
                     load_session_capable,
                     fork_child,
@@ -628,6 +633,7 @@ impl Session {
         seed_history_replay: bool,
         require_load: bool,
         fork_from: Option<String>,
+        staging: Option<crate::session::fork_staging::ForkStagingCheck>,
         fork_capable: bool,
         load_session_capable: bool,
         fork_child: Option<String>,
@@ -643,6 +649,17 @@ impl Session {
         let fork_requested = fork_from.as_deref().is_some_and(|s| !s.is_empty());
 
         if should_fork(fork_from.as_deref(), fork_capable) {
+            if let Some(staging) = staging {
+                let checked = tokio::task::spawn_blocking(move || staging.verify()).await;
+                match checked {
+                    Ok(Ok(())) => {}
+                    result => {
+                        warn!(target: "acp.protocol", session = %label, error = ?result,
+                            "staged fork transcript could not be verified");
+                        return Err(fork_refusal(crate::session::fork_staging::REFUSAL_MESSAGE));
+                    }
+                }
+            }
             // Never falls through to session/new, which would hand the user
             // an empty session they believe is a fork.
             let parent = fork_from.unwrap_or_default();

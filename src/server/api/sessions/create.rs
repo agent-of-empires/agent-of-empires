@@ -106,17 +106,20 @@ fn merged_origin(
         .filter_map(|row| row.acp_origin_of(parent_id));
     let mut merged = origins.next()?.clone();
     for origin in origins {
-        let Some(store) = origin.store.clone() else {
-            continue;
-        };
-        let other = crate::session::RecordedStore {
-            store,
-            transcript_root: origin.transcript_root.clone(),
-        };
-        let first = merged.store.as_ref() == Some(&other.store)
-            && merged.transcript_root == other.transcript_root;
-        if !first && !merged.other_stores.contains(&other) {
-            merged.other_stores.push(other);
+        for (store, transcript_root) in origin.recorded_stores() {
+            let first = merged.store.as_deref() == Some(store)
+                && merged.transcript_root.as_ref() == transcript_root;
+            if !first
+                && !merged.other_stores.iter().any(|other| {
+                    other.store.as_path() == store
+                        && other.transcript_root.as_ref() == transcript_root
+                })
+            {
+                merged.other_stores.push(crate::session::RecordedStore {
+                    store: store.to_path_buf(),
+                    transcript_root: transcript_root.cloned(),
+                });
+            }
         }
     }
     Some(merged)
@@ -128,8 +131,13 @@ pub(super) fn origins_disagree(parent_id: &str, parents: &[crate::session::Insta
     let mut origins = parents
         .iter()
         .filter_map(|row| row.acp_origin_of(parent_id));
-    let first = origins.next();
-    origins.any(|other| !first.is_some_and(|first| first.agrees_with(other)))
+    // Every pair: a path-only record agrees with two that contradict each other.
+    while let Some(origin) = origins.next() {
+        if !origin.agrees_with(origin) || origins.clone().any(|other| !origin.agrees_with(other)) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn fork_parent<'a>(

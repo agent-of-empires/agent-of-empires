@@ -1438,7 +1438,7 @@ impl std::error::Error for ForkCopyRefusal {}
 
 /// The native agent whose store a structured fork of the sandboxed `instance` reads or writes,
 /// and that store.
-fn fork_store(instance: &Instance) -> Option<(&'static AgentDef<'static>, PathBuf)> {
+pub(crate) fn fork_store(instance: &Instance) -> Option<(&'static AgentDef<'static>, PathBuf)> {
     let profile = instance.effective_profile();
     let agent = crate::session::fork::structured_fork_native_agent(
         &crate::acp::AgentRegistry::with_defaults(),
@@ -1824,8 +1824,212 @@ fn read_through_helper(
     })
 }
 
+/// A proof-capable helper uses openat/O_NOFOLLOW, not the general carry's bytes-only shell
+/// protocol. Python is optional: an image without it cannot attest a protected source.
+const PROOF_HELPER_SCRIPT: &str = r#"
+import os, sys, stat, json
+root, prefix, leaf, maximum = sys.argv[1:]
+maximum = int(maximum)
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+store = os.open(root, flags)
+base = os.dup(store)
+parts = list(filter(None, prefix.split('/')))
+for i, part in enumerate(parts):
+    if part in ('.', '..'): raise RuntimeError('unsafe layout')
+    selected = os.O_RDONLY | os.O_DIRECTORY
+    if i != len(parts) - 1: selected |= os.O_NOFOLLOW
+    nxt = os.open(part, selected, dir_fd=base)
+    os.close(base)
+    base = nxt
+
+def stamp(fd):
+    s = os.fstat(fd)
+    return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+def scan():
+    before = stamp(base)
+    names = sorted(os.listdir(base))
+    if len(names) >= 4096: raise RuntimeError('incomplete scan')
+    directories, found = [], []
+    for name in names:
+        s = os.stat(name, dir_fd=base, follow_symlinks=False)
+        if stat.S_ISLNK(s.st_mode): raise RuntimeError('linked project')
+        if not stat.S_ISDIR(s.st_mode): continue
+        d = os.open(name, flags, dir_fd=base)
+        try:
+            ds = stamp(d)
+            directories.append((name, ds))
+            try: f = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=d)
+            except FileNotFoundError: continue
+            fs = os.fstat(f)
+            if not stat.S_ISREG(fs.st_mode):
+                os.close(f)
+                raise RuntimeError('nonregular transcript')
+            found.append((fs.st_mtime_ns, name, f, stamp(f), ds))
+        finally: os.close(d)
+    if before != stamp(base) or names != sorted(os.listdir(base)):
+        raise RuntimeError('changing source directory')
+    return before, directories, found
+
+before, directories, found = scan()
+if not found: raise RuntimeError('missing transcript')
+found.sort(key=lambda x: (x[0], x[1]))
+_, name, fd, original, directory = found[-1]
+for candidate in found[:-1]: os.close(candidate[2])
+if original[2] > maximum: raise RuntimeError('oversized transcript')
+remaining = original[2]
+while remaining:
+    data = os.read(fd, min(65536, remaining))
+    if not data: raise RuntimeError('truncated transcript')
+    sys.stdout.buffer.write(data)
+    remaining -= len(data)
+sys.stdout.buffer.flush()
+if stamp(fd) != original: raise RuntimeError('changing source file')
+after, current, extra = scan()
+for candidate in extra: os.close(candidate[2])
+if before != after or directories != current:
+    raise RuntimeError('changing source directory')
+d = os.open(name, flags, dir_fd=base)
+s = os.stat(leaf, dir_fd=d, follow_symlinks=False)
+if stamp(d) != directory or (s.st_dev, s.st_ino) != original[:2]:
+    raise RuntimeError('replaced source file')
+sys.stderr.write(json.dumps({'store': stamp(store)[:2], 'root': stamp(base)[:2],
+    'relative': name + '/' + leaf, 'length': original[2]}))
+"#;
+
+#[derive(serde::Deserialize)]
+struct HelperProof {
+    store: (u64, u64),
+    root: (u64, u64),
+    relative: PathBuf,
+    length: u64,
+}
+
+pub(crate) struct ProvenHelperSource {
+    pub(crate) store: crate::session::capture::store::DirId,
+    pub(crate) root: crate::session::capture::store::DirId,
+    pub(crate) relative: PathBuf,
+    pub(crate) file: File,
+    pub(crate) length: u64,
+}
+
+fn accept_helper_proof(
+    report: &[u8],
+    mut file: File,
+    store: &AnchoredDir,
+    root: &AnchoredDir,
+    leaf: &str,
+) -> Result<ProvenHelperSource> {
+    let proof: HelperProof = serde_json::from_slice(report)
+        .context("the source helper supplied no supported directory proof")?;
+    anyhow::ensure!(
+        proof.relative.components().count() == 2
+            && proof
+                .relative
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+            && proof.relative.as_os_str()
+                == proof.relative.components().collect::<PathBuf>().as_os_str()
+            && proof.relative.file_name() == Some(OsStr::new(leaf))
+            && proof.length <= TRANSCRIPT_MAX_BYTES as u64
+            && file.metadata()?.len() == proof.length,
+        "invalid source helper snapshot"
+    );
+    file.rewind()?;
+    Ok(ProvenHelperSource {
+        store: crate::session::capture::store::DirId::from_helper(
+            store,
+            proof.store.0,
+            proof.store.1,
+        )?,
+        root: crate::session::capture::store::DirId::from_helper(root, proof.root.0, proof.root.1)?,
+        relative: proof.relative,
+        file,
+        length: proof.length,
+    })
+}
+
+/// Only an attested, stable helper snapshot can mint a fork receipt. Host/helper directory
+/// identities must be exactly comparable, including across container mount namespaces.
+pub(crate) fn read_proven_through_helper(
+    store: &Path,
+    image: &str,
+    target_store: &Path,
+    layout: TranscriptLayout,
+    session_id: &str,
+) -> Result<ProvenHelperSource> {
+    let host = AnchoredDir::open_traversal(&store.canonicalize()?)?;
+    let root = host.child_reference(Path::new(layout.directory))?;
+    let runtime = crate::containers::get_container_runtime();
+    anyhow::ensure!(
+        crate::session::sandbox_login::helper::supports_runtime(runtime.kind)
+            && !store.as_os_str().as_bytes().contains(&b':')
+            && !image.starts_with('-'),
+        "the source helper cannot attest this runtime or mount"
+    );
+    let mut mount = store.as_os_str().to_os_string();
+    // Even relabeling changes source metadata. A proof helper never requests :z/:Z;
+    // an existing label that prevents reading is an unprovable-source refusal.
+    mount.push(format!(":{HELPER_MOUNT}:ro"));
+    let name = format!("aoe-fork-proof-{}", uuid::Uuid::new_v4().simple());
+    let mut content = tempfile::tempfile_in(target_store)?;
+    let mut report = tempfile::tempfile()?;
+    let leaf = transcript_name(layout, session_id)?;
+    let mut helper = runtime
+        .base
+        .command()
+        .args([
+            "run",
+            "--rm",
+            "--name",
+            &name,
+            "--network",
+            "none",
+            "--log-driver",
+            "none",
+        ])
+        .args([
+            "--user",
+            "0",
+            "--pull",
+            "never",
+            "--entrypoint",
+            "python3",
+            "-v",
+        ])
+        .arg(mount)
+        .arg(image)
+        .args([
+            "-c",
+            PROOF_HELPER_SCRIPT,
+            HELPER_MOUNT,
+            layout.directory,
+            &leaf,
+        ])
+        .arg(TRANSCRIPT_MAX_BYTES.to_string())
+        .stdin(Stdio::null())
+        .stdout(content.try_clone()?)
+        .stderr(report.try_clone()?)
+        .spawn()
+        .context("the source helper's optional proof capability is unavailable")?;
+    let status = crate::process::wait_with_timeout(&mut helper, HELPER_TIMEOUT)?;
+    if status.is_none() {
+        let _ = runtime.remove(&name, true);
+    }
+    anyhow::ensure!(
+        status.is_some_and(|s| s.success()),
+        "the source helper could not attest its snapshot"
+    );
+    report.rewind()?;
+    let mut proof = Vec::new();
+    report.take(64 * 1024 + 1).read_to_end(&mut proof)?;
+    anyhow::ensure!(proof.len() <= 64 * 1024, "oversized source helper proof");
+    content.rewind()?;
+    accept_helper_proof(&proof, content, &host, &root, &leaf)
+}
+
 /// Fails when the file ends before the limit, so a file cut mid-copy is never published.
-struct WholeTake(std::io::Take<File>);
+pub(crate) struct WholeTake(std::io::Take<File>);
 
 impl Read for WholeTake {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
@@ -1838,7 +2042,7 @@ impl Read for WholeTake {
 }
 
 /// `file` up to and including the last newline within its first `len` bytes.
-fn complete_lines(file: File, len: u64) -> Result<WholeTake> {
+pub(crate) fn complete_lines(file: File, len: u64) -> Result<WholeTake> {
     let mut buffer = vec![0; 64 * 1024];
     let mut end = len;
     while end > 0 {
@@ -2113,6 +2317,7 @@ fn staging_path(relative: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::capture::store::DirId;
 
     fn seed_transcript(root: &Path, encoded: &str, session_id: &str, body: &str) -> PathBuf {
         let dir = root.join("projects").join(encoded);
@@ -2274,6 +2479,113 @@ mod tests {
         set_age(&on_b, 60);
         carry(&account_b, &account_a, &["sid-a"]).run();
         assert_eq!(std::fs::read_to_string(&on_a).unwrap(), "first\nsecond\n");
+    }
+
+    // Exercise the actual proof program, not hand-written bytes pretending to be a helper
+    // attestation. The parent test runner provides Python; production never installs it.
+    fn proof_program(store: &Path) -> (File, Vec<u8>) {
+        let content = tempfile::tempfile().unwrap();
+        let mut report = tempfile::tempfile().unwrap();
+        let status = std::process::Command::new("python3")
+            .args(["-c", PROOF_HELPER_SCRIPT])
+            .arg(store)
+            .args(["projects", &format!("{FORK_SID}.jsonl")])
+            .arg(TRANSCRIPT_MAX_BYTES.to_string())
+            .stdout(content.try_clone().unwrap())
+            .stderr(report.try_clone().unwrap())
+            .status()
+            .unwrap();
+        report.rewind().unwrap();
+        let mut proof = Vec::new();
+        report.read_to_end(&mut proof).unwrap();
+        assert!(status.success(), "{}", String::from_utf8_lossy(&proof));
+        (content, proof)
+    }
+
+    #[test]
+    fn fork_proof_helper_stream_is_attested_by_actual_opened_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().canonicalize().unwrap();
+        seed_transcript(&store, "real", FORK_SID, "first\npartial");
+        let (file, proof) = proof_program(&store);
+        let host = AnchoredDir::open(&store).unwrap();
+        let root = host.child_reference(Path::new("projects")).unwrap();
+        let mut source =
+            accept_helper_proof(&proof, file, &host, &root, &format!("{FORK_SID}.jsonl")).unwrap();
+        let mut bytes = Vec::new();
+        source.file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"first\npartial");
+        assert_eq!(source.length, bytes.len() as u64);
+        assert_eq!(
+            source.relative,
+            Path::new("real").join(format!("{FORK_SID}.jsonl"))
+        );
+        assert!(source
+            .store
+            .same_directory(&DirId::from_anchor(&host).unwrap()));
+        assert!(source
+            .root
+            .same_directory(&DirId::from_anchor(&root).unwrap()));
+    }
+
+    #[test]
+    fn fork_proof_helper_refuses_incomparable_or_replaced_root_and_bytes_only_report() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().canonicalize().unwrap();
+        seed_transcript(&store, "real", FORK_SID, "first\n");
+        let foreign = tempfile::tempdir().unwrap();
+        seed_transcript(foreign.path(), "real", FORK_SID, "first\n");
+        let host = AnchoredDir::open(&store).unwrap();
+        let root = host.child_reference(Path::new("projects")).unwrap();
+        let (file, proof) = proof_program(foreign.path());
+        assert!(
+            accept_helper_proof(&proof, file, &host, &root, &format!("{FORK_SID}.jsonl")).is_err()
+        );
+        let (file, proof) = proof_program(&store);
+        std::fs::rename(store.join("projects"), store.join("old-projects")).unwrap();
+        seed_transcript(&store, "real", FORK_SID, "first\n");
+        assert!(
+            accept_helper_proof(&proof, file, &host, &root, &format!("{FORK_SID}.jsonl")).is_err()
+        );
+        assert!(accept_helper_proof(
+            b"",
+            tempfile::tempfile().unwrap(),
+            &host,
+            &root,
+            &format!("{FORK_SID}.jsonl")
+        )
+        .is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn fork_proof_helper_missing_optional_interpreter_refuses_instead_of_copying_bytes() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let bin = tempfile::tempdir().unwrap();
+        // This runtime adapter deliberately executes an absent interpreter; it never emits
+        // a fake successful proof or falls back to the general shell copying protocol.
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            bin.path(),
+            "docker",
+            "#!/bin/sh\nexec /aoe-test-missing-proof-interpreter\n",
+        );
+        let source = tempfile::tempdir().unwrap();
+        seed_transcript(source.path(), "real", FORK_SID, "first\n");
+        let target = tempfile::tempdir().unwrap();
+        let error = read_proven_through_helper(
+            source.path(),
+            "aoe-sandbox:test",
+            target.path(),
+            transcript_layout("claude").unwrap(),
+            FORK_SID,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{error:#}").contains("could not attest"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
     }
 
     /// A `docker` that runs the helper's script with the local `sh` on the mounted folder,

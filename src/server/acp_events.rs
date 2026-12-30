@@ -2453,6 +2453,9 @@ pub(super) fn apply_acp_session_change(
             );
             inst.acp_session_id = Some(new_id.clone());
             if assignment_scoped && inst.fork_pending.take().is_some() {
+                inst.fork_staging_receipt = None;
+                inst.fork_source_store = None;
+                inst.acp_origin = None;
                 inst.import_pending = None;
                 inst.acp_fork_child = Some(new_id.clone());
             }
@@ -2473,6 +2476,9 @@ pub(super) fn apply_acp_session_change(
             // A failed structured fork fails its spawn and keeps the marker; a reset
             // that still finds one pending drops it with the conversation it seeded.
             if inst.fork_pending.take().is_some() {
+                inst.fork_staging_receipt = None;
+                inst.fork_source_store = None;
+                inst.acp_origin = None;
                 inst.import_pending = None;
             }
         }
@@ -2488,6 +2494,9 @@ pub(super) fn apply_acp_session_change(
             // stored id now and force a fresh session/new.
             inst.acp_session_id = None;
             inst.fork_pending = None;
+            inst.fork_staging_receipt = None;
+            inst.fork_source_store = None;
+            inst.acp_origin = None;
             inst.import_pending = None;
         }
     }
@@ -3506,6 +3515,8 @@ mod tests {
         inst.view = crate::session::View::Structured;
         inst.acp_session_id = Some("pre-clear-id".into());
         inst.fork_pending = Some("parent-acp-id".into());
+        inst.fork_source_store = Some("/parent-store".into());
+        inst.fork_staging_receipt = Some(serde_json::json!({"version": 800}));
         inst.import_pending = Some(true);
 
         let profile = apply_acp_session_change(
@@ -3517,6 +3528,9 @@ mod tests {
         );
 
         assert_eq!(inst.acp_session_id, None, "clear drops the stored id");
+        assert!(inst.fork_staging_receipt.is_none());
+        assert!(inst.fork_source_store.is_none());
+        assert!(inst.acp_origin.is_none());
         assert_eq!(
             inst.fork_pending, None,
             "clear drops fork_pending so restart does not re-fork the parent"

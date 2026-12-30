@@ -1204,6 +1204,7 @@ pub fn plan_instance(
                 instance.fork_pending = Some(parent_acp_session_id);
                 instance.acp_origin = origin;
                 instance.fork_source_store = source_store;
+                instance.fork_staging_receipt = None;
                 instance.import_pending = Some(true);
             }
         }

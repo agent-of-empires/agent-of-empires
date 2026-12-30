@@ -165,6 +165,7 @@ impl Instance {
             acp_origin: None,
             acp_fork_child: None,
             fork_source_store: None,
+            fork_staging_receipt: None,
             terminal_rebind_pending: false,
             acp_load_session_capable: None,
             last_error_check: None,
