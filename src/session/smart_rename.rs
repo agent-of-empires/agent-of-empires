@@ -750,6 +750,34 @@ async fn exec_oneshot(
     }
 }
 
+fn opencode_run_index(
+    words: &[String],
+    program: usize,
+    opencode: &agents::AgentDef<'_>,
+) -> Option<usize> {
+    let executable = words.get(program)?;
+    let is_opencode = Path::new(executable)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        == Some(opencode.binary);
+    if !is_opencode {
+        return None;
+    }
+    let oneshot_flag = opencode.oneshot_flag?;
+    let tail = words.get(program + 1..)?;
+    let before_end = tail
+        .iter()
+        .position(|word| word == "--")
+        .unwrap_or(tail.len());
+    let args = &tail[..before_end];
+    if args.iter().any(|word| word == "--standalone") {
+        return None;
+    }
+    args.iter()
+        .position(|word| word == oneshot_flag)
+        .map(|offset| program + 1 + offset)
+}
+
 /// opencode 2.x `run` starts the shared background service unless it runs `--standalone`; that
 /// service would outlive the one-shot. `supported` receives the executable the one-shot actually
 /// runs (the inner OpenCode inside a declared takeover's shell wrapper) and the wrapper's
@@ -761,13 +789,9 @@ fn with_standalone(
     let Some(opencode) = agents::native_definition("opencode") else {
         return argv;
     };
-    let is_direct_run = argv
-        .first()
-        .is_some_and(|program| program == opencode.binary)
-        && argv.get(1).map(String::as_str) == opencode.oneshot_flag;
-    if is_direct_run {
+    if let Some(run_index) = opencode_run_index(&argv, 0, opencode) {
         if supported(&argv[0], &[]) {
-            argv.insert(2, "--standalone".to_string());
+            argv.insert(run_index + 1, "--standalone".to_string());
         }
         return argv;
     }
@@ -794,11 +818,11 @@ fn with_standalone(
         }
         program += 1;
     }
-    let is_wrapped_run = words.get(program).map(String::as_str) == Some(opencode.binary)
-        && words.get(program + 1).map(String::as_str) == opencode.oneshot_flag;
-    if is_wrapped_run && supported(&words[program], &env) {
-        words.insert(program + 2, "--standalone".to_string());
-        argv[2] = shell_words::join(words.iter());
+    if let Some(run_index) = opencode_run_index(words, program, opencode) {
+        if supported(&words[program], &env) {
+            words.insert(run_index + 1, "--standalone".to_string());
+            argv[2] = shell_words::join(words.iter());
+        }
     }
     argv
 }
@@ -2259,9 +2283,51 @@ claude = "repo-wrapper"
             bool,
             Vec<String>,
         );
-        let cases: [Case; 7] = [
+        let cases: [Case; 12] = [
             (opencode.clone(), Some(("opencode", &[])), true, with),
             (opencode.clone(), Some(("opencode", &[])), false, opencode),
+            (
+                strings(&["/opt/bin/opencode", "run", "-m", "x", "prompt"]),
+                Some(("/opt/bin/opencode", &[])),
+                true,
+                strings(&[
+                    "/opt/bin/opencode",
+                    "run",
+                    "--standalone",
+                    "-m",
+                    "x",
+                    "prompt",
+                ]),
+            ),
+            (
+                strings(&[
+                    "opencode",
+                    "--config",
+                    "/etc/oc.json",
+                    "run",
+                    "-m",
+                    "x",
+                    "prompt",
+                ]),
+                Some(("opencode", &[])),
+                true,
+                strings(&[
+                    "opencode",
+                    "--config",
+                    "/etc/oc.json",
+                    "run",
+                    "--standalone",
+                    "-m",
+                    "x",
+                    "prompt",
+                ]),
+            ),
+            (
+                strings(&["opencode", "--", "run"]),
+                None,
+                true,
+                strings(&["opencode", "--", "run"]),
+            ),
             (
                 strings(&["claude", "-p", "x"]),
                 None,
@@ -2281,6 +2347,26 @@ claude = "repo-wrapper"
                 Some(("opencode", &[("PATH", "bin")])),
                 true,
                 wrapped_path_with,
+            ),
+            (
+                strings(&[
+                    "/bin/sh",
+                    "-c",
+                    "exec env PATH=bin /opt/bin/opencode --verbose --config /etc/oc.json run -m x prompt",
+                ]),
+                Some(("/opt/bin/opencode", &[("PATH", "bin")])),
+                true,
+                strings(&[
+                    "/bin/sh",
+                    "-c",
+                    "exec env 'PATH=bin' /opt/bin/opencode --verbose --config /etc/oc.json run --standalone -m x prompt",
+                ]),
+            ),
+            (
+                strings(&["/bin/sh", "-c", "exec env /opt/bin/other run prompt"]),
+                None,
+                true,
+                strings(&["/bin/sh", "-c", "exec env /opt/bin/other run prompt"]),
             ),
         ];
         for (argv, expected_probe, supported, want) in cases {
