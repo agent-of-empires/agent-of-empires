@@ -19,36 +19,27 @@ pub(super) fn hook_publisher_allowed(agent: &crate::agents::AgentDef, words: &[S
                 .strip_prefix(flag)
                 .is_some_and(|rest| rest.starts_with('='))
     };
-    if words
-        .iter()
-        .any(|word| argv.hook_disabling.iter().any(|flag| given(word, flag)))
+    let options = agent.option_words(words);
+    if options
+        .clone()
+        .any(|(word, _)| argv.hook_disabling.iter().any(|flag| given(word, flag)))
     {
         return false;
     }
     argv.hook_disabling_unless.iter().all(|&(option, member)| {
         // The last occurrence wins; a missing value disables hooks.
-        let mut value: Option<Option<&str>> = None;
-        let mut index = 0;
-        while index < words.len() {
-            let word = words[index].as_str();
-            if word == option {
-                value = Some(
-                    words
-                        .get(index + 1)
-                        .map(String::as_str)
-                        .filter(|value| !value.starts_with('-')),
-                );
-                index += 2;
-                continue;
-            }
-            if let Some(inline) = word
-                .strip_prefix(option)
-                .and_then(|rest| rest.strip_prefix('='))
-            {
-                value = Some(Some(inline));
-            }
-            index += 1;
-        }
+        let value = options
+            .clone()
+            .filter_map(|(word, next)| {
+                if word == option {
+                    Some(next.filter(|value| !value.starts_with('-')))
+                } else {
+                    word.strip_prefix(option)
+                        .and_then(|rest| rest.strip_prefix('='))
+                        .map(Some)
+                }
+            })
+            .last();
         match value {
             None => true,
             Some(Some(value)) => value.split(',').any(|entry| entry.trim() == member),
@@ -2045,5 +2036,25 @@ mod tests {
             std::fs::canonicalize(&mounted).unwrap(),
             std::fs::canonicalize(inst.sandbox_capture_store_path().unwrap()).unwrap()
         );
+    }
+
+    #[test]
+    fn an_option_value_is_not_read_as_a_hook_disabling_flag() {
+        let claude = crate::agents::native_definition("claude").unwrap();
+        for (args, allowed) in [
+            ("--system-prompt --bare", true),
+            ("--name --safe-mode", true),
+            ("--system-prompt --setting-sources project", true),
+            ("--model --setting-sources=project", true),
+            ("--system-prompt x --bare", false),
+            ("--setting-sources project", false),
+        ] {
+            let words = shell_words::split(&format!("claude {args}")).unwrap();
+            assert_eq!(
+                super::hook_publisher_allowed(claude, &words),
+                allowed,
+                "{args}"
+            );
+        }
     }
 }

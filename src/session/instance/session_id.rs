@@ -30,23 +30,10 @@ pub(super) fn session_selector(
     words: &[String],
 ) -> Option<String> {
     let strategy = agent.session_support.as_ref()?.resume;
-    // The word after a value option is its value, whatever it looks like.
-    let value_options = agent.managed_argv_table().value_options;
-    let mut is_value = false;
-    let options: Vec<&String> = words
-        .iter()
-        .skip(1)
-        .filter(|word| {
-            if std::mem::take(&mut is_value) {
-                return false;
-            }
-            is_value = value_options.contains(&word.as_str());
-            true
-        })
-        .collect();
+    let options = agent.option_words(words);
     let flag_present = |flag: &str| {
-        options.iter().any(|word| {
-            word.as_str() == flag
+        options.clone().any(|(word, _)| {
+            word == flag
                 || word
                     .strip_prefix(flag)
                     .is_some_and(|rest| rest.starts_with('='))
@@ -1677,19 +1664,28 @@ mod tests {
 
     #[test]
     fn an_option_value_is_not_read_as_a_session_selector() {
-        let claude = crate::agents::native_definition("claude").unwrap();
-        for (args, selector) in [
-            ("--system-prompt --continue", None),
-            ("--append-system-prompt --resume", None),
-            ("--system-prompt '--agent' --continue", Some("--continue")),
-            ("--system-prompt x --continue", Some("--continue")),
-            ("--system-prompt=x --resume y", Some("--resume")),
+        for (tool, args, selector) in [
+            ("claude", "--system-prompt --continue", None),
+            ("claude", "--append-system-prompt --resume", None),
+            ("claude", "--name --continue", None),
+            ("claude", "--setting-sources --continue", None),
+            (
+                "claude",
+                "--system-prompt '--agent' --continue",
+                Some("--continue"),
+            ),
+            ("claude", "--system-prompt x --continue", Some("--continue")),
+            ("claude", "--system-prompt=x --resume y", Some("--resume")),
+            ("omp", "--provider --resume", None),
+            ("omp", "--hook --resume", None),
+            ("omp", "--hook x --resume y", Some("--resume")),
         ] {
-            let words = shell_words::split(&format!("claude {args}")).unwrap();
+            let agent = crate::agents::native_definition(tool).unwrap();
+            let words = shell_words::split(&format!("{tool} {args}")).unwrap();
             assert_eq!(
-                super::session_selector(claude, &words).as_deref(),
+                super::session_selector(agent, &words).as_deref(),
                 selector,
-                "{args}"
+                "{tool} {args}"
             );
         }
     }

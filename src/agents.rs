@@ -1291,6 +1291,41 @@ impl AgentDef<'_> {
         self.managed_argv.unwrap_or(GENERIC_MANAGED_ARGV)
     }
 
+    /// Whether `option` takes the next word as its value, whatever that word looks like.
+    /// Wider than `value_options`, which also says what a managed launch admits.
+    fn takes_value(&self, option: &str) -> bool {
+        let argv = self.managed_argv_table();
+        argv.value_options.contains(&option)
+            || argv
+                .hook_disabling_unless
+                .iter()
+                .any(|(name, _)| *name == option)
+            || self
+                .startup_turns
+                .is_some_and(|turns| turns.value_options.contains(&option))
+            || [self.model_flag, self.session_name_flag].contains(&Some(option))
+    }
+
+    /// Each word of a command (program first) that is not an option's value, with the word
+    /// after it.
+    pub(crate) fn option_words<'w>(
+        &'w self,
+        words: &'w [String],
+    ) -> impl Iterator<Item = (&'w str, Option<&'w str>)> + Clone {
+        let mut is_value = false;
+        words
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(move |(index, word)| {
+                if std::mem::take(&mut is_value) {
+                    return None;
+                }
+                is_value = self.takes_value(word);
+                Some((word.as_str(), words.get(index + 1).map(String::as_str)))
+            })
+    }
+
     /// The backend whose argv rules managed validation applies.
     pub fn argv_grammar(&self) -> Option<SessionCaptureBackend> {
         self.argv_grammar.or_else(|| {
