@@ -1696,12 +1696,17 @@ fn pi_help_advertises(flag: &str) -> bool {
 
 /// Whether the opencode at `program` has `--standalone` (2.x), which runs one command on a
 /// private server instead of the shared background service. Asked from `cwd`, the launch
-/// directory, because a version-manager shim picks its install by directory.
+/// directory, because a version-manager shim picks its install by directory. `env` is the
+/// launch wrapper's environment, which the shim's own exec inherits.
 pub(crate) fn opencode_supports_standalone(
     program: &std::path::Path,
     cwd: &std::path::Path,
+    env: &[(String, String)],
 ) -> bool {
     let mut command = ambient_help_command(program);
+    for (key, value) in env {
+        command.env(key, value);
+    }
     command.current_dir(cwd);
     // Uncached on success, like the generation probe: a shim can change what it runs.
     with_agent_help(&command, false, |help| {
@@ -2831,11 +2836,11 @@ mod tests {
         }
         std::fs::write(v2.join(".v2"), "").unwrap();
         forget_agent_help_for_test();
-        assert!(opencode_supports_standalone(&shim, &v2));
-        assert!(!opencode_supports_standalone(&shim, &v1));
+        assert!(opencode_supports_standalone(&shim, &v2, &[]));
+        assert!(!opencode_supports_standalone(&shim, &v1, &[]));
         // The shim now dispatches to 2.x here: a cached answer must not outlive that.
         std::fs::write(v1.join(".v2"), "").unwrap();
-        assert!(opencode_supports_standalone(&shim, &v1));
+        assert!(opencode_supports_standalone(&shim, &v1, &[]));
         forget_agent_help_for_test();
     }
 
