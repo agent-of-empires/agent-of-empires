@@ -885,13 +885,13 @@ mod tests {
             "precondition: inst_b must be a recovery candidate",
         );
 
-        // The sid rides as `$0` of a compound-list `sh` so it stays alive with
-        // the sid in argv (visible via plain `ps`, no `-E` needed).
+        // The sid rides as `$0`, visible via plain `ps` with no `-E` needed. sh
+        // waits in its own `read`, so killing it leaves no child.
         let mut decoy = std::process::Command::new("sh")
             .arg("-c")
-            .arg("sleep 60; true")
+            .arg("read line")
             .arg(&sid_b)
-            .stdin(std::process::Stdio::null())
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()

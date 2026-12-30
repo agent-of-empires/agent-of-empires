@@ -40,3 +40,13 @@ export function windowTarget(url: string, origin: string, servers: readonly Serv
   if (url.startsWith(`blob:${origin}/`)) return "save";
   return linkTarget(url, origin, true, servers, inFront);
 }
+
+/** The other site to which a page's own address leads, as with a sign-in in front of a server. Null when it does not. */
+export function leadsTo(url: string, origin: string): string | null {
+  try {
+    const to = new URL(url);
+    return /^https?:$/.test(to.protocol) && to.origin !== origin ? to.host : null;
+  } catch {
+    return null;
+  }
+}
