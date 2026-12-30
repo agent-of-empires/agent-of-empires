@@ -59,7 +59,7 @@ pub struct ProxyHello {
     pub plugin_id: String,
     #[schemars(range(min = 2, max = 2))]
     pub protocol_version: u32,
-    #[schemars(range(min = 3, max = 5))]
+    #[schemars(range(min = PRIMITIVE_SCHEMA_MIN_VERSION, max = PRIMITIVE_SCHEMA_VERSION))]
     pub primitive_schema_version: u32,
     /// The primitives the proxy owns for this connection: core skips its own
     /// agent-specific parsing for each. Empty hands every one to core.
@@ -484,7 +484,7 @@ pub struct OptionPreview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
-    #[schemars(range(min = 3, max = 4))]
+    #[schemars(range(min = PRIMITIVE_SCHEMA_MIN_VERSION, max = PRIMITIVE_SCHEMA_VERSION))]
     pub v: u32,
     #[schemars(length(min = 1))]
     pub key: String,
@@ -1146,11 +1146,26 @@ mod tests {
 
     #[test]
     fn published_schema_is_current() {
-        let path = concat!(
+        let path = format!(
+            "{}/../assets/aoe-meta-v{PRIMITIVE_SCHEMA_VERSION}.schema.json",
             env!("CARGO_MANIFEST_DIR"),
-            "/../assets/aoe-meta-v5.schema.json"
         );
         let on_disk = std::fs::read_to_string(path).expect("schema file present");
         assert_eq!(on_disk, schema_json(), "run `cargo xtask gen-meta-schema`");
+        let published: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
+        for field in [
+            "/$defs/Envelope/properties/v",
+            "/$defs/ProxyHello/properties/primitive_schema_version",
+        ] {
+            let bounds = published.pointer(field).expect(field);
+            assert_eq!(
+                (&bounds["minimum"], &bounds["maximum"]),
+                (
+                    &json!(PRIMITIVE_SCHEMA_MIN_VERSION),
+                    &json!(PRIMITIVE_SCHEMA_VERSION)
+                ),
+                "{field}"
+            );
+        }
     }
 }

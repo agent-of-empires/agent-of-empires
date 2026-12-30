@@ -121,7 +121,7 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 3,
-          "maximum": 4
+          "maximum": 5
         },
         "key": {
           "type": "string",
