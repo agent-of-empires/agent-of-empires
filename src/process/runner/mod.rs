@@ -77,6 +77,13 @@ pub struct AcpRunnerArgs {
     pub agent_key: String,
     #[arg(long)]
     pub cwd: PathBuf,
+    /// The agent argv is a container runtime client. It runs from the runner's directory,
+    /// the Daemon's, as `create` does, so relative paths in its environment mean the same;
+    /// `-w` places the agent inside the container.
+    ///
+    /// Once that directory is removed it runs from `cwd`: podman refuses a removed one.
+    #[arg(long)]
+    pub sandboxed: bool,
     #[arg(long)]
     pub model: Option<String>,
     #[arg(long, value_delimiter = ',')]
@@ -600,8 +607,10 @@ fn spawn_agent(
     for a in argv {
         cmd.arg(a);
     }
-    cmd.current_dir(&args.cwd)
-        .stdin(Stdio::piped())
+    if !args.sandboxed || !std::env::current_dir().is_ok_and(|dir| dir.is_dir()) {
+        cmd.current_dir(&args.cwd);
+    }
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Env is already filtered by the daemon. `Config.environment` arrives via the carrier so
@@ -750,6 +759,56 @@ fn open_log_file(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_sandboxed_client_runs_from_the_runners_directory_even_once_removed() {
+        const NAME: &str = "process::runner::tests::a_sandboxed_client_runs_from_the_runners_directory_even_once_removed";
+        const CHILD: &str = "AOE_TEST_RUNNER_DIR";
+        // Changing directory is process-wide, so it happens in a copy of this test binary.
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let daemon = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::env::set_current_dir(daemon.path()).unwrap();
+        std::fs::write("engine.sock", "").unwrap();
+        let run = |script: &str| {
+            let args = <TestRunner as clap::Parser>::parse_from([
+                "runner",
+                "--socket=/unused",
+                "--session-id=s",
+                "--agent-name=docker",
+                "--sandboxed",
+                &format!("--cwd={}", project.path().display()),
+                "--",
+                "sh",
+                "-c",
+                script,
+            ]);
+            spawn_agent(&args.runner).unwrap().0
+        };
+        // A relative socket or config path resolves where `create` resolved it.
+        assert!(run("test -e engine.sock").wait().await.unwrap().success());
+        std::fs::remove_file("engine.sock").unwrap();
+        std::fs::remove_dir(daemon.path()).unwrap();
+        let in_project = format!(
+            "test \"$(pwd -P)\" = '{}'",
+            project.path().canonicalize().unwrap().display()
+        );
+        assert!(run(&in_project).wait().await.unwrap().success());
+    }
+
+    #[derive(clap::Parser)]
+    struct TestRunner {
+        #[command(flatten)]
+        runner: AcpRunnerArgs,
+    }
+
     #[test]
     fn worker_record_survives_a_failed_cleanup_or_a_replacement() {
         let failed: Result<()> = Err(anyhow::anyhow!("cleanup failed"));
@@ -783,6 +842,7 @@ mod tests {
             agent_name: "sh".into(),
             agent_key: "claude".into(),
             cwd: project.path().to_owned(),
+            sandboxed: false,
             model: None,
             additional_dirs: Vec::new(),
             provider_env_keys: Vec::new(),

@@ -19,9 +19,9 @@ pub use container_interface::{
     ContainerConfig, EnvEntry, NamedVolumeMount, RunPolicy, VolumeMount,
 };
 use error::Result;
+pub(crate) use execution::ambient_runtime_client_env;
 #[cfg(test)]
 pub(crate) use execution::persisted_sample;
-pub(crate) use execution::runtime_client_env;
 pub use execution::{ContainerExecutionSnapshot, RuntimeExecutionSnapshot};
 pub use runtime::RuntimeKind;
 pub use runtime::{ContainerRuntime, ContainerState};

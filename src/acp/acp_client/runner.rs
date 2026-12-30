@@ -153,15 +153,9 @@ fn carrier_environment(config: &SpawnConfig, sandboxed: bool) -> Vec<(String, St
 /// The runner is `docker exec`'s parent: it needs the variables that reach the engine
 /// holding the container, then the values the `-e KEY` flags read, which win as they do
 /// at create.
-fn apply_sandbox_runner_env(
-    cmd: &mut std::process::Command,
-    sandbox: &SandboxArgv,
-    daemon_cwd: &std::path::Path,
-) {
-    cmd.envs(crate::containers::runtime_client_env(
-        daemon_cwd,
-        &sandbox.inherit_env,
-    ));
+fn apply_sandbox_runner_env(cmd: &mut std::process::Command, sandbox: &SandboxArgv) {
+    cmd.envs(crate::containers::ambient_runtime_client_env());
+    cmd.envs(sandbox.inherit_env.iter().map(|(key, value)| (key, value)));
 }
 
 /// A Worker started for a bare adapter name that resolved nowhere can only exit
@@ -460,6 +454,9 @@ pub(super) async fn spawn_runner_detached(
             .map_err(|e| AcpError::Spawn(format!("encode proxy spec: {e}")))?;
         cmd.arg("--proxy").arg(encoded);
     }
+    if sandbox_argv.is_some() {
+        cmd.arg("--sandboxed");
+    }
     if let Some(name) = &config.degraded {
         cmd.arg("--degraded").arg(name);
     }
@@ -523,9 +520,7 @@ pub(super) async fn spawn_runner_detached(
         );
     }
     if let Some(s) = &sandbox_argv {
-        let daemon_cwd = std::env::current_dir()
-            .map_err(|e| AcpError::Spawn(format!("runtime working directory: {e}")))?;
-        apply_sandbox_runner_env(cmd.as_std_mut(), s, &daemon_cwd);
+        apply_sandbox_runner_env(cmd.as_std_mut(), s);
     } else if let Some(dir) = &config.artifact_dir {
         // On the host, so point at the host dir; the sandbox path exports the
         // fixed container mount in build_sandbox_docker_argv (#2587).
@@ -734,6 +729,9 @@ mod tests {
         let _env = EnvGuard::set(&[
             ("CONTAINER_HOST", "unix:///second/podman.sock"),
             ("DOCKER_HOST", "tcp://ambient:2375"),
+            ("PODMAN_CONNECTIONS_CONF", "connections.json"),
+            ("HTTP_PROXY", "http://proxy:3128"),
+            ("no_proxy", "localhost"),
         ]);
         let sandbox = SandboxArgv {
             docker_binary: "podman".into(),
@@ -745,50 +743,15 @@ mod tests {
         let mut cmd = std::process::Command::new("/bin/sh");
         cmd.env_clear().args([
             "-c",
-            "printf '%s\\n%s' \"$CONTAINER_HOST\" \"$DOCKER_HOST\"",
+            "printf '%s\\n' \"$CONTAINER_HOST\" \"$DOCKER_HOST\" \"$PODMAN_CONNECTIONS_CONF\" \"$HTTP_PROXY\" \"$no_proxy\"",
         ]);
-        apply_sandbox_runner_env(&mut cmd, &sandbox, std::path::Path::new("/"));
+        apply_sandbox_runner_env(&mut cmd, &sandbox);
         let out = cmd.output().unwrap();
         assert!(out.status.success());
         assert_eq!(
             String::from_utf8(out.stdout).unwrap(),
-            "unix:///second/podman.sock\ntcp://configured:2375"
+            "unix:///second/podman.sock\ntcp://configured:2375\nconnections.json\nhttp://proxy:3128\nlocalhost\n"
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn runtime_config_paths_still_reach_the_daemons_files() {
-        let daemon = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        std::fs::create_dir(daemon.path().join(".docker")).unwrap();
-        std::fs::write(daemon.path().join(".docker/config.json"), "second").unwrap();
-        std::fs::write(daemon.path().join("connections.json"), "work").unwrap();
-        let _env = EnvGuard::set(&[
-            ("DOCKER_CONFIG", ".docker"),
-            ("PODMAN_CONNECTIONS_CONF", "connections.json"),
-            ("CONTAINER_CONNECTION", "work"),
-        ]);
-        let sandbox = SandboxArgv {
-            docker_binary: "podman".into(),
-            docker_args: Vec::new(),
-            exec_prefix_len: 0,
-            inherit_env: Vec::new(),
-            target_env: None,
-        };
-        let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.env_clear().current_dir(project.path()).args([
-            "-c",
-            "[ \"$(cat \"$PODMAN_CONNECTIONS_CONF\")\" = \"$CONTAINER_CONNECTION\" ] || exit 125; cat \"$DOCKER_CONFIG/config.json\"",
-        ]);
-        apply_sandbox_runner_env(&mut cmd, &sandbox, daemon.path());
-        let out = cmd.output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(out.stdout, b"second");
     }
 
     const XDG: &str = "XDG_RUNTIME_DIR";

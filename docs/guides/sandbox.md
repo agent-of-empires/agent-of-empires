@@ -4,7 +4,7 @@ A sandboxed session runs its agent in a private container with the project mount
 
 Docker is the default. Podman and Apple Container are alternatives.
 
-Structured view uses the Daemon's runtime address and transport environment, including `DOCKER_HOST`, `DOCKER_CONTEXT` and `CONTAINER_HOST`. These select the host runtime; they are not automatically exported into the container.
+Structured view reaches the runtime the way the Daemon does: from the Daemon's directory, with its address and proxy variables such as `DOCKER_HOST`, `DOCKER_CONTEXT`, `CONTAINER_HOST` and `HTTP_PROXY`. These select the host runtime; they are not automatically exported into the container.
 
 ## Creating one
 
