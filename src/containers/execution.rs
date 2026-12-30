@@ -123,15 +123,18 @@ impl crate::session::SandboxPin {
         let elsewhere = ambient.is_none()
             || configured
                 .as_ref()
-                // No answer: the environment decides, as for a pin with no store.
-                .map_or(!same_store_env, |now| !store.is_same(now));
+                // An unchanged environment does not prove that the configured store is still
+                // the saved one: storage.conf may have changed since launch.
+                .is_none_or(|now| !store.is_same(now));
         let recorded = if same_store_env && same(&"XDG_RUNTIME_DIR") {
             configured
         } else {
             self.runtime.podman_store()
         };
         let mut runtime = self.runtime.clone();
-        if recorded.is_some_and(|now| !store.is_same(&now)) {
+        // Replay the saved store unless this route positively identified it. An ordinary
+        // inspect on an unidentified store cannot establish that the saved container is gone.
+        if recorded.is_none_or(|now| !store.is_same(&now)) {
             runtime.global_arguments.extend(store.arguments());
         }
         (elsewhere, runtime)
