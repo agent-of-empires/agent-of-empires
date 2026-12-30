@@ -221,3 +221,40 @@ fn opening_hints_follow_the_view_on_screen() {
         "a worker row must not bind m to send"
     );
 }
+
+/// The footer holds the switch for a mid-lifecycle row and a Daemon that
+/// refuses writes; a paired Tool view does not offer `m`.
+#[test]
+#[serial]
+fn worker_footer_hides_switch_where_it_cannot_be_honoured() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.selected_session.clone().unwrap();
+    env.view.mutate_instance(&id, |inst| {
+        inst.view = crate::session::View::Structured;
+        inst.tool = "claude".into();
+    });
+    env.view.view_mode = ViewMode::Structured;
+    let footer = |env: &mut TestEnv| {
+        let shown = render_home_to_string(&mut env.view, 160, 24);
+        shown.lines().last().unwrap_or_default().to_string()
+    };
+    env.view
+        .mutate_instance(&id, |inst| inst.status = crate::session::Status::Creating);
+    assert!(!footer(&mut env).contains("Switch"));
+    env.view
+        .mutate_instance(&id, |inst| inst.status = crate::session::Status::Stopped);
+    env.view.session_feed.set_read_only_for_test(true);
+    assert!(!footer(&mut env).contains("Switch"));
+    env.view.session_feed.set_read_only_for_test(false);
+    env.view.session_feed.set_cityhall_for_test(true);
+    assert!(!footer(&mut env).contains("Switch"));
+    env.view.session_feed.set_cityhall_for_test(false);
+
+    // A paired Tool view has no compose target for a worker Session.
+    env.view.view_mode = ViewMode::Tool("tool".into());
+    env.view.pending_paste = Some("queued draft".into());
+    let footer = footer(&mut env);
+    assert!(footer.contains("12 buffered"), "{footer}");
+    assert!(!footer.contains("send 12"), "{footer}");
+    assert!(button_key(&env, KeyCode::Char('m')).is_none());
+}

@@ -1476,12 +1476,14 @@ fn auto_present_elicitation(state: &mut StructuredViewState, toast_deadline: &mu
             .map(|e| &e.kind),
         Some(crate::acp::elicitations::ElicitationKind::Url { .. })
     ) {
-        set_toast(
-            state,
-            toast_deadline,
-            "link request pending, press a to review".into(),
-            ToastKind::Info,
-        );
+        // `opened` is true in the interactive view, false in the Home preview,
+        // which takes no keys and points at the Web dashboard.
+        let text = if state.opened {
+            "link request pending, press a to review"
+        } else {
+            "link request pending · answer in the Web dashboard"
+        };
+        set_toast(state, toast_deadline, text.into(), ToastKind::Info);
         return;
     }
     start_elicitation_answer(state, toast_deadline);
@@ -1506,12 +1508,12 @@ fn start_elicitation_answer(state: &mut StructuredViewState, toast_deadline: &mu
     let mut selects: Vec<_> = questions.iter().filter(|q| is_select(q)).cloned().collect();
     let has_unanswerable_required = questions.iter().any(|q| q.required && !is_select(q));
     if selects.is_empty() || has_unanswerable_required {
-        set_toast(
-            state,
-            toast_deadline,
-            "this question needs the web form; press o to open it".into(),
-            ToastKind::Info,
-        );
+        let text = if state.opened {
+            "this question needs the web form; press o to open it"
+        } else {
+            "this question needs the web form · answer in the Web dashboard"
+        };
+        set_toast(state, toast_deadline, text.into(), ToastKind::Info);
         return;
     }
     let first = selects.remove(0);
@@ -3379,6 +3381,7 @@ mod tests {
     #[test]
     fn url_elicitation_is_not_auto_presented_but_a_opens_it() {
         let mut state = test_state();
+        state.set_opened(true);
         let mut deadline = None;
         state
             .transcript

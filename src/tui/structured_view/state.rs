@@ -198,6 +198,8 @@ pub struct TranscriptTextCache {
     pub theme: Theme,
     pub roots: Option<SessionPathRoots>,
     pub full_thinking: bool,
+    /// Whether the projection showed interactive key hints or preview wording.
+    pub active: bool,
     /// The zone and day message times were labelled in; `None` while they are off.
     pub message_day: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
     pub text: ratatui::text::Text<'static>,

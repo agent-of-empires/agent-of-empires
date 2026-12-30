@@ -299,6 +299,7 @@ impl RetainedView {
                     theme,
                     width,
                     render::ToolOutputMode::Retained(&self.unfinished_outputs),
+                    false,
                 )
             });
         self.text_cache = Some(RetainedTextCache {
@@ -728,6 +729,7 @@ impl EmbeddedView {
             &crate::tui::styles::Theme::default(),
             width,
             render::ToolOutputMode::Compact,
+            self.active,
         )
     }
 

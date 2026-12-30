@@ -3715,19 +3715,42 @@ impl App {
         use crate::tui::home::WorkerOpen;
 
         match self.home.offer_terminal_for_worker_session(session_id) {
-            WorkerOpen::Switch => {}
+            WorkerOpen::Switch | WorkerOpen::InTransition => {}
             WorkerOpen::ForkPending => self.set_status(
                 "The fork of this Session's conversation is still being prepared. Try again in a moment.",
             ),
+            WorkerOpen::ForkFailed => {
+                let lead = "The fork of this Session's conversation failed.";
+                self.set_status(self.web_dashboard_status(lead));
+            }
             WorkerOpen::Archived => {
                 self.set_status("This Session is archived. Unarchive it to open it.")
             }
-            WorkerOpen::WebOnly => {
-                let key = self.home.key_label(crate::tui::home::bindings::ActionId::Serve);
-                self.set_status(format!(
-                    "This Session runs only in Structured view. Press {key} to open the Web dashboard."
-                ));
+            WorkerOpen::ReadOnly => {
+                let lead = if self.home.session_feed.daemon_read_only() {
+                    "This Daemon is read-only, so this Session cannot switch to a terminal."
+                } else {
+                    "City Hall manages this Session, so it cannot switch to a terminal."
+                };
+                self.set_status(self.web_dashboard_status(lead));
             }
+            WorkerOpen::WebOnly => {
+                let lead = "This Session runs only in Structured view.";
+                self.set_status(self.web_dashboard_status(lead));
+            }
+        }
+    }
+
+    /// `lead` plus the key that opens the Web dashboard, or the plain sentence
+    /// when that action is unbound.
+    fn web_dashboard_status(&self, lead: &str) -> String {
+        let key = self
+            .home
+            .key_label(crate::tui::home::bindings::ActionId::Serve);
+        if key.is_empty() {
+            format!("{lead} Open it in the Web dashboard.")
+        } else {
+            format!("{lead} Press {key} to open the Web dashboard.")
         }
     }
 
@@ -4265,7 +4288,7 @@ mod tests {
             inst.fork_pending = Some("parent-acp".into());
             inst.acp_session_id = None;
         });
-        app.execute_action(Action::OpenStructuredView(id), &mut terminal)
+        app.execute_action(Action::OpenStructuredView(id.clone()), &mut terminal)
             .unwrap();
         assert!(app.home.confirm_dialog.is_none());
         assert_eq!(
@@ -4273,6 +4296,54 @@ mod tests {
             Some(
                 "The fork of this Session's conversation is still being prepared. Try again in a moment."
             )
+        );
+
+        // A failed fork stays pending, but names the failure and the way out.
+        app.update_status = None;
+        app.home
+            .mutate_instance(&id, |inst| inst.status = crate::session::Status::Error);
+        app.execute_action(Action::OpenStructuredView(id), &mut terminal)
+            .unwrap();
+        assert!(app.home.confirm_dialog.is_none());
+        assert_eq!(
+            app.update_status.as_ref().map(|s| s.text.as_str()),
+            Some(
+                "The fork of this Session's conversation failed. Press R to open the Web dashboard."
+            )
+        );
+    }
+
+    /// With `serve` unbound, the Web dashboard message drops the empty key.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_web_dashboard_message_without_a_key_stays_readable() {
+        use crate::tui::home::keybinds;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let config = crate::session::Config {
+            keybinds: [("serve", Vec::<String>::new())]
+                .map(|(action, keys)| (action.to_string(), keys))
+                .into(),
+            ..Default::default()
+        };
+        let (keymap, warnings) = keybinds::from_config(&config);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        keybinds::install(keymap);
+        app.home
+            .mutate_instance(&id, |inst| inst.tool = "worker-only".into());
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.execute_action(Action::OpenStructuredView(id), &mut terminal)
+            .unwrap();
+        keybinds::install(keybinds::Keymap::default());
+
+        assert_eq!(
+            app.update_status.as_ref().map(|s| s.text.as_str()),
+            Some("This Session runs only in Structured view. Open it in the Web dashboard.")
         );
     }
 

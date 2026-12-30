@@ -39,8 +39,14 @@ pub(in crate::tui) enum WorkerOpen {
     Switch,
     /// The structured fork it is still preparing has not landed, so the offer waits.
     ForkPending,
+    /// The structured fork failed and left the row in Error, still marked pending.
+    ForkFailed,
     /// The Session is archived, so it has to be unarchived first.
     Archived,
+    /// The Daemon refuses view switches (read-only or City Hall).
+    ReadOnly,
+    /// The Session is being created or deleted, so it has no view to switch yet.
+    InTransition,
     /// The Session's agent has no terminal command; only the Web dashboard draws it.
     WebOnly,
 }
@@ -3908,7 +3914,12 @@ impl HomeView {
                 };
             }
             ActionId::SendMessage => {
-                if let Some(id) = self.selected_structured_session() {
+                // Only Structured view on screen has no compose target. In the
+                // paired Terminal view `m` composes that terminal, the pane shown.
+                if let Some(id) = self
+                    .selected_structured_session()
+                    .filter(|id| self.structured_view_selected(id))
+                {
                     // Entry is refused: keep buffered paste in the home buffer so
                     // it stays visible instead of draining into a view that won't open.
                     self.exit_live_send_if_active();
@@ -4209,7 +4220,9 @@ impl HomeView {
     /// How opening worker Session `id` in the TUI behaves. The TUI has no
     /// terminal surface for it, so only a Session whose agent resolves a
     /// terminal command can be switched. A fork still being prepared is held:
-    /// a switch there plans no conversation, which drops the forked one.
+    /// a switch there plans no conversation, which drops the forked one. A
+    /// failed fork stays pending too, but names the failure. Rows mid-lifecycle
+    /// and Daemons that refuse writes offer nothing.
     pub(in crate::tui) fn worker_open(&self, id: &str) -> WorkerOpen {
         let Some(inst) = self.get_instance(id) else {
             return WorkerOpen::WebOnly;
@@ -4217,10 +4230,25 @@ impl HomeView {
         if inst.is_archived() {
             return WorkerOpen::Archived;
         }
-        if inst.fork_pending.is_some() && inst.acp_session_id.is_none() {
-            return WorkerOpen::ForkPending;
+        if matches!(inst.status, Status::Creating | Status::Deleting) {
+            return WorkerOpen::InTransition;
         }
-        if inst.terminal_switch_resolves_command(&inst.effective_acp_agent()) {
+        if inst.fork_pending.is_some() && inst.acp_session_id.is_none() {
+            return if inst.status == Status::Error {
+                WorkerOpen::ForkFailed
+            } else {
+                WorkerOpen::ForkPending
+            };
+        }
+        if self.session_feed.daemon_read_only() || self.session_feed.cityhall_mode() {
+            return WorkerOpen::ReadOnly;
+        }
+        let resolves = if inst.terminal_rebind_pending {
+            inst.terminal_switch_resolves_command(&inst.effective_acp_agent())
+        } else {
+            inst.terminal_launch_resolves_command()
+        };
+        if resolves {
             WorkerOpen::Switch
         } else {
             WorkerOpen::WebOnly

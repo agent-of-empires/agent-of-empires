@@ -211,6 +211,55 @@ fn send_message_on_a_worker_row_keeps_buffered_paste() {
     assert!(env.view.pending_paste_for_structured_view.is_empty());
 }
 
+/// In the paired Terminal view `m` composes that terminal, the pane on screen;
+/// only Structured view on screen refuses entry.
+#[test]
+#[serial]
+fn send_message_in_a_paired_terminal_view_composes_the_terminal() {
+    let (mut env, _id) = structured_session_env();
+    env.view.view_mode = crate::tui::home::ViewMode::Terminal;
+    env.view.pending_paste = Some("queued draft".to_string());
+    let action = env.view.handle_key(key(KeyCode::Char('m')), None);
+    assert!(action.is_none(), "{action:?}");
+    assert!(env.view.send_message_dialog.is_some());
+    assert_eq!(
+        env.view.pending_send_target,
+        crate::tui::home::live_send::LiveSendTarget::Terminal
+    );
+    assert!(env.view.pending_paste_for_structured_view.is_empty());
+}
+
+/// A failed fork, a mid-lifecycle row and a Daemon that refuses writes hold
+/// the switch offer; a healthy row still offers it.
+#[test]
+#[serial]
+fn worker_open_holds_the_switch_when_it_cannot_be_honoured() {
+    use crate::tui::home::WorkerOpen;
+    let (mut env, id) = structured_session_env();
+    env.view.mutate_instance(&id, |inst| {
+        inst.tool = "claude".into();
+        inst.status = crate::session::Status::Stopped;
+    });
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::Switch);
+    env.view.mutate_instance(&id, |inst| {
+        inst.status = crate::session::Status::Error;
+        inst.fork_pending = Some("parent".into());
+    });
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::ForkFailed);
+    env.view.mutate_instance(&id, |inst| {
+        inst.fork_pending = None;
+        inst.status = crate::session::Status::Creating;
+    });
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::InTransition);
+    env.view
+        .mutate_instance(&id, |inst| inst.status = crate::session::Status::Stopped);
+    env.view.session_feed.set_read_only_for_test(true);
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::ReadOnly);
+    env.view.session_feed.set_read_only_for_test(false);
+    env.view.session_feed.set_cityhall_for_test(true);
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::ReadOnly);
+}
+
 /// A whitespace-only Enter freezes nothing: the composer trims the text and
 /// sends nothing, so a frozen segment of spaces would stop the replay on every
 /// mount and hold back the segments after it.

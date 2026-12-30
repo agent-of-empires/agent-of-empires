@@ -5161,14 +5161,28 @@ impl HomeView {
 
             // A worker row has no terminal view to open here: Enter offers the
             // switch to terminal when the Session can run in one. An archived,
-            // Web-only or pending-fork row has no switch to offer, so the footer
-            // only names where it does open.
+            // Web-only, read-only or pending-fork row has no switch to offer, so
+            // the footer only names where it does open.
             let worker_row = match self.flat_items.get(self.cursor) {
                 Some(Item::Session { id, .. }) if self.structured_view_selected(id) => {
                     Some(self.worker_open(id))
                 }
                 _ => None,
             };
+            // A worker Session has no compose target in Structured view (no agent
+            // pane) or Tool view (whose agent target has no pane); Terminal view
+            // composes its paired terminal.
+            let worker_no_compose = worker_row.is_some()
+                || matches!(self.view_mode, ViewMode::Tool(_))
+                    && self
+                        .flat_items
+                        .get(self.cursor)
+                        .is_some_and(|item| match item {
+                            Item::Session { id, .. } => self
+                                .get_instance(id)
+                                .is_some_and(|inst| inst.is_structured()),
+                            _ => false,
+                        });
 
             // Pending-paste indicator: text captured at the home view that couldn't be routed
             // yet (no runnable session selected). The hint says the paste didn't vanish;
@@ -5177,7 +5191,7 @@ impl HomeView {
             if let Some(buf) = &self.pending_paste {
                 if !buf.is_empty() {
                     let count = buf.chars().count();
-                    if worker_row.is_some() {
+                    if worker_no_compose {
                         let desc = format!("{count} buffered");
                         groups.push((
                             0,
@@ -5316,7 +5330,7 @@ impl HomeView {
             // Priority 1 is the core daily workflow (new, message, the web dashboard), which
             // survives the greedy pack at ~80 cols; del stays at p3 and can drop first.
             // A worker row has no message to compose here: `m` opens the same switch offer.
-            if self.selected_session.is_some() && worker_row.is_none() {
+            if self.selected_session.is_some() && !worker_no_compose {
                 let (click, key) = bound(ActionId::SendMessage);
                 groups.push((1, click, mk(&key, "Msg")));
             }
