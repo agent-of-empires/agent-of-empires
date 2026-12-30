@@ -81,6 +81,11 @@ impl ToolCallContextCache {
         }
     }
 
+    /// The call's last title, when a card header is declared for it.
+    pub(super) fn presented_title(&self, tool_call_id: &str) -> Option<String> {
+        self.presented_titles.get(tool_call_id)
+    }
+
     pub(super) fn is_started(&self, tool_call_id: &str) -> bool {
         self.started.contains(tool_call_id)
     }
@@ -270,15 +275,33 @@ pub(super) fn restore_presented_title(
 }
 
 /// The header an update's input fills in for a call declared by an earlier frame.
-/// An update without input yields none, so it cannot erase a header already built.
+/// An update without input yields none, so it cannot erase a header already built, unless it
+/// renames the call to an undeclared tool: an empty header then replaces the old name's.
 pub(super) fn restore_presentation(
     cache: &ToolContextCache,
     presentations: &crate::acp::agent_profiles::ToolPresentations,
     update: &SessionUpdate,
 ) -> Option<crate::acp::state::ToolPresentation> {
-    let title = restore_presented_title(cache, presentations, update)?;
+    let had_name = match update {
+        SessionUpdate::ToolCallUpdate(u) => {
+            let cache = cache.lock().expect("tool context cache mutex poisoned");
+            cache.presented_names.get(&u.tool_call_id.0).is_some()
+        }
+        _ => false,
+    };
+    let title = restore_presented_title(cache, presentations, update);
     let SessionUpdate::ToolCallUpdate(u) = update else {
         return None;
+    };
+    let declared = |key: &str| presentations.contains_key(key);
+    let Some(title) = title else {
+        let renamed_away = had_name
+            && clean_tool_name(u.fields.name.as_deref()).is_some_and(|name| !declared(&name))
+            && !u.fields.title.as_deref().is_some_and(declared);
+        return renamed_away.then(|| crate::acp::state::ToolPresentation {
+            synthesized: true,
+            ..Default::default()
+        });
     };
     let cached;
     let input = match u.fields.raw_input.as_ref().filter(|v| !v.is_null()) {

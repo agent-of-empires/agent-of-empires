@@ -2702,6 +2702,9 @@ export function mergePrependedActivity(olderRows: ActivityRow[], tailRows: Activ
       const merged = mergeToolStart(existing.tool, row.tool);
       // The placeholder carried the completion time, which would zero the duration.
       if (row.tool.started_at) merged.started_at = row.tool.started_at;
+      // The older page holds the earlier frame, so the tail's identity and header win.
+      merged.tool_name = existing.tool.tool_name ?? row.tool.tool_name;
+      merged.tool_presentation = mergeToolPresentation(existing.tool.tool_presentation, row.tool.tool_presentation);
       tail = tail.slice();
       tail[idx] = {
         ...existing,

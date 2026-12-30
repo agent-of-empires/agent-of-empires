@@ -38,9 +38,11 @@ export function classifyTodoWrite(
 ): { isTodoWrite: true; todos: TodoItem[] } | { isTodoWrite: false } {
   if (classifyMcp(tool, profile).isMcp) return { isTodoWrite: false };
   const role = tool.tool_presentation?.role;
-  // A different explicit role outranks the profile's opt-in.
+  // Any other explicit role outranks the profile's opt-in, as does a todo_list role on a kind
+  // that is neither "other" nor "think", the kind Claude gives its todo call.
   const isTodoRole = role === "todo_list" && tool.kind === "other";
-  if (!isTodoRole && ((role && role !== "todo_list") || !profile.todos)) return { isTodoWrite: false };
+  const outranked = role && (role !== "todo_list" || tool.kind !== "think");
+  if (!isTodoRole && (outranked || !profile.todos)) return { isTodoWrite: false };
   const args = parseJsonObject(tool.args_preview);
   if (!Array.isArray(args?.todos)) return { isTodoWrite: false };
   const todos = todoItemsFromArgs(args).map((entry) => ({

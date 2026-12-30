@@ -237,7 +237,7 @@ describe("ToolCard headers", () => {
       makeToolCall({ name: "a to b", kind: "move", tool_presentation: { label: "rename" } }),
       undefined,
       {},
-      ["rename"],
+      ["rename", "a to b"],
       ["move"],
     ],
     [
@@ -371,12 +371,13 @@ describe("ToolCard headers", () => {
   });
 });
 
-it("keeps the command and path a header replaces in the expanded body", () => {
+it("keeps the command, path and thought a header replaces in the expanded body", () => {
   const header = { label: "deploy", primary: "prod" };
   const calls: [ToolCall, string][] = [
     [makeToolCall({ kind: "execute", args_preview: args({ command: "rg secret" }), tool_presentation: header }), "rg"],
     [makeToolCall({ kind: "delete", args_preview: args({ path: "/tmp/gone.rs" }), tool_presentation: header }), "gone"],
     [makeToolCall({ kind: "execute", args_preview: args({ code: "1+1" }), tool_presentation: header }), "1+1"],
+    [makeToolCall({ kind: "think", name: "Weigh both options", tool_presentation: header }), "Weigh both"],
   ];
   for (const [tool, own] of calls) {
     const { text, toggle, unmount } = renderCard(tool);

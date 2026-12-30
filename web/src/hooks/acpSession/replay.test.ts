@@ -126,19 +126,27 @@ describe("rows recovery for a cached cursor without history", () => {
 
 describe("fetchTail", () => {
   it("merges a tool start split across the page seam into the tail placeholder", async () => {
-    const toolStart = (id: string, name: string, startedAt: string): TranscriptRow => ({
+    const toolStart = (id: string, name: string, startedAt: string, toolName: string): TranscriptRow => ({
       ...row(id, "tool_start"),
       tool_call_id: "c1",
-      tool: { id: "c1", name, kind: "read", args_preview: "", started_at: startedAt },
+      tool: {
+        id: "c1",
+        name,
+        tool_name: toolName,
+        kind: "read",
+        args_preview: "",
+        started_at: startedAt,
+        tool_presentation: { label: toolName },
+      },
     });
     mockReplay({
       [TAIL]: {
-        rows: [toolStart("start-c1", "tool call", "2026-01-01T00:05:00Z")],
+        rows: [toolStart("start-c1", "tool call", "2026-01-01T00:05:00Z", "newer")],
         next_cursor: 80,
         has_more: true,
       },
       "80": {
-        rows: [row("u", "user_prompt"), toolStart("tool-c1", "Read", "2026-01-01T00:00:00Z")],
+        rows: [row("u", "user_prompt"), toolStart("tool-c1", "Read", "2026-01-01T00:00:00Z", "older")],
         next_cursor: 40,
         has_more: true,
       },
@@ -146,7 +154,12 @@ describe("fetchTail", () => {
     const { frames } = await coldOpen();
     const starts = frames[0]!.rows!.filter((r) => r.kind === "tool_start");
     expect(starts).toHaveLength(1);
-    expect(starts[0]!.tool).toMatchObject({ name: "Read", started_at: "2026-01-01T00:00:00Z" });
+    expect(starts[0]!.tool).toMatchObject({
+      name: "Read",
+      started_at: "2026-01-01T00:00:00Z",
+      tool_name: "newer",
+      tool_presentation: { label: "newer" },
+    });
   });
 
   it("still fetches the handshake when paging reaches the start of history", async () => {

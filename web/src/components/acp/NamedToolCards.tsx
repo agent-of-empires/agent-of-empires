@@ -426,25 +426,33 @@ export function PresentedToolCard({ tool, result }: ToolCardProps) {
   const output = result?.text ?? "";
   const header = tool.tool_presentation;
   const omit = header?.omit_args;
-  const named = !header?.label && tool.tool_name && tool.tool_name !== tool.name;
+  // Outside "other" the title is the call's own text, such as a thought, so the card keeps it.
+  const ownText = tool.kind === "other" ? "" : tool.name;
+  const label = tool.tool_name || (ownText && tool.kind) || tool.name;
+  const titled = (ownText || !header?.label) && label !== tool.name;
   const hasRawInput = args
     ? Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && !omit?.includes(k))
     : Boolean(tool.args_preview);
-  const hasBody = hasRawInput || Boolean(output) || status === "err";
+  const hasBody = hasRawInput || Boolean(ownText || output) || status === "err";
 
   return (
     <CardChrome
       header={header}
       status={status}
       icon={<Wrench className={ICON} />}
-      label={tool.tool_name ?? tool.name}
-      primary={named ? tool.name : undefined}
+      label={label}
+      primary={titled ? tool.name : undefined}
       expanded={open}
       onToggle={hasBody ? () => setOpen((v) => !v) : undefined}
       startedAt={tool.started_at}
       endedAt={result?.at}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
+          {ownText && (
+            <div className="whitespace-pre-wrap break-words border-t border-surface-800 px-3 py-1 text-xs md:text-meta text-text-secondary">
+              {ownText}
+            </div>
+          )}
           {hasRawInput && <ToolInputBlock rawText={tool.args_preview} omit={omit} />}
           {output && status !== "err" && <ToolOutputBlock text={output} />}
         </ToolErrorBody>

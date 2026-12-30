@@ -374,7 +374,7 @@ function isTodoWriteArgsText(argsText: string, todosEnabled: boolean, kind: stri
   if (classifyMcp(mcpCall, profile).isMcp) return false;
   const role = pickToolPresentation(null, argsText)?.role;
   if (role === "todo_list" && kind === "other") return hasTodoArrayArgsText(argsText);
-  if ((role && role !== "todo_list") || !todosEnabled) return false;
+  if ((role && (role !== "todo_list" || kind !== "think")) || !todosEnabled) return false;
   const title = parseJsonObject(argsText)?._aoe_title;
   return (typeof title === "string" && title.startsWith("Update TODOs")) || hasTodoArrayArgsText(argsText);
 }
