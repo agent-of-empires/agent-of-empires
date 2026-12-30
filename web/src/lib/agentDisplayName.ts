@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { fetchAgents } from "./api";
+import { reportError } from "./logger";
 import type { AgentInfo } from "./types";
 
 const NONE: ReadonlyMap<string, string> = new Map();
@@ -23,8 +24,9 @@ function load() {
       if (agents) setAgentNames(agents);
       requested = !!agents?.length;
     })
-    .catch(() => {
+    .catch((error: unknown) => {
       requested = false;
+      reportError(error);
     });
 }
 
