@@ -23,6 +23,7 @@ import { DeleteEntryConfirm } from "./files/DeleteEntryConfirm";
 import { normalizePath, isWithin } from "../lib/treePath";
 import { isGitPath, joinPath, parentOf, useFileTree, type TreeRow } from "./files/useFileTree";
 import { useLongPress } from "./sidebar/useLongPress";
+import { useLatestRef } from "../hooks/useLatestRef";
 
 interface Props {
   sessionId: string | null;
@@ -98,6 +99,7 @@ function ProjectTree({
     useFileTree(sessionId);
   // Unopened folders are searched through the project index, which skips hidden and ignored files.
   const index = useFilesIndex(sessionId);
+  const selectedNow = useLatestRef(selectedPath);
   const { reload: reloadIndex } = index;
   useEffect(() => {
     const reloads = indexReloads.get(sessionId) ?? new Set();
@@ -245,10 +247,12 @@ function ProjectTree({
       return move(edit.path, fromRoot ? name : joinPath(parentOf(edit.path), name));
     }
     const path = joinPath(edit.parent, name);
+    const selectedBefore = selectedNow.current;
     const result = await createSessionEntry(sessionId, path, edit.kind);
     load(parentOf(path));
     if (!result.ok) return fail("create", "created", path, result);
-    if (edit.kind === "file") onOpenFile(path);
+    // A file the user opened while the Daemon worked keeps the main area.
+    if (edit.kind === "file" && selectedNow.current === selectedBefore) onOpenFile(path);
   };
 
   const askDelete = (row: TreeRow) => {

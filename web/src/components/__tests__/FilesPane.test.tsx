@@ -174,6 +174,23 @@ describe("FilesPane", () => {
     setFileDraft(outside, null);
   });
 
+  it("opens a new file only if nothing else was opened while the Daemon created it", async () => {
+    editingOn();
+    let settle!: (result: { ok: boolean }) => void;
+    vi.spyOn(api, "createSessionEntry").mockReturnValue(new Promise((r) => (settle = r)));
+    const onOpenFile = vi.fn();
+    const { rerender } = render(<FilesPane sessionId="s22" onOpenFile={onOpenFile} selectedPath={null} />);
+    fireEvent.click(await screen.findByRole("button", { name: "New file" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "File name" }), { target: { value: "new.rs" } });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "File name" }), { key: "Enter" });
+
+    // The user opens another file before the Daemon answers.
+    rerender(<FilesPane sessionId="s22" onOpenFile={onOpenFile} selectedPath=".env" />);
+    await act(async () => settle({ ok: true }));
+    expect(api.listSessionDir).toHaveBeenLastCalledWith("s22", "");
+    expect(onOpenFile).not.toHaveBeenCalled();
+  });
+
   it("drops an index match that a folder listed after the index no longer has", async () => {
     indexed = ["src/old.rs", "src/gone/old.rs", "src/main.rs/old.rs", "docs/guide.md"];
     render(<FilesPane sessionId="s15" onOpenFile={vi.fn()} />);
