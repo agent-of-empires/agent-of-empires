@@ -8,6 +8,7 @@ import {
   isVisiblyBusy,
   mergeSnapshotRows,
   mergeToolPresentation,
+  openFailures,
   patchServerRow,
   MAX_FINISHED_BACKGROUND_TASKS,
   shellTasks,
@@ -114,6 +115,27 @@ describe("applyReducedState (Tier 1.2)", () => {
     const adopted = applyReducedState(stale, reducedState({ config_options: [model("new")] }));
     expect(adopted.configOptions).toEqual([model("new")]);
     expect(applyReducedState(adopted, reducedState(), ["config_options"]).configOptions).toEqual([model("new")]);
+  });
+
+  it("takes the daemon's refused options, and keeps a dismissed one dismissed", () => {
+    const refused = (config_id: string, value: string) => ({ config_id, value, reason: "not offered" });
+    const failed = { ...refused("effort", "high"), earlier: [refused("model", "new")] };
+    const both = reducedState({ config_option_switch_failed: failed });
+    const shown = (state: AcpState) =>
+      openFailures(state.configOptionSwitchFailed)
+        .filter((failure) => !failure.dismissed)
+        .map((failure) => failure.configId);
+
+    let state = applyReducedState(emptyAcpState(), both);
+    expect(shown(state)).toEqual(["effort", "model"]);
+    state = reducer(state, { kind: "dismiss_config_option_switch_failed" });
+    state = applyReducedState(state, both);
+    expect(shown(state)).toEqual([]);
+    state = ev(state, 5, { ConfigOptionSwitchFailed: refused("model", "new") });
+    expect(shown(state)).toEqual(["model"]);
+    // A snapshot from before that refusal doesn't take it back; a later one without it does.
+    expect(shown(applyReducedState(state, reducedState(), [], 4))).toEqual(["model"]);
+    expect(applyReducedState(state, reducedState(), [], 5).configOptionSwitchFailed).toBeNull();
   });
 
   it("keeps a locally-resolved card hidden until the server drops it", () => {

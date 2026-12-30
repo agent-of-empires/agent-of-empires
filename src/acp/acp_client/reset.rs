@@ -70,6 +70,8 @@ mod tests {
         hold_reset_new: bool,
         hold_reset_config: bool,
         refuse_config: bool,
+        /// Offers its options in an update before the response, which has none.
+        options_in_update: bool,
         /// Emitted right after the first `session/new`.
         initial_update: Option<serde_json::Value>,
         claude_home: Option<PathBuf>,
@@ -118,7 +120,13 @@ while IFS= read -r line; do
       if [ "$count" -eq 2 ] && [ "$RESET_NEW_HOLD" = true ]; then
         while [ -d "__DIR__" ] && [ ! -f "$CAPTURE.new-release" ]; do sleep 0.01; done
       fi
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%d","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"old","options":[{"value":"old","name":"Old"}]},{"id":"reasoning_effort","name":"Reasoning Effort","category":"thought_level","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"high","name":"High"}]}]}}\n' "$id" "$count"
+      options='[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"old","options":[{"value":"old","name":"Old"}]},{"id":"reasoning_effort","name":"Reasoning Effort","category":"thought_level","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"high","name":"High"}]}]'
+      if [ "__OPTIONS_IN_UPDATE__" = true ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-%d","update":{"sessionUpdate":"config_option_update","configOptions":%s}}}\n' "$count" "$options"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%d"}}\n' "$id" "$count"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-%d","configOptions":%s}}\n' "$id" "$count" "$options"
+      fi
       __INITIAL_NOTIFICATION__
       ;;
     *'"method":"session/set_config_option"'*)
@@ -144,7 +152,8 @@ done
             .replace("__RESET_NEW_HOLD__", &self.hold_reset_new.to_string())
             .replace("__RESET_CONFIG_HOLD__", &self.hold_reset_config.to_string())
             .replace("__INITIAL_NOTIFICATION__", &initial_notification)
-            .replace("__CONFIG_ANSWER__", config_answer);
+            .replace("__CONFIG_ANSWER__", config_answer)
+            .replace("__OPTIONS_IN_UPDATE__", &self.options_in_update.to_string());
             std::fs::write(&script_path, script).unwrap();
             (script_path, capture)
         }
@@ -1206,17 +1215,19 @@ done
     async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         // The fake agent has no options left after it accepts a change.
-        let refused = "not offered";
-        for (refuse_config, model, picked, effort_notice, model_notice) in [
-            (true, None, true, Some(refused), None),
-            (true, Some("new"), true, Some(refused), Some(refused)),
-            (false, Some("new"), true, Some("no effort setting"), None),
-            (false, None, true, None, None),
-            (true, None, false, None, None),
+        let (new, refused) = (Some("new"), "not offered");
+        for (options_in_update, refuse_config, model, picked, effort_notice, model_notice) in [
+            (false, true, None, true, Some(refused), None),
+            (false, true, new, true, Some(refused), Some(refused)),
+            (true, true, new, true, Some(refused), Some(refused)),
+            (false, false, new, true, Some("no effort setting"), None),
+            (false, false, None, true, None, None),
+            (false, true, None, false, None, None),
         ] {
             let tmp = tempfile::TempDir::new().unwrap();
             let agent = FakeAgent {
                 refuse_config,
+                options_in_update,
                 ..Default::default()
             };
             let mut config = reset_fake_spawn_config(&agent.write(tmp.path()).0, tmp.path());

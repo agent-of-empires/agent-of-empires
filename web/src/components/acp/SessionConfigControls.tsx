@@ -3,7 +3,7 @@
 import { ChevronUp } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
-import type { ConfigOptionDescriptor, AcpState } from "../../lib/acpTypes";
+import { openFailures, type ConfigOptionDescriptor, type AcpState } from "../../lib/acpTypes";
 import {
   findByCategory,
   isModelConfigToggle,
@@ -549,9 +549,8 @@ interface NoticeProps {
 
 /** The adapter rejected config changes; the reducer clears each once a snapshot confirms its value. */
 export function ConfigOptionSwitchFailedNotice({ failure, configOptions, onDismiss }: NoticeProps) {
-  if (!failure) return null;
-  const open = [];
-  for (let next: typeof failure | null | undefined = failure; next; next = next.earlier) open.push(next);
+  const open = openFailures(failure).filter(({ dismissed }) => !dismissed);
+  if (open.length === 0) return null;
   return (
     <div
       data-testid="config-option-switch-failed-notice"

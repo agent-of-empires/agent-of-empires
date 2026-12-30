@@ -146,18 +146,40 @@ export interface ConfigOptionSwitchFailure {
   value: string;
   reason: string;
   at: string;
-  /** An earlier failure of another option, still open. */
-  earlier?: ConfigOptionSwitchFailure | null;
+  /** Its notice was dismissed; the daemon still reports it. */
+  dismissed?: boolean;
+  /** Earlier failures of other options, still open, newest first. They have none of their own. */
+  earlier?: ConfigOptionSwitchFailure[];
 }
 
-/** The failures that `open` accepts, newest first. */
-function openFailures(
-  failure: ConfigOptionSwitchFailure | null | undefined,
-  open: (failure: ConfigOptionSwitchFailure) => boolean,
+/** Every failure still open, newest first. */
+export function openFailures(failure: ConfigOptionSwitchFailure | null | undefined): ConfigOptionSwitchFailure[] {
+  return failure ? [failure, ...(failure.earlier ?? [])] : [];
+}
+
+export function joinFailures([newest, ...earlier]: ConfigOptionSwitchFailure[]): ConfigOptionSwitchFailure | null {
+  return newest ? { ...newest, earlier } : null;
+}
+
+/** Mirrors `ConfigOptionSwitchFailure::is_about`: "effort" also stands for an effort option of unknown id. */
+function isAbout(failure: ConfigOptionSwitchFailure, option: ConfigOptionDescriptor): boolean {
+  return option.id === failure.configId || (failure.configId === "effort" && option.category === "thought_level");
+}
+
+/** The daemon's failures, each with what this browser knows about it. */
+function adoptFailures(
+  local: ConfigOptionSwitchFailure | null,
+  reported: ReducedState["config_option_switch_failed"],
 ): ConfigOptionSwitchFailure | null {
-  if (!failure) return null;
-  const earlier = openFailures(failure.earlier, open);
-  return open(failure) ? { ...failure, earlier } : earlier;
+  const known = openFailures(local);
+  const now = new Date().toISOString();
+  const wire = reported ? [reported, ...(reported.earlier ?? [])] : [];
+  return joinFailures(
+    wire.map(({ config_id: configId, value, reason }) => {
+      const same = known.find((f) => f.configId === configId && f.value === value && f.reason === reason);
+      return { configId, value, reason, at: same?.at ?? now, dismissed: same?.dismissed };
+    }),
+  );
 }
 
 export type ApprovalOptionKind = "allow_once" | "allow_always" | "reject_once" | "reject_always";
@@ -646,6 +668,8 @@ export interface AuthStatus {
 }
 
 /** Fields this client adopts from the daemon's folded `AcpState`. */
+type ReportedSwitchFailure = { config_id: string; value: string; reason: string };
+
 export interface ReducedState {
   agent: string;
   model: string | null;
@@ -665,6 +689,8 @@ export interface ReducedState {
   current_mode_id: string | null;
   /** A cold field, absent while `unchanged` lists it. */
   config_options?: ConfigOptionDescriptor[];
+  /** Absent means none is open. */
+  config_option_switch_failed?: ReportedSwitchFailure & { earlier?: ReportedSwitchFailure[] };
   auth_status?: AuthStatus | null;
   /** Absent means no loss. */
   integration_lost?: IntegrationLostReason | null;
@@ -1661,21 +1687,23 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     // The snapshot is authoritative; rejections arrive via ConfigOptionSwitchFailed.
     next.pendingConfigOption = null;
     // A failed value that is now current closes its own failure only.
-    next.configOptionSwitchFailed = openFailures(
-      next.configOptionSwitchFailed,
-      (failure) => !options.some((opt) => opt.id === failure.configId && opt.current_value === failure.value),
+    next.configOptionSwitchFailed = joinFailures(
+      openFailures(next.configOptionSwitchFailed).filter(
+        (failure) => !options.some((opt) => isAbout(failure, opt) && opt.current_value === failure.value),
+      ),
     );
     return next;
   }
   if ("ConfigOptionSwitchFailed" in event) {
-    const configId = event.ConfigOptionSwitchFailed.config_id;
-    next.configOptionSwitchFailed = {
-      configId,
-      value: event.ConfigOptionSwitchFailed.value,
-      reason: event.ConfigOptionSwitchFailed.reason,
-      at: new Date().toISOString(),
-      earlier: openFailures(next.configOptionSwitchFailed, (failure) => failure.configId !== configId),
-    };
+    const { config_id: configId, value, reason } = event.ConfigOptionSwitchFailed;
+    const option = next.configOptions.find((opt) => opt.id === configId);
+    const others = openFailures(next.configOptionSwitchFailed).filter(
+      (failure) => failure.configId !== configId && !(option && isAbout(failure, option)),
+    );
+    next.configOptionSwitchFailed = joinFailures([
+      { configId, value, reason, at: new Date().toISOString() },
+      ...others,
+    ]);
     next.pendingConfigOption = null;
     return next;
   }
@@ -2224,6 +2252,9 @@ export function applyReducedState(
     availableModes: holds("available_modes") ? state.availableModes : reduced.available_modes,
     currentModeId: reduced.current_mode_id,
     configOptions: reduced.config_options ?? state.configOptions,
+    configOptionSwitchFailed: snapshotIsNewer
+      ? adoptFailures(state.configOptionSwitchFailed, reduced.config_option_switch_failed)
+      : state.configOptionSwitchFailed,
     authStatus: reduced.auth_status ?? null,
     // The daemon is authoritative: a loss whose frame is outside the replay
     // window still shows, and a snapshot without the field clears a stale one.

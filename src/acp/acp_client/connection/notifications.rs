@@ -9,7 +9,8 @@ use crate::acp::state::{
 };
 use crate::acp::task_transcript::{spawn_task_tailer, ActiveTasks};
 use agent_client_protocol::v1::schema::{
-    ContentBlock, PromptResponse, SessionId, SessionUpdate, StopReason,
+    ContentBlock, PromptResponse, SessionConfigOption, SessionId, SessionModeState, SessionUpdate,
+    StopReason,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -19,6 +20,7 @@ use tracing::{debug, info};
 
 use crate::acp::acp_client::aoe_ingress::{AoeIngress, Ingested};
 use crate::acp::acp_client::between_prompt::BetweenPromptTracker;
+use crate::acp::acp_client::config_options::SessionChannels;
 use crate::acp::acp_client::lifecycle::{
     forward_lifecycle_signals, LifecycleEnvelope, LifecycleSignal, TerminalClaim,
 };
@@ -146,6 +148,8 @@ pub(super) struct Shared {
     pub(super) agent_turn_text: std::sync::Mutex<AgentTurnText>,
     compaction: std::sync::Mutex<CompactionTracker>,
     pub(super) tool_context_cache: ToolContextCache,
+    /// The agent's latest `config_option_update`, for a session response without options.
+    notified_options: std::sync::Mutex<Option<Vec<SessionConfigOption>>>,
     /// Card headers for calls whose envelope carries none.
     pub(super) tool_presentations: Arc<crate::acp::agent_profiles::ToolPresentations>,
     /// Merged snapshot per subagent session; see `subagents.rs`.
@@ -234,6 +238,7 @@ impl Shared {
             agent_turn_text: Default::default(),
             compaction: Default::default(),
             tool_context_cache: Arc::new(std::sync::Mutex::new(ToolCallContextCache::default())),
+            notified_options: Default::default(),
             tool_presentations: state
                 .tool_presentations
                 .get()
@@ -429,6 +434,21 @@ impl Shared {
         };
         let (prompt, ended_ms) = &*self.last_prompt.lock().expect("last prompt mutex poisoned");
         *ended_ms != 0 && now_ms() - ended_ms < LATE_ECHO_GRACE_MS && text.text.trim() == prompt
+    }
+
+    /// What a session response offers. An agent can report its options in an update alone, which is
+    /// read before the response.
+    pub(super) fn channels(
+        &self,
+        modes: Option<&SessionModeState>,
+        options: Option<Vec<SessionConfigOption>>,
+    ) -> SessionChannels {
+        let notified = self
+            .notified_options
+            .lock()
+            .expect("notified options")
+            .take();
+        SessionChannels::new(modes, options.or(notified).as_deref())
     }
 
     pub(super) fn reset_message_dedup(&self) {
@@ -701,6 +721,10 @@ impl Shared {
             }
         }
         self.capture_rate_limit(&notification.update);
+        if let SessionUpdate::ConfigOptionUpdate(update) = &notification.update {
+            let options = Some(update.config_options.clone());
+            *self.notified_options.lock().expect("notified options") = options;
+        }
         let session_id = notification.session_id.0.to_string();
         let update_for_tool_context = notification.update.clone();
         // A chunk while an AoE prompt is in flight echoes it (#5224). Idle, it

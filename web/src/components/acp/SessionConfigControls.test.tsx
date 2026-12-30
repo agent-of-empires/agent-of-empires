@@ -123,12 +123,14 @@ describe("SessionConfigControls", () => {
   });
 });
 
-it("names every refused option in one notice", () => {
+it("names every refused option in one notice, except a dismissed one", () => {
   const refused = (configId: string, value: string) => ({ configId, value, reason: "not offered", at: "" });
-  const failure = { ...refused("effort", "high"), earlier: refused("model", "claude-sonnet-4-6") };
+  const dismissed = { ...refused("mode", "plan"), dismissed: true };
+  const failure = { ...refused("effort", "high"), earlier: [refused("model", "claude-sonnet-4-6"), dismissed] };
   render(<ConfigOptionSwitchFailedNotice failure={failure} configOptions={[MODEL]} onDismiss={vi.fn()} />);
   screen.getByText("effort could not switch to high");
   screen.getByText("Model could not switch to Claude Sonnet 4.6");
+  expect(screen.queryByText(/^mode could not/)).toBeNull();
 });
 
 describe("provider picker", () => {

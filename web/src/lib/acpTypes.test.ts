@@ -109,7 +109,7 @@ describe("applyEvent control state", () => {
       options: Object.entries({ model, effort }).map(([id, current_value]) => ({
         id,
         name: id,
-        category: id,
+        category: id === "effort" ? "thought_level" : id,
         current_value,
         options: [],
       })),
@@ -377,6 +377,20 @@ describe("applyEvent control state", () => {
     [
       "the last refused option to land closes the notice",
       [refused("model"), refused("effort"), picked("old", "new"), picked("new", "new")],
+      { configOptionSwitchFailed: null },
+    ],
+    [
+      "an effort refused before its option was known closes once that option has the value",
+      [
+        refused("effort"),
+        {
+          ConfigOptionsUpdated: {
+            options: [
+              { id: "reasoning_effort", name: "", category: "thought_level", current_value: "new", options: [] },
+            ],
+          },
+        },
+      ],
       { configOptionSwitchFailed: null },
     ],
   ];

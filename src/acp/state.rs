@@ -385,25 +385,29 @@ pub struct ConfigOptionSwitchFailure {
     pub config_id: String,
     pub value: String,
     pub reason: String,
-    /// An earlier failure of another option, still open.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub earlier: Option<Box<Self>>,
+    /// Earlier failures of other options, still open, newest first. They have none of their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<Self>,
 }
+
+/// Names the effort in a failure when no option for it was offered, so its id isn't known.
+pub const UNKNOWN_EFFORT_ID: &str = "effort";
 
 impl ConfigOptionSwitchFailure {
     /// Every failure still open, newest first.
     pub fn open(&self) -> impl Iterator<Item = &Self> {
-        std::iter::successors(Some(self), |f| f.earlier.as_deref())
+        std::iter::once(self).chain(&self.earlier)
     }
 
-    /// The failures that `open` accepts, newest first.
-    fn retain(mut self, open: &dyn Fn(&Self) -> bool) -> Option<Box<Self>> {
-        let earlier = self.earlier.take().and_then(|f| f.retain(open));
-        if !open(&self) {
-            return earlier;
-        }
-        self.earlier = earlier;
-        Some(Box::new(self))
+    fn into_open(mut self) -> impl Iterator<Item = Self> {
+        let earlier = std::mem::take(&mut self.earlier);
+        std::iter::once(self).chain(earlier)
+    }
+
+    fn is_about(&self, option: &ConfigOptionDescriptor) -> bool {
+        option.id == self.config_id
+            || self.config_id == UNKNOWN_EFFORT_ID
+                && option.category == ConfigOptionCategory::ThoughtLevel
     }
 }
 
@@ -1051,7 +1055,9 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 6;
+/// Keep it when an older checkpoint still reads and folds the same: a log that
+/// retention has pruned can't bring back what a discarded one held.
+pub const FOLD_VERSION: u32 = 5;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -1859,11 +1865,14 @@ impl AcpState {
                 let open = |f: &ConfigOptionSwitchFailure| {
                     !options
                         .iter()
-                        .any(|opt| opt.id == f.config_id && opt.current_value == f.value)
+                        .any(|opt| f.is_about(opt) && opt.current_value == f.value)
                 };
                 let failed = self.config_option_switch_failed.take();
-                self.config_option_switch_failed =
-                    failed.and_then(|f| f.retain(&open)).map(|f| *f);
+                let mut left = failed.into_iter().flat_map(|f| f.into_open()).filter(open);
+                self.config_option_switch_failed = left.next().map(|mut newest| {
+                    newest.earlier = left.collect();
+                    newest
+                });
                 self.config_options = options;
             }
             Event::ConfigOptionSwitchFailed {
@@ -1871,8 +1880,14 @@ impl AcpState {
                 value,
                 reason,
             } => {
+                let options = &self.config_options;
+                let option = options.iter().find(|opt| opt.id == config_id);
+                let other = |f: &ConfigOptionSwitchFailure| {
+                    f.config_id != config_id && !option.is_some_and(|opt| f.is_about(opt))
+                };
                 let failed = self.config_option_switch_failed.take();
-                let earlier = failed.and_then(|f| f.retain(&|f| f.config_id != config_id));
+                let earlier = failed.into_iter().flat_map(|f| f.into_open());
+                let earlier = earlier.filter(other).collect();
                 self.config_option_switch_failed = Some(ConfigOptionSwitchFailure {
                     config_id,
                     value,
@@ -3987,7 +4002,7 @@ mod tests {
                 config_id: "model".into(),
                 value: "claude-sonnet-4-6".into(),
                 reason: "rate limited".into(),
-                earlier: None,
+                earlier: Vec::new(),
             })
         );
         assert_eq!(s.config_options[0].current_value, "claude-opus-4-7");
@@ -4015,11 +4030,43 @@ mod tests {
             value: "default".into(),
             reason: "not offered".into(),
         };
-        for (model, open) in [("claude-opus-4-7", Some("model")), ("claude-sonnet-4-6", None)] {
-            let s = applied([failed(), effort_failed.clone(), config_options(model)]);
+        // A model with no effort setting had no id for it to report.
+        let renamed = |model| {
+            let Event::ConfigOptionsUpdated { mut options } = config_options(model) else {
+                unreachable!()
+            };
+            options[1].id = "reasoning_effort".into();
+            Event::ConfigOptionsUpdated { options }
+        };
+        for (options, open) in [
+            (config_options("claude-opus-4-7"), Some("model")),
+            (renamed("claude-opus-4-7"), Some("model")),
+            (config_options("claude-sonnet-4-6"), None),
+        ] {
+            let s = applied([failed(), effort_failed.clone(), options]);
             let shown = s.config_option_switch_failed.map(|f| f.config_id);
-            assert_eq!(shown.as_deref(), open, "{model}");
+            assert_eq!(shown.as_deref(), open);
         }
+    }
+
+    /// Retention can have pruned the events that an older checkpoint holds.
+    #[test]
+    fn a_checkpoint_without_earlier_failures_keeps_its_options() {
+        let s = applied([
+            config_options("claude-opus-4-7"),
+            Event::ConfigOptionSwitchFailed {
+                config_id: "effort".into(),
+                value: "high".into(),
+                reason: "not offered".into(),
+            },
+        ]);
+        let stored = s.to_checkpoint().unwrap();
+        // As version 5 wrote it before there was more than one failure.
+        assert!(!stored.contains("earlier"));
+        let read = AcpState::from_checkpoint(&stored).unwrap();
+        assert_eq!(read.config_options, s.config_options);
+        let failed = s.config_option_switch_failed;
+        assert_eq!(read.config_option_switch_failed, failed);
     }
 
     /// Restoring a checkpoint taken at any seq and folding the rest of the log

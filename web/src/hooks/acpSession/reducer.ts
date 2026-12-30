@@ -11,9 +11,11 @@ import {
   mergeSnapshotRows,
   handoffKey,
   isLabelled,
+  joinFailures,
   putBackKey,
   labelFailedHandoff,
   landedNotSent,
+  openFailures,
   patchServerRow,
   reduceFrames,
   summarizeAnswers,
@@ -698,7 +700,13 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return matches ? { ...state, pendingConfigOption: null } : state;
     }
     case "dismiss_config_option_switch_failed":
-      return { ...state, configOptionSwitchFailed: null };
+      // Kept, since the daemon's next snapshot reports it again.
+      return {
+        ...state,
+        configOptionSwitchFailed: joinFailures(
+          openFailures(state.configOptionSwitchFailed).map((failure) => ({ ...failure, dismissed: true })),
+        ),
+      };
     default:
       return emptyAcpState();
   }

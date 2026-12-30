@@ -3,7 +3,7 @@
 use serde::Deserialize;
 
 use crate::acp::state::MODEL_CONFIG_CATEGORY;
-use crate::acp::state::{ConfigOptionCategory, ConfigOptionDescriptor, Event};
+use crate::acp::state::{ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor, Event};
 
 use super::*;
 
@@ -192,8 +192,13 @@ async fn next_worker_takes_picks(state: &Arc<AppState>, id: &str) -> bool {
 async fn no_runner_left(id: &str) -> bool {
     use crate::process::worker_registry::{is_record_executing, load_strict};
     let id = id.to_string();
-    tokio::task::spawn_blocking(move || {
-        load_strict(&id).is_ok_and(|left| !left.is_some_and(|record| is_record_executing(&record)))
+    tokio::task::spawn_blocking(move || match load_strict(&id) {
+        Ok(None) => true,
+        // A process that can't be identified may be the runner.
+        Ok(Some(left)) => {
+            crate::process::process_birth_identity(left.pid).is_ok() && !is_record_executing(&left)
+        }
+        Err(_) => false,
     })
     .await
     .unwrap_or(false)
@@ -235,6 +240,15 @@ async fn show_pick(state: &Arc<AppState>, id: &str, config_id: &str, value: &str
             return true;
         };
         option.current_value = value.to_string();
+        // The dashboard names the current value by its choice. No choices means any is taken.
+        let choices = &mut option.options;
+        if !choices.is_empty() && !choices.iter().any(|choice| choice.value == value) {
+            choices.push(ConfigOptionChoice {
+                value: value.to_string(),
+                name: value.to_string(),
+                description: None,
+            });
+        }
         let event = Event::ConfigOptionsUpdated { options };
         if let Some(stored) = supervisor.try_publish_if_seq(id, &event, seq) {
             return stored;
@@ -324,6 +338,12 @@ pub async fn acp_set_config_option(
         let guard = state.instance_lock(&id).await.lock_owned().await;
         if next_worker_takes_picks(&state, &id).await {
             if selector == Some(PersistedSelector::Model) {
+                // No agent could be started with it.
+                if req.value.contains('\0') {
+                    let text = "This model's name has a character that can't be used. Your choice \
+                                wasn't saved. Pick another model.";
+                    return (StatusCode::BAD_REQUEST, text).into_response();
+                }
                 if let Some(refused) = pinned_model_refusal(&state, &id, &req.value).await {
                     return refused;
                 }
@@ -348,7 +368,7 @@ pub async fn acp_set_config_option(
                 );
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "Couldn't save your choice, so nothing was changed. Try again.",
+                    "Your choice may not be saved. Try again.",
                 )
                     .into_response();
             }
@@ -411,7 +431,6 @@ pub async fn acp_set_config_option(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::state::{ConfigOptionChoice, ConfigOptionDescriptor};
     use crate::server::test_support as support;
     use crate::session::test_support::isolate_app_dir;
 
@@ -689,6 +708,18 @@ mod tests {
                 assert_eq!(shown, kept.unwrap_or_default());
             }
         }
+
+        // An agent can take a model that it doesn't list.
+        let mut model = effort_option(ConfigOptionCategory::Model, &["listed"]);
+        model.id = "model".into();
+        let state = stopped_session("claude", vec![model]).await;
+        assert_eq!(pick(&state, "model", "a\0b").await, StatusCode::BAD_REQUEST);
+        assert_eq!(pick(&state, "model", "other").await, StatusCode::ACCEPTED);
+        let id = state.instances.read().await[0].id.clone();
+        let fold = state.session_service.fold_control_state(&id).await;
+        let shown = &fold.config_options[0];
+        assert_eq!(shown.current_value, "other");
+        assert_eq!(shown.options.last().unwrap().value, "other");
     }
 
     /// A pick that the next worker may not use is an error in plain text, as
@@ -702,7 +733,7 @@ mod tests {
             let _failure = support::fail_session_writes_for_test("default");
             let (status, text) = answer(&state, "model", "other").await;
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-            assert!(text.starts_with("Couldn't save your choice"), "{text}");
+            assert!(text.starts_with("Your choice may not be saved"), "{text}");
             assert!(state.acp_supervisor.take_respawn_requests().is_empty());
         }
         let path = crate::session::get_app_dir().unwrap().join("config.toml");
@@ -736,7 +767,7 @@ mod tests {
             .unwrap();
         let (status, text) = answer(&state, "model", "pinned").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(text.starts_with("Couldn't save your choice"), "{text}");
+        assert!(text.starts_with("Your choice may not be saved"), "{text}");
     }
 
     /// The answer reports a pick that couldn't be shown. No agent failed to start.

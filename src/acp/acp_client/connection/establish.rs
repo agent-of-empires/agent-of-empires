@@ -38,6 +38,7 @@ use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
 use crate::acp::acp_client::pre_assignment::CarriedPrompts;
 use crate::acp::acp_client::rate_limit::clear_captured_rejections;
 use crate::acp::acp_client::session_identity::ordered_session_request;
+use crate::acp::state::UNKNOWN_EFFORT_ID;
 
 /// Fully silent grace after reattaching to an in-flight turn.
 const RESUME_IDLE_GRACE_DEFAULT: Duration = Duration::from_secs(30);
@@ -357,7 +358,9 @@ pub(super) async fn establish(
     if let (Some(reason), true) = (effort_refusal, ctx.default_effort_explicit) {
         let current_id = session.channels.thought_level_config_option_id.clone();
         let event = config_option_failure_event(
-            current_id.or(earlier_id).unwrap_or_else(|| "effort".into()),
+            current_id
+                .or(earlier_id)
+                .unwrap_or_else(|| UNKNOWN_EFFORT_ID.into()),
             session.default_effort.clone().unwrap_or_default(),
             reason,
             ConfigOptionDispatchPurpose::Generic,
@@ -610,8 +613,8 @@ impl Session {
                         new_id = %new_id.0,
                         "session/fork succeeded, captured forked acp_session_id"
                     );
-                    self.channels =
-                        SessionChannels::new(resp.modes.as_ref(), resp.config_options.as_deref());
+                    let options = resp.config_options.clone();
+                    self.channels = self.shared.channels(resp.modes.as_ref(), options);
                     if let Some(modes) = resp.modes.as_ref() {
                         self.shared.emit(modes_available_event(modes)).await;
                     }
@@ -690,8 +693,8 @@ impl Session {
                         stored_id = %stored,
                         "session/load succeeded; suppressing post-load history replay"
                     );
-                    self.channels =
-                        SessionChannels::new(resp.modes.as_ref(), resp.config_options.as_deref());
+                    let options = resp.config_options.clone();
+                    self.channels = self.shared.channels(resp.modes.as_ref(), options);
                     self.shared.pre_assignment.mark_assigned();
                     self.shared
                         .emit(Event::AcpSessionAssigned {
@@ -765,10 +768,8 @@ impl Session {
             new_id = %id.0,
             "session/new succeeded, captured acp_session_id"
         );
-        self.channels = SessionChannels::new(
-            new_session.modes.as_ref(),
-            new_session.config_options.as_deref(),
-        );
+        let options = new_session.config_options.clone();
+        self.channels = self.shared.channels(new_session.modes.as_ref(), options);
         if let Some(modes) = &new_session.modes {
             self.shared.emit(modes_available_event(modes)).await;
         }
