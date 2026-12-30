@@ -390,6 +390,12 @@ pub(crate) struct NativeLaunchPayload<T, E> {
     pub argv: Vec<String>,
     pub(crate) cwd: T,
     pub environment: Vec<(E, E)>,
+    /// The agent whose generation decides the deferred approval mechanism.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// The selected declaration's approval contract for a deferred launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yolo: Option<aoe_plugin_api::agent_integration::AgentYoloDeclaration>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -593,7 +599,7 @@ pub fn exec_frozen_environment() -> anyhow::Result<()> {
 
 #[doc(hidden)]
 pub fn exec_post_login_opencode_yolo() -> anyhow::Result<()> {
-    use anyhow::Context;
+    use aoe_plugin_api::agent_integration::AgentYoloDeclaration;
     let (payload, program_at) = read_native_launch_payload()?;
     let mut command = Command::new(&payload.argv[program_at]);
     command
@@ -610,26 +616,54 @@ pub fn exec_post_login_opencode_yolo() -> anyhow::Result<()> {
         let (key, value) = assignment.split_once('=').unwrap();
         command.env(key, value);
     }
-    let agent =
-        crate::agents::get_agent("opencode").context("OpenCode agent definition is missing")?;
-    let generation = crate::agents::agent_generation_for(agent, &command);
+    let tool = payload
+        .tool
+        .as_deref()
+        .filter(|tool| !tool.is_empty())
+        .unwrap_or("agent");
     command.args(&payload.argv[program_at + 1..]);
-    match agent
-        .yolo
-        .as_ref()
-        .and_then(|mode| mode.resolve(generation))
-    {
-        Some(crate::agents::YoloMode::CliFlag(flag)) => {
+    let Some(yolo) = payload.yolo.as_ref() else {
+        eprintln!("{tool} has no declared approval mechanism; YOLO was not applied");
+        return Err(platform::exec_command(&mut command).into());
+    };
+    let legacy_help_flag = yolo
+        .legacy_help_flag()
+        .unwrap_or(crate::agents::LEGACY_GENERATION_MARKER);
+    let generation = match yolo {
+        AgentYoloDeclaration::EitherGeneration { .. } => {
+            crate::agents::probe_agent_generation(&command, legacy_help_flag)
+        }
+        _ => crate::agents::AgentGeneration::Current,
+    };
+    fn resolve(
+        yolo: &AgentYoloDeclaration,
+        generation: crate::agents::AgentGeneration,
+    ) -> Option<&AgentYoloDeclaration> {
+        match yolo {
+            AgentYoloDeclaration::EitherGeneration {
+                legacy, current, ..
+            } => match generation {
+                crate::agents::AgentGeneration::Legacy => resolve(legacy, generation),
+                crate::agents::AgentGeneration::Current => resolve(current, generation),
+                crate::agents::AgentGeneration::Unknown => None,
+            },
+            other => Some(other),
+        }
+    }
+    match resolve(yolo, generation) {
+        Some(AgentYoloDeclaration::Flag { flag }) => {
             command.arg(flag);
         }
-        Some(crate::agents::YoloMode::EnvVar(key, value)) => {
+        Some(AgentYoloDeclaration::Env { key, value }) => {
             command.env(key, value);
         }
-        Some(crate::agents::YoloMode::AlwaysYolo) => {}
-        Some(crate::agents::YoloMode::EitherGeneration { .. }) => {
-            anyhow::bail!("unresolved OpenCode approval mechanism")
+        Some(AgentYoloDeclaration::Always) => {}
+        Some(AgentYoloDeclaration::EitherGeneration { .. }) => {
+            anyhow::bail!("unresolved approval mechanism for {tool}")
         }
-        None => eprintln!("OpenCode --help did not establish a generation; YOLO was not applied"),
+        None => {
+            eprintln!("{tool} --help did not establish a generation; YOLO was not applied")
+        }
     }
     Err(platform::exec_command(&mut command).into())
 }
