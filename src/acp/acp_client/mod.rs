@@ -181,6 +181,14 @@ fn launch_profile(agent_key: &str, degraded: bool) -> &'static agent_profiles::A
     }
 }
 
+/// Receipt times for one quota window, in epoch milliseconds.
+#[derive(Default)]
+struct WindowTimes {
+    latest_ms: i64,
+    /// Last report that set or cleared the reset. An undated rejection can inherit it.
+    reset_report_ms: Option<i64>,
+}
+
 /// Resources and turn ownership survive replacement of the control connection.
 struct SessionState {
     /// Roots pinned once per session. `AcpClient::spawn` and `resume` pin them
@@ -193,8 +201,7 @@ struct SessionState {
     rate_limit_rejections: Arc<rate_limit::CapturedWindows>,
     /// Deadline per window that has no reset and no turn yet.
     unowned_windows: Arc<std::sync::Mutex<HashMap<String, i64>>>,
-    /// When the report that last set each window's state was received, in epoch ms.
-    window_set_at: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    window_set_at: Arc<std::sync::Mutex<HashMap<String, WindowTimes>>>,
     turns: Arc<TurnTracker>,
     claims: Arc<aoe_ingress::Claims>,
     /// The pinned execution's card headers; unset falls back to the profile's.

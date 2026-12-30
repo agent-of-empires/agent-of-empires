@@ -41,7 +41,7 @@ use crate::acp::acp_client::update_events::{
     AgentMessageDedup, CompactionFold, CompactionTracker,
 };
 use crate::acp::acp_client::watchdog::classify_watchdog_notification_signals;
-use crate::acp::acp_client::SessionState;
+use crate::acp::acp_client::{SessionState, WindowTimes};
 use crate::acp::aoe_meta::{OverageStatus, Primitive, RateLimitStatus, TurnError, TurnErrorKind};
 use crate::acp::control_protocol::PromptOutcome;
 
@@ -125,7 +125,7 @@ pub(super) struct Shared {
     /// Rejected quota windows, each with its reset when one was reported (#3028, #3152).
     pub(super) rate_limit_rejections: Arc<CapturedWindows>,
     unowned_windows: Arc<std::sync::Mutex<HashMap<String, i64>>>,
-    window_set_at: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    window_set_at: Arc<std::sync::Mutex<HashMap<String, WindowTimes>>>,
     /// Epoch-ms the latest turn opened; an adopted turn's real start is unknown.
     turn_started_ms: AtomicI64,
     turns_opened: AtomicU64,
@@ -951,9 +951,10 @@ impl Shared {
         // The ordering gate can hold a report until its turn is over, or until a turn it
         // was too old for has opened.
         let opened = self.turns_opened.load(Ordering::Relaxed);
-        if report.status == RateLimitStatus::Rejected
-            && report.overage != Some(OverageStatus::Allowed)
-            && report.resets_at.is_none()
+        let rejected = report.status == RateLimitStatus::Rejected
+            && report.overage != Some(OverageStatus::Allowed);
+        let undated = rejected && report.resets_at.is_none();
+        if undated
             && (turn.is_some_and(|turn| opened > turn || (opened == turn && !self.turn_open()))
                 || received_ms.saturating_add(UNOWNED_WINDOW_MS)
                     < self.turn_started_ms.load(Ordering::Relaxed))
@@ -961,31 +962,39 @@ impl Shared {
             return false;
         }
         let window = report.window.clone().unwrap_or_default();
-        let rejected = report.status == RateLimitStatus::Rejected
-            && report.overage != Some(OverageStatus::Allowed);
-        let kept = || {
-            let captures = self.rate_limit_rejections.lock();
-            captures
-                .expect("rate-limit capture mutex poisoned")
-                .get(&window)
-                .copied()
-        };
         let mut set_at = self
             .window_set_at
             .lock()
             .expect("window times mutex poisoned");
-        // The gate can release reports out of receipt order. Keep what that order gives:
-        // an older one only dates a window left undated, with a reset then still ahead.
-        if let Some(&newer) = set_at.get(&window).filter(|&&newer| received_ms < newer) {
-            let dates = rejected
-                && report
+        // Only an undated rejection can inherit a reset from a delayed report.
+        if let Some(times) = set_at
+            .get_mut(&window)
+            .filter(|t| received_ms < t.latest_ms)
+        {
+            if undated || times.reset_report_ms.is_some_and(|at| received_ms < at) {
+                return false;
+            }
+            let mut captures = self
+                .rate_limit_rejections
+                .lock()
+                .expect("rate-limit capture mutex poisoned");
+            let Some(kept) = captures.get_mut(&window) else {
+                return false;
+            };
+            *kept = if rejected {
+                let Some(at) = report
                     .resets_at
                     .as_deref()
                     .and_then(|at| crate::time::Timestamp::parse_rfc3339(at).ok())
-                    .is_some_and(|at| at.as_unix_secs() > newer / 1000);
-            if !dates || kept() != Some(None) {
-                return false;
-            }
+                else {
+                    return false;
+                };
+                Some(at.as_unix_secs()).filter(|&reset| reset > times.latest_ms / 1000)
+            } else {
+                None
+            };
+            times.reset_report_ms = Some(received_ms);
+            return kept.is_some();
         }
         let mut unowned = self
             .unowned_windows
@@ -993,12 +1002,14 @@ impl Shared {
             .expect("unowned windows mutex poisoned");
         let retained =
             record_primitive_rate_limit(&self.rate_limit_rejections, report, received_ms / 1000);
-        // Also an undated rejection that leaves a kept reset: an older report must not clear it.
         if !rejected || retained {
-            let at = set_at.entry(window.clone()).or_insert(received_ms);
-            *at = received_ms.max(*at);
+            let times = set_at.entry(window.clone()).or_default();
+            times.latest_ms = received_ms;
+            if !undated {
+                times.reset_report_ms = Some(received_ms);
+            }
             if set_at.len() > MAX_WINDOW_TIMES {
-                let oldest = set_at.iter().min_by_key(|(_, at)| **at);
+                let oldest = set_at.iter().min_by_key(|(_, times)| times.latest_ms);
                 if let Some(oldest) = oldest.map(|(window, _)| window.clone()) {
                     set_at.remove(&oldest);
                 }
@@ -1477,6 +1488,7 @@ mod tests {
         const FAR: &str = "2100-01-01T00:00:00Z";
         let far = Some(Some(4_102_444_800));
         let dated = json!({"status": "rejected", "resets_at": FAR});
+        let revised = json!({"status": "rejected", "resets_at": "2099-01-01T00:00:00Z"});
         let past = json!({"status": "rejected", "resets_at": "1970-01-01T00:02:30Z"});
         let undated = json!({"status": "rejected"});
         let allowed = json!({"status": "allowed"});
@@ -1487,8 +1499,17 @@ mod tests {
             (vec![(&undated, 200_000), (&dated, 100_000)], far),
             (vec![(&undated, 200_000), (&past, 100_000)], Some(None)),
             (
+                vec![(&dated, 100_000), (&undated, 200_000), (&revised, 150_000)],
+                Some(Some(4_070_908_800)),
+            ),
+            // Recovery clears the first reset before the undated rejection.
+            (
                 vec![(&dated, 100_000), (&undated, 200_000), (&allowed, 150_000)],
-                far,
+                Some(None),
+            ),
+            (
+                vec![(&undated, 200_000), (&revised, 150_000), (&dated, 100_000)],
+                Some(Some(4_070_908_800)),
             ),
             // Within one second.
             (vec![(&dated, 100_900), (&allowed, 100_100)], far),
