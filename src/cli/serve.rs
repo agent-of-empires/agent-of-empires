@@ -4100,6 +4100,17 @@ mod tests {
             (b"aoe --profile work serve --daemon", true),
             (b"aoe --profile=work serve --daemon", true),
             (b"aoe --no-autostart serve --daemon", true),
+            (b"/usr/local/bin/aoe\0daemon\0start\0", true),
+            (b"agent-of-empires daemon start", true),
+            (b"aoe --profile work daemon start", true),
+            (b"aoe daemon --profile work start", true),
+            (b"aoe daemon stop", false),
+            (b"aoe daemon status", false),
+            (b"aoe daemon restart", false),
+            (b"aoe daemon", false),
+            (b"aoe daemon --profile start stop", false),
+            (b"aoe --profile daemon start", false),
+            (b"/tmp/aoe-helper daemon start", false),
             (b"aoe update", false),
             (b"aoe --profile serve update", false),
             (b"aoe --some-option serve update", false),
@@ -4136,6 +4147,15 @@ mod tests {
             ),
             (&[b"/x/aoe-darwin-arm64", b"serve", b"--daemon"], false),
             (&[b"/x/aoe-darwin-arm64", b"serve"], false),
+            (
+                &[
+                    b"/x/aoe-darwin-arm64",
+                    b"daemon",
+                    b"start",
+                    b"--daemon-child",
+                ],
+                false,
+            ),
             (
                 &[
                     b"/x/aoe-darwin-arm64",
