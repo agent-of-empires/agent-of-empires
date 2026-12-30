@@ -925,6 +925,7 @@ impl NewSessionDialog {
 
     /// Call after [`Self::set_fork_from`] for a sandboxed source whose sandbox the fork keeps.
     pub fn keep_fork_sandboxed(&mut self) {
+        self.leave_worktree_off_for_terminal_fork();
         // Without a runtime the Sandbox row is hidden, so a Terminal view fork could never
         // be turned back to the host.
         if self.terminal_fork() && !self.docker_available {
@@ -934,7 +935,6 @@ impl NewSessionDialog {
         self.fork_leaves_sandbox = false;
         self.sandbox_dirty = true;
         self.set_sandbox_enabled(true);
-        self.leave_worktree_off_for_terminal_fork();
     }
 
     /// The conversation belongs to the source's folder, so the Daemon refuses this fork in a
