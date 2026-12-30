@@ -386,6 +386,8 @@ impl Instance {
             tool,
             account_pinned,
             detect_as,
+            yolo_mode,
+            acp_mode_id,
             agent_session_id,
             agent_session_binding,
             pi_session_path,

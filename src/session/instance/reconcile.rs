@@ -42,6 +42,7 @@ impl Instance {
         // files this row no longer owns, and a window armed for it paces an
         // attempt this row never made.
         let preflight = self.terminal_destination_preflight;
+        disk.suppress_launch_yolo = self.suppress_launch_yolo;
         let prior = std::mem::replace(self, disk);
         self.inherit_runtime(prior, preserve_errors);
         // Only the pre-flight's own reload keeps it; an adoption into the canonical row must not.
@@ -168,6 +169,23 @@ mod tests {
         ordinary.reconcile_from_store(&storage).unwrap();
         assert_eq!(ordinary.view, View::Structured);
         assert!(ordinary.terminal_rebind_pending);
+    }
+
+    #[test]
+    #[serial]
+    fn agent_switch_sandbox_reload_does_not_restore_the_outgoing_yolo() {
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let mut stored = Instance::new("switch", "/tmp/x");
+        stored.source_profile = "switch-yolo".into();
+        stored.view = View::Structured;
+        stored.yolo_mode = true;
+        let storage = seeded(&stored.source_profile, &stored);
+        let mut target = disk_row(&storage, &stored.id);
+        target.suppress_launch_yolo = true;
+        target.reconcile_from_store(&storage).unwrap();
+        assert!(!target.is_yolo_mode());
+        assert!(disk_row(&storage, &stored.id).is_yolo_mode());
     }
 
     #[test]

@@ -1093,6 +1093,7 @@ pub(crate) async fn spawn_structured_session(
                 let launch_native = native.clone();
                 let admission_row = response_instance.clone();
                 let sandbox_info = response_instance.sandbox_info.clone();
+                let has_always_yolo_origin = response_instance.has_always_yolo_origin();
                 let generation = response_instance.lifecycle_generation;
                 let spawn_state = state.clone();
                 let claude_store_pin = response_instance.selected_claude_store_pin();
@@ -1197,6 +1198,7 @@ pub(crate) async fn spawn_structured_session(
                                     workspace_info,
                                     source_profile: source_profile_for_spawn,
                                     yolo_mode,
+                                    has_always_yolo_origin,
                                     acp_mode_id,
                                     agent_command_override: command_override,
                                     seed_history_replay,

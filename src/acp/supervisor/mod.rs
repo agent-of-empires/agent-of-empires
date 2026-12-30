@@ -677,6 +677,8 @@ pub struct SpawnRequest {
     /// row before and after the handshake (#4116).
     pub source_profile: Option<String>,
     pub yolo_mode: bool,
+    /// The stored tool history may carry forced Yolo rather than user intent.
+    pub has_always_yolo_origin: bool,
     /// Explicit ACP mode applied after the handshake; wins over `yolo_mode`.
     pub acp_mode_id: Option<String>,
     pub agent_command_override: Option<AgentCommandOverride>,

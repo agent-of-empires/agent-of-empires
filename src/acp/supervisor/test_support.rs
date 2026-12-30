@@ -694,6 +694,7 @@ pub fn spawn_request(session_id: &str) -> SpawnRequest {
         workspace_info: None,
         source_profile: None,
         yolo_mode: false,
+        has_always_yolo_origin: false,
         acp_mode_id: None,
         agent_command_override: None,
         claude_store_pin: None,

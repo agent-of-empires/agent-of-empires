@@ -1360,6 +1360,9 @@ pub struct Instance {
     /// it is left for retirement ([`container::DestinationContainerDeferred`]).
     #[serde(skip)]
     pub terminal_destination_preflight: bool,
+    /// A target sandbox is being prepared before the outgoing agent's YOLO is cleared on disk.
+    #[serde(skip)]
+    pub suppress_launch_yolo: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_started_at: Option<std::time::SystemTime>,

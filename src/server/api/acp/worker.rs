@@ -1302,13 +1302,12 @@ pub async fn get_option_catalog() -> impl IntoResponse {
     Json(catalog).into_response()
 }
 
-/// Validate a switch target before the current worker is torn down, returning
-/// the agent the session is switching away from.
+/// Validate the target and determine whether leaving the current agent clears Yolo.
 async fn check_switch_target(
     state: &AppState,
     instance: &crate::session::Instance,
     target: &str,
-) -> Result<String, Response> {
+) -> Result<(String, bool), Response> {
     if !state
         .acp_supervisor
         .agent_is_valid_switch_target(
@@ -1331,7 +1330,10 @@ async fn check_switch_target(
         )
             .into_response());
     }
-    let from_agent = pick_agent(state, instance, instance.agent_name.as_deref()).await;
+    let from_agent = match state.acp_supervisor.worker_agent_key(&instance.id).await {
+        Some(agent) => agent,
+        None => pick_agent(state, instance, instance.agent_name.as_deref()).await,
+    };
     if from_agent == target {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1339,7 +1341,23 @@ async fn check_switch_target(
         )
             .into_response());
     }
-    Ok(from_agent)
+    let profile = instance.source_profile.clone();
+    let config_path = instance.repo_config_path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            &profile,
+            &config_path,
+        );
+        let clear_yolo = crate::acp::runs_always_yolo(
+            &from_agent,
+            crate::session::View::Structured,
+            &config.session.agent_acp_cmd,
+            &config.session.agent_detect_as,
+        );
+        (from_agent, clear_yolo)
+    })
+    .await
+    .map_err(|error| launch_error_response("agent switch configuration", &error.into()))
 }
 
 async fn complete_agent_switch(
@@ -1349,6 +1367,7 @@ async fn complete_agent_switch(
     target: &str,
     model: Option<&str>,
     launch_epoch: u64,
+    clear_yolo: bool,
 ) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
     let exclusion =
         crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), id, true).await?;
@@ -1359,7 +1378,7 @@ async fn complete_agent_switch(
             .await,
         crate::session::LifecycleReservationError::Superseded
     );
-    persist_agent_switch(store, id, target, model, exclusion).await
+    persist_agent_switch(store, id, target, model, exclusion, clear_yolo).await
 }
 
 async fn persist_agent_switch(
@@ -1368,6 +1387,7 @@ async fn persist_agent_switch(
     target: &str,
     model: Option<&str>,
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
+    clear_yolo: bool,
 ) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
     use crate::session::SessionStore;
     let id = id.to_owned();
@@ -1383,6 +1403,7 @@ async fn persist_agent_switch(
             instance.acp_session_id = None;
             instance.import_pending = None;
             instance.acp_effort = None;
+            instance.yolo_mode &= !clear_yolo;
             if !instance.yolo_mode {
                 instance.acp_mode_id = None;
             }
@@ -1444,8 +1465,8 @@ pub async fn switch_acp_agent(
     if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
         return refused;
     }
-    let from_agent = match check_switch_target(&state, &instance, &target).await {
-        Ok(agent) => agent,
+    let (from_agent, clear_yolo) = match check_switch_target(&state, &instance, &target).await {
+        Ok(decision) => decision,
         Err(resp) => return resp,
     };
     let instance =
@@ -1457,6 +1478,13 @@ pub async fn switch_acp_agent(
         Ok(store) => store,
         Err(response) => return response,
     };
+    let mut switched = instance.clone();
+    switched.yolo_mode &= !clear_yolo;
+    switched.suppress_launch_yolo = clear_yolo;
+    if !switched.yolo_mode {
+        switched.acp_mode_id = None;
+    }
+
     // Sandbox login admission of the launch below, which runs `target`: refused here, a
     // switch leaves the running worker alone. The container ensure after the stop checks
     // again, on the same target. It resolves a `before_start` hook the cheap decision cannot
@@ -1464,7 +1492,7 @@ pub async fn switch_acp_agent(
     // launch below reuses it.
     let exclusion = match crate::server::acp_sandbox::admit_sandbox_launch(
         native.clone(),
-        instance.clone(),
+        switched.clone(),
         exclusion,
         Some(target.clone()),
         Vec::new(),
@@ -1497,12 +1525,11 @@ pub async fn switch_acp_agent(
         }
     }
 
-    // Admitted on the allowlist of `target`, the agent this launch runs: the stored agent
-    // changes only after the spawn, in `persist_agent_switch`.
+    // Apply the target's permission setting before setting up its sandbox.
     let (sandbox_info, exclusion) =
         match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
             native.clone(),
-            instance.clone(),
+            switched.clone(),
             exclusion,
             Some(target.clone()),
             Vec::new(),
@@ -1514,7 +1541,6 @@ pub async fn switch_acp_agent(
         };
 
     let model = req.model.clone();
-    let mut switched = instance.clone();
     switched.agent_name = Some(target.clone());
 
     // A new backend starts a fresh session. Effort and mode vocabularies are
@@ -1530,11 +1556,7 @@ pub async fn switch_acp_agent(
         model: model.clone(),
         effort: None,
         effort_explicit: false,
-        acp_mode_id: if instance.yolo_mode {
-            instance.acp_mode_id.clone()
-        } else {
-            None
-        },
+        acp_mode_id: switched.acp_mode_id.clone(),
         model_config: Default::default(),
         stored_acp_session_id: None,
         fork_from: None,
@@ -1543,7 +1565,8 @@ pub async fn switch_acp_agent(
         sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Fresh,
         claude_store_pin: None,
         proxy: None,
-        ..spawn_request_for(&instance, target.clone(), sandbox_info)
+        has_always_yolo_origin: instance.has_always_yolo_origin(),
+        ..spawn_request_for(&switched, target.clone(), sandbox_info)
     };
     if let Some(resp) = refuse_if_stored_row_shelved(&state, &instance).await {
         return resp;
@@ -1565,16 +1588,23 @@ pub async fn switch_acp_agent(
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
         return supervisor_error_response("spawn failed", &e);
     }
-    let _exclusion =
-        match complete_agent_switch(&state, native, &id, &target, model.as_deref(), launch_epoch)
-            .await
-        {
-            Ok(exclusion) => exclusion,
-            Err(error) if is_store_write_failure(&error) => {
-                return persist_failure_response(&state, &id, "agent switch", &error).await;
-            }
-            Err(error) => return launch_error_response("agent switch completion", &error),
-        };
+    let _exclusion = match complete_agent_switch(
+        &state,
+        native,
+        &id,
+        &target,
+        model.as_deref(),
+        launch_epoch,
+        clear_yolo,
+    )
+    .await
+    {
+        Ok(exclusion) => exclusion,
+        Err(error) if is_store_write_failure(&error) => {
+            return persist_failure_response(&state, &id, "agent switch", &error).await;
+        }
+        Err(error) => return launch_error_response("agent switch completion", &error),
+    };
     crate::telemetry::consent::bump(&state.telemetry_structured.agent_switches);
 
     let reason = req
@@ -3554,16 +3584,24 @@ mod tests {
         use crate::session::test_support::isolate_app_dir;
         let profile = "default";
 
-        // (requested model, yolo, what both stores must hold afterwards)
-        for (requested, yolo, expected) in [
-            (Some("gpt-5.6-sol"), false, Some("gpt-5.6-sol")),
-            (None, true, None),
+        for (requested, tool, outgoing, yolo, clears_yolo) in [
+            (Some("gpt-5.6-sol"), "claude", "claude", false, false),
+            (None, "pi", "claude", true, false),
+            (None, "claude", "work-pi", true, true),
         ] {
             let _tmp = isolate_app_dir();
+            crate::session::config::update_config(|config| {
+                config
+                    .session
+                    .agent_detect_as
+                    .insert("work-pi".into(), "pi".into());
+            })
+            .unwrap();
             let mut inst = crate::session::Instance::new("claude", "/tmp/aoe-switch-model");
             inst.view = crate::session::View::Structured;
             inst.source_profile = profile.into();
-            inst.agent_name = Some("claude".to_string());
+            inst.tool = tool.into();
+            inst.agent_name = Some(outgoing.into());
             inst.agent_model = Some("claude-fable-5-1".to_string());
             inst.acp_effort = Some("high".to_string());
             inst.acp_mode_id = Some("plan".to_string());
@@ -3578,6 +3616,10 @@ mod tests {
 
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             let launch_row = find_instance(&state, &id).await.unwrap();
+            let (_, clear_yolo) = check_switch_target(&state, &launch_row, "codex")
+                .await
+                .unwrap();
+            assert_eq!(clear_yolo, clears_yolo, "switching from {outgoing}");
             let exclusion =
                 crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
                     .await
@@ -3585,29 +3627,32 @@ mod tests {
             let (native, exclusion) = launch_store_for(&state, &launch_row, exclusion)
                 .await
                 .unwrap();
-            let _exclusion = persist_agent_switch(native, &id, "codex", requested, exclusion)
-                .await
-                .unwrap();
+            let _exclusion =
+                persist_agent_switch(native, &id, "codex", requested, exclusion, clear_yolo)
+                    .await
+                    .unwrap();
 
             let on_disk = crate::server::test_support::load_instances_from_disk_for_test(profile);
             let stored = on_disk.iter().find(|i| i.id == id).expect("seeded row");
             assert_eq!(stored.agent_name.as_deref(), Some("codex"));
             assert_eq!(
                 stored.agent_model.as_deref(),
-                expected,
+                requested,
                 "requested {requested:?}: the disk row is what a restart reads"
             );
             assert_eq!(stored.acp_session_id, None);
             assert_eq!(stored.acp_effort, None);
             // yolo keeps the explicit mode, else the new agent's bypass mode wins
-            let kept = yolo.then(|| "plan".to_string());
+            assert_eq!(stored.yolo_mode, yolo && !clear_yolo);
+            let kept = (yolo && !clear_yolo).then(|| "plan".to_string());
             assert_eq!(stored.acp_mode_id, kept);
             assert!(stored.terminal_rebind_pending);
 
             let memory = state.instances.read().await;
             let live = memory.iter().find(|i| i.id == id).expect("instance");
-            assert_eq!(live.agent_model.as_deref(), expected);
+            assert_eq!(live.agent_model.as_deref(), requested);
             assert_eq!(live.agent_name.as_deref(), Some("codex"));
+            assert_eq!(live.yolo_mode, stored.yolo_mode);
         }
     }
 
