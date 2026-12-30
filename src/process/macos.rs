@@ -1880,6 +1880,8 @@ impl AuditToken {
 
 unsafe extern "C" {
     static mach_task_self_: libc::mach_port_t;
+    fn mach_host_self() -> libc::mach_port_t;
+    static vm_kernel_page_size: libc::vm_size_t;
     fn task_name_for_pid(
         task: libc::mach_port_t,
         pid: libc::pid_t,
@@ -2672,178 +2674,214 @@ fn prime_launch_marker(
             .any(|entry| entry == marker.as_bytes()))
 }
 
-/// Sample system memory via `sysctl` and `vm_stat`, matching this module's
-/// existing shell-out convention. Populates total/available RAM and the native
-/// memory-pressure level; PSI has no macOS analogue and stays `None`.
-pub(super) fn sample_memory() -> super::metrics::MemorySample {
-    // A vm_stat failure alone would otherwise read as a false 100% used.
-    let (total_bytes, available_bytes) = match (
-        sysctl_u64("hw.memsize"),
-        read_vm_stat().and_then(|s| parse_vm_stat_available(&s)),
-    ) {
-        (Some(total), Some(available)) => (total, available),
-        _ => (0, 0),
+/// Reads a fixed-size `sysctl` value.
+///
+/// # Safety
+/// `name` must return exactly `T`, whose fields must accept every bit pattern.
+unsafe fn sysctl_value<T: Copy>(name: &std::ffi::CStr) -> Option<T> {
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    let mut length = std::mem::size_of::<T>();
+    // SAFETY: the name is NUL-terminated; the buffer holds `length` bytes.
+    let result = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
     };
+    // SAFETY: a full-length success initialized the whole value.
+    (result == 0 && length == std::mem::size_of::<T>()).then(|| unsafe { value.assume_init() })
+}
+
+/// Cached because each `mach_host_self` call takes another reference on the port.
+static HOST_PORT: std::sync::LazyLock<libc::mach_port_t> =
+    // SAFETY: the call takes no arguments.
+    std::sync::LazyLock::new(|| unsafe { mach_host_self() });
+
+/// Free plus inactive memory; an approximation, so the band uses the native pressure level.
+fn available_memory() -> Option<u64> {
+    // Zeroed: an older kernel fills only a prefix.
+    let mut stats = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: `count` is the capacity of `stats` in integers.
+    let result = unsafe {
+        libc::host_statistics64(
+            *HOST_PORT,
+            libc::HOST_VM_INFO64,
+            stats.as_mut_ptr().cast(),
+            &mut count,
+        )
+    };
+    let required = (std::mem::offset_of!(libc::vm_statistics64, speculative_count)
+        + std::mem::size_of::<libc::natural_t>())
+        / std::mem::size_of::<libc::integer_t>();
+    if result != libc::KERN_SUCCESS || (count as usize) < required {
+        return None;
+    }
+    // SAFETY: every field is an integer, so zeroed or kernel-written bytes are valid.
+    let stats = unsafe { stats.assume_init() };
+    // The kernel's free count includes speculative pages; `vm_stat`'s does not.
+    let pages = u64::from(stats.free_count.saturating_sub(stats.speculative_count))
+        + u64::from(stats.inactive_count);
+    // SAFETY: set by libSystem before `main`, never written afterwards. Under Rosetta
+    // the process page size differs from the one these counts use.
+    let page_size = unsafe { vm_kernel_page_size } as u64;
+    Some(pages.saturating_mul(page_size))
+}
+
+/// Total RAM, available RAM and the native memory-pressure level; PSI has no macOS analogue.
+pub(super) fn sample_memory() -> super::metrics::MemorySample {
+    // An unknown available figure alone would otherwise read as a false 100% used.
+    let (total_bytes, available_bytes) =
+        // SAFETY: hw.memsize is a uint64_t.
+        match (unsafe { sysctl_value::<u64>(c"hw.memsize") }, available_memory()) {
+            (Some(total), Some(available)) => (total, available),
+            _ => (0, 0),
+        };
 
     super::metrics::MemorySample {
         total_bytes,
         available_bytes,
         psi_mem_some_avg10: None,
         psi_io_some_avg10: None,
-        macos_pressure_level: sysctl_u64("kern.memorystatus_vm_pressure_level").map(|v| v as u8),
+        // SAFETY: the pressure level is a uint32_t.
+        macos_pressure_level: unsafe {
+            sysctl_value::<u32>(c"kern.memorystatus_vm_pressure_level")
+        }
+        .map(|level| level as u8),
     }
+}
+
+/// Cumulative `(total, idle)` CPU ticks over every core. Unlike `host_statistics`,
+/// this is not rate limited to a cached reading.
+fn host_cpu_ticks() -> Option<(u64, u64)> {
+    let mut cpus = 0;
+    let mut info: libc::processor_info_array_t = std::ptr::null_mut();
+    let mut length = 0;
+    // SAFETY: the out parameters are writable.
+    let result = unsafe {
+        libc::host_processor_info(
+            *HOST_PORT,
+            libc::PROCESSOR_CPU_LOAD_INFO,
+            &mut cpus,
+            &mut info,
+            &mut length,
+        )
+    };
+    if result != libc::KERN_SUCCESS {
+        return None;
+    }
+    let reading = (!info.is_null()
+        && cpus > 0
+        && cpus.checked_mul(libc::CPU_STATE_MAX as u32) == Some(length))
+    .then(|| {
+        // SAFETY: the kernel returned `length` integers, one record per CPU.
+        let ticks = unsafe { std::slice::from_raw_parts(info.cast::<u32>(), length as usize) };
+        let (mut total, mut idle) = (0, 0);
+        for cpu in ticks.as_chunks::<{ libc::CPU_STATE_MAX as usize }>().0 {
+            total += cpu.iter().map(|&ticks| u64::from(ticks)).sum::<u64>();
+            idle += u64::from(cpu[libc::CPU_STATE_IDLE as usize]);
+        }
+        (total, idle)
+    });
+    // SAFETY: the kernel allocated the array in this task for the caller to release.
+    unsafe {
+        libc::vm_deallocate(
+            mach_task_self_,
+            info as libc::vm_address_t,
+            length as usize * std::mem::size_of::<libc::integer_t>(),
+        );
+    }
+    reading
 }
 
 pub(super) fn sample_system() -> super::metrics::SystemReading {
-    let cpu = Command::new("ps")
-        .args(["-A", "-o", "%cpu="])
-        .output()
-        .ok()
-        .map(|output| {
-            let total_percent: f64 = String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter_map(|line| line.trim().parse::<f64>().ok())
-                .sum();
-            let cpus = std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1);
-            (total_percent / 100.0 / cpus as f64).clamp(0.0, 1.0)
-        });
-    let load = sysctl_string("vm.loadavg").and_then(|value| {
-        let values: Vec<f64> = value
-            .replace(['{', '}'], "")
-            .split_whitespace()
-            .filter_map(|part| part.parse().ok())
-            .collect();
-        (values.len() >= 3).then(|| [values[0], values[1], values[2]])
-    });
-    let swap = sysctl_string("vm.swapusage")
-        .map(|value| parse_swap(&value))
-        .unwrap_or((0, 0));
-    (None, cpu, load, swap)
+    let mut load = [0.0; 3];
+    // SAFETY: `load` has room for the three values asked for.
+    let load = (unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } == 3).then_some(load);
+    // SAFETY: vm.swapusage returns xsw_usage, containing only integers.
+    let swap = unsafe { sysctl_value::<libc::xsw_usage>(c"vm.swapusage") }
+        .map_or((0, 0), |usage| (usage.xsu_total, usage.xsu_used));
+    (host_cpu_ticks(), load, swap)
 }
 
-pub(super) fn process_snapshot() -> Vec<super::metrics::ProcessRecord> {
-    let Ok(output) = Command::new("ps")
-        .args(["-axo", "pid=,ppid=,rss=,time=,lstart="])
-        .output()
-    else {
-        return Vec::new();
+/// Seconds per Mach absolute time unit, the unit of `proc_taskinfo` CPU times.
+#[allow(deprecated)] // libc points to the `mach2` crate, which is not a dependency.
+fn mach_tick_seconds() -> f64 {
+    let mut timebase = std::mem::MaybeUninit::<libc::mach_timebase_info>::zeroed();
+    // SAFETY: the call fills the struct and cannot fail for a valid pointer.
+    let timebase = unsafe {
+        libc::mach_timebase_info(timebase.as_mut_ptr());
+        timebase.assume_init()
     };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(parse_process_record)
-        .collect()
+    f64::from(timebase.numer) / f64::from(timebase.denom) / 1e9
 }
 
-fn parse_process_record(line: &str) -> Option<super::metrics::ProcessRecord> {
-    let fields: Vec<&str> = line.split_whitespace().collect();
-    let started_at = fields.get(4..)?;
-    if started_at.is_empty() {
+/// The BSD identity and task counters come from the same process, even if a PID is reused.
+fn metric_process(pid: libc::pid_t, tick_seconds: f64) -> Option<super::metrics::ProcessRecord> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskallinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_taskallinfo>() as libc::c_int;
+    // SAFETY: the buffer holds `size` bytes.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKALLINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
         return None;
     }
+    // SAFETY: a full-size read initialized the whole struct.
+    let info = unsafe { info.assume_init() };
+    let start_id = info
+        .pbsd
+        .pbi_start_tvsec
+        .checked_mul(1_000_000)?
+        .checked_add(info.pbsd.pbi_start_tvusec)?;
     Some(super::metrics::ProcessRecord {
-        pid: fields.first()?.parse().ok()?,
-        ppid: fields.get(1)?.parse().ok()?,
-        rss_bytes: fields.get(2)?.parse::<u64>().ok()?.saturating_mul(1024),
-        cpu_seconds: parse_ps_time(fields.get(3)?)?,
-        start_id: stable_process_start_id(started_at),
+        pid: info.pbsd.pbi_pid,
+        ppid: info.pbsd.pbi_ppid,
+        start_id,
+        rss_bytes: info.ptinfo.pti_resident_size,
+        cpu_seconds: (info.ptinfo.pti_total_user as f64 + info.ptinfo.pti_total_system as f64)
+            * tick_seconds,
     })
 }
 
-fn stable_process_start_id(fields: &[&str]) -> u64 {
-    fields
-        .iter()
-        .flat_map(|field| field.bytes().chain(std::iter::once(0)))
-        .fold(0xcbf29ce484222325, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-        })
-}
-
-fn parse_swap(value: &str) -> (u64, u64) {
-    let parse = |label: &str| {
-        let raw = value
-            .split_whitespace()
-            .skip_while(|part| *part != label)
-            .nth(2)?;
-        let (number, multiplier) = if let Some(number) = raw.strip_suffix('G') {
-            (number, 1u64 << 30)
-        } else if let Some(number) = raw.strip_suffix('M') {
-            (number, 1u64 << 20)
-        } else if let Some(number) = raw.strip_suffix('K') {
-            (number, 1u64 << 10)
-        } else {
-            (raw, 1)
-        };
-        Some((number.parse::<f64>().ok()? * multiplier as f64) as u64)
-    };
-    (parse("total").unwrap_or(0), parse("used").unwrap_or(0))
-}
-
-fn parse_ps_time(value: &str) -> Option<f64> {
-    let (days, clock) = if let Some((days, clock)) = value.split_once('-') {
-        (days.parse::<f64>().ok()?, clock)
-    } else {
-        (0.0, value)
-    };
-    let parts: Vec<f64> = clock
-        .split(':')
-        .map(str::parse)
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let seconds = match parts.as_slice() {
-        [minutes, seconds] => minutes * 60.0 + seconds,
-        [hours, minutes, seconds] => hours * 3600.0 + minutes * 60.0 + seconds,
-        _ => return None,
-    };
-    Some(days * 86_400.0 + seconds)
-}
-
-fn sysctl_string(key: &str) -> Option<String> {
-    let out = Command::new("sysctl").args(["-n", key]).output().ok()?;
-    if !out.status.success() {
-        return None;
+/// Exited or unreadable processes are omitted, never fabricated as zero usage.
+pub(super) fn process_snapshot() -> Vec<super::metrics::ProcessRecord> {
+    // SAFETY: a null buffer asks for the PID count, not the byte count.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return Vec::new();
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
-}
-
-fn sysctl_u64(key: &str) -> Option<u64> {
-    sysctl_string(key)?.parse().ok()
-}
-
-fn read_vm_stat() -> Option<String> {
-    let out = Command::new("vm_stat").output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// (free + inactive) pages; an approximation, so the band uses the native pressure level.
-fn parse_vm_stat_available(vm_stat: &str) -> Option<u64> {
-    let page_size = parse_vm_stat_page_size(vm_stat)?;
-    let free = parse_vm_stat_pages(vm_stat, "Pages free")?;
-    let inactive = parse_vm_stat_pages(vm_stat, "Pages inactive")?;
-    Some((free + inactive).saturating_mul(page_size))
-}
-
-fn parse_vm_stat_page_size(vm_stat: &str) -> Option<u64> {
-    let line = vm_stat.lines().next()?;
-    let after = line.split("page size of").nth(1)?;
-    after.split_whitespace().next()?.parse().ok()
-}
-
-fn parse_vm_stat_pages(vm_stat: &str, key: &str) -> Option<u64> {
-    for line in vm_stat.lines() {
-        let Some((name, rest)) = line.split_once(':') else {
-            continue;
+    let mut pids = vec![0 as libc::pid_t; count as usize + 32];
+    for _ in 0..3 {
+        let Ok(bytes) = i32::try_from(std::mem::size_of_val(pids.as_slice())) else {
+            return Vec::new();
         };
-        if name.trim() != key {
-            continue;
+        // SAFETY: the buffer has `bytes` writable bytes. The return value counts PIDs.
+        let read = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        if read <= 0 {
+            return Vec::new();
         }
-        return rest.trim().trim_end_matches('.').parse().ok();
+        if (read as usize) < pids.len() {
+            pids.truncate(read as usize);
+            let tick = mach_tick_seconds();
+            return pids
+                .into_iter()
+                .filter(|pid| *pid > 0)
+                .filter_map(|pid| metric_process(pid, tick))
+                .collect();
+        }
+        pids.resize(pids.len() * 2, 0);
     }
-    None
+    Vec::new()
 }
 
 /// `kern.boottime` shifts on clock steps; the session UUID does not.
@@ -3261,6 +3299,65 @@ mod tests {
             ps_lstart(own.started).unwrap(),
             String::from_utf8(output.stdout).unwrap().trim()
         );
+    }
+
+    #[test]
+    fn the_sampler_reads_the_kernel_in_its_own_units() {
+        if std::env::var_os("AOE_TEST_KERNEL_METRICS").is_none() {
+            let empty_path = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env("AOE_TEST_KERNEL_METRICS", "1")
+                .env("PATH", empty_path.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let cpu_seconds = || {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+            // SAFETY: getrusage fills the struct.
+            let usage = unsafe {
+                assert_eq!(libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()), 0);
+                usage.assume_init()
+            };
+            [usage.ru_utime, usage.ru_stime]
+                .map(|time| time.tv_sec as f64 + f64::from(time.tv_usec) / 1e6)
+                .iter()
+                .sum::<f64>()
+        };
+        // Enough CPU time that a missing Mach timebase conversion cannot pass.
+        while cpu_seconds() < 0.2 {
+            std::hint::black_box((0..100_000u64).sum::<u64>());
+        }
+        let before = cpu_seconds();
+        let processes = process_snapshot();
+        let after = cpu_seconds();
+        let own = processes
+            .iter()
+            .find(|process| process.pid == std::process::id())
+            .unwrap();
+        assert_eq!(own.ppid, std::os::unix::process::parent_id());
+        assert!(own.rss_bytes > 1 << 20, "{own:?}");
+        assert!(
+            (before * 0.8..=after * 1.2).contains(&own.cpu_seconds),
+            "{before} {} {after}",
+            own.cpu_seconds
+        );
+
+        let memory = sample_memory();
+        assert!(
+            0 < memory.available_bytes && memory.available_bytes < memory.total_bytes,
+            "{memory:?}"
+        );
+        assert!(memory.macos_pressure_level.is_some());
+        let (ticks, load, _) = sample_system();
+        let (total, idle) = ticks.unwrap();
+        assert!(idle < total && load.is_some());
     }
 
     #[test]

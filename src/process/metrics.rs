@@ -147,12 +147,8 @@ pub(super) struct ProcessRecord {
     pub(super) cpu_seconds: f64,
 }
 
-pub(super) type SystemReading = (
-    Option<(u64, u64)>,
-    Option<f64>,
-    Option<[f64; 3]>,
-    (u64, u64),
-);
+/// Cumulative host CPU `(total, idle)` ticks, load averages, swap `(total, used)` bytes.
+pub(super) type SystemReading = (Option<(u64, u64)>, Option<[f64; 3]>, (u64, u64));
 
 #[derive(Default)]
 pub struct MetricsSampler {
@@ -199,10 +195,14 @@ impl PaneRoots {
 impl MetricsSampler {
     pub fn sample(&mut self, instances: &[Instance]) -> MetricsSnapshot {
         let now = Instant::now();
+        let span = tracing::debug_span!(
+            target: "process.metrics", "metrics.sample", duration_ms = tracing::field::Empty
+        );
+        let _entered = span.enter();
         let elapsed = self.last_at.map(|at| now.duration_since(at).as_secs_f64());
         let memory = sample_memory();
-        let (host_cpu, direct_cpu, load_average, swap) = sample_system();
-        let cpu_fraction = direct_cpu.or_else(|| {
+        let (host_cpu, load_average, swap) = sample_system();
+        let cpu_fraction =
             self.last_host_cpu
                 .zip(host_cpu)
                 .and_then(|((old_total, old_idle), (total, idle))| {
@@ -211,8 +211,7 @@ impl MetricsSampler {
                     (total_delta > 0).then(|| {
                         (total_delta.saturating_sub(idle_delta)) as f64 / total_delta as f64
                     })
-                })
-        });
+                });
 
         let processes = process_snapshot();
         // `Err` means tmux could not answer, so the previous snapshot stands.
@@ -237,6 +236,9 @@ impl MetricsSampler {
             .iter()
             .map(|p| ((p.pid, p.start_id), p.cpu_seconds))
             .collect();
+        let duration_ms = now.elapsed().as_secs_f64() * 1000.0;
+        span.record("duration_ms", duration_ms);
+        tracing::debug!(target: "process.metrics", duration_ms, "metrics.sample");
 
         MetricsSnapshot {
             memory,
@@ -460,7 +462,7 @@ fn sample_system() -> SystemReading {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        (None, None, None, (0, 0))
+        (None, None, (0, 0))
     }
 }
 

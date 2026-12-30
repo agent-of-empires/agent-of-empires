@@ -3135,7 +3135,7 @@ pub(super) fn sample_system() -> super::metrics::SystemReading {
     };
     let total = field("SwapTotal:");
     let free = field("SwapFree:");
-    (cpu, None, load, (total, total.saturating_sub(free)))
+    (cpu, load, (total, total.saturating_sub(free)))
 }
 
 pub(super) fn process_snapshot() -> Vec<super::metrics::ProcessRecord> {

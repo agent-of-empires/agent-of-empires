@@ -176,6 +176,7 @@ pub const KNOWN_SUB_TARGETS: &[&str] = &[
     "process.reap",
     "process.ppid",
     "process.systemd",
+    "process.metrics",
     "update.fetch",
     "update.cache",
     "update.parse",
