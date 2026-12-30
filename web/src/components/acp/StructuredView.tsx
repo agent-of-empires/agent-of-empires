@@ -737,8 +737,9 @@ function ComposerDock({
   };
   return (
     <>
-      {/* A wide window has no line above the message box, so its distance to a notice comes from here. */}
-      <div className="md:pb-3 md:empty:hidden">
+      {/* A wide window has no line above the message box, so its distance to a notice comes from here. A dialog in
+          here covers the page and takes no room. */}
+      <div className="md:has-[>:not([role=dialog])]:pb-3">
         <UsageLimitSection
           sessionId={sessionId}
           sessionTitle={view.sessionTitle?.(sessionId)}
