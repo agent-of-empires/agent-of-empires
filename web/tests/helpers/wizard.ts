@@ -15,6 +15,7 @@ export async function openWizard(page: Page) {
     .getByRole("button", { name: /New session/ })
     .filter({ visible: true })
     .first();
+  await expect(page.locator("html[data-shortcuts-ready]")).toBeAttached();
   // Pressed on the button, not the body: a new composer takes focus back from the body, and the "n" with it.
   await newSession.press("n");
   await expect(page.getByTestId("session-wizard")).toBeVisible();
