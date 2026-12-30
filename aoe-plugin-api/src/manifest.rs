@@ -3192,13 +3192,13 @@ impl PluginManifest {
                     ),
                 );
                 check(
-                    self.api_version >= 75
+                    self.api_version >= 76
                         || profile
                             .tool_presentations
                             .values()
                             .all(|d| d.output_format.is_none()),
                     format!(
-                        "agent_integrations[{i}].profile.tool_presentations.output_format requires api_version >= 75"
+                        "agent_integrations[{i}].profile.tool_presentations.output_format requires api_version >= 76"
                     ),
                 );
                 check(

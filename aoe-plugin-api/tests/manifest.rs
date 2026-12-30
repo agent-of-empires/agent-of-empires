@@ -1720,8 +1720,8 @@ fn tool_presentations_are_validated() {
         ),
         (
             table("Wake", "output_format = \"markdown\""),
-            74,
-            "output_format requires api_version >= 75",
+            75,
+            "output_format requires api_version >= 76",
         ),
         (format!("{PROFILE}{titles}"), 74, "at most 32 tools"),
         (table(&"x".repeat(65), ""), 74, "at most 64 bytes"),
@@ -1827,7 +1827,7 @@ fn tool_presentations_are_validated() {
         ),
     );
     parse(74, &ok);
-    parse(75, &table("Wake", "output_format = \"markdown\""));
+    parse(76, &table("Wake", "output_format = \"markdown\""));
     for (body, api, want) in cases {
         let errors = invalid(api, &body);
         assert!(
