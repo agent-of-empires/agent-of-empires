@@ -380,7 +380,7 @@ async fn run(
         }
         Some(Commands::Agents { command }) => {
             return exit_zero(match command {
-                None => cli::agents::run(),
+                None => cli::agents::run(cli.profile.as_deref().unwrap_or_default()),
                 Some(cli::agents::AgentsCommand::Detect(args)) => cli::agents::run_detect(args),
             })
         }

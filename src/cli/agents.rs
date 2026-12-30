@@ -32,8 +32,15 @@ pub struct DetectArgs {
 }
 
 #[tracing::instrument(target = "cli.agents", skip_all)]
-pub fn run() -> Result<()> {
-    let config = crate::session::Config::load_or_warn();
+pub fn run(profile: &str) -> Result<()> {
+    // Without a named profile this answers from the global config alone, as `settings explain`
+    // does; `resolve_config` would read the default profile instead.
+    let config = if profile.is_empty() {
+        crate::session::Config::load_or_warn()
+    } else {
+        crate::session::resolve_existing_profile(profile)?;
+        crate::session::config::profile_config::resolve_config_or_warn(profile)
+    };
     let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
     let available_list = available.available_list();
     let colorize = crate::cli::color_enabled();

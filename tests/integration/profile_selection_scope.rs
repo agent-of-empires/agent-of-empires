@@ -132,6 +132,33 @@ fn settings_explain_answers_for_the_named_profile() {
 
 #[test]
 #[serial]
+fn agents_answers_for_the_named_profile() {
+    let home = hermetic_home();
+    let (home, socket) = (home.path(), tmux_socket());
+    let refused = run_aoe(home, &socket, "", &["-p", "work", "agents"]);
+    let refusal = String::from_utf8_lossy(&refused.stderr);
+    assert!(refusal.contains("'work' does not exist"), "{refusal}");
+
+    create_profile("work").expect("work");
+    // A custom agent counts as installed under its name, whatever is on PATH.
+    let work = "session.custom_agents.droid = 'true'\n";
+    std::fs::write(app_dir(home).join("profiles/work/config.toml"), work).expect("work config");
+    for (variable, args, installed) in [
+        ("", &["-p", "work", "agents"][..], true),
+        ("work", &["agents"][..], true),
+        ("", &["agents"][..], false),
+    ] {
+        let answer = aoe(home, &socket, variable, args);
+        let row = answer
+            .lines()
+            .find(|line| line.split_whitespace().nth(1) == Some("droid"))
+            .expect("a droid row");
+        assert_eq!(!row.contains("not installed"), installed, "{answer}");
+    }
+}
+
+#[test]
+#[serial]
 fn settings_explain_says_what_it_ignores_in_a_profile_config() {
     let home = hermetic_home();
     let (home, socket) = (home.path(), tmux_socket());
