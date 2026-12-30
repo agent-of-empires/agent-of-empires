@@ -5,6 +5,7 @@ import { requestComposerPrefill } from "../../lib/composerPrefill";
 import { getSessionFile, type SessionFileResponse } from "../../lib/api";
 import { fileDraftKey, getFileDraft } from "../../lib/fileEditGuard";
 import { useWebSettings } from "../../hooks/useWebSettings";
+import { useLatestRef } from "../../hooks/useLatestRef";
 import { extensionToLanguage } from "./comments/language";
 import { BinaryFileView } from "./BinaryFileView";
 import { lazyView } from "../../lib/lazyView";
@@ -21,6 +22,8 @@ interface Props {
   structured?: boolean;
   /** Why this file cannot be edited here, when the Daemon would not say: a read-only dashboard, or an archived or trashed Session. */
   readOnly?: string;
+  /** The loaded file's path in the Files tree, which a symlinked path resolves away from; null outside it. */
+  onTreePath?: (treePath: string | null) => void;
 }
 
 /** A session file: Markdown with a Rendered/Raw toggle, otherwise highlighted source. */
@@ -28,8 +31,9 @@ export function FileContentViewer(props: Props) {
   return <SessionFileViewer key={fileDraftKey(props.sessionId, props.filePath)} {...props} />;
 }
 
-function SessionFileViewer({ sessionId, filePath, onBack, structured, readOnly }: Props) {
+function SessionFileViewer({ sessionId, filePath, onBack, structured, readOnly, onTreePath }: Props) {
   const { settings } = useWebSettings();
+  const reportTreePath = useLatestRef(onTreePath);
   const canEdit = settings.fileEditing && !readOnly;
   // The opened snapshot, frozen so a refetch cannot move the version under a draft.
   // An unsaved draft from before a layout switch reopens the editor.
@@ -55,6 +59,7 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured, readOnly }
       .then((resp) => {
         if (cancelled) return;
         setLoaded({ key, data: resp ?? null, error: resp ? null : "Failed to load file" });
+        if (resp) reportTreePath.current?.(resp.tree_path ?? null);
       })
       .catch(() => {
         if (!cancelled) setLoaded({ key, data: null, error: "Failed to load file" });
@@ -62,7 +67,7 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured, readOnly }
     return () => {
       cancelled = true;
     };
-  }, [sessionId, filePath, key, settings.fileEditing]);
+  }, [sessionId, filePath, key, settings.fileEditing, reportTreePath]);
 
   const current = loaded.key === key ? loaded : { key, data: null, error: null };
   const data = current.data;

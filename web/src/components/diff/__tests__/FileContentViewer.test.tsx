@@ -57,6 +57,18 @@ describe("FileContentViewer", () => {
     expect(container.querySelector("h1")).toBeNull();
   });
 
+  it("tells where a file opened through a symlink sits in the Files tree", async () => {
+    vi.spyOn(api, "getSessionFile").mockResolvedValue({
+      content: "a",
+      is_binary: false,
+      truncated: false,
+      tree_path: "src/a.ts",
+    });
+    const onTreePath = vi.fn();
+    render(<FileContentViewer sessionId="s1" filePath="link/a.ts" onTreePath={onTreePath} />);
+    await waitFor(() => expect(onTreePath).toHaveBeenCalledWith("src/a.ts"));
+  });
+
   it("parks a draft while editing is disabled and restores its opened version on re-enable", async () => {
     const original = { content: "original", version: "v1", is_binary: false, truncated: false };
     const get = vi.spyOn(api, "getSessionFile").mockResolvedValue(original);

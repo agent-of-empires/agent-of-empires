@@ -364,7 +364,7 @@ import { hasStartedBefore } from "./components/acp/startupWait";
 import { DiffPane } from "./components/DiffPane";
 import { FilesPane, type FileTreeProps } from "./components/FilesPane";
 import { isWithin } from "./lib/treePath";
-import { movedSelection, reopenedSelection, repoFolder, treePathOf } from "./components/files/treeSelection";
+import { deletedBy, movedSelection, reopenedSelection, repoFolder, treePathOf } from "./components/files/treeSelection";
 import { FileContentViewer } from "./components/diff/FileContentViewer";
 import { MainViewTabs } from "./components/MainViewTabs";
 import { OPEN_HEADER_MENU_EVENT, type OverflowItem } from "./components/OverflowMenu";
@@ -2402,12 +2402,21 @@ function AppContent({
     [treeSessionActive, treeFolderOf],
   );
 
+  // The tree path the open file's viewer resolved it to: a path through a symlink lands elsewhere in the tree.
+  const openTreePath = useRef<{ path: string; tree: string | null } | null>(null);
+  const handleFileTreePath = useCallback(
+    (tree: string | null) => {
+      if (selectedFilePath) openTreePath.current = { path: selectedFilePath, tree };
+    },
+    [selectedFilePath],
+  );
+
   const handleTreeEntryDeleted = useCallback(
     (path: string) => {
       if (treeSessionActive())
         setSelectedFile((file) => {
-          const treePath = file && treePathOf(file, treeFolderOf);
-          return treePath !== null && isWithin(path, treePath) ? null : file;
+          const resolved = file && openTreePath.current?.path === file.path ? openTreePath.current.tree : null;
+          return file && deletedBy(file, path, treeFolderOf, resolved) ? null : file;
         });
     },
     [treeSessionActive, treeFolderOf],
@@ -3344,6 +3353,7 @@ function AppContent({
                         sessionId={activeSessionId}
                         filePath={selectedFilePath}
                         readOnly={viewerReadOnly}
+                        onTreePath={handleFileTreePath}
                         onBack={handleBackFromFile}
                       />
                     ) : (
@@ -3658,6 +3668,7 @@ function AppContent({
           selectedFileExternal={selectedFileExternal}
           selectedFileFromTree={selectedFile?.fromTree ?? false}
           viewerReadOnly={viewerReadOnly}
+          onFileTreePath={handleFileTreePath}
           selectedRepoName={selectedRepoName}
           selectedFileLine={selectedFileLine}
           revision={openFileRevision}

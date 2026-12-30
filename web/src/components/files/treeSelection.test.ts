@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { movedSelection, reopenedSelection, repoFolder, treePathOf } from "./treeSelection";
+import { deletedBy, movedSelection, reopenedSelection, repoFolder, treePathOf } from "./treeSelection";
 
 const session = {
   project_path: "/ws/",
@@ -46,5 +46,14 @@ describe("tree selection", () => {
     ],
   ])("follows a move %s", (_case, file, from, to, expected) => {
     expect(movedSelection(file, from, to, folderOf)).toEqual(expected);
+  });
+
+  // A file opened through `link`, which points at `src`, resolves to the tree path `src/a.rs`.
+  it.each([
+    ["the link", "link", true],
+    ["its target", "src", true],
+    ["another folder", "lib", false],
+  ])("closes a file opened through a link when %s is deleted, and only then", (_, entry, closed) => {
+    expect(deletedBy({ path: "link/a.rs", external: true }, entry, folderOf, "src/a.rs")).toBe(closed);
   });
 });

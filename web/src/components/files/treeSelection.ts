@@ -46,6 +46,17 @@ export function movedSelection<T extends Selection>(
   return { ...file, path: next, repoName: undefined, external: true, kept: true };
 }
 
+/** Whether deleting tree entry `entry` removes the selection: its own path, or the tree path it resolved to. */
+export function deletedBy(
+  file: Selection,
+  entry: string,
+  folderOf: (repoName: string) => string | null,
+  resolved: string | null,
+): boolean {
+  const path = treePathOf(file, folderOf);
+  return (path !== null && isWithin(entry, path)) || (resolved !== null && isWithin(entry, resolved));
+}
+
 /**
  * Whether opening tree row `path` returns to the open file instead: "tree" for a file the viewer shows, "diff"
  * for a Diff pick, which stays in Diff; null for another file.
