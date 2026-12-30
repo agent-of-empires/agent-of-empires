@@ -2848,7 +2848,7 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
     assert_eq!(std::fs::read(files.join("1/cells.zip")).unwrap(), b"cells");
     let mut root = AttachmentRoot::new(project.path()).unwrap();
     root.numbers = [1].into();
-    assert_eq!(recorded(), [root]);
+    assert_eq!(recorded(), [root.clone()]);
 
     // An agent that is gone gets no prompt, and sending it again saves the file again.
     assert!(supervisor.publish_stopped_if_seq(id, "end_turn", 4));
@@ -2856,6 +2856,8 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
     let status = send("read this").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(!files.join("2").exists());
+    // Another Session can get that number, so it is not this one's.
+    assert_eq!(recorded(), [root]);
 }
 
 fn shot_ref() -> crate::daemon::PromptAttachmentRef {

@@ -22,11 +22,11 @@ pub(crate) const DIR: &str = ".aoe-attachments";
 pub const MAX_BYTES: usize = 10 * 1024 * 1024;
 /// The dashboard shows the first 200 characters of a refusal.
 pub const NOT_SAVED: &str =
-    "AoE could not save the attached files in the project folder. Check its free space and \
-     permissions, and that the Sandbox is running. Then send the files again. The daemon log has \
-     the cause.";
+    "AoE could not put the attached files where the agent can read them. Check the project \
+     folder's free space and permissions, and the Sandbox. Then send the files again. The daemon \
+     log has the cause.";
 /// Names the Session and the file that a numbered directory was made for.
-const MARKER: &str = ".gitignore";
+pub(crate) const MARKER: &str = ".gitignore";
 const MARKER_START: &str = "# Attached in session ";
 /// Held while a file is written, so that it doesn't count as changed before it is whole.
 static WRITING: Mutex<()> = Mutex::new(());
@@ -48,15 +48,11 @@ impl SavedFiles {
         })
     }
 
-    /// The numbers of the files' directories.
-    pub fn numbers(&self) -> BTreeSet<u32> {
-        let dirs = self.paths.values().filter_map(|path| path.parent());
+    /// Keeps the files until the Session is deleted, and returns the numbers of their directories.
+    pub fn keep(mut self) -> BTreeSet<u32> {
+        let paths = std::mem::take(&mut self.paths);
+        let dirs = paths.values().filter_map(|path| path.parent());
         dirs.filter_map(number).collect()
-    }
-
-    /// Keeps the files until the Session is deleted.
-    pub fn keep(mut self) {
-        self.paths.clear();
     }
 }
 
@@ -121,7 +117,7 @@ impl AttachmentRoot {
             None => None,
         };
         let folder = now.as_ref().unwrap_or(&self.checkout).join(&self.path);
-        remove_from(&folder, session_id, &self.numbers).map_err(|error| (folder.join(DIR), error))
+        remove_from(&folder, session_id, &self.numbers)
     }
 }
 
@@ -263,34 +259,53 @@ pub fn missing_note(files: &[AttachmentBlob]) -> String {
 }
 
 /// Removes the files that the Session saved in `folder`. `numbers` are its directories there.
-fn remove_from(folder: &Path, session_id: &str, numbers: &BTreeSet<u32>) -> Result<()> {
-    let Some(worktree) = AnchoredDir::find(folder)? else {
+fn remove_from(folder: &Path, session_id: &str, numbers: &BTreeSet<u32>) -> Result<(), Failure> {
+    let listed = |error| (folder.join(DIR), error);
+    let Some(worktree) = AnchoredDir::find(folder).map_err(listed)? else {
         return Ok(());
     };
     let mut result = Ok(());
-    for dir in numbered(&worktree)? {
-        let marker = match worktree.read_regular(&dir.join(MARKER), 1024) {
-            Ok(marker) => marker.unwrap_or_default(),
-            Err(error) => {
-                if number(&dir).is_some_and(|number| numbers.contains(&number)) {
-                    result = Err(error);
-                }
-                continue;
+    for dir in numbered(&worktree).map_err(listed)? {
+        let marker = dir.join(MARKER);
+        let own = number(&dir).is_some_and(|number| numbers.contains(&number));
+        let (file, removed) = match saved_file(&worktree, &dir) {
+            Ok(Saved::File(name, text)) if marked_session(&text) == Some(session_id) => {
+                let file = dir.join(name);
+                let removed = match is_unchanged(&worktree, &file, session_id, &text) {
+                    Ok(true) => discard(&worktree, &file),
+                    // Without its marker, git shows the changed file.
+                    Ok(false) => discard(&worktree, &marker),
+                    Err(error) => Err(error),
+                };
+                (file, removed)
             }
+            Ok(Saved::Altered) if own => (marker, Err(anyhow::anyhow!("the marker was changed"))),
+            Err(error) if own => (marker, Err(error)),
+            _ => continue,
         };
-        let Some(name) = marked_file(&marker, session_id) else {
-            continue;
-        };
-        let file = dir.join(name);
-        let removed = match is_unchanged(&worktree, &file, session_id, &marker) {
-            Ok(true) => discard(&worktree, &file),
-            // Without its marker, git shows the changed file.
-            Ok(false) => discard(&worktree, &dir.join(MARKER)),
-            Err(error) => Err(error),
-        };
-        result = removed.and(result);
+        result = removed.map_err(|e| (folder.join(file), e)).and(result);
     }
     result
+}
+
+/// What a directory's marker says.
+enum Saved {
+    /// The saved file's name, and the marker.
+    File(String, Vec<u8>),
+    /// It can still hide a file from git.
+    Altered,
+    Unmarked,
+}
+
+fn saved_file(worktree: &AnchoredDir, dir: &Path) -> Result<Saved> {
+    let path = dir.join(MARKER);
+    let text = worktree.read_regular(&path, 1024)?.unwrap_or_default();
+    let name = marked_session(&text).and_then(|session_id| marked_file(&text, session_id));
+    Ok(match name {
+        Some(name) => Saved::File(name, text),
+        None if worktree.regular_lookup(&path)?.is_some() => Saved::Altered,
+        None => Saved::Unmarked,
+    })
 }
 
 /// Whether the file is still the one that was saved.
@@ -306,24 +321,28 @@ fn is_unchanged(
     Ok(text.is_some_and(|text| text.as_bytes() == marker))
 }
 
-/// The files in `folder` that were changed, whichever Session saved them. Git hides them.
-pub(crate) fn changed(folder: &Path) -> Result<Vec<PathBuf>> {
+/// The files in `folder` that were changed, whichever Session saved them. Git hides them until the
+/// marker beside them is deleted, also in `moved`: directories elsewhere that may hold a marker.
+pub(crate) fn changed(folder: &Path, moved: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     let mut changed = Vec::new();
     let Some(worktree) = AnchoredDir::find(folder)? else {
         return Ok(changed);
     };
     let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
-    for dir in numbered(&worktree)? {
-        let marker = worktree.read_regular(&dir.join(MARKER), 1024)?;
-        let marker = marker.unwrap_or_default();
-        let session_id = marked_session(&marker).unwrap_or_default();
-        let Some(name) = marked_file(&marker, session_id) else {
-            // An altered marker can still hide the file from git.
-            if worktree.regular_lookup(&dir.join(MARKER))?.is_some() {
+    let mut dirs = directories(&worktree)?;
+    let marked = |dir: &PathBuf| worktree.regular_exists(&dir.join(MARKER));
+    dirs.extend(moved.into_iter().filter(marked));
+    for dir in dirs {
+        let (name, marker) = match saved_file(&worktree, &dir)? {
+            Saved::File(name, marker) => (name, marker),
+            // Any other directory can have a `.gitignore` of its own.
+            Saved::Altered if number(&dir).is_some() && dir.parent() == Some(DIR.as_ref()) => {
                 changed.push(dir.join(MARKER));
+                continue;
             }
-            continue;
+            _ => continue,
         };
+        let session_id = marked_session(&marker).unwrap_or_default();
         let file = dir.join(name);
         // One that is gone is nothing to lose.
         if worktree.regular_lookup(&file)?.is_some()
@@ -340,16 +359,22 @@ fn number(dir: &Path) -> Option<u32> {
     dir.file_name()?.to_str()?.parse().ok()
 }
 
-/// The directories in `worktree` that can hold a saved file, also another Session's or one that
-/// can't be read.
+/// The directories in `worktree` where a file can have been saved, also another Session's or one
+/// that can't be read.
 fn numbered(worktree: &AnchoredDir) -> Result<Vec<PathBuf>> {
+    let mut dirs = directories(worktree)?;
+    dirs.retain(|dir| number(dir).is_some());
+    Ok(dirs)
+}
+
+fn directories(worktree: &AnchoredDir) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
     if worktree.directory_modified(Path::new(DIR))?.is_none() {
         return Ok(dirs);
     }
     for name in worktree.read_dir_complete(Path::new(DIR), usize::MAX)? {
         let dir = Path::new(DIR).join(name);
-        if number(&dir).is_some() && !matches!(worktree.directory_modified(&dir), Ok(None)) {
+        if !matches!(worktree.directory_modified(&dir), Ok(None)) {
             dirs.push(dir);
         }
     }
@@ -459,8 +484,20 @@ pub(crate) mod tests {
             set_mode(path, 0);
             let removed = root.remove("session");
             set_mode(path, 0o700);
-            assert!(removed.is_err() || nix::unistd::geteuid().is_root());
+            let named = match whole_folder {
+                true => &file.with_file_name(MARKER),
+                false => &file,
+            };
+            let named = named.strip_prefix(repo.path()).unwrap();
+            let named = removed.is_err_and(|(path, _)| path.ends_with(named));
+            assert!(named || nix::unistd::geteuid().is_root());
         }
+        // An altered marker still hides the file, so that isn't deleted either.
+        let marker = save_in(repo.path(), "session", name).with_file_name(MARKER);
+        std::fs::write(&marker, "/a.csv\n").unwrap();
+        let (path, _) = root.remove("session").unwrap_err();
+        assert!(path.ends_with(marker.strip_prefix(repo.path()).unwrap()));
+        std::fs::remove_dir_all(marker.parent().unwrap()).unwrap();
         root.remove("session").unwrap();
         set_mode(&closed, 0o700);
         for (path, expected) in [

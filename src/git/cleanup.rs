@@ -199,7 +199,7 @@ pub fn is_not_a_worktree_error(error: &str) -> bool {
 /// walk fails; the caller treats an empty vec as "no list available" and falls
 /// back to the bare stderr.
 pub fn list_dirty_files(worktree_path: &Path) -> Vec<String> {
-    dirty_files(worktree_path).unwrap_or_else(|_| edited_attachments(worktree_path))
+    dirty_files(worktree_path).unwrap_or_else(|_| edited_attachments(worktree_path, None))
 }
 
 /// Whether `worktree_path` has modified, staged or untracked files. A checkout that cannot be read
@@ -213,28 +213,41 @@ fn dirty_files(worktree_path: &Path) -> Result<Vec<String>, git2::Error> {
     let mut opts = git2::StatusOptions::new();
     opts.include_untracked(true)
         .recurse_untracked_dirs(true)
-        .include_ignored(false)
+        // Among them the markers of attached files, wherever an agent moved them.
+        .include_ignored(true)
         // A check must not take `index.lock` from an agent's git.
         .update_index(false);
 
     let statuses = repo.statuses(Some(&mut opts))?;
 
-    let mut out = Vec::new();
-    for entry in statuses.iter() {
+    // First, because `git status` doesn't show them and a message may cut the list.
+    let mut out = edited_attachments(worktree_path, Some(&statuses));
+    for entry in statuses.iter().filter(|entry| !entry.status().is_ignored()) {
         let path = entry.path().unwrap_or("<unreadable path>").to_string();
         let label = describe_status(entry.status());
         out.push(format!("{} {}", label, path));
     }
-    out.extend(edited_attachments(worktree_path));
     Ok(out)
 }
 
 /// Git hides an attached file, also once the agent has edited it.
-fn edited_attachments(worktree_path: &Path) -> Vec<String> {
-    match attached_files::changed(worktree_path) {
+fn edited_attachments(worktree_path: &Path, statuses: Option<&git2::Statuses>) -> Vec<String> {
+    let mut moved = Vec::new();
+    for entry in statuses.into_iter().flatten() {
+        let path = Path::new(entry.path().unwrap_or_default());
+        let marker = path.file_name() == Some(attached_files::MARKER.as_ref());
+        if marker && entry.status().is_ignored() && !path.starts_with(attached_files::DIR) {
+            moved.extend(path.parent().map(Path::to_path_buf));
+        }
+    }
+    match attached_files::changed(worktree_path, moved) {
         Ok(files) => {
-            let files = files.iter().map(|file| file.display());
-            files.map(|file| format!("modified {file}")).collect()
+            let entry = |file: &PathBuf| {
+                let marker = file.with_file_name(attached_files::MARKER);
+                let (file, marker) = (file.display(), marker.display());
+                format!("modified {file} (hidden from git; delete {marker} to commit or stash it)")
+            };
+            files.iter().map(entry).collect()
         }
         Err(error) => {
             tracing::warn!(target: "git.worktree", "attached files not checked: {error:#}");

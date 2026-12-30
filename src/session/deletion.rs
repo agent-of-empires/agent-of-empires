@@ -1745,6 +1745,10 @@ fn remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
         let Err((path, error)) = root.remove(&request.instance.id) else {
             continue;
         };
+        let changed = match path.ends_with(super::attached_files::MARKER) {
+            true => ", or delete it if it was changed",
+            false => "",
+        };
         let path = path.display();
         tracing::warn!(target: "session.delete",
             session_id = %request.session_id,
@@ -1752,7 +1756,8 @@ fn remove_attached_files(request: &DeletionRequest, errors: &mut Vec<String>) {
             "perform_deletion: attached files not deleted: {error:#}"
         );
         errors.push(format!(
-            "The attached files could not be deleted. Check the permissions of {path}."
+            "The attached files could not be deleted. Check the owner and permissions of \
+             {path}{changed}."
         ));
     }
 }
@@ -6037,9 +6042,17 @@ mod tests {
                 let errors = perform_deletion(&request).errors.join("; ");
                 assert!(errors.contains(named), "{errors}");
                 assert!(errors.contains("(1;"), "only what changed: {errors}");
-                assert_eq!(std::fs::read(&edited).unwrap(), b"filled in");
             };
-            refused("q3.xlsx");
+            refused("q3.xlsx (hidden from git; delete .aoe-attachments/3/.gitignore to commit");
+            // The marker moves with its directory, and so git hides the file there too.
+            let dir = edited.parent().unwrap();
+            for moved in [".aoe-attachments/final", "report", "a/b"] {
+                std::fs::create_dir_all(worktree.join("a")).unwrap();
+                std::fs::rename(dir, worktree.join(moved)).unwrap();
+                refused(&format!("{moved}/q3.xlsx"));
+                std::fs::rename(worktree.join(moved), dir).unwrap();
+            }
+            std::fs::remove_dir(worktree.join("a")).unwrap();
             // Git hides the file with an altered marker too.
             let marker = edited.with_file_name(".gitignore");
             let text = std::fs::read_to_string(&marker).unwrap();
@@ -6054,7 +6067,8 @@ mod tests {
             refused("q3.xlsx");
             std::fs::write(worktree.join(".git"), pointer).unwrap();
 
-            // The refusal changed nothing, so the file is known again once the edit is undone.
+            // The refusals changed nothing, so the file is known again once the edit is undone.
+            assert_eq!(std::fs::read(&edited).unwrap(), b"filled in");
             std::fs::write(&edited, "cells").unwrap();
             request.delete_worktree = false;
             let result = perform_deletion(&request);

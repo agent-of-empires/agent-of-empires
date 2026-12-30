@@ -2070,7 +2070,7 @@ impl SessionService {
             .await;
         // Where the agent finds each file. One that could not be saved has no path.
         let mut paths: HashMap<_, _> = files.iter().map(|file| (file.id.clone(), None)).collect();
-        for (id, _, path) in saved.iter().flat_map(SavedFiles::places) {
+        for (id, _, path) in saved.iter().flat_map(|(_, saved)| saved.places()) {
             paths.insert(id.to_string(), Some(path));
         }
         let journaled = published.seq.is_some();
@@ -2156,8 +2156,19 @@ impl SessionService {
             }
         };
         // Sending the prompt again saves its files again.
-        if let Some(saved) = saved.filter(|_| outcome.is_ok()) {
-            saved.keep();
+        if let Some((mut root, saved)) = saved.filter(|_| outcome.is_ok()) {
+            // Only of files that stay: another Session can get the number of one that is deleted.
+            root.numbers = saved.keep();
+            let (service, owner) = (Arc::clone(self), id.to_string());
+            let record = async move { service.record_attached(&owner, root).await };
+            let recorded = self.work.run("acp.attached_files", record).await;
+            if !matches!(recorded, Ok(Ok(()))) {
+                tracing::warn!(
+                    target: "acp.supervisor",
+                    session = %id,
+                    "directories of attached files not recorded: {recorded:?}"
+                );
+            }
         }
         if !journaled && outcome.is_ok() {
             self.consume_default_instructions_after_acceptance(id, submission.clone())
@@ -2262,7 +2273,7 @@ impl SessionService {
         self: &Arc<Self>,
         id: &str,
         files: Arc<[AttachmentBlob]>,
-    ) -> Result<Option<SavedFiles>, SendTurnError> {
+    ) -> Result<Option<(AttachmentRoot, SavedFiles)>, SendTurnError> {
         if files.is_empty() {
             return Ok(None);
         }
@@ -2281,25 +2292,23 @@ impl SessionService {
         })
     }
 
+    /// The files, and the folder that they are in.
     async fn try_save_files(
         self: &Arc<Self>,
         instance: Instance,
         files: Arc<[AttachmentBlob]>,
-    ) -> anyhow::Result<SavedFiles> {
+    ) -> anyhow::Result<(AttachmentRoot, SavedFiles)> {
         let project = instance.project_path.clone();
         let root = move || AttachmentRoot::new(project.as_ref());
-        let mut root = tokio::task::spawn_blocking(root).await??;
-        let id = instance.id.clone();
+        let root = tokio::task::spawn_blocking(root).await??;
         let mut known = instance.attachment_roots.iter();
         if !known.any(|known| known.same_folder(&root)) {
             // Before the first file is there, so that deleting the Session always finds it.
-            self.record_attached(&id, root.clone()).await?;
+            self.record_attached(&instance.id, root.clone()).await?;
         }
         let save = move || crate::server::api::save_attachments(&instance, &files);
         let saved = tokio::task::spawn_blocking(save).await??;
-        root.numbers = saved.numbers();
-        self.record_attached(&id, root).await?;
-        Ok(saved)
+        Ok((root, saved))
     }
 
     /// Adds `root`, or its numbers where the Session has the folder already.
