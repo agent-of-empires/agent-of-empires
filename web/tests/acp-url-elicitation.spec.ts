@@ -1,8 +1,9 @@
 // Elicitation cards in a real browser. URL: "Open link" opens the URL in a new
-// tab and sends the accept, and nothing opens before the click. Form: keyboard focus.
+// tab and sends the accept, and nothing opens before the click. Form: keyboard focus and the phone tap target.
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { iPhone13 } from "./helpers/viewports";
 
 const LINK = "https://auth.example.com/login?x=1";
 
@@ -77,4 +78,52 @@ test("Clear answer from the keyboard keeps focus in its question", async ({ page
   const yes = page.getByRole("radio", { name: "Yes" });
   await expect(yes).toBeFocused();
   await expect(yes).not.toBeChecked();
+});
+
+test.describe("on a phone", () => {
+  test.use(iPhone13);
+
+  test("a choice with an Other box is cleared by a 44px tap, keeping the typed text", async ({ page }) => {
+    const field = { required: false, options: [] };
+    const mock = await mockAcpSession(page, {
+      title: "form-elicitation",
+      reducedState: {
+        pending_elicitations: [
+          {
+            mode: "form",
+            nonce: "n-form",
+            message: "Before I start",
+            questions: [
+              {
+                ...field,
+                field_key: "db",
+                title: "Database?",
+                kind: "single_select",
+                options: [{ value: "pg", label: "Postgres" }],
+              },
+              { ...field, field_key: "db_custom", title: "Other", kind: "free_text", other_for: "db" },
+            ],
+            requested_at: new Date().toISOString(),
+            resolved: null,
+          },
+        ],
+      },
+    });
+    await openStructuredSession(page, mock);
+    // The phone's needs-you bar also leads here; the card in the transcript is enough.
+    const card = page.getByRole("alertdialog", { name: "Question from the agent" });
+    const postgres = card.getByRole("radio", { name: "Postgres" });
+    const typed = card.getByPlaceholder("Type your answer");
+    await postgres.check();
+    await typed.fill("DuckDB");
+    const clear = card.getByRole("button", { name: "Clear answer" });
+    const box = (await clear.boundingBox())!;
+    expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44);
+    await clear.tap();
+    await expect(clear).toHaveCount(0);
+    await expect(postgres).not.toBeChecked();
+    await expect(postgres).toBeFocused();
+    await expect(typed).toHaveValue("DuckDB");
+    await expect(card).toBeVisible();
+  });
 });
