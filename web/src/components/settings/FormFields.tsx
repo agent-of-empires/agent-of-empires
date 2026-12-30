@@ -533,7 +533,9 @@ export function ListField({
           Cancel
         </button>
       </div>
-      {error && <div className="text-xs md:text-meta text-red-400 mt-1">{error}</div>}
+      {error && (
+        <div className="text-xs md:text-meta text-red-400 light-theme:text-status-error-text mt-1">{error}</div>
+      )}
     </div>
   );
 
@@ -582,7 +584,7 @@ export function ListField({
                 </button>
                 <button
                   onClick={() => onChange(items.filter((_, j) => j !== i))}
-                  className="p-2 text-text-dim hover:text-red-400 cursor-pointer"
+                  className="p-2 text-text-dim hover:text-red-400 light-theme:hover:text-status-error-text cursor-pointer"
                   title={`Remove ${item}`}
                 >
                   <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" fill="currentColor">

@@ -77,7 +77,7 @@ function ConfirmStop({
         className={[
           "inline-flex items-center gap-1 rounded-md border border-surface-600 bg-surface-800 px-2 py-0.5",
           "text-[11px] md:text-meta text-text-secondary transition-colors",
-          "hover:border-rose-700/60 hover:bg-rose-950/30 hover:text-rose-300",
+          "hover:border-rose-700/60 hover:bg-rose-950/30 hover:text-rose-300 light-theme:hover:bg-status-error/10 light-theme:hover:text-status-error-text",
         ].join(" ")}
       >
         <Square className="h-3 w-3 fill-current" strokeWidth={0} />
@@ -87,7 +87,7 @@ function ConfirmStop({
         <div
           role="alertdialog"
           aria-label="Confirm stop"
-          className="basis-full rounded-md border border-rose-700/50 bg-rose-950/20 px-3 py-2 text-meta text-text-secondary"
+          className="basis-full rounded-md border border-rose-700/50 bg-rose-950/20 light-theme:bg-status-error/10 px-3 py-2 text-meta text-text-secondary"
         >
           <p>{children}</p>
           <div className="mt-2 flex gap-2">
@@ -95,7 +95,7 @@ function ConfirmStop({
               type="button"
               disabled={busy}
               onClick={() => void stop()}
-              className="rounded border border-rose-700/60 px-2 py-0.5 text-rose-300 hover:bg-rose-950/40 disabled:opacity-50"
+              className="rounded border border-rose-700/60 px-2 py-0.5 text-rose-300 hover:bg-rose-950/40 light-theme:text-status-error-text light-theme:hover:bg-status-error/10 disabled:opacity-50"
             >
               {confirmLabel}
             </button>

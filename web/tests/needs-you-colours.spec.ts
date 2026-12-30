@@ -3,7 +3,13 @@
 // on a phone and a desktop, and the toggles' counts in a grey user palette.
 
 import type { Locator, Page } from "@playwright/test";
-import { mockAcpSession, openStructuredSession, usageUpdated } from "./helpers/acpMock";
+import {
+  configOptionsUpdated,
+  mockAcpSession,
+  openStructuredSession,
+  toolCallStarted,
+  usageUpdated,
+} from "./helpers/acpMock";
 import { mockSettingsApis, mockStaticApis } from "./helpers/apiMocks";
 import { test, expect } from "./helpers/mockedTest";
 import { sessionResponse } from "./helpers/sessions";
@@ -61,6 +67,8 @@ const THEMES = {
       "--color-status-unread-count-text": "#445198",
       "--color-status-waiting-count": "#da560926",
       "--color-status-waiting-count-text": "#943a06",
+      "--color-brand-300": "#722d05",
+      "--color-brand-500": "#fe640b",
       "--color-text-primary": "#2f3141",
       "--color-text-secondary": "#0f4c57",
       "--color-text-dim": "#5d5f67",
@@ -256,6 +264,48 @@ const LIGHT_TEXTS: Record<string, (page: Page) => Promise<Locator[]>> = {
       page.getByRole("button", { name: "Dismiss notice" }),
       page.getByTestId("composer-usage"),
     ];
+  },
+  "the mode, an approval's numbers, tool results and a row's labels": async (page) => {
+    const tool = (id: string, name: string, kind: string, args: object, error = "") => [
+      toolCallStarted({ id, name, kind, args_preview: JSON.stringify(args) }),
+      { ToolCallCompleted: { tool_call_id: id, is_error: !!error, content: error } },
+    ];
+    const args_preview = JSON.stringify({ days: 5 });
+    const session = await mockAcpSession(page, {
+      agent: "claude",
+      sessionFields: { monitor_active: true, rate_limit: { status: "limited", resets_at: null, kind: "usage" } },
+      reducedState: {
+        available_modes: [{ id: "bypassPermissions", name: "Bypass" }],
+        current_mode_id: "bypassPermissions",
+        pending_approvals: [
+          { nonce: "n", destructive: true, tool_call: { id: "a", name: "report", kind: "other", args_preview } },
+        ],
+      },
+      initialEvents: [
+        ...tool("edit", "Edit", "edit", { file_path: "/a.md", old_string: "a", new_string: "b" }),
+        ...tool("todo", "TodoWrite", "other", { todos: [{ content: "read the data", status: "completed" }] }),
+        ...tool("bash", "Bash", "execute", { command: "make" }, "no rule to make"),
+      ],
+    });
+    await openStructuredSession(page, session);
+    return [
+      page.getByRole("button", { name: "Bypass" }),
+      page.getByText("5", { exact: true }),
+      page.getByText("+1", { exact: true }),
+      page.getByText("−1", { exact: true }),
+      page.getByText("read the data"),
+      page.getByText("tool failed"),
+      page.locator("pre", { hasText: "no rule to make" }),
+      page.getByLabel("Monitoring", { exact: true }),
+      page.getByLabel("Rate-limited", { exact: true }),
+    ];
+  },
+  "the active choice in a model menu": async (page) => {
+    const options = [{ value: "large", name: "Large" }];
+    const model = { id: "model", name: "Model", category: "model", current_value: "large", options };
+    await openStructuredSession(page, await mockAcpSession(page, { initialEvents: [configOptionsUpdated([model])] }));
+    await page.getByTestId("config-option-model").click();
+    return [page.getByText("Active", { exact: true })];
   },
 };
 

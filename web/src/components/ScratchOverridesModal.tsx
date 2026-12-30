@@ -107,8 +107,8 @@ export function ScratchOverridesModal({ profile, onClose }: Props) {
       }
     >
       {error && (
-        <div className="mb-3 px-3 py-2 bg-red-900/20 border border-red-700/30 rounded-md">
-          <p className="text-sm text-red-400">{error}</p>
+        <div className="mb-3 px-3 py-2 bg-red-900/20 light-theme:bg-status-error/10 border border-red-700/30 rounded-md">
+          <p className="text-sm text-red-400 light-theme:text-status-error-text">{error}</p>
         </div>
       )}
 

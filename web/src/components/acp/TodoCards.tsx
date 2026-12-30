@@ -70,7 +70,7 @@ function normaliseTodoStatus(raw: unknown): TodoStatus {
 const TODO_STYLE: Record<TodoStatus, [glyph: string, className: string]> = {
   pending: ["☐", "text-text-secondary"],
   in_progress: ["▶", "text-brand-400"],
-  completed: ["✓", "text-emerald-400 line-through opacity-70"],
+  completed: ["✓", "text-emerald-400 line-through opacity-70 light-theme:text-emerald-800 light-theme:opacity-90"],
   cancelled: ["⊘", "text-text-dim line-through"],
 };
 

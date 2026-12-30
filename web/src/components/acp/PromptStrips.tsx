@@ -471,11 +471,11 @@ export function QueuedPromptsStrip({
                 <li
                   aria-hidden="true"
                   data-testid="queued-solo-boundary"
-                  className="flex items-center gap-2 px-1 text-[10px] md:text-meta uppercase tracking-wider text-amber-300/60"
+                  className="flex items-center gap-2 px-1 text-[10px] md:text-meta uppercase tracking-wider text-amber-300/60 light-theme:text-status-warning-text"
                 >
-                  <span className="h-px flex-1 bg-amber-500/20" />
+                  <span className="h-px flex-1 bg-amber-500/20 light-theme:bg-status-warning/30" />
                   fires separately
-                  <span className="h-px flex-1 bg-amber-500/20" />
+                  <span className="h-px flex-1 bg-amber-500/20 light-theme:bg-status-warning/30" />
                 </li>
               )}
               <QueuedPromptRow
@@ -794,7 +794,7 @@ function QueuedPromptEditor({
         onClick={save}
         aria-label="Save"
         title={held ? "Delivery unconfirmed" : "Save (Enter)"}
-        className={`${ROW_CONTROL} text-text-dim hover:bg-surface-800 hover:text-emerald-300`}
+        className={`${ROW_CONTROL} text-text-dim hover:bg-surface-800 hover:text-emerald-300 light-theme:hover:text-emerald-800`}
       >
         <Check className="h-3.5 w-3.5" />
       </button>

@@ -16,7 +16,11 @@ import type { RowModel, SubagentGroup } from "./rowModel";
 
 const CHIP = "inline-flex shrink-0 items-center rounded border px-1 py-0 md:text-meta max-md:text-[12px]";
 const MUTED = "border-surface-700/40 bg-surface-800/40 font-mono font-medium text-text-dim";
-const AMBER = "border-amber-700/40 bg-amber-950/30 font-medium text-amber-300";
+// Opaque in light themes, so a selected row's fill can't lower the contrast.
+const AMBER =
+  "border-amber-700/40 bg-amber-950/30 font-medium text-amber-300 light-theme:bg-surface-900 light-theme:text-status-warning-text";
+const SKY =
+  "border-sky-700/40 bg-sky-950/30 font-medium text-sky-300 light-theme:bg-surface-900 light-theme:text-sky-800";
 
 function Chip({
   title,
@@ -36,7 +40,9 @@ function Chip({
   );
 }
 
-const Pulse = () => <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400/80" />;
+const Pulse = () => (
+  <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400/80 light-theme:bg-status-warning" />
+);
 
 /** Ticks once a second until the wake time, then reads "waking…" until the next poll clears it. */
 function WakeupCountdown({ wakeAt, reason }: { wakeAt: string; reason: string | null | undefined }) {
@@ -55,7 +61,7 @@ function WakeupCountdown({ wakeAt, reason }: { wakeAt: string; reason: string | 
     <Chip
       title={reason ? `Scheduled wakeup: ${reason}` : "Scheduled wakeup"}
       label={`Scheduled wakeup ${label}`}
-      className={`${CHIP} gap-0.5 border-sky-700/40 bg-sky-950/30 font-medium text-sky-300`}
+      className={`${CHIP} gap-0.5 ${SKY}`}
     >
       <span aria-hidden="true">⏰</span>
       {label}
@@ -76,7 +82,7 @@ function RateLimitBadge({ sessions }: { sessions: SessionResponse[] }) {
     <Chip
       title={title}
       label={title}
-      className={`${CHIP} gap-0.5 border-orange-700/40 bg-orange-950/30 font-mono font-medium text-orange-300`}
+      className={`${CHIP} gap-0.5 border-orange-700/40 bg-orange-950/30 font-mono font-medium text-orange-300 light-theme:bg-surface-900 light-theme:text-orange-800`}
     >
       <Hourglass className="h-3 w-3" />
       {rateLimited.count > 1 && <span className="tabular-nums">{rateLimited.count}</span>}
@@ -94,7 +100,7 @@ function QueuedChip({ sessions, counts, total }: { sessions: SessionResponse[]; 
     <Chip
       title={`${total} queued message${total === 1 ? "" : "s"}${suffix}`}
       label={`${total} queued${suffix}`}
-      className={`${CHIP} border-sky-700/40 bg-sky-950/30 font-mono font-medium tabular-nums text-sky-300`}
+      className={`${CHIP} font-mono tabular-nums ${SKY}`}
     >
       {total}
     </Chip>
@@ -142,7 +148,7 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
           title={`Open in ${sourceLink.provider}`}
           aria-label={`Open in ${sourceLink.provider}`}
           onClick={(e) => e.stopPropagation()}
-          className={`${CHIP} gap-0.5 border-sky-700/40 bg-sky-950/30 font-medium text-sky-300 hover:bg-sky-900/50 max-md:hidden`}
+          className={`${CHIP} gap-0.5 ${SKY} hover:bg-sky-900/50 light-theme:hover:bg-surface-850 max-md:hidden`}
         >
           <ExternalLink aria-hidden="true" className="h-3 w-3" />
           <span className="hidden sm:inline">{sourceLink.provider}</span>
@@ -150,7 +156,7 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
       )}
       {hasDraft && (
         <span title="Unsent draft" aria-label="Unsent draft" className="inline-flex shrink-0">
-          <Pencil className="h-3 w-3 text-amber-400/90" />
+          <Pencil className="h-3 w-3 text-amber-400/90 light-theme:text-status-warning-text" />
         </span>
       )}
       {queuedCount > 0 && <QueuedChip sessions={workspace.sessions} counts={queuedCounts} total={queuedCount} />}
@@ -225,7 +231,7 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
         <Chip
           title={first.monitor_description ? `Monitoring: ${first.monitor_description}` : "Monitoring a background job"}
           label={`Monitoring${first.monitor_description ? ` ${first.monitor_description}` : ""}`}
-          className={`${CHIP} gap-0.5 border-violet-700/40 bg-violet-950/30 font-medium text-violet-300`}
+          className={`${CHIP} gap-0.5 border-violet-700/40 bg-violet-950/30 font-medium text-violet-300 light-theme:bg-surface-900 light-theme:text-violet-800`}
         >
           <span aria-hidden="true">👁</span>
           monitoring

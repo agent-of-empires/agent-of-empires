@@ -325,7 +325,8 @@ export function MemoryCard({ tool, result, hit }: ToolCardProps & { hit: MemoryH
       meta={
         showDiff && status !== "err" ? (
           <span className="hidden md:inline text-[11px] md:text-meta">
-            <span className="text-emerald-400">+{adds}</span> <span className="text-rose-400">−{dels}</span>
+            <span className="text-emerald-400 light-theme:text-emerald-800">+{adds}</span>{" "}
+            <span className="text-rose-400 light-theme:text-status-error-text">−{dels}</span>
           </span>
         ) : (
           parsed?.type && <span className="hidden md:inline md:text-meta text-text-secondary">{parsed.type}</span>

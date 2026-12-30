@@ -352,7 +352,7 @@ export function StopButton() {
         "rounded-lg border border-surface-600 bg-surface-800",
         "px-2.5 py-1.5 text-[12px] md:text-meta font-medium text-text-secondary",
         "pointer-coarse:min-h-11",
-        "hover:border-rose-700/60 hover:bg-rose-950/30 hover:text-rose-300",
+        "hover:border-rose-700/60 hover:bg-rose-950/30 hover:text-rose-300 light-theme:hover:bg-status-error/10 light-theme:hover:text-status-error-text",
         "active:scale-[0.98] transition-all duration-100",
       ].join(" ")}
     >

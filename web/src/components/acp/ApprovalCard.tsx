@@ -479,7 +479,7 @@ function ArgValue({ value }: { value: unknown }) {
     return <>{value}</>;
   }
   if (typeof value === "number" || typeof value === "boolean") {
-    return <span className="text-amber-300">{String(value)}</span>;
+    return <span className="text-amber-300 light-theme:text-status-warning-text">{String(value)}</span>;
   }
   return (
     <pre className="font-mono text-[11px] md:text-meta text-text-muted whitespace-pre-wrap break-all m-0">

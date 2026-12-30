@@ -1,27 +1,28 @@
 // Non-component helpers shared by the desktop composer controls and the phone chips/sheets.
 
 import type { AcpState } from "../../lib/acpTypes";
+import { LIGHT_TINT } from "../../lib/surfaces";
 
 /** Mode chips tinted by id so destructive modes stand out. */
 const MODE_TONES: [RegExp, { chip: string; dot: string }][] = [
   [
     /bypass|yolo/i,
     {
-      chip: "border-rose-700/50 bg-rose-950/30 text-rose-300 hover:border-rose-700",
+      chip: `border-rose-700/50 bg-rose-950/30 text-rose-300 hover:border-rose-700 ${LIGHT_TINT.error}`,
       dot: "border-rose-700 bg-rose-500",
     },
   ],
   [
     /accept/i,
     {
-      chip: "border-amber-700/50 bg-amber-950/30 text-amber-300 hover:border-amber-700",
+      chip: `border-amber-700/50 bg-amber-950/30 text-amber-300 hover:border-amber-700 ${LIGHT_TINT.warning}`,
       dot: "border-amber-700 bg-amber-500",
     },
   ],
   [
     /plan/i,
     {
-      chip: "border-cyan-800/50 bg-cyan-950/30 text-cyan-300 hover:border-cyan-700",
+      chip: `border-cyan-800/50 bg-cyan-950/30 text-cyan-300 hover:border-cyan-700 ${LIGHT_TINT.cyan}`,
       dot: "border-cyan-700 bg-cyan-500",
     },
   ],

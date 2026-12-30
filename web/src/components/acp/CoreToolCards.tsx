@@ -216,7 +216,8 @@ export function EditToolCard({ tool, result }: ToolCardProps) {
         hasDiff &&
         (adds > 0 || dels > 0) && (
           <span className="hidden md:inline text-[11px] md:text-meta">
-            <span className="text-emerald-400">+{adds}</span> <span className="text-rose-400">−{dels}</span>
+            <span className="text-emerald-400 light-theme:text-emerald-800">+{adds}</span>{" "}
+            <span className="text-rose-400 light-theme:text-status-error-text">−{dels}</span>
           </span>
         )
       }
@@ -261,7 +262,7 @@ export function DeleteToolCard({ tool, result }: ToolCardProps) {
       status={status}
       startedAt={tool.started_at}
       endedAt={result?.at}
-      icon={<Trash2 className={`${ICON} text-rose-400`} />}
+      icon={<Trash2 className={`${ICON} text-rose-400 light-theme:text-status-error-text`} />}
       label="delete"
       primary={<span title={rawPath}>{path}</span>}
       expanded={open}

@@ -5,7 +5,7 @@ import { useRespawnSession, type RespawnState } from "../../hooks/useRespawnSess
 import type { AcpState } from "../../lib/acpTypes";
 import { RATTLES } from "../../lib/rattles";
 import { IntegrationLostBanner } from "./IntegrationLostBanner";
-import { BUTTON_SECONDARY_SM, BUTTON_WARNING_SM } from "../../lib/surfaces";
+import { BUTTON_SECONDARY_SM, BUTTON_WARNING_SM, LIGHT_TINT } from "../../lib/surfaces";
 import { Spinner } from "../Dialog";
 import { WarningStrip } from "../panelParts";
 import { StartupErrorBanner } from "./StartupErrorBanner";
@@ -307,7 +307,7 @@ function StartupWaitDisplay({
 
 const PULSE_TONES = {
   warning: ["border-status-warning/30 bg-status-warning/10 text-status-warning-text", "bg-status-warning"],
-  sky: ["border-sky-900/60 bg-sky-950/40 text-sky-200", "bg-sky-400"],
+  sky: [`border-sky-900/60 bg-sky-950/40 text-sky-200 ${LIGHT_TINT.sky}`, "bg-sky-400"],
 } as const;
 
 function PulseBanner({ tone = "warning", children }: { tone?: keyof typeof PULSE_TONES; children: React.ReactNode }) {
@@ -321,8 +321,11 @@ function PulseBanner({ tone = "warning", children }: { tone?: keyof typeof PULSE
 }
 
 const CHIP_TONES = {
-  sky: ["border-sky-900/60 bg-sky-950/40 text-sky-200", "text-sky-300/70"],
-  violet: ["border-violet-900/60 bg-violet-950/40 text-violet-200", "text-violet-300/70"],
+  sky: [`border-sky-900/60 bg-sky-950/40 text-sky-200 ${LIGHT_TINT.sky}`, "text-sky-300/70 light-theme:text-sky-800"],
+  violet: [
+    `border-violet-900/60 bg-violet-950/40 text-violet-200 ${LIGHT_TINT.violet}`,
+    "text-violet-300/70 light-theme:text-violet-800",
+  ],
 } as const;
 
 function ChipBanner({
