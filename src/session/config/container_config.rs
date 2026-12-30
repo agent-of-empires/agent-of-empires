@@ -9156,7 +9156,7 @@ sandbox = "pane_scoped"
         let body = serde_json::json!({ "pluginRoot": at("b") });
         fs::write(host.join(installed), body.to_string()).unwrap();
         fs::write(host.join("CLAUDE.md"), "fallback only").unwrap();
-        let manifest = claude_takeover(75, ".claude", "capabilities = [\"session.integration\"]\n")
+        let manifest = claude_takeover(76, ".claude", "capabilities = [\"session.integration\"]\n")
             + &format!("copy_dirs = [\"plugins\"]\n[agent_integrations.sandbox_mounts.rewrite_home_paths]\nfiles = [\"{installed}\"]\nkeys = [\"pluginRoot\"]\n");
         crate::session::test_support::install_agent_plugin("aoe.claude", &manifest);
         use crate::migrations::v033_isolate_sandbox_content::{

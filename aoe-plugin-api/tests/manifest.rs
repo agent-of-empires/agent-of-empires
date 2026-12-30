@@ -2803,7 +2803,7 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
 }
 
 #[test]
-fn credential_declarations_are_pointers_under_one_subtree_from_api_75() {
+fn credential_declarations_are_pointers_under_one_subtree_from_api_76() {
     let fields = [
         ("mount", "\".agent\""),
         ("file", "\"auth.json\""),
@@ -2833,11 +2833,22 @@ fn credential_declarations_are_pointers_under_one_subtree_from_api_75() {
         )
     };
     let valid = body("", "");
-    assert!(parse(75, &valid).agent_integrations[0].credential.is_some());
-    for old in [73, 74] {
-        assert!(invalid(old, &valid)
-            .iter()
-            .any(|m| m.contains("rewrite_home_paths require api_version >= 75")));
+    assert!(parse(76, &valid).agent_integrations[0].credential.is_some());
+    let credential_only = valid.replace(
+        "rewrite_home_paths = { files = [\"plugins/a.json\"], keys = [\"installPath\"] }\n",
+        "",
+    );
+    let rewrite_only = valid
+        .split("[agent_integrations.credential]")
+        .next()
+        .unwrap();
+    for declaration in [valid.as_str(), credential_only.as_str(), rewrite_only] {
+        parse(76, declaration);
+        for old in [73, 74, 75] {
+            assert!(invalid(old, declaration)
+                .iter()
+                .any(|m| m.contains("rewrite_home_paths require api_version >= 76")));
+        }
     }
     for (key, value, want) in [
         (
@@ -2867,14 +2878,14 @@ fn credential_declarations_are_pointers_under_one_subtree_from_api_75() {
             "argv[0] must be the integration's command",
         ),
     ] {
-        let errors = invalid(75, &body(key, value));
+        let errors = invalid(76, &body(key, value));
         assert!(
             errors.iter().any(|e| e.contains(want)),
             "{key}={value}: {errors:?}"
         );
     }
     let rewrites_credential = valid.replace("plugins/a.json", "auth.json");
-    assert!(invalid(75, &rewrites_credential)
+    assert!(invalid(76, &rewrites_credential)
         .iter()
         .any(|e| e.contains("not the credential file")));
 }
