@@ -121,9 +121,12 @@ fn main() -> Result<()> {
     if let Some(Commands::Serve(args)) = &mut cli.command {
         // SAFETY: no runtime, signal handlers or background work has started.
         unsafe { args.take_env_secrets() }?;
-        // The terminal reader temporarily owns signals; do not move this after Runtime::new.
-        // SAFETY: as above.
-        unsafe { args.take_cli_secrets() }?;
+        // Stopping takes no credential: it neither prompts nor reads stdin.
+        if !args.stop {
+            // The terminal reader temporarily owns signals; do not move this after Runtime::new.
+            // SAFETY: as above.
+            unsafe { args.take_cli_secrets() }?;
+        }
     }
     seed_cityhall_env(&cli);
     tokio::runtime::Runtime::new()?.block_on(run_cli(cli, read_source))

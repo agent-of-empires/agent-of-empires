@@ -20,10 +20,29 @@ const SIGNALS: [libc::c_int; 7] = [
 
 // The handler retains no pointers or terminal state. Its lifetime is bounded by SignalScope.
 static SIGNAL_OWNER: AtomicBool = AtomicBool::new(false);
-static CAUGHT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+// Separate slots, so a stop cannot displace a termination.
+static CAUGHT_TERMINATION: AtomicI32 = AtomicI32::new(0);
+static CAUGHT_STOP: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn record_signal(signal: libc::c_int) {
-    let _ = CAUGHT_SIGNAL.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
+    let slot = match signal {
+        libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU => &CAUGHT_STOP,
+        _ => &CAUGHT_TERMINATION,
+    };
+    slot.store(signal, Ordering::Relaxed);
+}
+
+/// The signal to propagate, or 0. Termination outranks a job-control stop.
+fn caught_signal() -> libc::c_int {
+    match CAUGHT_TERMINATION.load(Ordering::Relaxed) {
+        0 => CAUGHT_STOP.load(Ordering::Relaxed),
+        signal => signal,
+    }
+}
+
+fn clear_caught_signals() {
+    CAUGHT_TERMINATION.store(0, Ordering::Relaxed);
+    CAUGHT_STOP.store(0, Ordering::Relaxed);
 }
 
 pub(super) struct EditingControls {
@@ -32,7 +51,10 @@ pub(super) struct EditingControls {
     pub(super) kill: Option<u8>,
 }
 
-pub(super) fn read_terminal_passphrase(prompt: &str) -> io::Result<String> {
+pub(super) fn read_terminal_passphrase(
+    prompt: &str,
+    accept: impl FnOnce(&str) -> bool,
+) -> io::Result<String> {
     let tty = OpenOptions::new()
         .read(true)
         .write(true)
@@ -58,8 +80,17 @@ pub(super) fn read_terminal_passphrase(prompt: &str) -> io::Result<String> {
 
     let mut signals = SignalScope::new()?;
     let mut terminal = HiddenTerminal::new(tty)?;
-    let result = terminal.read(prompt, &signals);
-    let caught = CAUGHT_SIGNAL.load(Ordering::Relaxed);
+    // Judge the line before restoring, so that a refused one discards queued input.
+    let result = terminal.read(prompt, &signals).and_then(|value| {
+        if accept(&value) {
+            Ok(value)
+        } else {
+            Err(io::ErrorKind::InvalidInput.into())
+        }
+    });
+    #[cfg(debug_assertions)]
+    terminal.boundary.before_restore()?;
+    let caught = caught_signal();
     let restored = terminal.restore(result.is_err() || caught != 0);
     // Retry failed restoration before unmasking; otherwise retain the flush handle.
     let terminal = if restored.is_err() {
@@ -80,6 +111,8 @@ struct HiddenTerminal {
     tty: File,
     original: platform::PassphraseTerminalState,
     active: bool,
+    #[cfg(debug_assertions)]
+    boundary: CompletionBoundary,
 }
 
 impl HiddenTerminal {
@@ -89,6 +122,8 @@ impl HiddenTerminal {
             tty,
             original,
             active: true,
+            #[cfg(debug_assertions)]
+            boundary: CompletionBoundary::new()?,
         };
         terminal.original.hide(terminal.tty.as_raw_fd())?;
         Ok(terminal)
@@ -107,12 +142,10 @@ impl HiddenTerminal {
     fn read_line(&mut self, signals: &SignalScope) -> io::Result<String> {
         let controls = self.original.controls();
         let mut bytes = Vec::new();
-        #[cfg(debug_assertions)]
-        let mut boundary = CompletionBoundary::new()?;
         loop {
             signals.wait_readable(self.tty.as_raw_fd())?;
             #[cfg(debug_assertions)]
-            boundary.after_readable()?;
+            self.boundary.after_readable()?;
             // Reading one byte leaves anything after the line terminator in the terminal.
             let mut byte = [0];
             match self.tty.read(&mut byte) {
@@ -179,7 +212,7 @@ impl SignalScope {
         SIGNAL_OWNER
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .map_err(|_| io::Error::other("terminal passphrase input is already active"))?;
-        CAUGHT_SIGNAL.store(0, Ordering::Relaxed);
+        clear_caught_signals();
         let mut scope = Self {
             original_mask: None,
             original_actions: Vec::with_capacity(SIGNALS.len()),
@@ -227,7 +260,7 @@ impl SignalScope {
 
     fn wait_readable(&self, fd: RawFd) -> io::Result<()> {
         loop {
-            if CAUGHT_SIGNAL.load(Ordering::Relaxed) != 0 {
+            if caught_signal() != 0 {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             // SAFETY: fd was checked against FD_SETSIZE. pselect atomically restores
@@ -245,7 +278,7 @@ impl SignalScope {
                     self.original_mask.as_ref().expect("active signal scope"),
                 )
             };
-            if CAUGHT_SIGNAL.load(Ordering::Relaxed) != 0 {
+            if caught_signal() != 0 {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             if ready > 0 {
@@ -283,7 +316,7 @@ impl SignalScope {
         }
         // Restoring each disposition ends that signal's acceptance boundary. Take
         // the snapshot afterwards, including handlers run during restoration.
-        let caught = CAUGHT_SIGNAL.load(Ordering::Relaxed);
+        let caught = caught_signal();
         let discarded = if caught != 0 {
             terminal.as_mut().map(|tty| tty.restore(true)).transpose()
         } else {
@@ -299,7 +332,7 @@ impl SignalScope {
             }
         }
         self.owned = false;
-        CAUGHT_SIGNAL.store(0, Ordering::Relaxed);
+        clear_caught_signals();
         SIGNAL_OWNER.store(false, Ordering::Release);
         discarded?;
         Ok(caught != 0)
@@ -324,7 +357,6 @@ impl CompletionBoundary {
             let byte = std::env::var("AOE_TEST_PASSPHRASE_BOUNDARY_BYTE")
                 .ok()
                 .and_then(|value| value.parse::<usize>().ok())
-                .filter(|byte| *byte > 0)
                 .ok_or_else(|| io::Error::other("invalid passphrase boundary byte"))?;
             let stream = std::os::unix::net::UnixStream::connect(path)?;
             stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
@@ -336,15 +368,31 @@ impl CompletionBoundary {
         Ok(Self { gate })
     }
 
+    /// Byte N pauses after the Nth readable wait; byte 0 pauses before restoration.
     fn after_readable(&mut self) -> io::Result<()> {
-        if let Some((stream, remaining)) = self.gate.as_mut() {
-            *remaining -= 1;
-            if *remaining == 0 {
-                stream.write_all(b"R")?;
-                let mut release = [0];
-                stream.read_exact(&mut release)?;
-                self.gate = None;
+        match self.gate.as_mut() {
+            Some((_, remaining)) if *remaining > 0 => {
+                *remaining -= 1;
+                if *remaining > 0 {
+                    return Ok(());
+                }
+                self.pause()
             }
+            _ => Ok(()),
+        }
+    }
+
+    fn before_restore(&mut self) -> io::Result<()> {
+        match self.gate {
+            Some((_, 0)) => self.pause(),
+            _ => Ok(()),
+        }
+    }
+
+    fn pause(&mut self) -> io::Result<()> {
+        if let Some((mut stream, _)) = self.gate.take() {
+            stream.write_all(b"R")?;
+            stream.read_exact(&mut [0])?;
         }
         Ok(())
     }

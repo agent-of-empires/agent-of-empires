@@ -39,17 +39,23 @@ mod unix;
 /// caught, so no restoration is possible for them. Unsupported platforms return an
 /// error without opening a terminal or reading input.
 ///
+/// A line `accept` refuses is an invalid-input error and, like every failed read,
+/// discards queued input. Input typed after an accepted line is kept.
+///
 /// # Safety
 /// Call only during single-threaded CLI startup, before installing signal handlers.
 /// The signal scope must exclusively own process signal dispositions and delivery.
-pub unsafe fn read_terminal_passphrase(prompt: &str) -> std::io::Result<String> {
+pub unsafe fn read_terminal_passphrase(
+    prompt: &str,
+    accept: impl FnOnce(&str) -> bool,
+) -> std::io::Result<String> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        unix::read_terminal_passphrase(prompt)
+        unix::read_terminal_passphrase(prompt, accept)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = prompt;
+        let _ = (prompt, accept);
         Err(std::io::ErrorKind::Unsupported.into())
     }
 }

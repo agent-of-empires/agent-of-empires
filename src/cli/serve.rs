@@ -360,14 +360,19 @@ impl ServeArgs {
     pub unsafe fn take_cli_secrets(&mut self) -> Result<()> {
         if self.take_cli_secrets_from(|| {
             if std::io::stdin().is_terminal() {
+                let mut verdict = Ok(());
                 // SAFETY: the caller guarantees single-threaded, pre-runtime startup.
-                let value = unsafe { crate::process::read_terminal_passphrase("Passphrase: ") }
-                    .context(
-                        "Cannot read the passphrase from the terminal. No Daemon was started. \
-                         Try again, pipe a passphrase into --passphrase-stdin, or set AOE_SERVE_PASSPHRASE",
-                    )?;
-                validate_passphrase_input(&value)?;
-                Ok(value)
+                let value = unsafe {
+                    crate::process::read_terminal_passphrase("Passphrase: ", |value| {
+                        verdict = validate_passphrase_input(value);
+                        verdict.is_ok()
+                    })
+                };
+                verdict?;
+                value.context(
+                    "Cannot read the passphrase from the terminal. No Daemon was started. \
+                     Try again, pipe a passphrase into --passphrase-stdin, or set AOE_SERVE_PASSPHRASE",
+                )
             } else {
                 read_passphrase_line(std::io::stdin().lock())
             }
