@@ -113,16 +113,50 @@ pub fn launch_approval(
     } else {
         (agent, Some(agent.to_string()))
     };
-    let prompts = |mode: Option<&str>| {
+    let row = registry.launched_row(agent, session);
+    approval_with(
+        row.map_or(&[][..], |row| row.modes.as_slice()),
+        row.and_then(|row| row.initial_mode.clone()),
+        |mode| classify_picked(key, own.clone(), agent, mode, None, registry, session),
+    )
+}
+
+/// The classes of a bundled fallback, without the takeover plugin's mode declarations.
+/// An operator's command has no reviewed taxonomy even when it replaces a bundled agent.
+pub(crate) fn bundled_launch_approval(
+    profile: &'static crate::acp::agent_profiles::AgentProfile,
+    own_command: bool,
+) -> LaunchApproval {
+    let resolved = crate::acp::agent_profiles::SessionProfile {
+        profile,
+        execution: profile.execution.clone(),
+        provenance: crate::acp::resolved_agent::Provenance::Builtin,
+    };
+    approval_with(&[], None, |mode| {
+        classify_mode_with(
+            &[],
+            None,
+            &resolved,
+            !own_command && resolved.reviewed(),
+            mode,
+            None,
+        )
+    })
+}
+
+fn approval_with(
+    declared: &[aoe_plugin_api::agent_integration::AcpMode],
+    initial_mode: Option<String>,
+    classify: impl Fn(Option<&str>) -> ModeDecision,
+) -> LaunchApproval {
+    let prompts = |mode| {
         matches!(
-            classify_picked(key, own.clone(), agent, mode, None, registry, session),
+            classify(mode),
             ModeDecision::Class(ApprovalClass::Interactive | ApprovalClass::Guarded)
         )
     };
-    let row = registry.launched_row(agent, session);
-    let declared = row.map_or(&[][..], |row| row.modes.as_slice());
     LaunchApproval {
-        initial_mode: row.and_then(|row| row.initial_mode.clone()),
+        initial_mode,
         initial_prompts: prompts(None),
         prompting_modes: declared
             .iter()

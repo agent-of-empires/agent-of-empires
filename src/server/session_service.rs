@@ -1984,6 +1984,16 @@ impl SessionService {
         } else {
             None
         };
+        let pinned_turn = to_classify.is_some();
+        if pinned_turn
+            && !worker
+                .as_ref()
+                .is_some_and(|(client, _, _, _)| client.can_accept_pinned_prompt())
+        {
+            // A restart carries pre-assignment prompts without their admission context.
+            // Leave this one pending until its checked worker has a session of its own.
+            return Err(SendTurnError::WorkerNotReady);
+        }
         let acp_mode_id = match to_classify {
             Some(plugin_id) => {
                 let approval = worker
@@ -2001,11 +2011,26 @@ impl SessionService {
             }
             None => acp_mode_id,
         };
+        if let Some((client, _, epoch, _)) = &worker {
+            if !self
+                .acp_supervisor
+                .classified_client_is_ready(id, client, *epoch)
+                .await
+            {
+                return Err(SendTurnError::WorkerNotReady);
+            }
+        }
         // A plugin-delivered turn must run under the session's persisted explicit mode. A queued
         // row the plugin did not write is the user's.
         if matches!(caller, SessionCaller::PluginMessage { .. }) || plugin_turn.is_some() {
             if let Some(mode_id) = &acp_mode_id {
-                if let Err(e) = self.acp_supervisor.set_mode_confirmed(id, mode_id).await {
+                let applied = match &worker {
+                    Some((client, _, _, _)) => {
+                        client.set_mode_confirmed(mode_id).await.map_err(Into::into)
+                    }
+                    None => self.acp_supervisor.set_mode_confirmed(id, mode_id).await,
+                };
+                if let Err(e) = applied {
                     return Err(SendTurnError::ModeApplication(e));
                 }
             }
@@ -2133,7 +2158,9 @@ impl SessionService {
         let claim = tokio::spawn({
             let service = Arc::clone(self);
             let (id, text) = (id.to_string(), text.to_string());
-            let epoch = receiver.as_ref().map(|(_, _, epoch)| *epoch);
+            let expected = receiver
+                .as_ref()
+                .map(|(client, _, epoch)| (Arc::clone(client), *epoch));
             let forward = matches!(
                 published.disposition,
                 crate::acp::supervisor::PromptDisposition::Forward
@@ -2141,11 +2168,11 @@ impl SessionService {
             let submission = submission.clone();
             async move {
                 let _submission = submission;
-                let receiver_ready = match epoch {
-                    Some(epoch) => {
+                let receiver_ready = match expected {
+                    Some((client, epoch)) => {
                         service
                             .acp_supervisor
-                            .classified_receiver_is_ready(&id, epoch)
+                            .classified_client_is_ready(&id, &client, epoch)
                             .await
                     }
                     None => true,
@@ -2172,10 +2199,16 @@ impl SessionService {
         } else {
             match published.disposition {
                 crate::acp::supervisor::PromptDisposition::Forward => match &receiver {
-                    Some((client, _, _)) => client
-                        .send_prompt_as(forwarded, text, attachments)
-                        .await
-                        .map_err(Into::into),
+                    Some((client, _, _)) => {
+                        let sent = if pinned_turn {
+                            client
+                                .send_prompt_as_pinned(forwarded, text, attachments)
+                                .await
+                        } else {
+                            client.send_prompt_as(forwarded, text, attachments).await
+                        };
+                        sent.map_err(Into::into)
+                    }
                     None => {
                         self.acp_supervisor
                             .send_prompt(id, forwarded, text, attachments)
@@ -2707,14 +2740,18 @@ impl SessionService {
                         .clone()
                         .filter(|turn| self.turn_is_deliverable(id, turn))
                         .map(|turn| {
-                            // Reconstruct the creator principal so plugin-created
-                            // pending turns keep plugin attribution and the plugin
-                            // mode-assertion path; user-created ones stay User.
+                            // A continuation keeps its author's authority, not the session's
+                            // creator. Unsynthesized initial turns predate origin metadata.
                             let caller = match &i.created_by_plugin {
-                                Some(plugin_id) => SessionCaller::Plugin {
-                                    plugin_id: plugin_id.clone(),
-                                },
-                                None => SessionCaller::User,
+                                Some(plugin_id)
+                                    if !turn.synthesized
+                                        || turn.origin == crate::daemon::PromptOrigin::Plugin =>
+                                {
+                                    SessionCaller::Plugin {
+                                        plugin_id: plugin_id.clone(),
+                                    }
+                                }
+                                _ => SessionCaller::User,
                             };
                             (turn, i.source_profile.clone(), caller)
                         })
@@ -3282,6 +3319,7 @@ impl SessionService {
                     Some(q) if text.trim().is_empty() && q.attachments.is_empty() => {
                         (EditQueuedOutcome::WouldEmpty, None)
                     }
+                    Some(q) if q.text == text => (EditQueuedOutcome::Updated, None),
                     Some(q) => {
                         let previous = q.clone();
                         q.text = text;
@@ -9896,7 +9934,9 @@ ready_markers = ["ask anything"]
             Held,
             SendNow,
             Edited,
+            UnchangedEdit,
             UserContinuation,
+            UserContinuationNoMode,
         }
         use Route::*;
         let id = "plugin-launch-class";
@@ -9911,7 +9951,9 @@ ready_markers = ["ask anything"]
             (SendNow, false, false, false),
             (SendNow, false, true, true),
             (Edited, false, false, true),
+            (UnchangedEdit, false, false, false),
             (UserContinuation, false, false, true),
+            (UserContinuationNoMode, false, false, true),
         ] {
             let mut plugin = crate::plugin::LoadedPlugin {
                 manifest: toml::from_str(
@@ -9933,8 +9975,10 @@ ready_markers = ["ask anything"]
             let _registry = crate::plugin::install_test_registry(vec![plugin]);
             let mut row = structured_idle_row(id, "claude");
             row.created_by_plugin = Some("cron".into());
-            row.acp_mode_id = Some("review".into());
-            row.plugin_admitted_mode = Some("review".into());
+            if !matches!(route, UserContinuationNoMode) {
+                row.acp_mode_id = Some("review".into());
+                row.plugin_admitted_mode = Some("review".into());
+            }
             let service = persisted_queue_service(row);
             let commands = service
                 .acp_supervisor
@@ -9980,12 +10024,13 @@ ready_markers = ["ask anything"]
                         .send_turn_observing(user, id, sent, None, None)
                         .await;
                 }
-                UserContinuation => {
-                    let _ = service
-                        .send_turn(&plugin, id, turn(PromptOrigin::Aoe))
+                UserContinuation | UserContinuationNoMode => {
+                    service
+                        .set_pending_initial_turn(id, "run".into(), vec![], PromptOrigin::Aoe)
                         .await;
+                    service.drain_pending_initial_turn(id).await;
                 }
-                Held | Edited => {
+                Held | Edited | UnchangedEdit => {
                     let sender = QueueSender {
                         origin: PromptOrigin::Plugin,
                         ..Default::default()
@@ -9994,9 +10039,14 @@ ready_markers = ["ask anything"]
                         .enqueue_prompt(id, "held".into(), "run".into(), vec![], None, sender)
                         .await
                         .unwrap();
-                    if matches!(route, Edited) {
+                    if matches!(route, Edited | UnchangedEdit) {
+                        let text = if matches!(route, Edited) {
+                            "mine"
+                        } else {
+                            "run"
+                        };
                         service
-                            .edit_queued_prompt(id, "held".into(), "mine".into())
+                            .edit_queued_prompt(id, "held".into(), text.into())
                             .await;
                     }
                     service.drain_queued_prompts_once(id).await;

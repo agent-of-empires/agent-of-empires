@@ -1129,6 +1129,36 @@ impl AcpClient {
         original: &str,
         attachments: &[AttachmentBlob],
     ) -> Result<(), AcpError> {
+        self.send_prompt_inner(text, original, attachments, true)
+            .await
+    }
+
+    /// A checked prompt may run only on this client, never through an unchecked restart carrier.
+    pub fn can_accept_pinned_prompt(&self) -> bool {
+        self.pre_assignment.is_assigned() && self.carried_prompts.is_empty()
+    }
+
+    /// [`Self::send_prompt_as`] for a turn admitted against this client's launch classes.
+    pub async fn send_prompt_as_pinned(
+        &self,
+        text: &str,
+        original: &str,
+        attachments: &[AttachmentBlob],
+    ) -> Result<(), AcpError> {
+        self.send_prompt_inner(text, original, attachments, false)
+            .await
+    }
+
+    async fn send_prompt_inner(
+        &self,
+        text: &str,
+        original: &str,
+        attachments: &[AttachmentBlob],
+        carry: bool,
+    ) -> Result<(), AcpError> {
+        if !carry && !self.can_accept_pinned_prompt() {
+            return Err(AcpError::NotRunning);
+        }
         use base64::Engine as _;
         if self.cmd_tx.is_none() {
             return Err(AcpError::NotRunning);
@@ -1167,12 +1197,16 @@ impl AcpClient {
         // Behind carried prompts it must keep their order and survive a second
         // restart that takes the carrier. A carried prompt has no token, and is
         // never registered, so a restart cannot take it from both lists.
-        let prompt = match self.carried_prompts.append_if_queued(PromptInput {
+        let prompt = PromptInput {
             blocks,
             attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
             original: (original != text).then(|| original.to_string()),
             token: 0,
-        }) {
+        };
+        if !carry {
+            return self.send_cmd(ClientCmd::Prompt(prompt)).await;
+        }
+        let prompt = match self.carried_prompts.append_if_queued(prompt) {
             Ok(()) => return Ok(()),
             Err(prompt) => prompt,
         };
@@ -1618,6 +1652,38 @@ impl AcpClient {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+    #[tokio::test]
+    async fn a_pinned_prompt_never_enters_a_restart_carrier() {
+        let (cmd_tx, mut commands) = mpsc::channel(4);
+        let (client, _) = AcpClient::fake(AcpSessionId("pin".into()), Some(cmd_tx));
+        let client = client.unassigned_for_test();
+        assert!(client
+            .send_prompt_as_pinned("plugin", "plugin", &[])
+            .await
+            .is_err());
+        assert!(client.take_unassigned_prompts().0.is_empty());
+        assert!(commands.try_recv().is_err());
+
+        let (cmd_tx, mut commands) = mpsc::channel(4);
+        let (mut client, _) = AcpClient::fake(AcpSessionId("pin".into()), Some(cmd_tx));
+        client.carried_prompts = CarriedPrompts::for_test(&["user"]);
+        assert!(client
+            .send_prompt_as_pinned("plugin", "plugin", &[])
+            .await
+            .is_err());
+        assert_eq!(client.carried_prompts.take_texts_for_test(), ["user"]);
+        assert!(commands.try_recv().is_err());
+
+        client
+            .send_prompt_as_pinned("plugin", "plugin", &[])
+            .await
+            .unwrap();
+        let Some(ClientCmd::Prompt(prompt)) = commands.recv().await else {
+            panic!("expected a prompt");
+        };
+        assert_eq!(prompt.text(), "plugin");
+        assert!(client.take_unassigned_prompts().0.is_empty());
+    }
 
     #[tokio::test]
     async fn a_reset_handoff_without_a_reply_has_unknown_outcome() {

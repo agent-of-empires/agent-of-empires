@@ -579,6 +579,22 @@ impl<S: BroadcastSink> Supervisor<S> {
             && self.is_current_launch(session_id, epoch).await
     }
 
+    /// A respawn retains its launch epoch but replaces the client and its approval classes.
+    pub async fn classified_client_is_ready(
+        &self,
+        session_id: &str,
+        client: &std::sync::Arc<crate::acp::acp_client::AcpClient>,
+        epoch: u64,
+    ) -> bool {
+        self.classified_receiver_is_ready(session_id, epoch).await
+            && self
+                .workers
+                .lock()
+                .await
+                .get(session_id)
+                .is_some_and(|handle| std::sync::Arc::ptr_eq(&handle.client, client))
+    }
+
     /// [`Self::worker_agent_key`] for each of `session_ids` that has one, under one workers lock,
     /// reading registry records off the runtime.
     pub async fn worker_agent_keys(
@@ -949,6 +965,37 @@ mod tests {
             matches!(&frames[0].2, Event::Stopped { reason, .. } if reason == "inferred_prompt_complete")
         );
         assert!(!sup.publish_stopped_if_seq("s-1", "inferred_prompt_complete", 7));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_classified_client_does_not_follow_an_in_place_replacement() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let sup = Supervisor::new(VecSink::new());
+        sup.test_insert_worker("s-client-pin").await;
+        let (client, epoch) = {
+            let workers = sup.workers.lock().await;
+            let handle = &workers["s-client-pin"];
+            (std::sync::Arc::clone(&handle.client), handle.launch_epoch)
+        };
+        assert!(
+            sup.classified_client_is_ready("s-client-pin", &client, epoch)
+                .await
+        );
+        sup.test_insert_worker("s-replacement").await;
+        {
+            let mut workers = sup.workers.lock().await;
+            let replacement = std::sync::Arc::clone(&workers["s-replacement"].client);
+            workers.get_mut("s-client-pin").unwrap().client = replacement;
+        }
+        assert!(
+            sup.classified_receiver_is_ready("s-client-pin", epoch)
+                .await
+        );
+        assert!(
+            !sup.classified_client_is_ready("s-client-pin", &client, epoch)
+                .await
+        );
     }
 
     /// A plugin change after spawn does not reach a live worker's prompts.

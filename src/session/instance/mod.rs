@@ -1010,8 +1010,8 @@ pub struct Instance {
     pub acp_mode_id: Option<String>,
 
     /// Mode the creating plugin was admitted on without `session.unattended`. Its turns on
-    /// that stored mode are held to the worker's launch classes; a user's mode or agent
-    /// pick clears it.
+    /// that stored mode are held to the worker's launch classes; a persisted user mode pick
+    /// clears it. Account changes retain it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_admitted_mode: Option<String>,
 

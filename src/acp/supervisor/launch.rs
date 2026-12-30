@@ -445,9 +445,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         if let Some(name) = fallback {
             degraded = Some(name.clone());
             readmission.neutral = Some((name.clone(), None));
+            config.execution = Some(core_execution_of(&resolved));
             let mut booted = match boot_neutral(&mut config, &name) {
                 Ok(()) => {
-                    config.execution = Some(core_execution_of(&resolved));
                     set_up_and_launch(
                         &self.launcher,
                         installer,
@@ -1634,12 +1634,14 @@ impl Readmission {
     ) -> Result<(), SupervisorError> {
         let current = redefine(config, self.source_profile.clone(), self.proxy.clone()).await?;
         if let Some((name, execution)) = &self.neutral {
-            boot_neutral(config, name)?;
             let mut execution = execution
                 .clone()
                 .unwrap_or_else(|| core_execution_of(&current));
             execution.approval.clone_from(&current.execution.approval);
             config.execution = Some(execution);
+            // Dropping only a wrapper retains these classes; replacing a takeover adapter
+            // below must instead pin the bundled adapter's classes.
+            boot_neutral(config, name)?;
         }
         self.moves += 1;
         self.current = Some(current);
@@ -1838,6 +1840,14 @@ pub(super) fn drop_failed_proxy(config: &mut SpawnConfig) -> Result<(), AcpError
         .map_err(|error| AcpError::Spawn(format!("invalid agent command override: {error}")))?;
         config.spec = spec;
         config.adapter_compat = None;
+        if let Some(execution) = &mut config.execution {
+            execution.approval = Some(Arc::new(
+                crate::plugin::automation_policy::bundled_launch_approval(
+                    crate::acp::agent_profiles::resolve(&config.agent_key),
+                    execution.own_command,
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -3504,14 +3514,14 @@ time.sleep(60)
         let supervisor = Supervisor::new(VecSink::new());
         let mut request = spawn_request("featured-yolo");
         request.agent = "zeta".into();
-        let (config, .., resolved) = supervisor.spawn_config(&request, 1).await.unwrap();
+        let (mut config, .., resolved) = supervisor.spawn_config(&request, 1).await.unwrap();
         assert_eq!(
             resolved.execution.yolo_mode_id.as_deref(),
             Some("zeta-yolo")
         );
-        let execution = config.execution.expect("pinned");
+        let execution = config.execution.as_ref().expect("pinned");
         // The launch records which modes a plugin may run without session.unattended.
-        let approval = execution.approval.expect("launch classes");
+        let approval = execution.approval.as_ref().expect("launch classes");
         assert_eq!(approval.admit(Some("look")), Some(Some("look".into())));
         assert_eq!(approval.admit(Some("zeta-yolo")), None);
         let pinned = &execution.tool_presentations;
@@ -3525,8 +3535,41 @@ time.sleep(60)
             (header.label.as_deref(), header.primary.as_deref()),
             (Some("deploy"), Some("prod"))
         );
-        // A neutral boot runs the adapter raw, so it pins core's fields instead.
+        // A neutral boot runs the adapter raw, so it pins core's fields instead. Dropping
+        // only its wrapper must not change which modes of that same adapter prompt.
         assert!(resolved.profile.execution.yolo_mode_id.is_none());
+        config.execution = Some(core_execution_of(&resolved));
+        boot_neutral(&mut config, "Zeta").unwrap();
+        let approval = config
+            .execution
+            .as_ref()
+            .unwrap()
+            .approval
+            .as_ref()
+            .unwrap();
+        assert_eq!(approval.admit(Some("look")), Some(Some("look".into())));
+
+        // Replacing a takeover adapter is different: OMP has no reviewed taxonomy. Its
+        // omitted mode and the plugin's guarded mode must both require unattended access.
+        config.agent_key = "omp".into();
+        config.proxy = Some(proxy_spec(ProxyFailurePolicy::NeutralBoot));
+        config
+            .proxy
+            .as_mut()
+            .unwrap()
+            .bundled
+            .as_mut()
+            .unwrap()
+            .command = "omp".into();
+        boot_neutral(&mut config, "Zeta").unwrap();
+        let execution = config.execution.as_ref().unwrap();
+        let approval = execution.approval.as_ref().unwrap();
+        assert_eq!(approval.admit(None), None);
+        assert_eq!(approval.admit(Some("look")), None);
+        // Runner records use this Execution, including the replacement's approval pin.
+        let restored: crate::acp::agent_profiles::Execution =
+            serde_json::from_value(serde_json::to_value(execution).unwrap()).unwrap();
+        assert_eq!(restored.approval, execution.approval);
     }
 
     /// A supervisor built before a plugin changes still launches against the plugin as it is

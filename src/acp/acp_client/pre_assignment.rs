@@ -33,6 +33,13 @@ impl PreAssignment {
         }
     }
 
+    pub(super) fn is_assigned(&self) -> bool {
+        matches!(
+            *self.state.lock().expect("pre-assignment mutex"),
+            State::Assigned
+        )
+    }
+
     /// Tags `prompt` with a fresh token and keeps it while no session exists.
     pub(super) fn register(&self, mut prompt: PromptInput) -> PromptInput {
         prompt.token = self.next_token.fetch_add(1, Ordering::Relaxed);
