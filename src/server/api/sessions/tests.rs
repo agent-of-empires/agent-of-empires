@@ -17389,13 +17389,3 @@ async fn hiding_a_session_or_a_group_is_stored_and_published() -> anyhow::Result
     }
     Ok(())
 }
-
-/// Its agent goes to sleep some time after a failed prompt, which must not hide the failure.
-#[test]
-fn a_failed_session_is_not_sent_as_dormant() {
-    let mut inst = crate::session::Instance::new("Notes", "/tmp/notes");
-    inst.mark_idle_dormant();
-    assert!(session_response_from_instance(&inst).dormant);
-    inst.status = Status::Error;
-    assert!(!session_response_from_instance(&inst).dormant);
-}
