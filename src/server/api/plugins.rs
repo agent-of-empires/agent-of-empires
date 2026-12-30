@@ -102,14 +102,6 @@ async fn update_source_gate(id: &str, principal: Option<&Principal>) -> Result<(
     Ok(())
 }
 
-#[derive(Serialize)]
-struct ListedPlugin {
-    #[serde(flatten)]
-    view: plugin::view::PluginView,
-    /// The installed revision, which retires an update check made before a reinstall.
-    revision: Option<String>,
-}
-
 /// `GET /api/plugins`: every known plugin plus load errors.
 pub async fn list_plugins(State(state): State<std::sync::Arc<AppState>>) -> Response {
     if let Some(resp) = super::cityhall_block(&state) {
@@ -124,10 +116,7 @@ pub async fn list_plugins(State(state): State<std::sync::Arc<AppState>>) -> Resp
     let plugins: Vec<_> = registry
         .all()
         .iter()
-        .map(|p| ListedPlugin {
-            view: p.view(),
-            revision: lock.get(p.id()).map(|l| l.revision().to_string()),
-        })
+        .map(|p| p.locked_view(&lock))
         .collect();
     Json(json!({
         "plugins": plugins,

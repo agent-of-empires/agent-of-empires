@@ -614,10 +614,20 @@ operation is running. See [plugin consent and job recovery](plugins.md#installin
 None of these install anything. All four return 403 in `cityhall_mode`.
 
 - `GET /api/plugins/updates` checks now and returns `{"updates": [status],
-  "saved": bool}`. A status is `{"id", "source", "current", "available",
-  "needs_update", "error"}`. `saved` is `false` on a read-only Daemon, which
+  "saved": bool}`. A status is `{"id", "source", "installation_id", "current",
+  "available", "needs_update", "error"}`. `installation_id` is the opaque identity
+  of the installation actually checked, or `null` when it could not be read.
+  Match it against the same field on `GET /api/plugins`; a reinstall changes it
+  even when the revision stays the same. Never infer it from a Client's list.
+  An error without an identity is a check-level failure, not a row verdict.
+  A listed plugin also has `null` while its loaded manifest is not the one the
+  installed lock records, for example partway through an update.
+  `saved` is `false` on a read-only Daemon, which
   keeps its cache unchanged, and when the cache could not be written. A check
-  interrupted by Daemon shutdown returns `503`.
+  interrupted by Daemon shutdown returns `503`. For a saved check, read the
+  shared cache for the current verdict: another check can have superseded it,
+  or a reinstall can have made its result obsolete. A successful cache read
+  that omits an installation does not authorize restoring that old verdict.
 - `GET /api/plugins/updates/cached` reads the last check with no network:
   `{"updates": [status], "pending": [{"id", "source", "version"}],
   "checked_at": timestamp | null}`. `pending` lists the updates to announce and

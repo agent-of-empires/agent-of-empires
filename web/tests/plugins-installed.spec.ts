@@ -12,6 +12,8 @@ const plugin = (over: Record<string, unknown>) => ({
   ui_contributions: [],
   granted: true,
   needs_reapproval: false,
+  revision: null,
+  installation_id: null,
   ...over,
 });
 const WEB = plugin({
@@ -31,10 +33,12 @@ const GITHUB = plugin({
   validation: "community",
   source: "gh:acme/aoe-github",
   revision: "4f0c2a91d3e8b7c6a5f4e3d2c1b0a9f8e7d6c5b4",
+  installation_id: "github-install-1",
 });
 const UPDATE = {
   id: "acme.github",
   source: "gh:acme/aoe-github",
+  installation_id: "github-install-1",
   current: "0.4.2",
   available: "0.5.0",
   needs_update: true,
@@ -60,7 +64,58 @@ test("an update is offered in its row and counted, after a check that says when 
   const builtIn = page.getByRole("region", { name: "Built in" });
   await expect(builtIn).toContainText("aoe plugin enable aoe.web");
   await expect(builtIn.getByRole("button", { name: /More for/ })).toHaveCount(0);
+
+  // A concurrent reinstall kept the revision and version. The next list mutation reveals its new identity.
+  const reinstalled = { ...GITHUB, enabled: false, installation_id: "github-install-2" };
+  await page.route("**/api/plugins", (route) =>
+    route.fulfill({ json: { plugins: [WEB, reinstalled], load_errors: [] } }),
+  );
+  await page.route("**/api/plugins/acme.github/enabled", (route) =>
+    route.fulfill({ json: { plugins: [WEB, reinstalled], load_errors: [] } }),
+  );
+  await page.route("**/api/plugins/updates/cached", (route) =>
+    route.fulfill({
+      json: { updates: [{ ...UPDATE, error: "offline" }], pending: [], checked_at: new Date().toISOString() },
+    }),
+  );
+  await page.getByRole("switch", { name: "Enable GitHub" }).click();
+  await expect(page.getByRole("switch", { name: "Enable GitHub" })).not.toBeChecked();
+  await expect(yours.getByRole("button", { name: "Update to 0.5.0" })).toHaveCount(0);
+  await expect(yours).not.toContainText("1 update available");
+  await expect(yours).not.toContainText("Update check failed");
+
+  await page.route("**/api/plugins/updates", (route) =>
+    route.fulfill({ json: { updates: [{ ...UPDATE, installation_id: reinstalled.installation_id }], saved: false } }),
+  );
+  await page.getByRole("button", { name: "Check for updates" }).click();
+  await expect(yours.getByRole("button", { name: "Update to 0.5.0" })).toBeVisible();
+  await expect(yours).toContainText("1 update available");
 });
+
+for (const saved of [true, false]) {
+  test(`a check refreshes a same-revision reinstall without needing a list mutation (saved: ${saved})`, async ({
+    page,
+  }) => {
+    await openInstalled(page, [WEB, GITHUB]);
+    await expect(page.getByTestId("plugin-acme.github")).toBeVisible();
+    const reinstalled = { ...GITHUB, installation_id: "github-install-2" };
+    const update = { ...UPDATE, installation_id: reinstalled.installation_id, available: "0.6.0" };
+    await page.route("**/api/plugins", (route) =>
+      route.fulfill({ json: { plugins: [WEB, reinstalled], load_errors: [] } }),
+    );
+    await page.route("**/api/plugins/updates", (route) => route.fulfill({ json: { updates: [update], saved } }));
+    await page.route("**/api/plugins/updates/cached", (route) =>
+      route.fulfill({
+        json: { updates: saved ? [update] : [UPDATE], pending: [], checked_at: null },
+      }),
+    );
+    await page.getByRole("button", { name: "Check for updates" }).click();
+    const yours = page.getByRole("region", { name: "Yours" });
+    await expect(yours.getByRole("button", { name: "Update to 0.6.0" })).toBeVisible();
+    await expect(yours).toContainText("1 update available");
+    await expect(yours.getByRole("button", { name: "Update to 0.5.0" })).toHaveCount(0);
+  });
+}
 
 test("with nothing of your own, Yours says so and leads to the Marketplace", async ({ page }) => {
   await openInstalled(page, [WEB]);

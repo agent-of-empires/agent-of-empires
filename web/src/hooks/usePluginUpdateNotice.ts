@@ -6,7 +6,7 @@ import { onDaemonChanged, onServerDownChange } from "../lib/connectionState";
 /** Fired when the dashboard changes what there is to announce. */
 export const PLUGIN_UPDATES_CHANGED = "aoe-plugin-updates-changed";
 
-const POLL_MINUTES = 60;
+export const PLUGIN_UPDATES_POLL_MS = 60 * 60_000;
 
 const dismissalKey = (u: PluginUpdateNotice) => `${u.source} ${u.id}@${u.version}`;
 
@@ -42,7 +42,7 @@ export function usePluginUpdateNotice(): { updates: PluginUpdateNotice[]; dismis
       void read();
     });
     const initial = setTimeout(() => void read(), 0);
-    const timer = setInterval(() => void read(), POLL_MINUTES * 60_000);
+    const timer = setInterval(() => void read(), PLUGIN_UPDATES_POLL_MS);
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener(PLUGIN_UPDATES_CHANGED, read);
     return () => {

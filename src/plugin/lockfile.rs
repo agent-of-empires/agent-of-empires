@@ -35,6 +35,8 @@ pub struct LockedPlugin {
     pub manifest_hash: String,
     #[serde(default)]
     pub tree_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation_id: Option<String>,
     pub trust: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_tag: Option<String>,
@@ -45,6 +47,16 @@ pub struct LockedPlugin {
 }
 
 impl LockedPlugin {
+    /// The installed files and publication, stable until another install or update is published.
+    pub fn identity(&self) -> String {
+        format!(
+            "{} {} {}",
+            self.revision(),
+            self.tree_hash,
+            self.installation_id.as_deref().unwrap_or_default()
+        )
+    }
+
     /// Identifies the installed files: a reinstall can change them without changing the version.
     pub fn revision(&self) -> &str {
         match &self.resolved_commit {
@@ -125,6 +137,12 @@ trust = "community"
         let v1 = load_text(&format!("lock_version = 1\n{PLUGIN}")).unwrap();
         assert_eq!(v1.lock_version, 1);
         assert_eq!(v1.get("acme.demo").unwrap().tree_hash, "");
+        let legacy = v1.get("acme.demo").unwrap();
+        assert_eq!(legacy.installation_id, None);
+        let mut nullable = serde_json::to_value(legacy).unwrap();
+        nullable["installation_id"] = serde_json::Value::Null;
+        let nullable: LockedPlugin = serde_json::from_value(nullable).unwrap();
+        assert_eq!(legacy.identity(), nullable.identity());
 
         let v2 = load_text(&format!("lock_version = 2\n{PLUGIN}")).unwrap();
         assert_eq!(v2.get("acme.demo").unwrap().tree_hash, "");

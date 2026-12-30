@@ -39,6 +39,7 @@ test("install and update show safe agent declarations before approval", async ({
             validation: "community",
             source: "gh:example/plugin",
             revision: "9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c",
+            installation_id: "example-install-1",
             capabilities: [],
             ui_contributions: [],
             granted: true,
@@ -56,6 +57,7 @@ test("install and update show safe agent declarations before approval", async ({
           {
             id: "example.plugin",
             source: "gh:example/plugin",
+            installation_id: "example-install-1",
             current: "old",
             available: "new",
             needs_update: true,

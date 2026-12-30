@@ -33,6 +33,7 @@ const reportInfo = vi.hoisted(() => vi.fn());
 vi.mock("../../../lib/api", () => api);
 vi.mock("../../../lib/toastBus", () => ({ reportInfo }));
 
+import { PLUGIN_UPDATES_CHANGED } from "../../../hooks/usePluginUpdateNotice";
 import { noteDaemonChanged, setServerDown } from "../../../lib/connectionState";
 import { PluginsSettings } from "../PluginsSettings";
 import { usePluginList, usePluginUpdates } from "../pluginFlows";
@@ -59,6 +60,7 @@ const STATUS: PluginView = {
   granted: true,
   needs_reapproval: false,
   revision: null,
+  installation_id: null,
 } as PluginView;
 const EXAMPLE: PluginView = {
   ...STATUS,
@@ -71,6 +73,7 @@ const EXAMPLE: PluginView = {
   validation: "community",
   source: "gh:example/plugin",
   revision: "abc1234",
+  installation_id: "example-install-1",
   capabilities: ["net"],
   ui_contributions: [
     { slot: "status-bar", id: "s" },
@@ -184,7 +187,7 @@ describe("installed plugins", () => {
     api.fetchPlugins.mockResolvedValueOnce(null);
     renderWith();
     const retry = await screen.findByRole("button", { name: "Retry" });
-    // A check needs the list to know which version each result is for.
+    // A check needs the list to know which installation each result is for.
     expect((screen.getByTestId("plugins-check-updates") as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(retry);
     await screen.findByTestId("plugin-aoe.status");
@@ -213,6 +216,19 @@ describe("installed plugins", () => {
       await read;
     });
     expect(result.current.data?.plugins[0].enabled).toBe(true);
+  });
+
+  it("reloads the installed list on Daemon replacement and drops an older inflight read", async () => {
+    const old = Promise.withResolvers<PluginListResponse>();
+    api.fetchPlugins.mockReturnValueOnce(old.promise);
+    const { result } = renderHook(() => usePluginList());
+    await waitFor(() => expect(api.fetchPlugins).toHaveBeenCalledTimes(1));
+    const reinstalled = { ...EXAMPLE, installation_id: "example-install-2" };
+    api.fetchPlugins.mockResolvedValue(list([reinstalled]));
+    await act(async () => noteDaemonChanged());
+    await waitFor(() => expect(result.current.data?.plugins[0].installation_id).toBe(reinstalled.installation_id));
+    await act(async () => old.resolve(list([EXAMPLE])));
+    expect(result.current.data?.plugins).toEqual([reinstalled]);
   });
 
   it("a row opens the plugin's own page with only its settings", async () => {
@@ -299,6 +315,7 @@ describe("updates", () => {
         {
           id: "example.plugin",
           source: "gh:example/plugin",
+          installation_id: EXAMPLE.installation_id,
           current: "abc1234",
           available: "def5678",
           needs_update: true,
@@ -427,7 +444,13 @@ describe("updates", () => {
   });
 
   it("lists your plugins apart from built-in ones, with the Daemon's last check", async () => {
-    const update = { id: "example.plugin", source: "gh:example/plugin", current: "abc1234", available: "def5678" };
+    const update = {
+      id: "example.plugin",
+      source: "gh:example/plugin",
+      installation_id: EXAMPLE.installation_id,
+      current: "abc1234",
+      available: "def5678",
+    };
     api.fetchCachedPluginUpdates.mockResolvedValue({
       updates: [{ ...update, needs_update: true, error: null }],
       pending: [],
@@ -444,11 +467,20 @@ describe("updates", () => {
   });
 
   it("drops cached badges after a refusal even when revisiting a manually checked list", async () => {
-    const update = { id: EXAMPLE.id, source: EXAMPLE.source, needs_update: true, available: "2" };
+    const update = {
+      id: EXAMPLE.id,
+      source: EXAMPLE.source,
+      installation_id: EXAMPLE.installation_id,
+      needs_update: true,
+      available: "2",
+    };
     const original = [EXAMPLE];
-    const { result, rerender } = renderHook(({ plugins }) => usePluginUpdates(plugins, vi.fn(), vi.fn()), {
-      initialProps: { plugins: original },
-    });
+    const { result, rerender } = renderHook(
+      ({ plugins }) => usePluginUpdates(plugins, vi.fn(), vi.fn(), api.fetchPlugins),
+      {
+        initialProps: { plugins: original },
+      },
+    );
     api.fetchPluginUpdates.mockResolvedValue({ kind: "ok", saved: false, updates: [update] });
     await act(async () => result.current.check(original));
     expect(result.current.updates[EXAMPLE.id]?.available).toBe("2");
@@ -466,35 +498,184 @@ describe("updates", () => {
     await waitFor(() => expect(result.current.updates[EXAMPLE.id]).toBeUndefined());
   });
 
+  it("drops the old badge immediately on a same-revision reinstall, then shows a fresh manual verdict", async () => {
+    const update: PluginUpdateStatus = {
+      id: EXAMPLE.id,
+      source: "gh:example/plugin",
+      installation_id: EXAMPLE.installation_id,
+      current: "abc1234",
+      available: "2",
+      needs_update: true,
+      error: null,
+    };
+    api.fetchCachedPluginUpdates.mockResolvedValue({ updates: [update], pending: [], checked_at: null });
+    const pluginList = {
+      data: list([EXAMPLE]),
+      setData: vi.fn(),
+      error: null,
+      setError: vi.fn(),
+      reload: vi.fn(),
+    };
+    const props = {
+      list: pluginList,
+      pluginId: null,
+      onOpenPlugin: vi.fn(),
+      onClosePlugin: vi.fn(),
+      onPluginsChanged: vi.fn(),
+    };
+    const { rerender } = render(<PluginsSettings {...props} />);
+    expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to 2");
+
+    const cached = Promise.withResolvers<null>();
+    api.fetchCachedPluginUpdates.mockReturnValue(cached.promise);
+    const reinstalled = { ...EXAMPLE, installation_id: "example-install-2" };
+    rerender(<PluginsSettings {...props} list={{ ...pluginList, data: list([reinstalled]) }} />);
+    expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull();
+    expect(screen.getByTestId("plugins-yours").textContent).not.toContain("1 update available");
+    await act(async () => cached.resolve(null));
+
+    api.fetchPluginUpdates.mockResolvedValue({
+      kind: "ok",
+      saved: false,
+      updates: [{ ...update, installation_id: reinstalled.installation_id, available: "3" }],
+    });
+    await click("plugins-check-updates");
+    expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to 3");
+  });
+
+  it.each([true, false])("rejects another installation's cached and manual results (saved: %s)", async (saved) => {
+    const update = {
+      id: EXAMPLE.id,
+      source: EXAMPLE.source,
+      installation_id: "another-installation",
+      current: EXAMPLE.revision,
+      available: "2",
+      needs_update: true,
+      error: null,
+    };
+    const cached = Promise.withResolvers<{ updates: (typeof update)[]; pending: []; checked_at: null }>();
+    api.fetchCachedPluginUpdates.mockReturnValue(cached.promise);
+    api.fetchPluginUpdates.mockResolvedValue({ kind: "ok", saved, updates: [update] });
+    const plugins = [EXAMPLE];
+    const { result } = renderHook(() => usePluginUpdates(plugins, vi.fn(), vi.fn(), api.fetchPlugins));
+    await act(async () => cached.resolve({ updates: [update], pending: [], checked_at: null }));
+    expect(result.current.updates[EXAMPLE.id]).toBeUndefined();
+
+    await act(async () => result.current.check(plugins));
+    expect(result.current.updates[EXAMPLE.id]).toBeUndefined();
+  });
+
+  it.each([true, false])("a failed check cannot borrow another install's badge (saved: %s)", async (saved) => {
+    const update = {
+      id: EXAMPLE.id,
+      source: EXAMPLE.source,
+      installation_id: EXAMPLE.installation_id,
+      current: EXAMPLE.revision,
+      available: "2",
+      needs_update: true,
+      error: null,
+    };
+    api.fetchCachedPluginUpdates.mockResolvedValue({ updates: [update], pending: [], checked_at: null });
+    api.fetchPluginUpdates.mockResolvedValue({
+      kind: "ok",
+      saved,
+      updates: [
+        {
+          ...update,
+          installation_id: "another-installation",
+          available: null,
+          needs_update: false,
+          error: "offline",
+        },
+      ],
+    });
+    const plugins = [EXAMPLE];
+    const { result } = renderHook(() => usePluginUpdates(plugins, vi.fn(), vi.fn(), api.fetchPlugins));
+    await waitFor(() => expect(result.current.updates[EXAMPLE.id]?.needs_update).toBe(true));
+    api.fetchPlugins.mockResolvedValue(list([{ ...EXAMPLE, installation_id: "another-installation" }]));
+    await act(async () => result.current.check(plugins));
+    expect(result.current.updates[EXAMPLE.id]?.needs_update).not.toBe(true);
+    expect(result.current.updates[EXAMPLE.id]?.available).not.toBe("2");
+  });
+
+  it.each([true, false])("a retained failed cached verdict cannot cross a reinstall (saved: %s)", async (saved) => {
+    const update = {
+      id: EXAMPLE.id,
+      source: EXAMPLE.source,
+      installation_id: EXAMPLE.installation_id,
+      current: EXAMPLE.revision,
+      available: "2",
+      needs_update: true,
+      error: "offline",
+    };
+    const cached = { updates: [update], pending: [], checked_at: null };
+    const reread = Promise.withResolvers<typeof cached>();
+    api.fetchCachedPluginUpdates
+      .mockResolvedValueOnce(cached)
+      .mockReturnValueOnce(reread.promise)
+      .mockResolvedValue(cached);
+    const { result, rerender } = renderHook(
+      ({ plugins }) => usePluginUpdates(plugins, vi.fn(), vi.fn(), api.fetchPlugins),
+      {
+        initialProps: { plugins: [EXAMPLE] },
+      },
+    );
+    await waitFor(() => expect(result.current.updates[EXAMPLE.id]?.needs_update).toBe(true));
+    const plugins = [{ ...EXAMPLE, installation_id: "example-install-2" }];
+    api.fetchPlugins.mockResolvedValue(list(plugins));
+    rerender({ plugins });
+    const failed = { ...update, installation_id: plugins[0].installation_id, available: null, needs_update: false };
+    api.fetchPluginUpdates.mockResolvedValue({ kind: "ok", saved, updates: [failed] });
+    await act(async () => result.current.check(plugins));
+    expect(result.current.updates[EXAMPLE.id]).toEqual(saved ? undefined : failed);
+    await act(async () => reread.resolve(cached));
+    expect(result.current.updates[EXAMPLE.id]).toEqual(saved ? undefined : failed);
+  });
+
   it("keeps the new installation's cached result when an older manual check finishes", async () => {
-    const update = { id: EXAMPLE.id, source: EXAMPLE.source, needs_update: true, available: "2" };
+    const update = {
+      id: EXAMPLE.id,
+      source: EXAMPLE.source,
+      installation_id: EXAMPLE.installation_id,
+      needs_update: true,
+      available: "2",
+    };
     const original = [EXAMPLE];
     const manual = Promise.withResolvers<{ kind: "ok"; saved: false; updates: (typeof update)[] }>();
     api.fetchPluginUpdates.mockReturnValue(manual.promise);
-    const { result, rerender } = renderHook(({ plugins }) => usePluginUpdates(plugins, vi.fn(), vi.fn()), {
-      initialProps: { plugins: original },
-    });
+    const { result, rerender } = renderHook(
+      ({ plugins }) => usePluginUpdates(plugins, vi.fn(), vi.fn(), api.fetchPlugins),
+      {
+        initialProps: { plugins: original },
+      },
+    );
     act(() => void result.current.check(original));
     api.fetchCachedPluginUpdates.mockResolvedValue({
-      updates: [{ ...update, available: "3" }],
+      updates: [{ ...update, installation_id: "example-install-2", available: "3" }],
       pending: [],
       checked_at: null,
     });
-    rerender({ plugins: [{ ...EXAMPLE, revision: "different" }] });
+    rerender({ plugins: [{ ...EXAMPLE, installation_id: "example-install-2" }] });
     await waitFor(() => expect(result.current.updates[EXAMPLE.id]?.available).toBe("3"));
     await act(async () => manual.resolve({ kind: "ok", saved: false, updates: [update] }));
     expect(result.current.updates[EXAMPLE.id]?.available).toBe("3");
   });
 
   it("drops a lost Daemon's badges and late check, then reads the current one", async () => {
-    const update = { id: EXAMPLE.id, source: EXAMPLE.source, needs_update: true, available: "2" };
+    const update = {
+      id: EXAMPLE.id,
+      source: EXAMPLE.source,
+      installation_id: EXAMPLE.installation_id,
+      needs_update: true,
+      available: "2",
+    };
     const cached = { updates: [update], pending: [], checked_at: null };
     api.fetchCachedPluginUpdates.mockResolvedValue(cached);
     const manual = Promise.withResolvers<{ kind: "ok"; saved: false; updates: (typeof update)[] }>();
     api.fetchPluginUpdates.mockReturnValue(manual.promise);
     const plugins = [EXAMPLE];
     const setError = vi.fn();
-    const { result } = renderHook(() => usePluginUpdates(plugins, setError, vi.fn()));
+    const { result } = renderHook(() => usePluginUpdates(plugins, setError, vi.fn(), api.fetchPlugins));
     await waitFor(() => expect(result.current.updates[EXAMPLE.id]?.available).toBe("2"));
 
     act(() => void result.current.check(plugins));
@@ -517,7 +698,12 @@ describe("updates", () => {
   });
 
   it.each([true, false])("a failed check keeps the known badge and says it failed (saved: %s)", async (saved) => {
-    const base = { id: "example.plugin", source: "gh:example/plugin", current: "abc1234" };
+    const base = {
+      id: "example.plugin",
+      source: "gh:example/plugin",
+      installation_id: EXAMPLE.installation_id,
+      current: "abc1234",
+    };
     api.fetchCachedPluginUpdates.mockResolvedValue({
       updates: [{ ...base, available: "def5678", needs_update: true, error: null }],
       pending: [],
@@ -533,6 +719,251 @@ describe("updates", () => {
     expect(await screen.findByText("Update check failed: offline")).toBeTruthy();
     expect(screen.getByTestId("plugin-update-example.plugin").textContent).toBe("Update to def5678");
   });
+
+  it.each(["cached", "manual"])("surfaces an unbound %s error without attaching it to a known badge", async (kind) => {
+    const update: PluginUpdateStatus = {
+      id: EXAMPLE.id,
+      source: EXAMPLE.source!,
+      installation_id: EXAMPLE.installation_id,
+      current: EXAMPLE.revision!,
+      available: "2",
+      needs_update: true,
+      error: null,
+    };
+    const unbound = {
+      ...update,
+      installation_id: null,
+      available: null,
+      needs_update: false,
+      error: "installed lock is missing",
+    };
+    api.fetchCachedPluginUpdates.mockResolvedValue({
+      updates: kind === "cached" ? [unbound] : [update],
+      pending: [],
+      checked_at: null,
+    });
+    renderWith();
+    if (kind === "manual") {
+      await screen.findByTestId("plugin-update-example.plugin");
+      api.fetchPluginUpdates.mockResolvedValue({ kind: "ok", saved: false, updates: [unbound] });
+      await click("plugins-check-updates");
+    }
+    expect(await screen.findByText(/example.plugin: installed lock is missing/)).toBeTruthy();
+    expect(screen.queryByText("Update check failed: installed lock is missing")).toBeNull();
+    if (kind === "cached") expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull();
+  });
+
+  it("refreshes the installed list before accepting a newer installation's cached verdict", async () => {
+    const reinstalled = { ...EXAMPLE, installation_id: "example-install-2" };
+    api.fetchPlugins.mockResolvedValueOnce(list([EXAMPLE])).mockResolvedValue(list([reinstalled]));
+    api.fetchCachedPluginUpdates.mockResolvedValue({
+      updates: [
+        {
+          id: EXAMPLE.id,
+          source: EXAMPLE.source,
+          installation_id: reinstalled.installation_id,
+          needs_update: true,
+          available: "3",
+        },
+      ],
+      pending: [],
+      checked_at: null,
+    });
+    renderWith();
+    expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to 3");
+    expect(api.fetchPlugins).toHaveBeenCalledTimes(2);
+    expect(api.fetchPluginUpdates).not.toHaveBeenCalled();
+  });
+
+  it("stops refreshing when the actual installed list cannot establish the cached identity", async () => {
+    api.fetchPlugins
+      .mockResolvedValueOnce(list([EXAMPLE]))
+      .mockResolvedValue(list([{ ...EXAMPLE, installation_id: null }]));
+    api.fetchCachedPluginUpdates.mockResolvedValue({
+      updates: [
+        {
+          id: EXAMPLE.id,
+          source: EXAMPLE.source,
+          installation_id: "another-installation",
+          needs_update: true,
+          available: "3",
+        },
+      ],
+      pending: [],
+      checked_at: null,
+    });
+    renderWith();
+    await screen.findByText(/Refresh plugins and check again/);
+    expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull();
+    expect(api.fetchPlugins).toHaveBeenCalledTimes(2);
+    expect(api.fetchPluginUpdates).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    "reconciles a fresh manual verdict after refreshing a stale list (saved: %s)",
+    async (saved) => {
+      const reinstalled = { ...EXAMPLE, installation_id: "example-install-2" };
+      const update = {
+        id: EXAMPLE.id,
+        source: EXAMPLE.source,
+        installation_id: EXAMPLE.installation_id,
+        needs_update: true,
+        available: "2",
+        error: null,
+      };
+      api.fetchCachedPluginUpdates.mockResolvedValue({ updates: [update], pending: [], checked_at: null });
+      api.fetchPlugins.mockResolvedValueOnce(list([EXAMPLE])).mockResolvedValue(list([reinstalled]));
+      renderWith();
+      await screen.findByTestId("plugin-update-example.plugin");
+      const fresh = { ...update, installation_id: reinstalled.installation_id, available: "3" };
+      api.fetchPluginUpdates.mockResolvedValue({ kind: "ok", saved, updates: [fresh] });
+      if (saved) api.fetchCachedPluginUpdates.mockResolvedValue({ updates: [fresh], pending: [], checked_at: null });
+      await click("plugins-check-updates");
+      expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to 3");
+      await waitFor(() =>
+        expect((screen.getByTestId("plugins-check-updates") as HTMLButtonElement).disabled).toBe(false),
+      );
+      expect(screen.getByTestId("plugin-update-example.plugin").textContent).toBe("Update to 3");
+      expect(api.fetchPlugins).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each([true, false])(
+    "distinguishes authoritative empty shared results from unavailable cache (available: %s)",
+    async (available) => {
+      const update = {
+        id: EXAMPLE.id,
+        source: EXAMPLE.source,
+        installation_id: EXAMPLE.installation_id,
+        needs_update: true,
+        available: "2",
+        error: null,
+      };
+      api.fetchPluginUpdates.mockResolvedValue({ kind: "ok", saved: true, updates: [update] });
+      const plugins = [EXAMPLE];
+      const setError = vi.fn();
+      const { result } = renderHook(() => usePluginUpdates(plugins, setError, vi.fn(), api.fetchPlugins));
+      await waitFor(() => expect(api.fetchCachedPluginUpdates).toHaveBeenCalledTimes(1));
+      api.fetchCachedPluginUpdates.mockResolvedValue(null);
+      if (available) api.fetchCachedPluginUpdates.mockResolvedValueOnce({ updates: [], pending: [], checked_at: null });
+      await act(async () => result.current.check(plugins));
+      expect(result.current.updates[EXAMPLE.id]?.available).toBe(available ? undefined : "2");
+      if (available) {
+        expect(api.fetchPlugins).toHaveBeenCalledTimes(1);
+        expect(setError).toHaveBeenLastCalledWith(expect.stringContaining("check again"));
+      }
+    },
+  );
+
+  it("a failed unsaved manual check rereads known verdicts before the initial cache arrives", async () => {
+    const update = {
+      id: EXAMPLE.id,
+      source: EXAMPLE.source,
+      installation_id: EXAMPLE.installation_id,
+      needs_update: true,
+      available: "2",
+      error: null,
+    };
+    const cached = { updates: [update], pending: [], checked_at: null };
+    const initial = Promise.withResolvers<typeof cached>();
+    api.fetchCachedPluginUpdates.mockReturnValueOnce(initial.promise).mockResolvedValue(cached);
+    const plugins = [EXAMPLE];
+    const { result } = renderHook(() => usePluginUpdates(plugins, vi.fn(), vi.fn(), api.fetchPlugins));
+    api.fetchPluginUpdates.mockResolvedValue({
+      kind: "ok",
+      saved: false,
+      updates: [{ ...update, needs_update: false, available: null, error: "offline" }],
+    });
+    await act(async () => result.current.check(plugins));
+    expect(result.current.updates[EXAMPLE.id]).toEqual({ ...update, error: "offline" });
+    await act(async () => initial.resolve({ ...cached, updates: [{ ...update, available: "obsolete" }] }));
+    expect(result.current.updates[EXAMPLE.id]).toEqual({ ...update, error: "offline" });
+  });
+
+  it("keeps an unsaved no-update verdict when a later offline check reads old cache before the initial read arrives", async () => {
+    const update = {
+      id: EXAMPLE.id,
+      source: EXAMPLE.source,
+      installation_id: EXAMPLE.installation_id,
+      current: EXAMPLE.revision,
+      needs_update: true,
+      available: "2",
+      error: null,
+    };
+    const cached = { updates: [update], pending: [], checked_at: null };
+    const initial = Promise.withResolvers<typeof cached>();
+    api.fetchCachedPluginUpdates.mockReturnValueOnce(initial.promise).mockResolvedValue(cached);
+    renderWith();
+    await screen.findByTestId("plugin-example.plugin");
+    await waitFor(() => expect(api.fetchCachedPluginUpdates).toHaveBeenCalledTimes(1));
+    const current = { ...update, needs_update: false, available: null };
+    api.fetchPluginUpdates.mockResolvedValue({ kind: "ok", saved: false, updates: [current] });
+    await click("plugins-check-updates");
+    await screen.findByText("Checked just now");
+    expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull();
+    // The initial read and the check's baseline; its own announcement triggers no third read.
+    expect(api.fetchCachedPluginUpdates).toHaveBeenCalledTimes(2);
+
+    api.fetchPluginUpdates.mockResolvedValue({
+      kind: "ok",
+      saved: false,
+      updates: [{ ...current, error: "offline" }],
+    });
+    await click("plugins-check-updates");
+    await screen.findByText("Update check failed: offline");
+    expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull();
+    expect(screen.getByTestId("plugins-yours").textContent).not.toContain("1 update available");
+    await act(async () => initial.resolve(cached));
+    expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull();
+    expect(screen.getByText("Update check failed: offline")).toBeTruthy();
+  });
+
+  it.each(["visibility", "shared-change"])(
+    "refreshes mounted badges on %s only when shared verdicts change",
+    async (signal) => {
+      const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+      try {
+        const update = {
+          id: EXAMPLE.id,
+          source: EXAMPLE.source,
+          installation_id: EXAMPLE.installation_id,
+          current: EXAMPLE.revision,
+          needs_update: true,
+          available: "2",
+          error: null,
+        };
+        const cached = { updates: [update], pending: [], checked_at: null };
+        api.fetchCachedPluginUpdates.mockResolvedValue(cached);
+        renderWith();
+        await screen.findByTestId("plugin-update-example.plugin");
+        api.fetchPluginUpdates.mockResolvedValue({
+          kind: "ok",
+          saved: false,
+          updates: [{ ...update, needs_update: false, available: null }],
+        });
+        await click("plugins-check-updates");
+        await waitFor(() => expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull());
+        await act(async () => {
+          if (signal === "visibility") document.dispatchEvent(new Event("visibilitychange"));
+          else window.dispatchEvent(new Event(PLUGIN_UPDATES_CHANGED));
+        });
+        expect(api.fetchCachedPluginUpdates).toHaveBeenCalledTimes(3);
+        expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull();
+
+        api.fetchCachedPluginUpdates.mockResolvedValue({ ...cached, updates: [{ ...update, available: "3" }] });
+        await act(async () => {
+          if (signal === "visibility") document.dispatchEvent(new Event("visibilitychange"));
+          else window.dispatchEvent(new Event(PLUGIN_UPDATES_CHANGED));
+        });
+        expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to 3");
+        expect(screen.getByTestId("plugins-yours").textContent).toContain("1 update available");
+        expect(api.fetchCachedPluginUpdates).toHaveBeenCalledTimes(4);
+        expect(api.fetchPluginUpdates).toHaveBeenCalledTimes(1);
+      } finally {
+        visibility.mockRestore();
+      }
+    },
+  );
 
   it("a safe update reviews a truncated changelog before applying", async () => {
     await openReview(

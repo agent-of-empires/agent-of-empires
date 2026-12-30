@@ -1566,18 +1566,20 @@ impl HttpClient {
         Ok(crate::daemon::decode_json(response).await?)
     }
 
-    /// Has the Daemon check every installed plugin now.
+    /// Checks every installed plugin and reports whether the Daemon saved the results.
     pub async fn check_plugin_updates(
         &self,
-    ) -> Result<Vec<crate::plugin::update_check::UpdateStatus>, HttpError> {
+    ) -> Result<(Vec<crate::plugin::update_check::UpdateStatus>, bool), HttpError> {
         #[derive(serde::Deserialize)]
         struct Body {
             updates: Vec<crate::plugin::update_check::UpdateStatus>,
+            saved: bool,
         }
         let url = format!("{}/api/plugins/updates", self.endpoint.base_url);
         let request = self.http.get(&url).timeout(PLUGIN_PREVIEW_TIMEOUT);
         let res = check_plugin_updates_status(self.execute(request).await?)?;
-        Ok(crate::daemon::decode_json::<Body>(res).await?.updates)
+        let body = crate::daemon::decode_json::<Body>(res).await?;
+        Ok((body.updates, body.saved))
     }
 
     /// The last check's per-plugin statuses, including updates whose notices were dismissed.

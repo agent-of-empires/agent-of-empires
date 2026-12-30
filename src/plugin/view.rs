@@ -3,6 +3,7 @@
 use aoe_plugin_api::{UiContribution, UiSlot};
 use serde::Serialize;
 
+use super::lockfile::Lockfile;
 use super::registry::{LoadedPlugin, PluginRegistry};
 use super::ui_state::{TerminalPage, TerminalPageState};
 use crate::session::Config;
@@ -23,6 +24,10 @@ pub struct PluginView {
     pub ui_contributions: Vec<UiContributionView>,
     pub granted: bool,
     pub needs_reapproval: bool,
+    /// The installed files, which may change without changing the version.
+    pub revision: Option<String>,
+    /// The installed publication an update check must describe.
+    pub installation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -95,7 +100,21 @@ impl LoadedPlugin {
                 .collect(),
             granted: self.granted,
             needs_reapproval: self.needs_reapproval(),
+            revision: None,
+            installation_id: None,
         }
+    }
+
+    /// [`Self::view`] with what `lock` records. A row loaded from another publication than the
+    /// lock entry takes no identity, so no update check attaches to it.
+    pub fn locked_view(&self, lock: &Lockfile) -> PluginView {
+        let mut view = self.view();
+        if let Some(locked) = lock.get(self.id()) {
+            view.revision = Some(locked.revision().to_string());
+            view.installation_id =
+                (locked.manifest_hash == self.manifest_hash).then(|| locked.identity());
+        }
+        view
     }
 
     fn capability_ids(&self) -> Vec<String> {

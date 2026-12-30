@@ -918,6 +918,8 @@ export interface PluginView {
   needs_reapproval: boolean;
   /** The installed commit or file hash, null when none is recorded. A reinstall can change it but not `version`. */
   revision: string | null;
+  /** Opaque identity of this installation, null when no lock is recorded. */
+  installation_id: string | null;
 }
 
 export interface PluginListResponse {
@@ -967,6 +969,8 @@ export function fetchPluginCommands(): Promise<PluginCommandsResponse | null> {
 export interface PluginUpdateStatus {
   id: string;
   source: string;
+  /** Identity of the installed lock snapshot checked by the Daemon. */
+  installation_id: string | null;
   current: string;
   available: string | null;
   needs_update: boolean;

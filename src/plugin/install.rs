@@ -3446,6 +3446,7 @@ fn write_lock(id: &str, fetched: &FetchedPlugin, manifest_hash: &str, trust: &st
             version: fetched.manifest.version.clone(),
             manifest_hash: manifest_hash.to_string(),
             tree_hash: fetched.tree_hash.clone(),
+            installation_id: Some(uuid::Uuid::new_v4().to_string()),
             trust: trust.to_string(),
             release_tag: fetched.release_tag.clone(),
             asset_name: fetched.asset_name.clone(),

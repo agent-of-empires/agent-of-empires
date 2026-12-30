@@ -17,6 +17,7 @@ use crate::update::{is_newer_version, UPDATE_CHECK_INTERVAL_HOURS};
 pub struct UpdateStatus {
     pub id: String,
     pub source: String,
+    pub installation_id: Option<String>,
     pub current: String,
     pub available: Option<String>,
     pub needs_update: bool,
@@ -43,7 +44,7 @@ struct Cache {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
     checked_at: crate::time::Timestamp,
-    /// The lockfile commit and tree the verdict was judged against.
+    /// The installed publication the verdict was judged against.
     installed: String,
     /// The candidate commit probed, so it is staged once and not at every check.
     remote: Option<String>,
@@ -360,12 +361,7 @@ impl Entry {
 }
 
 fn installed(lock: &Lockfile, id: &str) -> Option<String> {
-    let locked = lock.get(id)?;
-    Some(format!(
-        "{} {}",
-        locked.resolved_commit.as_deref().unwrap_or_default(),
-        locked.tree_hash
-    ))
+    lock.get(id).map(LockedPlugin::identity)
 }
 
 fn cache_path() -> anyhow::Result<std::path::PathBuf> {
@@ -412,7 +408,7 @@ async fn check_one(
         Ok(lock) => lock,
         Err(e) => {
             return Some((
-                failure(target, format!("reading plugins.lock: {e:#}")),
+                failure(target, None, format!("reading plugins.lock: {e:#}")),
                 None,
             ));
         }
@@ -422,7 +418,7 @@ async fn check_one(
             "no lockfile entry for {}; reinstall to record one",
             target.id
         );
-        return Some((failure(target, message), None));
+        return Some((failure(target, None, message), None));
     };
 
     let source = PluginSource::parse(target.source);
@@ -462,21 +458,23 @@ async fn check_one(
         Ok(available) => UpdateStatus {
             id: target.id.to_owned(),
             source: target.source.to_owned(),
+            installation_id: Some(locked.identity()),
             current,
             needs_update: available.is_some(),
             available,
             error: None,
         },
-        Err(msg) => failure(target, msg),
+        Err(msg) => failure(target, Some(locked), msg),
     };
     Some((status, probed))
 }
 
-fn failure(target: &Target<'_>, msg: String) -> UpdateStatus {
+fn failure(target: &Target<'_>, locked: Option<&LockedPlugin>, msg: String) -> UpdateStatus {
     tracing::warn!(target: "plugin.install", plugin = %target.id, error = %msg, "plugin update check failed");
     UpdateStatus {
         id: target.id.to_owned(),
         source: target.source.to_owned(),
+        installation_id: locked.map(LockedPlugin::identity),
         current: String::new(),
         available: None,
         needs_update: false,
@@ -727,6 +725,7 @@ mod tests {
         UpdateStatus {
             id: id.into(),
             source: source.into(),
+            installation_id: None,
             current: "1.0.0".into(),
             available: available.map(Into::into),
             needs_update: available.is_some(),
@@ -823,6 +822,7 @@ mod tests {
                 version: "1.0.0".into(),
                 manifest_hash: String::new(),
                 tree_hash: "tree".into(),
+                installation_id: Some("first-install".into()),
                 trust: "community".into(),
                 release_tag: None,
                 asset_name: None,
@@ -830,10 +830,12 @@ mod tests {
             },
         );
         lock.save().unwrap();
+        let identity = installed(&lock, "acme.kit").unwrap();
         let save = |available: &str| {
             let status = UpdateStatus {
                 id: "acme.kit".into(),
                 source: "gh:acme/kit".into(),
+                installation_id: Some(identity.clone()),
                 current: "1.0.0".into(),
                 available: Some(available.into()),
                 needs_update: true,
@@ -841,7 +843,7 @@ mod tests {
             };
             let entry = Entry {
                 checked_at: crate::time::Timestamp::now(),
-                installed: "abc tree".into(),
+                installed: identity.clone(),
                 remote: None,
                 status,
             };
@@ -867,6 +869,24 @@ mod tests {
         dismiss(&newer).unwrap();
         dismiss(&older).unwrap();
         assert!(snapshot().unwrap().pending.is_empty());
+
+        save("1.3.0");
+        let late = load_cache().entries;
+        let original = lock.get("acme.kit").unwrap().clone();
+        let mut reinstalled = original.clone();
+        reinstalled.installation_id = Some("second-install".into());
+        assert_eq!(original.revision(), reinstalled.revision());
+        assert_eq!(original.tree_hash, reinstalled.tree_hash);
+        assert_ne!(original.identity(), reinstalled.identity());
+        lock.upsert("acme.kit", reinstalled);
+        lock.save().unwrap();
+        let after = snapshot().unwrap();
+        assert!(after.updates.is_empty());
+        assert!(after.pending.is_empty());
+        assert!(merge_and_save(late, &CancellationToken::new()).unwrap());
+        let after_late_check = snapshot().unwrap();
+        assert!(after_late_check.updates.is_empty());
+        assert!(after_late_check.pending.is_empty());
 
         // A directory where the lock file goes: unlocked, nothing is written.
         let lock_path = cache_path().unwrap().with_extension("lock");

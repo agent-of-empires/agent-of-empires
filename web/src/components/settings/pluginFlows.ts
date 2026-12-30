@@ -10,6 +10,7 @@ import {
   previewPluginInstall,
   previewPluginUpdate,
   startPluginInstall,
+  type CachedPluginUpdates,
   type PluginDiscoveryResult,
   type PluginInstallConsent,
   type PluginListResponse,
@@ -20,8 +21,8 @@ import {
 } from "../../lib/api";
 import { onDaemonChanged, onServerDownChange } from "../../lib/connectionState";
 import { reportInfo } from "../../lib/toastBus";
-import { PLUGIN_UPDATES_CHANGED } from "../../hooks/usePluginUpdateNotice";
-import { updateFor, type CheckedUpdate } from "./installedPlugins";
+import { PLUGIN_UPDATES_CHANGED, PLUGIN_UPDATES_POLL_MS } from "../../hooks/usePluginUpdateNotice";
+import { updateFor } from "./installedPlugins";
 
 export interface PluginJobRef {
   id: string;
@@ -49,7 +50,7 @@ export function usePluginList(shown = true) {
   const reload = useCallback(async () => {
     const read = ++latest.current;
     const next = await fetchPlugins();
-    if (read !== latest.current) return next;
+    if (read !== latest.current) return null;
     if (next) setData(next);
     setError(next ? null : "Failed to load plugins.");
     return next;
@@ -65,6 +66,25 @@ export function usePluginList(shown = true) {
     return () => clearTimeout(timer);
   }, [reload, shown]);
 
+  useEffect(() => {
+    const offDown = onServerDownChange((down) => {
+      if (down) {
+        latest.current += 1;
+        setData(null);
+      }
+    });
+    const offChanged = onDaemonChanged(() => {
+      latest.current += 1;
+      setData(null);
+      void reload();
+    });
+    return () => {
+      latest.current += 1;
+      offDown();
+      offChanged();
+    };
+  }, [reload]);
+
   const commit = useCallback((next: PluginListResponse) => {
     latest.current += 1;
     setData(next);
@@ -75,28 +95,32 @@ export function usePluginList(shown = true) {
 
 export type PluginList = ReturnType<typeof usePluginList>;
 
-/** Stamps each status with the installed revision, so a later reinstall or update retires it. */
-const checkedAgainst = (statuses: PluginUpdateStatus[], plugins: PluginView[]) => {
-  const installed = new Map(plugins.map((p) => [p.id, p.revision]));
+/** Keep only statuses the Daemon checked against the listed installation, without relabeling them. */
+const updatesFor = (statuses: PluginUpdateStatus[], plugins: PluginView[]) => {
+  const installed = new Map(plugins.map((p) => [p.id, p]));
   return Object.fromEntries(
-    statuses.flatMap((s) => {
-      const revision = installed.get(s.id);
-      return revision === undefined ? [] : [[s.id, { ...s, installed: revision }] as const];
+    statuses.flatMap((status) => {
+      const plugin = installed.get(status.id);
+      return plugin && updateFor(plugin, status) ? [[status.id, status] as const] : [];
     }),
   );
 };
 
-const announceChange = () => window.dispatchEvent(new Event(PLUGIN_UPDATES_CHANGED));
+/** `origin` lets the sender skip its own announcement. */
+const announceChange = (origin: object) =>
+  window.dispatchEvent(new CustomEvent(PLUGIN_UPDATES_CHANGED, { detail: origin }));
 
-const installedKeyOf = (plugins: PluginView[] | undefined) => plugins?.map((p) => `${p.id}:${p.revision}`).join();
+const installedKeyOf = (plugins: PluginView[] | undefined) =>
+  plugins && JSON.stringify(plugins.map((p) => [p.id, p.source, p.installation_id]));
 
 /** On-demand update checks and the preview, review and apply flow. */
 export function usePluginUpdates(
   plugins: PluginView[] | undefined,
   setError: (e: string | null) => void,
   startJob: (job: PluginJobRef) => void,
+  reloadPlugins: PluginList["reload"],
 ) {
-  const [lastCheck, setLastCheck] = useState<{ at: number | null; updates: Record<string, CheckedUpdate> } | null>(
+  const [lastCheck, setLastCheck] = useState<{ at: number | null; updates: Record<string, PluginUpdateStatus> } | null>(
     null,
   );
   const updates = lastCheck?.updates ?? {};
@@ -106,18 +130,31 @@ export function usePluginUpdates(
   const [busy, setBusy] = useState(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
 
-  // The Daemon's check, read again whenever what is installed or the Daemon changes. A check made here is newer.
   const manualChecks = useRef(0);
-  // Moved on by a new installation and by a lost or changed Daemon: older answers no longer apply.
-  const subject = useRef(0);
+  // Daemon loss invalidates all work, but a list refresh may legitimately reconcile a manual result.
+  const daemon = useRef(0);
+  const installed = useRef(plugins);
+  // The shared verdict last read for each plugin, and the plugins answered here since without being saved.
+  const applied = useRef<Record<string, string | undefined>>({});
+  const unsaved = useRef(new Set<string>());
+  // A mismatch already explained by a successful unsaved check: the shared cache is just older.
+  const outdatedShared = useRef<string | null>(null);
+  const announced = useRef<string | undefined>(undefined);
+  const refreshedMismatch = useRef<string | null>(null);
+  const reconciling = useRef(false);
   const [rereads, setRereads] = useState(0);
   const installedKey = installedKeyOf(plugins);
   useLayoutEffect(() => {
-    subject.current += 1;
-  }, [installedKey]);
+    installed.current = plugins;
+  }, [plugins]);
   useEffect(() => {
     const forget = () => {
-      subject.current += 1;
+      daemon.current += 1;
+      applied.current = {};
+      unsaved.current.clear();
+      outdatedShared.current = null;
+      refreshedMismatch.current = null;
+      reconciling.current = false;
       setLastCheck(null);
     };
     const offDown = onServerDownChange((down) => {
@@ -128,71 +165,221 @@ export function usePluginUpdates(
       setRereads((n) => n + 1);
     });
     return () => {
+      daemon.current += 1;
       offDown();
       offChanged();
     };
   }, []);
+
   useEffect(() => {
-    if (!plugins) return;
+    const refresh = (event?: Event) => {
+      // A completed manual check has already reconciled its own result; other mounted readers still hear it.
+      if (event instanceof CustomEvent && event.detail === manualChecks) return;
+      setRereads((n) => n + 1);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    const timer = setInterval(refresh, PLUGIN_UPDATES_POLL_MS);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener(PLUGIN_UPDATES_CHANGED, refresh);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener(PLUGIN_UPDATES_CHANGED, refresh);
+    };
+  }, []);
+
+  /** Records a read of the shared cache. `apply` replaces only the verdicts that changed since the last read, so an
+   *  unchanged cache never overrides what was answered here since. An unreadable cache drops the shared ones. */
+  const observeShared = (res: CachedPluginUpdates | null, rows: PluginView[]) => {
+    const next = updatesFor(res?.updates ?? [], rows);
+    const changed: string[] = [];
+    for (const { id } of rows) {
+      if (!res && unsaved.current.has(id)) continue;
+      const verdict = next[id] && JSON.stringify([res?.checked_at, next[id]]);
+      if (applied.current[id] === verdict) continue;
+      applied.current[id] = verdict;
+      unsaved.current.delete(id);
+      changed.push(id);
+    }
+    const apply = (updates: Record<string, PluginUpdateStatus>) => {
+      const merged = { ...updates };
+      for (const id of changed) {
+        if (next[id]) merged[id] = next[id];
+        else delete merged[id];
+      }
+      return merged;
+    };
+    return { apply, changed: changed.length > 0 };
+  };
+
+  const mismatchOf = (statuses: PluginUpdateStatus[], rows: PluginView[]) => {
+    const mismatches = statuses.filter(
+      (u) => u.installation_id != null && !rows.some((p) => p.id === u.id && updateFor(p, u)),
+    );
+    return mismatches.length ? JSON.stringify(mismatches.map((u) => [u.id, u.source, u.installation_id])) : null;
+  };
+  const unboundErrors = (statuses: PluginUpdateStatus[]) =>
+    statuses
+      .filter((u) => u.installation_id == null)
+      .map(
+        (u) => `${u.id}: ${u.error ?? "The installed lock identity is unavailable."} Refresh plugins and check again.`,
+      );
+  const refreshMessage = "Update results no longer match the installed plugins. Refresh plugins and check again.";
+
+  useEffect(() => {
+    if (!plugins || reconciling.current) return;
     let cancelled = false;
     const generation = manualChecks.current;
-    const asked = subject.current;
-    void fetchCachedPluginUpdates().then((res) => {
-      if (cancelled || generation !== manualChecks.current || asked !== subject.current) return;
-      announceChange();
-      const at = res?.checked_at ? Date.parse(res.checked_at) : null;
-      setLastCheck(res ? { at, updates: checkedAgainst(res.updates, plugins) } : null);
-    });
+    const asked = daemon.current;
+    const stale = () => cancelled || generation !== manualChecks.current || asked !== daemon.current;
+    void (async () => {
+      let rows = plugins;
+      let res = await fetchCachedPluginUpdates();
+      if (stale()) return;
+      const mismatch = mismatchOf(res?.updates ?? [], rows);
+      if (mismatch && mismatch !== outdatedShared.current && refreshedMismatch.current !== mismatch) {
+        // One refresh per mismatching server snapshot, including across the list render it triggers.
+        refreshedMismatch.current = mismatch;
+        const next = await reloadPlugins();
+        if (stale()) return;
+        if (next) {
+          rows = next.plugins;
+          res = await fetchCachedPluginUpdates();
+          if (stale()) return;
+        }
+      }
+      const errors = unboundErrors(res?.updates ?? []);
+      const remaining = mismatchOf(res?.updates ?? [], rows);
+      if (remaining && remaining !== outdatedShared.current) errors.push(refreshMessage);
+      if (errors.length) setError(errors.join(" "));
+      // Only an installation change is news to other readers; announcing refreshes would echo between them.
+      if (announced.current !== installedKey) {
+        announced.current = installedKey;
+        announceChange(manualChecks);
+      }
+      const { apply, changed } = observeShared(res, rows);
+      setLastCheck((last) => {
+        const updates = updatesFor(Object.values(apply(last?.updates ?? {})), rows);
+        if (!res && Object.keys(updates).length === 0) return null;
+        const at = res?.checked_at ? Date.parse(res.checked_at) : null;
+        return { at: last && !changed ? last.at : at, updates };
+      });
+    })();
     return () => {
       cancelled = true;
     };
-    // `installedKey` is what `plugins` changes that matters here.
+    // Installation changes, Daemon changes and shared-cache refresh signals require another read.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [installedKey, rereads]);
+  }, [installedKey, rereads, reloadPlugins]);
 
-  const clearBadge = (id: string) =>
+  const clearBadge = (id: string) => {
+    unsaved.current.add(id);
     setLastCheck((last) => {
       if (!last?.updates[id]) return last;
       const next = { ...last, updates: { ...last.updates } };
       delete next.updates[id];
       return next;
     });
+  };
 
   /** `plugins` is the list the check ran against. */
   const check = async (plugins: PluginView[]) => {
-    const asked = subject.current;
+    const asked = daemon.current;
+    const generation = ++manualChecks.current;
+    const originalKey = installedKeyOf(plugins);
+    refreshedMismatch.current = null;
     setChecking(true);
     setError(null);
     try {
       const res = await fetchPluginUpdates();
-      // The last check that worked still stands.
-      if (res.kind !== "ok") return setError(res.message);
-      // Another tab's later check may already be in the shared cache.
-      const shared = res.saved && asked === subject.current ? await fetchCachedPluginUpdates() : null;
-      if (asked !== subject.current) {
-        // Too late to show as it is: read what the Daemon holds now.
+      const stale = () => asked !== daemon.current || generation !== manualChecks.current;
+      const changed = () => {
         setRereads((n) => n + 1);
-        if (!res.saved || res.updates.some((u) => u.error)) {
-          setError("Plugins or the Daemon changed during the check. Check again.");
-        }
-        return;
+        setError("Plugins or the Daemon changed during the check. Check again.");
+      };
+      if (stale() || installedKeyOf(installed.current) !== originalKey) return changed();
+      if (res.kind !== "ok") {
+        setRereads((n) => n + 1);
+        return setError(res.message);
       }
-      const byId = new Map(shared?.updates.map((u) => [u.id, u]));
-      const at = Date.now();
+      let rows = plugins;
+      let refreshed = false;
+      const refresh = async () => {
+        refreshed = true;
+        reconciling.current = true;
+        const next = await reloadPlugins();
+        if (next) rows = next.plugins;
+        return next != null;
+      };
+      const errors = unboundErrors(res.updates);
+      if (mismatchOf(res.updates, rows)) {
+        refreshedMismatch.current = mismatchOf(res.updates, rows);
+        if (!(await refresh())) errors.push(refreshMessage);
+      }
+      if (stale()) return changed();
+      // Read even after an unsaved success: it is the baseline that tells a later shared change from this cache.
+      const baseline = await fetchCachedPluginUpdates();
+      // Failed checks must recover known verdicts even when they overtook the initial shared read.
+      let shared = res.saved || res.updates.some((u) => u.error) ? baseline : null;
+      if (stale()) return changed();
+      const omitted = () => {
+        const statuses = shared?.updates;
+        return (
+          res.saved &&
+          statuses != null &&
+          res.updates.some(
+            (u) =>
+              u.installation_id != null &&
+              !statuses.some((s) => s.id === u.id && s.installation_id === u.installation_id && s.source === u.source),
+          )
+        );
+      };
+      if (!refreshed && (mismatchOf(shared?.updates ?? [], rows) || omitted())) {
+        refreshedMismatch.current = mismatchOf(shared?.updates ?? [], rows);
+        if (await refresh()) shared = (await fetchCachedPluginUpdates()) ?? shared;
+        else errors.push(refreshMessage);
+      }
+      if (stale()) return changed();
+      const currentKey = installedKeyOf(installed.current);
+      const targetKey = installedKeyOf(rows);
+      if (currentKey !== originalKey && currentKey !== targetKey) return changed();
+      const fresh = updatesFor(res.updates, rows);
+      const sharedUpdates = updatesFor(shared?.updates ?? [], rows);
+      const authoritative = res.saved && shared != null;
+      errors.push(...unboundErrors(shared?.updates ?? []));
+      for (const u of res.updates) {
+        if (u.error && u.installation_id != null && (!fresh[u.id] || (authoritative && !sharedUpdates[u.id]))) {
+          errors.push(`${u.id}: ${u.error}`);
+        }
+      }
+      if (mismatchOf(res.updates, rows) || mismatchOf(shared?.updates ?? [], rows) || omitted())
+        errors.push(refreshMessage);
+      if (errors.length) setError([...new Set(errors)].join(" "));
+      outdatedShared.current = shared ? null : mismatchOf(baseline?.updates ?? [], rows);
+      const read = shared ?? baseline;
+      const observed = read && observeShared(read, rows);
+      for (const id of Object.keys(fresh)) {
+        if (res.saved) unsaved.current.delete(id);
+        else unsaved.current.add(id);
+      }
       manualChecks.current += 1;
       setLastCheck((last) => {
-        // A failed attempt keeps the known badge, saved or only on screen, and still says it failed.
-        const merged = res.updates.map((u) => {
-          const saved = byId.get(u.id);
-          if (!u.error) return saved ?? u;
-          const plugin = plugins.find((p) => p.id === u.id);
-          const known = saved ?? (plugin && updateFor(plugin, last?.updates[u.id]));
-          return known ? { ...known, error: u.error } : u;
-        });
-        return { at, updates: checkedAgainst(merged, plugins) };
+        const before = last?.updates ?? {};
+        const known = updatesFor(Object.values(observed ? observed.apply(before) : before), rows);
+        const merged = authoritative ? { ...sharedUpdates } : { ...fresh };
+        for (const u of Object.values(fresh)) {
+          if (!u.error) continue;
+          const verdict = authoritative ? sharedUpdates[u.id] : known[u.id];
+          if (verdict) merged[u.id] = { ...verdict, error: u.error };
+          else if (authoritative) delete merged[u.id];
+        }
+        return { at: Date.now(), updates: merged };
       });
-      announceChange();
+      announceChange(manualChecks);
     } finally {
+      reconciling.current = false;
       setChecking(false);
     }
   };
@@ -267,7 +454,7 @@ export function usePluginUpdates(
       );
       if (res.kind !== "ok") return setReviewError(res.message);
       clearBadge(review.plugin.id);
-      announceChange();
+      announceChange(manualChecks);
       setReview(null);
     });
 

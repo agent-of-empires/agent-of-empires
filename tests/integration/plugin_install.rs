@@ -225,6 +225,48 @@ api_version = 2
     install::uninstall("acme.local").unwrap();
     assert!(load_registry().get("acme.local").is_none());
     assert!(Lockfile::load().unwrap().get("acme.local").is_none());
+    install::install(dir.to_str().unwrap(), true, false)
+        .await
+        .unwrap();
+    let reinstalled = Lockfile::load().unwrap();
+    let reinstalled = reinstalled.get("acme.local").unwrap();
+    assert_eq!(locked.revision(), reinstalled.revision());
+    assert_eq!(locked.tree_hash, reinstalled.tree_hash);
+    assert!(locked.installation_id.is_some());
+    assert_ne!(locked.installation_id, reinstalled.installation_id);
+    let identity = reinstalled.identity();
+    assert!(update_check::snapshot().unwrap().updates.is_empty());
+    let status = status_of("acme.local").await;
+    assert!(!status.needs_update);
+    assert_eq!(status.installation_id.as_deref(), Some(identity.as_str()));
+
+    let state = agent_of_empires::server::test_support::build_test_app_state(Vec::new());
+    let response =
+        agent_of_empires::server::api::plugins::list_plugins(axum::extract::State(state)).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let listed = list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "acme.local")
+        .unwrap();
+    assert_eq!(
+        listed["installation_id"].as_str(),
+        status.installation_id.as_deref()
+    );
+    assert_eq!(listed["source"].as_str(), Some(status.source.as_str()));
+
+    let absent = dir.with_extension("absent");
+    std::fs::rename(&dir, &absent).unwrap();
+    let failed = status_of("acme.local").await;
+    std::fs::rename(&absent, &dir).unwrap();
+    assert!(failed.error.is_some());
+    assert_eq!(failed.installation_id.as_deref(), Some(identity.as_str()));
+    install::uninstall("acme.local").unwrap();
 }
 
 /// Install refuses a manifest in the reserved `aoe.` namespace and one that
@@ -964,11 +1006,57 @@ command = ["false"]
     )
     .unwrap();
 
-    let err = install::update("acme.upd", true)
+    let prior = Lockfile::load().unwrap().get("acme.upd").unwrap().clone();
+    let mut rollback = agent_of_empires::plugin::fetch::test_gate::install(&installed, "rollback");
+    let update = tokio::spawn(install::update("acme.upd", true));
+    tokio::time::timeout(std::time::Duration::from_secs(90), &mut rollback.entered)
         .await
-        .unwrap_err()
-        .to_string();
+        .expect("failed build reaches rollback")
+        .unwrap();
+    // A replacement is visible on disk while its predecessor still owns the
+    // lock identity. A registry loaded now must not borrow that identity.
+    let transient = agent_of_empires::plugin::reload_registry();
+    assert_eq!(transient.get("acme.upd").unwrap().manifest.version, "0.2.0");
+    let state = agent_of_empires::server::test_support::build_test_app_state(Vec::new());
+    let response =
+        agent_of_empires::server::api::plugins::list_plugins(axum::extract::State(state.clone()))
+            .await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let listed = list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["id"] == "acme.upd")
+        .unwrap();
+    assert!(listed["installation_id"].is_null());
+    rollback.release();
+    let err = update.await.unwrap().unwrap_err().to_string();
     assert!(err.contains("build step"), "got: {err}");
+
+    agent_of_empires::plugin::reload_registry();
+    let response =
+        agent_of_empires::server::api::plugins::list_plugins(axum::extract::State(state)).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let listed = list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["id"] == "acme.upd")
+        .unwrap();
+    assert_eq!(listed["version"], "0.1.0");
+    assert_eq!(listed["revision"].as_str(), Some(prior.revision()));
+    assert_eq!(
+        listed["installation_id"].as_str(),
+        Some(prior.identity().as_str())
+    );
 
     // The prior install is intact: directory, artifact, and recorded version.
     assert!(
