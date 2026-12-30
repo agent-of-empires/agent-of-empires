@@ -654,6 +654,12 @@ pub(super) async fn run_connection_task<W, R>(
     let control_lost = control_for_report
         .as_ref()
         .is_some_and(|control| control.lost());
+    if let Some(control) = control_for_report
+        .as_ref()
+        .filter(|_| control_lost && shared.sign_in_survives_control_loss())
+    {
+        control.mark_sign_in_reported();
+    }
     // The drain retries a reattach attempt that never established, so the
     // shared prompts stay for it; once established, nothing else settles them.
     let reattach_retried = reattaching && shared.ingress.current().is_none();
@@ -715,8 +721,12 @@ async fn report_connection_error(
     );
     let needs_auth = shared.connection_needs_auth(&message);
     // The hello already proved the proxy; losing it before ready is a lost
-    // integration, not a launch failure the supervisor would relaunch raw.
-    if shared.transport_closed.load(Ordering::Relaxed) && shared.aoe.is_proxied() {
+    // integration, not a launch failure the supervisor would relaunch raw. A
+    // sign-in the proxy already reported stays the startup error.
+    let proxy_exited = shared.transport_closed.load(Ordering::Relaxed)
+        && shared.aoe.is_proxied()
+        && !shared.proxy_reported_sign_in();
+    if proxy_exited {
         if let Some(tx) = pending_ready.take() {
             let _ = tx.send(Ok(()));
         }
@@ -762,7 +772,7 @@ async fn report_connection_error(
                 initiator: None,
             })
             .await;
-    } else if shared.transport_closed.load(Ordering::Relaxed) && shared.aoe.is_proxied() {
+    } else if proxy_exited {
         // A deliberate close ends the connection cleanly and never reaches here.
         let _ = event_tx
             .send(Event::IntegrationLost {

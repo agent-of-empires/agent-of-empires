@@ -511,6 +511,7 @@ mod tests {
             output: Vec::new(),
             completed_at: at(200),
             async_subagent: false,
+            output_redacted: false,
         }
     }
 

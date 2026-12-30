@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import { type LucideIcon } from "lucide-react";
 import { DropdownMenu, MenuItem, MenuSeparator } from "./ContextMenu";
 import { StrokeIcon } from "./icons";
@@ -7,7 +7,10 @@ import { useFitInList } from "./sidebar/useFitInList";
 export interface OverflowItem {
   label: string;
   /** For a `keepOpen` item, a returned note replaces its detail, and is announced, until the next tap without one. */
-  onClick: () => void | string;
+  onClick: (e: MouseEvent<HTMLElement>) => void | string;
+  /** Makes the item a real link, as `MenuItem` takes it. */
+  href?: string;
+  target?: string;
   /** Identity across renders, when the label alone could name another Session's item. Defaults to the label. */
   id?: string;
   /** A second line under the label, such as the branch Copy branch copies. */
@@ -73,6 +76,14 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
   const ref = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  // A focused item can leave while the menu is open, as when a plugin withdraws its link; focus stays in the menu.
+  const focusedItem = useRef<EventTarget & Element>(null);
+  useLayoutEffect(() => {
+    if (!focusedItem.current || focusedItem.current.isConnected) return;
+    focusedItem.current = null;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    menuRef.current?.querySelector<HTMLElement>('[role^="menuitem"]')?.focus();
+  });
   // Only the sidebar's opens inside a scrolling list.
   useFitInList(menuRef, open && phoneFloating);
 
@@ -101,7 +112,16 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
   }, [open]);
 
   return (
-    <div ref={ref} className="relative">
+    <div
+      ref={ref}
+      className="relative"
+      onFocus={(e) => {
+        if (menuRef.current?.contains(e.target)) focusedItem.current = e.target;
+      }}
+      onBlur={(e) => {
+        if (focusedItem.current === e.target) focusedItem.current = null;
+      }}
+    >
       <button
         ref={triggerRef}
         onClick={() => setOpen((o) => !o)}
@@ -141,18 +161,32 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
           }`}
         >
           {items.map(
-            ({ label, id = label, onClick, detail, icon: Icon, separated, checked, keepOpen, opensDialog }) => (
+            ({
+              label,
+              id = label,
+              onClick,
+              href,
+              target,
+              detail,
+              icon: Icon,
+              separated,
+              checked,
+              keepOpen,
+              opensDialog,
+            }) => (
               <Fragment key={id}>
                 {separated && <MenuSeparator />}
                 <MenuItem
                   role={checked === undefined ? "menuitem" : "menuitemradio"}
                   checked={checked}
+                  href={href}
+                  target={target}
                   icon={Icon && <Icon strokeWidth={1.6} />}
                   detail={(tapped?.id === id && tapped.note) || detail}
-                  onClick={() => {
+                  onClick={(e) => {
                     // Safari focuses no clicked item: then the focus stays with whatever has it.
                     if (opensDialog && ref.current?.contains(document.activeElement)) triggerRef.current?.focus();
-                    const note = onClick();
+                    const note = onClick(e);
                     if (!keepOpen) return setOpen(false);
                     clearTimeout(repeatTimer.current);
                     const repeat = !!note && note === announcement;

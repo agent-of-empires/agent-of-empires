@@ -79,8 +79,8 @@ pub use plugins::{
     invoke_plugin_provider_call, list_plugins, mint_plugin_page_ticket, open_plugin_page_terminal,
     plugin_commands, plugin_details, plugin_discover, plugin_job_status, plugin_pane,
     plugin_sessions, plugin_ui_state, plugin_update_preview, plugin_updates,
-    preview_plugin_install, restart_plugin_worker, serve_plugin_icon, serve_plugin_page,
-    set_plugin_enabled, start_plugin_install, start_plugin_uninstall,
+    preview_plugin_install, restart_plugin_worker, search_plugin_page, serve_plugin_icon,
+    serve_plugin_page, set_plugin_enabled, start_plugin_install, start_plugin_uninstall,
 };
 pub use projects::{create_project, delete_project, list_projects, update_project};
 pub use replaced_binary::{report_replaced_binary, restart_daemon};
@@ -831,12 +831,7 @@ mod tests {
         (
             "push.rs",
             include_str!("../push.rs"),
-            &[
-                "push::action",
-                "push::subscribe",
-                "push::test",
-                "push::unsubscribe",
-            ],
+            &["push::action", "push::subscribe", "push::test"],
         ),
         (
             "telemetry.rs",
@@ -989,6 +984,12 @@ mod tests {
             "/api/sessions/worktree-cleanup/plan",
             "api::plan_worktree_cleanup",
             "Preview reads Session rows and checkouts; read-only Daemons cannot issue an applicable plan.",
+        ),
+        (
+            "POST",
+            "/api/push/unsubscribe",
+            "push::unsubscribe",
+            "Only ends notifications to the caller's own device.",
         ),
         (
             "POST",
@@ -2046,7 +2047,6 @@ mod tests {
             ("PATCH", "/api/app-state/web-ui-state"),
             ("PATCH", "/api/theme"),
             ("POST", "/api/push/subscribe"),
-            ("POST", "/api/push/unsubscribe"),
             ("POST", "/api/push/test"),
             ("PATCH", "/api/log-level"),
             ("POST", "/api/telemetry/consent"),

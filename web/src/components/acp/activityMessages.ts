@@ -205,6 +205,7 @@ export function activityToThreadMessages(
         row.at,
         row.asyncSubagent ?? false,
         row.output,
+        row.outputRedacted,
       );
     } else if (row.kind === "empty_output") {
       // A turn with no output (interactive-only slash commands) gets a muted note.
@@ -235,6 +236,7 @@ type ToolResult = {
   endedAt?: string;
   stopped?: boolean;
   async?: boolean;
+  outputRedacted?: boolean;
   /** Image, audio, link and resource blocks, which `content` does not carry. */
   output?: ToolOutputBlock[];
 };
@@ -327,6 +329,7 @@ class AssistantBuilder {
     endedAt: string,
     async: boolean,
     output?: ToolOutputBlock[],
+    outputRedacted?: boolean,
   ) {
     const part = [...this.parts, ...this.children].find(
       (p): p is ToolPart => p.type === "tool-call" && p.toolCallId === toolCallId,
@@ -339,6 +342,7 @@ class AssistantBuilder {
       endedAt,
       stopped: stopped || undefined,
       async: async || undefined,
+      outputRedacted: outputRedacted || undefined,
       ...(media?.length ? { output: media } : {}),
     };
     part.isError = isError || undefined;

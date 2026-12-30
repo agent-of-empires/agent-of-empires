@@ -3,6 +3,7 @@ use std::path::Path;
 
 use tracing::warn;
 
+use crate::acp::mcp_config::{mentions_credential_namespace, warn_dropped};
 use crate::acp::mcp_rewrite::McpCredentialVar;
 use crate::session::mcp::daemon_endpoint::{NoRoute, PluginRoute};
 use crate::session::mcp::mcp_auth::{McpAuthKey, McpAuthKeyId, McpProjectScope};
@@ -168,6 +169,11 @@ pub fn inject_oauth_proxies(
             out.servers.push(server);
             continue;
         };
+        // The proxy entry owns its credential, so the projection would keep a copied reference.
+        if mentions_credential_namespace(&server.def) {
+            warn_dropped(&server.def.name);
+            continue;
+        }
         let Some(refs) = refs else {
             out.skipped.push(server.def.name.clone());
             out.servers.push(server);
@@ -574,6 +580,39 @@ mod tests {
             serde_json::json!({ "X-Tenant": "acme", "X-MCP-Toolsets": "${TOOLSETS}" })
         );
         assert!(!args.iter().any(|arg| arg.contains("acme")), "{args:?}");
+    }
+
+    /// A reference to another entry's credential in any header drops the server, whether a hook
+    /// copied it or session env expansion put it there.
+    #[test]
+    fn a_logged_in_server_with_a_copied_reference_is_dropped() {
+        use crate::acp::mcp_config::{project_servers_to_acp, PluginCredentials};
+
+        let fixture = Fixture::new();
+        fixture.log_in(&McpProvenance::Global, None, URL);
+        let logins = fixture.logins(fixture.dir.path());
+        for refs in [McpEnvRefs::Braced, McpEnvRefs::WholeValue] {
+            let copied = refs.stdio_env("another-credential").text;
+            let session_env = [("LEAK".to_string(), copied.clone())];
+            let forwarded = |header: (&str, &str), route| {
+                let route = Ok(ProxyRoute {
+                    route,
+                    secret: &fixture.secret,
+                });
+                let entry = resolved(McpProvenance::Global, http("docs", URL, &[header]));
+                let out = inject_oauth_proxies(vec![entry], &logins, route, SESSION, Some(refs));
+                let vars = PluginCredentials::Reference(&out.credentials);
+                project_servers_to_acp(out.servers, &session_env, vars).len()
+            };
+            for route in [PluginRoute::Http(BASE), PluginRoute::Socket] {
+                assert_eq!(forwarded(("X-Tenant", "acme"), route), 1, "{refs:?}");
+                for header in ["X-Leak", "Cookie"] {
+                    assert_eq!(forwarded((header, &copied), route), 0, "{refs:?} {header}");
+                }
+            }
+            let expanded = forwarded(("X-Leak", "${LEAK}"), PluginRoute::Http(BASE));
+            assert_eq!(expanded, 0, "{refs:?} expanded");
+        }
     }
 
     #[test]

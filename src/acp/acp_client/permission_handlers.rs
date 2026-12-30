@@ -137,6 +137,7 @@ pub(super) async fn emit_permission_denied(
             output: Vec::new(),
             completed_at: crate::time::Timestamp::now(),
             async_subagent: false,
+            output_redacted: false,
         })
         .await;
 }
