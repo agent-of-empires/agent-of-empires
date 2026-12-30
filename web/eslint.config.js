@@ -47,6 +47,16 @@ export default defineConfig([
     },
   },
   {
+    files: ["src/lib/**/*.{ts,tsx}"],
+    ignores: ["**/*.test.{ts,tsx}", "**/__tests__/**", "src/lib/generated/**"],
+    languageOptions: {
+      parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },
+    },
+    rules: {
+      "@typescript-eslint/no-floating-promises": "error",
+    },
+  },
+  {
     // Test specs match ANSI escape codes in regexes by design (terminal output).
     // Playwright fixture callbacks use `use(value)`; eslint-plugin-react-hooks v7
     // misidentifies these as the React `use` hook.

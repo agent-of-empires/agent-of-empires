@@ -1220,6 +1220,19 @@ pub struct McpLoginAttemptStatus {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpLoginUnusedReason {
+    AuthorizationHeader,
+    UnsupportedTransport,
+    InvalidUrl,
+    UrlChanged,
+    ServerRemoved,
+    ProjectConfigUntrusted,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpLoginSummary {
     pub id: String,
@@ -1229,6 +1242,8 @@ pub struct McpLoginSummary {
     pub resource_origin: String,
     pub needs_login: bool,
     pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused_reason: Option<McpLoginUnusedReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

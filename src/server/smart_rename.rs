@@ -574,6 +574,56 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn failed_auto_title_commit_does_not_rekey_tmux() {
+        use crate::tmux::test_helpers::{tmux_available, TmuxTestSession};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let mut row = crate::session::Instance::new("Franks", "/tmp/write-failure");
+        row.source_profile = "default".into();
+        let id = row.id.clone();
+        let old = crate::tmux::Session::generate_name(&id, &row.title);
+        let new = crate::tmux::Session::generate_name(&id, "Must Not Land");
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let state = state_for_default_profile(vec![row]).await;
+        let guards = if tmux_available() {
+            let guards = (
+                TmuxTestSession::from_name(old.clone()),
+                TmuxTestSession::from_name(new.clone()),
+            );
+            assert!(crate::tmux::tmux_command()
+                .args(["new-session", "-d", "-s", &old, "sleep 60"])
+                .status()
+                .unwrap()
+                .success());
+            Some(guards)
+        } else {
+            crate::test_require::skip_or_fail("tmux not available");
+            None
+        };
+
+        let _failure = storage.fail_writes_for_test();
+        assert!(matches!(
+            apply_auto_title(&state, &id, "default", Some("Must Not Land".into()), false).await,
+            Err(SmartRenameError::Failed(message)) if message.contains("injected sessions write failure")
+        ));
+        let rows = storage.load().unwrap();
+        assert_eq!(rows[0].title, "Franks");
+        assert!(!rows[0].smart_rename_attempted);
+        if guards.is_some() {
+            crate::tmux::refresh_session_cache();
+            assert!(crate::tmux::Session::from_name(&old).exists());
+            assert!(!crate::tmux::Session::from_name(&new).exists());
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     #[serial_test::serial]
     async fn rename_deadline_covers_waiting_for_a_slot() {
@@ -606,8 +656,6 @@ mod tests {
 
     #[test]
     fn is_duplicate_session_normalizes_trailing_slash() {
-        // The skip in `apply_auto_title` / `apply_terminal_title` reuses the creation
-        // predicate, which trims trailing '/' on both sides before comparing paths.
         let mut existing = crate::session::Instance::new("Already owned", "/tmp/shared");
         existing.source_profile = "default".to_string();
         let instances = [existing];
