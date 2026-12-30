@@ -334,6 +334,7 @@ pub fn native_socket_locator() -> Option<PathBuf> {
 pub(crate) fn tmux_query_command_for_socket(socket: &str) -> Command {
     let mut cmd = Command::new("tmux");
     cmd.args(["-S", socket, "-u"]);
+    cmd.env_remove(env::SERVE_TOKEN_ENV);
     cmd.env_remove("TMUX");
     cmd.env_remove("TMUX_PANE");
     cmd.env_remove("LC_ALL");
