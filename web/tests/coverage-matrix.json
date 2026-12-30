@@ -3502,9 +3502,11 @@
         "web/src/components/sidebar/SidebarViewMenu.tsx",
         "web/src/components/ContextMenu.tsx",
         "web/src/components/Tooltip.tsx",
-        "web/src/components/sidebar/SidebarToolbar.tsx"
+        "web/src/components/sidebar/SidebarToolbar.tsx",
+        "web/src/components/sidebar/useFitInList.ts",
+        "web/src/lib/menuPosition.ts"
       ],
-      "notes": "The List options menu holds the shared Group by (Repository, Groups) ending in + New group…, Sort by (Custom, Newest first, Name), this browser's plugin sorts, and Show filter bar; the trigger marks the grouping and sort (#5896), and sidebar.list-options-name covers its name. On a read-only Daemon or under CityHall the menu opens on the current choice and says why; the Group by and Sort by options stay focusable and announced as aria-disabled, described by that reason, and picking one does nothing, except that re-picking the shared sort still drops this browser's plugin sort; CityHall still drags Group headers under Custom and creates Groups."
+      "notes": "The List options menu holds the shared Group by (Repository, Groups) ending in + New group…, Sort by (Custom, Newest first, Name), this browser's plugin sorts, and Show filter bar; the trigger marks the grouping and sort (#5896), and sidebar.list-options-name covers its name. On a read-only Daemon or under CityHall the menu opens on the current choice and says why; the Group by and Sort by options stay focusable and announced as aria-disabled, described by that reason, and picking one does nothing, except that re-picking the shared sort still drops this browser's plugin sort; CityHall still drags Group headers under Custom and creates Groups. The menu is drawn in document.body (#7924): it stays inside the window, keeps room to scroll when its trigger is near the bottom, follows its trigger, closes with its sidebar and hands the focus back, and Help covers it."
     },
     {
       "id": "sidebar.new-group",

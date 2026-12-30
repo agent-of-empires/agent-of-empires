@@ -2,10 +2,10 @@
 // payloads, poll adoption and the order arithmetic are unit-tested in src/hooks/__tests__/useSidebarModel.test.tsx;
 // these cover the browser-only parts: dragging and polling.
 
-import { test, expect } from "./helpers/mockedTest";
+import { test, expect, pressShortcut } from "./helpers/mockedTest";
 import type { Page } from "@playwright/test";
 import { installSidebarMocks, workspaceId, type MockSessionInput } from "./helpers/sidebarMocks";
-import { dragRow, readVisibleSessionTitles } from "./helpers/sidebar";
+import { dragRow, openMobileSidebar, readVisibleSessionTitles } from "./helpers/sidebar";
 import { sessionResponse } from "./helpers/sessions";
 
 const TOGGLE = "[data-testid='sidebar-view-toggle']";
@@ -233,5 +233,202 @@ test.describe("shared sidebar view (#5896)", () => {
     await page.locator(TOGGLE).click();
     await page.getByTestId("sidebar-view-group-group").click();
     await expect(page.getByTestId("sidebar-group-header").filter({ hasText: "ops" })).toBeVisible({ timeout: 8_000 });
+  });
+
+  test("List options stays inside the window at the narrowest sidebar (#7924)", async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem("aoe-sidebar-width", "200"));
+    await open(page);
+    await page.locator(TOGGLE).click();
+    const menu = page.getByTestId("sidebar-view-menu");
+    const box = (await menu.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(8);
+    // Nothing beside the sidebar clips or covers it: the scroll box, the resize handle or the main pane.
+    const covered = await menu.evaluate((m, b) => {
+      const xs = Array.from({ length: Math.floor(b.width / 4) }, (_, i) => b.x + 2 + i * 4);
+      return xs.filter((x) => !m.contains(document.elementFromPoint(x, b.y + 8)));
+    }, box);
+    expect(covered).toEqual([]);
+  });
+
+  test("List options scrolls inside a window too short for it", async ({ page }) => {
+    await open(page);
+    await page.setViewportSize({ width: 1280, height: 360 });
+    await page.locator(TOGGLE).click();
+    const menu = page.getByTestId("sidebar-view-menu");
+    const box = (await menu.boundingBox())!;
+    expect(box.y + box.height).toBeLessThanOrEqual(352);
+    expect(await menu.evaluate((m) => m.scrollHeight > m.clientHeight)).toBe(true);
+    await page.keyboard.press("End");
+    await expect(menu.locator(":focus")).toBeInViewport({ ratio: 1 });
+  });
+
+  test("List options keeps room to scroll when its button is near the bottom of the window", async ({ page }) => {
+    await open(page);
+    const toggle = page.locator(TOGGLE);
+    await expect(toggle).toBeVisible();
+    const before = (await toggle.boundingBox())!;
+    await page.setViewportSize({ width: 1280, height: Math.ceil(before.y + before.height) + 48 });
+    await expect(toggle).toBeVisible();
+    const trigger = (await toggle.boundingBox())!;
+    const view = page.viewportSize()!;
+    expect(view.height - (trigger.y + trigger.height)).toBeLessThan(80);
+    await toggle.click();
+    const menu = page.getByTestId("sidebar-view-menu");
+    await expect(menu).toBeVisible();
+    const box = (await menu.boundingBox())!;
+    expect(box.y).toBeGreaterThanOrEqual(0);
+    expect(box.y + box.height).toBeLessThanOrEqual(view.height);
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(view.width);
+    await page.keyboard.press("End");
+    const last = menu.getByTestId("sidebar-filter-toggle");
+    await expect(last).toBeFocused();
+    await expect(last).toBeInViewport({ ratio: 1 });
+  });
+
+  test("a second click on List options closes it without changing grouping", async ({ page }) => {
+    const handle = await open(page);
+    const toggle = page.locator(TOGGLE);
+    const before = (await toggle.boundingBox())!;
+    await page.setViewportSize({ width: 1280, height: Math.ceil(before.y + before.height) + 48 });
+    const trigger = (await toggle.boundingBox())!;
+    const x = trigger.x + trigger.width / 2;
+    const y = trigger.y + trigger.height / 2;
+    await page.mouse.click(x, y);
+    const menu = page.getByTestId("sidebar-view-menu");
+    await expect(menu).toBeVisible();
+    await page.mouse.click(x, y);
+    await expect(menu).toBeHidden();
+    expect(handle.viewPatches).toEqual([]);
+    await expectView(page, "project", "custom");
+  });
+
+  test("List options closes with the sidebar it opened from", async ({ page }) => {
+    await open(page);
+    await page.locator(TOGGLE).click();
+    const menu = page.getByTestId("sidebar-view-menu");
+    await expect(menu).toBeVisible();
+    await page.keyboard.press("ControlOrMeta+b");
+    await expect(page.locator(TOGGLE)).toBeHidden();
+    await expect(menu).toBeHidden();
+    await expect(page.getByRole("button", { name: "Toggle sidebar" })).toBeFocused();
+  });
+
+  test("Help supersedes an open List options menu when opened with ?", async ({ page }) => {
+    const handle = await open(page);
+    await page.locator(TOGGLE).click();
+    const menu = page.getByTestId("sidebar-view-menu");
+    await expect(menu).toBeVisible();
+    const groups = menu.getByTestId("sidebar-view-group-group");
+    const box = (await groups.boundingBox())!;
+    await pressShortcut(page, "?");
+    const help = page.getByRole("dialog", { name: "Help" });
+    await expect(help.getByTestId("help-symbols")).toBeVisible();
+    // Clicking over the menu option hits Help's backdrop instead of changing the view.
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await expect(help).toBeHidden();
+    await expect(menu).toBeHidden();
+    expect(handle.viewPatches).toEqual([]);
+    await expectView(page, "project", "custom");
+  });
+
+  test.describe("touch tablet", () => {
+    test.use({ viewport: { width: 1024, height: 768 }, hasTouch: true });
+
+    test("Help covers an open List options menu on a coarse pointer", async ({ page }) => {
+      const handle = await open(page);
+      await page.locator(TOGGLE).click();
+      const menu = page.getByTestId("sidebar-view-menu");
+      await expect(menu).toBeVisible();
+      const groups = menu.getByTestId("sidebar-view-group-group");
+      const box = (await groups.boundingBox())!;
+      await pressShortcut(page, "?");
+      const help = page.getByRole("dialog", { name: "Help" });
+      await expect(help.getByTestId("help-symbols")).toBeVisible();
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await expect(help).toBeHidden();
+      await expect(menu).toBeHidden();
+      expect(handle.viewPatches).toEqual([]);
+      await expectView(page, "project", "custom");
+    });
+  });
+
+  test.describe("phone drawer", () => {
+    test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
+
+    test("List options caps its width at a 320px viewport with 24px root text", async ({ page }) => {
+      await installSidebarMocks(page, { sessions, repositoryOrder: ["/tmp/repo-b", "/tmp/repo-a"] });
+      await page.setViewportSize({ width: 320, height: 640 });
+      await page.goto("/");
+      await page.evaluate(() => {
+        document.documentElement.style.fontSize = "24px";
+      });
+      await openMobileSidebar(page);
+      await page.locator(TOGGLE).click();
+      const menu = page.getByTestId("sidebar-view-menu");
+      await expect(menu).toBeVisible();
+      const box = (await menu.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(8);
+      expect(box.x + box.width).toBeLessThanOrEqual(312);
+    });
+
+    test("List options closes with the phone drawer when checkVisibility is absent", async ({ page }) => {
+      await page.addInitScript(() => {
+        delete (Element.prototype as { checkVisibility?: unknown }).checkVisibility;
+      });
+      await installSidebarMocks(page, { sessions, repositoryOrder: ["/tmp/repo-b", "/tmp/repo-a"] });
+      await page.goto("/");
+      await openMobileSidebar(page);
+      await page.locator(TOGGLE).click();
+      const menu = page.getByTestId("sidebar-view-menu");
+      await expect(menu).toBeVisible();
+      await page.evaluate(() => {
+        const fire = (type: string, x: number) => {
+          const touch = new Touch({ identifier: 0, target: document.body, clientX: x, clientY: 400 });
+          const lifted = type === "touchend";
+          document.body.dispatchEvent(
+            new TouchEvent(type, { bubbles: true, touches: lifted ? [] : [touch], changedTouches: [touch] }),
+          );
+        };
+        fire("touchstart", 280);
+        for (let i = 1; i <= 5; i++) fire("touchmove", 280 - i * 48);
+        fire("touchend", 40);
+      });
+      await expect(menu).toBeHidden();
+      await expect(page.locator(TOGGLE)).toBeHidden();
+    });
+  });
+
+  test("List options closes when the CSS breakpoint hides the sidebar under a larger browser font", async ({
+    playwright,
+    baseURL,
+  }) => {
+    // The browser's own font size moves `48rem` media queries to 1152px; a root stylesheet size would not.
+    const browser = await playwright.chromium.launch({ args: ["--blink-settings=defaultFontSize=24"] });
+    try {
+      const page = await browser.newPage({ baseURL, viewport: { width: 1280, height: 800 } });
+      await open(page);
+      await page.locator(TOGGLE).click();
+      const menu = page.getByTestId("sidebar-view-menu");
+      await expect(menu).toBeVisible();
+      await page.setViewportSize({ width: 900, height: 800 });
+      await expect(page.locator(TOGGLE)).toBeHidden();
+      await expect(menu).toHaveCount(0);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  test("List options follows its button down when a banner opens above", async ({ page }) => {
+    await page.route("**/api/boom", (r) => r.fulfill({ status: 500, json: {} }));
+    await open(page);
+    await page.locator(TOGGLE).click();
+    const menu = page.getByTestId("sidebar-view-menu");
+    const before = (await page.locator(TOGGLE).boundingBox())!;
+    await page.evaluate(() => fetch("/api/boom").then(() => {}));
+    await expect(page.getByTestId("error-line")).toBeVisible();
+    await expect.poll(async () => (await page.locator(TOGGLE).boundingBox())!.y).toBeGreaterThan(before.y);
+    const trigger = (await page.locator(TOGGLE).boundingBox())!;
+    await expect.poll(async () => (await menu.boundingBox())!.y).toBe(trigger.y + trigger.height + 4);
   });
 });

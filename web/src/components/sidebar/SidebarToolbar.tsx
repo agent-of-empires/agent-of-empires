@@ -8,6 +8,7 @@ type PluginSortRef = { pluginId: string; entryId: string };
 
 export function SidebarToolbar({
   compact,
+  open,
   groupBy,
   onGroupByChange,
   sort,
@@ -25,6 +26,8 @@ export function SidebarToolbar({
   onHome,
 }: {
   compact: boolean;
+  /** False while the desktop sidebar or phone drawer is closed. */
+  open: boolean;
   groupBy: SidebarGroupBy;
   onGroupByChange: (groupBy: SidebarGroupBy) => void;
   sort: SidebarSort;
@@ -75,6 +78,7 @@ export function SidebarToolbar({
             </span>
           )}
           <SidebarViewMenu
+            sidebarOpen={open}
             groupBy={groupBy}
             onGroupByChange={onGroupByChange}
             sort={sort}

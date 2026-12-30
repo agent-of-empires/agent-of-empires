@@ -1194,7 +1194,9 @@ function AppContent({
       const target = event.target;
       lastSidebarFocus.current =
         target instanceof HTMLElement &&
-        target.closest('[role="navigation"][aria-label="Sessions sidebar"], [data-testid="sidebar-resize-handle"]')
+        target.closest(
+          '[role="navigation"][aria-label="Sessions sidebar"], [data-testid="sidebar-resize-handle"], [data-testid="sidebar-view-menu"]',
+        )
           ? target
           : null;
     };
@@ -1209,7 +1211,11 @@ function AppContent({
         target.getClientRects().length > 0 &&
         getComputedStyle(target).visibility !== "hidden"
       )
-        lastSidebarFocus.current = null;
+        // Removing the portalled menu blurs its option while it is still visible. Forget after that commit's layout
+        // effects, so a menu closed along with the sidebar still hands focus to the toggle.
+        queueMicrotask(() => {
+          if (lastSidebarFocus.current === target) lastSidebarFocus.current = null;
+        });
     };
     document.addEventListener("focusin", remember);
     document.addEventListener("focusout", forgetVisible);

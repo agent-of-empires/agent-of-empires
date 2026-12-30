@@ -473,6 +473,7 @@ export function WorkspaceSidebar(props: Props) {
           >
             <SidebarToolbar
               compact={compact}
+              open={open}
               groupBy={groupBy}
               sort={props.sort}
               onGroupByChange={props.onGroupByChange}
