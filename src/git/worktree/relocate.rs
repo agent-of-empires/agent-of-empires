@@ -713,7 +713,13 @@ impl GitWorktree {
     /// Repoints the submodules of a checkout, whose admin directory is `admin`, that something other
     /// than git moved from `from` to `to`. All paths must be canonical. Git cannot list these
     /// submodules, since their relative links still count from `from`, so their git dirs are read.
-    pub(crate) fn repair_moved_submodules(admin: &Path, from: &Path, to: &Path) -> Result<()> {
+    /// Unrecognized readable links stay unchanged. Warning paths are relative to the checkout.
+    pub(crate) fn repair_moved_submodules(
+        admin: &Path,
+        from: &Path,
+        to: &Path,
+    ) -> Result<Option<String>> {
+        let mut warnings = Vec::new();
         let mut gitdirs = Vec::new();
         collect_submodule_gitdirs(&admin.join("modules"), &mut gitdirs)?;
         for gitdir in gitdirs {
@@ -750,19 +756,14 @@ impl GitWorktree {
                         gitdir,
                     },
                 )?;
-            } else if current
-                .ok()
-                .filter(|path| path.join("HEAD").is_file() && path.join("config").is_file())
-                .and_then(|path| git2::Repository::open_bare(path).ok())
-                .is_none()
-            {
-                return Err(GitError::WorktreeCommandFailed(format!(
-                    "the submodule link at {} does not name a Git directory; repair it and restore again",
-                    checkout.display()
-                )));
+            } else {
+                warnings.push(format!(
+                    "the submodule link {} does not name its expected Git directory at either location and was left unchanged; inspect and repair this link before using the submodule",
+                    relative.join(".git").display()
+                ));
             }
         }
-        Ok(())
+        Ok((!warnings.is_empty()).then(|| warnings.join("; ")))
     }
 
     /// `submodule foreach` visits only populated checkouts and `$displaypath`

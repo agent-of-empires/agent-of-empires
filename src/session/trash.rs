@@ -367,11 +367,20 @@ fn return_to_holding(
         .canonicalize()
         .map_err(Into::into)
         .and_then(|to| GitWorktree::repair_moved_submodules(admin, &from, &to))
-        .and_then(|()| git.repair_moved_worktree(holding));
-    if repaired.is_err() {
-        std::fs::rename(holding, current)?;
+        .and_then(|warning| match warning {
+            Some(warning) => Err(crate::git::error::GitError::WorktreeCommandFailed(warning)),
+            None => git.repair_moved_worktree(holding),
+        });
+    match repaired {
+        Ok(warning) => Ok(warning),
+        Err(error) => {
+            std::fs::rename(holding, current)?;
+            Err(crate::git::error::GitError::WorktreeCommandFailed(format!(
+                "the checkout is back at {}: {error}",
+                current.display()
+            )))
+        }
     }
-    repaired
 }
 
 /// Whether an interrupted Trash moved this session's checkout to `holding`.
@@ -893,8 +902,8 @@ fn at_path(inst: &Instance, path: &Path) -> Instance {
 }
 
 /// Point the row at its checkout in `original`. The row stays as it is when git's links to a
-/// checkout that was moved by hand, or to its submodules, cannot be repaired. Returns a warning when
-/// git works there but the checkout is degraded.
+/// checkout that was moved by hand, or to its submodules, fail to be read or repaired. Returns a
+/// warning when readable submodule links were skipped or the parent pointer stays absolute.
 fn point_at_original(
     inst: &mut Instance,
     original: &Path,
@@ -902,10 +911,12 @@ fn point_at_original(
     let restored = at_path(inst, original);
     // Before git's record of the checkout changes: that record keeps a purge away from the checkout
     // if this fails, and lets the next restore find it.
+    let mut submodule_warning = None;
     if let Some(admin) = checkout_record(inst, original) {
         let original = original.canonicalize()?;
         if let Some(holding) = trash_holding_path(&original, &inst.id) {
-            GitWorktree::repair_moved_submodules(&admin, &holding, &original)?;
+            submodule_warning = GitWorktree::repair_moved_submodules(&admin, &holding, &original)?
+                .map(|warning| format!("In {}: {warning}", original.display()));
         }
     }
     let mut warning = None;
@@ -918,7 +929,10 @@ fn point_at_original(
         warning = GitWorktree::new(main_repo)?.repair_moved_worktree(original)?;
     }
     *inst = restored;
-    Ok(warning)
+    Ok(submodule_warning
+        .into_iter()
+        .chain(warning)
+        .reduce(|first, second| format!("{first}. {second}")))
 }
 
 fn accept_at_original(inst: &mut Instance, original: &Path) -> RestoreOutcome {
@@ -1152,7 +1166,12 @@ fn finish_holding_move(
             .and_then(|parent| parent.canonicalize().ok())
             .zip(original.file_name())
             .map_or_else(|| original.clone(), |(parent, leaf)| parent.join(leaf));
-        GitWorktree::repair_moved_submodules(&admin, &from, &to)?;
+        if let Some(warning) = GitWorktree::repair_moved_submodules(&admin, &from, &to)? {
+            return Err(crate::git::error::GitError::WorktreeCommandFailed(format!(
+                "In {}: {warning}",
+                holding.display()
+            )));
+        }
         let main_repo = &inst
             .worktree_info
             .as_ref()
@@ -2497,6 +2516,7 @@ mod tests {
                 .allow_submodule_file_transport()
                 .create_worktree("feature", &original, false, None)
                 .unwrap();
+            let original = original.canonicalize().unwrap();
             let mut inst = Instance::new("submodules", original.to_str().unwrap());
             inst.worktree_info = Some(crate::session::WorktreeInfo {
                 branch: "feature".into(),
@@ -2543,12 +2563,7 @@ mod tests {
             // Neither does a link that cannot be read count as a submodule that is not there.
             let link = original.join("libs/outer/nested/.git");
             let linked = std::fs::read(&link).unwrap();
-            for contents in [
-                None,
-                Some("malformed"),
-                Some("gitdir: ../missing-admin"),
-                Some("gitdir: .."),
-            ] {
+            for contents in [None, Some("malformed")] {
                 std::fs::remove_file(&link).unwrap();
                 if let Some(contents) = contents {
                     std::fs::write(&link, contents).unwrap();
@@ -2565,6 +2580,71 @@ mod tests {
                 assert!(left_holding_without_git(&inst).is_some());
             }
             std::fs::write(&link, &linked).unwrap();
+
+            // Explicit Restore may repair the parent without replacing an unrecognized link.
+            // Every case starts with Git still recording holding, not the prior restored parent.
+            let manual_return = inst.clone();
+            let holding = trash_holding_path(&original, &inst.id).unwrap();
+            let git = GitWorktree::new(repo.clone()).unwrap();
+            let foreign = format!(
+                "gitdir: {}\n",
+                Path::new(run_git(&repo, &["rev-parse", "--absolute-git-dir"]).trim())
+                    .canonicalize()
+                    .unwrap()
+                    .display()
+            );
+            for contents in ["gitdir: ../missing-admin", "gitdir: ..", foreign.as_str()] {
+                let admin = checkout_record(&inst, &original).unwrap();
+                assert_eq!(recorded_path(&admin).unwrap(), Some(holding.clone()));
+                std::fs::write(&link, contents).unwrap();
+                let before = serde_json::to_value(&inst).unwrap();
+                if trash_again {
+                    let RelocateOutcome::Failed { reason } = relocate_worktree_to_trash(&mut inst)
+                    else {
+                        panic!("Trash accepted an unrecognized submodule link");
+                    };
+                    assert!(reason.contains(original.to_str().unwrap()), "{reason}");
+                    assert!(reason.contains("libs/outer/nested/.git"), "{reason}");
+                    assert!(!reason.contains(holding.to_str().unwrap()), "{reason}");
+                    assert_eq!(serde_json::to_value(&inst).unwrap(), before);
+                    assert!(left_holding_without_git(&inst).is_some());
+                }
+                let restored = restore_worktree_location(&mut inst);
+                let RestoreOutcome::Restored {
+                    warning: Some(warning),
+                    ..
+                } = restored
+                else {
+                    panic!("expected a degraded restore: {restored:?}");
+                };
+                assert!(warning.contains(original.to_str().unwrap()), "{warning}");
+                assert!(warning.contains("libs/outer/nested/.git"), "{warning}");
+                assert!(warning.contains("left unchanged"), "{warning}");
+                assert!(warning.contains("inspect and repair"), "{warning}");
+                assert_eq!(std::fs::read(&link).unwrap(), contents.as_bytes());
+                assert_eq!(Path::new(&inst.project_path), original);
+                assert!(inst.worktree_info.as_ref().unwrap().managed_by_aoe);
+                assert!(trashed_worktree_location_is_verified(&inst));
+                let admin = checkout_record(&inst, &original).unwrap();
+                assert_eq!(recorded_path(&admin).unwrap(), Some(original.clone()));
+                // The outer module is still repaired even though its nested module was skipped.
+                let outer = original.join("libs/outer");
+                let top = run_git(&outer, &["rev-parse", "--show-toplevel"]);
+                assert_eq!(Path::new(top.trim()), outer.canonicalize().unwrap());
+                for (dir, file) in levels {
+                    assert_eq!(
+                        std::fs::read(original.join(dir).join(file)).unwrap(),
+                        b"uncommitted"
+                    );
+                }
+
+                std::fs::write(&link, &linked).unwrap();
+                assert!(return_to_holding(&git, &admin, &original, &holding)
+                    .unwrap()
+                    .is_none());
+                std::fs::rename(&holding, &original).unwrap();
+                inst = manual_return.clone();
+            }
 
             if trash_again {
                 // Next to a holding path it can be a copy, so git's record must stay.
@@ -3371,7 +3451,11 @@ mod tests {
             &["rev-parse", "--absolute-git-dir"],
         );
         std::fs::rename(&holding, &original).unwrap();
-        GitWorktree::repair_moved_submodules(&admin, &holding, &original).unwrap();
+        assert!(
+            GitWorktree::repair_moved_submodules(&admin, &holding, &original)
+                .unwrap()
+                .is_none()
+        );
         std::fs::write(original.join("libs/outer/mid.md"), b"uncommitted").unwrap();
         // State after returning to holding failed repair and could not roll back because the
         // original was recreated. Git's reciprocal top-level links alone still look complete.
@@ -3394,6 +3478,17 @@ mod tests {
         ));
         assert_eq!(serde_json::to_value(&inst).unwrap(), before);
         std::fs::remove_file(lock).unwrap();
+        let link = holding.join("libs/outer/nested/.git");
+        let linked = std::fs::read(&link).unwrap();
+        std::fs::write(&link, "gitdir: ../missing-admin").unwrap();
+        assert!(matches!(
+            recover_trashed_worktree_move(&mut inst),
+            Some(RelocateOutcome::Failed { .. })
+        ));
+        assert_eq!(serde_json::to_value(&inst).unwrap(), before);
+        assert!(!reconcile_trashed_location(&mut inst));
+        assert_eq!(std::fs::read(&link).unwrap(), b"gitdir: ../missing-admin");
+        std::fs::write(&link, linked).unwrap();
         assert!(matches!(
             recover_trashed_worktree_move(&mut inst),
             Some(RelocateOutcome::Relocated { .. })
