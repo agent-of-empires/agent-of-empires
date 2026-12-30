@@ -215,6 +215,23 @@ pub enum DaemonStatus {
     Unverified,
 }
 
+impl DaemonStatus {
+    /// True when no other daemon is live: either absent, or a stale `serve.pid`
+    /// matching `self_pid` after PID reuse (e.g. PID 1 in a restarted container)
+    /// while the caller already holds startup locks.
+    pub fn is_absent_or_self(self, self_pid: u32) -> bool {
+        matches!(self, Self::Absent) || matches!(self, Self::Verified(pid) if pid == self_pid)
+    }
+
+    /// PID of another verified daemon process, excluding `self_pid`.
+    pub fn other_verified_pid(self, self_pid: u32) -> Option<u32> {
+        match self {
+            Self::Verified(pid) if pid != self_pid => Some(pid),
+            _ => None,
+        }
+    }
+}
+
 pub fn daemon_status() -> DaemonStatus {
     daemon_status_with(
         |pid| {

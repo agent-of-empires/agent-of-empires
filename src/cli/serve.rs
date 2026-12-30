@@ -2024,7 +2024,10 @@ async fn start_daemon(
     let profile = resolved_profile.as_deref().unwrap_or(profile);
 
     let _state_lock = lock_serve_state()?;
-    if let Some(existing) = tokio::task::spawn_blocking(daemon_pid).await? {
+    if let Some(existing) = tokio::task::spawn_blocking(daemon_status)
+        .await?
+        .other_verified_pid(std::process::id())
+    {
         bail!("aoe serve daemon already running (PID {existing}); not starting another");
     }
     let socket_path = crate::daemon::host_transport::local_socket_path()?;
@@ -5243,6 +5246,28 @@ mod tests {
                     "{name}: discovery"
                 );
             }
+        }
+
+        #[test]
+        fn stale_self_pid_is_excluded_from_startup_migration_and_detached_launch_checks() {
+            let self_pid = 1;
+            let other_pid = 4242;
+
+            assert!(DaemonStatus::Absent.is_absent_or_self(self_pid));
+            assert!(DaemonStatus::Verified(self_pid).is_absent_or_self(self_pid));
+            assert!(!DaemonStatus::Verified(other_pid).is_absent_or_self(self_pid));
+            assert!(!DaemonStatus::Unverified.is_absent_or_self(self_pid));
+
+            assert_eq!(DaemonStatus::Absent.other_verified_pid(self_pid), None);
+            assert_eq!(
+                DaemonStatus::Verified(self_pid).other_verified_pid(self_pid),
+                None
+            );
+            assert_eq!(
+                DaemonStatus::Verified(other_pid).other_verified_pid(self_pid),
+                Some(other_pid)
+            );
+            assert_eq!(DaemonStatus::Unverified.other_verified_pid(self_pid), None);
         }
 
         #[test]
