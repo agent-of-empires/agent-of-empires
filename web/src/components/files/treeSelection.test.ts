@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   deletedBy,
+  movedAway,
   movedSelection,
   reopenedSelection,
   repoFolder,
@@ -70,5 +71,13 @@ describe("tree selection", () => {
     // A Diff pick of the same name, or the same name in another Session, is another file.
     expect(resolvedTreePath({ path: "link.txt" }, seen, "s1")).toBeNull();
     expect(resolvedTreePath({ path: "link.txt", external: true }, seen, "s2")).toBeNull();
+  });
+
+  it.each([
+    ["its target", "src", "src2", true],
+    ["the link itself", "link", "link2", false],
+    ["another folder", "lib", "lib2", false],
+  ])("closes a file opened through a link when %s moves away", (_, from, to, closed) => {
+    expect(movedAway({ path: "link/a.rs", external: true }, from, folderOf, "src/a.rs")).toBe(closed);
   });
 });

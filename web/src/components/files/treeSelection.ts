@@ -69,6 +69,17 @@ export function deletedBy(
   return (path !== null && isWithin(entry, path)) || (resolved !== null && isWithin(entry, resolved));
 }
 
+/** Whether moving `from` leaves the selection behind: the tree path it resolved to moves, but its own path stays. */
+export function movedAway(
+  file: Selection,
+  from: string,
+  folderOf: (repoName: string) => string | null,
+  resolved: string | null,
+): boolean {
+  const path = treePathOf(file, folderOf);
+  return resolved !== null && isWithin(from, resolved) && !(path !== null && isWithin(from, path));
+}
+
 /**
  * Whether opening tree row `path` returns to the open file instead: "tree" for a file the viewer shows, "diff"
  * for a Diff pick, which stays in Diff; null for another file.

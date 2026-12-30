@@ -366,6 +366,7 @@ import { FilesPane, type FileTreeProps } from "./components/FilesPane";
 import { isWithin } from "./lib/treePath";
 import {
   deletedBy,
+  movedAway,
   movedSelection,
   reopenedSelection,
   repoFolder,
@@ -2391,25 +2392,6 @@ function AppContent({
     ],
   );
 
-  const handleTreeEntryMoved = useCallback(
-    (from: string, to: string) => {
-      if (!treeSessionActive()) return;
-      // One moved copy per file keeps the Agent tab's identity check with the selection.
-      const moved = new Map<object, NonNullable<typeof selectedFile>>();
-      const follow = (file: typeof selectedFile) => {
-        if (!file) return file;
-        if (!moved.has(file)) moved.set(file, movedSelection(file, from, to, treeFolderOf));
-        return moved.get(file)!;
-      };
-      setSelectedFile(follow);
-      setAgentTabFor(follow);
-      // Back still reopens the sheet the file was opened from.
-      const origin = sheetClosedFor.current;
-      if (origin !== null && isWithin(from, origin)) sheetClosedFor.current = to + origin.slice(from.length);
-    },
-    [treeSessionActive, treeFolderOf],
-  );
-
   // The tree path the open file's viewer resolved it to: a path through a symlink lands elsewhere in the tree.
   const openTreePath = useRef<ResolvedTreePath | null>(null);
   const handleFileTreePath = useCallback(
@@ -2418,6 +2400,32 @@ function AppContent({
         openTreePath.current = { sessionId: activeSessionId, path: selectedFilePath, tree };
     },
     [selectedFilePath, activeSessionId],
+  );
+
+  const handleTreeEntryMoved = useCallback(
+    (from: string, to: string) => {
+      if (!treeSessionActive()) return;
+      // One moved copy per file keeps the Agent tab's identity check with the selection.
+      const moved = new Map<object, typeof selectedFile>();
+      const follow = (file: typeof selectedFile) => {
+        if (!file) return file;
+        // Opened through a link whose target moved, its path no longer names the file.
+        const gone = movedAway(
+          file,
+          from,
+          treeFolderOf,
+          resolvedTreePath(file, openTreePath.current, activeSessionIdRef.current),
+        );
+        if (!moved.has(file)) moved.set(file, gone ? null : movedSelection(file, from, to, treeFolderOf));
+        return moved.get(file)!;
+      };
+      setSelectedFile(follow);
+      setAgentTabFor(follow);
+      // Back still reopens the sheet the file was opened from.
+      const origin = sheetClosedFor.current;
+      if (origin !== null && isWithin(from, origin)) sheetClosedFor.current = to + origin.slice(from.length);
+    },
+    [treeSessionActive, treeFolderOf, activeSessionIdRef],
   );
 
   const handleTreeEntryDeleted = useCallback(
@@ -2440,6 +2448,7 @@ function AppContent({
   const fileTreeProps: FileTreeProps = {
     readOnly: filesReadOnly,
     selectedPath: selectedTreePath,
+    selection: selectedFile,
     focusPath: treeFocusPath,
     onFocused: clearTreeFocus,
     onOpenFile: handleOpenProjectFile,

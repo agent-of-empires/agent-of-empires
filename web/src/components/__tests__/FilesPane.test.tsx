@@ -179,13 +179,16 @@ describe("FilesPane", () => {
     let settle!: (result: { ok: boolean }) => void;
     vi.spyOn(api, "createSessionEntry").mockReturnValue(new Promise((r) => (settle = r)));
     const onOpenFile = vi.fn();
-    const { rerender } = render(<FilesPane sessionId="s22" onOpenFile={onOpenFile} selectedPath={null} />);
+    // A Diff pick the tree cannot name has no tree path, so the selection itself tells what was opened.
+    const { rerender } = render(
+      <FilesPane sessionId="s22" onOpenFile={onOpenFile} selectedPath={null} selection={null} />,
+    );
     fireEvent.click(await screen.findByRole("button", { name: "New file" }));
     fireEvent.change(screen.getByRole("textbox", { name: "File name" }), { target: { value: "new.rs" } });
     fireEvent.keyDown(screen.getByRole("textbox", { name: "File name" }), { key: "Enter" });
 
     // The user opens another file before the Daemon answers.
-    rerender(<FilesPane sessionId="s22" onOpenFile={onOpenFile} selectedPath=".env" />);
+    rerender(<FilesPane sessionId="s22" onOpenFile={onOpenFile} selectedPath={null} selection={{ path: "a.rs" }} />);
     await act(async () => settle({ ok: true }));
     expect(api.listSessionDir).toHaveBeenLastCalledWith("s22", "");
     expect(onOpenFile).not.toHaveBeenCalled();
