@@ -143,24 +143,25 @@ fn if_shell(target: &str, condition: &str, commands: &str) -> [String; 6] {
 
 /// The command that brings a window up to date, if it isn't. `painted` is aoe's color on it, or
 /// empty; `want` is the color it should have, if any, while `holder` is the last one.
-fn update(id: &str, painted: &str, holder: &str, want: Option<&str>) -> Option<[String; 6]> {
+fn update(target: &str, painted: &str, holder: &str, want: Option<&str>) -> Option<[String; 6]> {
     let Some(want) = want else {
-        return (!painted.is_empty()).then(|| clear_args(id));
+        return (!painted.is_empty()).then(|| clear_args(target));
     };
     // Another shade is not worth a redraw of the agent.
     let settled = !painted.is_empty() && appearance_of(painted) == appearance_of(want);
     let holder = Session::tmux_format_literal(holder);
     let same_holder = format!("#{{==:#{{{HOLDER_OPTION}}},{holder}}}");
     let condition = format!("#{{&&:{same_holder},{}}}", may_paint());
-    (!settled).then(|| if_shell(id, &condition, &paint(id, want)))
+    (!settled).then(|| if_shell(target, &condition, &paint(target, want)))
 }
 
 /// Bring the windows of `session_ids`, the Home terminals and the page terminals up to date with
 /// the theme of the view that last held each one.
 pub fn sync(session_ids: &[impl AsRef<str>]) {
     let may_paint = may_paint();
+    // A bare window id can resolve to another session of its group, which has no holder.
     let format = format!(
-        "#{{window_id}}|#{{?{PAINTED},#{{{STYLE_OPTION}}},}}|{may_paint}|#{{{KIND_OPTION}}}|#{{{HOLDER_OPTION}}}|#{{session_name}}"
+        "#{{session_id}}:#{{window_id}}|#{{?{PAINTED},#{{{STYLE_OPTION}}},}}|{may_paint}|#{{{KIND_OPTION}}}|#{{{HOLDER_OPTION}}}|#{{session_name}}"
     );
     let mut scan = super::tmux_query_command();
     scan.args(["show-options", "-gwv", "window-style", ";"])
@@ -200,14 +201,15 @@ pub fn sync(session_ids: &[impl AsRef<str>]) {
     let updates: Vec<_> = lines
         .filter_map(|line| {
             let mut fields = line.splitn(6, '|');
-            let [id, painted, free, kind, holder, name] = std::array::from_fn(|_| fields.next());
+            let [target, painted, free, kind, holder, name] =
+                std::array::from_fn(|_| fields.next());
             if !is_own(kind?, name?) {
                 return None;
             }
             let holder = holder?;
             let view = View::from_owner_id(holder).unwrap_or(View::Tui);
             let want = (free? == "1" && !user_style).then(|| polled_style(view, &config));
-            update(id?, painted?, holder, want.as_deref())
+            update(target?, painted?, holder, want.as_deref())
         })
         .collect();
     let run = |updates: &[[String; 6]]| {
@@ -235,7 +237,9 @@ pub fn sync(session_ids: &[impl AsRef<str>]) {
 mod tests {
     use super::*;
     use crate::session::test_support::{isolate_app_dir_at, AppDirGuard};
-    use crate::tmux::test_helpers::{pane_field, require_tmux, TmuxTestSession};
+    use crate::tmux::test_helpers::{
+        create_grouped_session, pane_field, require_tmux, TmuxTestSession,
+    };
     use crate::tmux::{append_session_kind_args, tmux_command, SESSION_PREFIX};
 
     const ID: &str = "7ea0d15c";
@@ -351,6 +355,21 @@ mod tests {
         assert!(session.steal_size_owner("tui-1-1"));
         tmux(&decided.unwrap());
         assert_eq!(window_style(&window), style_of("zinc"), "decided too early");
+        assert_eq!(synced(&window), style_of("light"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_window_follows_the_theme_while_the_user_has_a_second_session_on_it() {
+        require_tmux!();
+        let _home = zinc_home();
+        set_themes("light", "zinc");
+        let window = start();
+        assert!(Session::from_name(window.name()).steal_size_owner("live-1"));
+        let personal = TmuxTestSession::from_name("theme_grouped");
+        create_grouped_session(personal.name(), window.name());
+        assert_eq!(synced(&window), style_of("zinc"));
+        set_themes("zinc", "light");
         assert_eq!(synced(&window), style_of("light"));
     }
 

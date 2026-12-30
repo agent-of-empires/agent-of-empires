@@ -237,7 +237,11 @@ pub(crate) fn inherited_host_env_in(profile: &str, view: LiveOwnerKind) -> Vec<(
         &super::config::effective_profile(profile),
     );
     let mut env = inherited_host_env_for(&config);
-    // For agents that read `COLORFGBG` rather than ask the terminal.
+    // For agents that read `COLORFGBG` rather than ask the terminal. The window answers with the
+    // theme, so the value of the terminal that started aoe counts only where aoe sets no color.
+    if !super::config::user_sets_window_style() {
+        env.retain(|(key, _)| key != "COLORFGBG");
+    }
     if !env.iter().any(|(key, _)| key == "COLORFGBG") {
         let appearance = crate::tmux::theme_background::appearance(view);
         env.push((
@@ -1044,7 +1048,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn inherited_host_env_derives_colorfgbg_from_theme() {
+    fn colorfgbg_follows_the_theme_unless_the_user_styles_the_windows() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
         let config_path = crate::session::config::config_path().expect("config path");
@@ -1056,15 +1060,27 @@ mod tests {
                 .map(|(_, v)| v)
         };
 
-        for (host, theme, want) in [
-            (None, "catppuccin-latte", "0;15"),
-            (None, "dracula", "15;0"),
-            (Some("7;0"), "catppuccin-latte", "7;0"),
+        let tmux_conf = tmp.path().join(".tmux.conf");
+        for (host, theme, styled, want) in [
+            (None, "catppuccin-latte", false, "0;15"),
+            (None, "dracula", false, "15;0"),
+            (Some("7;0"), "catppuccin-latte", false, "0;15"),
+            (Some("7;0"), "catppuccin-latte", true, "7;0"),
         ] {
+            let style = if styled {
+                "set -g window-style default\n"
+            } else {
+                ""
+            };
+            std::fs::write(&tmux_conf, style).expect("write tmux config");
             std::fs::write(&config_path, format!("[theme]\nname = \"{theme}\"\n"))
                 .expect("write config");
             let _env = EnvGuard::set(&[("COLORFGBG", host.unwrap_or(""))]);
-            assert_eq!(colorfgbg().as_deref(), Some(want), "{host:?} {theme}");
+            assert_eq!(
+                colorfgbg().as_deref(),
+                Some(want),
+                "{host:?} {theme} {styled}"
+            );
         }
     }
 
