@@ -222,6 +222,11 @@ export function sessionRecordLinks(entries: PluginUiEntry[], sessionId: string |
   return out;
 }
 
+/** The text of a record link's menu item, shared by the row menu and a phone's ⋯. */
+export function recordLinkLabel({ label, provider }: SessionRecordLink): string {
+  return `${label ? `Open ${label} in ${provider}` : `Open in ${provider}`} ↗`;
+}
+
 export interface PluginSortSpec {
   pluginId: string;
   entryId: string;

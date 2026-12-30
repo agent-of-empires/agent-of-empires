@@ -32,8 +32,19 @@ diagnostics omit login and elevation response bodies, which can reflect secrets.
 Native HTTP operation deadlines cover connection, headers, and the complete body
 stream with one absolute budget, including explicit longer operation timeouts.
 
-Read-only mode (`aoe serve --read-only`) blocks every write endpoint
-with `403 read_only`. Read endpoints work normally.
+Read-only mode (`aoe serve --read-only`) blocks write endpoints
+with `403 read_only`. Read endpoints work normally. `POST /api/push/unsubscribe` also stays
+allowed, so that a device can end its own notifications.
+
+## Push subscriptions
+
+`POST /api/push/subscribe` answers `410 Gone` for an address that its push service no longer takes, as
+long as the keys are the same. Sending the saved body again does not help: drop the subscription on the device,
+make a new one with fresh keys and send that. `GET /api/push/status` takes the address to ask about in
+the `X-Aoe-Push-Endpoint` header. For the owner, `subscription.p256dh` is the public key that aoe
+encrypts with; otherwise it is `null`. If it is not the device's own key, send the subscription
+again. `POST /api/push/unsubscribe` takes `endpoint` and optionally the subscription's `keys`. With them a
+device can end its notifications also after its login or access token changed.
 
 ## Device sign-in
 
@@ -1277,6 +1288,17 @@ conversation, and otherwise it is the recording session with the lowest ID whose
 store is ready. An ID no session records counts as on the host, so the fork is
 accepted and fails when the agent starts if the host does not have that
 conversation.
+
+A Terminal view fork of a sandboxed Claude session with `"sandbox": true` is
+sandboxed, with the source's image, extra env and hook env. Leave
+`sandbox_image`, `extra_env` and `hook_env` out: any of them returns `400
+fork_unsupported`. So do a `tool` other than the source's, a `path` other than
+the source's folder, `worktree_enabled`, `worktree_branch`, `scratch`, and a
+source whose sandbox store hasn't moved to its own folder yet, whose
+conversation is waiting to be reset or isn't stored on this machine. So does
+`"sandbox": true` on a fork of a host Claude session. The conversation is copied
+during the create, which returns `400 fork_unsupported` and creates no session
+if the copy fails. Without `"sandbox": true` the fork runs on the host.
 
 The `acp_can_fork` field of `GET /api/sessions` says whether a Structured view
 session's ACP adapter forks, independently of terminal

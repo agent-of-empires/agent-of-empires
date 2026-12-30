@@ -217,7 +217,8 @@ jobs:
           AOE_REQUIRE_LOCAL_NETWORK_TESTS: '1'
           E2E_THREADS: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && '3' || '6' }}
         run: |
-          cargo test -p agent-of-empires --features web --test e2e -- \
+          bash .github/scripts/with-test-user-manager.sh \
+            cargo test -p agent-of-empires --features web --test e2e -- \
             --test-threads="$E2E_THREADS" --skip live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect
       - name: Test VT revocation with tmux 3.8
         if: matrix.leg == 'web-e2e' && github.event_name != 'push'

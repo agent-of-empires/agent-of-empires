@@ -89,7 +89,7 @@ A `started` repeated for an id that is still open renews the task lease and emit
 
 ## Failure
 
-For a proxied agent, a frame that breaks the contract, an overfull hold buffer or an overfull lease table emits `Event::IntegrationLost` and core ignores the agent's later frames. The same event with reason `proxy_exited` follows when the proxy, or the agent behind it, exits after its hello, unless the daemon stopped or restarted the session. Nothing then continues unproxied: a prompt queues until a respawn or reattach assigns a session. A process that has not announced itself is never held to this.
+For a proxied agent, a frame that breaks the contract, an overfull hold buffer or an overfull lease table emits `Event::IntegrationLost` and core ignores the agent's later frames. The same event with reason `proxy_exited` follows when the proxy, or the agent behind it, exits after its hello, unless the daemon stopped or restarted the session. A detached runner whose control channel closes is reattached first; `proxy_exited` is reported only when that recovery fails. A sign-in the proxy reported, a `turn_error` of kind `auth_required` still recorded when the connection or channel closes, ends as the sign-in startup error instead of `proxy_exited`. Message text alone does not count, a later `turn_error` replaces the report, and a new prompt clears it. A stored-session reset takes precedence over a reported sign-in. Nothing then continues unproxied: a prompt queues until a respawn or reattach assigns a session. A process that has not announced itself is never held to this.
 
 ## Conformance
 

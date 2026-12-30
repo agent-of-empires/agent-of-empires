@@ -162,7 +162,7 @@ impl<S: BroadcastSink> Drain<S> {
 
     async fn run(mut self, mut lease: Lease, mut inbound: mpsc::Receiver<Event>) {
         loop {
-            let (end, rate_limit_write) = self.pump(&mut inbound, &lease).await;
+            let (mut end, rate_limit_write) = self.pump(&mut inbound, &lease).await;
             if end.superseded
                 || lease
                     .retirement()
@@ -270,6 +270,7 @@ impl<S: BroadcastSink> Drain<S> {
                 return;
             }
             if let Some((client, loss)) = owed_loss {
+                end.auth_required |= loss.proxied && loss.sign_in_reported;
                 self.report_control_loss(&lease, &client, loss);
             }
             // Recovery belongs to this connection and cannot carry into a new lease.
@@ -842,6 +843,14 @@ impl<S: BroadcastSink> Drain<S> {
         }
         // Nothing continues unproxied: the next respawn relaunches the proxy.
         if loss.proxied && !self.restart_intended(lease.epoch()) {
+            if loss.sign_in_reported {
+                self.publish(Event::AgentStartupError {
+                    message: "Agent connection failed: Authentication required".into(),
+                    cause: Some(StartupCause::AuthRequired),
+                    scheduled_wake: false,
+                });
+                return;
+            }
             self.publish(Event::IntegrationLost {
                 reason: IntegrationLostReason::ProxyExited,
             });
@@ -2511,13 +2520,20 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_lost_proxied_runner_reports_the_integration_not_a_startup_error() {
-        // (name, proxied, restart pending, expect proxy_exited)
+        // (name, proxied, sign-in reported, restart pending, expect proxy_exited)
         let cases = [
-            ("proxied", true, false, true),
-            ("plain agent", false, false, false),
-            ("deliberate restart", true, true, false),
+            ("proxied", true, false, false, true),
+            (
+                "sign-in reported to a replaced client",
+                true,
+                true,
+                false,
+                false,
+            ),
+            ("plain agent", false, false, false, false),
+            ("deliberate restart", true, false, true, false),
         ];
-        for (name, proxied, restarting, proxy_exited) in cases {
+        for (name, proxied, sign_in_reported, restarting, proxy_exited) in cases {
             let (_home, tmp) = isolate_home();
             let id = "s-proxy-lost";
             let sink = VecSink::new();
@@ -2546,6 +2562,7 @@ mod tests {
                     io_error: None,
                     turn_in_flight: false,
                     proxied,
+                    sign_in_reported,
                 },
             );
             let frames = sink.frames.lock().unwrap();
@@ -2557,10 +2574,16 @@ mod tests {
                     }
                 )
             });
-            let startup = frames
-                .iter()
-                .any(|(_, _, ev)| matches!(ev, Event::AgentStartupError { .. }));
-            assert_eq!((lost, startup), (proxy_exited, !proxy_exited), "{name}");
+            let cause = frames.iter().find_map(|(_, _, ev)| match ev {
+                Event::AgentStartupError { cause, .. } => Some(cause.clone()),
+                _ => None,
+            });
+            let want_cause = sign_in_reported.then_some(StartupCause::AuthRequired);
+            assert_eq!(
+                (lost, cause),
+                (proxy_exited, (!proxy_exited).then_some(want_cause)),
+                "{name}"
+            );
             // The carried prompt ends once, ahead of the loss report.
             let kinds: Vec<_> = frames
                 .iter()
@@ -2614,6 +2637,7 @@ mod tests {
                 io_error: None,
                 turn_in_flight: false,
                 proxied: false,
+                sign_in_reported: false,
             },
         );
         let stopped = || {
@@ -4966,6 +4990,7 @@ exit 0
                 io_error: None,
                 turn_in_flight: true,
                 proxied: false,
+                sign_in_reported: false,
             },
             attempts: 1,
         });

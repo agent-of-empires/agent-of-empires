@@ -2242,7 +2242,8 @@ impl SessionCacheGuard {
         }
     }
 
-    /// Pin names with a fresh timestamp; the cache TTL still applies.
+    /// Pin names in a snapshot that never expires: the guard blocks refreshes, so past
+    /// `CACHE_TTL` a slow test would read its own live session as unreachable.
     pub fn force_present(&self, names: &[&str]) {
         if let Ok(mut cache) = SESSION_CACHE.write() {
             cache.data = Some(
@@ -2251,7 +2252,7 @@ impl SessionCacheGuard {
                     .map(|n| (n.to_string(), LiveSession::unmarked()))
                     .collect(),
             );
-            cache.time = Some(Instant::now());
+            cache.time = Some(Instant::now() + Duration::from_secs(3600));
             cache.outcome = SessionCacheRefresh::Populated;
         }
     }
@@ -6727,8 +6728,6 @@ exit 1
             .expect("tmux new-session");
         assert!(created.status.success());
 
-        // No fork between forcing the snapshot and reading it, so the TTL
-        // cannot expire out from under the assertions.
         guard.force_present(&[]);
         assert!(
             !session_exists_for_display(session.name()),
