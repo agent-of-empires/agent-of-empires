@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Temporary #5801 proof. Runs only on the dedicated macOS CI step."""
+"""Temporary #5801 proof; native observations belong only on macOS CI."""
 import argparse
 import collections
 import json
@@ -12,11 +12,12 @@ import selectors
 import signal
 import shutil
 import subprocess
-import tempfile
+import sys
+import unittest
 
 RUST = r'''
-use aoe_core::{process::metrics::MetricsSampler, session::{Instance, Status}, tmux::Session};
-use std::{io::{self, BufRead, Write}, time::Instant};
+use aoe_core::{process::{self, metrics::MetricsSampler}, session::{Instance, Status}, tmux::Session};
+use std::{io::{self, BufRead, Write}, process::Command, time::Instant};
 fn main() {
     let instances: Vec<_> = (0..20).map(|i| {
         let mut row = Instance::new(&format!("w111-{i}"), "/tmp");
@@ -29,10 +30,23 @@ fn main() {
         return;
     }
     std::env::set_var("W111_PID", std::process::id().to_string());
-    std::env::set_var("W111_PHASE", "sentinel");
-    assert!(std::process::Command::new("/usr/bin/true").status().unwrap().success());
+    std::env::set_var("W111_PHASE", "sentinel-spawn");
+    let mut plain = Command::new("/usr/bin/true").spawn().unwrap();
+    let plain_pid = plain.id();
+    assert!(plain.wait().unwrap().success());
+    std::env::set_var("W111_PHASE", "sentinel-fork");
+    let mut command = Command::new("/usr/bin/true");
+    // These are the ACTUAL public production callbacks, unchanged. Both must
+    // run before exec, forcing Rust off its plain posix_spawn fast path.
+    process::close_descriptors_on_exec(&mut command);
+    process::reset_signals_on_exec(&mut command);
+    let mut forked = command.spawn().unwrap();
+    let fork_pid = forked.id();
+    assert!(forked.wait().unwrap().success());
     let mut sampler = MetricsSampler::default();
-    println!("ready"); io::stdout().flush().unwrap();
+    println!("{}", serde_json::json!({"ready":true,"pid":std::process::id(),
+        "sentinels":{"sentinel-spawn":plain_pid,"sentinel-fork":fork_pid}}));
+    io::stdout().flush().unwrap();
     for phase in io::stdin().lock().lines() {
         let phase = phase.unwrap();
         std::env::set_var("W111_PHASE", &phase);
@@ -46,147 +60,337 @@ fn main() {
             assert!(metric.rss_bytes.unwrap_or(0) > 0, "missing RSS");
         }
         assert!(sample.memory.total_bytes > 0);
-        println!("{}", serde_json::json!({"phase":phase,"ms":ms,"agents":sample.agents.len(),
-            "procs":sample.counts.procs,"row_procs":sample.agents.iter().map(|m| (&m.id,m.procs)).collect::<Vec<_>>()}));
+        println!("{}", serde_json::json!({"phase":phase,"pid":std::process::id(),"ms":ms,
+            "agents":sample.agents.len(),"procs":sample.counts.procs,
+            "row_procs":sample.agents.iter().map(|m| (&m.id,m.procs)).collect::<Vec<_>>()}));
         io::stdout().flush().unwrap();
     }
 }
 '''
 
-# Interpose both entry points; TLS prevents a libc spawnp -> spawn delegation
-# from counting twice. Only successful calls from the benchmark PID are logged.
-INTERPOSER = r'''
-#include <spawn.h>
-#include <unistd.h>
-#include <stdlib.h>
-#include <stdio.h>
-#include <fcntl.h>
-#include <errno.h>
-static _Thread_local int depth;
-static void record(const char *path) {
-    const char *pid = getenv("W111_PID"), *log = getenv("W111_LOG");
-    const char *phase = getenv("W111_PHASE");
-    if (!pid || !log || !phase || (pid_t)strtol(pid, NULL, 10) != getpid()) return;
-    char line[4096];
-    int n = snprintf(line, sizeof(line), "%d\t%s\t%s\n", getpid(), phase, path);
-    if (n <= 0 || n >= (int)sizeof(line)) _exit(91);
-    int fd = open(log, O_WRONLY | O_APPEND | O_CREAT, 0600);
-    if (fd < 0 || write(fd, line, n) != n) _exit(92);
-    close(fd);
-}
-static int observed_spawn(pid_t *pid, const char *path,
- const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *attr,
- char *const argv[], char *const envp[]) {
-    int outer = depth++ == 0;
-    int rc = posix_spawn(pid, path, fa, attr, argv, envp);
-    int saved = errno;
-    --depth;
-    if (outer && rc == 0) record(path);
-    errno = saved;
-    return rc;
-}
-static int observed_spawnp(pid_t *pid, const char *path,
- const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *attr,
- char *const argv[], char *const envp[]) {
-    int outer = depth++ == 0;
-    int rc = posix_spawnp(pid, path, fa, attr, argv, envp);
-    int saved = errno;
-    --depth;
-    if (outer && rc == 0) record(path);
-    errno = saved;
-    return rc;
-}
-#define INTERPOSE(new, old) \
- __attribute__((used)) static struct { const void *replacement; const void *original; } \
- pair_##old __attribute__((section("__DATA,__interpose"))) = { (const void *)&new, (const void *)&old };
-INTERPOSE(observed_spawn, posix_spawn)
-INTERPOSE(observed_spawnp, posix_spawnp)
+GIT = ["git", "-c", "core.hooksPath=/dev/null"]
+RUNTIME = None
+# The child cannot exec until its group has a durable cleanup lease. If the
+# controller is SIGKILLed before releasing the pipe, EOF makes it exit instead.
+LAUNCH = r'''
+import os, sys
+import json
+fd = int(sys.argv[1])
+ready = os.read(fd, 1)
+os.close(fd)
+if ready != b"1":
+    sys.exit(125)
+# A protected system Python can strip DYLD variables at its own exec.
+# Inject into the sampler, not the launcher.
+os.environ.update(json.loads(sys.argv[2]))
+os.execvpe(sys.argv[3], sys.argv[3:], os.environ)
 '''
 
 
-def run(args, *, cwd=None, env=None, timeout=600, log=None):
-    if log is None:
-        return subprocess.check_output(args, cwd=cwd, env=env, timeout=timeout, text=True).strip()
-    with open(log, "a") as output:
-        output.write(json.dumps({"command": args, "cwd": str(cwd)}) + "\n")
-        output.flush()
-        process = subprocess.Popen(args, cwd=cwd, env=env, stdout=output,
-                                   stderr=subprocess.STDOUT, start_new_session=True)
-        try:
-            code = process.wait(timeout=timeout)
-        except BaseException:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-            raise
-    if code:
-        raise subprocess.CalledProcessError(code, args)
-
-
 def save(path, data):
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    temporary = path.with_suffix(path.suffix + ".new")
+    temporary.write_text(json.dumps(data, indent=2) + "\n")
+    temporary.replace(path)
+
+
+def identity(pid):
+    result = subprocess.run(["ps", "-p", str(pid), "-o", "pgid=", "-o", "lstart="],
+                            capture_output=True, text=True, timeout=10)
+    fields = result.stdout.strip().split(maxsplit=1)
+    return fields if result.returncode == 0 and len(fields) == 2 else None
+
+
+class Workspace:
+    def __init__(self, out):
+        self.out = out
+        runner = Path(os.environ["RUNNER_TEMP"]).resolve()
+        self.root = Path(os.environ.get("W111_SCRATCH", runner / "w111-native-health-work")).resolve()
+        if self.root.parent != runner or self.root.name != "w111-native-health-work":
+            raise RuntimeError("W111_SCRATCH must be RUNNER_TEMP/w111-native-health-work")
+        if out == self.root or self.root in out.parents:
+            raise RuntimeError("proof output must stay outside scratch")
+        self.state_path = out / "cleanup-state.json"
+        if self.state_path.exists():
+            raise RuntimeError("previous cleanup state exists; run cleanup first")
+        # The workflow prepares TMPDIR before installing the toolchain. Adopt
+        # only that exact, dedicated root with its single tmp directory; never
+        # adopt arbitrary pre-existing builds.
+        if self.root.exists() and any(p.name != "tmp" or not p.is_dir() or p.is_symlink()
+                                      for p in self.root.iterdir()):
+            raise RuntimeError("refusing an existing unowned scratch directory")
+        self.state = {"version": 1, "scratch": str(self.root), "out": str(out),
+                      "repo": str(Path.cwd().resolve()), "worktrees": [], "groups": {}}
+        # Journal intent before any private worktree or child is created.
+        self.persist()
+        self.root.mkdir(mode=0o700, exist_ok=True)
+        (self.root / "tmp").mkdir(exist_ok=True)
+
+    def persist(self):
+        save(self.state_path, self.state)
+
+    def add_tree(self, path, sha):
+        self.state["worktrees"].append(str(path))
+        self.persist()
+        run(GIT + ["worktree", "add", "--detach", str(path), sha])
+
+    def environment(self, target):
+        env = os.environ.copy()
+        env.update(CARGO_TARGET_DIR=str(self.root / target), TMPDIR=str(self.root / "tmp"))
+        env.pop("RUSTC_WRAPPER", None)
+        env.pop("RUSTC_WORKSPACE_WRAPPER", None)
+        env.pop("DYLD_INSERT_LIBRARIES", None)
+        env.pop("LD_PRELOAD", None)
+        return env
+
+    def launch(self, args, **kwargs):
+        read_fd, write_fd = os.pipe()
+        process = None
+        try:
+            env = dict(kwargs.pop("env", None) or os.environ)
+            inject = {key: env.pop(key) for key in ("DYLD_INSERT_LIBRARIES", "LD_PRELOAD") if key in env}
+            process = subprocess.Popen([sys.executable, "-c", LAUNCH, str(read_fd), json.dumps(inject),
+                                        *map(str, args)], env=env, pass_fds=(read_fd,),
+                                       start_new_session=True, **kwargs)
+            born = identity(process.pid)
+            if born is None or born[0] != str(process.pid):
+                raise RuntimeError("cannot establish private subprocess group identity")
+            self.state["groups"][str(process.pid)] = born
+            self.persist()
+            os.write(write_fd, b"1")
+            return process
+        except BaseException:
+            if process is not None:
+                process.kill()
+                process.wait()
+            raise
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
+    def forget(self, process):
+        self.state["groups"].pop(str(process.pid), None)
+        self.persist()
+
+
+def stop(process):
+    # The group was created by this invocation, and its leader has not been
+    # reaped; its PID cannot have been reused. Never signal other sessions.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def run(args, *, cwd=None, env=None, timeout=600, log=None):
+    output = open(log, "a") if log else None
+    if output:
+        output.write(json.dumps({"command": list(map(str, args)), "cwd": str(cwd)}) + "\n")
+        output.flush()
+    process = None
+    try:
+        kwargs = dict(cwd=cwd, env=env, stdout=output or subprocess.PIPE,
+                      stderr=subprocess.STDOUT if output else None, text=True)
+        process = RUNTIME.launch(args, **kwargs)
+        try:
+            stdout, _ = process.communicate(timeout=timeout)
+        except BaseException:
+            stop(process)
+            raise
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, args)
+        return stdout.strip() if stdout is not None else ""
+    finally:
+        if process is not None:
+            RUNTIME.forget(process)
+        if output:
+            output.close()
+
+
+def cleanup(out):
+    state_path = out / "cleanup-state.json"
+    runner = Path(os.environ["RUNNER_TEMP"]).resolve()
+    expected = Path(os.environ.get("W111_SCRATCH", runner / "w111-native-health-work")).resolve()
+    if (expected.parent != runner or expected.name != "w111-native-health-work"
+            or out == expected or expected in out.parents):
+        raise RuntimeError("invalid cleanup scratch/output paths")
+    if not state_path.exists():
+        # Toolchain setup can be terminated before the first proof mode starts.
+        # Only the workflow's prepared tmp directory is adoptable without a
+        # journal; never remove an unexplained build or linked worktree.
+        if expected.exists():
+            if any(p.name != "tmp" or not p.is_dir() or p.is_symlink() for p in expected.iterdir()):
+                raise RuntimeError("unowned scratch without cleanup manifest")
+            shutil.rmtree(expected)
+        save(out / "cleanup.json", {"owned_scratch_removed": True, "worktrees_removed": []})
+        return
+    state = json.loads(state_path.read_text())
+    root = Path(state["scratch"])
+    if state["version"] != 1 or state["out"] != str(out) or root != expected:
+        raise RuntimeError("invalid cleanup ownership manifest")
+    for pid, born in state["groups"].items():
+        # A stale lease must never kill a PID that another session now owns.
+        if identity(int(pid)) == born and born[0] == pid:
+            try:
+                os.killpg(int(pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    socket = root / "s"
+    if socket.exists():
+        subprocess.run(["tmux", "-S", str(socket), "kill-server"],
+                       capture_output=True, timeout=10, check=False)
+    registered = set()
+    if state["worktrees"]:
+        listing = subprocess.check_output(GIT + ["worktree", "list", "--porcelain"],
+                                         cwd=state["repo"], text=True, timeout=30)
+        registered = {line.removeprefix("worktree ") for line in listing.splitlines()
+                      if line.startswith("worktree ")}
+    for tree in state["worktrees"]:
+        if Path(tree).parent != root:
+            raise RuntimeError("worktree outside owned scratch")
+        if tree in registered:
+            subprocess.run(GIT + ["worktree", "remove", "--force", "--force", tree],
+                           cwd=state["repo"], check=True, timeout=30)
+    if root.exists():
+        # The validated journal stays outside this tree until deletion succeeds.
+        # A retry must not depend on a marker already removed by rmtree.
+        shutil.rmtree(root)
+    state_path.unlink()
+    save(out / "cleanup.json", {"owned_scratch_removed": True, "worktrees_removed": state["worktrees"]})
+
+
+def require_native_ci():
+    if (platform.system() != "Darwin" or os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
+        raise RuntimeError("native runtime proof requires GitHub-hosted macOS CI")
 
 
 def native(out):
-    results = {"provenance": {"checkout": run(["git", "rev-parse", "HEAD"]),
-                              "tree": run(["git", "rev-parse", "HEAD^{tree}"]),
+    require_native_ci()
+    env = RUNTIME.environment("native-target")
+    results = {"provenance": {"checkout": run(GIT + ["rev-parse", "HEAD"]),
+                              "tree": run(GIT + ["rev-parse", "HEAD^{tree}"]),
                               "compiler": run(["rustc", "-Vv"]),
                               "machine": platform.uname()._asdict()}}
     for name, term in [("kernel", "the_sampler_reads_the_kernel_in_its_own_units"),
                        ("metrics", "process::metrics::")]:
         try:
             run(["cargo", "nextest", "run", "--workspace", "--lib", "--no-tests=fail",
-                 "--no-capture", "-E", f"test({term})"],
+                 "--no-capture", "-E", f"test({term})"], env=env,
                 timeout=600, log=out / "native-tests.log")
             results[name] = 0
         except subprocess.CalledProcessError as error:
             results[name] = error.returncode
         except subprocess.TimeoutExpired:
             results[name] = 124
-    probe = subprocess.run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"],
-                           capture_output=True, timeout=10)
-    translated = platform.machine() == "arm64" and probe.returncode == 0
+    try:
+        run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"], timeout=10)
+        translated = platform.machine() == "arm64"
+    except subprocess.CalledProcessError:
+        translated = False
     results["rosetta"] = {"available": translated, "tested": False,
                           "reason": "Rosetta unavailable or runner is not ARM64"}
     if translated:
         target = "x86_64-apple-darwin"
-        # Cross-target artifacts never touch the job's persistent target/cache.
-        with tempfile.TemporaryDirectory(prefix="w111-rosetta-") as temp:
-            env = os.environ.copy()
-            env["CARGO_TARGET_DIR"] = temp
-            env.pop("RUSTC_WRAPPER", None)
-            env.pop("RUSTC_WORKSPACE_WRAPPER", None)
-            env["CARGO_TARGET_X86_64_APPLE_DARWIN_RUNNER"] = "/usr/bin/arch -x86_64"
-            try:
-                run(["rustup", "target", "add", target], timeout=180, log=out / "native-tests.log")
-                run(["cargo", "nextest", "run", "--locked", "--workspace", "--lib",
-                     "--target", target, "--no-tests=fail", "--no-capture", "-E",
-                     "test(the_sampler_reads_the_kernel_in_its_own_units)"],
-                    env=env, timeout=1500, log=out / "native-tests.log")
-                results["rosetta"] = {"available": True, "tested": True, "exit_code": 0}
-            except subprocess.CalledProcessError as error:
-                results["rosetta"] = {"available": True, "tested": False, "exit_code": error.returncode}
-            except subprocess.TimeoutExpired:
-                results["rosetta"] = {"available": True, "tested": False, "exit_code": 124}
+        env = RUNTIME.environment("rosetta-target")
+        env["CARGO_TARGET_X86_64_APPLE_DARWIN_RUNNER"] = "/usr/bin/arch -x86_64"
+        try:
+            run(["rustup", "target", "add", target], timeout=180, log=out / "native-tests.log")
+            run(["cargo", "nextest", "run", "--locked", "--workspace", "--lib",
+                 "--target", target, "--no-tests=fail", "--no-capture", "-E",
+                 "test(the_sampler_reads_the_kernel_in_its_own_units)"],
+                env=env, timeout=1500, log=out / "native-tests.log")
+            results["rosetta"] = {"available": True, "tested": True, "exit_code": 0}
+        except subprocess.CalledProcessError as error:
+            results["rosetta"] = {"available": True, "tested": False, "exit_code": error.returncode}
+        except subprocess.TimeoutExpired:
+            results["rosetta"] = {"available": True, "tested": False, "exit_code": 124}
     save(out / "native-results.json", results)
     return int(any(results[name] != 0 for name in ("kernel", "metrics"))
                or results["rosetta"].get("exit_code", 0) != 0)
 
 
+def parse_events(path):
+    events = []
+    for line in path.read_text().splitlines():
+        fields = line.split("\t")
+        if len(fields) != 7 or fields[0] != "v1" or fields[1] not in {"F", "S", "E", "X"}:
+            raise ValueError(f"invalid observer record: {line!r}")
+        _, kind, owner, phase, child, command, error = fields
+        if not owner.isdecimal() or not child.isdecimal() or not error.isdecimal():
+            raise ValueError("invalid observer IDs/errno")
+        if int(owner) <= 0 or int(child) <= 0 or owner == child or not phase or not command:
+            raise ValueError("invalid observer ownership/command")
+        if (kind == "X") != (int(error) != 0):
+            raise ValueError("invalid exec return evidence")
+        events.append(dict(kind=kind, owner=int(owner), phase=phase, child=int(child),
+                           command=command, error=int(error)))
+    return events
+
+
+def phase_evidence(events, owner, phase, *, allow_failed=False):
+    rows = [e for e in events if e["phase"] == phase]
+    if not rows or any(e["owner"] != owner for e in rows):
+        raise AssertionError(f"missing/mismatched owner in phase {phase}")
+    births = [e for e in rows if e["kind"] in {"F", "S"}]
+    by_child = {e["child"]: e for e in births}
+    if not births or len(by_child) != len(births):
+        raise AssertionError(f"missing/duplicate child birth in {phase}")
+    attempts = [e for e in rows if e["kind"] == "E"]
+    failures = [e for e in rows if e["kind"] == "X"]
+    if failures and not allow_failed:
+        raise AssertionError(f"failed exec is not a successful command in {phase}")
+    commands = []
+    for child, birth in by_child.items():
+        child_attempts = [e for e in attempts if e["child"] == child]
+        if birth["kind"] == "F":
+            if len(child_attempts) != 1 or birth["command"] != "-":
+                raise AssertionError(f"fork lacks exactly one outer exec attempt in {phase}")
+            commands.append(child_attempts[0]["command"])
+        else:
+            if child_attempts:
+                raise AssertionError(f"spawn/fork exec double count in {phase}")
+            commands.append(birth["command"])
+    for event in attempts + failures:
+        birth = by_child.get(event["child"])
+        matching = [e for e in attempts if (e["child"], e["command"]) ==
+                    (event["child"], event["command"])]
+        if birth is None or birth["kind"] != "F" or len(matching) != 1:
+            raise AssertionError(f"uncorrelated child exec event in {phase}")
+    if len({(e["child"], e["command"]) for e in failures}) != len(failures):
+        raise AssertionError("duplicate failed exec return")
+    return {"fork_children": sum(e["kind"] == "F" for e in births),
+            "spawn_children": sum(e["kind"] == "S" for e in births),
+            "commands": commands, "child_ids": list(by_child),
+            "exec_attempts": attempts, "failed_exec_returns": failures}
+
+
+def validate_sentinels(events, ready):
+    evidence = {}
+    for phase, kind in [("sentinel-spawn", "S"), ("sentinel-fork", "F")]:
+        row = phase_evidence(events, ready["pid"], phase)
+        if (row["commands"] != ["/usr/bin/true"] or row["child_ids"] != [ready["sentinels"][phase]]
+                or row["spawn_children"] != int(kind == "S")
+                or row["fork_children"] != int(kind == "F")):
+            raise AssertionError(f"observer {phase} sentinel failed")
+        evidence[phase] = row
+    return evidence
+
+
 class Sampler:
     def __init__(self, binary, env, stderr):
+        self.closed = False
         self.err = open(stderr, "a")
-        self.proc = subprocess.Popen([str(binary)], env=env, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=self.err, text=True, bufsize=1)
+        self.proc = RUNTIME.launch([str(binary)], env=env, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=self.err, text=True, bufsize=1)
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.proc.stdout, selectors.EVENT_READ)
         try:
-            if self.line() != "ready":
-                raise RuntimeError("benchmark did not become ready")
+            self.ready = json.loads(self.line())
+            if self.ready.get("ready") is not True or self.ready.get("pid") != self.proc.pid:
+                raise RuntimeError("benchmark did not become ready with matching PID")
         except BaseException:
-            self.proc.kill()
-            self.proc.wait()
-            self.selector.close()
-            self.err.close()
+            self.abort()
             raise
 
     def line(self):
@@ -200,67 +404,95 @@ class Sampler:
     def sample(self, phase):
         self.proc.stdin.write(phase + "\n")
         self.proc.stdin.flush()
-        return json.loads(self.line())
+        row = json.loads(self.line())
+        if row["phase"] != phase or row["pid"] != self.proc.pid:
+            raise AssertionError("sampler phase/PID mismatch")
+        return row
 
-    def close(self):
-        self.proc.stdin.close()
-        try:
-            self.proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
+    def abort(self):
+        if self.closed:
+            return
+        self.closed = True
+        stop(self.proc)
         self.selector.close()
         self.err.close()
+        RUNTIME.forget(self.proc)
+
+    def close(self):
+        try:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=10)
+        except BaseException:
+            self.abort()
+            raise
+        self.closed = True
+        self.selector.close()
+        self.err.close()
+        RUNTIME.forget(self.proc)
         if self.proc.returncode:
             raise RuntimeError(f"sampler exit {self.proc.returncode}")
 
 
+def build_observer(out):
+    source = Path(__file__).with_name("ci-macos-launch-observer.c").resolve()
+    shutil.copy2(source, out / source.name)
+    library = out / ("launch-observer.dylib" if platform.system() == "Darwin" else "launch-observer.so")
+    flags = ["-dynamiclib"] if platform.system() == "Darwin" else ["-shared", "-fPIC"]
+    run(["cc", *flags, "-std=c11", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(library)]
+        + ([] if platform.system() == "Darwin" else ["-ldl"]))
+    return library
+
+
 def benchmark(out):
-    if platform.system() != "Darwin":
-        raise RuntimeError("native benchmark requires macOS")
+    require_native_ci()
     shas = {name: os.environ[f"W111_{name.upper()}"] for name in ("base", "head")}
     for sha in shas.values():
         if not re.fullmatch(r"[0-9a-f]{40}", sha):
             raise ValueError("full SHA required")
         try:
-            run(["git", "cat-file", "-e", sha + "^{commit}"])
+            run(GIT + ["cat-file", "-e", sha + "^{commit}"])
         except subprocess.CalledProcessError:
-            run(["git", "fetch", "--no-tags", "origin", sha], timeout=120)
-    provenance = {"commits": shas, "trees": {k: run(["git", "rev-parse", v + "^{tree}"])
+            run(GIT + ["fetch", "--no-tags", "origin", sha], timeout=120)
+    provenance = {"commits": shas, "trees": {k: run(GIT + ["rev-parse", v + "^{tree}"])
                   for k, v in shas.items()}, "compiler": run(["rustc", "-Vv"]),
                   "runner": {k: os.environ.get(k) for k in ("RUNNER_NAME", "RUNNER_OS", "RUNNER_ARCH",
                        "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")}, "uname": platform.uname()._asdict(),
                   "profile": "dev-release", "warmups": 5, "pairs": 100,
-                  "observer": "successful posix_spawn/posix_spawnp command count, NOT kernel fork syscall tracing",
-                  "timing": "uninstrumented, paired alternating order; only MetricsSampler::sample timed"}
+                  "observer": {"protocol": "v1 kind owner phase child path errno (tab-separated)",
+                      "kinds": {"F": "successful fork birth", "S": "successful posix_spawn/p birth",
+                                "E": "outer exec entry attempt", "X": "failed outer exec return with errno"},
+                      "births": "successful fork parent returns and successful posix_spawn/p returns, correlated by child PID",
+                      "exec": "outer execv/execvp/execve entry attempts and failed returns; NOT successful image transitions",
+                      "limits": ["userspace interposition, not kernel syscall tracing; direct/hidden libc entry points may evade it",
+                          "serialized sample requests; bounded paths/phases; no vfork observer",
+                          "only direct children of the sampler, not commands launched inside tmux or descendants",
+                          "missing fork exec evidence or either startup sentinel rejects the run; Darwin coverage needs real CI"]},
+                  "timing": "uninstrumented, paired alternating order; only MetricsSampler::sample timed",
+                  "invalidates": "earlier spawn-only counts/zero-child claims are not evidence"}
     save(out / "provenance.json", provenance)
     (out / "w111_health.rs").write_text(RUST)
-    # Short private socket path, independent of runner TMPDIR and user tmux.
-    scratch = Path(tempfile.mkdtemp(prefix="w111-", dir="/tmp"))
+    (out / "samples.jsonl").write_text("")
+    (out / "summary.json").unlink(missing_ok=True)
+    scratch = RUNTIME.root
     socket = scratch / "s"
-    worktrees = []
-    samplers = []
-    env = os.environ.copy()
+    if len(os.fsencode(socket)) >= 104:
+        raise RuntimeError("RUNNER_TEMP socket path exceeds macOS sockaddr_un bound")
+    env = RUNTIME.environment("target")
     env.update(HOME=str(scratch / "home"), XDG_CONFIG_HOME=str(scratch / "config"),
                XDG_DATA_HOME=str(scratch / "data"), AOE_TMUX_SOCKET=str(socket))
     for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
         Path(env[key]).mkdir()
     env.pop("TMUX", None)
-    env.pop("DYLD_INSERT_LIBRARIES", None)
     binaries = {}
+    samplers = []
     try:
         for name, sha in shas.items():
             tree = scratch / name
-            run(["git", "worktree", "add", "--detach", str(tree), sha])
-            worktrees.append(tree)
+            RUNTIME.add_tree(tree, sha)
             example = tree / "examples" / "w111_health.rs"
             example.parent.mkdir(exist_ok=True)
             example.write_text(RUST)
-            build_env = os.environ.copy()
-            build_env["CARGO_TARGET_DIR"] = str(scratch / "target")
-            # Never write runner-wide compiler caches or persistent targets.
-            build_env.pop("RUSTC_WRAPPER", None)
-            build_env.pop("RUSTC_WORKSPACE_WRAPPER", None)
+            build_env = RUNTIME.environment("target")
             run(["cargo", "build", "--locked", "-p", "agent-of-empires", "--profile", "dev-release",
                  "--example", "w111_health"], cwd=tree, env=build_env, timeout=1500,
                 log=out / (name + "-build.log"))
@@ -276,22 +508,24 @@ def benchmark(out):
                 env=env, timeout=10)
         save(out / "fixture.json", {"names": names, "panes": run(["tmux", "-S", str(socket),
              "list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}\t#{pane_current_command}"], env=env)})
-        cfile = out / "spawn-observer.c"
-        cfile.write_text(INTERPOSER)
-        dylib = out / "spawn-observer.dylib"
-        run(["clang", "-dynamiclib", "-Wall", "-Wextra", "-Werror", str(cfile), "-o", str(dylib)])
-        raw = []
-        summaries = {}
+        library = build_observer(out)
+        raw, summaries, ready = [], {}, {}
         for mode, count in [("timing", 100), ("counts", 100)]:
             active = {}
             for name, binary in binaries.items():
                 process_env = env.copy()
                 if mode == "counts":
-                    process_env.update(DYLD_INSERT_LIBRARIES=str(dylib),
-                                       W111_LOG=str(out / (name + "-spawns.tsv")))
+                    event_log = out / (name + "-launches.tsv")
+                    event_log.write_text("")
+                    process_env.update(DYLD_INSERT_LIBRARIES=str(library), W111_LOG=str(event_log))
                 sampler = Sampler(binary, process_env, out / (name + "-stderr.log"))
                 samplers.append(sampler)
                 active[name] = sampler
+                if mode == "counts":
+                    ready[name] = sampler.ready
+                    # Gate sampling on BOTH observer paths; a zero-count fork
+                    # path must fail here, not produce misleading measurements.
+                    validate_sentinels(parse_events(out / (name + "-launches.tsv")), sampler.ready)
             for i in range(5 + count):
                 phase = f"warm-{i}" if i < 5 else f"sample-{i - 5}"
                 order = ("base", "head") if i % 2 == 0 else ("head", "base")
@@ -307,63 +541,251 @@ def benchmark(out):
         for name in binaries:
             times = sorted(r["ms"] for r in raw if r["variant"] == name and r["mode"] == "timing"
                            and r["phase"].startswith("sample-"))
-            events = [line.split("\t") for line in (out / (name + "-spawns.tsv")).read_text().splitlines()]
-            sentinel = [e for e in events if e[1] == "sentinel"]
-            assert len(sentinel) == 1 and sentinel[0][2] == "/usr/bin/true", "observer sentinel failed"
-            counts = {f"sample-{i}": [] for i in range(100)}
-            for _, phase, command in events:
-                if phase in counts:
-                    counts[phase].append(command)
+            events = parse_events(out / (name + "-launches.tsv"))
+            expected = {"sentinel-spawn", "sentinel-fork"} | {f"warm-{i}" for i in range(5)} | {f"sample-{i}" for i in range(100)}
+            if {e["phase"] for e in events} != expected:
+                raise AssertionError("missing/unexpected observer phases")
+            counts = {phase: phase_evidence(events, ready[name]["pid"], phase)
+                      for phase in sorted(expected - {"sentinel-spawn", "sentinel-fork"})}
+            for phase, evidence in counts.items():
+                commands = [Path(c).name for c in evidence["commands"]]
+                if name == "base":
+                    assert collections.Counter(commands) == {"sysctl": 4, "vm_stat": 1, "ps": 2, "tmux": 1}, "baseline observer incomplete"
+                else:
+                    assert commands == ["tmux"], "candidate must sample its live tmux fixture exactly once"
             summaries[name] = {"p50_ms": times[math.ceil(len(times) * .5) - 1],
                                "p99_ms": times[math.ceil(len(times) * .99) - 1],
-                               "spawn_commands_by_sample": counts,
-                               "command_totals": dict(collections.Counter(c for cs in counts.values() for c in cs)),
-                               "sentinel": sentinel}
+                               "launches_by_phase": counts,
+                               "command_totals": dict(collections.Counter(c for phase, ev in counts.items()
+                                   if phase.startswith("sample-") for c in ev["commands"])),
+                               "child_totals": {kind: sum(ev[kind] for phase, ev in counts.items()
+                                   if phase.startswith("sample-")) for kind in ("fork_children", "spawn_children")},
+                               "sentinels": validate_sentinels(events, ready[name]), "ready": ready[name]}
         save(out / "summary.json", summaries)
-        for commands in summaries["base"]["spawn_commands_by_sample"].values():
-            assert {"sysctl", "vm_stat", "ps"} <= {Path(c).name for c in commands}, "baseline observer incomplete"
-        for commands in summaries["head"]["spawn_commands_by_sample"].values():
-            assert len(commands) == 1 and Path(commands[0]).name == "tmux", "candidate must sample its live tmux fixture"
         assert summaries["head"]["p50_ms"] < summaries["base"]["p50_ms"], "sampler p50 did not improve"
     finally:
         for sampler in samplers:
-            if sampler.proc.poll() is None:
-                sampler.proc.kill()
-                sampler.proc.wait()
-            sampler.err.close()
-        subprocess.run(["tmux", "-S", str(socket), "kill-server"], env=env, capture_output=True, timeout=10)
-        for tree in worktrees:
-            subprocess.run(["git", "worktree", "remove", "--force", str(tree)], check=True, timeout=30)
-        shutil.rmtree(scratch)
+            sampler.abort()
+
+
+def api_check(out):
+    # aoe-builder syncs source but not .git. A private example/manifests with
+    # read-only source links avoids mutating that checkout, even under SIGKILL.
+    # The actual native benchmark always uses detached, hook-isolated worktrees.
+    source = Path.cwd().resolve()
+    tree = RUNTIME.root / "api"
+    tree.mkdir()
+    for entry in source.iterdir():
+        if (entry.name in {".git", "target", "examples"} or entry == out
+                or entry == RUNTIME.root or entry in RUNTIME.root.parents):
+            continue
+        if entry.name in {"Cargo.toml", "Cargo.lock"}:
+            shutil.copy2(entry, tree / entry.name)
+        else:
+            (tree / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+    example = tree / "examples" / "w111_health.rs"
+    example.parent.mkdir()
+    example.write_text(RUST)
+    run(["cargo", "check", "--locked", "-p", "agent-of-empires", "--example", "w111_health"],
+        cwd=tree, env=RUNTIME.environment("api-target"), timeout=600, log=out / "api-check.log")
+    return 0
+
+
+# This deliberately small driver tests the portable mechanics, NOT Darwin's
+# dyld interception or Rust's platform-dependent launch selection.
+DRIVER = r'''
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+static void wait_ok(pid_t pid, int expected) {
+    int status;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != expected) exit(3);
+}
+int main(void) {
+    char owner[32]; snprintf(owner, sizeof(owner), "%ld", (long)getpid());
+    setenv("W111_PID", owner, 1);
+    char *args[] = {"/usr/bin/true", NULL};
+    pid_t pid, spawned, forked;
+    setenv("W111_PHASE", "sentinel-spawn", 1);
+    if (posix_spawnp(&spawned, args[0], NULL, NULL, args, environ)) return 4;
+    wait_ok(spawned, 0);
+    setenv("W111_PHASE", "sentinel-fork", 1);
+    forked = fork();
+    if (forked < 0) return 5;
+    if (!forked) {
+        /* Match production's mark-not-close FD contract. */
+        for (int fd = 3; fd < 1024; ++fd) {
+            int flags = fcntl(fd, F_GETFD);
+            if (flags >= 0 && fcntl(fd, F_SETFD, flags | FD_CLOEXEC)) _exit(7);
+        }
+        execvp(args[0], args); _exit(8);
+    }
+    wait_ok(forked, 0);
+    setenv("W111_PHASE", "failed", 1);
+    pid = fork();
+    if (pid < 0) return 9;
+    if (!pid) {
+        args[0] = "/w111/missing-command";
+        execvp(args[0], args);
+        _exit(errno == ENOENT ? 0 : 10);
+    }
+    wait_ok(pid, 0);
+    printf("{\"ready\":true,\"pid\":%ld,\"sentinels\":{\"sentinel-spawn\":%ld,\"sentinel-fork\":%ld}}\n",
+           (long)getpid(), (long)spawned, (long)forked);
+    return 0;
+}
+'''
+
+
+def observer_check(out):
+    if platform.system() != "Linux":
+        raise RuntimeError("observer-check is the portable Linux probe; Darwin remains CI-only")
+    library = build_observer(out)
+    source = RUNTIME.root / "observer-driver.c"
+    source.write_text(DRIVER)
+    driver = RUNTIME.root / "observer-driver"
+    run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(driver)])
+    event_log = out / "probe-launches.tsv"
+    event_log.write_text("")
+    env = RUNTIME.environment("unused-target")
+    env.update(LD_PRELOAD=str(library), W111_LOG=str(event_log))
+    ready = json.loads(run([str(driver)], env=env, timeout=10))
+    events = parse_events(event_log)
+    validate_sentinels(events, ready)
+    # Force exported delegation too, rather than assuming this libc happens
+    # to implement spawnp->spawn and execvp->execve through public symbols.
+    delegate_source = RUNTIME.root / "delegate.c"
+    delegate_source.write_text(r'''
+#define _GNU_SOURCE
+#include <spawn.h>
+#include <unistd.h>
+extern char **environ;
+int execvp(const char *path, char *const argv[]) { return execve(path, argv, environ); }
+int posix_spawnp(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
+                const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
+    return posix_spawn(pid, path, fa, attr, argv, envp);
+}
+''')
+    delegate = RUNTIME.root / "delegate.so"
+    run(["cc", "-shared", "-fPIC", "-std=c11", "-Wall", "-Wextra", "-Werror",
+         str(delegate_source), "-o", str(delegate)])
+    nested_log = out / "nested-launches.tsv"
+    nested_log.write_text("")
+    nested_env = dict(env, LD_PRELOAD=f"{library}:{delegate}", W111_LOG=str(nested_log))
+    nested_ready = json.loads(run([str(driver)], env=nested_env, timeout=10))
+    nested_events = parse_events(nested_log)
+    validate_sentinels(nested_events, nested_ready)
+    nested_failed = phase_evidence(nested_events, nested_ready["pid"], "failed", allow_failed=True)
+    assert len(nested_failed["exec_attempts"]) == len(nested_failed["failed_exec_returns"]) == 1
+    failed = phase_evidence(events, ready["pid"], "failed", allow_failed=True)
+    assert len(failed["exec_attempts"]) == len(failed["failed_exec_returns"]) == 1
+    assert failed["failed_exec_returns"][0]["error"] == 2
+
+    class RejectionTests(unittest.TestCase):
+        def test_failed_exec_rejected(self):
+            with self.assertRaises(AssertionError):
+                phase_evidence(events, ready["pid"], "failed")
+
+        def test_missing_exec_rejected(self):
+            without_exec = [e for e in events if not (e["phase"] == "sentinel-fork" and e["kind"] == "E")]
+            with self.assertRaises(AssertionError):
+                validate_sentinels(without_exec, ready)
+
+        def test_missing_birth_rejected(self):
+            with self.assertRaises(AssertionError):
+                validate_sentinels([e for e in events if e["kind"] != "S"], ready)
+
+        def test_double_count_rejected(self):
+            birth = next(e for e in events if e["kind"] == "S")
+            with self.assertRaises(AssertionError):
+                validate_sentinels(events + [dict(birth)], ready)
+            attempt = next(e for e in events if e["kind"] == "E")
+            with self.assertRaises(AssertionError):
+                validate_sentinels(events + [dict(attempt)], ready)
+
+        def test_sentinel_pid_rejected(self):
+            bad = dict(ready, sentinels={"sentinel-spawn": 1, "sentinel-fork": 1})
+            with self.assertRaises(AssertionError):
+                validate_sentinels(events, bad)
+
+        def test_owner_phase_rejected(self):
+            with self.assertRaises(AssertionError):
+                phase_evidence(events, ready["pid"] + 1, "sentinel-fork")
+            with self.assertRaises(AssertionError):
+                phase_evidence(events, ready["pid"], "missing")
+
+    result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(RejectionTests))
+    if not result.wasSuccessful():
+        raise AssertionError("observer rejection checks failed")
+    # Hostile hooks live ONLY in a new private fixture repository. No shared
+    # git config or hook is changed, and all git invocations are hook-isolated.
+    fixture = RUNTIME.root / "hook-fixture"
+    fixture.mkdir()
+    run(GIT + ["init", str(fixture)])
+    (fixture / "payload").write_text("proof\n")
+    run(GIT + ["add", "payload"], cwd=fixture)
+    run(GIT + ["-c", "user.name=Proof", "-c", "user.email=proof@example.invalid", "commit", "-m", "fixture"], cwd=fixture)
+    marker = RUNTIME.root / "host-hook-ran"
+    hook = fixture / ".git" / "hooks" / "post-checkout"
+    hook.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 99\n")
+    hook.chmod(0o700)
+    tree = RUNTIME.root / "hook-tree"
+    run(GIT + ["worktree", "add", "--detach", str(tree), "HEAD"], cwd=fixture)
+    run(GIT + ["worktree", "remove", "--force", str(tree)], cwd=fixture)
+    assert not marker.exists(), "post-checkout hook escaped invocation isolation"
+    save(out / "observer-check.json", {"linux_probe": "passed", "rejection_tests": result.testsRun,
+         "hostile_hook_marker_absent": True, "ready": ready, "events": events,
+         "forced_exported_delegation": {"ready": nested_ready, "events": nested_events},
+         "limitations": "Linux LD_PRELOAD mechanics only; Darwin dyld and Rust callback sentinels pending macOS CI"})
+    return 0
+
+
+def terminated(signum, _frame):
+    raise InterruptedError(f"terminated by signal {signum}")
 
 
 def main():
+    global RUNTIME
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["native", "bench", "api-check"])
+    parser.add_argument("mode", choices=["native", "bench", "api-check", "observer-check", "cleanup"])
     parser.add_argument("--out", type=Path, default=Path("w111-proof"))
     args = parser.parse_args()
-    if args.mode == "api-check":
-        example = Path("examples/w111_health.rs")
-        example.parent.mkdir(exist_ok=True)
-        if example.exists():
-            raise RuntimeError("refusing to overwrite an existing example")
-        try:
-            example.write_text(RUST)
-            run(["cargo", "check", "--locked", "-p", "agent-of-empires", "--example", "w111_health"],
-                timeout=600, log=Path("/tmp/w111-api-check.log"))
-        finally:
-            example.unlink()
-        return 0
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
+    if args.mode == "cleanup":
+        cleanup(args.out)
+        return 0
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, terminated)
+    code = 1
     try:
-        code = native(args.out) if args.mode == "native" else (benchmark(args.out) or 0)
-    except Exception as error:
+        RUNTIME = Workspace(args.out)
+        code = {"native": native, "bench": benchmark, "api-check": api_check,
+                "observer-check": observer_check}[args.mode](args.out) or 0
+    except BaseException as error:
         save(args.out / (args.mode + "-error.json"), {"error": repr(error)})
         raise
     finally:
-        # Absence on termination is an explicit invalid run, never a success.
-        save(args.out / (args.mode + "-exit.json"), {"exit_code": locals().get("code", 1)})
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, signal.SIG_IGN)
+        # Failure/termination or failed cleanup is never represented as a
+        # successful proof. The workflow's always() cleanup can retry a journal
+        # left by SIGKILL, disk failure, or a bounded cleanup command timeout.
+        try:
+            if RUNTIME is not None:
+                cleanup(args.out)
+        except BaseException as error:
+            code = 1
+            save(args.out / "cleanup-error.json", {"error": repr(error)})
+            raise
+        finally:
+            save(args.out / (args.mode + "-exit.json"), {"exit_code": code})
     return code
 
 

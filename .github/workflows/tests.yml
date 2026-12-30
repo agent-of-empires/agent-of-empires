@@ -616,40 +616,6 @@ jobs:
         run: |
           cargo nextest run --lib --bins --test integration --no-run
           cargo test --test e2e --no-run
-      # Temporary #5801 proof, restricted to this repository-owned PR branch.
-      # Both stages retain their own failures so the benchmark still runs when
-      # the native unit proof fails. Artifact upload precedes the final gate.
-      - name: W111 native kernel and metrics proof (temporary)
-        id: w111-native
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'build/w111-daemon-macos-health-sampler-forks-8-proc'
-        continue-on-error: true
-        timeout-minutes: 40
-        env:
-          W111_OUT: ${{ runner.temp }}/w111-native-health-proof
-        run: python3 scripts/ci-macos-health-bench.py native --out "$W111_OUT"
-      - name: W111 paired native sampler benchmark (temporary)
-        id: w111-bench
-        if: ${{ !cancelled() && steps.w111-native.outcome != 'skipped' && steps.w111-native.outcome != '' }}
-        continue-on-error: true
-        timeout-minutes: 55
-        env:
-          W111_BASE: b10d0c91fc9e6f0c8ee55557300bf116d87f3dac
-          W111_HEAD: ${{ github.event.pull_request.head.sha }}
-          W111_OUT: ${{ runner.temp }}/w111-native-health-proof
-        run: python3 scripts/ci-macos-health-bench.py bench --out "$W111_OUT"
-      - name: W111 upload native proof (temporary)
-        if: ${{ always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'build/w111-daemon-macos-health-sampler-forks-8-proc' }}
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: w111-native-health-proof-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/w111-native-health-proof
-          if-no-files-found: error
-      - name: W111 require valid native proof and benchmark (temporary)
-        if: ${{ always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'build/w111-daemon-macos-health-sampler-forks-8-proc' }}
-        env:
-          NATIVE_OUTCOME: ${{ steps.w111-native.outcome }}
-          BENCH_OUTCOME: ${{ steps.w111-bench.outcome }}
-        run: test "$NATIVE_OUTCOME" = success && test "$BENCH_OUTCOME" = success
       - name: Cargo test (macOS, lib + bins)
         run: cargo nextest run --lib --bins --no-fail-fast
       - name: Cargo test (macOS, Daemon client)
@@ -718,6 +684,75 @@ jobs:
               fi
             }
           done
+
+  w111-native-proof:
+    name: W111 hosted native proof (temporary)
+    if: github.event_name == 'pull_request' && github.event.pull_request.number == 8618 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'build/w111-daemon-macos-health-sampler-forks-8-proc'
+    runs-on: macos-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      AOE_REQUIRE_TOOLS: '1'
+      CARGO_BUILD_JOBS: '1'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      W111_BASE: b10d0c91fc9e6f0c8ee55557300bf116d87f3dac
+      W111_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Prepare runner-cleaned proof directories
+        run: |
+          scratch="$RUNNER_TEMP/w111-native-health-work"
+          mkdir -p "$scratch/tmp" "$RUNNER_TEMP/w111-native-health-proof" "$RUNNER_TEMP/w111-native-health-tmp"
+          {
+            echo "W111_SCRATCH=$scratch"
+            echo "W111_OUT=$RUNNER_TEMP/w111-native-health-proof"
+            echo "CARGO_TARGET_DIR=$scratch/native-target"
+            echo "TMPDIR=$RUNNER_TEMP/w111-native-health-tmp"
+          } >> "$GITHUB_ENV"
+      - uses: $/.github/actions/rust-toolchain
+      - name: Install proof tools
+        run: |
+          command -v tmux >/dev/null || brew install tmux
+          tmux -V
+          python3 --version
+      - uses: taiki-e/install-action@v2.91.1
+        with:
+          tool: cargo-nextest
+      - name: W111 native kernel and metrics proof (temporary)
+        id: w111-native
+        continue-on-error: true
+        timeout-minutes: 40
+        run: python3 scripts/ci-macos-health-bench.py native --out "$W111_OUT"
+      - name: W111 paired native sampler benchmark (temporary)
+        id: w111-bench
+        if: ${{ !cancelled() && steps.w111-native.outcome != 'skipped' && steps.w111-native.outcome != '' }}
+        continue-on-error: true
+        timeout-minutes: 55
+        run: python3 scripts/ci-macos-health-bench.py bench --out "$W111_OUT"
+      - name: W111 clean private proof builds (temporary)
+        if: always()
+        timeout-minutes: 5
+        env:
+          W111_SCRATCH: ${{ runner.temp }}/w111-native-health-work
+          W111_OUT: ${{ runner.temp }}/w111-native-health-proof
+        run: python3 scripts/ci-macos-health-bench.py cleanup --out "$W111_OUT"
+      - name: W111 upload native proof (temporary)
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: w111-native-health-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/w111-native-health-proof
+          if-no-files-found: error
+      - name: W111 require valid native proof and benchmark (temporary)
+        if: always()
+        env:
+          NATIVE_OUTCOME: ${{ steps.w111-native.outcome }}
+          BENCH_OUTCOME: ${{ steps.w111-bench.outcome }}
+        run: test "$NATIVE_OUTCOME" = success && test "$BENCH_OUTCOME" = success
 
   vitest:
     name: Vitest
