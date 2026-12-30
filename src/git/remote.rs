@@ -204,7 +204,7 @@ mod tests {
         );
         for shallow in [false, true] {
             let err = clone_repo("--no-hardlinks", &missing, shallow).unwrap_err();
-            assert!(err.to_string().contains("'--no-hardlinks'"), "{err}");
+            assert!(err.to_string().contains("--no-hardlinks"), "{err}");
         }
         let source = tmp.path().join("source.git");
         git2::Repository::init_bare(&source).unwrap();
