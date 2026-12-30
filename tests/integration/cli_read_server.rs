@@ -47,7 +47,7 @@ async fn serve(state: Arc<AppState>) -> SocketAddr {
     let address = listener.local_addr().expect("local addr");
     let app = build_router_for_test(state);
     tokio::spawn(async move {
-        let _ = axum::serve(
+        _ = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )

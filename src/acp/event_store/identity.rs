@@ -88,7 +88,9 @@ mod tests {
             BUSY.with(|context| {
                 let context = context.borrow();
                 let (events, release) = context.as_ref().unwrap();
-                let _ = events.send(Progress::Contended);
+                if events.send(Progress::Contended).is_err() {
+                    return false;
+                }
                 release.recv_timeout(Duration::from_secs(10)).is_ok()
             })
         }
@@ -103,8 +105,8 @@ mod tests {
             let mut connection = Connection::open(first_path)?;
             AFTER_READ.with(|hook| {
                 hook.set(Some(Box::new(move || {
-                    let _ = ready.send(());
-                    let _ = wait_first.recv_timeout(Duration::from_secs(10));
+                    ready.send(()).unwrap();
+                    wait_first.recv_timeout(Duration::from_secs(10)).unwrap();
                 })))
             });
             let result = install(&mut connection);
@@ -119,13 +121,13 @@ mod tests {
             BUSY.with(|context| *context.borrow_mut() = Some((events.clone(), wait_second)));
             connection.busy_handler(Some(busy))?;
             let result = install(&mut connection);
-            let _ = events.send(Progress::Finished);
+            events.send(Progress::Finished).unwrap();
             Ok((connection, result))
         });
         let observed = progress.recv_timeout(Duration::from_secs(10));
-        let _ = release_first.send(());
+        _ = release_first.send(());
         let first = first.join();
-        let _ = release_second.send(());
+        _ = release_second.send(());
         let second = second.join();
         assert!(matches!(observed, Ok(Progress::Contended)), "{observed:?}");
         let (first, first_result) = first.unwrap()?;

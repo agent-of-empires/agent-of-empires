@@ -29,10 +29,8 @@ from pathlib import Path, PurePosixPath
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# The root package `.` (Cargo.toml `[workspace] members`) expands to its own
-# compile roots, not the repo root: scanning `.` as REPO_ROOT would rglob into
-# web/, target/, .git/ and the sibling crates, re-adding the deliberately
-# excluded xtask and double-counting the sub-crates.
+# Scan the root package's compile roots without traversing unrelated directories
+# or counting the other workspace members twice.
 ROOT_PACKAGE_ROOTS = ["src", "build.rs", "build_git_watch.rs", "build_linker.rs"]
 
 # Extensions crane's `commonCargoSources` keeps anywhere in the tree. Kept in
@@ -88,27 +86,14 @@ def assert_members_on_disk(repo_root, members):
 
 
 def subcrate_members(members):
-    """Members that carry their own `CARGO_MANIFEST_DIR` (a `Cargo.toml`).
-
-    Excludes the root package `.` (its manifest dir is the repo root) and
-    `xtask` (never compiled by `--package agent-of-empires`, so never scanned).
-    """
-    return [m for m in members if m not in (".", "xtask")]
+    """Members whose `CARGO_MANIFEST_DIR` is not the repo root."""
+    return [m for m in members if m != "."]
 
 
 def scan_roots(members):
-    """Trees scanned for embedded assets, in deterministic order.
-
-    `xtask` is dropped (the Nix build is `--package agent-of-empires`, so an
-    xtask-only include is never read from the Nix source), `.` expands to the
-    root package's own compile roots, and `tests`, `benches` and `examples` are
-    always added because the `aoe-clippy` (--all-targets) and `aoe-test` checks
-    compile those targets from the same `commonArgs.src`.
-    """
+    """Trees built by the workspace-wide Nix check, in deterministic order."""
     roots = []
     for member in members:
-        if member == "xtask":
-            continue
         if member == ".":
             roots.extend(ROOT_PACKAGE_ROOTS)
         else:
@@ -285,20 +270,17 @@ def self_test():
         "x.json",
     ]
 
-    # A leading `./` and a trailing slash on a member are normalized away (so
-    # the `xtask` and `.` filters and the subcrate prefix match still work).
     members = workspace_members(
         '[workspace]\nmembers = [".", "./xtask", "aoe-settings-derive", "aoe-plugin-api/"]\n'
     )
     assert members == [".", "xtask", "aoe-settings-derive", "aoe-plugin-api"], members
-    assert subcrate_members(members) == ["aoe-settings-derive", "aoe-plugin-api"], members
-    # `.` expands to the root package's compile roots, `xtask` drops, and the
-    # `--all-targets` roots (tests, benches, examples) are appended.
+    assert subcrate_members(members) == ["xtask", "aoe-settings-derive", "aoe-plugin-api"], members
     assert scan_roots(members) == [
         "src",
         "build.rs",
         "build_git_watch.rs",
         "build_linker.rs",
+        "xtask",
         "aoe-settings-derive",
         "aoe-plugin-api",
         "tests",

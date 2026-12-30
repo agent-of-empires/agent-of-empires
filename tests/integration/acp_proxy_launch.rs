@@ -115,7 +115,7 @@ fn proxy_receives_argv_and_owner_only_launch_config_removed_at_session_end() {
     let deadline = Instant::now() + Duration::from_secs(10);
     while runner.try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
-            let _ = runner.kill();
+            _ = runner.kill();
             panic!("runner did not exit after its proxy did");
         }
         std::thread::sleep(Duration::from_millis(50));

@@ -137,7 +137,7 @@ async fn silent_orphan_fires_when_the_turn_never_wraps_up() {
     outcome
         .drain_turn(&mut client, Instant::now() + Duration::from_secs(15))
         .await;
-    let _ = client.shutdown().await;
+    _ = client.shutdown().await;
 
     assert_eq!(
         outcome.usage_cost,
@@ -214,7 +214,7 @@ async fn silent_orphan_suppressed_during_async_agent_wait() {
     outcome
         .drain_turn(&mut client, Instant::now() + Duration::from_secs(2))
         .await;
-    let _ = client.shutdown().await;
+    _ = client.shutdown().await;
 
     assert!(
         outcome.stopped.is_none(),

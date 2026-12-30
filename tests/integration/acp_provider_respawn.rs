@@ -114,7 +114,7 @@ async fn run(config: SpawnConfig, label: &str) {
     while std::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(200), client.next_event()).await {
             Ok(Some(Event::Stopped { .. })) => {
-                let _ = client.shutdown().await;
+                _ = client.shutdown().await;
                 return;
             }
             Ok(None) => panic!("{label}: ACP event stream closed before prompt completion"),

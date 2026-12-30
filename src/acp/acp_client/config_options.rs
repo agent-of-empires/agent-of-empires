@@ -136,7 +136,7 @@ pub(super) fn dispatch_set_config_option(
     tokio::spawn(async move {
         let result = sent.block_task().await;
         if let Some(confirmed) = confirmed {
-            let _ = confirmed.send(
+            _ = confirmed.send(
                 result
                     .as_ref()
                     .map(|_| ())
@@ -154,7 +154,7 @@ pub(super) fn dispatch_set_config_option(
             }
         };
         for event in events {
-            let _ = event_tx.send(event).await;
+            _ = event_tx.send(event).await;
         }
     });
 }
@@ -185,7 +185,7 @@ pub(super) async fn apply_config_default(
     match connection.send_request(request).block_task().await {
         Ok(resp) => {
             if let Some(event) = config_options_event(Some(resp.config_options.clone())) {
-                let _ = event_tx.send(event).await;
+                _ = event_tx.send(event).await;
             }
             Ok(resp.config_options)
         }
@@ -377,7 +377,7 @@ pub(super) fn dispatch_set_mode(
     let Some(target) = target else {
         debug!(target: "acp.protocol", "skipping mode switch mode={mode_id}: not advertised");
         if let Some(confirmed) = confirmed {
-            let _ = confirmed.send(Err(ModeFailure::Refused(format!(
+            _ = confirmed.send(Err(ModeFailure::Refused(format!(
                 "mode {mode_id} is not advertised"
             ))));
         }
@@ -407,7 +407,7 @@ pub(super) fn dispatch_set_mode(
     tokio::spawn(async move {
         let result = sent.block_task().await;
         if let Some(confirmed) = confirmed {
-            let _ = confirmed.send(
+            _ = confirmed.send(
                 result
                     .as_ref()
                     .map(|_| ())
@@ -424,7 +424,7 @@ pub(super) fn dispatch_set_mode(
                 Event::ModeSwitchFailed { mode_id, reason }
             }
         };
-        let _ = event_tx.send(event).await;
+        _ = event_tx.send(event).await;
     });
 }
 

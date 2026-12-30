@@ -590,7 +590,10 @@ impl Session {
     /// Create a pane whose container runtime reads target environment values
     /// from an inherited env-file descriptor. The target keys never enter the
     /// host pane environment.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep host and container environments distinct while forwarding pane creation inputs"
+    )]
     pub(crate) fn create_with_size_env_and_container_env(
         &self,
         working_dir: &str,
@@ -616,7 +619,10 @@ impl Session {
 
     /// The scope is frozen and durably recorded by the caller before physical pane birth.
     /// `client` is the one that created the Session; the agent starts with its theme.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The caller supplies the recorded scope, launch origin, and process spawn alongside pane settings"
+    )]
     pub(crate) fn create_with_pane_spawn(
         &self,
         working_dir: &str,
@@ -750,7 +756,7 @@ impl Session {
         // The pane unlinking the file acknowledges it; tmux `-d` can return first.
         if !env_file.wait_until_consumed(Duration::from_secs(5)) {
             refresh_session_cache();
-            let _ = self.kill();
+            _ = self.kill();
             bail!("Pane did not consume its protected launch script");
         }
         env_file.disarm();
@@ -2709,7 +2715,7 @@ impl Session {
     }
 
     fn reset_window_size(target: &str, deadline: &crate::tmux::TmuxCommandDeadline) {
-        let _ = deadline.run(crate::tmux::tmux_command().args([
+        _ = deadline.run(crate::tmux::tmux_command().args([
             "set-option",
             "-w",
             "-t",
@@ -2890,12 +2896,12 @@ impl Session {
         match restore {
             SizeRestore::None => {}
             SizeRestore::Current => {
-                let _ = write!(release, " ; set-option -w -t {target} window-size latest");
+                _ = write!(release, " ; set-option -w -t {target} window-size latest");
             }
             SizeRestore::Windows(windows) => {
                 for window in windows {
                     let target = Self::tmux_command_string_literal(&format!("{session}@{window}"));
-                    let _ = write!(release, " ; set-option -qw -t {target} window-size latest");
+                    _ = write!(release, " ; set-option -qw -t {target} window-size latest");
                 }
             }
         }
@@ -3888,7 +3894,7 @@ impl<'a> InputPane<'a> {
             let cleanup = crate::tmux::TmuxCommandDeadline::until(
                 std::time::Instant::now() + std::time::Duration::from_secs(1),
             );
-            let _ = cleanup.run(command().args(["delete-buffer", "-b", buf_name]));
+            _ = cleanup.run(command().args(["delete-buffer", "-b", buf_name]));
         }
         result
     }
@@ -4204,10 +4210,10 @@ impl EphemeralEnvFile {
 impl Drop for EphemeralEnvFile {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
+            _ = std::fs::remove_file(path);
         }
         if let Some(path) = self.container_env_path.take() {
-            let _ = std::fs::remove_file(path);
+            _ = std::fs::remove_file(path);
         }
     }
 }
@@ -4311,7 +4317,7 @@ mod tests {
         READY_CAPTURE.with(|slot| {
             if let Some(probe) = slot.borrow().as_ref() {
                 if probe.captured.send(content.to_owned()).is_ok() {
-                    let _ = probe.resume.recv();
+                    _ = probe.resume.recv();
                 }
             }
         });
@@ -4509,13 +4515,13 @@ mod tests {
         struct Server<'a>(nix::unistd::Pid, &'a std::path::Path);
         impl Drop for Server<'_> {
             fn drop(&mut self) {
-                let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
-                let _ = std::process::Command::new("tmux")
+                _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
+                _ = std::process::Command::new("tmux")
                     .arg("-S")
                     .arg(self.1)
                     .arg("kill-server")
                     .status();
-                let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGKILL);
+                _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGKILL);
             }
         }
         let server = Server(nix::unistd::Pid::from_raw(pid), &socket);
@@ -5878,7 +5884,7 @@ mod tests {
         impl Drop for KillServer {
             fn drop(&mut self) {
                 let socket = self.0.to_str().unwrap();
-                let _ = crate::tmux::tmux_query_command_for_socket(socket)
+                _ = crate::tmux::tmux_query_command_for_socket(socket)
                     .arg("kill-server")
                     .output();
             }
@@ -7077,11 +7083,14 @@ mod tests {
                         |screen| screen.contains("reached the limit").then_some(()),
                     )
                 });
+                let mut kill_on_capture = kill;
                 while captured_rx.recv_timeout(budget).is_ok() {
-                    if kill {
-                        let _ = crate::tmux::tmux_command()
+                    if std::mem::take(&mut kill_on_capture) {
+                        assert!(crate::tmux::tmux_command()
                             .args(["kill-pane", "-t", pane])
-                            .status();
+                            .status()
+                            .expect("kill the pane under test")
+                            .success());
                     }
                     if resume_tx.send(()).is_err() {
                         break;

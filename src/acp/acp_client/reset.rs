@@ -273,7 +273,7 @@ done
             };
             assert_eq!(actual, expected, "{reply}");
             assert_eq!(requests(&capture, "session/new"), 2);
-            let _ = client.shutdown().await;
+            client.shutdown().await.unwrap();
         }
     }
 
@@ -948,7 +948,7 @@ done
             matches!(valid, ResetSessionOutcome::Reset { .. }),
             "{valid:?}"
         );
-        let _ = client.shutdown().await;
+        client.shutdown().await.unwrap();
     }
 
     /// Reset must not reattribute pending tools or background work to a new conversation.
@@ -1045,7 +1045,7 @@ done
                 Some(Event::PromptRejected { reason, text, .. }) if reason == "agent_busy" && text == "/new"
             ));
             assert_eq!(requests(&capture, "session/new"), 1);
-            let _ = client.shutdown().await;
+            client.shutdown().await.unwrap();
         }
     }
 
@@ -1149,7 +1149,7 @@ done
                     "{prompt_line}"
                 );
             }
-            let _ = client.shutdown().await;
+            client.shutdown().await.unwrap();
         }
     }
 
@@ -1190,7 +1190,7 @@ done
         assert!(wire.contains("\"sessionId\":\"sid-2\""), "{wire}");
         assert_eq!(requests(&capture, "session/set_config_option"), 2, "{wire}");
         assert_eq!(wire.matches("\"value\":\"high\"").count(), 2, "{wire}");
-        let _ = client.shutdown().await;
+        client.shutdown().await.unwrap();
     }
 
     /// #2979: resetting under an in-flight turn would orphan it, so it is
@@ -1230,6 +1230,6 @@ done
             .chain(&rest)
             .any(|e| matches!(e, Event::SessionCleared)));
         assert_eq!(requests(&capture, "session/new"), 1);
-        let _ = client.shutdown().await;
+        client.shutdown().await.unwrap();
     }
 }

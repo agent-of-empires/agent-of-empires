@@ -386,7 +386,7 @@ mod tests {
 
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(read_confined_bytes(&confined, 1024).map(|_| ()));
+            _ = tx.send(read_confined_bytes(&confined, 1024).map(|_| ()));
         });
         let result = rx
             .recv_timeout(std::time::Duration::from_secs(10))

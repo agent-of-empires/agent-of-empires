@@ -778,7 +778,7 @@ pub(crate) fn probing() -> bool {
 }
 
 pub(crate) fn note_unanswered() {
-    let _ = UNANSWERED.try_with(|unanswered| unanswered.set(true));
+    _ = UNANSWERED.try_with(|unanswered| unanswered.set(true));
 }
 
 pub fn report_serve_notice(plugin_id: &str, message: &str) {

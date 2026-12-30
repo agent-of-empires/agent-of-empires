@@ -110,7 +110,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         .unwrap_or(false);
 
     let _ = client.close_session().await;
-    let _ = client.shutdown().await;
+    _ = client.shutdown().await;
     Ok(recorded)
 }
 
@@ -129,11 +129,11 @@ async fn drain_first_snapshot(client: &mut AcpClient, agent: &str) -> bool {
             }
             let agent = agent.to_string();
             let now = crate::time::Timestamp::now().to_rfc3339();
-            let _ = tokio::task::spawn_blocking(move || {
+            return tokio::task::spawn_blocking(move || {
                 crate::acp::option_catalog::record(&agent, &options, now)
             })
-            .await;
-            return true;
+            .await
+            .is_ok_and(|record| record.is_ok());
         }
     }
     false

@@ -309,7 +309,7 @@ impl DaemonControlClient {
     /// every established session's replay barrier.
     pub(super) async fn session_replayed(&self) {
         let established = self.sessions_established.load(AtomicOrdering::Relaxed);
-        let _ = self
+        _ = self
             .sessions_replayed
             .subscribe()
             .wait_for(|replayed| *replayed >= established)
@@ -543,7 +543,7 @@ pub(super) async fn connect_runner_control_v3(
                 turn_in_flight,
                 "runner closed the control channel"
             );
-            let _ = reader_loss.set((io_error, turn_in_flight));
+            _ = reader_loss.set((io_error, turn_in_flight));
         };
         async {
             loop {
@@ -799,7 +799,7 @@ pub(super) async fn connect_runner_control_v3(
             }
         }
         let mut shim_write = reader_shim_write.lock().await;
-        let _ = shim_write.shutdown().await;
+        _ = shim_write.shutdown().await;
     });
 
     // Crate output: a line with `method` is a forward request, anything else
@@ -928,7 +928,7 @@ pub(super) async fn connect_runner_control_v3(
                     .await
                     .is_err()
                 {
-                    let _ = writer.shutdown().await;
+                    _ = writer.shutdown().await;
                     true
                 } else {
                     false
@@ -1062,7 +1062,9 @@ mod tests {
             control_protocol_version: version,
             session_id: session.into(),
         };
-        let _ = control_protocol::write_frame(&mut peer, &hello).await;
+        control_protocol::write_frame(&mut peer, &hello)
+            .await
+            .unwrap();
         peer
     }
 
@@ -1699,7 +1701,7 @@ mod tests {
                     }
                 }
                 assert_eq!(recovery, want, "{message}");
-                let _ = client.shutdown().await;
+                client.shutdown().await.unwrap();
             };
             tokio::time::timeout(Duration::from_secs(10), async {
                 tokio::join!(runner, daemon);
@@ -1958,7 +1960,7 @@ mod tests {
             assert!(unexpected.is_none_or(|u| !message.contains(u)), "{message}");
             assert!(!guard.claimed());
         }
-        let _ = fake.await;
+        drop(fake.await.unwrap());
     }
 
     /// A load must not count as replayed until the crate has applied the replay

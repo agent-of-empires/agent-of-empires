@@ -578,7 +578,7 @@ impl BroadcastSink for StoppedHook {
             if let Some(hook) = hook {
                 hook();
             }
-            let _ = done.send(!fail && inner.publish_persisted(&id, seq, &event));
+            _ = done.send(!fail && inner.publish_persisted(&id, seq, &event));
         });
         Persisted::pending(wait)
     }
@@ -796,8 +796,8 @@ pub struct RecordedChild(pub std::process::Child);
 
 impl Drop for RecordedChild {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        _ = self.0.kill();
+        _ = self.0.wait();
     }
 }
 
@@ -1253,7 +1253,7 @@ impl HeldAttachRunner {
 impl Drop for HeldAttachRunner {
     fn drop(&mut self) {
         self.peer.abort();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        _ = self.child.kill();
+        _ = self.child.wait();
     }
 }

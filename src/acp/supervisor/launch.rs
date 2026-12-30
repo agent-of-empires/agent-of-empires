@@ -1038,10 +1038,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             // channel, so it runs its own closed-inbound handling and
             // `readopt_orphan_runners` reattaches on the next tick.
             if !resumable.is_empty() {
-                let _ = resuming.resume_background_tailing(resumable).await;
+                _ = resuming.resume_background_tailing(resumable).await;
             }
             if !open_tasks.is_empty() {
-                let _ = resuming.resume_task_tailing(open_tasks).await;
+                _ = resuming.resume_task_tailing(open_tasks).await;
             }
         }
         drop(reservation);
@@ -4041,8 +4041,8 @@ time.sleep(60)
             .attach(id.into(), tmp.path().to_path_buf(), vec![], false, None)
             .await;
         let alive = runner.try_wait().unwrap().is_none();
-        let _ = runner.kill();
-        let _ = runner.wait();
+        runner.kill().unwrap();
+        runner.wait().unwrap();
         assert!(
             matches!(&attached, Err(SupervisorError::Acp(AcpError::Spawn(e)))
                 if e.contains("no stored_acp_session_id")),
@@ -6279,8 +6279,8 @@ time.sleep(60)
     impl Drop for AttachBackgroundAgentFixture {
         fn drop(&mut self) {
             self.runner_handshake.abort();
-            let _ = self.fake_runner.kill();
-            let _ = self.fake_runner.wait();
+            _ = self.fake_runner.kill();
+            _ = self.fake_runner.wait();
         }
     }
 
@@ -7010,7 +7010,7 @@ time.sleep(60)
                 .into_iter()
                 .map(|(_, event)| event)
                 .collect();
-            let _ = sup.shutdown(session).await;
+            _ = sup.shutdown(session).await;
             let configs = seen.lock().unwrap().clone();
             (result, configs, events)
         }
@@ -7286,7 +7286,7 @@ time.sleep(60)
             let result = sup.spawn(request, explicit).await;
             assert_eq!(result.is_ok(), starts, "{result:?}");
             assert_eq!(*launches.lock().unwrap(), expected);
-            let _ = sup.shutdown("s-definition").await;
+            _ = sup.shutdown("s-definition").await;
         }
     }
 
@@ -7356,7 +7356,7 @@ time.sleep(60)
             let events: Vec<_> = store.replay_from("s-replaced", 0);
             let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
             assert_eq!(degraded_notices(&events).len(), notices);
-            let _ = sup.shutdown("s-replaced").await;
+            sup.shutdown("s-replaced").await.unwrap();
         }
     }
 
@@ -7418,7 +7418,7 @@ time.sleep(60)
             let events: Vec<_> = store.replay_from("s-setup-change", 0);
             let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
             assert!(degraded_notices(&events).is_empty());
-            let _ = sup.shutdown("s-setup-change").await;
+            _ = sup.shutdown("s-setup-change").await;
         }
     }
 
@@ -7484,6 +7484,6 @@ time.sleep(60)
             [true],
             "no launch after the setup"
         );
-        let _ = sup.shutdown("s-neutral-setup").await;
+        _ = sup.shutdown("s-neutral-setup").await;
     }
 }

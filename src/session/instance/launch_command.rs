@@ -2027,7 +2027,10 @@ impl Instance {
         Ok(prefix)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Host launch assembly uses the selected agent, execution, identity, and capture state separately"
+    )]
     fn build_host_command_with_identity_extension_in(
         &mut self,
         stores: CaptureStorage<'_>,
@@ -3912,7 +3915,7 @@ command = "prime-agent"
                 "echo spawned >> '{}'; exec sleep 60",
                 dispatches.display()
             ));
-            let _ = pending
+            _ = pending
                 .spawn_prepared_launch(None, &storage, prepared)
                 .unwrap_or_else(|failure| panic!("{:#}", failure.error));
             wait_for_pane_command(&only_pane_id(&name), "sleep");

@@ -25,7 +25,7 @@ pub(super) fn dispatch_close(
     respond_to: oneshot::Sender<CloseSessionOutcome>,
 ) {
     if !capable {
-        let _ = respond_to.send(CloseSessionOutcome::Unsupported);
+        _ = respond_to.send(CloseSessionOutcome::Unsupported);
         return;
     }
     let sent = connection.send_request(CloseSessionRequest::new(session_id));
@@ -41,6 +41,6 @@ pub(super) fn dispatch_close(
             )),
             Err(_) => CloseSessionOutcome::TimedOut,
         };
-        let _ = respond_to.send(outcome);
+        _ = respond_to.send(outcome);
     });
 }

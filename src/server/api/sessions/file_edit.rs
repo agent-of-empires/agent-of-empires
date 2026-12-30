@@ -1393,7 +1393,7 @@ mod tests {
             // Queue the save so cancellation cannot race its completion.
             let blocker = tokio::task::spawn_blocking(move || {
                 started_tx.send(()).unwrap();
-                let _ = release_rx.recv();
+                _ = release_rx.recv();
             });
             started_rx.await.unwrap();
             let mut handler = Box::pin(save_session_file(

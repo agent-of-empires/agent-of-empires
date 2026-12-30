@@ -809,7 +809,7 @@ mod tests {
             let listener =
                 tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
             let mut changes = state.status_tx.subscribe();
-            let _ = if endpoint == "spawn" {
+            _ = if endpoint == "spawn" {
                 spawn_acp(State(state.clone()), Path(id.clone()), retry_request())
                     .await
                     .into_response()
@@ -1140,10 +1140,9 @@ mod tests {
                         _ => {
                             // What the launch does past its preparation is covered elsewhere.
                             drop(gate);
-                            let _ =
-                                tokio::time::timeout(std::time::Duration::from_secs(10), launch)
-                                    .await
-                                    .expect("the launch finishes");
+                            _ = tokio::time::timeout(std::time::Duration::from_secs(10), launch)
+                                .await
+                                .expect("the launch finishes");
                             at_gate
                         }
                     }
@@ -1240,7 +1239,7 @@ mod tests {
         impl Drop for Release {
             fn drop(&mut self) {
                 let [release, done] = &self.0;
-                let _ = std::fs::write(release, b"release");
+                _ = std::fs::write(release, b"release");
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while !done.exists() && std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(10));

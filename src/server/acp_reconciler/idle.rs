@@ -590,7 +590,7 @@ mod tests {
                         state.acp_supervisor.append_block(id, 1, |seq| {
                             hold.send(()).unwrap();
                             // Bounded, as a stop waits for this publish.
-                            let _ = released.recv_timeout(Duration::from_secs(10));
+                            _ = released.recv_timeout(Duration::from_secs(10));
                             let stored = state.acp_event_store.record_at(id, seq, &armed, stale_ms);
                             (stored.unwrap(), true)
                         })

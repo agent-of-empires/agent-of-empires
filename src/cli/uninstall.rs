@@ -222,9 +222,19 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
                 if fs::remove_file(&item.path).is_ok() {
                     println!("✓ Binary removed: {}", item.path.display());
                 } else {
-                    let _ = Command::new("sudo")
-                        .args(["rm", "-f", &item.path.to_string_lossy()])
+                    let removal = Command::new("sudo")
+                        .args(["rm", "-f"])
+                        .arg(&item.path)
                         .status();
+                    let error = match removal {
+                        Ok(status) if status.success() => {
+                            println!("✓ Binary removed: {}", item.path.display());
+                            continue;
+                        }
+                        Ok(status) => format!("sudo rm exited with {status}"),
+                        Err(error) => error.to_string(),
+                    };
+                    failures.push(format!("Could not remove {}: {error}", item.path.display()));
                 }
             }
             "data" if !args.keep_data => {
@@ -237,7 +247,6 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
                 println!("Removing tmux configuration...");
                 if let Ok(content) = fs::read_to_string(&item.path) {
                     let backup_path = format!("{}.bak.aoe-uninstall", item.path.display());
-                    let _ = fs::write(&backup_path, &content);
 
                     let start_marker = "# agent-of-empires configuration";
                     let end_marker = "# End agent-of-empires configuration";
@@ -245,14 +254,25 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
                     if let (Some(start), Some(end)) =
                         (content.find(start_marker), content.find(end_marker))
                     {
+                        if let Err(error) = fs::write(&backup_path, &content) {
+                            failures.push(format!(
+                                "Could not back up {}: {error}",
+                                item.path.display()
+                            ));
+                            continue;
+                        }
                         let end = end + end_marker.len();
                         let mut new_content = format!("{}{}", &content[..start], &content[end..]);
                         while new_content.contains("\n\n\n") {
                             new_content = new_content.replace("\n\n\n", "\n\n");
                         }
                         new_content = new_content.trim_end().to_string() + "\n";
-                        if fs::write(&item.path, new_content).is_ok() {
-                            println!("✓ tmux configuration removed (backup: {})", backup_path);
+                        match fs::write(&item.path, new_content) {
+                            Ok(()) => {
+                                println!("✓ tmux configuration removed (backup: {backup_path})");
+                            }
+                            Err(error) => failures
+                                .push(format!("Could not update {}: {error}", item.path.display())),
                         }
                     }
                 }

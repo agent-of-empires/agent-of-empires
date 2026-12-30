@@ -610,11 +610,12 @@ impl RunnerShared {
             if let Some(tx) = responder {
                 if let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) {
                     let (release, released) = tokio::sync::oneshot::channel();
-                    let _ = tx.send(HandshakeResponse { value, release });
-                    // Publish the authoritative handshake frame before parsing an
-                    // immediately following native callback. Control loss drops the
-                    // release sender too, so stdout cannot strand.
-                    let _ = released.await;
+                    if tx.send(HandshakeResponse { value, release }).is_ok() {
+                        // Publish the authoritative handshake frame before parsing an
+                        // immediately following native callback. Control loss drops the
+                        // release sender too, so stdout cannot strand.
+                        _ = released.await;
+                    }
                 }
                 return;
             }

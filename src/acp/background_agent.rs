@@ -167,7 +167,7 @@ pub fn spawn_tailer(
                 active,
                 agent_id: agent_id.clone(),
             };
-            let _ = event_tx
+            _ = event_tx
                 .send(completed(
                     agent_id,
                     BackgroundAgentStatus::Error,
@@ -238,7 +238,7 @@ async fn run_progress_tailer(
         if stopping {
             if snap.parsed_any {
                 if let Some(tx) = event_tx.upgrade() {
-                    let _ = tx
+                    _ = tx
                         .send(progress(agent_id, BackgroundAgentStatus::Running, &snap))
                         .await;
                 }
@@ -337,7 +337,7 @@ async fn run_tailer(
     while !source.exists(&output_file).await {
         if waited >= WAIT_FILE_FOR {
             let (status, warning) = missing_transcript_outcome(start);
-            let _ = event_tx
+            _ = event_tx
                 .send(completed(
                     agent_id,
                     status,
@@ -373,7 +373,7 @@ async fn run_tailer(
         if snap.done {
             // The explicit end_turn completion path.
             let warning = format_warning(&snap);
-            let _ = event_tx
+            _ = event_tx
                 .send(completed(
                     agent_id,
                     BackgroundAgentStatus::Completed,
@@ -389,7 +389,7 @@ async fn run_tailer(
         if idle >= ABORT_AFTER {
             // Stopped tracking.
             let (status, result, warning) = infer_idle_outcome(&snap);
-            let _ = event_tx
+            _ = event_tx
                 .send(completed(
                     agent_id,
                     status,

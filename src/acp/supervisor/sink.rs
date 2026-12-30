@@ -379,7 +379,9 @@ impl ChannelSink {
     pub(super) fn flush(&self) {
         let (done, wait) = std::sync::mpsc::sync_channel(1);
         self.submit(Job::Flush(done));
-        let _ = blocking_io(|| wait.recv());
+        if blocking_io(|| wait.recv()).is_err() {
+            tracing::warn!(target: "acp.event_store", "event writer closed before flushing");
+        }
     }
 
     fn store(&self) -> &EventStore {
@@ -433,7 +435,9 @@ impl Drop for ChannelSink {
     fn drop(&mut self) {
         drop(self.jobs.take());
         if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
+            if writer.join().is_err() {
+                tracing::warn!(target: "acp.event_store", "event writer panicked before shutting down");
+            }
         }
     }
 }
@@ -714,7 +718,7 @@ impl Persister {
                 }) {
                     tracing::debug!(target: "acp.event_store", session = %session_id, seq, "refused a publication from a purged session's counter");
                     if let Some(persisted) = persisted {
-                        let _ = persisted.send(false);
+                        _ = persisted.send(false);
                     }
                     return;
                 }
@@ -728,7 +732,7 @@ impl Persister {
                     && self.publish_tagged(&session_id, seq, &event, worker_generation);
                 drop(fence);
                 if let Some(persisted) = persisted {
-                    let _ = persisted.send(stored);
+                    _ = persisted.send(stored);
                 }
                 // After the receipt, so no publisher waits on it. On this
                 // thread, so it lands before later events for the session.
@@ -754,7 +758,7 @@ impl Persister {
                 }
             }
             Job::Flush(done) => {
-                let _ = done.send(());
+                _ = done.send(());
             }
             Job::DeleteTopic {
                 session_id,
@@ -777,7 +781,7 @@ impl Persister {
                     *entry = (*entry).max(life);
                 }
                 drop(retired);
-                let _ = done.send(deleted);
+                _ = done.send(deleted);
             }
             #[cfg(any(test, debug_assertions))]
             Job::Test(run) => run(),
@@ -904,7 +908,7 @@ impl Persister {
         };
         self.control_cache
             .record_start_error(session_id, start_error);
-        let _ = self.tx.send(crate::acp::protocol::AcpBroadcastFrame {
+        _ = self.tx.send(crate::acp::protocol::AcpBroadcastFrame {
             session_id: session_id.to_string(),
             seq,
             event: Arc::new(event.clone()),

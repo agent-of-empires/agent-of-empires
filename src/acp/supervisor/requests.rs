@@ -50,7 +50,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     let result = std::future::Future::poll(notified.as_mut(), cx);
                     if result.is_pending() && !reported {
                         reported = true;
-                        let _ = self.worker_waits.send(session_id.to_owned());
+                        _ = self.worker_waits.send(session_id.to_owned());
                     }
                     result
                 })

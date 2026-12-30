@@ -313,6 +313,8 @@ mod tests {
         assert!(is_expected, "expected InvalidMutationReceipt, got: {err:?}");
 
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "{error}");
+        }
     }
 }

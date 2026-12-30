@@ -4158,7 +4158,7 @@ async fn abandon_purge_requires_current_ownership_without_waiting_for_teardown(
         let state = state.clone();
         let id = id.clone();
         async move {
-            let _ = delete_session(State(state), Path(id), None).await;
+            _ = delete_session(State(state), Path(id), None).await;
         }
     });
     tokio::time::timeout(std::time::Duration::from_secs(5), claims.recv())
@@ -5535,7 +5535,9 @@ async fn a_terminal_fork_follows_the_sources_sandbox() {
             ("fork_session_id", true) => "boxed".into(),
             _ => parent.as_str().into(),
         };
-        let _ = std::fs::remove_file(&at_launch);
+        if let Err(error) = std::fs::remove_file(&at_launch) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
         let before: Vec<String> = storage
             .load()
             .unwrap()
@@ -6969,7 +6971,7 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
             state.acp_supervisor.test_insert_worker(case.id).await;
 
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-            let _ = rename_session(
+            _ = rename_session(
                 State(state.clone()),
                 Path(case.id.to_string()),
                 Default::default(),
@@ -7077,7 +7079,7 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
             state.acp_supervisor.test_insert_worker(case.id).await;
 
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-            let _ = set_worktree_name(
+            _ = set_worktree_name(
                 State(state.clone()),
                 Path(case.id.to_string()),
                 Ok(Json(SetWorktreeNameBody {
@@ -8271,7 +8273,7 @@ async fn sandbox_login_gate_tmux_start_ensure_and_send_are_409() {
             .into_response(),
         };
         let spawned = session.exists();
-        let _ = session.kill();
+        _ = session.kill();
         assert_eq!(response.status(), StatusCode::CONFLICT, "{which}");
         if which == "start" {
             assert_eq!(
@@ -8584,7 +8586,7 @@ async fn send_refuses_a_live_pane_a_peer_shelved() {
         )
         .await
         .into_response();
-        let _ = crate::tmux::tmux_command()
+        _ = crate::tmux::tmux_command()
             .args(["kill-session", "-t", &pane])
             .output();
         crate::tmux::test_helpers::settle_server();
@@ -12206,7 +12208,7 @@ async fn a_dropped_create_finishes_and_its_retry_returns_the_same_session() {
         struct ReleaseHook(std::path::PathBuf);
         impl Drop for ReleaseHook {
             fn drop(&mut self) {
-                let _ = std::fs::write(&self.0, "");
+                _ = std::fs::write(&self.0, "");
             }
         }
         let _release_on_failure = ReleaseHook(release.clone());
@@ -13311,7 +13313,9 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
         ("busy", false, true, false, true, Some(StatusCode::CONFLICT)),
     ];
     for (case, structured, sandboxed, read_only, busy, refusal) in cases {
-        let _ = std::fs::remove_file(&calls);
+        if let Err(error) = std::fs::remove_file(&calls) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
         let mut row = Instance::new(case, project.path().to_str().unwrap());
         row.source_profile = "default".into();
         row.tool = "claude".into();
@@ -14520,7 +14524,9 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
     for structured in [false, true] {
         for (hook, expected, code) in hooks {
             let case = format!("structured={structured} hook={hook:?}");
-            let _ = std::fs::remove_file(&calls);
+            if let Err(error) = std::fs::remove_file(&calls) {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            }
             crate::session::config::update_config(|c| {
                 c.host_hooks.before_start = hook.map(str::to_string).into_iter().collect();
             })?;
@@ -16120,7 +16126,9 @@ async fn a_pool_move_that_cannot_carry_the_conversation_leaves_the_session_where
     assert!(status.is_success(), "{status}: {response}");
     let home = dirs::home_dir().unwrap();
     for account in ["a", "c"] {
-        let _ = std::fs::remove_dir_all(home.join(account).join("projects"));
+        if let Err(error) = std::fs::remove_dir_all(home.join(account).join("projects")) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
     }
 
     let (status, response) = restart_with(&state, &row.id, restart_on("a")).await;

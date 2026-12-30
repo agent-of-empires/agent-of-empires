@@ -236,7 +236,7 @@ done
             !wire.contains("\"method\":\"_session/steering\""),
             "the follow-up must not be steered into the compaction turn;\nwire capture:\n{wire}"
         );
-        let _ = client.shutdown().await;
+        client.shutdown().await.unwrap();
     }
 
     /// A refused prompt hands back what the user typed, never the default
@@ -294,6 +294,6 @@ done
             wire.contains("Be terse.\\n\\n/compact"),
             "the agent still receives the instructions;\nwire capture:\n{wire}"
         );
-        let _ = client.shutdown().await;
+        client.shutdown().await.unwrap();
     }
 }

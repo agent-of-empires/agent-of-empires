@@ -3422,8 +3422,11 @@ impl super::SleepInhibit for SystemdInhibitor {
         // logind releases the lock when the holder dies by any cause.
         self.stdin = None;
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            // Closing stdin may have already stopped the holder.
+            _ = child.kill();
+            if let Err(error) = child.wait() {
+                tracing::warn!(target: "process.inhibit", %error, "failed to reap systemd inhibitor");
+            }
         }
     }
 
@@ -3606,7 +3609,7 @@ mod tests {
         struct Helper(super::super::CapturedProcess);
         impl Drop for Helper {
             fn drop(&mut self) {
-                let _ = self.0.signal(libc::SIGKILL);
+                _ = self.0.signal(libc::SIGKILL);
             }
         }
 
@@ -3696,9 +3699,9 @@ mod tests {
             }
             runner_group_identities(leader.id())
         })();
-        let _ = named.kill();
+        _ = named.kill();
         named.wait()?;
-        let _ = leader.kill();
+        _ = leader.kill();
         leader.wait()?;
         let pids: Vec<u32> = scanned?.iter().map(|identity| identity.pid).collect();
         assert_eq!(pids, [leader.id()]);
@@ -3730,14 +3733,14 @@ mod tests {
         struct OwnedChild(std::process::Child);
         impl Drop for OwnedChild {
             fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+                _ = self.0.kill();
+                _ = self.0.wait();
             }
         }
         struct OwnedRuntime(crate::process::prime::PrimeRuntime);
         impl Drop for OwnedRuntime {
             fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0.directory);
+                _ = fs::remove_dir_all(&self.0.directory);
             }
         }
         let root = tempfile::tempdir().unwrap();

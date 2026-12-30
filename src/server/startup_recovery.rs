@@ -914,8 +914,8 @@ mod tests {
         let picked = daemon_startup_recovery_mark(state, &std::collections::HashSet::new()).await;
         let candidates = picked.map(|(_lock, c)| c).unwrap_or_default();
 
-        let _ = decoy.kill();
-        let _ = decoy.wait();
+        _ = decoy.kill();
+        _ = decoy.wait();
 
         assert!(
             !candidates.iter().any(|c| c.id == id_b),

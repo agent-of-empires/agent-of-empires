@@ -286,7 +286,7 @@ fn prompt_receipt_key(id: &str) -> String {
     let digest = Sha256::digest(id);
     let mut key = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        let _ = write!(key, "{byte:02x}");
+        write!(key, "{byte:02x}").expect("formatting into a String is infallible");
     }
     key
 }
@@ -2172,7 +2172,7 @@ impl SessionService {
                 Some(submission) if outcome.is_ok() => {
                     let (service, id) = (Arc::clone(self), id.to_string());
                     self.work.spawn("acp.receipt_save", async move {
-                        let _ = service.flush_prompt_outcome(&id).await;
+                        _ = service.flush_prompt_outcome(&id).await;
                         drop(handoff);
                         drop(submission);
                     });
@@ -2275,7 +2275,9 @@ impl SessionService {
             let _submission = submission;
             service.with_default_instructions(&id, "", false).await
         });
-        let _ = consumed.await;
+        if let Err(error) = consumed.await {
+            tracing::error!(target: "task.panic", %error, "default instructions claim task failed");
+        }
     }
 
     /// Whether `id` has a claim write pending; if so, re-sets the consumed flag
@@ -3083,7 +3085,10 @@ impl SessionService {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the prompt identity, payload, sender, and supersession policy are inputs to one queue commit"
+    )]
     /// Commit the queue row before acknowledging it to the caller.
     pub(crate) async fn enqueue_prompt_durably(
         self: &Arc<Self>,
@@ -3526,7 +3531,7 @@ impl SessionService {
             .collect();
         for id in ids {
             if let Some(_submission) = self.try_prompt_submission(&id).await {
-                let _ = self.flush_prompt_outcome(&id).await;
+                _ = self.flush_prompt_outcome(&id).await;
             } else if self.admits_turn(&SessionCaller::User, &id).await.is_err() {
                 self.pending_prompt_outcomes
                     .lock()
@@ -3984,7 +3989,7 @@ impl SessionService {
                 "queued prompts have neither text nor attachment bytes (buffered bytes expired?); \
                  retiring them so the queue behind them can drain"
             );
-            let _ = self.clear_prompt_ids(id, &sent_ids).await;
+            _ = self.clear_prompt_ids(id, &sent_ids).await;
             return;
         }
 
@@ -4125,7 +4130,7 @@ impl SessionService {
     pub(crate) async fn prompt_submission(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         #[cfg(test)]
         if let Some(tap) = self.submission_claims.get() {
-            let _ = tap.send(id.to_string());
+            _ = tap.send(id.to_string());
         }
         self.prompt_gate(id).await.lock_owned().await
     }
@@ -4458,7 +4463,7 @@ impl SessionService {
         let Some(tx) = sender else { return };
         let (ack, released) = tokio::sync::oneshot::channel();
         if tx.send((id.to_string(), ack)).is_ok() {
-            let _ = released.await;
+            _ = released.await;
         }
     }
 
@@ -5210,7 +5215,7 @@ fn spec_payload_hash(spec: &StructuredSessionSpec) -> String {
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        let _ = write!(out, "{byte:02x}");
+        write!(out, "{byte:02x}").expect("formatting into a String is infallible");
     }
     out
 }
@@ -7230,7 +7235,7 @@ mod tests {
         struct ResumeOnDrop(nix::unistd::Pid);
         impl Drop for ResumeOnDrop {
             fn drop(&mut self) {
-                let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
+                _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
             }
         }
         use crate::tmux::InputLineWait::{Busy, Cleared, Unreadable};
@@ -7393,8 +7398,7 @@ mod tests {
                 }
             }
             // A first read loads the detection manifest; the budget measures only the wait.
-            let _ =
-                inst.input_line_in(&session, &pane_id, &crate::tmux::TmuxCommandDeadline::new());
+            _ = inst.input_line_in(&session, &pane_id, &crate::tmux::TmuxCommandDeadline::new());
             let blocked = dialog_checks.then_some(|_: &str| None::<()>);
             let got = inst.wait_for_input_line_unless(
                 &session,
@@ -7884,7 +7888,7 @@ mod tests {
                 let screen = crate::tmux::Session::from_name(&session_name)
                     .capture_pane(20)
                     .expect("capture pane");
-                let _ = seen.send((started.elapsed(), screen));
+                _ = seen.send((started.elapsed(), screen));
             },
         );
 
@@ -8590,7 +8594,7 @@ ready_markers = ["ask anything"]
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         sender.abort();
-        let _ = sender.await;
+        _ = sender.await;
 
         assert!(
             state.profile_namespace.try_write().is_err(),

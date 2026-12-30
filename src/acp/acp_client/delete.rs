@@ -86,7 +86,7 @@ pub(super) fn handle_delete_session_cmd(
                 }
                 Err(_) => DeleteSessionOutcome::TimedOut,
             };
-        let _ = respond_to.send(outcome);
+        _ = respond_to.send(outcome);
     });
 }
 

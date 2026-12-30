@@ -84,7 +84,7 @@ async fn native_admission_preserves_degraded_reads_without_relaxing_identity() {
         Err(LocalRuntimeError::ProfileUnavailable(profile)) if profile == "missing"
     ));
     server.abort();
-    let _ = server.await;
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[test]

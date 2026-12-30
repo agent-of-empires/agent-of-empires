@@ -98,7 +98,7 @@ async fn attach_in_flight_synthesizes_reattach_idle_stopped() {
     .await
     .expect("resume idle terminal");
     let (claim, _) = client.turns().claim_stop(identity);
-    let _ = client.shutdown().await;
+    _ = client.shutdown().await;
 
     assert_eq!(stopped, "reattach_idle");
     assert_eq!(claim, CancelClaim::Stale);
@@ -182,7 +182,7 @@ async fn attach_in_flight_disarms_after_first_inbound_notification() {
     .expect("final attachment received the intended notification");
     let stopped =
         drain_for_stopped_reason(&mut client, Instant::now() + Duration::from_millis(1600)).await;
-    let _ = client.shutdown().await;
+    _ = client.shutdown().await;
 
     assert!(
         stopped.is_none(),

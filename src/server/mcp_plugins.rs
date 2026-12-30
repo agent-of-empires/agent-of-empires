@@ -252,7 +252,7 @@ impl PluginServerHandler {
                         sent += 1.0;
                         let progress = ProgressNotificationParam::new(token.clone(), sent)
                             .with_message("Waiting for the user");
-                        let _ = context.peer.notify_progress(progress).await;
+                        _ = context.peer.notify_progress(progress).await;
                     }
                 }
             }
@@ -931,7 +931,7 @@ mod tests {
             assert_eq!(worker.manifest_hash, FAKE_HASH);
             assert_eq!(start_wait, MCP_SERVE_START_WAIT);
             assert_eq!(timeout, MCP_SERVE_CALL_TIMEOUT);
-            let _ = self
+            _ = self
                 .calls
                 .send((ticket.id().to_string(), method.to_string(), params));
             ticket.set_queued_to(tokio::sync::mpsc::unbounded_channel().0);
@@ -950,7 +950,7 @@ mod tests {
             if ticket.queued_to().is_none() {
                 return Box::pin(async { false });
             }
-            let _ = self.notes.send((method.to_string(), params));
+            _ = self.notes.send((method.to_string(), params));
             Box::pin(async { true })
         }
 

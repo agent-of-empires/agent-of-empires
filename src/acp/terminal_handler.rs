@@ -244,7 +244,9 @@ mod tests {
             tokio::task::yield_now().await;
         };
         task.abort();
-        let _ = task.await;
+        if let Err(error) = task.await {
+            assert!(error.is_cancelled(), "{error}");
+        }
         let gone = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while crate::process::process_executing(pid).unwrap() {
                 tokio::task::yield_now().await;
@@ -253,7 +255,7 @@ mod tests {
         .await
         .is_ok();
         if !gone {
-            let _ = std::process::Command::new("kill")
+            _ = std::process::Command::new("kill")
                 .arg("-9")
                 .arg(pid.to_string())
                 .status();
@@ -295,7 +297,7 @@ mod tests {
             alive = crate::process::process_executing(pid).unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let _ = std::process::Command::new("kill")
+        _ = std::process::Command::new("kill")
             .arg("-9")
             .arg(pid.to_string())
             .status();

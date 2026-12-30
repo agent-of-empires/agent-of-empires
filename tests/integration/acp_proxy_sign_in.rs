@@ -73,7 +73,13 @@ async fn a_proxy_exit_after_a_reported_sign_in_ends_as_the_sign_in_error() {
         |e: &Event| matches!(e, Event::Stopped { reason, .. } if reason == "user_stopped");
     tokio::time::timeout(Duration::from_secs(20), async {
         while !store.replay_from(id, 0).iter().any(|(_, e)| stopped(e)) {
-            let _ = rx.recv().await;
+            assert!(
+                !matches!(
+                    rx.recv().await,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed)
+                ),
+                "event stream closed before the proxy exit settled the worker"
+            );
         }
     })
     .await

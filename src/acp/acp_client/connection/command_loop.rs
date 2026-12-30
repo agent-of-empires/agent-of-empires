@@ -263,17 +263,17 @@ impl Session {
                     session_id,
                     respond_to,
                 }) => {
-                    let _ = respond_to.send(self.cancel_child(session_id).await);
+                    _ = respond_to.send(self.cancel_child(session_id).await);
                 }
                 Some(ClientCmd::Cancel { expect, respond_to }) => {
                     // A claimed terminal is already being published, so the
                     // named turn is over even while the tracker still lists it.
                     if expect.is_some() && shared.terminal_claim.claimed() {
-                        let _ = respond_to.send(Ok(CancelOutcome::Stale));
+                        _ = respond_to.send(Ok(CancelOutcome::Stale));
                         continue;
                     }
                     if let Some(outcome) = shared.turns.begin_cancel(expect).refusal() {
-                        let _ = respond_to.send(Ok(outcome));
+                        _ = respond_to.send(Ok(outcome));
                         continue;
                     }
                     let claimed = shared.turns.current();
@@ -289,13 +289,13 @@ impl Session {
                         }
                         if let Err(e) = self.send_cancel_for(expect).await {
                             shared.turns.release_cancel(claimed);
-                            let _ = respond_to.send(Err(control_write_failed(&e)));
+                            _ = respond_to.send(Err(control_write_failed(&e)));
                             continue;
                         }
                         if expect.is_some() {
                             self.request_cancel().await;
                         }
-                        let _ = respond_to.send(Ok(CancelOutcome::Requested));
+                        _ = respond_to.send(Ok(CancelOutcome::Requested));
                         continue;
                     }
                     info!(target: "acp.protocol", "sending session/cancel (no prompt in flight)");
@@ -305,7 +305,7 @@ impl Session {
                     if let Err(e) = self.send_cancel_for(expect).await {
                         if expect.is_some() {
                             shared.turns.release_cancel(claimed);
-                            let _ = respond_to.send(Err(control_write_failed(&e)));
+                            _ = respond_to.send(Err(control_write_failed(&e)));
                             continue;
                         }
                         warn!(
@@ -319,7 +319,7 @@ impl Session {
                             .publish_terminal(claimed, "cancelled".into(), vec![])
                             .await;
                     }
-                    let _ = respond_to.send(Ok(CancelOutcome::CancelledIdle));
+                    _ = respond_to.send(Ok(CancelOutcome::CancelledIdle));
                 }
                 Some(ClientCmd::ForceStop) => {
                     // The supervisor publishes the terminal here (#1100).
@@ -356,7 +356,7 @@ impl Session {
                 }) => self.reset_session(text, deadline, respond_to).await?,
                 #[cfg(any(test, debug_assertions))]
                 Some(ClientCmd::FlushForTest(done)) => {
-                    let _ = done.send(());
+                    _ = done.send(());
                 }
                 Some(ClientCmd::CloseSession(respond_to)) => {
                     crate::acp::acp_client::close::dispatch_close(
@@ -544,13 +544,13 @@ impl Session {
         // No identity transition while an agent callback holds the fence.
         let Ok(transition_guard) = tokio::time::timeout_at(deadline, ingress.fence.write()).await
         else {
-            let _ = respond_to.send(ResetSessionOutcome::Failed {
+            _ = respond_to.send(ResetSessionOutcome::Failed {
                 message: "reset deadline expired while agent callbacks were in flight".into(),
             });
             return Ok(());
         };
         if ingress.has_parked() {
-            let _ = respond_to.send(ResetSessionOutcome::Failed {
+            _ = respond_to.send(ResetSessionOutcome::Failed {
                 message: "an approval is waiting for an answer; resolve it before clearing the conversation".into(),
             });
             return Ok(());
@@ -563,7 +563,7 @@ impl Session {
                     attachments: Vec::new(),
                 })
                 .await;
-            let _ = respond_to.send(ResetSessionOutcome::Failed {
+            _ = respond_to.send(ResetSessionOutcome::Failed {
                 message: "a subagent is still running; wait for it to finish before clearing the conversation".into(),
             });
             return Ok(());
@@ -587,7 +587,7 @@ impl Session {
                     attachments: Vec::new(),
                 })
                 .await;
-            let _ = respond_to.send(ResetSessionOutcome::Failed {
+            _ = respond_to.send(ResetSessionOutcome::Failed {
                 message: "agent work is still in flight; wait for it to finish before clearing the conversation".into(),
             });
             return Ok(());
@@ -685,7 +685,7 @@ impl Session {
                         initiator: None,
                     })
                     .await;
-                let _ = respond_to.send(ResetSessionOutcome::Reset {
+                _ = respond_to.send(ResetSessionOutcome::Reset {
                     new_acp_session_id: new_id.0.to_string(),
                 });
                 return Ok(());
@@ -738,7 +738,7 @@ impl Session {
         } else {
             ResetSessionOutcome::Failed { message }
         };
-        let _ = respond_to.send(outcome);
+        _ = respond_to.send(outcome);
         Ok(())
     }
 

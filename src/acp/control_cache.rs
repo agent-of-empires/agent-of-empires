@@ -391,7 +391,7 @@ impl ControlStateCache {
         std::thread::spawn(move || {
             gate.write(|| {
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv();
+                _ = release_rx.recv();
             });
         });
         held_rx
@@ -565,7 +565,7 @@ fn fold_pages(
                 }
                 _ => {}
             }
-            let _ = state.apply_event(seq, event);
+            _ = state.apply_event(seq, event);
             last_seq = seq;
             replayed += 1;
         }
@@ -715,7 +715,7 @@ mod tests {
             let log = store.replay_from("s-1", 0);
             let log_rows = log.len() as u64;
             for (seq, event) in log {
-                let _ = retained.apply_event(seq, event);
+                _ = retained.apply_event(seq, event);
             }
             assert_ne!(retained.sidebar_status(), Status::Waiting, "cap {cap}");
 
@@ -727,7 +727,7 @@ mod tests {
                 "cap {cap}: resumed from"
             );
             for (seq, event) in tail {
-                let _ = projected.apply_event(seq, event);
+                _ = projected.apply_event(seq, event);
             }
             assert_eq!(
                 comparable(&projected),
@@ -918,7 +918,7 @@ mod tests {
         let (ControlFold { state, .. }, _) = hydrate(&store, "s-1", claude(), None, None, &gate);
         let mut full = seed();
         for (seq, event) in (1..).zip(new_log) {
-            let _ = full.apply_event(seq, event);
+            _ = full.apply_event(seq, event);
         }
         assert_eq!(comparable(&state), comparable(&full));
 
@@ -1011,7 +1011,7 @@ mod tests {
         assert!(state.steering && state.turn_active);
         let mut full = seed();
         for (seq, event) in store.replay_from("s-1", 0) {
-            let _ = full.apply_event(seq, event);
+            _ = full.apply_event(seq, event);
         }
         assert_eq!(comparable(&state), comparable(&full));
 
@@ -1126,7 +1126,7 @@ mod tests {
 
         let mut full = seed();
         for (seq, event) in store.replay_from("s-1", 0) {
-            let _ = full.apply_event(seq, event);
+            _ = full.apply_event(seq, event);
         }
         for (name, fold) in [("seed", seeded), ("hydrate", hydrated)] {
             assert_eq!(fold.last_seq, head, "{name}");

@@ -223,7 +223,7 @@ pub(super) async fn establish(
         Ok(hello) => hello,
         Err(error) => {
             if let Some(tx) = ctx.ready_tx.lock().await.take() {
-                let _ = tx.send(Err(AcpError::IncompatibleAgent(Box::new(error))));
+                _ = tx.send(Err(AcpError::IncompatibleAgent(Box::new(error))));
             }
             return Ok(None);
         }
@@ -293,7 +293,7 @@ pub(super) async fn establish(
     // Ready now: session/load can replay a whole transcript and must stay
     // outside the handshake timeout (#2276).
     if let Some(tx) = ctx.ready_tx.lock().await.take() {
-        let _ = tx.send(Ok(()));
+        _ = tx.send(Ok(()));
     }
 
     let mcp_servers = mcp_config::filter_for_capabilities(
@@ -793,7 +793,7 @@ impl Session {
         ) {
             match mode_config_id(options) {
                 Some(config_id) => {
-                    let _ = apply_config_default(
+                    _ = apply_config_default(
                         &self.connection,
                         &self.shared.event_tx,
                         id.clone(),

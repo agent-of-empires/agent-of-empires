@@ -228,7 +228,7 @@ impl HomeDir {
 
     fn stop_daemon(&self) {
         if self.daemon_pid_file().exists() {
-            let _ = std::process::Command::new(env!("CARGO_BIN_EXE_aoe"))
+            _ = std::process::Command::new(env!("CARGO_BIN_EXE_aoe"))
                 .args(["serve", "--stop"])
                 .env("HOME", self.0.path())
                 .env("XDG_CONFIG_HOME", self.0.path().join(".config"))

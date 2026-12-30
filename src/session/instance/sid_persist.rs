@@ -1099,7 +1099,10 @@ mod tests {
         let (_temp, _home, storage) = seeded(profile, &[&inst]);
 
         let expected = expected_state(&inst.tool, Some(VALID_SID), inst.resume_intent.clone());
-        let _ = inst.persist_session_id(profile, &expected);
+        assert_eq!(
+            inst.persist_session_id(profile, &expected),
+            SidPersistOutcome::Published
+        );
         assert_eq!(
             inst.resume_intent,
             ResumeIntent::Use(VALID_SID.into()),
@@ -1107,7 +1110,10 @@ mod tests {
         );
         inst.identity_publisher_launched = true;
         let expected = expected_state(&inst.tool, Some(VALID_SID), inst.resume_intent.clone());
-        let _ = inst.persist_session_id(profile, &expected);
+        assert_eq!(
+            inst.persist_session_id(profile, &expected),
+            SidPersistOutcome::Published
+        );
         assert_eq!(inst.resume_intent, ResumeIntent::Default);
         assert_eq!(
             storage.load().unwrap()[0].resume_intent,
@@ -1136,7 +1142,7 @@ mod tests {
             }
 
             fn create_named(name: String) -> Self {
-                let _ = crate::tmux::tmux_command()
+                _ = crate::tmux::tmux_command()
                     .args(["kill-session", "-t", &name])
                     .output();
                 let status = crate::tmux::tmux_command()
@@ -1154,7 +1160,7 @@ mod tests {
 
         impl Drop for TmuxSession {
             fn drop(&mut self) {
-                let _ = crate::tmux::tmux_command()
+                _ = crate::tmux::tmux_command()
                     .args(["kill-session", "-t", &self.0])
                     .output();
             }

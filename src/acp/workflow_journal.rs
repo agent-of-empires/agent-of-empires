@@ -333,7 +333,9 @@ impl Follower {
         if let Some((stop, tailer)) = self.tailers.remove(agent_id) {
             stop.cancel();
             if let Some(tailer) = tailer {
-                let _ = tailer.await;
+                if let Err(error) = tailer.await {
+                    tracing::warn!(target: "acp.protocol", %error, agent_id, "workflow agent tailer failed before completion");
+                }
             }
         }
     }

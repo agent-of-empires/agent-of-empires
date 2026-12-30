@@ -114,7 +114,7 @@ async fn shim_agent_round_trips_approval_allow() {
         }
     }
 
-    let _ = client.shutdown().await;
+    _ = client.shutdown().await;
 
     let saw_request = events
         .iter()
@@ -249,7 +249,7 @@ async fn shim_agent_round_trips_a_question_option_list() {
         }
     }
 
-    let _ = client.shutdown().await;
+    _ = client.shutdown().await;
 
     assert!(was_choice, "option list should classify as a question");
     assert_eq!(
@@ -368,7 +368,7 @@ async fn shim_agent_sees_a_dismissed_question_as_cancelled() {
         }
     }
 
-    let _ = client.shutdown().await;
+    _ = client.shutdown().await;
 
     assert!(
         events.iter().any(|e| match e {
@@ -467,7 +467,7 @@ async fn shim_agent_round_trips_fs() {
         }
     }
 
-    let _ = client.shutdown().await;
+    _ = client.shutdown().await;
 
     let saw_read = events.iter().any(|e| match e {
         Event::AgentMessageChunk { text, .. } => text.starts_with("fs_read=hello from shim"),

@@ -26,13 +26,13 @@ impl TmuxTestSession {
 
 impl Drop for TmuxTestSession {
     fn drop(&mut self) {
-        let _ = crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_command().args([
+        _ = crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_command().args([
             "kill-session",
             "-t",
             &self.name,
         ]));
         // Never panics: the test may already be unwinding.
-        let _ = wait_for_settled_server();
+        _ = wait_for_settled_server();
     }
 }
 
@@ -200,9 +200,11 @@ pub(crate) fn pane_pipe_pid_supported(pane: &str) -> bool {
         .expect("probe pipe-pane");
     assert!(probe.status.success());
     let supported = !pane_field(pane, "#{pane_pipe_pid}").is_empty();
-    let _ = crate::tmux::tmux_command()
+    assert!(crate::tmux::tmux_command()
         .args(["pipe-pane", "-t", pane])
-        .output();
+        .status()
+        .expect("close the test probe pipe")
+        .success());
     supported
 }
 
@@ -335,7 +337,7 @@ pub fn watch_drafts(pane: &str) -> std::sync::mpsc::Receiver<()> {
 pub(crate) fn observe_draft(pane: &str) {
     for (watched, tx) in DRAFT_WATCHERS.lock().unwrap().iter() {
         if watched == pane {
-            let _ = tx.send(());
+            _ = tx.send(());
         }
     }
     for hook in take_hooks(&DRAFT_SEEN_HOOKS, pane) {

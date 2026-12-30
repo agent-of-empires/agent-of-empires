@@ -332,7 +332,7 @@ impl Shared {
 
     pub(super) async fn emit(&self, event: Event) {
         self.observe_turn_text(&event);
-        let _ = self.event_tx.send(event).await;
+        _ = self.event_tx.send(event).await;
     }
 
     pub(super) fn observe_turn_text(&self, event: &Event) {
@@ -363,11 +363,13 @@ impl Shared {
             for event in preceding {
                 let send = event_tx.send(event);
                 #[cfg(not(test))]
-                let _ = send.await;
+                {
+                    _ = send.await;
+                }
                 #[cfg(test)]
                 {
                     tokio::pin!(send);
-                    let _ = std::future::poll_fn(|cx| {
+                    _ = std::future::poll_fn(|cx| {
                         let poll = std::future::Future::poll(send.as_mut(), cx);
                         if poll.is_pending() {
                             waiting.notify_one();
@@ -377,14 +379,16 @@ impl Shared {
                     .await;
                 }
             }
-            let _ = event_tx
+            _ = event_tx
                 .send(Event::Stopped {
                     reason,
                     initiator: None,
                 })
                 .await;
         });
-        let _ = publication.await;
+        if let Err(error) = publication.await {
+            tracing::warn!(target: "acp.protocol", %error, "terminal event publication task failed");
+        }
     }
 
     /// Publish the native session the lifecycle selected and apply the

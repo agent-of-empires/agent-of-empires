@@ -139,7 +139,7 @@ async fn handle(
             "login ended".into()
         },
     };
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(Message::Close(Some(close)))).await;
+    _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(Message::Close(Some(close)))).await;
 }
 
 async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>, q: AcpWsQuery) {
@@ -195,7 +195,7 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
     let Some(replay_count) =
         drain_replay_into_socket(socket, drain, &mut folds, &state.session_service).await
     else {
-        let _ = socket
+        _ = socket
             .send(Message::Close(Some(replay_incomplete_close())))
             .await;
         return;
@@ -292,7 +292,8 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
                         // the updated snapshot.
                         if frame.seq > last_applied_seq {
                             last_applied_seq = frame.seq;
-                            let _ = reduced.apply_event(frame.seq, (*frame.event).clone());
+                            // A terminal approval event may outlive its request in retained history.
+                            _ = reduced.apply_event(frame.seq, (*frame.event).clone());
                         }
                         if projects_control_state(&frame.event)
                             && !send_reduced_state(socket, &session_id, last_applied_seq, &reduced, &mut cold).await
@@ -323,9 +324,9 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
                             "kind": "lagged",
                             "skipped": skipped,
                         });
-                        let _ = socket
-                            .send(Message::Text(gap.to_string().into()))
-                            .await;
+                        if socket.send(Message::Text(gap.to_string().into())).await.is_err() {
+                            break;
+                        }
                         // Rebuild both folds before a later Stop reaches missed terminals.
                         let folded = transcript.last_seq();
                         let mut rebuilt = AcpState::new(
@@ -400,7 +401,7 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
 
     debug!(target: "acp.ws", session = %session_id, "agent ws disconnected");
     let close_frame = replay_incomplete.then(replay_incomplete_close);
-    let _ = socket.send(Message::Close(close_frame)).await;
+    _ = socket.send(Message::Close(close_frame)).await;
 }
 
 /// Close frame telling the client to reconnect and replay again.
@@ -820,14 +821,22 @@ fn cold_connect_seeds(
     Ok(cold)
 }
 
-async fn send_cursor_lost(socket: &mut WebSocket, since: u64, lowest: Option<u64>, highest: u64) {
+async fn send_cursor_lost(
+    socket: &mut WebSocket,
+    since: u64,
+    lowest: Option<u64>,
+    highest: u64,
+) -> bool {
     let frame = serde_json::json!({
         "kind": "cursor_outside_retained_history",
         "since": since,
         "lowest_seq": lowest,
         "highest_seq": highest,
     });
-    let _ = socket.send(Message::Text(frame.to_string().into())).await;
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .is_ok()
 }
 
 /// Replay the retained history page by page, fold it into both projections, and (unless the
@@ -851,7 +860,9 @@ async fn drain_replay_into_socket(
         if let Some((lowest, highest)) = drain.cursor_lost.take() {
             loss_reported = true;
             forwarded_since_report = false;
-            send_cursor_lost(socket, since, lowest, highest).await;
+            if !send_cursor_lost(socket, since, lowest, highest).await {
+                return Some(sent);
+            }
         }
         for (seq, event) in to_forward {
             let frame = AcpBroadcastFrame {
@@ -879,7 +890,7 @@ async fn drain_replay_into_socket(
     if drain.incomplete {
         // The client's cursor follows the frames forwarded since the last loss notice.
         if forwarded_since_report {
-            send_cursor_lost(socket, since, None, drain.forwarded_through).await;
+            _ = send_cursor_lost(socket, since, None, drain.forwarded_through).await;
         }
         return None;
     }
@@ -955,7 +966,8 @@ fn fold_connect_history(
         let forward = (seq > forward_after && forwards(&event)).then(|| (seq, event.clone()));
         if seq > folds.last_applied_seq {
             folds.last_applied_seq = seq;
-            let _ = folds.reduced.apply_event(seq, event);
+            // Retained pages may contain a resolution without its approval request.
+            _ = folds.reduced.apply_event(seq, event);
         }
         to_forward.extend(forward);
     }
@@ -1124,7 +1136,7 @@ async fn send_transcript_delta(
 pub fn publish(state: &AppState, frame: AcpBroadcastFrame) {
     // Discard the receiver count; broadcast::Sender::send is best-effort
     // and ignores send-with-no-receivers.
-    let _ = state.acp_events_tx.send(frame);
+    _ = state.acp_events_tx.send(frame);
 }
 
 /// Push-notification trigger for "agent needs your approval." Called by the worker
@@ -2286,7 +2298,7 @@ mod tests {
         state.shutdown.cancel();
         drop(socket);
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]
@@ -2316,7 +2328,7 @@ mod tests {
         state.shutdown.cancel();
         drop(socket);
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]
@@ -2347,7 +2359,7 @@ mod tests {
         state.shutdown.cancel();
         drop(socket);
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]
@@ -2415,7 +2427,7 @@ mod tests {
             state.shutdown.cancel();
             drop(socket);
             server.abort();
-            let _ = server.await;
+            assert!(server.await.unwrap_err().is_cancelled());
         }
     }
 
@@ -2538,7 +2550,7 @@ mod tests {
         state.shutdown.cancel();
         drop(socket);
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     /// Drain a 4-row history two rows at a time; `between` runs after each page snapshot.
@@ -2778,7 +2790,7 @@ mod tests {
             );
             drop(socket);
             server.abort();
-            let _ = server.await;
+            assert!(server.await.unwrap_err().is_cancelled());
         }
     }
 
@@ -2819,7 +2831,7 @@ mod tests {
         assert_eq!(transcript["rows"].as_array().unwrap().len(), 4);
         drop(socket);
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]
@@ -2874,9 +2886,10 @@ mod tests {
                         )
                         .await;
                         assert!(done.is_none());
-                        let _ = socket
+                        socket
                             .send(Message::Close(Some(replay_incomplete_close())))
-                            .await;
+                            .await
+                            .unwrap();
                     })
                 }),
             );
@@ -2918,7 +2931,7 @@ mod tests {
                 "{kinds:?}"
             );
             server.abort();
-            let _ = server.await;
+            assert!(server.await.unwrap_err().is_cancelled());
         }
     }
 
@@ -2984,7 +2997,7 @@ mod tests {
             rows.push(state.acp_event_store.rows_read() - before);
             drop(socket);
             server.abort();
-            let _ = server.await;
+            assert!(server.await.unwrap_err().is_cancelled());
         }
         assert!(
             rows[1] <= 2 * crate::acp::control_cache::CHECKPOINT_INTERVAL,
@@ -3127,7 +3140,7 @@ mod tests {
             } else {
                 transcript.apply_event(seq, &event);
             }
-            let _ = reduced.apply_event(seq, event);
+            _ = reduced.apply_event(seq, event);
         }
         let mut wire = serde_json::to_value(&reduced).unwrap();
         wire["prompt_failed"] = reduced.prompt_failed().into();
@@ -3165,7 +3178,7 @@ mod tests {
         .expect("expected a snapshot");
         drop(socket);
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
         (reduced.expect("reduced_state first"), snapshot, raw, kinds)
     }
 
@@ -3300,7 +3313,7 @@ mod tests {
             assert!(first["event"].get(live).is_some(), "{query}: {first}");
             drop(socket);
             server.abort();
-            let _ = server.await;
+            assert!(server.await.unwrap_err().is_cancelled());
         }
     }
 
@@ -3379,7 +3392,7 @@ mod tests {
             Some(CLOSE_CODE_TRY_AGAIN_LATER)
         );
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     /// The clear path reuses the tag helpers, so a drift here would silently fail to

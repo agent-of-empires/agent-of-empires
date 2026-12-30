@@ -722,7 +722,9 @@ mod tests {
         .await;
         state.runtime.work.drain().await;
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "{error}");
+        }
         if let Err(payload) = outcome {
             std::panic::resume_unwind(payload);
         }
@@ -778,7 +780,9 @@ mod tests {
             }
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             serve.abort();
-            let _ = serve.await;
+            if let Err(error) = serve.await {
+                assert!(error.is_cancelled(), "{error}");
+            }
         }
     }
 
@@ -883,7 +887,9 @@ mod tests {
             let _endpoint = EnvGuard::set(&[("AOE_DAEMON_URL", format!("http://{address}"))]);
             let result = run_update("acme.old", true).await;
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "{error}");
+            }
             let error = result.unwrap_err();
             assert!(
                 matches!(

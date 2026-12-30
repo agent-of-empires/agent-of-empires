@@ -73,7 +73,10 @@ pub struct WorkerRecord {
 }
 
 impl WorkerRecord {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The worker record captures launch inputs and ownership in one snapshot"
+    )]
     pub fn new(
         session_id: String,
         pid: u32,
@@ -304,7 +307,7 @@ pub(crate) fn register_runner(record: &WorkerRecord) -> Result<tokio::net::UnixL
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o600))?;
         if let Err(error) = save_unlocked(record) {
-            let _ = std::fs::remove_file(&control);
+            _ = std::fs::remove_file(&control);
             return Err(error);
         }
         Ok(listener)
@@ -457,18 +460,18 @@ pub fn mark_restart_pending(session_id: &str, generation: u64) {
     };
     // Published by rename so a claim can never see a half-written marker.
     let staged = path.with_extension(format!("restart.tmp-{}", std::process::id()));
-    if let Err(error) = std::fs::write(&staged, generation.to_string()) {
+    let publish = || -> std::io::Result<()> {
+        std::fs::write(&staged, generation.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&staged, &path)
+    };
+    if let Err(error) = publish() {
         warn!(target: "acp.registry", session = %session_id, %error, "failed to write restart marker");
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600));
-    }
-    if let Err(error) = std::fs::rename(&staged, &path) {
-        warn!(target: "acp.registry", session = %session_id, %error, "failed to write restart marker");
-        let _ = std::fs::remove_file(&staged);
+        _ = std::fs::remove_file(&staged);
     }
 }
 
@@ -484,7 +487,9 @@ pub fn claim_restart_marker(session_id: &str) -> Option<Option<u64>> {
     let claim = path.with_extension(format!("restart.claim-{}", std::process::id()));
     std::fs::rename(&path, &claim).ok()?;
     let generation = crate::process::worker::read_restart_marker(&claim);
-    let _ = std::fs::remove_file(&claim);
+    if let Err(error) = std::fs::remove_file(&claim) {
+        warn!(target: "acp.registry", session = %session_id, %error, "failed to remove claimed restart marker");
+    }
     Some(generation)
 }
 
@@ -495,7 +500,11 @@ pub fn take_restart_marker(session_id: &str, generation: u64) -> bool {
 
 pub fn clear_restart_marker(session_id: &str) {
     if let Ok(path) = restart_marker_path(session_id) {
-        let _ = std::fs::remove_file(&path);
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                warn!(target: "acp.registry", session = %session_id, %error, "failed to clear restart marker");
+            }
+        }
     }
 }
 
@@ -530,7 +539,14 @@ pub(crate) fn acquire_registry_lock(session_id: &str) -> Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = lock_file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        lock_file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| {
+                format!(
+                    "setting owner-only permissions on registry lock {}",
+                    lock_path.display()
+                )
+            })?;
     }
     lock_file
         .lock_exclusive()
@@ -639,7 +655,7 @@ fn retire_record_files(session_id: &str) -> Result<()> {
     std::fs::File::open(workers_dir()?)?.sync_all()?;
     let log = log_path_for(session_id)?;
     if matches!(std::fs::metadata(&log), Ok(metadata) if metadata.len() == 0) {
-        let _ = std::fs::remove_file(log);
+        _ = std::fs::remove_file(log);
     }
     Ok(())
 }
@@ -1039,7 +1055,7 @@ mod tests {
         struct Member(crate::process::PrimeProcessIdentity);
         impl Drop for Member {
             fn drop(&mut self) {
-                let _ = crate::process::fence_processes(
+                _ = crate::process::fence_processes(
                     std::slice::from_ref(&self.0),
                     std::time::Duration::ZERO,
                 );
@@ -1219,7 +1235,7 @@ mod tests {
         impl Drop for OwnedGroup {
             fn drop(&mut self) {
                 crate::process::worker::kill_process_group(self.0.id());
-                let _ = self.0.wait();
+                _ = self.0.wait();
             }
         }
         for member in [false, true] {
@@ -1279,7 +1295,7 @@ mod tests {
             fn drop(&mut self) {
                 if let Some(mut leader) = self.0.take() {
                     crate::process::worker::kill_process_group(leader.id());
-                    let _ = leader.wait();
+                    _ = leader.wait();
                 }
             }
         }
@@ -1363,8 +1379,8 @@ mod tests {
 
     impl Drop for KillOnDrop {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            _ = self.0.kill();
+            _ = self.0.wait();
         }
     }
 

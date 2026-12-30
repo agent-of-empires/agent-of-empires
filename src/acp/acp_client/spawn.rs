@@ -730,7 +730,7 @@ pub(super) async fn kill_agent(
     agent: &mut tokio::process::Child,
 ) -> Option<std::process::ExitStatus> {
     signal_group(agent);
-    let _ = agent.kill().await;
+    _ = agent.kill().await;
     agent.try_wait().ok().flatten()
 }
 
@@ -773,7 +773,7 @@ impl Drop for InProcAgent {
             }
             Err(_) => {
                 if let Ok(mut child) = child.try_lock() {
-                    let _ = child.start_kill();
+                    _ = child.start_kill();
                 }
                 drop(lease);
             }
@@ -859,9 +859,7 @@ mod tests {
         }
 
         // #1089: a renamed project path is typed, not a bare ENOENT.
-        let missing =
-            std::env::temp_dir().join(format!("aoe-test-missing-cwd-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&missing);
+        let missing = empty.path().join("missing");
         let mut config = env_test_spawn_config(missing.clone());
         config.spec.command = "/bin/true".into();
         match AcpClient::spawn(config, AcpSessionId("s-1".into())).await {
@@ -1222,7 +1220,7 @@ mod tests {
                 starts.then(|| "sid-1".to_string()),
                 "load_session={load_session} require_load={require_load}"
             );
-            let _ = client.shutdown().await;
+            client.shutdown().await.unwrap();
         }
     }
 
@@ -1342,7 +1340,7 @@ printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"no"}}\n' "$id
                 client.as_ref().err()
             );
             if let Ok(client) = client {
-                let _ = client.shutdown().await;
+                client.shutdown().await.unwrap();
             }
         }
     }
@@ -1399,7 +1397,7 @@ printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"no"}}\n' "$id
             "{kinds:?}"
         );
         assert_eq!(kinds[1], "stopped:stored_session_rejected");
-        let _ = client.shutdown().await;
+        client.shutdown().await.unwrap();
 
         // #3514: a limit hit at `session/new` parks the session instead of
         // failing startup and burning the restart budget.
@@ -1417,7 +1415,7 @@ printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"no"}}\n' "$id
             .await;
             let kinds = terminal_events(&mut client).await;
             assert_eq!(kinds, ["rate_limit:rate_limit", "stopped:rate_limited"]);
-            let _ = client.shutdown().await;
+            client.shutdown().await.unwrap();
         }
     }
 }

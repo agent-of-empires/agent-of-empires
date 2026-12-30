@@ -774,7 +774,7 @@ struct CancelOrderedRequest {
 impl Drop for CancelOrderedRequest {
     fn drop(&mut self) {
         if !self.settled.swap(true, Ordering::AcqRel) {
-            let _ = self.connection.send_cancel_request(self.id.clone());
+            _ = self.connection.send_cancel_request(self.id.clone());
         }
     }
 }
@@ -840,7 +840,7 @@ where
             if let Ok(response) = result.as_ref() {
                 ingress.resolve(Some(generation), native_id(response));
             }
-            let _ = tx.send(result);
+            _ = tx.send(result);
             Ok(())
         })
         .map_err(SessionRequestError::Refused)?;

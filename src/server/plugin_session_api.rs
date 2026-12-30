@@ -1223,7 +1223,7 @@ async fn append_transcript(
         .acp_supervisor
         .observe_stored_seq(&req.session_id, last_seq);
     for (offset, event) in events.into_iter().enumerate() {
-        let _ = deps
+        _ = deps
             .acp_events_tx
             .send(crate::acp::protocol::AcpBroadcastFrame {
                 session_id: req.session_id.clone(),
@@ -3382,7 +3382,9 @@ mod tests {
             );
             crate::session::config::update_config(|c| c.host_hooks.before_start = vec![hook])
                 .unwrap();
-            let _ = std::fs::remove_file(&counter);
+            if let Err(error) = std::fs::remove_file(&counter) {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            }
             let id = format!("sess-hook-msg-{n}");
             let mut row = Instance::new("login", project.to_str().unwrap());
             row.id = id.clone();

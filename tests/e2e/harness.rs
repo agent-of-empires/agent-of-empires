@@ -456,7 +456,6 @@ pub struct TuiTestHarness {
 /// The CSI-u encoding is self-delimiting and decodes to the same Esc press.
 const ESCAPE_CSI_U: &[&str] = &["1b", "5b", "32", "37", "75"];
 
-#[allow(dead_code)]
 impl TuiTestHarness {
     /// Create a new harness with an isolated `$HOME`, a `fake-agent` PATH stub,
     /// and `fake-agent` as the default tool.
@@ -914,7 +913,11 @@ last_seen_version = "{}"
     fn build_tmux_command(&mut self, args: &[&str], cols: &str, rows: &str) -> String {
         let runtime_state = self.home_dir.path().join("runtime-state");
         // A respawned TUI must not read as ready before its first draw.
-        let _ = std::fs::remove_file(&runtime_state);
+        match std::fs::remove_file(&runtime_state) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove stale runtime state: {error}"),
+        }
         let mut aoe_cmd = format!(
             "env AOE_E2E_RUNTIME_STATE={} {}",
             shell_words::quote(runtime_state.to_str().expect("runtime state path")),
@@ -986,6 +989,7 @@ last_seen_version = "{}"
         unset.chain(set).collect::<Vec<_>>().join(" ")
     }
 
+    #[cfg(unix)]
     pub fn spawn_peer_tui(&self, name: &str) {
         let binary = self.binary_path.to_str().expect("binary path");
         self.tmux_new_detached(name, &format!("env {} {binary}", self.pane_env_policy()));
@@ -1743,7 +1747,7 @@ last_seen_version = "{}"
     }
 
     pub fn tmux_kill_session(&self, name: &str) {
-        let _ = self.tmux().args(["kill-session", "-t", name]).output();
+        self.tmux_ok(&["kill-session", "-t", name], "kill tmux session");
     }
 
     /// Send a key without the input barrier used by ordinary TUI interactions.
@@ -1776,7 +1780,7 @@ last_seen_version = "{}"
 
     /// Tear down every session on this test's private tmux socket.
     fn kill_server(&self) {
-        let _ = Command::new("tmux")
+        _ = Command::new("tmux")
             .arg("-S")
             .arg(&self.socket_path)
             .arg("kill-server")
@@ -1802,13 +1806,13 @@ fn assert_exit(output: &Output, code: i32, args: &[&str]) -> String {
 impl Drop for TuiTestHarness {
     fn drop(&mut self) {
         if self.stop_daemon_on_drop || self.spawned {
-            let _ = self.cli_command(&["acp", "stop", "--all"]).output();
+            _ = self.cli_command(&["acp", "stop", "--all"]).output();
         }
         if self.stop_daemon_on_drop
             || self.spawned
             || app_dir_in(self.home_dir.path()).join("serve.pid").exists()
         {
-            let _ = self.cli_command(&["serve", "--stop"]).output();
+            _ = self.cli_command(&["serve", "--stop"]).output();
         }
         // Reap all sessions on this private socket, including CLI-created panes.
         self.kill_server();

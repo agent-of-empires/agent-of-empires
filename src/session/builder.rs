@@ -1292,7 +1292,7 @@ fn cleanup_workspace(
     }
     if info.cleanup_on_delete && !protection.references_path(Path::new(&info.workspace_dir)) {
         // Retain anything that worktree cleanup could not safely remove.
-        let _ = std::fs::remove_dir(&info.workspace_dir);
+        _ = std::fs::remove_dir(&info.workspace_dir);
     }
 }
 
@@ -2868,7 +2868,7 @@ mod tests {
         let provisioned = std::path::PathBuf::from(&result.instance.project_path);
         assert!(provisioned.exists());
         assert!(super::super::scratch::is_scratch_path(&provisioned));
-        let _ = std::fs::remove_dir_all(&provisioned);
+        std::fs::remove_dir_all(&provisioned).expect("remove the provisioned scratch directory");
 
         params.worktree_enabled = true;
         params.worktree_branch = Some("feat".to_string());

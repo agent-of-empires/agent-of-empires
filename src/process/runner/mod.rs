@@ -376,8 +376,7 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
                 session = %session_id,
                 "shutdown signal received; terminating agent"
             );
-            let _ = agent_child.start_kill();
-            let _ = agent_child.wait().await;
+            kill_and_reap_agent(&mut agent_child, &session_id).await;
         }
         _ = shared.fatal_triggered() => {
             warn!(
@@ -385,8 +384,7 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
                 session = %session_id,
                 "fatal runner state detected; terminating agent"
             );
-            let _ = agent_child.start_kill();
-            let _ = agent_child.wait().await;
+            kill_and_reap_agent(&mut agent_child, &session_id).await;
         }
         reason = &mut watchdog_rx => {
             if let Ok(reason) = reason {
@@ -401,8 +399,7 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
             debug_assert!(terminate_runner);
             // The daemon may already have spawned a replacement; never unlink it.
             preserve_registry = true;
-            let _ = agent_child.start_kill();
-            let _ = agent_child.wait().await;
+            kill_and_reap_agent(&mut agent_child, &session_id).await;
         }
     }
 
@@ -456,7 +453,8 @@ async fn run_watchdog(
                 session = %session_id,
                 "detached past retention with no daemon; self-terminating"
             );
-            let _ = tx.send(WatchdogShutdown::DetachedRetentionExpired);
+            // A dropped receiver means the main loop is already shutting down.
+            _ = tx.send(WatchdogShutdown::DetachedRetentionExpired);
             return;
         }
 
@@ -472,7 +470,7 @@ async fn run_watchdog(
                     session = %session_id,
                     "registry record now owned by a different pid; superseded, self-terminating"
                 );
-                let _ = tx.send(WatchdogShutdown::Superseded);
+                _ = tx.send(WatchdogShutdown::Superseded);
                 return;
             }
             RunnerRecordState::Missing => {
@@ -489,11 +487,20 @@ async fn run_watchdog(
                         session = %session_id,
                         "registry record gone; abandoned, self-terminating"
                     );
-                    let _ = tx.send(WatchdogShutdown::RecordMissing);
+                    _ = tx.send(WatchdogShutdown::RecordMissing);
                     return;
                 }
             }
         }
+    }
+}
+
+async fn kill_and_reap_agent(agent_child: &mut Child, session_id: &str) {
+    if let Err(error) = agent_child.start_kill() {
+        warn!(target: "acp.runner", session = %session_id, %error, "agent kill failed");
+    }
+    if let Err(error) = agent_child.wait().await {
+        warn!(target: "acp.runner", session = %session_id, %error, "agent wait failed");
     }
 }
 
@@ -520,9 +527,12 @@ async fn self_terminate_agent_tree(
     if let Some(agent_pid) = agent_child.id() {
         use nix::sys::signal::{kill, Signal};
         use nix::unistd::Pid;
-        let _ = kill(Pid::from_raw(agent_pid as i32), Signal::SIGTERM);
+        _ = kill(Pid::from_raw(agent_pid as i32), Signal::SIGTERM);
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), agent_child.wait()).await;
+    // Only a grace period; native cleanup and the final group kill still run on timeout.
+    if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(2), agent_child.wait()).await {
+        warn!(target: "acp.runner", session = %session_id, %error, "agent wait failed during TERM grace period");
+    }
 
     let cleanup_record = record.clone();
     let cleanup_proven = loop {
@@ -553,9 +563,15 @@ async fn self_terminate_agent_tree(
         warn!(target: "acp.runner", session = %session_id, "settled runner record could not be retired");
     }
     // Kill only the runner's own group after retaining or retiring its evidence.
-    if !crate::process::worker::kill_own_process_group_if_leader(own_pid) {
-        let _ = agent_child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), agent_child.wait()).await;
+    if !crate::process::worker::kill_own_process_group_if_leader(own_pid)
+        && tokio::time::timeout(
+            Duration::from_secs(2),
+            kill_and_reap_agent(agent_child, session_id),
+        )
+        .await
+        .is_err()
+    {
+        warn!(target: "acp.runner", session = %session_id, "timed out reaping the agent after SIGKILL");
     }
 }
 
@@ -717,33 +733,46 @@ fn init_runner_logging(session_id: &str) -> Result<()> {
 
 fn append_log_line(path: &Path, line: &str) {
     use std::io::Write;
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    else {
+    let Ok(mut f) = runner_log_options().open(path) else {
         return;
     };
     let ts =
         crate::time::Timestamp::now().to_rfc3339_opts(crate::time::SecondsFormat::Millis, true);
-    let _ = writeln!(f, "[{ts}] {line}");
+    _ = writeln!(f, "[{ts}] {line}");
 }
 
 fn open_log_file(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    let file = runner_log_options()
         .open(path)
         .with_context(|| format!("opening runner log {}", path.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| {
+                format!(
+                    "setting owner-only permissions on runner log {}",
+                    path.display()
+                )
+            })?;
     }
+    #[cfg(not(unix))]
+    drop(file);
     Ok(())
+}
+
+fn runner_log_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options
 }
 
 #[cfg(test)]
@@ -944,8 +973,8 @@ mod tests {
                     break status;
                 }
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    _ = child.kill();
+                    _ = child.wait();
                     panic!("expired runner did not exit");
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

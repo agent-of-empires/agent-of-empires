@@ -628,7 +628,10 @@ pub fn last_event_at_for_topics(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the event key and its attachment columns explicit at the insert boundary"
+)]
 pub fn insert_attachment(
     conn: &Connection,
     schema: &Schema,
@@ -714,7 +717,10 @@ pub fn load_attachment(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the pending reference key and its attachment columns explicit at the insert boundary"
+)]
 pub fn insert_pending_attachment(
     conn: &Connection,
     schema: &Schema,
@@ -757,7 +763,6 @@ pub fn insert_pending_attachment(
     true
 }
 
-#[allow(clippy::type_complexity)]
 pub fn load_pending_attachments_for_ref(
     conn: &Connection,
     schema: &Schema,

@@ -5074,7 +5074,7 @@ mod tests {
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
         let (tx, mut routed) = tokio::sync::mpsc::unbounded_channel();
         let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, _id| {
-            let _ = tx.send(config.provider_routing);
+            _ = tx.send(config.provider_routing);
             Box::pin(async {
                 Err(crate::acp::acp_client::AcpError::Spawn(
                     "test launcher".into(),
@@ -6504,7 +6504,7 @@ mod tests {
             .into_response();
         let (status, json) = response_json(response).await?;
         assert_eq!(status, StatusCode::OK, "{json}");
-        let _ = spawner.await?;
+        _ = spawner.await?;
         tokio::time::timeout(Duration::from_secs(10), state.runtime.work.drain()).await?;
         let stored = crate::session::Storage::open_unwatched("default")?
             .load()?

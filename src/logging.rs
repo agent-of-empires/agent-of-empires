@@ -642,7 +642,7 @@ pub fn init_subscriber_with_options(
 
     match install_result {
         Ok(()) => {
-            let _ = ACTIVE_SINK.set(sink);
+            _ = ACTIVE_SINK.set(sink);
             let controller = Arc::new(FilterController {
                 inner: handle,
                 current: Mutex::new(filter),
@@ -681,8 +681,8 @@ fn write_raw_startup_marker(writer: &mut dyn Write) {
         crate::time::Timestamp::now().to_rfc3339(),
         env!("CARGO_PKG_VERSION"),
     );
-    let _ = writer.write_all(line.as_bytes());
-    let _ = writer.flush();
+    _ = writer.write_all(line.as_bytes());
+    _ = writer.flush();
 }
 
 /// Size-based rotating writer safe across processes. Buffers to `\n` so rotation never
@@ -714,19 +714,23 @@ impl SizeRotatingWriter {
             bytes_since_stat: 0,
             line_buf: Vec::with_capacity(1024),
         };
-        let _ = writer.check_rotation();
+        _ = writer.check_rotation();
         Ok(writer)
     }
 
     fn open_and_stat(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
         let meta = file.metadata()?;
         Ok((file, file_inode(&meta)))
@@ -740,7 +744,7 @@ impl SizeRotatingWriter {
         // Also stat near a small threshold so it is not overshot before the tick.
         let tick = STAT_TICK_BYTES.min(self.policy.max_size_bytes / 4).max(1);
         if self.bytes_since_stat >= tick || line.len() as u64 >= tick {
-            let _ = self.check_rotation();
+            _ = self.check_rotation();
             self.bytes_since_stat = 0;
         }
         self.file.write_all(line)
@@ -792,22 +796,26 @@ impl SizeRotatingWriter {
         // Re-stat under the lock so two racing processes do not both rotate.
         let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
         if size >= self.policy.max_size_bytes {
-            let _ = self.file.sync_all();
+            self.file.sync_all()?;
             let keep = self.policy.keep_count.max(1);
             for i in (1..keep).rev() {
                 let src = path_with_suffix(&self.path, &format!(".{i}"));
                 let dst = path_with_suffix(&self.path, &format!(".{}", i + 1));
-                let _ = std::fs::rename(&src, &dst);
+                match std::fs::rename(&src, &dst) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
             }
             let dst = path_with_suffix(&self.path, ".1");
-            let _ = std::fs::rename(&self.path, &dst);
+            std::fs::rename(&self.path, &dst)?;
             // Sweep indices above keep_count left behind when the user lowered it.
             let mut misses = 0;
             let mut i = u32::from(keep) + 1;
             while misses < 2 {
                 let p = path_with_suffix(&self.path, &format!(".{i}"));
                 if p.exists() {
-                    let _ = std::fs::remove_file(&p);
+                    _ = std::fs::remove_file(&p);
                     misses = 0;
                 } else {
                     misses += 1;
@@ -859,7 +867,7 @@ impl Write for SizeRotatingWriter {
 
 impl Drop for SizeRotatingWriter {
     fn drop(&mut self) {
-        let _ = self.flush();
+        _ = self.flush();
     }
 }
 
@@ -942,7 +950,10 @@ pub fn persist_runtime_filter(directive: &str, app_dir: &std::path::Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(target: "log.runtime", error = %e, "could not restrict runtime_filter.tmp permissions");
+            return;
+        }
     }
     if let Err(e) = std::fs::rename(&tmp, &path) {
         tracing::warn!(target: "log.runtime", error = %e, "could not rename runtime_filter");

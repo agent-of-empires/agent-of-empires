@@ -75,11 +75,13 @@ tokio::task_local! {
 
 #[cfg(test)]
 fn observe_select_win(command: bool) {
-    let _ = SELECT_PROBE.try_with(|probe| {
+    _ = SELECT_PROBE.try_with(|probe| {
         let mut probe = probe.borrow_mut();
         if probe.armed {
             if let Some(winner) = probe.winner.take() {
-                let _ = winner.send(command);
+                winner
+                    .send(command)
+                    .expect("the test is waiting for the selected command");
             }
         }
     });
@@ -526,11 +528,11 @@ impl Session {
                 session_id,
                 respond_to,
             }) => {
-                let _ = respond_to.send(self.cancel_child(session_id).await);
+                _ = respond_to.send(self.cancel_child(session_id).await);
             }
             Some(ClientCmd::Cancel { expect, respond_to }) => {
                 if let Some(outcome) = self.shared.turns.begin_cancel(expect).refusal() {
-                    let _ = respond_to.send(Ok(outcome));
+                    _ = respond_to.send(Ok(outcome));
                     return Ok(Flow::Continue);
                 }
                 let claimed = self.shared.turns.current();
@@ -545,13 +547,13 @@ impl Session {
                 }
                 if let Err(e) = self.send_cancel_for(expect).await {
                     self.shared.turns.release_cancel(claimed);
-                    let _ = respond_to.send(Err(control_write_failed(&e)));
+                    _ = respond_to.send(Err(control_write_failed(&e)));
                     return Ok(Flow::Continue);
                 }
                 if !arm_first && !turn.flags.cancelling {
                     turn.start_cancel_grace(self.request_cancel().await);
                 }
-                let _ = respond_to.send(Ok(CancelOutcome::Requested));
+                _ = respond_to.send(Ok(CancelOutcome::Requested));
             }
             Some(ClientCmd::ForceStop) => {
                 warn!(
@@ -595,13 +597,13 @@ impl Session {
                     "conversation reset requested during in-flight prompt; refusing"
                 );
                 self.reject_busy(text, Vec::new()).await;
-                let _ = respond_to.send(ResetSessionOutcome::Failed {
+                _ = respond_to.send(ResetSessionOutcome::Failed {
                     message: "a turn is in flight; stop it before clearing the conversation".into(),
                 });
             }
             #[cfg(any(test, debug_assertions))]
             Some(ClientCmd::FlushForTest(done)) => {
-                let _ = done.send(());
+                _ = done.send(());
             }
             Some(ClientCmd::CloseSession(respond_to)) => {
                 crate::acp::acp_client::close::dispatch_close(

@@ -336,7 +336,7 @@ pub(super) async fn record_limit(
     let store = Arc::clone(&state.acp_event_store);
     let kind = info.kind.clone();
     let estimated = info.resets_at.is_none();
-    let _ = tokio::task::spawn_blocking(move || {
+    record_account_observation(move || {
         store.record_account_limit(
             &key,
             limited_until.as_millis(),
@@ -346,6 +346,12 @@ pub(super) async fn record_limit(
         );
     })
     .await;
+}
+
+async fn record_account_observation(record: impl FnOnce() + Send + 'static) {
+    if let Err(error) = tokio::task::spawn_blocking(record).await {
+        tracing::error!(target: "acp.supervisor", %error, "rate-limit account observation task failed");
+    }
 }
 
 /// The wake deadline chosen for a park and when it was observed.
@@ -532,7 +538,7 @@ pub(super) async fn note_auth_failure(state: &Arc<AppState>, row: &Instance) {
     };
     let store = Arc::clone(&state.acp_event_store);
     let id = row.id.clone();
-    let _ = tokio::task::spawn_blocking(move || record_auth_failure(&store, &key, &id, 0)).await;
+    record_account_observation(move || record_auth_failure(&store, &key, &id, 0)).await;
 }
 
 /// What a failed attempt says about its target: the launch itself reported a missing login or a
@@ -632,7 +638,7 @@ pub(crate) async fn clear_served_accounts(state: &Arc<AppState>) {
         .collect();
     let store = Arc::clone(&state.acp_event_store);
     let now_ms = Timestamp::now().as_millis();
-    let _ = tokio::task::spawn_blocking(move || note_served_turns(&store, &rows, now_ms)).await;
+    record_account_observation(move || note_served_turns(&store, &rows, now_ms)).await;
 }
 
 /// Per session on a limited account: that account and the newest event seq seen at the last
@@ -681,7 +687,7 @@ pub(crate) async fn note_failed_swap(
     let row = row.clone();
     let tool = tool.to_owned();
     let error = error.clone();
-    let _ = tokio::task::spawn_blocking(move || {
+    record_account_observation(move || {
         if let Some(key) = account_key_for(&row, &tool) {
             note_failed_attempt(&store, &key, &row.id, &error, attempt_ms);
         }
@@ -928,7 +934,7 @@ pub(super) async fn maybe_fail_over(
                 // target would otherwise go unrecorded and the next attempt reselect it.
                 let session = id.clone();
                 let noted = error.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                record_account_observation(move || {
                     note_failed_attempt(&store, &target_key, &session, &noted, now_ms)
                 })
                 .await;

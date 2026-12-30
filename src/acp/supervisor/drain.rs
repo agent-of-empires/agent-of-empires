@@ -510,7 +510,7 @@ impl<S: BroadcastSink> Drain<S> {
                             .filter(|handle| handle.lease == *lease)
                             .map(|handle| Arc::clone(&handle.client));
                         if let Some(client) = client {
-                            let _ = client.shutdown().await;
+                            _ = client.shutdown().await;
                         }
                         return (end, rate_limit_write);
                     }
@@ -999,7 +999,7 @@ impl<S: BroadcastSink> Drain<S> {
         };
         if !installed {
             // Whatever won owns the runner; release only this channel.
-            let _ = client.shutdown().await;
+            _ = client.shutdown().await;
             return None;
         }
         // The runner settled the lost channel's reverse calls, and the lost
@@ -1013,10 +1013,10 @@ impl<S: BroadcastSink> Drain<S> {
         );
         let open_tasks = self.sink.unresolved_background_task_launches(session_id);
         if !resumable.is_empty() {
-            let _ = client.resume_background_tailing(resumable).await;
+            _ = client.resume_background_tailing(resumable).await;
         }
         if !open_tasks.is_empty() {
-            let _ = client.resume_task_tailing(open_tasks).await;
+            _ = client.resume_task_tailing(open_tasks).await;
         }
         info!(
             target: "acp.supervisor",
@@ -1974,7 +1974,7 @@ async fn kill_wedged_runner(
         .is_some_and(|record| identity.owns_record(&record))
     {
         if let Ok(socket_path) = worker_registry::socket_path_for(session_id) {
-            let _ = std::fs::remove_file(socket_path);
+            _ = std::fs::remove_file(socket_path);
         }
     }
     control.forget(identity);
@@ -2007,7 +2007,7 @@ mod tests {
         let (release, held) = std::sync::mpsc::channel();
         supervisor.test_run_on_writer(move || {
             started.send(()).unwrap();
-            let _ = held.recv_timeout(Duration::from_secs(10));
+            held.recv_timeout(Duration::from_secs(10)).unwrap();
         });
         at_writer.recv_timeout(Duration::from_secs(5)).unwrap();
         supervisor.test_fill_write_queue();
@@ -2247,7 +2247,9 @@ mod tests {
             .restart_history
             .is_empty());
         drain.abort();
-        let _ = drain.await;
+        if let Err(error) = drain.await {
+            assert!(error.is_cancelled(), "{error}");
+        }
     }
 
     #[tokio::test]
@@ -4740,8 +4742,8 @@ exit 0
         struct Runner(std::process::Child);
         impl Drop for Runner {
             fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+                _ = self.0.kill();
+                _ = self.0.wait();
             }
         }
 
@@ -5101,8 +5103,8 @@ exit 0
         struct Runner(std::process::Child);
         impl Drop for Runner {
             fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+                _ = self.0.kill();
+                _ = self.0.wait();
             }
         }
 

@@ -127,7 +127,7 @@ async fn run(config: SpawnConfig, label: &str) -> Vec<Event> {
         .await
         .expect("spawn shim");
     let events = drive_one_turn(&mut client).await;
-    let _ = client.shutdown().await;
+    _ = client.shutdown().await;
     events
 }
 
@@ -274,7 +274,7 @@ async fn reset_reapplies_the_live_model_pick() {
         .await
         .unwrap();
     client.reset_session("/clear").await.unwrap();
-    let _ = client.shutdown().await;
+    _ = client.shutdown().await;
 
     let recorded = std::fs::read_to_string(&record_path).unwrap_or_default();
     let models: Vec<&str> = recorded
@@ -336,7 +336,7 @@ async fn second_reset_keeps_a_toggle_turned_off_after_the_first() {
         .unwrap();
     wait_for(7).await;
     client.reset_session("/clear").await.unwrap();
-    let _ = client.shutdown().await;
+    _ = client.shutdown().await;
 
     let recorded = std::fs::read_to_string(&record_path).unwrap_or_default();
     assert_eq!(

@@ -197,7 +197,12 @@ async fn quiesce_retained_drain(lease: &Lease) {
         let mut slot = drain.lock().await;
         if let Some(task) = slot.as_mut() {
             task.abort();
-            let _ = task.await;
+            match task.await {
+                Err(error) if !error.is_cancelled() => {
+                    warn!(target: "acp.supervisor", %error, "retired drain failed before teardown");
+                }
+                _ => {}
+            }
             slot.take();
         }
     }
@@ -1385,7 +1390,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         for (id, lease, client) in drained {
             debug!(target: "acp.supervisor", session = %id, "detaching");
             let _driver = lease.retirement().gate.lock().await;
-            let _ = client.shutdown().await;
+            _ = client.shutdown().await;
             lease.retirement().detach.cancel();
             let clients = lock_recover(&lease.retirement().clients).clone();
             if let Some(owned) = clients
@@ -2296,10 +2301,10 @@ mod tests {
                     trying.send(()).unwrap();
                     if plugins {
                         let _registry = crate::plugin::install_test_registry(Vec::new());
-                        let _ = begun.send(());
+                        _ = begun.send(());
                     } else {
                         let _write = writer.mcp_write();
-                        let _ = begun.send(());
+                        _ = begun.send(());
                     }
                 });
                 spawned.send(change).unwrap();
@@ -3082,7 +3087,7 @@ mod tests {
                 .spawn()
                 .expect("spawn helper");
             let id = child.id();
-            let _ = child.wait();
+            child.wait().unwrap();
             id
         };
         save_record(session, dead_pid, 1);
@@ -3165,8 +3170,8 @@ mod tests {
         fn park(&self, event: &Event) -> bool {
             let parks = (self.park_on)(event);
             if parks {
-                let _ = self.entered.send(());
-                let _ = self.release.lock().unwrap().recv();
+                self.entered.send(()).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
             }
             parks
         }
@@ -3177,14 +3182,14 @@ mod tests {
             let parked = self.park(event);
             self.inner.publish(session_id, seq, event);
             if parked {
-                let _ = self.done.send(());
+                self.done.send(()).unwrap();
             }
         }
         fn publish_persisted(&self, session_id: &str, seq: u64, event: &Event) -> bool {
             let parked = self.park(event);
             let persisted = self.inner.publish_persisted(session_id, seq, event);
             if parked {
-                let _ = self.done.send(());
+                self.done.send(()).unwrap();
             }
             persisted
         }
@@ -3193,7 +3198,7 @@ mod tests {
             self.inner
                 .publish_from_worker(session_id, seq, event, generation);
             if parked {
-                let _ = self.done.send(());
+                self.done.send(()).unwrap();
             }
         }
         fn unresolved_background_task_ids(&self, session_id: &str) -> Vec<String> {

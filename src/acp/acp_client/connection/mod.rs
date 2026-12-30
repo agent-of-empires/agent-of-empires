@@ -670,7 +670,7 @@ pub(super) async fn run_connection_task<W, R>(
         // drain. Otherwise the prompts this worker never ran end their turn
         // here, once, before the error's own Stopped so that one stays last.
         if !spawn_pending && !control_lost && !reattach_retried && carried_prompts.clear() {
-            let _ = shared
+            _ = shared
                 .event_tx
                 .send(Event::Stopped {
                     reason: "user_stopped".into(),
@@ -728,7 +728,7 @@ async fn report_connection_error(
         && !shared.proxy_reported_sign_in();
     if proxy_exited {
         if let Some(tx) = pending_ready.take() {
-            let _ = tx.send(Ok(()));
+            _ = tx.send(Ok(()));
         }
     }
     if let Some(tx) = pending_ready {
@@ -747,7 +747,7 @@ async fn report_connection_error(
             None if needs_auth => AcpError::AuthRequired(message),
             None => AcpError::Spawn(message),
         };
-        let _ = tx.send(Err(err));
+        _ = tx.send(Err(err));
     } else if control_lost {
         // The supervisor decides between reattaching and reporting the loss.
     } else if let Some(info) = rate_limit.filter(|_| !shared.prompt_needs_auth(e)) {
@@ -756,8 +756,8 @@ async fn report_connection_error(
             session = %label,
             "connection task ended with rate_limit; emitting RateLimit + Stopped"
         );
-        let _ = event_tx.send(Event::RateLimit { info }).await;
-        let _ = event_tx
+        _ = event_tx.send(Event::RateLimit { info }).await;
+        _ = event_tx
             .send(Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
@@ -766,7 +766,7 @@ async fn report_connection_error(
     } else if shared.context_reset_emitted.load(Ordering::Relaxed) {
         // The reset already told the user why. A distinct reason keeps the
         // drain task from confusing this with a driven `session_reset`.
-        let _ = event_tx
+        _ = event_tx
             .send(Event::Stopped {
                 reason: "stored_session_rejected".into(),
                 initiator: None,
@@ -774,13 +774,13 @@ async fn report_connection_error(
             .await;
     } else if proxy_exited {
         // A deliberate close ends the connection cleanly and never reaches here.
-        let _ = event_tx
+        _ = event_tx
             .send(Event::IntegrationLost {
                 reason: IntegrationLostReason::ProxyExited,
             })
             .await;
     } else {
-        let _ = event_tx
+        _ = event_tx
             .send(Event::AgentStartupError {
                 message,
                 cause: needs_auth.then_some(StartupCause::AuthRequired),

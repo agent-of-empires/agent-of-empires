@@ -328,7 +328,9 @@ impl TaskTailer {
             };
             ended.cancel();
             if let Some(journal) = journal {
-                let _ = journal.await;
+                if let Err(error) = journal.await {
+                    tracing::warn!(target: "acp.protocol", %error, "workflow journal task failed before task completion");
+                }
             }
             // Keep owner validation and enqueue ordered against replacement starts.
             let _publication = self.active.publication.lock().await;
@@ -799,7 +801,7 @@ mod tests {
             tx: Some(tx),
             rx,
             idle: Arc::new(move || {
-                let _ = idle_tx.send(());
+                _ = idle_tx.send(());
             }),
             idle_rx,
         }

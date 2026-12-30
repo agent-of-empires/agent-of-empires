@@ -873,7 +873,7 @@ fn reserve_private_directory(parent: &Path, preferred: &Path) -> Result<Anchored
     let path = attachment_tempdir(std::ffi::OsStr::new(&prefix), parent)?.keep();
     let anchor = AnchoredDir::open_traversal(&path)?;
     if let Err(error) = anchor.check_owner_only() {
-        let _ = std::fs::remove_dir(&path);
+        _ = std::fs::remove_dir(&path);
         return Err(error);
     }
     Ok(anchor)
@@ -1216,7 +1216,7 @@ impl CheckoutStaging {
     fn new(parent: &AnchoredDir) -> Result<Self> {
         let staging = attachment_tempdir(std::ffi::OsStr::new(".aoe-attach-"), parent.path())?;
         let parent = AnchoredDir::open_traversal(staging.path())?;
-        let _ = staging.keep();
+        _ = staging.keep();
         Ok(Self {
             slot: CheckoutSlot {
                 parent,
@@ -1246,7 +1246,7 @@ impl CheckoutStaging {
 impl Drop for CheckoutStaging {
     fn drop(&mut self) {
         // A checkout left here needs recovery, not recursive cleanup.
-        let _ = std::fs::remove_dir(self.slot.parent.path());
+        _ = std::fs::remove_dir(self.slot.parent.path());
     }
 }
 

@@ -2690,7 +2690,9 @@ async fn degraded_stream_revokes_grants_and_project_writes_while_owner_http_is_h
     state.shutdown.cancel();
     drop(env);
     server.abort();
-    let _ = server.await;
+    if let Err(error) = server.await {
+        assert!(error.is_cancelled(), "fixture server failed: {error}");
+    }
 }
 
 #[test]

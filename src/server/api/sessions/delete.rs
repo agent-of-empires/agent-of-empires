@@ -44,7 +44,13 @@ pub(crate) async fn purge_session_artifacts(
     Ok(outcome)
 }
 
-#[cfg_attr(test, allow(clippy::too_many_arguments))]
+#[cfg_attr(
+    test,
+    expect(
+        clippy::too_many_arguments,
+        reason = "the test-only observer pauses specific purge checkpoints"
+    )
+)]
 async fn purge_session_artifacts_inner(
     state: &Arc<AppState>,
     id: &str,

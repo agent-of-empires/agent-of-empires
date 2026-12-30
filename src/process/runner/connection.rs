@@ -384,16 +384,19 @@ pub(super) async fn handle_control_connection(
         }
     };
 
-    let _ = control_closed_tx.send(true);
+    // The receiver may already have stopped after a control failure.
+    _ = control_closed_tx.send(true);
     if !writer_finished {
-        let _ = writer_shutdown_tx.send(true);
+        _ = writer_shutdown_tx.send(true);
         log_writer_exit(writer.await, &session_id);
     }
     shared
         .disconnect_control(attachment_id, &agent_stdin, &session_id)
         .await;
     drop(handshake_tx);
-    let _ = handshake_worker.await;
+    if let Err(error) = handshake_worker.await {
+        warn!(target: "acp.runner", session = %session_id, %error, "control handshake worker failed");
+    }
     terminate_runner
 }
 pub(super) fn log_writer_exit(

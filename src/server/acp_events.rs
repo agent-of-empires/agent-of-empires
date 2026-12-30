@@ -71,7 +71,7 @@ struct AssignmentApplicationAck(Option<tokio::sync::oneshot::Sender<()>>);
 impl Drop for AssignmentApplicationAck {
     fn drop(&mut self) {
         if let Some(applied) = self.0.take() {
-            let _ = applied.send(());
+            _ = applied.send(());
         }
     }
 }
@@ -99,8 +99,8 @@ async fn pause_assignment_for_test(
         return AssignmentApplicationAck(None);
     };
     let ack = AssignmentApplicationAck(Some(pause.applied));
-    let _ = pause.arrived.send(());
-    let _ = pause.release.await;
+    _ = pause.arrived.send(());
+    _ = pause.release.await;
     ack
 }
 
@@ -2166,7 +2166,7 @@ async fn persist_last_idle_at(
     profile: String,
     at: crate::time::Timestamp,
 ) {
-    let _ = api::persist_session_update(profile, "acp idle time", file_watch, move |all| {
+    _ = api::persist_session_update(profile, "acp idle time", file_watch, move |all| {
         if let Some(inst) = all.iter_mut().find(|i| i.id == id) {
             inst.last_idle_at = inst.last_idle_at.max(Some(at));
         }
@@ -2853,7 +2853,7 @@ mod tests {
                 assert!(row.idle_dormant_since.is_some(), "live={live}");
             }
             listener.abort();
-            let _ = listener.await;
+            _ = listener.await;
         }
     }
     /// End to end over `acp_event_listener` itself, the path that actually
@@ -2924,7 +2924,9 @@ mod tests {
             }
         }
         listener.abort();
-        let _ = listener.await;
+        if let Err(error) = listener.await {
+            assert!(error.is_cancelled(), "listener failed: {error}");
+        }
 
         assert!(
             mirrored,
@@ -2977,7 +2979,7 @@ mod tests {
         )
         .await;
         listener.abort();
-        let _ = listener.await;
+        _ = listener.await;
         assert_eq!(row.status, Status::Error);
     }
 
@@ -3039,7 +3041,7 @@ mod tests {
                 .expect("the new worker's frame moves the row")
                 .expect("status channel open");
             listener.abort();
-            let _ = listener.await;
+            _ = listener.await;
             assert_eq!(
                 (change.old, change.new),
                 (Status::Starting, want),
@@ -3347,7 +3349,7 @@ mod tests {
                     let (release, held) = std::sync::mpsc::sync_channel::<()>(1);
                     state.acp_supervisor.test_run_on_writer(move || {
                         entered_tx.send(()).expect("test waits");
-                        let _ = held.recv_timeout(Duration::from_secs(30));
+                        _ = held.recv_timeout(Duration::from_secs(30));
                     });
                     entered
                         .recv_timeout(Duration::from_secs(10))
@@ -3784,7 +3786,7 @@ mod tests {
                 let mut fold = crate::acp::state::AcpState::default();
                 for seq in 1..=events_per_session {
                     store.record(&inst.id, seq, &prompt("go")).unwrap();
-                    let _ = fold.apply_event(seq, prompt("go"));
+                    fold.apply_event(seq, prompt("go")).unwrap();
                 }
                 let json = fold.to_checkpoint().unwrap();
                 let status = fold.sidebar_status();
@@ -4242,7 +4244,7 @@ mod tests {
                 .clone();
             if let Some(listener) = listener {
                 listener.abort();
-                let _ = listener.await;
+                _ = listener.await;
             }
 
             assert_eq!(
@@ -4483,7 +4485,9 @@ mod tests {
                 .unwrap()
                 .unwrap();
             listener.abort();
-            let _ = listener.await;
+            if let Err(error) = listener.await {
+                assert!(error.is_cancelled(), "listener failed: {error}");
+            }
 
             let cached = state
                 .instances
@@ -4694,7 +4698,7 @@ mod tests {
                 "{case}, round {round}: retain the native runner"
             );
             listener.abort();
-            let _ = listener.await;
+            _ = listener.await;
             tokio::time::timeout(timeout, state.acp_supervisor.detach_all())
                 .await
                 .unwrap();

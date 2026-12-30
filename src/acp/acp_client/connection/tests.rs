@@ -21,6 +21,12 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 type SharedWrite = Arc<Mutex<tokio::io::DuplexStream>>;
 
+fn assert_completed_or_cancelled(result: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = result {
+        assert!(error.is_cancelled(), "{error}");
+    }
+}
+
 fn unconditional_cancel() -> (
     ClientCmd,
     oneshot::Receiver<Result<CancelOutcome, AcpError>>,
@@ -234,7 +240,10 @@ async fn cancel_under_flood() {
     flood.abort();
     agent.abort();
     connection.abort();
-    let _ = tokio::join!(flood, agent, connection);
+    let (flood, agent, connection) = tokio::join!(flood, agent, connection);
+    for result in [flood, agent, connection] {
+        assert_completed_or_cancelled(result);
+    }
 }
 
 /// A reattach that adopts a turn already running on the runner settles it
@@ -292,7 +301,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
             control_protocol::write_frame(&mut *write.lock().await, &hello)
                 .await
                 .unwrap();
-            let _ = peer_tx.send(Arc::clone(&write));
+            peer_tx.send(Arc::clone(&write)).unwrap();
             let mut started = 0;
             while let Some(frame) = control_protocol::read_frame(&mut read).await.unwrap() {
                 let reply = match frame {
@@ -314,7 +323,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
                     ControlBody::Prompt { request } => {
                         let text = request["prompt"][0]["text"].as_str().unwrap().to_owned();
                         log.lock().unwrap().push(format!("{text} sent"));
-                        let _ = sent_tx.send(());
+                        sent_tx.send(()).unwrap();
                         started += 1;
                         ControlBody::PromptStarted {
                             prompt_req_id: started,
@@ -326,7 +335,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
                     .await
                     .unwrap();
             }
-            let _ = done_rx.await;
+            _ = done_rx.await;
         }
     });
     // The runner is mid-turn on the adopted prompt.
@@ -467,9 +476,10 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
             .unwrap();
         cmd_tx.send(ClientCmd::Shutdown).await.unwrap();
         connection.await.unwrap();
-        let _ = done_tx.send(());
+        _ = done_tx.send(());
         drop(write);
         peer.abort();
+        assert_completed_or_cancelled(peer.await);
         assert_eq!(*log.lock().unwrap(), ["adopted turn completed"]);
         return;
     }
@@ -500,9 +510,10 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
     .expect("all turns end");
     cmd_tx.send(ClientCmd::Shutdown).await.unwrap();
     connection.await.unwrap();
-    let _ = done_tx.send(());
+    _ = done_tx.send(());
     drop(write);
     peer.abort();
+    assert_completed_or_cancelled(peer.await);
     assert_eq!(
         *log.lock().unwrap(),
         ["adopted turn completed", "b sent", "c sent"]
@@ -742,7 +753,7 @@ async fn spawn_fake_connection_for(
                     continue;
                 }
                 None => {
-                    let _ = response_tx.send(msg);
+                    _ = response_tx.send(msg);
                     continue;
                 }
                 _ => continue,
@@ -943,7 +954,7 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
             "{name}: the event names its window: {seen:?}"
         );
         fake.agent.abort();
-        let _ = fake.agent.await;
+        assert_completed_or_cancelled(fake.agent.await);
     }
 }
 
@@ -1006,7 +1017,7 @@ async fn a_reset_drops_the_rejected_window_of_the_old_conversation() {
             "{events:?}"
         );
         fake.agent.abort();
-        let _ = fake.agent.await;
+        assert_completed_or_cancelled(fake.agent.await);
     }
 }
 
@@ -1033,7 +1044,7 @@ async fn default_mode_reaches_the_live_mode_option_only_when_configured() {
             default_mode,
             Some(MODE_OPTIONS),
             move |_| {
-                let _ = prompted_tx.send(());
+                prompted_tx.send(()).unwrap();
                 Vec::new()
             },
         )
@@ -1066,7 +1077,7 @@ async fn default_mode_reaches_the_live_mode_option_only_when_configured() {
             assert_eq!(last_mode.as_deref(), Some(want), "{default_mode:?}");
         }
         fake.agent.abort();
-        let _ = fake.agent.await;
+        assert_completed_or_cancelled(fake.agent.await);
     }
 }
 
@@ -1129,7 +1140,7 @@ async fn adapter_started_idle_compaction_ends_without_a_prompt() {
         "no aoe prompt may be in flight"
     );
     fake.agent.abort();
-    let _ = fake.agent.await;
+    assert_completed_or_cancelled(fake.agent.await);
 }
 
 /// A prompted turn the adapter ends normally after a rejected window parks like
@@ -1219,10 +1230,10 @@ async fn prompted_turn_ending_on_a_rejected_window_parks() {
             );
             assert_ne!(stopped_reason, "rate_limited", "{seen:?}");
             fake.connection.abort();
-            let _ = fake.connection.await;
+            assert_completed_or_cancelled(fake.connection.await);
         }
         fake.agent.abort();
-        let _ = fake.agent.await;
+        assert_completed_or_cancelled(fake.agent.await);
     }
 }
 
@@ -1337,7 +1348,7 @@ async fn transport_and_protocol_failure_remain_fatal_across_turn_ownership() {
             .unwrap()
             .contains("privateTokenMarker"));
         fake.agent.abort();
-        let _ = fake.agent.await;
+        assert_completed_or_cancelled(fake.agent.await);
     }
 }
 
@@ -1383,7 +1394,7 @@ async fn resumed_session_rejection_keeps_its_distinct_terminal() {
         .unwrap()
         .unwrap();
     fake.agent.abort();
-    let _ = fake.agent.await;
+    assert_completed_or_cancelled(fake.agent.await);
 }
 
 #[tokio::test]
@@ -1584,9 +1595,9 @@ async fn request_failure_keeps_the_pending_permission_responder_usable() {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         fake.connection.abort();
-        let _ = fake.connection.await;
+        assert_completed_or_cancelled(fake.connection.await);
         fake.agent.abort();
-        let _ = fake.agent.await;
+        assert_completed_or_cancelled(fake.agent.await);
     }
 }
 
@@ -1918,9 +1929,9 @@ async fn parked_callback_refuses_clear_until_a_new_explicit_reset() {
                 .eq(["s-pending-reset", "s-pending-reset-reset-1"]));
         }
         fake.connection.abort();
-        let _ = fake.connection.await;
+        assert_completed_or_cancelled(fake.connection.await);
         fake.agent.abort();
-        let _ = fake.agent.await;
+        assert_completed_or_cancelled(fake.agent.await);
     }
 }
 
@@ -1977,7 +1988,7 @@ async fn transport_eof_cancels_unanswered_callbacks_after_intervening_progress()
         }
         drop(pending);
         fake.agent.abort();
-        let _ = fake.agent.await;
+        assert_completed_or_cancelled(fake.agent.await);
     }
 }
 
@@ -2318,7 +2329,10 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
 
     agent.abort();
     connection.abort();
-    let _ = tokio::join!(agent, connection);
+    let (agent, connection) = tokio::join!(agent, connection);
+    for result in [agent, connection] {
+        assert_completed_or_cancelled(result);
+    }
 }
 
 async fn next_child_event(event_rx: &mut mpsc::Receiver<Event>, child: &str) {
@@ -2404,7 +2418,10 @@ async fn child_approval_wait_does_not_stall_other_sessions() {
 
     agent.abort();
     connection.abort();
-    let _ = tokio::join!(agent, connection);
+    let (agent, connection) = tokio::join!(agent, connection);
+    for result in [agent, connection] {
+        assert_completed_or_cancelled(result);
+    }
 }
 
 const GOOD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":[]}}}"#;
@@ -2784,7 +2801,7 @@ async fn close_agent_and_collect(fake: FakeConnection) -> Vec<Event> {
         ..
     } = fake;
     agent.abort();
-    let _ = agent.await;
+    assert_completed_or_cancelled(agent.await);
     drop(agent_write);
     let mut events = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -2916,7 +2933,7 @@ async fn a_handed_off_prompt_is_skipped_when_the_old_session_establishes_later()
                 ),
                 Some("session/new") => {
                     if let Some(release) = release_rx.take() {
-                        let _ = release.await;
+                        release.await.unwrap();
                     }
                     format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"s-handoff"}}}}"#)
                 }
@@ -2924,7 +2941,7 @@ async fn a_handed_off_prompt_is_skipped_when_the_old_session_establishes_later()
                     let text = msg["params"]["prompt"][0]["text"]
                         .as_str()
                         .unwrap_or_default();
-                    let _ = prompt_tx.send(text.to_string());
+                    prompt_tx.send(text.to_string()).unwrap();
                     format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#)
                 }
                 _ => continue,
@@ -2952,7 +2969,10 @@ async fn a_handed_off_prompt_is_skipped_when_the_old_session_establishes_later()
     while event_rx.try_recv().is_ok() {}
     agent.abort();
     connection.abort();
-    let _ = tokio::join!(agent, connection);
+    let (agent, connection) = tokio::join!(agent, connection);
+    for result in [agent, connection] {
+        assert_completed_or_cancelled(result);
+    }
 }
 
 const NEW_SESSION: &str = r#""result":{"sessionId":"s-owned"}"#;
@@ -3050,7 +3070,7 @@ async fn carried_fixture_with(
                     let text = msg["params"]["prompt"][0]["text"]
                         .as_str()
                         .unwrap_or_default();
-                    let _ = prompt_tx.send(text.to_string());
+                    prompt_tx.send(text.to_string()).unwrap();
                     let Some(answer) = answer_rx.recv().await else {
                         break;
                     };
@@ -3137,7 +3157,10 @@ async fn unrun_carried_prompts_stay_owned_by_the_shared_list() {
         assert_eq!(next.as_deref(), Some("sentinel"), "stop: {stop}");
         fx.agent.abort();
         fx.connection.abort();
-        let _ = tokio::join!(fx.agent, fx.connection);
+        let (agent, connection) = tokio::join!(fx.agent, fx.connection);
+        for result in [agent, connection] {
+            assert_completed_or_cancelled(result);
+        }
     }
 }
 
@@ -3150,16 +3173,17 @@ async fn a_failed_connection_ends_unrun_carried_prompts_with_one_stopped() {
         .expect("the agent receives the first prompt");
     assert_eq!(first.as_deref(), Some("first"));
     fx.agent.abort();
-    let _ = fx.agent.await;
+    assert_completed_or_cancelled(fx.agent.await);
     let mut reasons = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(event) = fx.event_rx.recv().await {
             if let Event::Stopped { reason, .. } = event {
                 reasons.push(reason);
             }
         }
     })
-    .await;
+    .await
+    .expect("the event stream closes after the agent exits");
     assert_eq!(
         reasons
             .iter()
@@ -3169,7 +3193,7 @@ async fn a_failed_connection_ends_unrun_carried_prompts_with_one_stopped() {
         "{reasons:?}"
     );
     assert!(fx.carried.is_empty());
-    fx.connection.abort();
+    fx.connection.await.unwrap();
 }
 
 /// Every prompt accepted behind a non-empty carrier queues behind it, so a
@@ -3206,7 +3230,10 @@ async fn a_prompt_accepted_behind_a_carrier_never_overtakes_it() {
     .expect("x went through the command channel");
     fx.agent.abort();
     fx.connection.abort();
-    let _ = tokio::join!(fx.agent, fx.connection);
+    let (agent, connection) = tokio::join!(fx.agent, fx.connection);
+    for result in [agent, connection] {
+        assert_completed_or_cancelled(result);
+    }
 
     // Carried a runs, b is still queued: c lands behind b.
     let mut fx = carried_fixture(&["a", "b"], NEW_SESSION).await;
@@ -3231,7 +3258,10 @@ async fn a_prompt_accepted_behind_a_carrier_never_overtakes_it() {
     }
     fx.agent.abort();
     fx.connection.abort();
-    let _ = tokio::join!(fx.agent, fx.connection);
+    let (agent, connection) = tokio::join!(fx.agent, fx.connection);
+    for result in [agent, connection] {
+        assert_completed_or_cancelled(result);
+    }
 }
 
 /// A prompt on the carrier is not also an unassigned one, or a second restart

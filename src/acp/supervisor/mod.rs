@@ -1452,7 +1452,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }
                     // A stop that closed the restart's carrier owns these turns' Stopped
                     // through its Publish upgrade of the Handoff debt; dropping is right.
-                    let _ = carry_to.try_extend(moved);
+                    _ = carry_to.try_extend(moved);
                 }
                 cancelled && !was_cancelled
             } else {

@@ -4026,8 +4026,7 @@ pub(super) async fn continue_interrupted_prompt(
         .acp_supervisor
         .publish_rate_limit_auto_resumed(id, resets_at, true);
     // The manual breadcrumb above already covers every outcome.
-    let _ =
-        crate::server::acp_reconciler::install_rate_limit_continuation(state, id, submission).await;
+    _ = crate::server::acp_reconciler::install_rate_limit_continuation(state, id, submission).await;
 }
 
 async fn finish_structured_restart(
@@ -4752,7 +4751,10 @@ fn managed_resume_refusal(cause: crate::session::ManagedResumeCause) -> axum::re
     response
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "start, restart, and send share preparation but provide separate admission guards"
+)]
 async fn prepare_agent_session_inner(
     state: Arc<AppState>,
     id: String,
@@ -6364,8 +6366,8 @@ pub(super) mod launch_hook_gate {
             }
         };
         if let Some((_, _, entered, release)) = gate {
-            let _ = entered.send(());
-            let _ = release.await;
+            _ = entered.send(());
+            _ = release.await;
         }
     }
 }
@@ -6490,8 +6492,8 @@ mod durable_stop_tests {
             }
         };
         if let Some((_, entered, release)) = gate {
-            let _ = entered.send(());
-            let _ = release.await;
+            _ = entered.send(());
+            _ = release.await;
         }
     }
 
@@ -6870,7 +6872,7 @@ mod durable_stop_tests {
                 if superseded {
                     committed.generation += 1;
                 }
-                let _ = finish_structured_user_stop(&state, &row.id, committed, None).await;
+                _ = finish_structured_user_stop(&state, &row.id, committed, None).await;
             }
             let log = std::fs::read_to_string(&calls).unwrap_or_default();
             assert_eq!(

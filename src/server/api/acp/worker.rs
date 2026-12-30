@@ -356,7 +356,7 @@ pub async fn spawn_acp(
                 );
             }
             if let Some(submission) = exclusion.take_submission() {
-                let _ = install_rate_limit_continuation(&state, &id, submission).await;
+                _ = install_rate_limit_continuation(&state, &id, submission).await;
             }
         }
     }
@@ -2405,7 +2405,7 @@ mod tests {
                 .expect("assignment application and persistence finished")
                 .unwrap();
             listener.abort();
-            let _ = listener.await;
+            _ = listener.await;
             let cached = state
                 .instances
                 .read()

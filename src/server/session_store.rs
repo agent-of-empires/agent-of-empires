@@ -1362,7 +1362,7 @@ mod tests {
                 );
             }
             listener.abort();
-            let _ = listener.await;
+            _ = listener.await;
             storage
                 .update(|rows, _| {
                     rows[0].lifecycle_generation = 8;

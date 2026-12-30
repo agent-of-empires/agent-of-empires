@@ -964,7 +964,11 @@ pub async fn paste_image(
                 _ = shutdown.cancelled() => return,
                 _ = tokio::time::sleep(std::time::Duration::from_secs(3600)) => {}
             }
-            let _ = tokio::fs::remove_file(&host_path).await;
+            if let Err(error) = tokio::fs::remove_file(&host_path).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(target: "http.api.sessions", %error, "paste_image: cleanup failed");
+                }
+            }
         });
 
     let pane_path = match pane_visible_paste_path(

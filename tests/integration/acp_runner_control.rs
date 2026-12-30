@@ -44,7 +44,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -55,8 +55,8 @@ struct KillOnDrop(Child);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        _ = self.0.kill();
+        _ = self.0.wait();
     }
 }
 
@@ -544,7 +544,11 @@ for line in sys.stdin:
         "method": "session/load",
         "request": {"sessionId": "stored-codex-thread", "cwd": home.to_str().unwrap()}
     }));
-    let _ = std::fs::remove_file(&partial_read);
+    match std::fs::remove_file(&partial_read) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("remove stale partial-frame marker: {error}"),
+    }
     ctl.write_all(&load[..2]).expect("write partial frame");
     ctl.flush().expect("flush partial frame");
     let partial_deadline = Instant::now() + Duration::from_secs(10);
