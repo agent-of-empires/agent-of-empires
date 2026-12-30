@@ -4622,7 +4622,7 @@ mod tests {
         }));
         let approval = {
             let original = original.clone();
-            tokio::spawn(async move { drain.approve_respawn(&original).await.1 })
+            tokio::spawn(async move { drain.approve_respawn(&original, None).await.1 })
         };
         let reached = tokio::time::timeout(
             Duration::from_secs(10),
