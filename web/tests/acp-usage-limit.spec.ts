@@ -90,7 +90,7 @@ test("a wide window keeps 12px between a notice and the message box, and none fo
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(dialog).toBeHidden();
 
-  mock.pushEvents([{ RateLimit: { info: { status: "limited", resets_at: null, kind: "usage" } } }]);
+  mock.setRateLimit({ status: "limited", resets_at: null, kind: "usage" });
   const notice = page.getByTestId("usage-limit-banner");
   await expect(notice).toBeVisible();
   await expect.poll(() => gapBelow(notice)).toBe(12);

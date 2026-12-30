@@ -10,6 +10,7 @@ import {
   type AcpConnectionUnavailability,
   type AcpEvent,
   type AcpState,
+  type RateLimitInfo,
 } from "../../src/lib/acpTypes";
 import { currentControlSnapshot } from "./acpControlSnapshot";
 import { profileFor } from "../../src/lib/__tests__/agentProfileFixtures";
@@ -72,6 +73,7 @@ export interface AcpSessionMock {
   pushEvents: (events: unknown[]) => void;
   /** Send a fresh folded snapshot over the open WS, `reducedState` with `patch` over it. */
   sendReducedState: (patch: Record<string, unknown>) => void;
+  setRateLimit: (rateLimit: RateLimitInfo | null) => void;
   /** Replace fields on the listed Session row that the next poll returns. */
   setSessionFields: (patch: Record<string, unknown>) => void;
   /** Close the open ACP socket and, while `refuse` holds, close every redial at once. */
@@ -251,6 +253,10 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
     telemetryPings: [],
     pushEvents,
     sendReducedState: (patch) => sendNativeSnapshot(seq, { ...opts.reducedState, ...patch }),
+    setRateLimit: (rateLimit) => {
+      controlState = { ...controlState, rateLimit };
+      sendNativeSnapshot();
+    },
     setSessionFields: (patch) => {
       Object.assign(sessionFieldPatch, patch);
     },
