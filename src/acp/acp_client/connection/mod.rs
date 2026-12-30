@@ -16,15 +16,15 @@ mod tests;
 
 use crate::acp::agent_compat::ExpectedAgent;
 use crate::acp::agent_profiles::AgentProfile;
+use crate::acp::elicitations::ElicitationRequest;
 use crate::acp::state::{Event, IntegrationLostReason, StartupCause};
 use agent_client_protocol::v1::schema::{
-    CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
-    CreateTerminalResponse, ElicitationAction, ElicitationScope, KillTerminalRequest,
-    KillTerminalResponse, McpServer, ReadTextFileRequest, ReadTextFileResponse,
-    ReleaseTerminalRequest, ReleaseTerminalResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SessionId, TerminalOutputRequest,
-    TerminalOutputResponse, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
-    WriteTextFileRequest, WriteTextFileResponse,
+    CreateElicitationResponse, CreateTerminalRequest, CreateTerminalResponse, ElicitationAction,
+    ElicitationScope, KillTerminalRequest, KillTerminalResponse, McpServer, ReadTextFileRequest,
+    ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SessionId,
+    TerminalOutputRequest, TerminalOutputResponse, WaitForTerminalExitRequest,
+    WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, ByteStreams, Client};
@@ -515,7 +515,7 @@ pub(super) async fn run_connection_task<W, R>(
             {
                 let event_tx = event_tx.clone();
                 let ingress = ingress.clone();
-                move |request: CreateElicitationRequest,
+                move |request: ElicitationRequest,
                       responder: Responder<CreateElicitationResponse>,
                       conn: ConnectionTo<Agent>| {
                     let (event_tx, pending) = (event_tx.clone(), pending_responders.clone());
@@ -526,7 +526,7 @@ pub(super) async fn run_connection_task<W, R>(
                             // Only a session-scoped elicitation carries an identity
                             // to fence on.
                             let (session_id, guard) =
-                                if let ElicitationScope::Session(scope) = request.scope() {
+                                if let ElicitationScope::Session(scope) = request.request.scope() {
                                     match ingress
                                         .request(&scope.session_id, RequestPolicy::ParentOrChild)
                                         .await

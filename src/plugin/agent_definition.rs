@@ -3,14 +3,15 @@
 use aoe_plugin_api::agent_integration::{
     AgentCaptureBackend, AgentCaptureContext, AgentHookEventDeclaration, AgentHookFormat,
     AgentHookIdentityField, AgentHookStatus, AgentIntegrationContribution, AgentKeyDeclaration,
-    AgentResumeDeclaration, AgentYoloDeclaration, ManagedArgvDeclaration,
+    AgentResumeDeclaration, AgentStartupTurnsDeclaration, AgentYoloDeclaration,
+    ManagedArgvDeclaration,
 };
 
 use crate::agents::{
     AgentDef, AgentHookConfig, AgentLifecycle, DetectionMethod, ForkStrategy, HookEvent,
     HookFormat, HookIdentityField, HookStatus, KeyToken, ManagedArgv, PermissionResponse,
     ResumeStrategy, SessionCaptureBackend, SessionCaptureContext, SessionCaptureSpec,
-    SessionSupport, ToolNames, YoloMode,
+    SessionSupport, StartupTurns, ToolNames, YoloMode,
 };
 
 /// Reference arrays owned separately from the declaration, without leaking a registry snapshot.
@@ -25,6 +26,10 @@ pub(super) struct DefinitionData<'a> {
     hook_events: Vec<HookEvent<'a>>,
     value_options: Vec<&'a str>,
     switches: Vec<&'a str>,
+    startup_turns: bool,
+    turn_value_options: Vec<&'a str>,
+    turn_optional_value_options: Vec<&'a str>,
+    turn_switches: Vec<&'a str>,
     forbidden_subcommands: Vec<&'a str>,
     selector_flags: Vec<&'a str>,
     hook_disabling: Vec<&'a str>,
@@ -69,9 +74,22 @@ impl<'a> DefinitionData<'a> {
                 list(argv).iter().map(String::as_str).collect()
             })
         };
+        let turns = entry
+            .launch
+            .as_ref()
+            .and_then(|launch| launch.startup_turns.as_ref());
+        let turn_words = |list: fn(&AgentStartupTurnsDeclaration) -> &Vec<String>| {
+            turns.map_or_else(Vec::new, |turns| {
+                list(turns).iter().map(String::as_str).collect()
+            })
+        };
         Self {
             value_options: words(|argv| &argv.value_options),
             switches: words(|argv| &argv.switches),
+            startup_turns: turns.is_some(),
+            turn_value_options: turn_words(|turns| &turns.value_options),
+            turn_optional_value_options: turn_words(|turns| &turns.optional_value_options),
+            turn_switches: turn_words(|turns| &turns.switches),
             forbidden_subcommands: words(|argv| &argv.forbidden_subcommands),
             selector_flags: words(|argv| &argv.selector_flags),
             hook_disabling: words(|argv| &argv.hook_disabling),
@@ -210,6 +228,11 @@ impl<'a> DefinitionData<'a> {
                 selector_flags: &self.selector_flags,
                 hook_disabling: &self.hook_disabling,
                 hook_disabling_unless: &self.hook_disabling_unless,
+            }),
+            startup_turns: self.startup_turns.then(|| StartupTurns {
+                value_options: &self.turn_value_options,
+                optional_value_options: &self.turn_optional_value_options,
+                switches: &self.turn_switches,
             }),
             argv_grammar: None,
             set_default_command: false,

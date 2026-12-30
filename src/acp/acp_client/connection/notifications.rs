@@ -14,13 +14,14 @@ use agent_client_protocol::v1::schema::{
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info};
 
 use crate::acp::acp_client::aoe_ingress::{AoeIngress, Ingested};
 use crate::acp::acp_client::between_prompt::BetweenPromptTracker;
 use crate::acp::acp_client::lifecycle::{
-    forward_lifecycle_signals, LifecycleEnvelope, LifecycleSignal, TerminalClaim,
+    forward_lifecycle_signals, BackgroundJobs, LifecycleEnvelope, LifecycleSignal, TerminalClaim,
 };
 use crate::acp::acp_client::pre_assignment::PreAssignment;
 use crate::acp::acp_client::rate_limit::{
@@ -123,6 +124,7 @@ pub(super) struct Shared {
     pub(super) prompt_epoch: AtomicU64,
     lifecycle_tx: mpsc::Sender<LifecycleEnvelope>,
     pub(super) between_prompt: BetweenPromptTracker,
+    pub(super) background_jobs: BackgroundJobs,
     pub(super) turns: Arc<TurnTracker>,
     /// Rejected quota windows, each with its reset when one was reported (#3028, #3152).
     pub(super) rate_limit_rejections: Arc<CapturedWindows>,
@@ -216,6 +218,7 @@ impl Shared {
             prompt_epoch: AtomicU64::new(0),
             lifecycle_tx,
             between_prompt: BetweenPromptTracker::default(),
+            background_jobs: Default::default(),
             turns: state.turns.clone(),
             rate_limit_rejections: state.rate_limit_rejections.clone(),
             unowned_windows: state.unowned_windows.clone(),
@@ -529,6 +532,7 @@ impl Shared {
             self.handle_adapter_notification(
                 frame.admitted,
                 frame.local_prompt_signals,
+                frame.replayed_history,
                 frame.epoch,
                 renewal,
             )
@@ -555,6 +559,7 @@ impl Shared {
         &self,
         admitted: Admitted,
         local_prompt_signals: bool,
+        replayed_history: bool,
         epoch: u64,
         renewal: bool,
     ) {
@@ -691,6 +696,16 @@ impl Shared {
         );
         if lifecycle.is_some() || wakeup.is_some() {
             self.first_event_after_attach.store(true, Ordering::Relaxed);
+        }
+        // An imported history replays `running` calls without the ends of their jobs.
+        if self.profile.reports_background_jobs
+            && !handled.contains(Primitive::BackgroundTask)
+            && !suppressing
+            && !replayed_history
+        {
+            let age = u64::try_from(now_ms() - received_ms).unwrap_or(0);
+            self.background_jobs
+                .observe(&notification.update, Duration::from_millis(age));
         }
         let prompt_active = self.prompt_in_flight.load(Ordering::Acquire);
         let failed_main_turn = !prompt_active && self.terminal_claim.failed();
@@ -1228,12 +1243,19 @@ mod tests {
     use agent_client_protocol::v1::schema::{ContentChunk, SessionNotification, TextContent};
 
     fn echo_shared(prompt_in_flight: bool) -> (Shared, mpsc::Receiver<Event>) {
+        shared_for(&crate::acp::agent_profiles::CLAUDE, prompt_in_flight)
+    }
+
+    fn shared_for(
+        profile: &'static AgentProfile,
+        prompt_in_flight: bool,
+    ) -> (Shared, mpsc::Receiver<Event>) {
         let (event_tx, event_rx) = mpsc::channel(8);
         let (lifecycle_tx, _lifecycle_rx) = mpsc::channel(8);
         let shared = Shared::new(
             event_tx,
             "s-echo".to_string(),
-            &crate::acp::agent_profiles::CLAUDE,
+            profile,
             lifecycle_tx,
             Arc::new(SessionState::default()),
             Arc::new(AtomicBool::new(prompt_in_flight)),
@@ -1307,6 +1329,41 @@ mod tests {
             }
         }
         store.awaits_background_wake("s", 0)
+    }
+
+    /// An imported history's `running` report that the ordering gate holds past the load
+    /// installs no job hold.
+    #[tokio::test]
+    async fn a_report_held_past_a_load_installs_no_job_hold() {
+        use serde_json::json;
+        let (shared, _event_rx) = shared_for(&crate::acp::agent_profiles::OMP, false);
+        let report = |meta: serde_json::Value| {
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "_meta": meta,
+                "rawOutput": {"details": {"async": {"state": "running", "jobId": "j"}}}})
+        };
+        let send = |update: serde_json::Value| {
+            let admitted = Admitted {
+                notification: SessionNotification::new(
+                    "native",
+                    serde_json::from_value::<SessionUpdate>(update).unwrap(),
+                ),
+                from_child: false,
+                announced: false,
+                delegation: None,
+            };
+            shared.handle_notification(admitted, true)
+        };
+        shared.aoe.set_loading_history(true);
+        send(report(
+            json!({"aoe": {"v": 4, "key": "k", "after_adapter_sequence": 1}}),
+        ))
+        .await;
+        shared.aoe.set_loading_history(false);
+        // Adapter frame 1 releases the held report.
+        send(json!({"sessionUpdate": "usage_update", "used": 1, "size": 2})).await;
+        assert!(!shared.background_jobs.running());
+        send(report(json!(null))).await;
+        assert!(shared.background_jobs.running(), "a live report holds");
     }
 
     /// A proxy that claims `rate_limit` replaces core's Claude meta reading; either way the

@@ -437,6 +437,16 @@ pub enum PaneDetection {
     NativeOnly,
 }
 
+/// The option tables that separate an agent's bare positional startup turns
+/// from its options. Unknown long options fail open and consume a following
+/// non-flag word.
+#[derive(Clone, Copy, Debug)]
+pub struct StartupTurns<'a> {
+    pub value_options: &'a [&'a str],
+    pub optional_value_options: &'a [&'a str],
+    pub switches: &'a [&'a str],
+}
+
 /// The native argv a managed conversation may carry. Backend rules in
 /// `validate_managed_arguments` still constrain what these lists admit.
 #[derive(Clone, Copy, Debug)]
@@ -540,6 +550,8 @@ pub struct AgentDef<'a> {
     pub resume_command: Option<&'a str>,
     /// The native argv a managed conversation may carry; `None` means [`GENERIC_MANAGED_ARGV`].
     pub managed_argv: Option<ManagedArgv<'a>>,
+    /// The option tables that find startup turns; `None` means the agent has no startup turns.
+    pub startup_turns: Option<StartupTurns<'a>>,
     /// The capture backend whose argv rules managed validation applies; `None` means this
     /// agent's own. A takeover carries its bundled fallback's.
     pub argv_grammar: Option<SessionCaptureBackend>,
@@ -754,6 +766,7 @@ pub(crate) const fn agent(
         oneshot_cheap_model: None,
         resume_command: None,
         managed_argv: None,
+        startup_turns: None,
         argv_grammar: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
