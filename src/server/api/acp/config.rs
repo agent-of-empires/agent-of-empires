@@ -84,7 +84,11 @@ impl PersistedSelector {
     fn apply(self, inst: &mut crate::session::Instance, value: String) {
         match self {
             Self::Model => inst.agent_model = Some(value),
-            Self::Mode => inst.acp_mode_id = Some(value),
+            Self::Mode => {
+                inst.acp_mode_id = Some(value);
+                // The user's pick now, even of the same mode.
+                inst.plugin_admitted_mode = None;
+            }
             Self::ThoughtLevel => inst.acp_effort = Some(value),
         }
     }

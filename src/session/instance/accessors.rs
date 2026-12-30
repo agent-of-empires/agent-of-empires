@@ -113,6 +113,7 @@ impl Instance {
             queued_prompt_next_seq: 0,
             prompt_receipts: None,
             acp_mode_id: None,
+            plugin_admitted_mode: None,
             prior_tool_session_ids: HashMap::new(),
             scratch: false,
             created_without_setup: false,

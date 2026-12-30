@@ -7008,6 +7008,7 @@ mod durable_stop_tests {
                 name: None,
                 size: 12,
             }],
+            crate::daemon::PromptOrigin::Aoe,
             Some(123),
         );
         for (request, retained) in [

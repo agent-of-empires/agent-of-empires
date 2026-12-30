@@ -136,6 +136,77 @@ struct MirroredFields {
     last_accessed_at: Option<crate::time::Timestamp>,
 }
 
+/// A plugin's turn to admit against what its worker launched with.
+struct PluginTurn {
+    plugin_id: String,
+    /// Unset for a runner an older build launched.
+    approval: Option<Arc<crate::acp::agent_profiles::LaunchApproval>>,
+    stored: Option<String>,
+    agent_key: String,
+    profile: String,
+    project_path: String,
+}
+
+/// The mode `turn` runs under, or the refusal when it needs `session.unattended`.
+async fn admit_plugin_turn(turn: PluginTurn) -> Result<Option<String>, SendTurnError> {
+    let admitted = tokio::task::spawn_blocking(move || {
+        let PluginTurn {
+            plugin_id,
+            approval,
+            stored,
+            agent_key,
+            profile,
+            project_path,
+        } = turn;
+        let plugins = crate::plugin::registry();
+        let unattended = plugins.get(&plugin_id).is_some_and(|p| {
+            p.active()
+                && p.manifest.capabilities.iter().any(|c| {
+                    c.as_str() == crate::server::plugin_session_api::CAP_SESSION_UNATTENDED
+                })
+        });
+        let refused = || {
+            "The agent would run the plugin's turn without asking for approval, and the \
+             plugin lacks the session.unattended grant. The turn was not sent."
+                .to_string()
+        };
+        if let Some(approval) = approval {
+            return match approval.admit(stored.as_deref()) {
+                Some(mode) => Ok(mode),
+                None if unattended => Ok(stored.or_else(|| approval.initial_mode.clone())),
+                None => Err(refused()),
+            };
+        }
+        // No launch classes: a stored mode needs the grant, and a turn without one is
+        // admitted on the current declaration.
+        if stored.is_some() {
+            return if unattended {
+                Ok(stored)
+            } else {
+                Err(refused())
+            };
+        }
+        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            &profile,
+            std::path::Path::new(&project_path),
+        );
+        crate::plugin::automation_policy::plugin_turn_mode(
+            &agent_key,
+            unattended,
+            &crate::acp::AgentRegistry::with_snapshot(&plugins),
+            &config.session,
+            config.acp.resolved_default_agent(),
+        )
+    })
+    .await
+    .map_err(|_| SendTurnError::WorkerNotReady)?;
+    admitted.map_err(|reason| {
+        SendTurnError::ModeApplication(crate::acp::supervisor::SupervisorError::Acp(
+            crate::acp::acp_client::AcpError::ModeNotApplied(reason),
+        ))
+    })
+}
+
 /// The plugin, session and surface a queued prompt came from.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct QueueSender {
@@ -1645,7 +1716,8 @@ impl SessionService {
         observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
         submission: Option<SubmissionHold>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(
+        // Boxed: inline, the whole send path overflows a 2 MiB thread under `acp_prompt`.
+        Box::pin(self.send_turn_inner(
             caller,
             id,
             turn,
@@ -1654,7 +1726,7 @@ impl SessionService {
                 submission,
                 ..Default::default()
             },
-        )
+        ))
         .await
     }
 
@@ -1739,7 +1811,7 @@ impl SessionService {
         use crate::server::acp_reconciler::ResumeTrigger;
         // Ownership gate, before ANY side effect (no wake, resume, publish, or forward for
         // a denied caller).
-        let (acp_mode_id, yolo_mode, agent_key, profile, project_path) = {
+        let (acp_mode_id, plugin_turn, plugin_mode, yolo_mode, agent_key, profile, project_path) = {
             let instances = self.instances.read().await;
             let Some(inst) = instances.iter().find(|i| i.id == id) else {
                 return Err(SendTurnError::SessionNotFound);
@@ -1754,6 +1826,22 @@ impl SessionService {
             }
             (
                 inst.acp_mode_id.clone(),
+                // The plugin whose turn this is: its own send, or one held for it that the
+                // user sends now. Editing a held row makes it the user's.
+                match caller {
+                    SessionCaller::Plugin { plugin_id }
+                        if reclassify_plugin_turn
+                            || origin == crate::daemon::PromptOrigin::Plugin =>
+                    {
+                        Some(plugin_id.clone())
+                    }
+                    SessionCaller::User if origin == crate::daemon::PromptOrigin::Plugin => {
+                        inst.created_by_plugin.clone()
+                    }
+                    _ => None,
+                },
+                // Whether the stored mode is still the one the plugin was admitted on.
+                inst.acp_mode_id.is_some() && inst.acp_mode_id == inst.plugin_admitted_mode,
                 inst.yolo_mode,
                 inst.agent_name.clone().unwrap_or_else(|| inst.tool.clone()),
                 inst.source_profile.clone(),
@@ -1879,50 +1967,43 @@ impl SessionService {
                 other => Err(SendTurnError::ResumeFailed(other)),
             };
         }
-        // Classified last, so every other refusal keeps its precedence. Only a turn the plugin
-        // sent (the initial turn, `sessions.turn.send`) without a stored mode, as after an agent
-        // switch, is admitted on the current agent's initial mode as `sessions.create` admits an
-        // omitted mode. A queued row is delivered as a direct prompt is, and a message's admission
-        // is the `session.message` grant, not a mode.
-        let acp_mode_id = match (caller, acp_mode_id) {
-            (SessionCaller::Plugin { plugin_id }, None) if reclassify_plugin_turn => {
-                let plugin_id = plugin_id.clone();
-                let admitted = tokio::task::spawn_blocking(move || {
-                    let config =
-                        crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-                            &profile,
-                            std::path::Path::new(&project_path),
-                        );
-                    let unattended = crate::plugin::registry().get(&plugin_id).is_some_and(|p| {
-                        p.active()
-                            && p.manifest.capabilities.iter().any(|c| {
-                                c.as_str()
-                                    == crate::server::plugin_session_api::CAP_SESSION_UNATTENDED
-                            })
-                    });
-                    crate::plugin::automation_policy::plugin_turn_mode(
-                        &agent_key,
-                        unattended,
-                        &crate::acp::AgentRegistry::with_defaults(),
-                        &config.session,
-                        config.acp.resolved_default_agent(),
-                    )
+        // Classified last, so every other refusal keeps its precedence. A plugin turn is held
+        // to what its worker launched with: without a stored mode (as after an agent switch),
+        // and on the admitted mode of a turn the plugin wrote.
+        let to_classify = plugin_turn.as_ref().filter(|_| {
+            acp_mode_id.is_none() || (plugin_mode && origin == crate::daemon::PromptOrigin::Plugin)
+        });
+        // Read once, so a turn goes to the worker it was checked against.
+        let worker = if to_classify.is_some() || classified_as.is_some() {
+            Some(
+                self.acp_supervisor
+                    .classified_receiver(id)
+                    .await
+                    .ok_or(SendTurnError::WorkerNotReady)?,
+            )
+        } else {
+            None
+        };
+        let acp_mode_id = match to_classify {
+            Some(plugin_id) => {
+                let approval = worker
+                    .as_ref()
+                    .and_then(|(_, _, _, pinned)| pinned.as_ref()?.approval.clone());
+                admit_plugin_turn(PluginTurn {
+                    plugin_id: plugin_id.clone(),
+                    approval,
+                    stored: acp_mode_id,
+                    agent_key,
+                    profile,
+                    project_path,
                 })
-                .await
-                .map_err(|_| SendTurnError::WorkerNotReady)?;
-                admitted.map_err(|reason| {
-                    SendTurnError::ModeApplication(crate::acp::supervisor::SupervisorError::Acp(
-                        crate::acp::acp_client::AcpError::ModeNotApplied(reason),
-                    ))
-                })?
+                .await?
             }
-            (_, mode) => mode,
+            None => acp_mode_id,
         };
         // A plugin-delivered turn must run under the session's persisted explicit mode. A queued
-        // row the plugin did not send (`Plugin` without `reclassify_plugin_turn`) is the user's.
-        if matches!(caller, SessionCaller::PluginMessage { .. })
-            || (matches!(caller, SessionCaller::Plugin { .. }) && reclassify_plugin_turn)
-        {
+        // row the plugin did not write is the user's.
+        if matches!(caller, SessionCaller::PluginMessage { .. }) || plugin_turn.is_some() {
             if let Some(mode_id) = &acp_mode_id {
                 if let Err(e) = self.acp_supervisor.set_mode_confirmed(id, mode_id).await {
                     return Err(SendTurnError::ModeApplication(e));
@@ -1934,15 +2015,12 @@ impl SessionService {
         {
             return Err(SendTurnError::RevivalRefused);
         }
-        let mut receiver = None;
+        let receiver;
         let classified = match classified_as {
             // A turn cut for one agent must not reach a worker a resume started as another.
             Some(cut) => {
-                let (client, receiving, epoch, pinned) = self
-                    .acp_supervisor
-                    .classified_receiver(id)
-                    .await
-                    .ok_or(SendTurnError::WorkerNotReady)?;
+                let (client, receiving, epoch, pinned) =
+                    worker.ok_or(SendTurnError::WorkerNotReady)?;
                 if receiving != cut.agent {
                     tracing::info!(
                         target: "acp.queue",
@@ -1968,7 +2046,13 @@ impl SessionService {
                     ),
                     None => None,
                 };
-                if pinned.is_some_and(|pinned| pinned != cut.execution) {
+                // Launch classes change no prompt handling, and a cut made before the worker
+                // was up has none.
+                let approval = &cut.execution.approval;
+                if pinned.is_some_and(|mut pinned| {
+                    pinned.approval.clone_from(approval);
+                    pinned != cut.execution
+                }) {
                     tracing::info!(
                         target: "acp.queue",
                         session = %id,
@@ -1979,7 +2063,10 @@ impl SessionService {
                 receiver = Some((client, receiving, epoch));
                 Some(cut)
             }
-            None => self.agent_profile(id, Some(text)).await,
+            None => {
+                receiver = worker.map(|(client, agent, epoch, _)| (client, agent, epoch));
+                self.agent_profile(id, Some(text)).await
+            }
         };
         let execution = match (classified, caller.message_origin()) {
             (Some(classified), Some(_)) => self.plugin_message_execution(id, classified).await,
@@ -3156,9 +3243,9 @@ impl SessionService {
 
     /// Replace a queued prompt's text in place.
     ///
-    /// The row keeps its `origin` (provenance) but loses `origin_plugin` and
-    /// `origin_session`: once a human rewrites the text, the sender no longer
-    /// authored the message, so it delivers as a plain user turn.
+    /// The row loses `origin_plugin`, `origin_session` and a plugin `origin`:
+    /// once a human rewrites the text, the sender no longer authored the
+    /// message, so it delivers as a plain user turn.
     ///
     /// Enforces the same non-empty invariant `queue_enqueue` does, because the
     /// drain relies on it: a row whose text is blank and which carries no
@@ -3200,6 +3287,9 @@ impl SessionService {
                         q.text = text;
                         q.origin_plugin = None;
                         q.origin_session = None;
+                        if q.origin == crate::daemon::PromptOrigin::Plugin {
+                            q.origin = crate::daemon::PromptOrigin::Unknown;
+                        }
                         tracing::debug!(
                             target: "acp.queue",
                             session = %inst.id,
@@ -5567,6 +5657,7 @@ mod tests {
             parent_session_id: None,
             mcp_access: None,
             acp_mode_id: None,
+            plugin_admitted_mode: None,
             requested_mode_id: None,
             view: crate::session::View::Structured,
             agent_name: Some("claude".to_string()),
@@ -9791,9 +9882,138 @@ ready_markers = ["ask anything"]
         );
     }
 
-    /// On a plugin-created session, only a row a plugin queued is held to the stored mode; a
-    /// row without `origin_plugin` (the user's, or a session's) is delivered as an ordinary
-    /// prompt. The sender is recorded either way.
+    /// A plugin's turn on its admitted mode follows the classes the worker launched with, on
+    /// every route that delivers it. A row the user edited, and a continuation of the user's
+    /// prompt, are not the plugin's turn.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_plugin_turn_is_held_to_the_classes_its_worker_launched_with() {
+        use crate::daemon::PromptOrigin;
+        let _home = crate::session::test_support::isolate_app_dir();
+        #[derive(Debug, Clone, Copy)]
+        enum Route {
+            Direct,
+            Held,
+            SendNow,
+            Edited,
+            UserContinuation,
+        }
+        use Route::*;
+        let id = "plugin-launch-class";
+        // route, launched mode asks for approval, unattended grant, delivered
+        for (route, prompting, grant, delivered) in [
+            (Direct, true, false, true),
+            (Direct, false, false, false),
+            (Direct, false, true, true),
+            (Held, true, false, true),
+            (Held, false, false, false),
+            (Held, false, true, true),
+            (SendNow, false, false, false),
+            (SendNow, false, true, true),
+            (Edited, false, false, true),
+            (UserContinuation, false, false, true),
+        ] {
+            let mut plugin = crate::plugin::LoadedPlugin {
+                manifest: toml::from_str(
+                    "id = \"cron\"\nname = \"Cron\"\nversion = \"1.0.0\"\napi_version = 9\n\
+                     capabilities = [\"session.unattended\"]\n",
+                )
+                .unwrap(),
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            };
+            if !grant {
+                plugin.manifest.capabilities.clear();
+            }
+            let _registry = crate::plugin::install_test_registry(vec![plugin]);
+            let mut row = structured_idle_row(id, "claude");
+            row.created_by_plugin = Some("cron".into());
+            row.acp_mode_id = Some("review".into());
+            row.plugin_admitted_mode = Some("review".into());
+            let service = persisted_queue_service(row);
+            let commands = service
+                .acp_supervisor
+                .test_insert_worker_cmd_recording(id)
+                .await;
+            let _live = save_agent_record(id, "claude", true);
+            let mut execution = crate::acp::agent_profiles::resolve("claude")
+                .execution
+                .clone();
+            let approval = crate::acp::agent_profiles::LaunchApproval {
+                prompting_modes: prompting.then(|| "review".into()).into_iter().collect(),
+                ..Default::default()
+            };
+            execution.approval = Some(Arc::new(approval));
+            service
+                .acp_supervisor
+                .test_pin(id, "claude", execution)
+                .await;
+            let plugin = SessionCaller::Plugin {
+                plugin_id: "cron".into(),
+            };
+            let turn = |origin| SendTurnRequest {
+                resume_authority: crate::process::worker_registry::ResumeAuthority::Explicit,
+                text: "run",
+                attachments: &[],
+                woke_idle_dormant: false,
+                prompt_ids: vec![],
+                synthesized: false,
+                origin,
+                origin_session: None,
+                no_revive: false,
+            };
+            match route {
+                Direct => {
+                    let _ = service
+                        .send_turn(&plugin, id, turn(PromptOrigin::Plugin))
+                        .await;
+                }
+                SendNow => {
+                    let user = &SessionCaller::User;
+                    let sent = turn(PromptOrigin::Plugin);
+                    let _ = service
+                        .send_turn_observing(user, id, sent, None, None)
+                        .await;
+                }
+                UserContinuation => {
+                    let _ = service
+                        .send_turn(&plugin, id, turn(PromptOrigin::Aoe))
+                        .await;
+                }
+                Held | Edited => {
+                    let sender = QueueSender {
+                        origin: PromptOrigin::Plugin,
+                        ..Default::default()
+                    };
+                    service
+                        .enqueue_prompt(id, "held".into(), "run".into(), vec![], None, sender)
+                        .await
+                        .unwrap();
+                    if matches!(route, Edited) {
+                        service
+                            .edit_queued_prompt(id, "held".into(), "mine".into())
+                            .await;
+                    }
+                    service.drain_queued_prompts_once(id).await;
+                }
+            }
+            service.acp_supervisor.test_flush_worker_commands(id).await;
+            assert_eq!(
+                commands.lock().unwrap().contains(&"prompt"),
+                delivered,
+                "{route:?} {prompting}"
+            );
+            crate::process::worker_registry::delete(id).unwrap();
+        }
+    }
+
+    /// A message reasserts the stored mode. User and session queue rows remain ordinary
+    /// prompts even when the session has plugin admission provenance.
     #[tokio::test]
     #[serial_test::serial]
     async fn only_a_plugin_queued_row_reasserts_the_stored_mode() {
@@ -9806,6 +10026,7 @@ ready_markers = ["ask anything"]
             let mut row = structured_idle_row(id, "claude");
             row.created_by_plugin = Some("cron".into());
             row.acp_mode_id = Some("plan".into());
+            row.plugin_admitted_mode = Some("plan".into());
             let service = persisted_queue_service(row);
             let cmds = service
                 .acp_supervisor

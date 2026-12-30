@@ -193,6 +193,7 @@ pub(crate) fn instance() -> Value {
             "delivery_attempt": "00000000-0000-4000-8000-000000000001",
         }],
         "acp_mode_id": "plan",
+        "plugin_admitted_mode": "plan",
         "scratch": true,
         "created_without_setup": true,
         "default_instructions_sent": true,

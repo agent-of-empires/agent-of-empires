@@ -1527,8 +1527,16 @@ async fn launch_definition(
     prepare_agent_command(agent, spec_from_registry, command_override, &mut spec)?;
     // Resolved here, before the worker is installed, so no await sits between the install
     // and `set_mode`, and pinned on the worker for its prompts.
-    let resolved =
+    let mut resolved =
         crate::acp::agent_profiles::resolve_session(&registry, &resolved_cfg.session, agent);
+    resolved.execution.approval =
+        Some(Arc::new(crate::plugin::automation_policy::launch_approval(
+            agent,
+            tool,
+            &registry,
+            &resolved_cfg.session,
+            resolved_cfg.acp.resolved_default_agent(),
+        )));
     let wrapper_substitution = wrapper_substitution_for(
         &registry,
         tool,
@@ -1627,11 +1635,11 @@ impl Readmission {
         let current = redefine(config, self.source_profile.clone(), self.proxy.clone()).await?;
         if let Some((name, execution)) = &self.neutral {
             boot_neutral(config, name)?;
-            config.execution = Some(
-                execution
-                    .clone()
-                    .unwrap_or_else(|| core_execution_of(&current)),
-            );
+            let mut execution = execution
+                .clone()
+                .unwrap_or_else(|| core_execution_of(&current));
+            execution.approval.clone_from(&current.execution.approval);
+            config.execution = Some(execution);
         }
         self.moves += 1;
         self.current = Some(current);
@@ -1645,6 +1653,8 @@ fn core_execution_of(
 ) -> crate::acp::agent_profiles::Execution {
     crate::acp::agent_profiles::Execution {
         own_command: resolved.execution.own_command,
+        // The same adapter runs, so its modes keep their classes.
+        approval: resolved.execution.approval.clone(),
         ..resolved.profile.execution.clone()
     }
 }
@@ -3479,7 +3489,8 @@ time.sleep(60)
              primary_args = [\"target\"]\n\
              [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
              failure_policy = \"neutral_boot\"\n[agent_integrations.acp.proxy]\n\
-             command = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 4\n";
+             command = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 4\n\
+             [[agent_integrations.acp.profile.modes]]\nid = \"look\"\napproval_class = \"guarded\"\n";
         let _registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
             manifest: toml::from_str(manifest).unwrap(),
             enabled: true,
@@ -3498,7 +3509,12 @@ time.sleep(60)
             resolved.execution.yolo_mode_id.as_deref(),
             Some("zeta-yolo")
         );
-        let pinned = &config.execution.expect("pinned").tool_presentations;
+        let execution = config.execution.expect("pinned");
+        // The launch records which modes a plugin may run without session.unattended.
+        let approval = execution.approval.expect("launch classes");
+        assert_eq!(approval.admit(Some("look")), Some(Some("look".into())));
+        assert_eq!(approval.admit(Some("zeta-yolo")), None);
+        let pinned = &execution.tool_presentations;
         let header = crate::acp::agent_profiles::tool_presentation(
             pinned,
             "Deploy",

@@ -617,6 +617,16 @@ async fn admit_and_create(
         }
     };
 
+    let acp_mode_id = session_mode(
+        &req.agent_id,
+        req.mode_id.as_deref(),
+        &registry,
+        &config.session,
+        config.acp.resolved_default_agent(),
+    );
+    let plugin_admitted_mode = (class != ApprovalClass::Unattended)
+        .then(|| acp_mode_id.clone())
+        .flatten();
     let spec = StructuredSessionSpec {
         title: req.title,
         title_typed: false,
@@ -667,13 +677,8 @@ async fn admit_and_create(
         }),
         parent_session_id: None,
         mcp_access: None,
-        acp_mode_id: session_mode(
-            &req.agent_id,
-            req.mode_id.as_deref(),
-            &registry,
-            &config.session,
-            config.acp.resolved_default_agent(),
-        ),
+        acp_mode_id,
+        plugin_admitted_mode,
         requested_mode_id: req.mode_id.clone(),
         view: crate::session::View::Structured,
         agent_name: None,

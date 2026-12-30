@@ -8,6 +8,7 @@ use rusqlite::Connection;
 
 use aoe_plugin_api::acp::ApprovalClass;
 
+use crate::acp::agent_profiles::LaunchApproval;
 use crate::acp::option_catalog::AgentOptionEntry;
 use crate::acp::state::ConfigOptionCategory;
 use crate::events;
@@ -96,6 +97,43 @@ pub fn plugin_turn_mode(
     ))
 }
 
+/// The approval classes of the declaration a launch of `agent` for `tool` runs, which its
+/// worker keeps for life: a later plugin update changes neither the adapter nor this.
+pub fn launch_approval(
+    agent: &str,
+    tool: &str,
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+    default_agent: &str,
+) -> LaunchApproval {
+    // Classified as admission picked for `tool`; an agent switch picks `agent` by its own name.
+    let (own, picked) = picked_agent(registry, session, tool, default_agent);
+    let (key, own) = if picked == agent {
+        (tool, own)
+    } else {
+        (agent, Some(agent.to_string()))
+    };
+    let prompts = |mode: Option<&str>| {
+        matches!(
+            classify_picked(key, own.clone(), agent, mode, None, registry, session),
+            ModeDecision::Class(ApprovalClass::Interactive | ApprovalClass::Guarded)
+        )
+    };
+    let row = registry.launched_row(agent, session);
+    let declared = row.map_or(&[][..], |row| row.modes.as_slice());
+    LaunchApproval {
+        initial_mode: row.and_then(|row| row.initial_mode.clone()),
+        initial_prompts: prompts(None),
+        prompting_modes: declared
+            .iter()
+            .map(|mode| mode.id.as_str())
+            .chain(TRUSTED_MODE_TABLE.iter().map(|(id, _)| *id))
+            .filter(|id| prompts(Some(id)))
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
 /// Classify `mode_id` for the adapter a session created for `agent_key` launches, picked as
 /// session creation picks it (falling back to `default_agent`). Declared modes count only when
 /// that adapter is a plugin's; a built-in or the user's own command declares none. The static
@@ -109,7 +147,20 @@ pub fn classify_mode(
     default_agent: &str,
 ) -> ModeDecision {
     let (own, picked) = picked_agent(registry, session, agent_key, default_agent);
-    let picked = picked.as_str();
+    classify_picked(agent_key, own, &picked, mode_id, catalog, registry, session)
+}
+
+/// [`classify_mode`] given the adapter `picked` for `agent_key`; `own` is `None` when nothing
+/// serves the key and `picked` is the default.
+fn classify_picked(
+    agent_key: &str,
+    own: Option<String>,
+    picked: &str,
+    mode_id: Option<&str>,
+    catalog: Option<&AgentOptionEntry>,
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+) -> ModeDecision {
     let row = registry.launched_row(picked, session);
     let declared = row.map_or(&[][..], |agent| agent.modes.as_slice());
     let initial_mode = row.and_then(|agent| agent.initial_mode.as_deref());
@@ -703,6 +754,32 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{logs}");
         for expected in ["aoe.overlap", "agent=claude", "execution settings"] {
             assert!(warnings[0].contains(expected), "{expected}: {logs}");
+        }
+    }
+
+    #[test]
+    fn a_launch_keeps_the_modes_that_ask_for_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let acp = registry_of(vec![acp_plugin(
+            "acme.zeta",
+            "zeta",
+            "zeta-acp",
+            "[agent_integrations.acp.profile]\ninitial_mode = \"auto\"\n\
+             [[agent_integrations.acp.profile.modes]]\nid = \"review\"\napproval_class = \"guarded\"\n\
+             [[agent_integrations.acp.profile.modes]]\nid = \"auto\"\napproval_class = \"unattended\"\n",
+            dir.path(),
+        )]);
+        let approval = launch_approval("zeta", "zeta", &acp, &Default::default(), "claude");
+        for (stored, admitted) in [
+            (Some("review"), Some(Some("review"))),
+            (Some("auto"), None),
+            (Some("yolo"), None),
+            (Some("never-declared"), None),
+            (None, None),
+        ] {
+            let got = approval.admit(stored);
+            let got = got.as_ref().map(|mode| mode.as_deref());
+            assert_eq!(got, admitted, "{stored:?}");
         }
     }
 

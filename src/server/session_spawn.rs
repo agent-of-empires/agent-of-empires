@@ -104,6 +104,8 @@ pub(crate) struct StructuredSessionSpec {
     /// supervisor applies it after every worker (re)spawn. Stamped by the
     /// plugin host create path after host-side classification.
     pub acp_mode_id: Option<String>,
+    /// Effective mode admitted for a plugin without an unattended grant.
+    pub plugin_admitted_mode: Option<String>,
     /// The caller's requested mode id, before derivation; hashed for create idempotency.
     pub requested_mode_id: Option<String>,
     pub view: crate::session::View,
@@ -295,6 +297,7 @@ pub(crate) async fn spawn_structured_session(
             parent_session_id,
             mcp_access,
             acp_mode_id,
+            plugin_admitted_mode,
             requested_mode_id: _,
             view,
             agent_name,
@@ -474,6 +477,7 @@ pub(crate) async fn spawn_structured_session(
                 origin_session: turn.origin_session,
             });
         instance.acp_mode_id = acp_mode_id;
+        instance.plugin_admitted_mode = plugin_admitted_mode;
         instance.callback_url = callback_url;
         instance.idempotency_key = idempotency_key;
         instance.created_without_setup = created_without_setup;
@@ -1486,6 +1490,7 @@ mod tests {
                 pending_initial_turn: None,
                 parent_session_id: None,
                 acp_mode_id: None,
+                plugin_admitted_mode: None,
                 requested_mode_id: None,
                 view: crate::session::View::Terminal,
                 agent_name: Some(tool.into()),
@@ -1659,6 +1664,7 @@ mod tests {
                 parent_session_id: None,
                 mcp_access: None,
                 acp_mode_id: None,
+                plugin_admitted_mode: None,
                 requested_mode_id: None,
                 view: crate::session::View::Terminal,
                 agent_name: None,
@@ -1951,6 +1957,7 @@ mod tests {
                 parent_session_id: None,
                 mcp_access: None,
                 acp_mode_id: None,
+                plugin_admitted_mode: None,
                 requested_mode_id: None,
                 view: crate::session::View::Terminal,
                 agent_name: None,

@@ -1537,10 +1537,10 @@ impl<S: BroadcastSink> Drain<S> {
         .ok()
         .map(|mut core| {
             // The relaunch runs the same command as before.
-            core.own_command = config
-                .execution
-                .as_ref()
-                .is_some_and(|execution| execution.own_command);
+            if let Some(execution) = &config.execution {
+                core.own_command = execution.own_command;
+                core.approval.clone_from(&execution.approval);
+            }
             core
         });
         if let Some(core) = &core {

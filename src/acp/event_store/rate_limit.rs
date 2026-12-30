@@ -7,7 +7,13 @@ use super::{decode_logged, logged, EventStore};
 use crate::acp::state::{Event, RateLimitInfo, StartupCause, RATE_LIMIT_EXHAUSTED_RETRIES_REASON};
 use crate::events;
 
-pub type InterruptedPrompt = (String, Vec<crate::daemon::PromptAttachmentRef>);
+/// Text, attachments, and the origin its continuation carries: `Plugin` for a plugin's own
+/// turn, else `Aoe`.
+pub type InterruptedPrompt = (
+    String,
+    Vec<crate::daemon::PromptAttachmentRef>,
+    crate::daemon::PromptOrigin,
+);
 
 /// A session parked on a provider rate limit.
 #[derive(Debug, Clone)]
@@ -317,14 +323,25 @@ impl EventStore {
         let Some((prompt_seq, prompt_json)) = prompt else {
             return Ok(None);
         };
-        let (text, attachments) = match serde_json::from_str(&prompt_json)? {
+        use crate::daemon::PromptOrigin;
+        let (text, attachments, origin) = match serde_json::from_str(&prompt_json)? {
             Event::UserPromptSent {
-                text, attachments, ..
-            } => (text, attachments),
+                text,
+                attachments,
+                origin,
+                origin_plugin,
+                ..
+            } => {
+                let origin = match (origin, origin_plugin) {
+                    (PromptOrigin::Plugin, None) => PromptOrigin::Plugin,
+                    _ => PromptOrigin::Aoe,
+                };
+                (text, attachments, origin)
+            }
             // The agent received only the assembled markdown.
             Event::UserDiffCommentsPrompt {
                 assembled_markdown, ..
-            } => (assembled_markdown, Vec::new()),
+            } => (assembled_markdown, Vec::new(), PromptOrigin::Aoe),
             _ => anyhow::bail!("unexpected event in interrupted prompt"),
         };
         let terminator: Option<(String, bool)> = conn
@@ -348,7 +365,7 @@ impl EventStore {
         };
         match serde_json::from_str(&terminator)? {
             Event::Stopped { reason, .. } => {
-                Ok((!replaced && reason == "rate_limited").then_some((text, attachments)))
+                Ok((!replaced && reason == "rate_limited").then_some((text, attachments, origin)))
             }
             Event::AgentStartupError { .. } => Ok(None),
             _ => anyhow::bail!("unexpected event in interrupted prompt terminator"),
@@ -686,7 +703,7 @@ mod tests {
         {
             store.record(id, index as u64 + 1, event).unwrap();
         }
-        let (prompt, _) = store.restart_rate_limited_turn_prompt(id).unwrap().unwrap();
+        let (prompt, _, _) = store.restart_rate_limited_turn_prompt(id).unwrap().unwrap();
         assert_eq!(prompt, "old", "the prompt stopped on the assigned worker");
 
         for (index, event) in [
@@ -865,9 +882,21 @@ mod tests {
         for (i, (events, want)) in cases.into_iter().enumerate() {
             let id = format!("s-{i}");
             record_from(&store, &id, 1, events);
-            let want = want.map(|(text, attachments)| (text.to_string(), attachments));
+            let want = want.map(|(text, attachments)| {
+                let origin = crate::daemon::PromptOrigin::Aoe;
+                (text.to_string(), attachments, origin)
+            });
             assert_eq!(store.rate_limited_turn_prompt(&id), want, "case {i}");
         }
+
+        // A plugin's own prompt stays the plugin's turn when it is replayed.
+        let mut own = user_prompt("nightly");
+        if let Event::UserPromptSent { origin, .. } = &mut own {
+            *origin = crate::daemon::PromptOrigin::Plugin;
+        }
+        record_from(&store, "s-plugin", 1, vec![own, stopped("rate_limited")]);
+        let (_, _, origin) = store.rate_limited_turn_prompt("s-plugin").unwrap();
+        assert_eq!(origin, crate::daemon::PromptOrigin::Plugin);
 
         let before = Timestamp::now().as_millis();
         store.record("latest", 1, &rate_limit_event(3600)).unwrap();

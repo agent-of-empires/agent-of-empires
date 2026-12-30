@@ -352,6 +352,7 @@ impl PendingInitialTurn {
     pub fn acp_restart_continuation(
         text: String,
         attachments: Vec<crate::daemon::PromptAttachmentRef>,
+        origin: crate::daemon::PromptOrigin,
         limit_at_ms: Option<i64>,
     ) -> Self {
         let nonce = uuid::Uuid::new_v4();
@@ -359,7 +360,7 @@ impl PendingInitialTurn {
             Some(at) => format!("{}{at}:{nonce}", Self::ACP_RESTART_PREFIX),
             None => format!("{}{nonce}", Self::ACP_RESTART_PREFIX),
         };
-        Self::continuation_with_id(text, attachments, crate::daemon::PromptOrigin::Aoe, id)
+        Self::continuation_with_id(text, attachments, origin, id)
     }
 
     /// A newer queue entry supersedes the restart's replay only for a dated limit.
@@ -1007,6 +1008,12 @@ pub struct Instance {
     /// absent in older rows, no migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_mode_id: Option<String>,
+
+    /// Mode the creating plugin was admitted on without `session.unattended`. Its turns on
+    /// that stored mode are held to the worker's launch classes; a user's mode or agent
+    /// pick clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_admitted_mode: Option<String>,
 
     /// Scratch-session marker. When true, `project_path` points at an
     /// auto-provisioned directory under `<app_dir>/scratch/<id>/` that the

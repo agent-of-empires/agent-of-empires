@@ -961,6 +961,7 @@
       },
       "pi_session_path": "string",
       "pinned_at": "string",
+      "plugin_admitted_mode": "string",
       "plugin_create_idempotency": {
         "key": "string",
         "payload_hash": "string"
@@ -1925,6 +1926,13 @@
       "degraded": "string",
       "detached_at": "number",
       "execution": {
+        "approval": {
+          "initial_mode": "string",
+          "initial_prompts": "boolean",
+          "prompting_modes": [
+            "string"
+          ]
+        },
         "clear_aliases": [
           "string"
         ],

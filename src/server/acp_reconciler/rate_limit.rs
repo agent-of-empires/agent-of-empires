@@ -150,7 +150,7 @@ pub(crate) async fn install_rate_limit_continuation(
     {
         return ContinuationOutcome::Stands;
     }
-    let (text, attachments) = match interrupted_turn(state, id, false).await {
+    let (text, attachments, origin) = match interrupted_turn(state, id, false).await {
         Ok(Some(prompt)) => prompt,
         Ok(None) => return ContinuationOutcome::Stands,
         Err(error) => {
@@ -197,7 +197,7 @@ pub(crate) async fn install_rate_limit_continuation(
     }
     state
         .session_service
-        .set_pending_initial_turn(id, text, attachments, crate::daemon::PromptOrigin::Aoe)
+        .set_pending_initial_turn(id, text, attachments, origin)
         .await;
     ContinuationOutcome::Installed
 }
@@ -206,7 +206,7 @@ async fn interrupted_turn(
     state: &AppState,
     id: &str,
     before_replacement: bool,
-) -> anyhow::Result<Option<(String, Vec<crate::daemon::PromptAttachmentRef>)>> {
+) -> anyhow::Result<Option<crate::acp::event_store::InterruptedPrompt>> {
     let store = &state.acp_event_store;
     let interrupted = query_store(store, id, "rate-limit continuation", move |s, id| {
         if before_replacement {
@@ -225,7 +225,10 @@ async fn interrupted_turn(
     })
     .await
     .context("could not read the interrupted agent turn")??;
-    Ok(agent_turn.then(|| (AGENT_TURN_CONTINUATION.to_owned(), Vec::new())))
+    Ok(agent_turn.then(|| {
+        let origin = crate::daemon::PromptOrigin::Aoe;
+        (AGENT_TURN_CONTINUATION.to_owned(), Vec::new(), origin)
+    }))
 }
 
 /// The caller holds launch and submission exclusion. Commit the next turn before
@@ -240,7 +243,7 @@ pub(crate) async fn prepare_restart_continuation(
 ) -> anyhow::Result<()> {
     use crate::session::{LifecycleReservationError, PendingInitialTurn, SessionStore};
 
-    let Some((mut text, mut attachments)) = interrupted_turn(state, id, true).await? else {
+    let Some((mut text, mut attachments, origin)) = interrupted_turn(state, id, true).await? else {
         return Ok(());
     };
     #[cfg(test)]
@@ -274,6 +277,7 @@ pub(crate) async fn prepare_restart_continuation(
                 let turn = PendingInitialTurn::acp_restart_continuation(
                     std::mem::take(&mut text),
                     std::mem::take(&mut attachments),
+                    origin,
                     limit_at_ms,
                 );
                 turn_key = Some(turn.id.clone());
