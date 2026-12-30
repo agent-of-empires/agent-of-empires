@@ -156,7 +156,10 @@ test.describe("Mobile keyboard detection and layout", () => {
   test("orientation change resets fullHeight baseline", async ({ page }) => {
     await setupAndOpen(page);
 
+    const uprightInput = (await page.locator('textarea[aria-label="Live terminal input"]').elementHandle())!;
     await page.setViewportSize({ width: 844, height: 390 });
+    // The wide layout mounts a new terminal; a focus set before that is lost.
+    await expect.poll(() => uprightInput.evaluate((el) => el.isConnected)).toBe(false);
     await expect
       .poll(() => page.locator("[data-live-terminal]").evaluate((el) => el.getBoundingClientRect().height))
       .toBeLessThan(390);
