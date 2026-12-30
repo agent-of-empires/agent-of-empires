@@ -40,6 +40,20 @@ declare global {
 
 export const phoneApp = () => (isNativeApp() ? window.aoeApp : undefined);
 
+let told: { count: number; at: number } | undefined;
+
+/** Passes the server's number on for the app's icon when it has changed. */
+export function tellAppCount(needsYou: { count: number; at: number }): void {
+  if (needsYou.at === told?.at) return;
+  told = needsYou;
+  phoneApp()?.setCount?.(told.count, told.at);
+}
+
+/** The app keeps a number only while its notifications are on, so it needs it once more after that. */
+export function tellAppCountAgain(): void {
+  if (told) phoneApp()?.setCount?.(told.count, told.at);
+}
+
 function onRename(listener: () => void) {
   window.addEventListener("aoe-app-renamed", listener);
   return () => window.removeEventListener("aoe-app-renamed", listener);

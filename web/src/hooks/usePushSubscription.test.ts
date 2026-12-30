@@ -4,6 +4,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setServerDown } from "../lib/connectionState";
+import { tellAppCount } from "../lib/phoneApp";
 import { APP_ANSWER_MS } from "../lib/pushDevice";
 import { usePushSubscription, type PushState } from "./usePushSubscription";
 
@@ -247,6 +248,20 @@ describe("usePushSubscription in the phone app", () => {
     return app;
   }
 
+  it("gives the app the number again once notifications are on, as it kept none before", async () => {
+    installApp("granted");
+    const setCount = vi.fn();
+    vi.stubGlobal("aoeApp", { setCount });
+    setUserAgent(`${IOS_UA} AoEApp/1`);
+    tellAppCount({ count: 3, at: 100 });
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    expect(setCount.mock.calls).toEqual([
+      [3, 100],
+      [3, 100],
+    ]);
+  });
+
   it("makes no keys when the phone refuses", async () => {
     const app = installApp("denied");
     const { result } = await mountAndSettle();
@@ -379,18 +394,21 @@ describe("usePushSubscription in the phone app", () => {
   });
 
   it.each([
-    { stored: true, subscribe: 200, again: true },
-    { stored: true, subscribe: 500, again: true }, // what is stored still works
-    { stored: false, subscribe: 200, again: false },
-  ])("registers again when an update changed what the app takes: %o", async ({ stored, subscribe, again }) => {
+    { stored: { silent: true }, subscribe: 200, again: true, health: "healthy" },
+    { stored: { silent: true }, subscribe: 500, again: true, health: "healthy" }, // what is stored still works
+    { stored: { silent: false }, subscribe: 200, again: false, health: "healthy" },
+    { stored: { silent: false, p256dh: "old" }, subscribe: 200, again: true, health: "healthy" },
+    { stored: { silent: true, p256dh: "old" }, subscribe: 500, again: true, health: "server-forgot" },
+  ])("registers again when the app takes something else or has other keys: %o", async (row) => {
+    const { stored, subscribe, again, health } = row;
     installApp("granted");
     const { result } = await mountAndSettle();
     await act_(result, "enable");
-    installFetch({ subscribe, ...statusWith(serverSub({ silent: stored })) });
+    installFetch({ subscribe, ...statusWith(serverSub(stored)) });
     calls = [];
     await act_(result, "refresh");
     expect(called("/api/push/subscribe")).toBe(again);
-    expect(result.current.health).toBe("healthy");
+    expect(result.current.health).toBe(health);
   });
 
   it("registers no keys the app is still about to forget", async () => {

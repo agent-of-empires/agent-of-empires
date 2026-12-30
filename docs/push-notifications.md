@@ -32,7 +32,7 @@ A plugin with the `notifications` capability can send notifications too, for exa
 
 On Apple devices a plugin's link is sent with declarative Web Push fields, which iOS 18.4+ can open itself, even after the app was in the background for a long time and where a tap no longer reaches the service worker. iOS 16.4 to 18.3, and workers that still receive the payload, keep the worker's tap handling and use the legacy top-level fields sent alongside them. Other platforms keep the worker's payload.
 
-To silence one plugin, turn it off under Settings, Notifications, *Notifications from plugins*. This applies at once, and the plugin's toasts in the dashboard still show. In the TUI and the config file the setting is the list of silenced plugin ids, `web.notify_muted_plugins`. Nothing is sent in read-only or CityHall mode.
+To silence one plugin, turn it off under Settings, Notifications, *Notifications from plugins*. This applies at once, and the plugin's toasts in the dashboard still show. In the TUI and the config file the setting is the list of silenced plugin ids, `web.notify_muted_plugins`. Plugins send nothing in read-only or CityHall mode.
 
 ## The number on the phone app's icon
 

@@ -78,6 +78,8 @@ struct Ticket {
     id: String,
     endpoint: String,
     generation: u64,
+    /// The time of the number that the message brought.
+    number: Option<i64>,
     sent: Instant,
     /// When to ask for the answer next.
     ask: Instant,
@@ -108,7 +110,7 @@ impl Default for Expo {
 }
 
 impl Expo {
-    fn keep_ticket(&self, reply: &Value, subscription: &Subscription) {
+    fn keep_ticket(&self, reply: &Value, subscription: &Subscription, number: Option<i64>) {
         let Some(id) = reply["data"]["id"].as_str() else {
             return;
         };
@@ -119,6 +121,7 @@ impl Expo {
                 id: id.to_string(),
                 endpoint: subscription.endpoint.clone(),
                 generation: subscription.generation,
+                number,
                 sent,
                 ask: sent + RECEIPT_AFTER,
             });
@@ -134,6 +137,16 @@ impl Expo {
         if !sent.last.is_some_and(newer) {
             sent.last = Some((phone.generation, number));
             sent.differs = None;
+        }
+    }
+
+    /// The phone did not get this message, so what it brought goes out again, unless something newer has.
+    fn number_was_lost(&self, ticket: &Ticket) {
+        let mut numbers = self.numbers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sent) = numbers.get_mut(&ticket.endpoint) {
+            sent.last.take_if(|(generation, last)| {
+                *generation == ticket.generation && Some(last.at) == ticket.number
+            });
         }
     }
 
@@ -310,6 +323,9 @@ async fn check_receipts(push: &PushState, client: &reqwest::Client, now: Instant
         tracing::warn!(target: "push", code, "push: Apple did not take the message");
         let store = &push.store;
         let outcome = refusal(code);
+        if outcome == SendOutcome::Failed {
+            push.expo.number_was_lost(&ticket);
+        }
         if outcome == SendOutcome::Rejected {
             let row = store.get(&ticket.endpoint).await;
             if let Some(row) = row.filter(|row| row.generation == ticket.generation) {
@@ -415,8 +431,9 @@ pub(super) async fn send(
     let reply = response.json().await.unwrap_or(Value::Null);
     let outcome = classify(status, &reply);
     if outcome == SendOutcome::Delivered {
-        expo.keep_ticket(&reply, subscription);
-        if let (Some(count), Some(at)) = (payload["badge"].as_u64(), payload["badgeAt"].as_i64()) {
+        let at = payload["badgeAt"].as_i64();
+        expo.keep_ticket(&reply, subscription, at);
+        if let (Some(count), Some(at)) = (payload["badge"].as_u64(), at) {
             expo.sent_number(subscription, NeedsYou { count, at });
         }
     } else {
@@ -693,6 +710,24 @@ mod tests {
                 assert_eq!(message["contentAvailable"], true);
                 assert!(message.get("title").is_none(), "{message}");
                 assert_eq!(open(&message["data"]["message"])["badge"], sent);
+            }
+
+            // Apple refused the last one, so the phone does not know its number.
+            let at = |minute: u64| push.expo.started + Duration::from_secs(minute * 60);
+            let refused = json!({"status": "error", "details": {"error": "MessageRateExceeded"}});
+            let (checked, _) = tokio::join!(
+                check_receipts(&push, &client, at(120)),
+                expo.answer(200, json!({"data": {"ticket": refused}}))
+            );
+            checked.unwrap();
+            send_numbers(&state, &push, &client, at(121)).await;
+            assert!(expo.0.try_recv().is_err());
+            let again = send_numbers(&state, &push, &client, at(122));
+            if takes {
+                tokio::join!(again, expo.answer(200, ok()));
+            } else {
+                again.await;
+                assert!(expo.0.try_recv().is_err());
             }
         }
     }
