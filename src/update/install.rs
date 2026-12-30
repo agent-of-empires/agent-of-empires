@@ -898,7 +898,7 @@ mod tests {
         let rows = workflow["jobs"]["build"]["strategy"]["matrix"]["include"]
             .as_array()
             .expect("release build matrix must have include entries");
-        assert!(!rows.is_empty(), "release build matrix must not be empty");
+        let mut published = std::collections::BTreeSet::new();
         for row in rows {
             let target = row["target"]
                 .as_str()
@@ -914,7 +914,20 @@ mod tests {
             let platform = platform_string_for(os, arch)
                 .unwrap_or_else(|error| panic!("unsupported release target {target}: {error}"));
             assert_eq!(name, format!("aoe-{platform}"), "release target {target}");
+            assert!(
+                published.insert(name.to_owned()),
+                "duplicate release asset {name}"
+            );
         }
+        let supported = ["linux", "macos"]
+            .into_iter()
+            .flat_map(|os| ["x86_64", "aarch64"].map(move |arch| (os, arch)))
+            .map(|(os, arch)| format!("aoe-{}", platform_string_for(os, arch).unwrap()))
+            .collect();
+        assert_eq!(
+            published, supported,
+            "release matrix must cover supported platforms"
+        );
     }
 
     #[test]

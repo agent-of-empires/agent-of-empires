@@ -373,6 +373,7 @@ fn install_script_installs_only_a_tarball_with_a_matching_checksum() {
 
     let (asset, tarball) = nightly_tarball();
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh");
+    let system_tar = which::which("tar").unwrap();
     for (checksum, message) in [
         (Some(checksum_file(&asset, &tarball)), None),
         (
@@ -385,6 +386,14 @@ fn install_script_installs_only_a_tarball_with_a_matching_checksum() {
         let curl = dir.path().join("curl");
         std::fs::write(&curl, "#!/bin/sh\ncp \"${0%/*}/${2##*/}\" \"$4\"\n").unwrap();
         std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tar = dir.path().join("tar");
+        std::fs::write(
+            &tar,
+            "#!/bin/sh\nprintf extracted > \"$TAR_LOG\"\nexec \"$REAL_TAR\" \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tar, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tar_log = dir.path().join("extracted");
         std::fs::write(dir.path().join(&asset), &tarball).unwrap();
         if let Some(checksum) = checksum {
             std::fs::write(dir.path().join(format!("{asset}.sha256")), checksum).unwrap();
@@ -399,6 +408,8 @@ fn install_script_installs_only_a_tarball_with_a_matching_checksum() {
             .args(["--version", "nightly-29990102"])
             .env("HOME", dir.path())
             .env("INSTALL_DIR", dir.path().join("bin"))
+            .env("REAL_TAR", &system_tar)
+            .env("TAR_LOG", &tar_log)
             .env("PATH", path)
             .output()
             .expect("running install.sh");
@@ -407,5 +418,10 @@ fn install_script_installs_only_a_tarball_with_a_matching_checksum() {
         assert_eq!(output.status.success(), message.is_none(), "{stderr}");
         assert!(stderr.contains(message.unwrap_or_default()), "{stderr}");
         assert_eq!(dir.path().join("bin/aoe").exists(), message.is_none());
+        assert_eq!(
+            tar_log.exists(),
+            message.is_none(),
+            "unverified archive was extracted"
+        );
     }
 }

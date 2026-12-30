@@ -189,6 +189,10 @@ def exercise(root, installer, previous, name, routes, channel, candidate, archiv
                 if len(before) != 1 or before[0][1:] != ("upgrade-smoke", str(project)):
                     raise RuntimeError(f"Seed session missing: {before}")
                 run(binary, "serve", "--stop", env=env)
+                if label == "stable":
+                    # Prove a fresh install creates the directory and binary.
+                    binary.unlink()
+                    binary.parent.rmdir()
                 if label == "update":
                     run(binary, "update", "-y", *args, env=env)
                 else:
