@@ -1852,6 +1852,7 @@ mod tests {
             ("cccccccccccccccc.json", true),
             ("cccccccccccccccc.log", true),
             ("None.log", true),
+            ("feed.log", true),
             ("__probe__copilot.log", true),
         ];
         let dir = workers_dir().unwrap();
