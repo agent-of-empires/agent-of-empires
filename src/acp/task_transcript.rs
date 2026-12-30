@@ -1241,6 +1241,7 @@ mod tests {
             tool_call_id: Some(tool_call_id.into()),
             description: Some("sleep".into()),
             workflow: None,
+            label: None,
             started_at: None,
         };
         let old = old_tailer.spawn(Some(started("toolu_old"))).await.unwrap();

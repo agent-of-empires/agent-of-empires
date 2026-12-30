@@ -541,6 +541,7 @@ export type AcpEvent =
         task_id: string;
         tool_call_id?: string;
         description?: string | null;
+        label?: string | null;
         workflow?: { run_id: string; name: string; summary?: string | null } | null;
         started_at?: string | null;
       };
@@ -671,6 +672,7 @@ export interface ReducedState {
   background_tasks?: {
     task_id: string;
     command: string;
+    label?: string | null;
     status: BackgroundTaskStatus;
     exit_code?: number | null;
     started_at?: string | null;
@@ -968,6 +970,8 @@ export interface BackgroundTask {
   taskId: string;
   /** The Bash command, or the workflow's name. */
   command: string;
+  /** What a `_meta.aoe` task was described as. A label, not a command. */
+  label?: string;
   status: BackgroundTaskStatus;
   exitCode: number | null;
   startedAt: string | null;
@@ -2012,12 +2016,20 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     return next;
   }
   if ("BackgroundTaskStarted" in event) {
-    const { task_id: id, tool_call_id: toolCallId, workflow, description, started_at } = event.BackgroundTaskStarted;
+    const {
+      task_id: id,
+      tool_call_id: toolCallId,
+      workflow,
+      description,
+      label,
+      started_at,
+    } = event.BackgroundTaskStarted;
     next.backgroundTasks = [
       ...next.backgroundTasks.filter((t) => t.taskId !== id),
       {
         taskId: id,
         command: workflow?.name ?? description ?? "",
+        ...(label && { label }),
         status: "running",
         exitCode: null,
         startedAt: started_at ?? null,
@@ -2272,6 +2284,7 @@ function restoreBackgroundTasks(
     return {
       taskId: r.task_id,
       command: r.command,
+      ...(r.label && { label: r.label }),
       status,
       exitCode: r.exit_code ?? null,
       startedAt,

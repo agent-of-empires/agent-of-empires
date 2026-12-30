@@ -1,6 +1,6 @@
 # ACP primitive contract (`_meta.aoe`)
 
-Core consumes generic `_meta.aoe` primitives plus standard ACP. Anything specific to one agent's own `_meta` is translated into these primitives outside core, usually by a plugin-shipped proxy sitting between the worker and the adapter. The wire shape is published as [`assets/aoe-meta-v5.schema.json`](../../../assets/aoe-meta-v5.schema.json) ([v4](../../../assets/aoe-meta-v4.schema.json), [v3](../../../assets/aoe-meta-v3.schema.json)), generated from `src/acp/aoe_meta/`.
+Core consumes generic `_meta.aoe` primitives plus standard ACP. Anything specific to one agent's own `_meta` is translated into these primitives outside core, usually by a plugin-shipped proxy sitting between the worker and the adapter. The wire shape is published as [`assets/aoe-meta-v6.schema.json`](../../../assets/aoe-meta-v6.schema.json) ([v5](../../../assets/aoe-meta-v5.schema.json), [v4](../../../assets/aoe-meta-v4.schema.json), [v3](../../../assets/aoe-meta-v3.schema.json)), generated from `src/acp/aoe_meta/`.
 
 ## Three versions
 
@@ -10,7 +10,7 @@ Each moves independently.
 |---|---|---|
 | Manifest `api_version` | plugin manifest | What the plugin may declare. |
 | Proxy protocol version | `_meta.aoe.proxy.protocol_version` | The proxy process and hello contract. Core speaks `2`. |
-| Primitive schema version | `_meta.aoe.v`, `_meta.aoe.proxy.primitive_schema_version` | The shape of the primitives below. Core speaks `5` and still accepts `3` and `4`. |
+| Primitive schema version | `_meta.aoe.v`, `_meta.aoe.proxy.primitive_schema_version` | The shape of the primitives below. Core speaks `6` and still accepts `3`, `4` and `5`. |
 
 A frame or hello naming a version core does not speak is rejected. Every primitive rejects unknown fields, so adding a primitive or a field to one bumps the primitive schema version. Core speaks the current version and still accepts older ones down to `3`.
 
@@ -78,7 +78,7 @@ A lease first acquired on a frame that carries `wakeup` is wakeup-only: it cover
 
 Read on any update kind, and forbidden together with `ephemeral: true`. Replayed history emits none of them and takes no lease from them.
 
-- `background_task: {id, state: started|ended, ttl_ms, status, exit_code, description}`: emits `BackgroundTaskStarted` or `BackgroundTaskFinished`. It is listed in the panel's shells group, labelled with its `description`, or its id when that is absent or blank, and keeps the session `Running` until it ends. `description` is new in v5, allowed on `started` only and at most 256 characters: a longer one is a malformed frame, so cut it before sending. The `started` that opens the task sets it; a renewal may repeat it but does not change it. On `ended`, the optional `status` (`completed`, `failed`, `stopped` or `killed`) and integer `exit_code` record how it finished; without a `status` it folds as `completed`.
+- `background_task: {id, state: started|ended, ttl_ms, status, exit_code, description}`: emits `BackgroundTaskStarted` or `BackgroundTaskFinished`. It is listed in the panel's shells group, labelled with its `description`, or its id when that is absent or blank, and keeps the session `Running` until it ends. `description` is new in v6, allowed on `started` only and at most 256 characters: a longer one is a malformed frame, so cut it before sending. The `started` that opens the task sets it; a renewal may repeat it but does not change it. It is a label, not a command, so the dashboard offers no copy action for it. On `ended`, the optional `status` (`completed`, `failed`, `stopped` or `killed`) and integer `exit_code` record how it finished; without a `status` it folds as `completed`.
 - `workflow_run: {id, state: started|ended, ttl_ms, progress: {label, completed, total}}`: emits `WorkflowRunStarted`, `WorkflowRunProgress` and `WorkflowRunFinished`. Open runs keep the session `Running` and clear on `ended`, a conversation reset or a clear.
 - `wakeup: {at, reason}`: emits `WakeupScheduled`. `at` is an absolute RFC 3339 time, never a delay.
 - `monitor: {description}`: emits `MonitorArmed`. On a `tool_call` or `tool_call_update` it belongs to that `toolCallId`: a `background_task` `ended` with that id ends it, even on the same update, and so does the call failing. Until then, or with no call to name, it keeps an idle worker until the session has been quiet for 24 hours. Send a watch with a known end as a `background_task`, which holds the worker until it ends.

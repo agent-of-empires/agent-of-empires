@@ -318,13 +318,6 @@
             "properties": {
               "output_redacted": {
                 "type": "null"
-              },
-              "background_task": {
-                "properties": {
-                  "description": {
-                    "type": "null"
-                  }
-                }
               }
             }
           }
@@ -520,35 +513,13 @@
             "null"
           ],
           "format": "int32"
-        },
-        "description": {
-          "description": "What the task is, for people. Read on the `started` that opens it.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "maxLength": 256
         }
       },
       "additionalProperties": false,
       "required": [
         "id",
         "state"
-      ],
-      "if": {
-        "properties": {
-          "state": {
-            "const": "ended"
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "description": {
-            "type": "null"
-          }
-        }
-      }
+      ]
     },
     "RunState": {
       "description": "Whether a background task or workflow run is live or over.",

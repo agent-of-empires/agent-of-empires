@@ -124,6 +124,7 @@ pub(super) fn background_task_started_from_value(
                 tool_call_id,
                 description: Some(String::new()),
                 workflow: None,
+                label: None,
                 started_at: Some(crate::time::Timestamp::now()),
             })
         }
@@ -144,6 +145,7 @@ pub(super) fn background_task_started_from_value(
                     summary: str_field("summary").map(str::to_string),
                     transcript_dir: str_field("transcriptDir").unwrap_or_default().to_string(),
                 }),
+                label: None,
                 started_at: Some(crate::time::Timestamp::now()),
             })
         }

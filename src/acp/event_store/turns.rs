@@ -1178,6 +1178,7 @@ mod tests {
                 summary: None,
                 transcript_dir: String::new(),
             }),
+            label: None,
             started_at: None,
         }
     }
@@ -1341,6 +1342,7 @@ mod tests {
             tool_call_id: None,
             description: Some("sleep".into()),
             workflow: None,
+            label: None,
             started_at: None,
         };
         let finished = Event::BackgroundTaskFinished {
@@ -1735,6 +1737,7 @@ mod tests {
             tool_call_id: None,
             description: Some("sleep".into()),
             workflow: None,
+            label: None,
             started_at: None,
         };
         let chunk = || Event::AgentMessageChunk {

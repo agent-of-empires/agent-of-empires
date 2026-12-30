@@ -6396,6 +6396,7 @@ time.sleep(60)
                     tool_call_id: Some("toolu_task".into()),
                     description: Some("sleep".into()),
                     workflow: None,
+                    label: None,
                     started_at: None,
                 },
             );

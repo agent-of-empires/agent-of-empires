@@ -304,6 +304,18 @@ describe("applyEvent / background tasks", () => {
     expect(shells[1]!.taskId).toBe("t3");
   });
 
+  it("keeps a task label apart from its command, live and from a snapshot", () => {
+    const live = ev(emptyAcpState(), 1, { BackgroundTaskStarted: { task_id: "a", label: "Index the docs" } });
+    const restored = applyReducedState(
+      emptyAcpState(),
+      reducedState({
+        background_tasks: [{ task_id: "a", command: "", label: "Index the docs", status: "running" }],
+      }),
+    );
+    for (const state of [live, restored])
+      expect(state.backgroundTasks[0]).toMatchObject({ command: "", label: "Index the docs" });
+  });
+
   it("keeps a finish a stale snapshot would reopen, but lets a reused task id restart", () => {
     const run = (startedAt: string, status: "running" | "failed" = "running") =>
       reducedState({

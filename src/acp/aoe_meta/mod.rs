@@ -60,7 +60,7 @@ pub struct ProxyHello {
     pub plugin_id: String,
     #[schemars(range(min = 2, max = 2))]
     pub protocol_version: u32,
-    #[schemars(range(min = 3, max = 5))]
+    #[schemars(range(min = PRIMITIVE_SCHEMA_MIN_VERSION, max = PRIMITIVE_SCHEMA_VERSION))]
     pub primitive_schema_version: u32,
     /// The primitives the proxy owns for this connection: core skips its own
     /// agent-specific parsing for each. Empty hands every one to core.
@@ -486,7 +486,7 @@ pub struct OptionPreview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
-    #[schemars(range(min = 3, max = 5))]
+    #[schemars(range(min = PRIMITIVE_SCHEMA_MIN_VERSION, max = PRIMITIVE_SCHEMA_VERSION))]
     pub v: u32,
     #[schemars(length(min = 1))]
     pub key: String,
@@ -666,9 +666,9 @@ impl Envelope {
                 return Err(EnvelopeError::OutcomeOnStart(task.id.clone()));
             }
             if let Some(description) = &task.description {
-                if self.v < 5 {
+                if self.v < 6 {
                     return Err(EnvelopeError::Malformed(
-                        "background_task.description needs v 5".into(),
+                        "background_task.description needs v 6".into(),
                     ));
                 }
                 if task.state == RunState::Ended {
@@ -821,8 +821,8 @@ pub fn schema_json() -> String {
 }
 
 /// Matches `Envelope::validate`: a v3 `tool_presentation` has no `role` and no limits,
-/// a v3 frame has no `rate_limit` or `turn_error`, and only v5 has `output_redacted`
-/// and `background_task.description`.
+/// a v3 frame has no `rate_limit` or `turn_error`. v5 adds `output_redacted`; v6 adds
+/// `background_task.description`.
 fn split_versions(schema: &mut serde_json::Value) {
     let defs = &mut schema["$defs"];
     let mut v3 = defs["ToolPresentation"].clone();
@@ -849,13 +849,20 @@ fn split_versions(schema: &mut serde_json::Value) {
         "tool_presentation": v3, "rate_limit": absent.clone(), "turn_error": absent
     }});
     envelope["else"] = serde_json::json!({"properties": {"tool_presentation": v4}});
-    envelope["allOf"] = serde_json::json!([{
-        "if": {"properties": {"v": {"maximum": 4}}},
-        "then": {"properties": {
-            "output_redacted": {"type": "null"},
-            "background_task": {"properties": {"description": {"type": "null"}}}
-        }}
-    }]);
+    envelope["allOf"] = serde_json::json!([
+        {
+            "if": {"properties": {"v": {"maximum": 4}}},
+            "then": {"properties": {
+                "output_redacted": {"type": "null"}
+            }}
+        },
+        {
+            "if": {"properties": {"v": {"maximum": 5}}},
+            "then": {"properties": {
+                "background_task": {"properties": {"description": {"type": "null"}}}
+            }}
+        }
+    ]);
 }
 
 #[cfg(test)]
@@ -1002,7 +1009,7 @@ mod tests {
             ),
             (
                 "task ended with a description",
-                json!({"v": 5, "key": "k", "background_task": {"id": "t", "state": "ended", "description": "d"}}),
+                json!({"v": 6, "key": "k", "background_task": {"id": "t", "state": "ended", "description": "d"}}),
                 Some("only allowed on started"),
             ),
             (
@@ -1158,7 +1165,7 @@ mod tests {
     fn published_schema_is_current() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../assets/aoe-meta-v5.schema.json"
+            "/../assets/aoe-meta-v6.schema.json"
         );
         let on_disk = std::fs::read_to_string(path).expect("schema file present");
         assert_eq!(on_disk, schema_json(), "run `cargo xtask gen-meta-schema`");

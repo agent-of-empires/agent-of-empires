@@ -2605,6 +2605,7 @@ mod tests {
                     tool_call_id: None,
                     description: Some("work".into()),
                     workflow: None,
+                    label: None,
                     started_at: None,
                 },
             );
@@ -3023,6 +3024,7 @@ mod tests {
                     tool_call_id: None,
                     description: Some("sleep".into()),
                     workflow: None,
+                    label: None,
                     started_at: None,
                 },
             )
@@ -3306,6 +3308,7 @@ mod tests {
                     tool_call_id: None,
                     description: Some("sleep".into()),
                     workflow: None,
+                    label: None,
                     started_at: None,
                 },
             )

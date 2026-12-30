@@ -114,7 +114,18 @@ describe("BackgroundAgentsPanel shells", () => {
     fireEvent.click(getByTitle("Open command and output"));
     await waitFor(() => expect(document.body.textContent).toContain("listening on 3000"));
     expect(document.body.textContent).toContain("npm run dev");
+    expect(document.querySelector('[aria-label="Copy command"]')).not.toBeNull();
     expect(taskOutputMock).toHaveBeenCalledWith("s-1", "bx1");
+  });
+
+  it("shows a description as a label, with no copy action", () => {
+    agentsMock.mockReturnValue([]);
+    shellsMock.mockReturnValue([shell({ command: "", label: "Index the docs" })]);
+    taskOutputMock.mockResolvedValue(null);
+    const view = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    fireEvent.click(view.getByTitle("Open command and output"));
+    expect(view.getByRole("dialog").textContent).toContain("descriptionIndex the docs");
+    expect(view.queryByRole("button", { name: "Copy command" })).toBeNull();
   });
 });
 

@@ -453,6 +453,7 @@ mod tests {
                 summary: None,
                 transcript_dir: "/home/user/.claude/transcripts/wf_1".into(),
             }),
+            label: None,
             started_at: None,
         });
         for frame in [agent, workflow] {
