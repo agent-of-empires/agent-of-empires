@@ -534,3 +534,196 @@ fn humanize(field_name: &str) -> String {
         None => String::new(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::expand;
+
+    fn assert_expand_error(source: &str, expected: &str) {
+        let input = syn::parse_str::<syn::DeriveInput>(source).expect("valid Rust input");
+        let error = expand(input).expect_err(source).to_string();
+        assert!(error.contains(expected), "{source}: {error}");
+    }
+
+    #[test]
+    fn rejects_invalid_section_shapes_and_unannotated_fields() {
+        for (item, expected) in [
+            ("enum Section { Value }", "can only derive on structs"),
+            ("union Section { value: u64 }", "can only derive on structs"),
+            ("struct Section(u64);", "requires named fields"),
+            ("struct Section;", "requires named fields"),
+            ("struct Section { value: u64 }", "needs #[setting(...)]"),
+        ] {
+            assert_expand_error(
+                &format!("#[setting_section(name = \"test\", category = \"Test\")] {item}"),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_section_attributes() {
+        for (attributes, expected) in [
+            ("", "missing #[setting_section(name"),
+            ("category = \"Test\"", "missing #[setting_section(name"),
+            ("name = \"test\"", "missing #[setting_section(category"),
+            (
+                "name = \"test\", category = \"Test\", unknown = \"value\"",
+                "unknown setting_section key",
+            ),
+            (
+                "name = \"test\", category = \"Test\", repo_default = \"ask\"",
+                "unknown repo_default `ask`",
+            ),
+        ] {
+            assert_expand_error(
+                &format!("#[setting_section({attributes})] struct Section {{}}"),
+                expected,
+            );
+        }
+        assert_expand_error("struct Section {}", "missing #[setting_section(name");
+    }
+
+    #[test]
+    fn rejects_invalid_setting_attributes() {
+        for (attributes, expected) in [
+            ("", "#[setting(widget = \"...\")] is required"),
+            ("unknown = \"value\"", "unknown setting key `unknown`"),
+            ("widget = \"unknown\"", "unknown widget `unknown`"),
+            (
+                "widget = \"text\", unit = \"seconds\"",
+                "need `widget = \"number\"`",
+            ),
+            (
+                "widget = \"text\", zero = \"off\"",
+                "need `widget = \"number\"`",
+            ),
+            (
+                "widget = \"text\", on_default = 1",
+                "need `widget = \"number\"`",
+            ),
+            (
+                "widget = \"number\", unit = \"bytes\"",
+                "unknown unit `bytes`",
+            ),
+            (
+                "widget = \"number\", zero = \"none\"",
+                "unknown zero meaning `none`",
+            ),
+            (
+                "widget = \"number\", on_default = 1",
+                "`on_default` needs `zero`",
+            ),
+            ("widget = \"slider\", max = 10", "slider needs min"),
+            ("widget = \"slider\", min = 0", "slider needs max"),
+            (
+                "widget = \"slider\", min = 0, max = 10, step = 0",
+                "slider step must be > 0",
+            ),
+            (
+                "widget = \"slider\", min = 10, max = 0",
+                "slider min must be <= max",
+            ),
+            ("widget = \"select\"", "select needs options"),
+            (
+                "widget = \"select\", options = \"\"",
+                "must be `value:Label`",
+            ),
+            (
+                "widget = \"select\", options = \"value\"",
+                "must be `value:Label`",
+            ),
+            (
+                "widget = \"select\", options = \"a:A,b\"",
+                "option `b` must be",
+            ),
+            (
+                "widget = \"select\", options = \"a:A:\"",
+                "has an empty description",
+            ),
+            (
+                "widget = \"text\", web = \"deny\"",
+                "unknown web policy `deny`",
+            ),
+            (
+                "widget = \"text\", repo = \"ask\"",
+                "unknown repo policy `ask`",
+            ),
+            (
+                "widget = \"text\", validate = \"unknown\"",
+                "unknown validate rule `unknown`",
+            ),
+            (
+                "widget = \"number\", validate = \"range:\"",
+                "range needs min",
+            ),
+            (
+                "widget = \"number\", validate = \"range:x\"",
+                "range needs min",
+            ),
+            (
+                "widget = \"number\", validate = \"range:-1\"",
+                "range needs min",
+            ),
+            (
+                "widget = \"number\", validate = \"range:0:\"",
+                "range max not a u64",
+            ),
+            (
+                "widget = \"number\", validate = \"range:0:x\"",
+                "range max not a u64",
+            ),
+            (
+                "widget = \"number\", validate = \"range:0:-1\"",
+                "range max not a u64",
+            ),
+            (
+                "widget = \"number\", validate = \"range:0:1:2\"",
+                "range must be",
+            ),
+            (
+                "widget = \"text\", tui_only, web_only",
+                "cannot be both `tui_only` and `web_only`",
+            ),
+            (
+                "widget = \"list\", validate = \"string_set\"",
+                "`string_set` needs `global_only`",
+            ),
+            (
+                "widget = \"text\", platforms = \"macos,windows\"",
+                "unknown platform `windows`",
+            ),
+        ] {
+            assert_expand_error(
+                &format!(
+                    "#[setting_section(name = \"test\", category = \"Test\")] \
+                     struct Section {{ #[setting({attributes})] value: u64 }}"
+                ),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_setting_constraint_boundaries() {
+        for attributes in [
+            "skip",
+            "widget = \"number\", unit = \"seconds\", zero = \"off\", on_default = 1",
+            "widget = \"slider\", min = 0, max = 0",
+            "widget = \"slider\", min = 0, max = 10, step = 1",
+            "widget = \"select\", options = \"a:A,b:B:Description\"",
+            "widget = \"number\", validate = \"range:0\"",
+            "widget = \"number\", validate = \"range:0:0\"",
+            "widget = \"list\", validate = \"string_set\", global_only",
+            "widget = \"text\", platforms = \"macos, linux\", tui_only",
+            "widget = \"text\", platforms = \"linux\", web_only",
+        ] {
+            let source = format!(
+                "#[setting_section(name = \"test\", category = \"Test\")] \
+                 struct Section {{ #[setting({attributes})] value: u64 }}"
+            );
+            let input = syn::parse_str::<syn::DeriveInput>(&source).expect("valid Rust input");
+            expand(input).unwrap_or_else(|error| panic!("{source}: {error}"));
+        }
+    }
+}
