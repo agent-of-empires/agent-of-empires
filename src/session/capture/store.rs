@@ -175,6 +175,34 @@ pub fn transcripts_by_id(
     Ok((found, capped))
 }
 
+/// Whether `root` provably holds no transcript `layout` names for `session_id`: its
+/// projects folder is absent, or every entry of it lists and is a real folder without
+/// that file. A link, a stray entry, a failed read or a capped listing is no proof.
+pub fn never_written(
+    layout: TranscriptLayout,
+    root: &AnchoredDir,
+    session_id: &str,
+) -> Result<bool> {
+    let leaf = transcript_name(layout, session_id)?;
+    let projects = Path::new(layout.directory);
+    if root.directory_modified(projects)?.is_none() {
+        return Ok(root.regular_lookup(projects)?.is_none());
+    }
+    let encoded_dirs = root.read_dir_complete(projects, PROJECT_DIR_SCAN_MAX)?;
+    if encoded_dirs.len() == PROJECT_DIR_SCAN_MAX {
+        return Ok(false);
+    }
+    for encoded in encoded_dirs {
+        let folder = projects.join(encoded);
+        if root.directory_modified(&folder)?.is_none()
+            || root.regular_lookup(&folder.join(&leaf))?.is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The identity a store path is compared by: symlinks resolved, a missing
 /// leaf compared lexically.
 fn identity(path: &Path) -> PathBuf {
