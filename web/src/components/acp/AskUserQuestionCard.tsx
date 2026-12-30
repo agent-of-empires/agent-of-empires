@@ -2,15 +2,16 @@
 // elicitations). Submit accepts, Skip declines, Cancel aborts the tool call.
 // Validation mirrors the server's, which re-validates anyway.
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { useRequestState, type RequestPhase } from "./requestState";
 import { HelpCircle } from "lucide-react";
-import type {
-  AnswerValue,
-  FormElicitation,
-  ElicitationOption,
-  ElicitationQuestion,
-  ElicitationResolution,
+import {
+  otherText,
+  type AnswerValue,
+  type FormElicitation,
+  type ElicitationOption,
+  type ElicitationQuestion,
+  type ElicitationResolution,
 } from "../../lib/acpTypes";
 import { OFFLINE_TITLE, useServerDown } from "../../lib/connectionState";
 import { isImeComposing } from "../../lib/ime";
@@ -33,7 +34,8 @@ interface Props {
   onResolve: (resolution: ElicitationResolution) => Promise<void>;
 }
 
-/** `single` holds free text, the selected value, raw numeric text, or "true"/"false"; `multi` holds multi-select values. */
+/** `single` holds free text, the selected value, raw numeric text, or "true"/"false", and "" when unanswered;
+ *  `multi` holds multi-select values. */
 interface AnswerEntry {
   single: string;
   multi: Set<string>;
@@ -56,7 +58,7 @@ function initialAnswers(questions: ElicitationQuestion[]): AnswerMap {
     if (q.kind === "multi_select") {
       if (Array.isArray(d)) entry.multi = new Set(d);
     } else if (q.kind === "boolean") {
-      entry.single = d === true ? "true" : "false";
+      if (typeof d === "boolean") entry.single = String(d);
     } else if (isNumeric(q.kind)) {
       if (typeof d === "number") entry.single = String(d);
     } else if (typeof d === "string") {
@@ -66,6 +68,11 @@ function initialAnswers(questions: ElicitationQuestion[]): AnswerMap {
   }
   return out;
 }
+
+const YES_NO: ElicitationOption[] = [
+  { value: "true", label: "Yes" },
+  { value: "false", label: "No" },
+];
 
 const INPUT_TYPES: Record<string, string> = { email: "email", uri: "url", date: "date", "date-time": "datetime-local" };
 const inputTypeFor = (format: string | null | undefined) =>
@@ -109,15 +116,16 @@ function validate(questions: ElicitationQuestion[], answers: AnswerMap): string 
   for (const q of questions) {
     const a = entryFor(answers, q.field_key);
     const name = labelOf(q);
+    const required = q.required && !otherText(q, questions, (key) => entryFor(answers, key).single);
     if (q.kind === "multi_select") {
       const n = a.multi.size;
-      if (q.required && n === 0) return `Please answer: ${name}`;
+      if (required && n === 0) return `Please answer: ${name}`;
       if (q.min_items != null && n > 0 && n < q.min_items) return `Select at least ${q.min_items} for ${name}`;
       if (q.max_items != null && n > q.max_items) return `Select at most ${q.max_items} for ${name}`;
     } else if (isNumeric(q.kind)) {
       const v = a.single.trim();
       if (v === "") {
-        if (q.required) return `Please answer: ${name}`;
+        if (required) return `Please answer: ${name}`;
         continue;
       }
       const num = Number(v);
@@ -125,11 +133,9 @@ function validate(questions: ElicitationQuestion[], answers: AnswerMap): string 
       if (q.kind === "integer" && !Number.isInteger(num)) return `${name} must be a whole number`;
       if (q.minimum != null && num < q.minimum) return `${name} must be at least ${q.minimum}`;
       if (q.maximum != null && num > q.maximum) return `${name} must be at most ${q.maximum}`;
-    } else if (q.kind === "boolean") {
-      continue;
     } else {
       const v = a.single;
-      if (q.required && v.trim() === "") return `Please answer: ${name}`;
+      if (required && v.trim() === "") return `Please answer: ${name}`;
       if (q.kind === "free_text" && v !== "") {
         if (!isValidByFormat(q.format, v)) return `${name} is not a valid ${q.format}`;
         const len = [...v].length;
@@ -158,7 +164,7 @@ function toResolution(questions: ElicitationQuestion[], answers: AnswerMap): Eli
       const v = a.single.trim();
       if (v !== "") payload[q.field_key] = Number(v);
     } else if (q.kind === "boolean") {
-      payload[q.field_key] = a.single === "true";
+      if (a.single !== "") payload[q.field_key] = a.single === "true";
     } else if (a.single.trim() !== "") {
       payload[q.field_key] = a.single;
     }
@@ -218,6 +224,20 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
 
   const disabled = offline || phase === "submitting";
 
+  const field = (q: ElicitationQuestion, other?: ReactNode) => (
+    <QuestionField
+      key={q.field_key}
+      question={q}
+      single={entryFor(answers, q.field_key).single}
+      multi={entryFor(answers, q.field_key).multi}
+      disabled={disabled}
+      onSetSingle={(v) => setSingle(q.field_key, v)}
+      onToggleMulti={(v) => toggleMulti(q.field_key, v)}
+    >
+      {other}
+    </QuestionField>
+  );
+
   return (
     <form
       className={`${PROMPT_CARD} border-surface-700/50 bg-surface-850`}
@@ -245,17 +265,12 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
         {elicitation.description && (
           <p className="whitespace-pre-wrap break-words text-meta text-text-secondary">{elicitation.description}</p>
         )}
-        {elicitation.questions.map((q) => (
-          <QuestionField
-            key={q.field_key}
-            question={q}
-            single={entryFor(answers, q.field_key).single}
-            multi={entryFor(answers, q.field_key).multi}
-            disabled={disabled}
-            onSetSingle={(v) => setSingle(q.field_key, v)}
-            onToggleMulti={(v) => toggleMulti(q.field_key, v)}
-          />
-        ))}
+        {elicitation.questions
+          .filter((q) => q.other_for == null)
+          .map((q) => {
+            const other = elicitation.questions.find((o) => o.other_for === q.field_key);
+            return field(q, other && <div className="mt-2 pl-3">{field(other)}</div>);
+          })}
       </div>
 
       {error && <p className={`${PROMPT_ERROR} pb-1`}>{error}</p>}
@@ -300,6 +315,7 @@ function QuestionField({
   disabled,
   onSetSingle,
   onToggleMulti,
+  children,
 }: {
   question: ElicitationQuestion;
   single: string;
@@ -307,43 +323,26 @@ function QuestionField({
   disabled: boolean;
   onSetSingle: (value: string) => void;
   onToggleMulti: (value: string) => void;
+  /** The question's "Other" box. */
+  children?: ReactNode;
 }) {
   const groupName = useMemo(() => `elicit-${question.field_key}`, [question.field_key]);
+  const options = question.kind === "boolean" ? YES_NO : question.options;
   const inputClass = INPUT;
 
   return (
     <fieldset className="min-w-0 border-0 p-0">
-      {question.kind !== "boolean" && question.title && (
+      {question.title && (
         <legend className="mb-1 text-[13px] md:text-body font-medium text-text-primary">
           {question.title}
           {question.required && <span className="ml-1 text-status-error-text">*</span>}
         </legend>
       )}
-      {question.kind !== "boolean" && question.description && (
-        <p className="mb-1.5 text-meta text-text-secondary">{question.description}</p>
+      {question.description && (
+        <p className="mb-1.5 whitespace-pre-wrap break-words text-meta text-text-secondary">{question.description}</p>
       )}
 
-      {question.kind === "boolean" ? (
-        <label
-          className={[
-            `flex items-center gap-2 px-2.5 py-1.5 text-[13px] md:text-body ${PROMPT_CHOICE}`,
-            single === "true" ? PROMPT_CHOICE_ON : PROMPT_CHOICE_OFF,
-            disabled ? "cursor-not-allowed opacity-60" : "",
-          ].join(" ")}
-        >
-          <input
-            type="checkbox"
-            className="accent-brand-600"
-            checked={single === "true"}
-            disabled={disabled}
-            onChange={(e) => onSetSingle(e.target.checked ? "true" : "false")}
-          />
-          <span className="min-w-0 break-words">
-            {question.title || "Yes"}
-            {question.required && <span className="ml-1 text-status-error-text">*</span>}
-          </span>
-        </label>
-      ) : isNumeric(question.kind) ? (
+      {isNumeric(question.kind) ? (
         <input
           type="number"
           className={inputClass}
@@ -382,7 +381,7 @@ function QuestionField({
         />
       ) : (
         <div className="flex flex-col gap-1">
-          {question.options.map((opt) => {
+          {options.map((opt) => {
             const isMulti = question.kind === "multi_select";
             const checked = isMulti ? multi.has(opt.value) : single === opt.value;
             const { label, description } = optionParts(opt);
@@ -419,8 +418,23 @@ function QuestionField({
               </div>
             );
           })}
+          {question.kind === "boolean" && (!question.required || children) && single !== "" && (
+            <button
+              type="button"
+              className="self-start text-meta text-text-secondary underline max-md:py-2"
+              disabled={disabled}
+              onClick={(e) => {
+                // This button goes away with the answer, so keep focus in the question.
+                e.currentTarget.closest("fieldset")?.querySelector("input")?.focus();
+                onSetSingle("");
+              }}
+            >
+              Clear answer
+            </button>
+          )}
         </div>
       )}
+      {children}
     </fieldset>
   );
 }

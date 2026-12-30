@@ -496,6 +496,7 @@ impl Shared {
             content: reply,
             completed_at: crate::time::Timestamp::now(),
             async_subagent: false,
+            output_redacted: false,
         })
         .await;
     }

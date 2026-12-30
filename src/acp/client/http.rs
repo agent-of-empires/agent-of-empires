@@ -1503,6 +1503,13 @@ impl HttpClient {
         Ok(about.acp_show_message_times)
     }
 
+    pub async fn acp_launches(&self) -> Result<crate::acp::version_probe::AcpLaunches, HttpError> {
+        let url = format!("{}/api/acp/launches", self.endpoint.base_url);
+        let response = self.execute(self.http.get(&url)).await?;
+        let response = check_status(response, "<acp-launches>")?;
+        Ok(crate::daemon::decode_json(response).await?)
+    }
+
     /// The daemon's notice display policy, for the same reason as
     /// [`Self::compaction_reminder`].
     pub async fn notice_policy(&self) -> Result<crate::session::config::NoticePolicy, HttpError> {

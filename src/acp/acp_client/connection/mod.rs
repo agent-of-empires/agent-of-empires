@@ -16,15 +16,15 @@ mod tests;
 
 use crate::acp::agent_compat::ExpectedAgent;
 use crate::acp::agent_profiles::AgentProfile;
+use crate::acp::elicitations::ElicitationRequest;
 use crate::acp::state::{Event, IntegrationLostReason, StartupCause};
 use agent_client_protocol::v1::schema::{
-    CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
-    CreateTerminalResponse, ElicitationAction, ElicitationScope, KillTerminalRequest,
-    KillTerminalResponse, McpServer, ReadTextFileRequest, ReadTextFileResponse,
-    ReleaseTerminalRequest, ReleaseTerminalResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SessionId, TerminalOutputRequest,
-    TerminalOutputResponse, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
-    WriteTextFileRequest, WriteTextFileResponse,
+    CreateElicitationResponse, CreateTerminalRequest, CreateTerminalResponse, ElicitationAction,
+    ElicitationScope, KillTerminalRequest, KillTerminalResponse, McpServer, ReadTextFileRequest,
+    ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SessionId,
+    TerminalOutputRequest, TerminalOutputResponse, WaitForTerminalExitRequest,
+    WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, ByteStreams, Client};
@@ -515,7 +515,7 @@ pub(super) async fn run_connection_task<W, R>(
             {
                 let event_tx = event_tx.clone();
                 let ingress = ingress.clone();
-                move |request: CreateElicitationRequest,
+                move |request: ElicitationRequest,
                       responder: Responder<CreateElicitationResponse>,
                       conn: ConnectionTo<Agent>| {
                     let (event_tx, pending) = (event_tx.clone(), pending_responders.clone());
@@ -526,7 +526,7 @@ pub(super) async fn run_connection_task<W, R>(
                             // Only a session-scoped elicitation carries an identity
                             // to fence on.
                             let (session_id, guard) =
-                                if let ElicitationScope::Session(scope) = request.scope() {
+                                if let ElicitationScope::Session(scope) = request.request.scope() {
                                     match ingress
                                         .request(&scope.session_id, RequestPolicy::ParentOrChild)
                                         .await
@@ -654,6 +654,12 @@ pub(super) async fn run_connection_task<W, R>(
     let control_lost = control_for_report
         .as_ref()
         .is_some_and(|control| control.lost());
+    if let Some(control) = control_for_report
+        .as_ref()
+        .filter(|_| control_lost && shared.sign_in_survives_control_loss())
+    {
+        control.mark_sign_in_reported();
+    }
     // The drain retries a reattach attempt that never established, so the
     // shared prompts stay for it; once established, nothing else settles them.
     let reattach_retried = reattaching && shared.ingress.current().is_none();
@@ -715,8 +721,12 @@ async fn report_connection_error(
     );
     let needs_auth = shared.connection_needs_auth(&message);
     // The hello already proved the proxy; losing it before ready is a lost
-    // integration, not a launch failure the supervisor would relaunch raw.
-    if shared.transport_closed.load(Ordering::Relaxed) && shared.aoe.is_proxied() {
+    // integration, not a launch failure the supervisor would relaunch raw. A
+    // sign-in the proxy already reported stays the startup error.
+    let proxy_exited = shared.transport_closed.load(Ordering::Relaxed)
+        && shared.aoe.is_proxied()
+        && !shared.proxy_reported_sign_in();
+    if proxy_exited {
         if let Some(tx) = pending_ready.take() {
             let _ = tx.send(Ok(()));
         }
@@ -762,7 +772,7 @@ async fn report_connection_error(
                 initiator: None,
             })
             .await;
-    } else if shared.transport_closed.load(Ordering::Relaxed) && shared.aoe.is_proxied() {
+    } else if proxy_exited {
         // A deliberate close ends the connection cleanly and never reaches here.
         let _ = event_tx
             .send(Event::IntegrationLost {

@@ -444,7 +444,7 @@ html[data-page-surface="950"] #top-edge {
 .acp-markdown blockquote.acp-callout-warn {
   border-left: 3px solid var(--color-status-warning);
   background: color-mix(in srgb, var(--color-status-warning) 8%, transparent);
-  color: var(--color-status-warning);
+  color: var(--color-status-warning-text);
   font-style: normal;
   padding: 0.5rem 0.75rem;
   border-radius: 0.25rem;
