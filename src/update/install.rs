@@ -889,6 +889,35 @@ mod tests {
     }
 
     #[test]
+    fn release_matrix_names_match_update_platforms() {
+        let workflow: serde_json::Value = serde_saphyr::from_str_with_options(
+            include_str!("../../.github/workflows/build-binaries.yml"),
+            crate::yaml::options(),
+        )
+        .expect("build-binaries.yml must be valid YAML");
+        let rows = workflow["jobs"]["build"]["strategy"]["matrix"]["include"]
+            .as_array()
+            .expect("release build matrix must have include entries");
+        assert!(!rows.is_empty(), "release build matrix must not be empty");
+        for row in rows {
+            let target = row["target"]
+                .as_str()
+                .expect("matrix row must have a target");
+            let name = row["name"].as_str().expect("matrix row must have a name");
+            let mut parts = target.split('-');
+            let arch = parts.next().unwrap();
+            let target_os = parts.nth(1).expect("target must include an OS");
+            let os = match target_os {
+                "darwin" => "macos",
+                other => other,
+            };
+            let platform = platform_string_for(os, arch)
+                .unwrap_or_else(|error| panic!("unsupported release target {target}: {error}"));
+            assert_eq!(name, format!("aoe-{platform}"), "release target {target}");
+        }
+    }
+
+    #[test]
     fn classify_path_prefix_maps_install_locations() {
         let home = home();
         let nix = |_: &Path| InstallMethod::Nix;
