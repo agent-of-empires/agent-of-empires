@@ -180,7 +180,7 @@ test("a sent list holds no sign-in, adds nothing twice, and says what it can't a
     const sent = listLink(servers);
     return sent.ok ? sent.link : assert.fail(sent.error);
   };
-  assert.deepEqual(readList(` ${link([HOME, work, local, work])}\n`, [HOME]), {
+  assert.deepEqual(readList(` ${link([HOME, work, local, work, HOME])}\n`, [HOME]), {
     ok: true,
     add: [work],
     known: [HOME],
