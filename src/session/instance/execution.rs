@@ -3072,7 +3072,7 @@ impl Instance {
 
     /// Host paths compare by local filesystem identity. Paths in every other
     /// filesystem domain compare as pure lexical paths.
-    pub(super) fn paths_match(
+    pub(crate) fn paths_match(
         left: &std::path::Path,
         right: &std::path::Path,
         filesystem: &str,
