@@ -164,6 +164,11 @@ for the harness API.
 Follow [CONTRIBUTING.md](CONTRIBUTING.md) for branches, titles and the PR
 template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
 
+- A PR does what its issue or the latest agreed comment asks, and nothing more.
+  If you asked a question there, wait for the answer before you build.
+- Anything else you find that is already on `main`, also through a review or a
+  bot, gets an issue and stays out of this PR. Wrong documentation is the one
+  exception.
 - Before review, run the checks in [CONTRIBUTING.md](CONTRIBUTING.md), adding
   `--features web` to Clippy and tests when relevant.
 - For `web/` changes also run its format, lint, type, and applicable test checks
