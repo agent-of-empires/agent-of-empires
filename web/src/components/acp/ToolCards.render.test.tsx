@@ -20,6 +20,8 @@ vi.mock("../../hooks/useSkillIndex", () => ({
 }));
 
 import {
+  reduceFrames,
+  type AcpEvent,
   type ActivityRow,
   type BackgroundAgent,
   type SubagentRecord,
@@ -929,6 +931,44 @@ describe("WorkflowToolCard", () => {
     expect(text()).toContain("await agent");
     fireEvent.click(getByText("Open Background"));
     expect(openPane).toHaveBeenCalledTimes(1);
+  });
+
+  const at = new Date().toISOString();
+  const workflow = { run_id: "wf_1", name: "issue-drafts", phase: "Draft" };
+  const agentDone = [
+    {
+      BackgroundAgentLaunched: {
+        agent_id: "d1",
+        tool_call_id: "toolu_wf",
+        description: "d1",
+        prompt: "",
+        model: "",
+        workflow,
+        started_at: at,
+      },
+    },
+    { BackgroundAgentCompleted: { agent_id: "d1", status: "completed", ended_at: at } },
+  ];
+
+  it.each<[string, object[]]>([
+    ["before the run has any agent", []],
+    ["between phases, every agent so far done", agentDone],
+  ])("reads as running until its claimed run ends, %s", (_name, agents) => {
+    const view = (events: object[]) => {
+      const state = reduceFrames(events.map((event, i) => ({ session_id: "s", seq: i + 1, event: event as AcpEvent })));
+      const { backgroundAgents, workflowRuns, backgroundTasks } = state;
+      return wrap(
+        <BackgroundAgentsContext.Provider value={{ agents: backgroundAgents, workflowRuns, backgroundTasks }}>
+          <ToolCard tool={tool} result={launched} />
+        </BackgroundAgentsContext.Provider>,
+        { toolKey: "claude" },
+      );
+    };
+    const open = [{ WorkflowRunStarted: { run_id: "wf_1", tool_call_id: "toolu_wf", started_at: at } }, ...agents];
+    const { container, rerender } = render(view(open));
+    expect(container.textContent).toContain("running");
+    rerender(view([...open, { WorkflowRunFinished: { run_id: "wf_1", status: "completed", ended_at: at } }]));
+    expect(container.textContent).not.toContain("running");
   });
 });
 

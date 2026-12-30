@@ -2,13 +2,15 @@
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type {
-  ActivityRow,
-  BackgroundAgent,
-  BackgroundTask,
-  LifecycleRun,
-  SubagentRecord,
-  WorkflowRun,
+import {
+  reduceFrames,
+  type AcpEvent,
+  type ActivityRow,
+  type BackgroundAgent,
+  type BackgroundTask,
+  type LifecycleRun,
+  type SubagentRecord,
+  type WorkflowRun,
 } from "../../../lib/acpTypes";
 
 // The panel reads the live list from the useAcpSession store; mock it so
@@ -59,6 +61,7 @@ function agent(over: Partial<BackgroundAgent> = {}): BackgroundAgent {
 beforeEach(() => {
   shellsMock.mockReturnValue([]);
   lifecycleMock.mockReturnValue([]);
+  runsMock.mockReturnValue({});
 });
 
 function shell(over: Partial<BackgroundTask> = {}): BackgroundTask {
@@ -388,5 +391,57 @@ describe("BackgroundAgentsPanel generic workflow runs", () => {
     if (count) expect(text).toContain(count);
     const bar = container.querySelector('[role="progressbar"]');
     expect(bar === null).toBe(!run.progress?.total);
+  });
+});
+
+describe("BackgroundAgentsPanel claimed workflow runs", () => {
+  const at = new Date().toISOString();
+  const run = { run_id: "wf_1", name: "issue-drafts" };
+  const started = { WorkflowRunStarted: { run_id: run.run_id, tool_call_id: "call-1", started_at: at } };
+  const progress = { WorkflowRunProgress: { run_id: run.run_id, progress: { label: run.name } } };
+  const finished = { WorkflowRunFinished: { run_id: run.run_id, status: "failed", ended_at: at } };
+  const launched = (id: string, phase: string) => ({
+    BackgroundAgentLaunched: {
+      agent_id: id,
+      tool_call_id: "call-1",
+      description: `agent ${id}`,
+      prompt: "",
+      model: "",
+      workflow: { ...run, phase },
+      started_at: at,
+    },
+  });
+  const completed = (id: string) => ({ BackgroundAgentCompleted: { agent_id: id, status: "completed", ended_at: at } });
+
+  function paneText(events: object[]) {
+    const state = reduceFrames(events.map((event, i) => ({ session_id: "s-1", seq: i + 1, event: event as AcpEvent })));
+    agentsMock.mockReturnValue(state.backgroundAgents);
+    shellsMock.mockReturnValue(state.backgroundTasks);
+    lifecycleMock.mockReturnValue(state.lifecycleRuns);
+    runsMock.mockReturnValue(state.workflowRuns);
+    return render(<BackgroundAgentsPanel sessionId="s-1" />).container.textContent ?? "";
+  }
+
+  it("lists a claimed run once, with its agents under their phases", () => {
+    const agents = [launched("one", "Draft"), launched("two", "Verify"), completed("one")];
+    const text = paneText([started, progress, ...agents]);
+    expect(text.split(run.name)).toHaveLength(2);
+    expect(text).toContain("Background · 2");
+    expect(text).toContain("Running · 1");
+    const order = [run.name, "Draft · 1/1", "agent one", "Verify · 0/1", "agent two"].map((s) => text.indexOf(s));
+    expect(order).not.toContain(-1);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+  });
+
+  it.each<[string, object[]]>([
+    ["without agents", []],
+    ["with agents", [launched("one", "Draft"), completed("one")]],
+  ])("keeps a failed claimed run under Recent, %s", (_name, agents) => {
+    const text = paneText([started, progress, ...agents, finished]);
+    expect(text).not.toContain("Running ·");
+    expect(text).toContain("Recent · 1");
+    const recent = text.slice(text.indexOf("Recent · 1"));
+    expect(recent).toContain(run.name);
+    expect(recent).toContain("failed");
   });
 });
