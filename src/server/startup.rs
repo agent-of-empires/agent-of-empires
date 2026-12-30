@@ -389,11 +389,14 @@ async fn hand_off_and_schedule_trash<T>(
     if retained.is_none() && !state.read_only {
         let state = state.clone();
         let work = state.runtime.work.clone();
-        work.spawn("server.trash_retention_sweep", async move {
-            // Before the first purge, which needs to know where each checkout is.
-            crate::server::api::reconcile_trashed_worktrees(&state).await;
-            sweep.await;
-        });
+        work.spawn(
+            "server.trash_retention_sweep",
+            Box::pin(async move {
+                // Before the first purge, which needs to know where each checkout is.
+                crate::server::api::reconcile_trashed_worktrees(&state).await;
+                sweep.await;
+            }),
+        );
     }
     retained
 }
