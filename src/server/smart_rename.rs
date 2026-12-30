@@ -492,16 +492,32 @@ pub(crate) async fn run_terminal_smart_rename(
     force: bool,
     mut basis: Option<RenameBasis>,
 ) -> Result<(), SmartRenameError> {
-    let Some((reservation, title)) = compute_terminal_rename(profile, session_id, force).await?
-    else {
-        return Ok(());
+    use crate::session::smart_rename::TerminalRenameOutcome;
+
+    let (reservation, title) = match compute_terminal_rename(profile, session_id, force).await? {
+        TerminalRenameOutcome::Completed(reservation, title) => (reservation, title),
+        TerminalRenameOutcome::Skipped if basis.is_some() => {
+            return Err(skipped("Auto-name is not available for this session"));
+        }
+        TerminalRenameOutcome::AgentFailed(reason) if basis.is_some() => {
+            return Err(SmartRenameError::Failed(reason));
+        }
+        TerminalRenameOutcome::Skipped | TerminalRenameOutcome::AgentFailed(_) => return Ok(()),
     };
     if let Some(guard) = &mut basis {
+        let valid_title = title.is_some();
         let (storage, locks) = reservation.into_parts();
         guard.store = Some(storage);
         let result = apply_auto_title(state, session_id, profile, title, force, basis).await;
         drop(locks);
-        result
+        result?;
+        if valid_title {
+            Ok(())
+        } else {
+            Err(SmartRenameError::Failed(
+                "The agent's reply was not a usable title".into(),
+            ))
+        }
     } else {
         let result = apply_auto_title(state, session_id, profile, title, force, None).await;
         drop(reservation);

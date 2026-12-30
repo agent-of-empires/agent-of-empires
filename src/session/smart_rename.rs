@@ -1140,11 +1140,17 @@ fn prepare_terminal_rename(
     }))
 }
 
+pub enum TerminalRenameOutcome {
+    Skipped,
+    AgentFailed(String),
+    Completed(TerminalRenameReservation, Option<String>),
+}
+
 pub async fn compute_terminal_rename(
     profile: &str,
     session_id: &str,
     force: bool,
-) -> anyhow::Result<Option<(TerminalRenameReservation, Option<String>)>> {
+) -> anyhow::Result<TerminalRenameOutcome> {
     let profile_owned = profile.to_owned();
     let id_owned = session_id.to_owned();
     let Some(work) = tokio::task::spawn_blocking(move || {
@@ -1152,7 +1158,7 @@ pub async fn compute_terminal_rename(
     })
     .await??
     else {
-        return Ok(None);
+        return Ok(TerminalRenameOutcome::Skipped);
     };
     let TerminalRenameWork {
         reservation,
@@ -1171,20 +1177,24 @@ pub async fn compute_terminal_rename(
     )
     .await
     else {
-        return Ok(None);
+        return Ok(TerminalRenameOutcome::Skipped);
     };
-    let Ok(raw) = run_oneshot(
-        session_id,
-        profile,
-        &target.argv,
-        &target.cwd,
-        ONESHOT_TIMEOUT,
+    Ok(
+        match run_oneshot(
+            session_id,
+            profile,
+            &target.argv,
+            &target.cwd,
+            ONESHOT_TIMEOUT,
+        )
+        .await
+        {
+            Ok(raw) => {
+                TerminalRenameOutcome::Completed(reservation, sanitize_title(&raw, &baseline))
+            }
+            Err(reason) => TerminalRenameOutcome::AgentFailed(reason),
+        },
     )
-    .await
-    else {
-        return Ok(None);
-    };
-    Ok(Some((reservation, sanitize_title(&raw, &baseline))))
 }
 
 #[cfg(test)]

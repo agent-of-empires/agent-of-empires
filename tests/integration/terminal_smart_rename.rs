@@ -64,6 +64,7 @@ fn install_fake_claude(title: &str) -> FakeAgent {
         f,
         r#"#!/bin/sh
 [ "${{1-}}" = -p ] || exit 0
+[ ! -e "${{0%/*}}/fail" ] || exit 1
 : > "${{0%/*}}/named"
 if [ -n "${{AOE_TEST_TITLE_BARRIER-}}" ]; then
     : > "$AOE_TEST_TITLE_BARRIER/entered"
@@ -276,13 +277,17 @@ fn local_smart_rename_does_not_replace_a_concurrent_manual_title() {
 
     let output = helper.wait_with_output().unwrap();
     assert_rename_skipped(&output);
+    let conditional = aoe(&["__smart-rename", "default", &inst.id])
+        .output()
+        .unwrap();
+    assert_rename_skipped(&conditional);
     assert_eq!(reload_title(&inst.id), ("Manual title".to_owned(), false));
     assert_eq!(pane_id(&manual), pane);
 }
 
 #[test]
 #[serial]
-fn local_smart_rename_refuses_a_duplicate_title() {
+fn local_smart_rename_distinguishes_agent_failure_from_duplicate_title() {
     if !tmux_available() {
         agent_of_empires::test_require::skip_or_fail("tmux not on PATH");
         return;
@@ -297,6 +302,20 @@ fn local_smart_rename_refuses_a_duplicate_title() {
     create_pane(&original, "implement the login redirect fix please");
     let pane = pane_id(&original);
     start_daemon();
+
+    let fail = bin._dir.path().join("fail");
+    std::fs::write(&fail, "").unwrap();
+    let output = aoe(&["__smart-rename", "default", &inst.id])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("The naming agent failed"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(reload_title(&inst.id), ("Vikings".to_owned(), false));
+    std::fs::remove_file(fail).unwrap();
 
     let output = aoe(&["__smart-rename", "default", &inst.id])
         .output()

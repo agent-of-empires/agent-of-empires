@@ -2140,6 +2140,12 @@ mod tests {
         ("POST", "/api/sessions/{id}/restore", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/send", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/smart-rename", Elevation::NotElevated, "{}"),
+        (
+            "PATCH",
+            "/api/sessions/{id}/smart-rename",
+            Elevation::LocalOwnerOnly,
+            r#"{"profile":"default","force":false}"#,
+        ),
         ("PATCH", "/api/sessions/{id}/snooze", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/start", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/stop", Elevation::NotElevated, "{}"),
