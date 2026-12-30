@@ -204,12 +204,28 @@ fn claim_context_reset(
     ))
 }
 
+/// Whether a Structured launch of `agent` would still reset `instance`'s conversation.
+pub(crate) fn structured_reset_pending(instance: &crate::session::Instance, agent: &str) -> bool {
+    instance.sandbox_content_resets.iter().any(|reset| {
+        reset.tool == instance.tool && reset.agent == agent && reset.structured.pending
+    })
+}
+
+pub(crate) fn terminal_reset_pending(instance: &crate::session::Instance, agent: &str) -> bool {
+    instance
+        .sandbox_content_resets
+        .iter()
+        .any(|reset| reset.tool == instance.tool && reset.agent == agent && reset.terminal.pending)
+}
+
 pub(crate) struct AcpLaunchContext {
     pub(crate) profile: String,
     pub(crate) stored_session_id: Option<String>,
     pub(crate) fork_from: Option<String>,
     pub(crate) seed_history_replay: bool,
     pub(crate) notice: Option<(String, Vec<String>)>,
+    /// The store a pending sandboxed fork copies from, and the fork.
+    pub(crate) fork_copy: Option<(PathBuf, Box<crate::session::Instance>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -296,6 +312,10 @@ pub(crate) fn prepare_acp_context(
             fork_from,
             seed_history_replay,
             notice,
+            fork_copy: instance
+                .fork_source_store
+                .clone()
+                .map(|store| (store, Box::new(instance.clone()))),
         })
     })
 }
@@ -304,11 +324,7 @@ pub(crate) fn prepare_terminal_launch_context(
     instance: &mut crate::session::Instance,
     agent: &str,
 ) -> Result<Option<(String, Vec<String>)>> {
-    if !instance.is_sandboxed()
-        || !instance.sandbox_content_resets.iter().any(|reset| {
-            reset.tool == instance.tool && reset.agent == agent && reset.terminal.pending
-        })
-    {
+    if !instance.is_sandboxed() || !terminal_reset_pending(instance, agent) {
         return Ok(None);
     }
     let generation = instance.lifecycle_generation;

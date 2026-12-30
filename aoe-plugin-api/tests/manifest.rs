@@ -164,6 +164,41 @@ fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
 }
 
 #[test]
+fn store_transcript_needs_api_75_and_one_shape() {
+    let body = |transcript: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.store]\nconfig_dir_env = \"EXAMPLE_HOME\"\n\
+             default_dir = \".example\"\ntranscript = \"{transcript}\"\n"
+        )
+    };
+    let parsed = parse(75, &body("a/b/{cwd}/{id}.jsonl"));
+    let store = parsed.agent_integrations[0].store.as_ref().unwrap();
+    let layout = store.transcript_layout().unwrap();
+    assert_eq!((layout.directory, layout.suffix), ("a/b", ".jsonl"));
+    let errors = invalid(74, &body("projects/{cwd}/{id}.jsonl"));
+    let want = "store.transcript requires api_version >= 75";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    for transcript in [
+        "{cwd}/{id}.jsonl",
+        "projects/{id}.jsonl",
+        "projects/{cwd}/{id}",
+        "projects/{cwd}/{id}.a/b",
+        "projects/{cwd}/{id}.{cwd}",
+        "../projects/{cwd}/{id}.jsonl",
+        "{cwd}/x/{cwd}/{id}.jsonl",
+    ] {
+        let errors = invalid(75, &body(transcript));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("store.transcript must be")),
+            "{transcript}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn preassign_capture_needs_api_62_flag_pair_and_extension_sidecar() {
     let body = |resume: &str, backend: &str| {
         format!(
@@ -1333,6 +1368,44 @@ fn agent_profile_help_needs_api_74_and_is_bounded() {
 }
 
 #[test]
+fn agent_profile_startup_banner_needs_api_75_and_is_bounded() {
+    let with = |banner: &str| {
+        PROFILE.replace(
+            "todos = true\n",
+            &format!("todos = true\nstartup_banner = {banner}\n"),
+        )
+    };
+    let lines = |n: usize| format!("{{ lines = [{}] }}", vec!["\"a\""; n].join(", "));
+    let ok = with("{ lines = [\"^[│╭]\"] }");
+    parse(75, &ok);
+    parse(75, &with(&lines(32)));
+    parse(
+        75,
+        &with(&format!("{{ lines = [\"{}\"] }}", "a".repeat(256))),
+    );
+    let unset =
+        serde_json::to_value(aoe_plugin_api::agent_integration::AgentProfileDeclaration::default())
+            .unwrap();
+    assert!(unset.get("startup_banner").is_none());
+    let errors = invalid(74, &ok);
+    let want = "startup_banner requires api_version >= 75";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    let mut cases = vec![(lines(0), "startup_banner"), (lines(33), "startup_banner")];
+    for bad in ["", "(unclosed", "a\\u001b", &"é".repeat(129)] {
+        cases.push((format!("{{ lines = [\"{bad}\"] }}"), "startup_banner.lines"));
+        let gated = format!("{{ gate = \"{bad}\", lines = [\"a\"] }}");
+        cases.push((gated, "startup_banner.gate"));
+    }
+    for (banner, want) in cases {
+        let errors = invalid(75, &with(&banner));
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{banner}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn agent_profile_is_validated() {
     let with = |extra: &str| PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}\n"));
     let with_regex = |regex: &str| {
@@ -2214,7 +2287,7 @@ fn acp_declaration_rejects_bad_fields() {
         ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
         ("protocol_version = 2", "protocol_version = 3", "protocol_version"),
         ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
-        ("primitive_schema_version = 3", "primitive_schema_version = 5", "primitive_schema_version"),
+        ("primitive_schema_version = 3", "primitive_schema_version = 6", "primitive_schema_version"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
         ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),
@@ -2306,6 +2379,23 @@ fn acp_agent_cli_needs_api_75_and_a_bare_binary_and_allowed_env() {
 }
 
 #[test]
+fn acp_structured_fork_requires_api_75() {
+    let body = acp_body(&ACP.replace(
+        "[agent_integrations.acp.proxy]",
+        "structured_fork = true\n[agent_integrations.acp.proxy]",
+    ));
+    let acp = parse(75, &body).agent_integrations[0].acp.clone().unwrap();
+    assert_eq!(acp.structured_fork, Some(true));
+    let errors = invalid(74, &body);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("structured_fork requires api_version >= 75")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn acp_initial_mode_requires_api_60() {
     let body = acp_body(&ACP.replace(
         "[[agent_integrations.acp.profile.modes]]",
@@ -2319,12 +2409,26 @@ fn acp_initial_mode_requires_api_60() {
 }
 
 #[test]
+fn acp_transcript_shared_with_cli_requires_api_75() {
+    let body = acp_body(&ACP.replace(
+        "[agent_integrations.acp]\n",
+        "[agent_integrations.acp]\ntranscript_shared_with_cli = false\n",
+    ));
+    let acp = parse(75, &body).agent_integrations[0].acp.clone().unwrap();
+    assert_eq!(acp.transcript_shared_with_cli, Some(false));
+    let errors = invalid(74, &body);
+    let want = "acp.transcript_shared_with_cli requires api_version >= 75";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+}
+
+#[test]
 fn a_capability_is_gated_on_its_version() {
     for (capability, version) in [
         ("session.transcript.provide", 47),
         ("speech.input", 74),
         ("suggestions.read", 75),
         ("suggestions.write", 75),
+        ("search.provide", 75),
     ] {
         let body = format!("capabilities = [\"{capability}\"]\n");
         let errors = invalid(version - 1, &body);
@@ -2421,7 +2525,7 @@ fn managed_argv_requires_api_72_and_strict_tokens() {
         ),
         (
             "switches = [\"--continue\"]\nselector_flags = [\"--continue\"]",
-            "selector or resume flag",
+            "selector, resume or fork flag",
         ),
     ] {
         let errors = invalid(72, &declaration(bad));
@@ -2431,6 +2535,112 @@ fn managed_argv_requires_api_72_and_strict_tokens() {
         );
     }
     assert!(PluginManifest::from_toml_str(&manifest(72, &declaration("unknown = []"))).is_err());
+}
+
+#[test]
+fn fork_requires_api_75_and_a_flag_only_template() {
+    let declaration = |args: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch.managed_argv]\nswitches = [\"--verbose\"]\n\
+             [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--resume\"\n\
+             [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+             host = \"pane_scoped\"\nsandbox = \"unsupported\"\n\
+             [agent_integrations.launch.fork]\nargs = \"{args}\"\n"
+        )
+    };
+    parse(75, &declaration("--fork {parent}"));
+    let preassigned = |args: &str| {
+        declaration(args)
+            .replace(
+                "kind = \"flag\"\nflag = \"--resume\"",
+                "kind = \"flag_pair\"\nexisting = \"--resume\"\nnew_session = \"--session-id\"",
+            )
+            .replace(
+                "sandbox = \"unsupported\"",
+                "sandbox = \"unsupported\"\npreassign = true",
+            )
+    };
+    let captured = |caps: &str, body: String| {
+        format!(
+            "capabilities = [{caps}]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"worker\"]\n\
+             {body}[agent_integrations.session_id]\nmethod = \"example.session_id\"\n"
+        )
+    };
+    let worker = "\"runtime.worker\"";
+    let granted = "\"runtime.worker\", \"session.write\"";
+    let minting = "--resume {parent} --fork-session --session-id {child}";
+    let takeover = |body: String| body.replace("\"example\"", "\"claude\"");
+    parse(75, &captured(granted, preassigned(minting)));
+    parse(75, &takeover(preassigned(minting)));
+    let bare =
+        takeover("[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n".into());
+    parse(74, &captured(worker, bare.clone()));
+    for body in [
+        declaration("--fork {parent}"),
+        preassigned(minting),
+        takeover(preassigned(minting)),
+        bare,
+    ] {
+        let errors = invalid(75, &captured(worker, body));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("session.write capability")),
+            "{errors:?}"
+        );
+    }
+    for body in [declaration(minting), takeover(declaration(minting))] {
+        let errors = invalid(75, &captured(granted, body));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("capture.preassign = true")),
+            "{errors:?}"
+        );
+    }
+    for args in ["--fork {parent}", minting] {
+        let unsupported = preassigned(args).replace(
+            "host = \"pane_scoped\"\nsandbox = \"unsupported\"",
+            "host = \"unsupported\"\nsandbox = \"pane_scoped\"",
+        );
+        let errors = invalid(75, &captured(granted, unsupported));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("fork requires launch.capture.host")),
+            "{args}: {errors:?}"
+        );
+    }
+    let long = format!("--{} {{parent}}", "a".repeat(130));
+    for (version, args, want) in [
+        (74, "--fork {parent}", "fork requires api_version >= 75"),
+        (75, "", "fork.args must be"),
+        (75, "--fork", "fork.args must be"),
+        (75, "{parent} --fork", "fork.args must be"),
+        (75, "fork {parent}", "fork.args must be"),
+        (75, "--fork={parent}", "fork.args must be"),
+        (75, "--fork {parent} {child}", "fork.args must be"),
+        (75, "--fork {parent} --from {parent}", "fork.args must be"),
+        (75, "--fork {parent} --id {other}", "fork.args must be"),
+        (75, "--fork {parent} --x;ls", "fork.args must be"),
+        (75, long.as_str(), "fork.args must be"),
+        (75, "--verbose {parent}", "selector, resume or fork flag"),
+        (75, "--fork {parent} --id {child}", "requires session_id"),
+    ] {
+        let errors = invalid(version, &declaration(args));
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{args}: {errors:?}"
+        );
+    }
+    let uncaptured = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+                      [agent_integrations.launch.fork]\nargs = \"--fork {parent}\"\n";
+    let errors = invalid(75, uncaptured);
+    assert!(
+        errors.iter().any(|e| e.contains("requires launch.capture")),
+        "{errors:?}"
+    );
 }
 
 #[test]

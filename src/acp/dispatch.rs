@@ -49,7 +49,8 @@ pub fn decide(state: &AcpState, worker: WorkerLiveness) -> PromptDispatch {
             reason: QueueReason::WorkerDown,
         };
     }
-    if state.integration_lost.is_some() {
+    // Without a worker, a send launches one instead of reaching the one that lost its sign-in.
+    if state.integration_lost.is_some() || (worker.running && state.sign_in_required) {
         return PromptDispatch::Queued {
             reason: QueueReason::IntegrationLost,
         };
@@ -135,6 +136,44 @@ mod tests {
                 reason: QueueReason::IntegrationLost
             }
         );
+    }
+
+    /// A worker that ended for want of a sign-in counts as running while its replacement backs off,
+    /// so neither a prompt nor the queue may reach it before a session is assigned.
+    #[test]
+    fn a_missing_sign_in_holds_prompts_until_a_session_is_assigned() {
+        use crate::acp::state::{Event, StartupCause};
+        let stopped = |reason: &str| Event::Stopped {
+            reason: reason.into(),
+            initiator: None,
+        };
+        let mut s = state((false, false, false, false));
+        let lost = [
+            Event::AgentStartupError {
+                message: "Authentication required".into(),
+                cause: Some(StartupCause::AuthRequired),
+                scheduled_wake: false,
+            },
+            stopped("user_stopped"),
+            stopped("prompt_failed"),
+        ];
+        for (seq, event) in (1..).zip(lost) {
+            s.apply_event(seq, event).unwrap();
+            let held = PromptDispatch::Queued {
+                reason: QueueReason::IntegrationLost,
+            };
+            assert_eq!(decide(&s, worker((true, false, false))), held);
+            assert!(!s.accepts_queue_drain());
+        }
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "native".into(),
+        };
+        s.apply_event(4, assigned).unwrap();
+        assert_eq!(
+            decide(&s, worker((true, false, false))),
+            PromptDispatch::Sent
+        );
+        assert!(s.accepts_queue_drain());
     }
 
     /// The decision table, keyed by the incident each row exists for.

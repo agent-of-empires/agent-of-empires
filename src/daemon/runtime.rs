@@ -12,6 +12,7 @@ pub enum NamespaceMutation {
     DeleteGroup(super::DeleteGroupBody),
     Reorder(super::ReorderBody),
     Profile(ProfileMutation),
+    ArchiveUnused(super::ArchiveUnusedBody),
 }
 
 #[derive(Debug)]
@@ -19,6 +20,7 @@ pub enum NamespaceOutcome {
     Committed,
     DeletedGroup(super::DeleteGroupOutcome),
     Reordered(super::ReorderOutcome),
+    ArchivedUnused(super::ArchiveUnusedOutcome),
 }
 
 /// Live progress for one in-flight session creation.

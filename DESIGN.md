@@ -103,6 +103,16 @@ content. It is denser and quieter than the marketing site.
   phone's cards, 28px a phone's sheets.
 - Use semantic theme tokens such as `bg-surface-900`,
   `text-status-running`, and `border-surface-700`.
+- Each status colour means one thing. `waiting` is a Session or a plugin page
+  that needs you: its glyph, "Needs you", the needs-you bar and a group's
+  count while one waits, which also shows the Waiting glyph, moving as in
+  rows, so it differs by more than colour. `unread` is unseen work and the
+  needs-you counts otherwise. `running` is work in progress, `warning` a plain
+  warning and `error` an error. The accent is the main action, never a state.
+  `statusWaitingUses.test.ts` keeps `status-waiting` to its uses. A plugin
+  page's name, icon and count take it while its count is above zero, and so
+  do a phone's ☰, whose count adds the pages', and the header's "+N" while such
+  a page is folded into it.
 - Primary and secondary text meet WCAG AAA (7:1) against every surface they
   sit on, with primary always ahead of secondary; dim text meets AA (4.5:1).
   The theme projection in `src/theme/resolved.rs` lifts each role until
@@ -111,15 +121,20 @@ content. It is denser and quieter than the marketing site.
   against every surface its indicator can sit on. A surface-ramp step alone
   does not reach it, so the row uses the `session-active` token, which the
   projection lifts from the theme accent until it clears that floor.
-- Error, warning, unread and waiting text uses that hue's `-text` token,
-  which the projection lifts to 4.5:1 on the page, cards and sidebar and on
-  its hue's 10% and 15% tints over the page and sidebar, unread and waiting
-  titles also on the session row fills they sit on, and a group header's
-  counts on its backdrop at rest and hovered. It steps toward black or
+- Error, warning, unread and waiting text uses that hue's `-text` token, which
+  the projection lifts to 4.5:1 on the page, cards and sidebar and on its
+  hue's 10% and 15% tints over the page and sidebar, and unread and waiting
+  titles also on the session row fills they sit on, and waiting ones on a
+  hovered page row's surface-800. It steps toward black or
   white, whichever reads better on the page; in a custom theme where no step
-  reaches 4.5:1 on all of them, it takes the step with the best worst case.
-  Running has no `-text` token; the raw hues are for fills, glyphs and
-  borders.
+  reaches 4.5:1 on all of them, it takes the step with the best worst case. A
+  group header's counts have their own text token, stepped toward black or
+  white, whichever first reads at 4.5:1 on the count over the header at rest
+  and hovered; where neither does, the count is its hue, opaque. The counts on
+  the sidebar toggle and on a phone's ☰, on the page colour, step the same way
+  against that fill alone, and so does a waiting ☰ itself against its
+  `float-control`. Running has no `-text` token; the raw hues are for fills,
+  glyphs and borders.
 - Prefer instant state changes or `transition-colors`. Named motion is limited
   to existing fade, slide, and terminal-cursor behavior, and to the dictation
   waveform, which shows the microphone's level.
@@ -135,7 +150,7 @@ content. It is denser and quieter than the marketing site.
   it and nothing scrolls beneath it. Menus are frosted (`glass-menu`); a Session's views switch from
   the header's ⋯ so the agent keeps the screen; sheets replace persistent side
   panels. Bars at the top and bottom edges are fixed or sticky and opaque (over
-  a Session, a strip exactly under the clock), so iOS 26 tints its bars from
+  a Session, a strip under the clock), so iOS 26 tints its bars from
   them instead of blurring. Elevation comes from the theme's `shadow-*` tokens:
   layered shadows with a hairline edge, on cards, menus and dialogs alike.
 - Sessions stay on the left. The right dock is the Session's review panel

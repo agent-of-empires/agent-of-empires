@@ -53,6 +53,8 @@ pub(super) struct DaemonControlClient {
     loss: Arc<std::sync::OnceLock<(Option<std::io::ErrorKind>, bool)>>,
     /// The agent sent a valid proxy hello on this connection.
     proxied: Arc<AtomicBool>,
+    /// The proxy sent a `turn_error` of kind `auth_required` before the channel closed.
+    sign_in_reported: Arc<AtomicBool>,
     pub(super) disconnected: tokio_util::sync::CancellationToken,
 }
 
@@ -67,12 +69,15 @@ pub(crate) struct ControlLoss {
     /// Read from the validated hello when the loss is read, never at EOF,
     /// which can beat the hello's handoff.
     pub(crate) proxied: bool,
+    /// The proxy reported a missing sign-in before the channel closed.
+    pub(crate) sign_in_reported: bool,
 }
 
 #[derive(Clone)]
 pub(super) struct ControlLossHandle {
     loss: Arc<std::sync::OnceLock<(Option<std::io::ErrorKind>, bool)>>,
     proxied: Arc<AtomicBool>,
+    sign_in_reported: Arc<AtomicBool>,
 }
 
 impl ControlLossHandle {
@@ -82,6 +87,7 @@ impl ControlLossHandle {
             io_error,
             turn_in_flight,
             proxied: self.proxied.load(AtomicOrdering::Acquire),
+            sign_in_reported: self.sign_in_reported.load(AtomicOrdering::Acquire),
         })
     }
 }
@@ -209,6 +215,10 @@ impl DaemonControlClient {
         self.proxied.store(true, AtomicOrdering::Release);
     }
 
+    pub(super) fn mark_sign_in_reported(&self) {
+        self.sign_in_reported.store(true, AtomicOrdering::Release);
+    }
+
     pub(super) fn lost(&self) -> bool {
         self.loss.get().is_some()
     }
@@ -217,6 +227,7 @@ impl DaemonControlClient {
         ControlLossHandle {
             loss: Arc::clone(&self.loss),
             proxied: Arc::clone(&self.proxied),
+            sign_in_reported: Arc::clone(&self.sign_in_reported),
         }
     }
 
@@ -515,6 +526,7 @@ pub(super) async fn connect_runner_control_v3(
     let loss = Arc::new(std::sync::OnceLock::new());
     let (reader_closed_locally, reader_loss) = (closed_locally.clone(), loss.clone());
     let proxied = Arc::new(AtomicBool::new(false));
+    let sign_in_reported = Arc::new(AtomicBool::new(false));
     let disconnected = tokio_util::sync::CancellationToken::new();
     let reader_disconnected = disconnected.clone();
     tokio::spawn(async move {
@@ -955,6 +967,7 @@ pub(super) async fn connect_runner_control_v3(
             closed_locally,
             loss,
             proxied,
+            sign_in_reported,
             disconnected,
         }),
         crate_side,

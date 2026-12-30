@@ -62,6 +62,8 @@ pub use groups::{collapse_group, create_group, delete_group, hide_group, move_gr
 pub use home_terminal::{close_home_terminal, list_home_terminals, open_home_terminal};
 pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
+#[cfg(test)]
+pub(crate) use mcp::run_write;
 pub use mcp::{
     create_mcp_server, delete_mcp_server, drop_mcp_server, edit_mcp_server, get_mcp_servers,
     get_mcp_toggles, keep_mcp_server, put_mcp_toggle, resolve_mcp_conflict,
@@ -77,8 +79,8 @@ pub use plugins::{
     invoke_plugin_provider_call, list_plugins, mint_plugin_page_ticket, open_plugin_page_terminal,
     plugin_commands, plugin_details, plugin_discover, plugin_job_status, plugin_pane,
     plugin_sessions, plugin_ui_state, plugin_update_preview, plugin_updates,
-    preview_plugin_install, restart_plugin_worker, serve_plugin_icon, serve_plugin_page,
-    set_plugin_enabled, start_plugin_install, start_plugin_uninstall,
+    preview_plugin_install, restart_plugin_worker, search_plugin_page, serve_plugin_icon,
+    serve_plugin_page, set_plugin_enabled, start_plugin_install, start_plugin_uninstall,
 };
 pub use projects::{create_project, delete_project, list_projects, update_project};
 pub use replaced_binary::{report_replaced_binary, restart_daemon};
@@ -98,24 +100,24 @@ pub use sandbox_login::{
 #[cfg(test)]
 pub(crate) use sessions::set_session_id_for_test;
 pub use sessions::{
-    abandon_purge, apply_session_import, apply_worktree_cleanup, attach_session_project,
-    cancel_creation, create_session, create_session_entry, create_session_progress,
-    creation_outcome, delete_session, delete_session_entry, delete_workspace, empty_trash,
-    ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
-    get_recent_projects, kill_terminal, launch_session_import, list_session_dir, list_sessions,
-    move_session_entry, paste_image, plan_session_import, plan_worktree_cleanup,
-    preview_volume_ignores_globs, read_output, reclaim_session_ownership, recreate_container,
-    remove_session_link, rename_session, resolve_access_request, resolve_plugin_prompt,
-    restart_all_sessions, restart_session, restore_session, review_creation_trust,
-    save_session_file, search_sessions, select_session_diff_base, send_message,
-    serve_session_artifact, session_account_targets, session_diff_file, session_diff_file_raw,
-    session_diff_files, session_file, session_file_raw, session_surfaces, set_resume_target,
-    set_session_diff_base, set_worktree_name, start_session, stop_auxiliary, stop_session,
-    stop_terminal_session, summarize_session, touch_session_access, trash_session,
-    update_session_archive, update_session_diff_base, update_session_group, update_session_hidden,
-    update_session_ignored, update_session_mcp_access, update_session_notifications,
-    update_session_pin, update_session_snooze, update_session_unread, update_sidebar_view,
-    update_workspace_ordering, OutputQuery, SendMessageRequest,
+    abandon_purge, apply_session_import, apply_worktree_cleanup, archive_unused_sessions,
+    attach_session_project, cancel_creation, create_session, create_session_entry,
+    create_session_progress, creation_outcome, delete_session, delete_session_entry,
+    delete_workspace, empty_trash, ensure_container_terminal, ensure_session, ensure_terminal,
+    ensure_tool, force_smart_rename, get_recent_projects, kill_terminal, launch_session_import,
+    list_session_dir, list_sessions, move_session_entry, paste_image, plan_session_import,
+    plan_worktree_cleanup, preview_volume_ignores_globs, read_output, reclaim_session_ownership,
+    recreate_container, remove_session_link, rename_session, resolve_access_request,
+    resolve_plugin_prompt, restart_all_sessions, restart_session, restore_session,
+    review_creation_trust, save_session_file, search_sessions, select_session_diff_base,
+    send_message, serve_session_artifact, session_account_targets, session_diff_file,
+    session_diff_file_raw, session_diff_files, session_file, session_file_raw, session_surfaces,
+    set_resume_target, set_session_diff_base, set_worktree_name, start_session, stop_auxiliary,
+    stop_session, stop_terminal_session, summarize_session, terminal_attach_target,
+    touch_session_access, trash_session, update_session_archive, update_session_diff_base,
+    update_session_group, update_session_hidden, update_session_ignored, update_session_mcp_access,
+    update_session_notifications, update_session_pin, update_session_snooze, update_session_unread,
+    update_sidebar_view, update_workspace_ordering, OutputQuery, SendMessageRequest,
 };
 pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
@@ -138,7 +140,8 @@ pub use suggestions::{
 pub(crate) use suggestions::{push_agent_suggestion, spawn_auto_start};
 
 pub use speech::{
-    delete_speech, delete_speech_word, get_speech, get_speech_models, get_speech_words, put_speech,
+    delete_speech, delete_speech_word, get_speech, get_speech_models, get_speech_suggestions,
+    get_speech_words, patch_speech_suggestions, post_speech_suggestions, put_speech,
     put_speech_word, transcribe_speech,
 };
 pub(crate) use system::update_serve_settings;
@@ -595,6 +598,11 @@ mod tests {
             ],
         ),
         (
+            "sessions/archive_unused.rs",
+            include_str!("sessions/archive_unused.rs"),
+            &["archive_unused_sessions"],
+        ),
+        (
             "sessions/restart_all.rs",
             include_str!("sessions/restart_all.rs"),
             &["restart_all_sessions"],
@@ -823,12 +831,7 @@ mod tests {
         (
             "push.rs",
             include_str!("../push.rs"),
-            &[
-                "push::action",
-                "push::subscribe",
-                "push::test",
-                "push::unsubscribe",
-            ],
+            &["push::action", "push::subscribe", "push::test"],
         ),
         (
             "telemetry.rs",
@@ -906,6 +909,8 @@ mod tests {
             &[
                 "delete_speech",
                 "delete_speech_word",
+                "patch_speech_suggestions",
+                "post_speech_suggestions",
                 "put_speech",
                 "put_speech_word",
                 "transcribe_speech",
@@ -979,6 +984,12 @@ mod tests {
             "/api/sessions/worktree-cleanup/plan",
             "api::plan_worktree_cleanup",
             "Preview reads Session rows and checkouts; read-only Daemons cannot issue an applicable plan.",
+        ),
+        (
+            "POST",
+            "/api/push/unsubscribe",
+            "push::unsubscribe",
+            "Only ends notifications to the caller's own device.",
         ),
         (
             "POST",
@@ -2036,7 +2047,6 @@ mod tests {
             ("PATCH", "/api/app-state/web-ui-state"),
             ("PATCH", "/api/theme"),
             ("POST", "/api/push/subscribe"),
-            ("POST", "/api/push/unsubscribe"),
             ("POST", "/api/push/test"),
             ("PATCH", "/api/log-level"),
             ("POST", "/api/telemetry/consent"),
@@ -2271,6 +2281,7 @@ mod tests {
             (Method::POST, "/api/sessions/missing/trash"),
             (Method::POST, "/api/plugins/commands/missing/invoke"),
             (Method::POST, "/api/sessions/empty-trash"),
+            (Method::POST, "/api/sessions/archive-unused"),
             (Method::POST, "/api/sessions/orphan-cleanup/apply"),
             (Method::POST, "/api/sessions/restart-all"),
             (Method::POST, "/api/groups"),
@@ -2640,12 +2651,18 @@ mod tests {
                 |state| {
                     async move {
                         let body = serde_json::from_value(serde_json::json!({
-                            "agent": "claude", "winner": "aoe", "fingerprint": "f",
+                            "agent": "claude", "store": "s", "winner": "aoe", "fingerprint": "f",
                         }))
                         .unwrap();
-                        mcp::resolve_mcp_conflict(State(state), Path("srv".into()), Ok(Json(body)))
-                            .await
-                            .into_response()
+                        mcp::resolve_mcp_conflict(
+                            State(state),
+                            Path("srv".into()),
+                            None,
+                            None,
+                            Ok(Json(body)),
+                        )
+                        .await
+                        .into_response()
                     }
                     .boxed()
                 },

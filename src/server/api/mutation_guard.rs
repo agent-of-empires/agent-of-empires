@@ -9,7 +9,7 @@ use crate::daemon::ApiErrorCode;
 use crate::server::auth::{handler_elevated, AuthenticatedBrowserSession};
 use crate::server::principal::{authorize, Capability, Principal};
 
-async fn mutation_gate(
+pub(super) async fn mutation_gate(
     state: &AppState,
     session: Option<&AuthenticatedBrowserSession>,
     local_owner: bool,

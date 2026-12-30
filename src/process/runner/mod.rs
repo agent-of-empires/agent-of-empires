@@ -84,7 +84,7 @@ pub struct AcpRunnerArgs {
     /// Comma-separated keys of provider_env passed through at spawn.
     /// Recorded in the registry so `aoe acp ps` can show what
     /// auth-shape the session uses without re-reading the daemon.
-    #[arg(long, value_delimiter = ',', default_value = "")]
+    #[arg(long, value_delimiter = ',')]
     pub provider_env_keys: Vec<String>,
     /// ACP session id supplied when the runner starts. The runner durably
     /// replaces this registry field before exposing a newly established id.

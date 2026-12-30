@@ -1,11 +1,12 @@
 import { lazy, Suspense, useState, type ComponentType, type JSX, type ReactNode } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
+import { reloadDocument } from "./sessionRoute";
 import { BUTTON_INLINE } from "../lib/surfaces";
 
 const loadFailed = (
   <div className="flex h-full flex-col items-center justify-center gap-3 bg-surface-900 text-text-secondary">
     <div className="text-meta uppercase tracking-wide">Couldn't load this view.</div>
-    <button type="button" onClick={() => window.location.reload()} className={BUTTON_INLINE}>
+    <button type="button" onClick={reloadDocument} className={BUTTON_INLINE}>
       Reload
     </button>
   </div>

@@ -6,6 +6,7 @@
 use super::config::SandboxConfig;
 use super::instance::SandboxInfo;
 use crate::containers::container_interface::EnvEntry;
+use crate::daemon::live::LiveOwnerKind;
 
 /// Process essentials shared by host agent launchers.
 pub(crate) const HOST_BASE_ENV_KEYS: &[&str] = &[
@@ -227,15 +228,22 @@ fn passthrough_denyreason(key: &str) -> Option<&'static str> {
 ///
 /// `profile` selects the config layer, so a profile override wins over global.
 pub(crate) fn inherited_host_env(profile: &str) -> Vec<(String, String)> {
+    inherited_host_env_in(profile, LiveOwnerKind::Tui)
+}
+
+/// [`inherited_host_env`] for a program that starts with the theme of `view`.
+pub(crate) fn inherited_host_env_in(profile: &str, view: LiveOwnerKind) -> Vec<(String, String)> {
     let config = super::config::profile_config::resolve_config_or_warn(
         &super::config::effective_profile(profile),
     );
     let mut env = inherited_host_env_for(&config);
-    // The agent starts before a client attaches, so tmux has no outer background to report
-    // via OSC 11; agents such as OMP then fall back to `COLORFGBG`.
+    // For agents that read `COLORFGBG` rather than ask the terminal. The window answers with the
+    // theme, so the value of the terminal that started aoe counts only where aoe sets no color.
+    if !super::config::user_sets_window_style() {
+        env.retain(|(key, _)| key != "COLORFGBG");
+    }
     if !env.iter().any(|(key, _)| key == "COLORFGBG") {
-        let appearance =
-            crate::theme::resolve_theme(&super::config::resolve_theme_name()).appearance;
+        let appearance = crate::tmux::theme_background::appearance(view);
         env.push((
             "COLORFGBG".to_string(),
             colorfgbg_for(appearance).to_string(),
@@ -1040,7 +1048,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn inherited_host_env_derives_colorfgbg_from_theme() {
+    fn colorfgbg_follows_the_theme_unless_the_user_styles_the_windows() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
         let config_path = crate::session::config::config_path().expect("config path");
@@ -1052,15 +1060,27 @@ mod tests {
                 .map(|(_, v)| v)
         };
 
-        for (host, theme, want) in [
-            (None, "catppuccin-latte", "0;15"),
-            (None, "dracula", "15;0"),
-            (Some("7;0"), "catppuccin-latte", "7;0"),
+        let tmux_conf = tmp.path().join(".tmux.conf");
+        for (host, theme, styled, want) in [
+            (None, "catppuccin-latte", false, "0;15"),
+            (None, "dracula", false, "15;0"),
+            (Some("7;0"), "catppuccin-latte", false, "0;15"),
+            (Some("7;0"), "catppuccin-latte", true, "7;0"),
         ] {
+            let style = if styled {
+                "set -g window-style default\n"
+            } else {
+                ""
+            };
+            std::fs::write(&tmux_conf, style).expect("write tmux config");
             std::fs::write(&config_path, format!("[theme]\nname = \"{theme}\"\n"))
                 .expect("write config");
             let _env = EnvGuard::set(&[("COLORFGBG", host.unwrap_or(""))]);
-            assert_eq!(colorfgbg().as_deref(), Some(want), "{host:?} {theme}");
+            assert_eq!(
+                colorfgbg().as_deref(),
+                Some(want),
+                "{host:?} {theme} {styled}"
+            );
         }
     }
 

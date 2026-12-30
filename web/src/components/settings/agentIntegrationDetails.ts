@@ -40,6 +40,9 @@ const PROFILE_FLAGS: [keyof PluginAgentProfile, string][] = [
 const CARD_KINDS = ["execute", "read", "edit", "delete", "search", "fetch", "think"] as const;
 const TITLE_KINDS = ["skill", "workflow"] as const;
 
+// Quoted, so a value holding ", " cannot read as two.
+const quotedList = (values: string[]) => values.map((value) => JSON.stringify(value)).join(", ");
+
 function profileDetails(profile: PluginAgentProfile): string[] {
   const flags = PROFILE_FLAGS.filter(([key]) => profile[key]).map(([, label]) => label);
   const details = [`profile: ${flags.length > 0 ? flags.join(", ") : "no capabilities"}`];
@@ -64,9 +67,7 @@ function profileDetails(profile: PluginAgentProfile): string[] {
   }
   if (profile.free_text_options) {
     const { selected, labels } = profile.free_text_options;
-    // Quoted, so a label holding ", " cannot read as two.
-    const quoted = labels.map((label) => JSON.stringify(label)).join(", ");
-    details.push(`profile free-text options (highlighted by ${JSON.stringify(selected)}): ${quoted}`);
+    details.push(`profile free-text options (highlighted by ${JSON.stringify(selected)}): ${quotedList(labels)}`);
   }
   if (profile.sign_in) {
     const { command, api_key_env, sandbox_command } = profile.sign_in;
@@ -82,6 +83,11 @@ function profileDetails(profile: PluginAgentProfile): string[] {
   }
   if (profile.use_agent_wording != null) {
     details.push(`profile use agent wording: ${profile.use_agent_wording ? "on" : "off"}`);
+  }
+  if (profile.startup_banner) {
+    const { gate, lines } = profile.startup_banner;
+    const when = gate != null ? ` (when the text matches ${JSON.stringify(gate)})` : "";
+    details.push(`profile startup banner lines dropped before auto-naming${when}: ${quotedList(lines)}`);
   }
   const onOff = (on: boolean) => (on ? "on" : "off");
   const execution = [
@@ -133,6 +139,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
         `launch environment: ${launchEnv.map(([key, value]) => `${key}=${displayEnvValue(value)}`).join(", ")}`,
       );
     if (launch.aliases?.length) details.push(`aliases: ${launch.aliases.join(", ")}`);
+    if (launch.fork) details.push(`fork: ${launch.fork.args}`);
     const argv = launch.managed_argv;
     if (argv) {
       for (const [label, list] of [
@@ -210,6 +217,9 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
   const acp = agent.acp;
   if (acp) {
     details.push(`Provides ACP agent ${acp.id} (${acp.display_name}) through proxy ${acp.proxy.command}`);
+    if (acp.structured_fork !== undefined) {
+      details.push(`ACP Structured view fork: ${acp.structured_fork ? "yes" : "no"}`);
+    }
     if (acp.aliases?.length) details.push(`ACP aliases: ${acp.aliases.join(", ")}`);
     if (acp.adapter_args?.length) details.push(`ACP adapter arguments: ${acp.adapter_args.map(displayArg).join(" ")}`);
     if (acp.adapter) {
@@ -252,6 +262,9 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
       details.push(`ACP modes: ${acp.profile.modes.map((m) => `${m.id} (${m.approval_class})`).join(", ")}`);
     }
     if (acp.profile?.initial_mode) details.push(`ACP initial mode: ${acp.profile.initial_mode}`);
+    if (acp.transcript_shared_with_cli !== undefined) {
+      details.push(`ACP conversation resumable in the agent's CLI: ${acp.transcript_shared_with_cli ? "yes" : "no"}`);
+    }
     details.push(
       `ACP failure policy: ${acp.failure_policy === "refuse" ? "refuse the session" : "start on the neutral boot"}`,
     );

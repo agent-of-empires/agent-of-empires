@@ -68,6 +68,7 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "speech.input",
     "suggestions.read",
     "suggestions.write",
+    "search.provide",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

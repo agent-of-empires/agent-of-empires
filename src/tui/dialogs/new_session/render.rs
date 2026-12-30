@@ -554,10 +554,12 @@ impl NewSessionDialog {
                 theme,
             );
             if self.sandbox_enabled {
-                line.push_span(Span::styled(
-                    "  (Ctrl+P to configure)",
-                    Style::default().fg(theme.dimmed),
-                ));
+                let note = if self.takes_source_sandbox() {
+                    "  (source's image and env)"
+                } else {
+                    "  (Ctrl+P to configure)"
+                };
+                line.push_span(Span::styled(note, Style::default().fg(theme.dimmed)));
             }
             ci = self.push_row(frame, &chunks, ci, fields.sandbox, line);
         }

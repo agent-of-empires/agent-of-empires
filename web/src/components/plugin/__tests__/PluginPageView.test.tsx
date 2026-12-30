@@ -7,7 +7,9 @@ import type { ResolvedTheme } from "../../../lib/theme";
 import { setResolvedTheme } from "../../../lib/theme";
 import { setHeaderPageSlot } from "../../../lib/headerSlot";
 import { useEffect, useState, type ReactNode } from "react";
+import { PageRowCount } from "../PluginPageButtons";
 import { PluginPageView } from "../PluginPageView";
+import { PluginUiProvider } from "../../../lib/pluginUiContext";
 import { feedDrawerSwipe, useDrawerSwipe } from "../../../hooks/useDrawerSwipe";
 import { mayHaveSoftKeyboard } from "../../../lib/editingFocus";
 import { microphoneInUse, NoSound, startRecorder } from "../../../lib/speechRecorder";
@@ -36,6 +38,7 @@ const h = vi.hoisted(() => ({
 vi.mock("../../../hooks/useIsWideViewport", () => ({ useIsWideViewport: () => h.wide }));
 vi.mock("../../../hooks/useMediaQuery", () => ({ useMediaQuery: () => h.roomForBeside }));
 vi.mock("../../../lib/sessionRoute", () => ({
+  NAVIGATE_EVENT: "aoe-navigate",
   requestOpenSession: (id: string, path?: string) => h.openSession(id, path),
   openSessionTab: (id: string) => h.openTab(id),
 }));
@@ -249,6 +252,25 @@ describe("PluginPageView", () => {
     expect(sent).toHaveLength(1);
   });
 
+  it("shows a page's read in the sidebar at once, and no older poll's answer after it", async () => {
+    const counted = (count: number) => ({
+      entries: [{ plugin_id: board.plugin_id, slot: "page", id: board.id, payload: { aoe: { count } } }],
+      notifications: [],
+    });
+    let answerPoll!: (state: unknown) => void;
+    h.uiState.mockReturnValueOnce(new Promise((r) => (answerPoll = r))).mockResolvedValue(counted(2));
+    const { request } = await readyFrame(
+      <PluginUiProvider>
+        <PageRowCount page={board} />
+        <Host />
+      </PluginUiProvider>,
+    );
+    await request({ aoeBridge: 1, id: 3, method: "plugins.uiState" });
+    expect((await screen.findByTestId("plugin-page-count")).textContent).toBe("2");
+    await act(async () => answerPoll(counted(3)));
+    expect(screen.getByTestId("plugin-page-count").textContent).toBe("2");
+  });
+
   it("keeps `hidden` on its own plugin's pages in plugins.uiState and off every other plugin's", async () => {
     const listed = (plugin_id: string, id: string, hidden: boolean) => ({ ...board, plugin_id, id, hidden });
     const entries = [{ plugin_id: "other.kit", slot: "status-bar", id: "e", payload: { text: "hi" } }];
@@ -374,8 +396,12 @@ describe("PluginPageView", () => {
     expect(pushes(port, "context")[0].link).toBe("one");
 
     rerender(<Host link="two" />);
+    // Choosing the same search result again changes no URL.
+    const open = (path: string) =>
+      act(() => window.dispatchEvent(new CustomEvent("aoe-navigate", { detail: { path } })));
+    for (const path of ["board?link=two", "other?link=two", "board?link=three"]) open(`/plugins/acme.kit/${path}`);
     rerender(<Host link={null} />);
-    expect(pushes(port, "link")).toEqual([{ link: "two" }, { link: null }]);
+    expect(pushes(port, "link")).toEqual([{ link: "two" }, { link: "two" }, { link: null }]);
     expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
   });
 

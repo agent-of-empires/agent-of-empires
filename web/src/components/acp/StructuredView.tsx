@@ -52,6 +52,7 @@ import { PromptBlockedNote } from "../PromptBlockedNote";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
 import { sessionState, type SessionState } from "./sessionState";
 import { OfflineCard, StartFailedLine, StoppedCard } from "./StateCard";
+import { useSandboxRequired } from "../../hooks/useSandboxRequired";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
 import { useServerDown } from "../../lib/connectionState";
@@ -71,7 +72,6 @@ import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
 import { unansweredPromptId } from "./signInSteps";
 import { useTranscriptScroll } from "./useTranscriptScroll";
-import { VoiceMode } from "./VoiceMode";
 import { WorkingSpinner } from "./WorkingSpinner";
 import type { ShellMode } from "../PairedTerminal";
 
@@ -313,6 +313,8 @@ function AcpChrome({
   const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}:${state.startupError !== null}`);
   // Until the offline card says otherwise; it reports when its Reconnect leaves or enters the screen.
   const [offlineCardInView, setOfflineCardInView] = useState(true);
+  // Only a stop is known to need a launch: an absent Worker may be one the Daemon has yet to reattach.
+  const hostRefused = useSandboxRequired(workerDown && state.workerStopped && view.isSandboxed === false);
   const session = sessionState({
     agent: agentName(state.agent ?? acpAgent),
     incompatible: state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
@@ -328,6 +330,7 @@ function AcpChrome({
     waitingFor: startingAgent,
     workerStarting,
     workerDown,
+    hostRefused,
     stopped:
       pickWorkerStoppedVariant({
         workerStopped: state.workerStopped,
@@ -363,7 +366,7 @@ function AcpChrome({
     () => focusAfterCard(document.getElementById(`conversation-composer-${sessionId}`), viewportRef.current, isCoarse),
     [sessionId, viewportRef, isCoarse],
   );
-  // Jump to latest goes away at the end, and its focus with it.
+  // Jump to latest goes away at the end, and Start once refused, each with its focus.
   const keepFocus = useCallback(
     (button: HTMLButtonElement) => () => {
       if (document.activeElement === button) focusAfterLeaving();
@@ -616,6 +619,8 @@ function AcpChrome({
                   restartFailure={state.restartFailure}
                   canRestart={!!view.canRestartAgent}
                   canSend={!view.serverReadOnly && !serverDown}
+                  hostRefused={hostRefused}
+                  startRef={keepFocus}
                 />
               )}
             </div>
@@ -703,7 +708,6 @@ function ComposerDock({
     acpWorkerState === "running" && status !== "open" && !state.workerStopped && !state.workerRestarting;
   const agentName = useAgentDisplayNames();
   const signInAgent = state.agent ?? acpAgent ?? view.tool;
-  const [voiceOpen, setVoiceOpen] = useState(false);
   const { clear_aliases: clearAliases, compact_aliases: compactAliases } = useAgentProfile();
   // The Daemon's solo commands: they run as their own turn, never steered into one.
   const soloAliases = useMemo(() => [...clearAliases, ...compactAliases], [clearAliases, compactAliases]);
@@ -826,32 +830,6 @@ function ComposerDock({
         />
       )}
 
-      {voiceOpen && (
-        <VoiceMode
-          sessionId={sessionId}
-          activity={state.activity}
-          turnActive={state.turnActive}
-          active={view.active !== false}
-          sessionError={state.lastError}
-          disabledReason={
-            status !== "open" || state.workerStopped || state.workerRestarting
-              ? "This session is offline. Reconnect before using voice."
-              : view.serverReadOnly
-                ? "This dashboard is read-only, so it cannot send a command."
-                : clearPaused
-                  ? "Clear is unconfirmed. Sending is paused."
-                  : blockedReason
-          }
-          onSend={(text) => {
-            // The banner on screen belongs to an earlier send, so a refusal of this one
-            // has to read as this turn's failure rather than the one already shown.
-            ctx.dismissError();
-            return ctx.sendPrompt(text);
-          }}
-          onClose={() => setVoiceOpen(false)}
-        />
-      )}
-
       {collapsible && (
         <NeedsYouBar
           ctx={ctx}
@@ -916,8 +894,7 @@ function ComposerDock({
           editQueuedPrompt={ctx.editQueuedPrompt}
           scheduled={scheduled}
           modelDefault={modelDefault}
-          onOpenVoice={() => setVoiceOpen(true)}
-          dictationOff={voiceOpen || (collapsible && collapsed)}
+          dictationOff={collapsible && collapsed}
           sessionTitle={view.sessionTitle?.(sessionId)}
         />
       </CollapsibleRegion>

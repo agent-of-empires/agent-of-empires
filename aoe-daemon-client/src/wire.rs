@@ -307,8 +307,9 @@ pub struct CreateSessionBody {
     /// Used only for new branches; empty selects the repository default.
     #[serde(default)]
     pub base_branch: Option<String>,
-    #[serde(default)]
-    pub sandbox: bool,
+    /// Omitted is off, except that a Structured fork follows its source session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
     #[serde(default)]
     pub extra_args: String,
     #[serde(default)]
@@ -658,6 +659,10 @@ pub struct CreateGroupBody {
 pub struct MoveGroupBody {
     pub source: GroupLocation,
     pub target: GroupLocation,
+    /// Every Session in the source profile whose group path is `source` or under it, trashed, archived and hidden
+    /// ones included; a different set is refused with `group_membership_changed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_session_ids: Option<Vec<String>>,
 }
 /// Replace the shared Custom order of rows (workspace ids), of Repository headers
 /// (repository paths), or both; an absent list keeps its value.
@@ -865,6 +870,22 @@ pub struct EmptyTrashBody {
 pub struct EmptyTrashOutcome {
     pub sessions: Vec<GroupSessionOutcome>,
     pub failures: Vec<GroupSessionFailure>,
+}
+
+/// The unused sessions a client shows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveUnusedBody {
+    pub ids: Vec<String>,
+}
+
+/// A session used in the meantime is left alone and is in neither list.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchiveUnusedOutcome {
+    pub archived: Vec<String>,
+    /// Not archived, or not known to be.
+    pub failed: Vec<String>,
+    /// The daemon already archives unused sessions by itself, so a client need not offer it.
+    pub automatic: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1525,6 +1546,53 @@ pub struct PluginPageTerminalBody {
     /// See [`StartSessionBody::only_if_running`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub only_if_running: bool,
+    /// The page's deep-link value, which the plugin's worker gets once the view is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+/// The color of a plugin's status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Tone {
+    Neutral,
+    Info,
+    Success,
+    Warn,
+    Danger,
+}
+
+/// What a plugin's page found for a search, checked and cut by the Daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSearchResults {
+    /// How many the plugin has, which can be more than `results`.
+    pub total: usize,
+    pub results: Vec<PluginSearchResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSearchResult {
+    pub title: String,
+    /// The page's deep-link value.
+    pub link: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<PluginSearchStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<crate::time::Timestamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSearchStatus {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<Tone>,
+    /// A lucide icon name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 /// Opens a home terminal shell.
@@ -1571,6 +1639,9 @@ pub struct PluginPageTerminal {
     /// The pane to type into; input is refused once another one replaced it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_pane: Option<crate::LegacyToolObservation>,
+    /// The view is open, but the plugin didn't take the link in time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link_refused: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1595,6 +1666,23 @@ pub struct TerminalTarget {
     /// Physical pane confirmed by Ensure, independent of foreground recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_pane: Option<crate::LegacyToolObservation>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalAttachQuery {
+    pub identifier: String,
+    /// Empty selects the Daemon's default profile.
+    pub profile: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TerminalAttachTarget {
+    pub id: String,
+    pub profile: String,
+    pub lifecycle_generation: u64,
+    pub pane: crate::LegacyToolObservation,
+    pub pane_birth: crate::ProcessBirthIdentity,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2533,6 +2621,9 @@ pub struct SessionResponse {
     /// and the response simply omits the field. See #1581.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<String>,
+    /// Set on an unused session, which clients mark: RFC3339 start of its count of unused days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused_since: Option<String>,
     /// RFC3339 timestamp at which a managed session was ignored, or omitted
     /// when it is not ignored. Ignore is distinct from archive, snooze, and
     /// trash: the row stays present, live, and restorable, and its
@@ -2717,8 +2808,9 @@ pub struct SessionResponse {
     /// as reported by the Daemon. Resume-only ACP
     /// agents (e.g. `aoe-agent`) are ACP-capable yet not forkable, so the web
     /// gates "Fork" on this AND `acp_session_id` rather than on a captured id
-    /// alone. Omitted (read as not-forkable) for terminal sessions, sandboxed
-    /// sessions and non-forkable agents.
+    /// alone. Omitted (read as not-forkable) for terminal sessions, non-forkable
+    /// agents, and sandboxed sessions whose sandbox doesn't hold a conversation
+    /// file AoE can copy.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acp_can_fork: bool,
     /// `acp.structured_view = off` for this session's profile and project: a

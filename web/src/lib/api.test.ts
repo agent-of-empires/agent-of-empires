@@ -639,18 +639,18 @@ const requestCases: RequestCase[] = [
   ["GET /api/mcp/servers?refresh=true&only=docs%2F1", () => api.fetchMcpServers(undefined, "docs/1")],
   [
     "POST /api/mcp/servers/a%2Fb/resolve",
-    () => api.resolveMcpConflict("a/b", "claude", "aoe", "fp"),
-    { body: { agent: "claude", winner: "aoe", fingerprint: "fp" }, result: "applied" },
+    () => api.resolveMcpConflict("a/b", "claude", "/s", "aoe", "fp"),
+    { body: { agent: "claude", store: "/s", winner: "aoe", fingerprint: "fp" }, result: "applied" },
   ],
   [
     "POST /api/mcp/servers/fs/keep",
-    () => api.keepMcpServer("fs", "claude"),
-    { body: { agent: "claude" }, result: true },
+    () => api.keepMcpServer("fs", "claude", "/s"),
+    { body: { agent: "claude", store: "/s" }, result: "applied" },
   ],
   [
     "POST /api/mcp/servers/fs/drop",
-    () => api.dropMcpServer("fs", "claude"),
-    { body: { agent: "claude" }, result: true },
+    () => api.dropMcpServer("fs", "claude", "/s"),
+    { body: { agent: "claude", store: "/s" }, result: "applied" },
   ],
   [
     "POST /api/mcp/servers",
@@ -1021,7 +1021,7 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
   ["renameSession", () => api.renameSession("s1", "x"), { ok: false }],
   ["smartRenameSession", () => api.smartRenameSession("s1"), { ok: false }],
   ["attachSessionProject", () => api.attachSessionProject("s1", "p", { epoch: "boot" }), { ok: false }],
-  ["resolveMcpConflict", () => api.resolveMcpConflict("n", "a", "aoe", "fp"), "error"],
+  ["resolveMcpConflict", () => api.resolveMcpConflict("n", "a", "/s", "aoe", "fp"), "error"],
   ["invokePluginAction", () => api.invokePluginAction("p", "m"), null],
   ["callPluginWorker", () => api.callPluginWorker("p", "picture", {}), { ok: false }],
   ["resolvePluginOptions", () => api.resolvePluginOptions("p", "s", []), []],
@@ -1474,8 +1474,14 @@ describe("fetchProfileAgents", () => {
   });
 });
 
-describe("createSession errors", () => {
+describe("createSession", () => {
   const body = { path: "/repo", tool: "claude" } as CreateSessionRequest;
+
+  it("names the dashboard, whose theme the session starts with", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ id: "s1" }));
+    await api.createSession(body);
+    expect(lastCall().init?.headers).toMatchObject({ "X-Aoe-Prompt-Origin": "dashboard" });
+  });
 
   it.each([
     [
@@ -2237,6 +2243,23 @@ describe("closing a home tab after another page started a newer shell with its n
   });
 });
 
+it.each([
+  ["mcp_server_exists", 409, { refused: "taken" }],
+  ["mcp_choice_not_recorded", 500, { refused: "taken" }],
+  ["elevation_required", 403, "elevation"],
+  ["", 409, "stale"],
+])("MCP drift actions report a %s %s refusal", async (code, status, expected) => {
+  const headers = { "AoE-Error-Code": code };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ message: "taken" }, { status, headers })),
+  );
+  expect(await api.resolveMcpConflict("n", "a", "/s", "aoe", "fp")).toEqual(expected);
+  expect(await api.keepMcpServer("n", "a", "/s")).toEqual(expected);
+  expect(await api.dropMcpServer("n", "a", "/s")).toEqual(expected);
+  vi.unstubAllGlobals();
+});
+
 it("takes an empty answer for a removed Speech connection, in Safari too", async () => {
   const empty = new Response(null, { status: 204 });
   // Safari's error for a body that is not JSON.
@@ -2264,6 +2287,25 @@ it.each([
   fetchSpy.mockResolvedValueOnce(json({ words, hinted: words.length }));
   const [word, ...heard] = sent;
   expect((await api.saveSpeechWord(speechWord(word, ...heard), replaces)).ok).toBe(ok);
+});
+
+it.each([
+  ["beside one added elsewhere", ["old", "new", "theirs"], true],
+  ["without one taken out elsewhere", ["new"], true],
+  ["not saved", ["old", "gone"], false],
+  ["with the text it took out", ["old", "gone", "new"], false],
+])("judges an edit of My words without an answer by its own changes: %s", async (_, heard, ok) => {
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  fetchSpy.mockResolvedValueOnce(json({ words: [speechWord("alpha", ...heard)], hinted: 1 }));
+  expect((await api.saveSpeechWord(speechWord("alpha", "old", "new"), "alpha", ["old", "gone"])).ok).toBe(ok);
+});
+
+it("asks once more for an Undo without an answer", async () => {
+  const undo = ["one", "two"];
+  fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
+  fetchSpy.mockResolvedValueOnce(json({ words: [], hinted: 0 }));
+  expect((await api.undoSpeechWord(undo)).ok).toBe(true);
+  expect(fetchSpy.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ undo }, { undo }]);
 });
 
 it("counts a delete without an answer as done while a word the Daemon keeps apart is left", async () => {

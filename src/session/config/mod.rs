@@ -39,6 +39,8 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
     #[serde(default)]
     pub skills: SkillsConfig,
+    #[serde(default)]
+    pub speech: SpeechConfig,
 
     #[serde(default)]
     pub worktree: WorktreeConfig,
@@ -694,7 +696,7 @@ pub struct AcpConfig {
         zero = "off",
         min = 0,
         web_tab = "idle-and-sleep",
-        summary = "In seconds; 0 never stops them. Stopping frees the Agent's memory, and it starts again when you send a message."
+        summary = "Stopping frees the Agent's memory, and it starts again when you send a message."
     )]
     pub auto_stop_idle_secs: u32,
     /// Opt-in auto-resume after a provider usage/rate-limit reset. When a
@@ -1296,7 +1298,7 @@ pub struct SessionConfig {
         validate = "range:0:1000",
         tui_only,
         global_only,
-        summary = "Window width in columns. Narrower terminal app windows stack the list over the preview. Values under 50 are raised to 50."
+        summary = "Narrower terminal app windows stack the list over the preview. Values under 50 are raised to 50."
     )]
     pub narrow_breakpoint: u16,
 
@@ -1327,7 +1329,7 @@ pub struct SessionConfig {
         validate = "range:0:1000",
         tui_only,
         global_only,
-        summary = "Window width in columns. A narrower terminal app window shows the preview without the paired terminal. 0 never hides it for width."
+        summary = "A narrower terminal app window shows the preview without the paired terminal."
     )]
     pub split_terminal_min_width: u16,
 
@@ -1343,7 +1345,7 @@ pub struct SessionConfig {
         validate = "range:0:1000",
         tui_only,
         global_only,
-        summary = "Window height in rows. A shorter terminal app window shows the preview without the paired terminal. 0 never hides it for height."
+        summary = "A shorter terminal app window shows the preview without the paired terminal."
     )]
     pub split_terminal_min_height: u16,
 
@@ -1787,9 +1789,26 @@ pub struct SessionConfig {
         min = 0,
         category = "Interaction",
         web_tab = "idle-and-sleep",
-        summary = "In seconds; 0 never stops them. A Session with a terminal attached is never stopped. Needs the Daemon running."
+        summary = "A Session with a terminal attached is never stopped. Needs the Daemon running."
     )]
     pub auto_stop_idle_secs: u32,
+
+    /// What happens to a session nobody uses. After 3 unused days, `mark` (default) says so on its
+    /// row and offers to archive all of them at once; `mark_and_archive` also archives each one
+    /// after 7; `off` does neither. Pinned, hidden and unread sessions are left alone, and so are
+    /// those open somewhere, still working or waiting on you. Archiving deletes nothing. The same
+    /// for every profile, because one list shows them all.
+    #[serde(default)]
+    #[setting(
+        label = "Unused Sessions",
+        widget = "select",
+        options = "mark:Mark:After 3 unused days the list says so and can archive them all,mark_and_archive:Mark and archive:Also archives each one after 7 unused days,off:Off:Neither marked nor archived",
+        category = "Interaction",
+        global_only,
+        web_tab = "idle-and-sleep",
+        summary = "Leaves alone what is pinned, hidden, unread, open, working or waiting on you. Unarchive brings a Session back. Needs the Daemon running."
+    )]
+    pub unused_sessions: UnusedSessions,
 
     /// Hold an OS assertion preventing user-idle system sleep while any
     /// session is active. Released once every session has been idle past
@@ -2300,6 +2319,16 @@ pub enum RowTagMode {
     Branch,
 }
 
+/// What the Daemon does with a session nobody uses (`session::unused`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnusedSessions {
+    #[default]
+    Mark,
+    MarkAndArchive,
+    Off,
+}
+
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
@@ -2344,6 +2373,7 @@ impl Default for SessionConfig {
             confirm_delete: true,
             trash_retention_minutes: default_trash_retention_minutes(),
             auto_stop_idle_secs: default_auto_stop_idle_secs(),
+            unused_sessions: UnusedSessions::default(),
             prevent_sleep_when_active: false,
             prevent_sleep_idle_grace_minutes: default_prevent_sleep_idle_grace_minutes(),
             row_tag: RowTagMode::default(),
@@ -2852,6 +2882,35 @@ pub struct WebConfig {
         summary = "Only with keyboard hides the phone key row while the keyboard is closed; the typing bar stays."
     )]
     pub mobile_key_bar: MobileKeyBar,
+
+    /// What the dashboard's server switcher calls this Daemon, at every address it is opened at.
+    /// Empty shows the host name.
+    #[serde(default)]
+    #[setting(
+        label = "This server's name",
+        widget = "text",
+        web_only,
+        web_tab = "security",
+        global_only,
+        web = "elevation:names this server in the dashboard's server switcher",
+        summary = "Shown in the switcher at the bottom of the session list. Empty shows the host name."
+    )]
+    pub server_name: String,
+
+    /// Other Daemons, as `Name=https://host`. The dashboard's server switcher opens each one's own
+    /// dashboard. An address holds no token, and nothing is sent there.
+    #[serde(default)]
+    #[setting(
+        label = "Other servers",
+        widget = "custom:servers",
+        validate = "server_list",
+        web_only,
+        web_tab = "security",
+        global_only,
+        web = "elevation:chooses where the dashboard's server switcher sends you to sign in",
+        summary = "Listed in the switcher at the bottom of the session list. Each one opens its own dashboard, with its own sign-in."
+    )]
+    pub servers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2879,6 +2938,8 @@ impl Default for WebConfig {
             auto_open_plugin_panes: false,
             show_sidebar_counts: true,
             mobile_key_bar: MobileKeyBar::default(),
+            server_name: String::new(),
+            servers: Vec::new(),
         }
     }
 }
@@ -3382,6 +3443,30 @@ pub struct SkillsConfig {
         summary = "Copies AoE's skills into each Agent's skills folder (like ~/.claude/skills) when a Session starts. Copies you've edited are left alone."
     )]
     pub auto_propagate: bool,
+}
+
+/// Speech input. The connection to the Speech server holds its sign-in, so it is in `speech.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
+#[setting_section(name = "speech", category = "Speech")]
+pub struct SpeechConfig {
+    /// Suggest a word the user fixed in two dictated messages for My words. Only with the user's own Speech server.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Suggest words I fix twice",
+        widget = "toggle",
+        web_only,
+        global_only,
+        summary = "Fix the same dictated word in two messages, and it waits under Suggested in My words."
+    )]
+    pub suggest_words: bool,
+}
+
+impl Default for SpeechConfig {
+    fn default() -> Self {
+        Self {
+            suggest_words: true,
+        }
+    }
 }
 
 /// Anonymous, opt-in usage telemetry. Off by default; mirrors the privacy
@@ -4202,8 +4287,9 @@ pub struct SystemdSettings {
     #[serde(default)]
     #[setting(
         label = "Limit processes per Session",
+        summary = "Each process and each of its threads counts as a task. With no limit set, systemd's default applies; turning the limit on fills in 4096.",
         widget = "number",
-        unit = "processes",
+        unit = "tasks",
         zero = "default",
         on_default = 4096,
         restart,
@@ -4630,6 +4716,11 @@ fn user_tmux_config_sets_any(options: &[&str]) -> bool {
             .map(|contents| tmux_config_sets_any(&contents, options))
             .unwrap_or(false)
     })
+}
+
+/// Whether the user's tmux config colors its windows, which aoe then leaves alone.
+pub(crate) fn user_sets_window_style() -> bool {
+    user_tmux_config_sets_any(&["window-style", "window-active-style"])
 }
 
 pub fn config_path() -> Result<PathBuf> {

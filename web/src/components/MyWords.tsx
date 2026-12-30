@@ -1,178 +1,41 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Plus, Search } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ArrowDownAZ, ArrowDownUp, Plus, Search } from "lucide-react";
 
-import { useBusy } from "../hooks/useBusy";
-import {
-  cleanSpeechWord,
-  deleteSpeechWord,
-  explainSpeech,
-  fetchSpeechWords,
-  saveSpeechWord,
-  type SpeechWord,
-  type SpeechWords,
-} from "../lib/api";
-import {
-  BUTTON_DANGER_GHOST_SM,
-  BUTTON_GHOST_SM,
-  BUTTON_PRIMARY_SM,
-  CARD,
-  FIELD_HINT,
-  FIELD_LABEL,
-  INPUT,
-  SECTION_DESCRIPTION,
-  SECTION_HEADING,
-} from "../lib/surfaces";
+import { explainSpeech, fetchSpeechWords, type SpeechWord, type SpeechWords } from "../lib/api";
+import { useSuggestedWords } from "../hooks/useSuggestedWords";
+import { CARD, FIELD_HINT, INPUT, SECTION_DESCRIPTION, SECTION_HEADING } from "../lib/surfaces";
 import { isImeComposing } from "../lib/ime";
-import { reportError, toastBus } from "../lib/toastBus";
+import { MyWordForm, type Left, type WordDraft } from "./MyWordForm";
+import { SuggestedWords } from "./SuggestedWords";
 
 const FIRST = 12;
-const ROW =
-  "grid w-full grid-cols-[minmax(0,2fr)_minmax(0,3fr)] items-center gap-3 px-4 text-left min-h-8 max-md:min-h-11 text-[15px] md:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500";
+const COLUMNS = "grid w-full grid-cols-[minmax(0,2fr)_minmax(0,3fr)] items-center gap-3";
+const ROW = `${COLUMNS} px-4 text-left min-h-8 max-md:min-h-11 text-[15px] md:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500`;
 const FILTER =
-  "h-8 max-md:h-11 rounded-md px-2.5 text-[13px] md:text-meta text-text-secondary cursor-pointer aria-pressed:bg-surface-700 aria-pressed:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500";
+  "h-8 max-md:h-11 whitespace-nowrap rounded-md px-2.5 max-md:px-2 max-[359px]:px-1! text-[13px] md:text-meta text-text-secondary cursor-pointer aria-pressed:bg-surface-700 aria-pressed:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500";
 
 const contains = (text: string, part: string) => text.toLowerCase().includes(part.toLowerCase());
 
-/** Where the user was when the answer came: `gone` once the form was closed, `elsewhere` with the focus outside it. */
-type Left = "here" | "elsewhere" | "gone";
+type View = "all" | "replacing" | "suggested";
 
-/** What is typed in a row that is not saved yet: only the fields typed in, since a save can still change the others. */
-type Draft = { word?: string; heard?: string };
-
-function Edit({
-  entry,
-  isNew,
-  draft,
-  onType,
-  onSaved,
-  onDeleted,
-  onRestored,
-  onCancel,
+function List({
+  list,
+  onChange,
+  onSuggested,
+  showSuggested,
 }: {
-  entry: SpeechWord;
-  isNew: boolean;
-  draft: Draft | undefined;
-  onType: (draft: Draft) => void;
-  onSaved: (list: SpeechWords, left: Left, word: string) => void;
-  onDeleted: (list: SpeechWords, left: Left) => void;
-  onRestored: (list: SpeechWords) => void;
-  onCancel: () => void;
+  list: SpeechWords;
+  onChange: (list: SpeechWords) => void;
+  onSuggested: () => void;
+  showSuggested: object | null;
 }) {
-  const { word = entry.word, heard = entry.heard.join(", ") } = draft ?? {};
-  const [busy, setBusy] = useBusy();
-  const [error, setError] = useState<string | null>(null);
-  const first = useRef<HTMLInputElement>(null);
-  const form = useRef<HTMLFormElement>(null);
-  const open = useRef(false);
-  useEffect(() => {
-    open.current = true;
-    return () => {
-      open.current = false;
-    };
-  }, []);
-
-  const left = (): Left => {
-    if (!open.current) return "gone";
-    // Safari does not focus a clicked button, so the focus may be nowhere.
-    const focused = document.activeElement;
-    return focused === document.body || form.current?.contains(focused) ? "here" : "elsewhere";
-  };
-  const refused = (why: string) => {
-    if (!open.current) return reportError(`${entry.word}: ${why}`);
-    setError(why);
-    if (document.activeElement === document.body) first.current?.focus();
-  };
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (busy) return;
-    setBusy(true);
-    // Another Client may have saved a text with a comma in it.
-    const untouched = heard === entry.heard.join(", ");
-    const texts = untouched ? entry.heard : heard.split(/[,，、､،]/).filter((text) => text.trim());
-    const result = await saveSpeechWord({ word, heard: texts }, isNew ? undefined : entry.word);
-    setBusy(false);
-    if (result.ok) onSaved(result, left(), cleanSpeechWord(word));
-    else refused(explainSpeech(result));
-  };
-  const remove = async () => {
-    setBusy(true);
-    const result = await deleteSpeechWord(entry.word);
-    setBusy(false);
-    if (!result.ok) return refused(explainSpeech(result));
-    onDeleted(result, left());
-    toastBus.handler?.infoAction(`Deleted ${entry.word}`, "Undo", () => {
-      void saveSpeechWord(entry).then((back) => {
-        if (back.ok) onRestored(back);
-        else reportError(explainSpeech(back));
-      });
-    });
-  };
-
-  return (
-    <form
-      ref={form}
-      onSubmit={(e) => void submit(e)}
-      onKeyDown={(e) => {
-        if (e.key === "Escape" && !isImeComposing(e)) onCancel();
-      }}
-      data-owns-escape="open"
-      className="bg-surface-900/60 px-4 py-3"
-    >
-      <fieldset disabled={busy} className="min-w-0 space-y-3">
-        <div className="grid gap-3 md:grid-cols-[2fr_3fr]">
-          <label>
-            <span className={FIELD_LABEL}>Word</span>
-            <input
-              ref={first}
-              className={INPUT}
-              value={word}
-              autoFocus
-              autoCapitalize="off"
-              autoCorrect="off"
-              spellCheck={false}
-              onChange={(e) => onType({ ...draft, word: e.target.value })}
-            />
-          </label>
-          <label>
-            <span className={FIELD_LABEL}>Always write it for</span>
-            <input
-              className={INPUT}
-              value={heard}
-              placeholder="Optional, with commas between"
-              autoCapitalize="off"
-              autoCorrect="off"
-              spellCheck={false}
-              onChange={(e) => onType({ ...draft, heard: e.target.value })}
-            />
-          </label>
-        </div>
-        {error && (
-          <p role="alert" className="text-[13px] md:text-body text-status-error-text">
-            {error}
-          </p>
-        )}
-        <div className="flex items-center gap-2">
-          {!isNew && (
-            <button type="button" className={BUTTON_DANGER_GHOST_SM} onClick={() => void remove()}>
-              Delete
-            </button>
-          )}
-          <span className="flex-1" />
-          <button type="button" className={BUTTON_GHOST_SM} onClick={onCancel}>
-            Cancel
-          </button>
-          <button type="submit" disabled={!word.trim()} className={BUTTON_PRIMARY_SM}>
-            {isNew ? "Add" : "Save"}
-          </button>
-        </div>
-      </fieldset>
-    </form>
-  );
-}
-
-function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWords) => void }) {
   const [query, setQuery] = useState("");
-  const [onlyReplacing, setOnlyReplacing] = useState(false);
+  const [view, setView] = useState<View>("all");
+  const [followed, setFollowed] = useState<object | null>(null);
+  if (showSuggested !== followed) {
+    setFollowed(showSuggested);
+    if (showSuggested) setView("suggested");
+  }
   const [byName, setByName] = useState(false);
   const [all, setAll] = useState(false);
   /** The word being edited, with its name when opened, or `adding` with the one typed in the search field, and
@@ -181,10 +44,11 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
   /** The row to keep in sight, and whether it gets the keyboard focus. */
   const [closed, setClosed] = useState<{ word: string; focus: boolean } | null>(null);
   /** Kept while another row is open or the search changes. */
-  const [drafts, setDrafts] = useState<Record<string, Draft | undefined>>({});
+  const [drafts, setDrafts] = useState<Record<string, WordDraft | undefined>>({});
   const search = useRef<HTMLInputElement>(null);
 
   const { words } = list;
+  const suggested = useSuggestedWords(words, onSuggested);
   const typed = query.trim();
   const editing = open && "word" in open ? open.word : null;
   const adding = !!open && "adding" in open;
@@ -195,7 +59,7 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
     (entry) =>
       entry.word === editing ||
       (entry !== added &&
-        (!onlyReplacing || entry.heard.length > 0) &&
+        (view !== "replacing" || entry.heard.length > 0) &&
         [entry.word, ...entry.heard].some((text) => contains(text, typed))),
   );
   const sorted = byName
@@ -203,6 +67,7 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
     : found;
   const shown =
     all || typed ? sorted : sorted.filter((entry, index) => index < FIRST || entry.word === (editing ?? closed?.word));
+  const [order, OrderIcon] = byName ? (["A to Z", ArrowDownAZ] as const) : (["Newest first", ArrowDownUp] as const);
   const key = adding && !added ? `add ${typed}` : `edit ${added?.word ?? editing}`;
 
   const edit = (word: string) => {
@@ -217,24 +82,34 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
     setClosed(word === null ? null : { word, focus });
     if (word === null && focus) search.current?.focus();
   };
+  const unsaved = ({ word, heard }: SpeechWord) => {
+    const draft = drafts[`edit ${word}`];
+    return !!draft && ((draft.word ?? word) !== word || (draft.heard ?? heard.join(", ")) !== heard.join(", "));
+  };
   /** Takes what was typed since a word was sent to the name it was saved under. */
-  const follow = (word: string) => {
+  const follow = (sent: SpeechWord) => {
+    const { word } = sent;
     const from = added?.word ?? editing ?? typed;
-    setDrafts(({ [key]: draft, ...rest }) => ({ ...rest, [`edit ${word}`]: draft }));
+    setDrafts(({ [key]: draft, ...rest }) => ({
+      ...rest,
+      [`edit ${word}`]: draft?.heard === undefined ? draft : { ...draft, was: sent.heard },
+    }));
     setOpen((now) => {
       if (now && "word" in now) return now.word === editing ? { ...now, word } : now;
       return now && (now.added ?? now.adding) === from ? { ...now, added: word } : now;
     });
   };
-  const saved = (next: SpeechWords, left: Left, word: string) => {
+  const saved = (next: SpeechWords, left: Left, sent: SpeechWord) => {
+    const { word } = sent;
     onChange(next);
     if (left === "gone") {
       dropDraft();
-      return follow(word);
+      return follow(sent);
     }
     close(word, left === "here");
     setQuery("");
-    if (!next.words.some((entry) => entry.word === word && entry.heard.length > 0)) setOnlyReplacing(false);
+    if (view === "suggested" || !next.words.some((entry) => entry.word === word && entry.heard.length > 0))
+      setView("all");
   };
   const deleted = (next: SpeechWords, left: Left) => {
     onChange(next);
@@ -244,7 +119,7 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
   };
   const form = {
     draft: drafts[key],
-    onType: (draft: Draft) => setDrafts((old) => ({ ...old, [key]: draft })),
+    onType: (draft: WordDraft) => setDrafts((old) => ({ ...old, [key]: draft })),
     onSaved: saved,
     onDeleted: deleted,
     onRestored: onChange,
@@ -272,7 +147,7 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
               spellCheck={false}
               onChange={(e) => {
                 setQuery(e.target.value);
-                if (e.target.value.trim()) setOnlyReplacing(false);
+                if (e.target.value.trim() && view === "replacing") setView("all");
                 setOpen(null);
                 setClosed(null);
               }}
@@ -280,37 +155,25 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
                 if (e.key !== "Enter" || isImeComposing(e) || !typed) return;
                 e.preventDefault();
                 if (known) {
-                  setOnlyReplacing(false);
+                  setView("all");
                   edit(known.word);
                 } else setOpen({ adding: typed });
               }}
             />
           </div>
-          {words.length > 0 && (
-            <div className="flex items-center gap-1 pt-2">
-              <button
-                type="button"
-                aria-pressed={!onlyReplacing}
-                className={FILTER}
-                onClick={() => setOnlyReplacing(false)}
-              >
-                All {words.length}
+          <div className="flex items-center gap-1 pt-2" role="group" aria-label="Show">
+            {(
+              [
+                ["all", "All", words.length],
+                ["replacing", "Replacing", replacing.length],
+                ["suggested", "Suggested", suggested.waiting],
+              ] as const
+            ).map(([id, label, count]) => (
+              <button key={id} type="button" aria-pressed={view === id} className={FILTER} onClick={() => setView(id)}>
+                {label} {count}
               </button>
-              <button
-                type="button"
-                aria-pressed={onlyReplacing}
-                className={FILTER}
-                onClick={() => setOnlyReplacing(true)}
-              >
-                Replacing {replacing.length}
-              </button>
-              <span className="flex-1" />
-              <button type="button" className={FILTER} onClick={() => setByName(!byName)}>
-                <span className="sr-only">Order: </span>
-                {byName ? "A to Z" : "Newest first"}
-              </button>
-            </div>
-          )}
+            ))}
+          </div>
         </div>
         {typed && !known && !adding && (
           <button
@@ -322,55 +185,85 @@ function List({ list, onChange }: { list: SpeechWords; onChange: (list: SpeechWo
             <span className="truncate">Add “{typed}”</span>
           </button>
         )}
-        {adding && <Edit entry={added ?? { word: typed, heard: [] }} isNew={!added} {...form} />}
-        {shown.some((entry) => entry.word !== editing) && (
-          <div className={`${ROW} min-h-7! max-md:min-h-8! text-[12px]! md:text-meta! text-text-secondary`} aria-hidden>
-            <span>Word</span>
-            <span>Always written for</span>
-          </div>
-        )}
-        <ul className="divide-y divide-surface-700/30">
-          {shown.map((entry) => (
-            <li key={open && "word" in open && editing === entry.word ? `open ${open.opened}` : `row ${entry.word}`}>
-              {editing === entry.word ? (
-                <Edit entry={entry} isNew={false} {...form} />
-              ) : (
-                <button
-                  type="button"
-                  autoFocus={closed?.focus && closed.word === entry.word}
-                  aria-label={
-                    entry.heard.length
-                      ? `Edit ${entry.word}, always written for ${entry.heard.join(", ")}`
-                      : `Edit ${entry.word}`
-                  }
-                  className={`${ROW} cursor-pointer hover:bg-surface-700/40`}
-                  onClick={() => edit(entry.word)}
+        {adding && <MyWordForm entry={added ?? { word: typed, heard: [] }} isNew={!added} {...form} />}
+        <SuggestedWords
+          suggested={suggested}
+          hidden={view !== "suggested"}
+          typed={typed}
+          words={words}
+          onChange={onChange}
+        />
+        {view !== "suggested" && (
+          <>
+            {shown.some((entry) => entry.word !== editing) && (
+              <div className={`${COLUMNS} px-4 text-[12px] text-text-secondary md:text-meta`}>
+                <span aria-hidden>Word</span>
+                <span className="flex items-center justify-between">
+                  <span aria-hidden>Always written for</span>
+                  <button
+                    type="button"
+                    aria-label={`Order: ${order}`}
+                    title={order}
+                    className={`${FILTER} -mr-2.5 max-md:w-11 max-md:px-0`}
+                    onClick={() => setByName(!byName)}
+                  >
+                    <OrderIcon size={16} aria-hidden className="mx-auto md:hidden" />
+                    <span className="max-md:hidden">{order}</span>
+                  </button>
+                </span>
+              </div>
+            )}
+            <ul className="divide-y divide-surface-700/30">
+              {shown.map((entry) => (
+                <li
+                  key={open && "word" in open && editing === entry.word ? `open ${open.opened}` : `row ${entry.word}`}
                 >
-                  <span className="truncate text-text-primary">{entry.word}</span>
-                  <span className="truncate text-text-secondary">{entry.heard.join(", ")}</span>
-                </button>
-              )}
-            </li>
-          ))}
-        </ul>
-        {!shown.length && !adding && (
-          <p className="px-4 py-3 text-[15px] text-text-secondary md:text-sm">
-            {typed ? "No word matches." : "No words yet."}
-          </p>
-        )}
-        {shown.length < sorted.length && (
-          <button
-            type="button"
-            className="min-h-10 w-full cursor-pointer border-t border-surface-700/40 text-[14px] text-text-secondary hover:text-text-primary max-md:min-h-11 md:text-body"
-            onClick={() => {
-              setAll(true);
-              // This button goes away, so the first new row takes the focus.
-              const next = sorted.find((entry) => !shown.includes(entry));
-              if (next) setClosed({ word: next.word, focus: true });
-            }}
-          >
-            Show all {sorted.length}
-          </button>
+                  {editing === entry.word ? (
+                    <MyWordForm entry={entry} isNew={false} {...form} />
+                  ) : (
+                    <button
+                      type="button"
+                      autoFocus={closed?.focus && closed.word === entry.word}
+                      aria-label={[
+                        `Edit ${entry.word}`,
+                        ...(entry.heard.length ? [`always written for ${entry.heard.join(", ")}`] : []),
+                        ...(unsaved(entry) ? ["not saved"] : []),
+                      ].join(", ")}
+                      className={`${ROW} cursor-pointer hover:bg-surface-700/40`}
+                      onClick={() => edit(entry.word)}
+                    >
+                      <span className="truncate text-text-primary">{entry.word}</span>
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="truncate text-text-secondary">{entry.heard.join(", ")}</span>
+                        {unsaved(entry) && (
+                          <span className="ml-auto shrink-0 text-meta text-status-warning-text">Not saved</span>
+                        )}
+                      </span>
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+            {!shown.length && !adding && (
+              <p className="px-4 py-3 text-[15px] text-text-secondary md:text-sm">
+                {typed ? "No word matches." : "No words yet."}
+              </p>
+            )}
+            {shown.length < sorted.length && (
+              <button
+                type="button"
+                className="min-h-10 w-full cursor-pointer border-t border-surface-700/40 text-[14px] text-text-secondary hover:text-text-primary max-md:min-h-11 md:text-body"
+                onClick={() => {
+                  setAll(true);
+                  // This button goes away, so the first new row takes the focus.
+                  const next = sorted.find((entry) => !shown.includes(entry));
+                  if (next) setClosed({ word: next.word, focus: true });
+                }}
+              >
+                Show all {sorted.length}
+              </button>
+            )}
+          </>
         )}
       </div>
       {list.hinted < words.length && (
@@ -387,7 +280,14 @@ const lists = new Set<(list: SpeechWords) => void>();
 const show = (list: SpeechWords) => lists.forEach((set) => set(list));
 
 /** Words the user's own Speech server should know, and what to write instead of what it hears. */
-export function MyWords() {
+export function MyWords({
+  onSuggested = () => {},
+  showSuggested = null,
+}: {
+  onSuggested?: () => void;
+  /** A new object opens the suggested words. */
+  showSuggested?: object | null;
+}) {
   const [list, setList] = useState<SpeechWords | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
 
@@ -413,7 +313,15 @@ export function MyWords() {
         aoe&apos;s computer and goes only to that server.
       </p>
       {list ? (
-        <List list={list} onChange={show} />
+        <List
+          list={list}
+          onChange={(next) => {
+            show(next);
+            onSuggested();
+          }}
+          onSuggested={onSuggested}
+          showSuggested={showSuggested}
+        />
       ) : (
         <p className="px-1 text-sm break-words text-text-secondary md:px-0">{failed ?? "Loading..."}</p>
       )}

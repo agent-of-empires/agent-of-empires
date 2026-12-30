@@ -494,7 +494,7 @@ async fn listen_to_acp_events(
                 });
         }
 
-        // Retract resolved approvals on every device.
+        // Retract resolved approvals.
         if let crate::acp::state::Event::ApprovalResolved { nonce, decision } = frame.event.as_ref()
         {
             record_approval_decision(&state, *decision);
@@ -1019,8 +1019,12 @@ fn assignment_follows_startup_error(
         let page = store.replay_page_before(id, before, Some(128));
         for (_, event) in page.events.iter().rev() {
             match event {
-                // Stops leave integration loss latched until assignment.
-                Event::IntegrationLost { .. } => return true,
+                // Stops leave integration loss and a missing sign-in latched until assignment.
+                Event::IntegrationLost { .. }
+                | Event::AgentStartupError {
+                    cause: Some(crate::acp::state::StartupCause::AuthRequired),
+                    ..
+                } => return true,
                 Event::AgentStartupError { .. } | Event::IncompatibleAgent { .. } => {
                     return !stopped
                 }
@@ -1204,7 +1208,8 @@ async fn persist_assigned_observation(
                 if correlated {
                     row.attest_launch_default_store(observed.as_ref());
                     if let AcpSessionChange::Assigned(assigned) = &change {
-                        row.record_observed_acp_store(assigned, observed.as_ref());
+                        let agents = crate::acp::AgentRegistry::with_defaults();
+                        row.record_observed_acp_store(&agents, assigned, observed.as_ref());
                     }
                 }
                 Ok(())
@@ -3946,6 +3951,7 @@ mod tests {
             Live,
             StartupRecovery,
             IntegrationRecovery,
+            SignInRecovery,
             FailedPromptRecovery,
             LaggedFailedPromptRecovery,
             Lagged,
@@ -3962,6 +3968,7 @@ mod tests {
             (true, Status::Error, false, true, false, Live),
             (true, Status::Error, false, true, true, Live),
             (true, Status::Error, false, false, false, StartupRecovery),
+            (true, Status::Error, false, false, false, SignInRecovery),
             (
                 true,
                 Status::Error,
@@ -4049,7 +4056,10 @@ mod tests {
             let id = inst.id.clone();
             seed_profile_store(profile, vec![inst.clone()]);
             inst.status = cached_status;
-            let connection_recovery = matches!(delivery, StartupRecovery | IntegrationRecovery);
+            let connection_recovery = matches!(
+                delivery,
+                StartupRecovery | IntegrationRecovery | SignInRecovery
+            );
             if !connection_recovery {
                 inst.last_error.set("earlier operation diagnostic");
             }
@@ -4089,6 +4099,14 @@ mod tests {
             let startup_error = || Event::startup_error("runner lost connection");
             let prior = match delivery {
                 StartupRecovery => vec![startup_error()],
+                SignInRecovery => vec![
+                    Event::AgentStartupError {
+                        message: "Authentication required".into(),
+                        cause: Some(crate::acp::state::StartupCause::AuthRequired),
+                        scheduled_wake: false,
+                    },
+                    stopped("user_stopped"),
+                ],
                 IntegrationRecovery => vec![
                     Event::IntegrationLost {
                         reason: IntegrationLostReason::ProxyExited,

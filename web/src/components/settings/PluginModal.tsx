@@ -85,10 +85,10 @@ export function ModalSection({
   testId?: string;
   children: ReactNode;
 }) {
-  const color = warn ? "text-status-warning" : "text-text-secondary";
+  const color = warn ? "text-status-warning-text" : "text-text-secondary";
   return (
     <div className="mb-3" data-testid={testId}>
-      <p className={`${CAPTION} !px-0 !mb-1 ${warn ? "!text-status-warning" : ""}`}>{label}</p>
+      <p className={`${CAPTION} !px-0 !mb-1 ${warn ? "!text-status-warning-text" : ""}`}>{label}</p>
       {typeof children === "string" ? <p className={`text-meta ${color}`}>{children}</p> : children}
     </div>
   );
@@ -107,11 +107,17 @@ export function CapabilityList({
   if (capabilities.length === 0) return null;
   return (
     <ModalSection label={label} warn testId={testId}>
-      <p className="text-meta text-status-warning">{capabilities.join(", ")}</p>
+      <p className="text-meta text-status-warning-text">{capabilities.join(", ")}</p>
       {capabilities.includes("speech.input") && (
         <p className="mt-1 text-meta text-text-secondary">
           speech.input: while one of its pages is open, it can start your microphone without a press. The sound goes to
           your Speech server; the plugin gets the text.
+        </p>
+      )}
+      {capabilities.includes("search.provide") && (
+        <p className="mt-1 text-meta text-text-secondary">
+          search.provide: it gets everything you type in the search (Ctrl+K), also when you look for a Session or a
+          command, and its results show there.
         </p>
       )}
     </ModalSection>
