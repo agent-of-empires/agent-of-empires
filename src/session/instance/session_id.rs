@@ -1688,6 +1688,18 @@ mod tests {
                 "{tool} {args}"
             );
         }
+        for (tool, args) in [
+            ("claude", "--name title"),
+            ("omp", "--provider example"),
+            ("omp", "--hook example"),
+        ] {
+            let agent = crate::agents::native_definition(tool).unwrap();
+            let words = shell_words::split(args).unwrap();
+            assert!(
+                super::super::execution::validate_managed_arguments(agent, &words).is_err(),
+                "{tool} {args} must remain unmanaged"
+            );
+        }
     }
 
     /// A plugin's declared selector follows the same rule as a bundled one.
@@ -1698,6 +1710,9 @@ mod tests {
             manifest: toml::from_str(
                 "id = \"aoe.zeta\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 75\n\
                  [[agent_integrations]]\ntool = \"zeta\"\ncommand = \"zeta\"\n\
+                 [agent_integrations.launch]\ninstruction_flag = \"--context {}\"\n\
+                 model_flag = \"-m\"\nsession_name_flag = \"--name\"\n\
+                 oneshot_flag = \"--draft\"\noneshot_flag_takes_prompt = true\n\
                  [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--pick\"\n\
                  [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
                  host = \"pane_scoped\"\nsandbox = \"unsupported\"\n",
@@ -1720,11 +1735,76 @@ mod tests {
         for (args, selector) in [
             ("--system-prompt --pick", None),
             ("--system-prompt x --pick y", Some("--pick")),
+            ("--context --pick", None),
+            ("--context --name --pick external", Some("--pick")),
+            ("--draft --pick", None),
+            ("--draft --name --pick external", Some("--pick")),
         ] {
             let words = shell_words::split(&format!("zeta {args}")).unwrap();
             let found = declared.with_definition(|agent| super::session_selector(agent, &words));
             assert_eq!(found.unwrap().as_deref(), selector, "{args}");
         }
+        declared
+            .with_definition(|agent| {
+                let mut agent = agent.clone();
+                for (template, args, selector) in [
+                    ("--context={}", "--context --pick external", Some("--pick")),
+                    (
+                        "--context={}",
+                        "--context=--name --pick external",
+                        Some("--pick"),
+                    ),
+                    (
+                        "--config developer_instructions={}",
+                        "--config --pick",
+                        None,
+                    ),
+                    (
+                        "--config developer_instructions={}",
+                        "--config --name --pick external",
+                        Some("--pick"),
+                    ),
+                ] {
+                    agent.instruction_flag = Some(template);
+                    let words = shell_words::split(&format!("zeta {args}")).unwrap();
+                    assert_eq!(
+                        super::session_selector(&agent, &words).as_deref(),
+                        selector,
+                        "{template}: {args}"
+                    );
+                }
+                agent.oneshot_flag_takes_prompt = false;
+                let words = shell_words::split("zeta --draft --pick external").unwrap();
+                assert_eq!(
+                    super::session_selector(&agent, &words).as_deref(),
+                    Some("--pick")
+                );
+
+                agent.instruction_flag = Some("--context {}");
+                agent.oneshot_flag_takes_prompt = true;
+                agent.managed_argv = Some(crate::agents::ManagedArgv {
+                    value_options: &["--system-prompt"],
+                    switches: &["-m", "--name", "--context", "--draft"],
+                    ..agent
+                        .managed_argv
+                        .unwrap_or(crate::agents::GENERIC_MANAGED_ARGV)
+                });
+                agent.startup_turns = Some(crate::agents::StartupTurns {
+                    value_options: &["--context"],
+                    optional_value_options: &[],
+                    switches: &[],
+                });
+                for switch in ["-m", "--name", "--context", "--draft"] {
+                    let words =
+                        shell_words::split(&format!("zeta {switch} --pick external")).unwrap();
+                    assert_eq!(
+                        super::session_selector(&agent, &words).as_deref(),
+                        Some("--pick"),
+                        "{switch} must stay a switch"
+                    );
+                }
+            })
+            .unwrap();
     }
 
     /// A command's own session selector skips AoE injection, and conflicts with AoE state.

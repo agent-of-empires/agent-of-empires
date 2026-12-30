@@ -1295,15 +1295,24 @@ impl AgentDef<'_> {
     /// Wider than `value_options`, which also says what a managed launch admits.
     fn takes_value(&self, option: &str) -> bool {
         let argv = self.managed_argv_table();
-        argv.value_options.contains(&option)
-            || argv
-                .hook_disabling_unless
-                .iter()
-                .any(|(name, _)| *name == option)
+        if argv.value_options.contains(&option) {
+            return true;
+        }
+        if argv.switches.contains(&option) {
+            return false;
+        }
+        argv.hook_disabling_unless
+            .iter()
+            .any(|(name, _)| *name == option)
             || self
                 .startup_turns
                 .is_some_and(|turns| turns.value_options.contains(&option))
             || [self.model_flag, self.session_name_flag].contains(&Some(option))
+            || (self.oneshot_flag_takes_prompt && self.oneshot_flag == Some(option))
+            || self
+                .instruction_flag
+                .and_then(|template| template.split_once(char::is_whitespace))
+                .is_some_and(|(flag, _)| flag == option)
     }
 
     /// Each word of a command (program first) that is not an option's value, with the word

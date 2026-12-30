@@ -2040,9 +2040,23 @@ mod tests {
 
     #[test]
     fn an_option_value_is_not_read_as_a_hook_disabling_flag() {
-        let claude = crate::agents::native_definition("claude").unwrap();
+        let mut claude = crate::agents::native_definition("claude").unwrap().clone();
+        claude.instruction_flag = Some("--context {}");
+        claude.model_flag = Some("-m");
+        claude.managed_argv = Some(crate::agents::ManagedArgv {
+            value_options: &["--system-prompt", "--model"],
+            switches: &["-m"],
+            ..claude
+                .managed_argv
+                .unwrap_or(crate::agents::GENERIC_MANAGED_ARGV)
+        });
         for (args, allowed) in [
             ("--system-prompt --bare", true),
+            ("--context --bare", true),
+            ("--context --setting-sources project", true),
+            ("--context x --bare", false),
+            ("-m --bare", false),
+            ("-m --setting-sources project", false),
             ("--name --safe-mode", true),
             ("--system-prompt --setting-sources project", true),
             ("--model --setting-sources=project", true),
@@ -2051,7 +2065,7 @@ mod tests {
         ] {
             let words = shell_words::split(&format!("claude {args}")).unwrap();
             assert_eq!(
-                super::hook_publisher_allowed(claude, &words),
+                super::hook_publisher_allowed(&claude, &words),
                 allowed,
                 "{args}"
             );
