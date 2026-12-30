@@ -16263,8 +16263,10 @@ async fn project_current(state: &Arc<AppState>) -> Vec<SessionResponse> {
 async fn subagent_rows_use_the_live_root_when_assignment_storage_fails() {
     use crate::acp::state::Event;
 
+    let home = crate::session::test_support::isolate_app_dir();
+    let project = crate::session::test_support::project_dir(home.as_ref());
     for prior_root in [None, Some("old-root")] {
-        let mut row = Instance::new("Subagents", "/tmp/subagents");
+        let mut row = Instance::new("Subagents", &project);
         row.view = crate::session::View::Structured;
         let id = row.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![row]);
