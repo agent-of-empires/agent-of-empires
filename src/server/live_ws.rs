@@ -123,6 +123,8 @@ use crate::daemon::live::{
 };
 use crate::tmux::{SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL};
 
+mod captures;
+
 /// Capture cadence while the client is at the live edge. Matches the
 /// TUI's live-send fast interval: tight enough that typed echo feels
 /// attach-like, while the content dedup keeps idle panes free.
@@ -487,17 +489,28 @@ fn resize_and_reseed(
 struct LiveSizing {
     route: Option<Arc<LiveInputRoute>>,
     resized_windows: std::sync::Mutex<Vec<u32>>,
+    capture_identity: Option<Arc<crate::session::LegacyToolObservation>>,
 }
 
 impl LiveSizing {
+    fn invalidate_captures(&self, name: &str) {
+        if let Some(receipt) = &self.capture_identity {
+            captures::invalidate(name, &receipt.server);
+        }
+    }
+
     fn resize(&self, session: &crate::tmux::Session, owner: &str, cols: u16, rows: u16) -> bool {
-        let Some(route) = &self.route else {
-            return session.resize_window_if_owner(owner, cols, rows);
+        let owned = match &self.route {
+            Some(route) => {
+                let mut windows = self.resized_windows.lock().unwrap();
+                session
+                    .resize_bound_window_if_owner(&route.pane, owner, cols, rows, &mut windows)
+                    .unwrap_or(false)
+            }
+            None => session.resize_window_if_owner(owner, cols, rows),
         };
-        let mut windows = self.resized_windows.lock().unwrap();
-        session
-            .resize_bound_window_if_owner(&route.pane, owner, cols, rows, &mut windows)
-            .unwrap_or(false)
+        self.invalidate_captures(session.name());
+        owned
     }
 
     fn release(&self, session: &crate::tmux::Session, owner: &str) {
@@ -510,6 +523,7 @@ impl LiveSizing {
         } else {
             session.release_size_owner(owner);
         }
+        self.invalidate_captures(session.name());
     }
 }
 
@@ -799,9 +813,8 @@ impl FrameDeflater {
 /// One iteration's fetch result, normalizing the vt100-grid sample and the
 /// legacy capture-pane fork onto the same downstream publish/death logic.
 enum CaptureOutcome {
-    /// A renderable frame: ANSI content, the cursor (reliability-filtered
-    /// before publishing), and the rows that soft-wrap.
-    Frame(String, Option<crate::tmux::PaneCursor>, Vec<u32>),
+    /// A renderable frame, with cursor reliability filtered before publishing.
+    Frame(Arc<crate::tmux::WindowCapture>),
     /// The pane looks gone (dead channel, or an empty capture). Counts toward
     /// the dead-probe threshold before the connection closes.
     Dead,
@@ -1371,6 +1384,24 @@ async fn handle_live_ws_inner(
         None
     };
 
+    let capture_name: Arc<str> = tmux_name.as_str().into();
+    let capture_binding = route.as_ref().map(|route| Arc::new(route.pane.clone()));
+    // Namespace identity only: read-only captures still resolve and follow pane 0.
+    let capture_namespace = if route.is_none() {
+        let name = tmux_name.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::tmux::utils::observe_pane(&name, &crate::tmux::TmuxCommandDeadline::new())
+                .ok()
+                .flatten()
+                .map(|(receipt, _, _)| Arc::new(receipt))
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
     let wake = wake.map(|wake| InputWake::spawn(wake, route.clone(), tmux_name.clone()));
     let settings = Arc::new(LiveSettings::new());
     // Identifies this connection in the cross-process size-owner lock (shared
@@ -1464,6 +1495,10 @@ async fn handle_live_ws_inner(
     let sizing = Arc::new(LiveSizing {
         route: route.clone(),
         resized_windows: Default::default(),
+        capture_identity: capture_binding
+            .as_ref()
+            .or(capture_namespace.as_ref())
+            .cloned(),
     });
     let capture_sizing = sizing.clone();
     let paste_close_fence = Arc::new(tokio::sync::Mutex::new(()));
@@ -1535,7 +1570,7 @@ async fn handle_live_ws_inner(
             (None, Instant::now() - PANE_COUNT_PROBE_INTERVAL);
         #[cfg(unix)]
         let mut first_publish_wait_started: Option<Instant> = None;
-        let mut last_published: Option<(String, Option<crate::tmux::PaneCursor>, Vec<u32>)> = None;
+        let mut last_published: Option<Arc<crate::tmux::WindowCapture>> = None;
         // Announced on the first frame and whenever it flips, so a client can
         // report the transport rather than infer it.
         let mut announced_transport: Option<(bool, Option<LiveTransportReason>)> = None;
@@ -1834,10 +1869,11 @@ async fn handle_live_ws_inner(
                 }
                 let captured = idle_frame.is_none();
                 idle_cycle = !captured;
+                // Observed viewers consume their output generation before sampling;
+                // joining an older sample could hide that generation indefinitely.
+                let share_snapshot = live_grid.is_none() && output_rx.is_none();
                 outcome = match (idle_frame, live_grid) {
-                    (Some((content, cursor, wrapped)), _) => {
-                        CaptureOutcome::Frame(content, cursor, wrapped)
-                    }
+                    (Some(frame), _) => CaptureOutcome::Frame(frame),
                     (None, Some(ch)) if grid_transport_eligible(pane_count.0, lines) => {
                         grid_frame = true;
                         match tokio::task::spawn_blocking(move || {
@@ -1848,7 +1884,11 @@ async fn handle_live_ws_inner(
                         {
                             Ok(sample) => {
                                 grid_incomplete = sample.incomplete;
-                                CaptureOutcome::Frame(sample.content, sample.cursor, sample.wrapped)
+                                CaptureOutcome::Frame(Arc::new(crate::tmux::WindowCapture {
+                                    content: sample.content,
+                                    cursor: sample.cursor,
+                                    wrapped: sample.wrapped,
+                                }))
                             }
                             Err(_) => {
                                 capture_lost = true;
@@ -1857,28 +1897,21 @@ async fn handle_live_ws_inner(
                         }
                     }
                     (None, _) => {
-                        let name = capture_tmux.clone();
-                        let mut cached = pane0.take();
-                        let route = capture_route.clone();
-                        let joined = tokio::task::spawn_blocking(move || {
-                            let session = crate::tmux::Session::from_name(&name);
-                            let result = match route {
-                                Some(route) => {
-                                    session.capture_bound_window_with_wraps(lines, &route.pane)
-                                }
-                                None => {
-                                    session.capture_window_with_wraps_cached(lines, &mut cached)
-                                }
-                            };
-                            (result, cached)
-                        })
+                        let joined = captures::capture(
+                            capture_name.clone(),
+                            lines,
+                            capture_binding.as_ref(),
+                            capture_namespace.as_ref(),
+                            pane0.take(),
+                            share_snapshot,
+                        )
                         .await;
-                        let Ok((result, cached)) = joined else {
+                        let Ok(snapshot) = joined else {
                             capture_lost = true;
                             break;
                         };
-                        pane0 = cached;
-                        match result {
+                        pane0 = snapshot.pane0;
+                        match snapshot.result {
                             Ok(capture)
                                 if !capture.content.is_empty()
                                     || capture
@@ -1886,11 +1919,7 @@ async fn handle_live_ws_inner(
                                         .as_ref()
                                         .is_some_and(|c| c.position_reliable) =>
                             {
-                                CaptureOutcome::Frame(
-                                    capture.content,
-                                    capture.cursor,
-                                    capture.wrapped,
-                                )
+                                CaptureOutcome::Frame(capture)
                             }
                             Ok(_) => CaptureOutcome::Dead,
                             Err(error) if error.is::<crate::tmux::InputTargetChanged>() => {
@@ -1914,29 +1943,34 @@ async fn handle_live_ws_inner(
             }
             #[cfg(not(unix))]
             {
-                let name = capture_tmux.clone();
-                let route = capture_route.clone();
-                outcome = match tokio::task::spawn_blocking(move || {
-                    let session = crate::tmux::Session::from_name(&name);
-                    match route {
-                        Some(route) => session.capture_bound_window_with_wraps(lines, &route.pane),
-                        None => session.capture_window_with_wraps_cached(lines, &mut None),
-                    }
-                })
+                outcome = match captures::capture(
+                    capture_name.clone(),
+                    lines,
+                    capture_binding.as_ref(),
+                    capture_namespace.as_ref(),
+                    None,
+                    true,
+                )
                 .await
                 {
-                    Ok(Ok(capture))
-                        if !capture.content.is_empty()
-                            || capture.cursor.as_ref().is_some_and(|c| c.position_reliable) =>
+                    Ok(captures::Snapshot {
+                        result: Ok(capture),
+                        ..
+                    }) if !capture.content.is_empty()
+                        || capture.cursor.as_ref().is_some_and(|c| c.position_reliable) =>
                     {
-                        CaptureOutcome::Frame(capture.content, capture.cursor, capture.wrapped)
+                        CaptureOutcome::Frame(capture)
                     }
-                    Ok(Ok(_)) => CaptureOutcome::Dead,
-                    Ok(Err(error)) if error.is::<crate::tmux::InputTargetChanged>() => {
+                    Ok(captures::Snapshot { result: Ok(_), .. }) => CaptureOutcome::Dead,
+                    Ok(captures::Snapshot {
+                        result: Err(error), ..
+                    }) if error.is::<crate::tmux::InputTargetChanged>() => {
                         close_changed_pane().await;
                         break;
                     }
-                    Ok(Err(_)) if capture_route.is_some() => CaptureOutcome::Unverified,
+                    Ok(captures::Snapshot { result: Err(_), .. }) if capture_route.is_some() => {
+                        CaptureOutcome::Unverified
+                    }
                     _ => {
                         capture_lost = true;
                         break;
@@ -1981,9 +2015,9 @@ async fn handle_live_ws_inner(
 
             match outcome {
                 CaptureOutcome::Unverified => {}
-                CaptureOutcome::Frame(content, cursor, wrapped) => {
+                CaptureOutcome::Frame(frame) => {
                     dead_probes = 0;
-                    let cursor = cursor.filter(|c| c.position_reliable);
+                    let cursor = frame.cursor.as_ref().filter(|c| c.position_reliable);
                     // Keep the size-owner lock alive while we hold it, and
                     // notice promptly if another client took over (then we
                     // demote ourselves to a read-only viewer).
@@ -2297,14 +2331,18 @@ async fn handle_live_ws_inner(
                             break;
                         }
                     }
-                    let frame = (content, cursor, wrapped);
                     // A resync republishes even when the frame is unchanged.
                     let force_full = capture_settings.force_full.swap(false, Ordering::Relaxed);
-                    if force_full || last_published.as_ref() != Some(&frame) {
+                    let unchanged = last_published.as_ref().is_some_and(|previous| {
+                        previous.content == frame.content
+                            && previous.wrapped == frame.wrapped
+                            && previous.cursor.as_ref().filter(|c| c.position_reliable) == cursor
+                    });
+                    if force_full || !unchanged {
                         seq += 1;
-                        let lines = frame_lines(&frame.0);
-                        let history = frame.1.as_ref().map_or(0, |c| c.history_size);
-                        let alt = frame.1.as_ref().is_some_and(|c| c.alternate_on);
+                        let lines = frame_lines(&frame.content);
+                        let history = cursor.map_or(0, |c| c.history_size);
+                        let alt = cursor.is_some_and(|c| c.alternate_on);
                         let patch = if capture_settings.patch.load(Ordering::Relaxed) && !force_full
                         {
                             last_sent.as_ref().and_then(|(prev, prev_history)| {
@@ -2321,9 +2359,9 @@ async fn handle_live_ws_inner(
                         let json = match patch {
                             Some((changed, shift)) => {
                                 stats.patches += 1;
-                                patch_json(&changed, shift, seq, frame.1.as_ref(), &frame.2)
+                                patch_json(&changed, shift, seq, cursor, &frame.wrapped)
                             }
-                            None => frame_json(&frame.0, frame.1.as_ref(), seq, &frame.2),
+                            None => frame_json(&frame.content, cursor, seq, &frame.wrapped),
                         };
                         last_sent = Some((lines.iter().map(|l| l.to_string()).collect(), history));
                         stats.publishes += 1;
@@ -2527,6 +2565,7 @@ async fn handle_live_ws_inner(
                             })
                         })
                         .await;
+                        sizing.invalidate_captures(&tmux_name);
                         if !matches!(sent, Ok(Ok(()))) {
                             warn!(target: "terminal.ws", tmux = %tmux_name, "bound input not confirmed");
                             let json = live_json(&LiveServerMessage::InputUnconfirmed);
@@ -2552,6 +2591,7 @@ async fn handle_live_ws_inner(
                                     settings.window_lines.store(floor, Ordering::Relaxed);
                                 }
                                 if read_only {
+                                    sizing.invalidate_captures(&tmux_name);
                                     nudge.notify_one();
                                     continue;
                                 }
@@ -2598,11 +2638,13 @@ async fn handle_live_ws_inner(
                                     .max(DEFAULT_WINDOW_LINES);
                                 let clamped = lines.clamp(floor, MAX_WINDOW_LINES);
                                 settings.window_lines.store(clamped, Ordering::Relaxed);
+                                sizing.invalidate_captures(&tmux_name);
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Cadence { fast } => {
                                 settings.fast.store(fast, Ordering::Relaxed);
                                 if fast {
+                                    sizing.invalidate_captures(&tmux_name);
                                     nudge.notify_one();
                                 }
                             }
@@ -2722,6 +2764,7 @@ async fn handle_live_ws_inner(
                                     })
                                 })
                                 .await;
+                                sizing.invalidate_captures(&tmux_name);
                                 if !matches!(sent, Ok(Ok(()))) {
                                     warn!(target: "terminal.ws", tmux = %tmux_name, "bound paste not confirmed");
                                     report_unconfirmed().await;
@@ -2730,6 +2773,7 @@ async fn handle_live_ws_inner(
                             }
                             LiveClientMessage::Resync => {
                                 settings.force_full.store(true, Ordering::Relaxed);
+                                sizing.invalidate_captures(&tmux_name);
                                 nudge.notify_one();
                             }
                         }
@@ -3087,7 +3131,10 @@ mod tests {
             Wake::Timeout,
         ));
 
-        let captured = CaptureOutcome::Frame("new screen".into(), None, Vec::new());
+        let captured = CaptureOutcome::Frame(Arc::new(crate::tmux::WindowCapture {
+            content: "new screen".into(),
+            ..Default::default()
+        }));
         assert!(!capture_due(
             true,
             capture_remains_dirty(&captured, Some(&observer)),
@@ -3308,6 +3355,7 @@ mod tests {
         let sizing = LiveSizing {
             route: Some(route.clone()),
             resized_windows: Default::default(),
+            capture_identity: Some(Arc::new(route.pane.clone())),
         };
         let window_size = || {
             crate::tmux::test_helpers::pane_field(&route.pane.identity.pane_id, "#{window-size}")
