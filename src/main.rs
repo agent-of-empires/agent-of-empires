@@ -62,6 +62,7 @@ fn serve_unavailable_error(cli: &Cli) -> Option<clap::Error> {
 }
 
 fn main() -> Result<()> {
+    agent_of_empires::process::prepare_to_fork();
     agent_of_empires::build_info::build_version();
     agent_of_empires::register_builtins();
     let argv: Vec<_> = std::env::args_os().collect();
