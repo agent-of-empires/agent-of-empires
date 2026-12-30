@@ -1,6 +1,6 @@
 use std::{fs, time::Duration};
 
-use agent_of_empires::daemon::{local_unix_client, DaemonClient};
+use agent_of_empires::daemon::{local_unix_client, status::parse_positive_pid, DaemonClient};
 use agent_of_empires::tmux::Session;
 use serial_test::parallel;
 
@@ -296,7 +296,8 @@ done
         .runtime_info()
         .await
         .unwrap();
-    let pid = fs::read_to_string(app.join("serve.pid")).unwrap();
+    let raw_pid = fs::read_to_string(app.join("serve.pid")).unwrap();
+    let pid = parse_positive_pid(&raw_pid).expect("valid serve.pid");
     let title = "Native Handoff";
     let id = h.add_session(&[h.project_path().to_str().unwrap(), "-t", title]);
     h.run_cli_ok(&["session", "start", &id]);
@@ -341,7 +342,7 @@ done
 
     let stopped = h.run_cli_ok(&["serve", "--stop"]);
     assert!(
-        stopped.contains(&format!("Stopped aoe serve daemon (PID {})", pid.trim())),
+        stopped.contains(&format!("Stopped aoe serve daemon (PID {pid})")),
         "{stopped}"
     );
     send_input("after-stop", "after-stop\n");

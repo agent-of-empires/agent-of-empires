@@ -1217,11 +1217,9 @@ done
     h.wait_for("HANDOFF_CHILD_READY");
 
     let app = app_dir_in(h.home_path());
-    let daemon_pid: u32 = fs::read_to_string(app.join("serve.pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let raw_pid = fs::read_to_string(app.join("serve.pid")).unwrap();
+    let daemon_pid = agent_of_empires::daemon::status::parse_positive_pid(&raw_pid)
+        .expect("valid serve.pid") as u32;
     let lifetime = fs::OpenOptions::new()
         .read(true)
         .write(true)

@@ -102,9 +102,13 @@ pub fn dashboard_start_advice() -> String {
     }
 }
 
-/// What to do when a Daemon that a service runs failed to start; `None` without a service.
+/// What to do after a failed start; `None` only without a service record.
 pub fn failed_service_advice() -> Option<String> {
-    let service = recorded_service()?;
+    let service = match service_record() {
+        Ok(Some(service)) => service,
+        Ok(None) => return None,
+        Err(path) => return Some(unreadable_record(&path)),
+    };
     Some(format!(
         "The {} starts aoe, so do not start another one. Look for the reason with `aoe logs`.",
         service_title(&service)

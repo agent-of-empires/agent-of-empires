@@ -403,16 +403,18 @@ systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_RUNTI
 systemctl --user restart aoe.service
 ```
 
-To inspect what the running Daemon inherited on Linux:
+To inspect what the running Daemon inherited on Linux, use `jq` to extract the PID from either the current JSON object or an older numeric record. This is diagnostic only: a PID alone does not verify the Daemon's identity.
 
 ```bash
-tr '\0' '\n' < /proc/$(cat ~/.config/agent-of-empires/serve.pid)/environ
+pid=$(jq -er 'if type == "object" then .pid else . end | numbers | select(. > 0 and . == floor)' "$HOME/.config/agent-of-empires/serve.pid") &&
+  tr '\0' '\n' < "/proc/$pid/environ"
 ```
 
 macOS has no `/proc`, so use `ps` there:
 
 ```bash
-ps eww -o command= -p "$(cat ~/.agent-of-empires/serve.pid)"
+pid=$(jq -er 'if type == "object" then .pid else . end | numbers | select(. > 0 and . == floor)' "$HOME/.agent-of-empires/serve.pid") &&
+  ps eww -o command= -p "$pid"
 ```
 
 ## Worktree

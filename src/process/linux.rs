@@ -44,51 +44,58 @@ fn systemctl(manager: super::ServiceManager) -> Command {
     command
 }
 
-/// A `Type=notify` unit that exits before READY fails with `protocol`, which `Restart=on-failure`
-/// restarts. Only a stop through systemd prevents that.
-pub(super) fn stop_unready_service(service: &super::Service, pid: u32) -> bool {
+/// Queue a stop only while systemd still associates the unit with the captured daemon, or the
+/// unit has no main process and is already inactive. Success confirms acceptance, not completion.
+pub(super) fn request_stop(service: &super::Service, pid: u32) -> bool {
     let Some(unit) = service.name.as_deref() else {
         return false;
     };
     let mut query = systemctl(service.manager);
-    query.args(["show", "-p", "MainPID", "-p", "ActiveState"]);
+    query.args([
+        "show",
+        "-p",
+        "LoadState",
+        "-p",
+        "MainPID",
+        "-p",
+        "ActiveState",
+    ]);
     query.args(["-p", "SubState", "-p", "ExecMainPID", "--", unit]);
     let Ok(Some(output)) = super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) else {
         return false;
     };
+    if !output.status.success() {
+        return false;
+    }
     let output = String::from_utf8_lossy(&output.stdout);
     let property = |name: &str| {
         let mut lines = output.lines();
         lines.find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
     };
-    let (Some(main_pid), Some(state)) = (property("MainPID"), property("ActiveState")) else {
+    if property("LoadState") != Some("loaded") {
+        return false;
+    }
+    let (Some(main_pid), Some(state)) = (
+        property("MainPID").and_then(|pid| pid.parse::<u32>().ok()),
+        property("ActiveState"),
+    ) else {
         return false;
     };
-    let pid = pid.to_string();
+    // Never stop a successor, even if systemd already calls it active or inactive.
+    if main_pid != pid && main_pid != 0 {
+        return false;
+    }
     let sub_state = property("SubState");
-    // A unit that is ready takes the exit for a success.
-    if matches!(state, "active" | "reloading") {
-        return true;
-    }
-    // Leave another process alone. One that still starts or stops can be this one's successor.
-    if main_pid != pid && main_pid != "0" {
-        return !matches!(state, "activating" | "deactivating");
-    }
-    // While systemd runs `ExecStop`, which can be this very command, a stop request would cancel
-    // the start that follows in a `systemctl restart`. Once the process is gone, a restart can
-    // follow all the same.
+    // ExecStop can be this command, invoked by `systemctl restart`. Don't cancel its start job.
     if sub_state == Some("stop") {
-        return main_pid == pid;
+        return false;
     }
-    // Without a main process, the unit can be about to start the one that just exited again.
-    if main_pid == "0" {
+    // Without a main process, the unit can be about to restart the daemon that just exited.
+    if main_pid == 0 {
         let settled = matches!(state, "inactive" | "failed")
             && sub_state.is_some_and(|sub_state| !sub_state.ends_with("-before-auto-restart"));
-        if settled {
-            return true;
-        }
-        // Stop the unit only if the process that it ran last is this one.
-        if property("ExecMainPID") != Some(pid.as_str()) {
+        let last_main_pid = property("ExecMainPID").and_then(|pid| pid.parse::<u32>().ok());
+        if !settled && last_main_pid != Some(pid) {
             return false;
         }
     }

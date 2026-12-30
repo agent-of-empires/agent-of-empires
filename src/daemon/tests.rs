@@ -105,6 +105,31 @@ fn persisted_prompts_default_unknown_origins() {
     }
 }
 
+/// A suspended stopper must not block a second stop inside its report probe.
+#[test]
+#[serial_test::serial]
+fn a_held_startup_lock_does_not_block_the_stop_probe() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _progress = lifecycle::StartupProgress::begin();
+    drop(lifecycle::try_admit(""));
+    let socket = host_transport::local_socket_path().unwrap();
+    let lock = std::fs::File::open(socket.with_file_name("startup.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        // A failure guard only: a blocking implementation gets the report after this deadline.
+        let _ = released.recv_timeout(std::time::Duration::from_secs(3));
+        drop(lock);
+    });
+    let stopped = lifecycle::stop_starting_process();
+    drop(release);
+    holder.join().unwrap();
+    assert!(
+        stopped.is_none(),
+        "the probe waited until the lock was released"
+    );
+}
+
 /// Its PID can belong to any process by now, also to the Daemon of another home.
 #[test]
 #[serial_test::serial]
@@ -213,4 +238,6 @@ fn a_reporter_exiting_before_capture_retains_an_unconfirmed_stop() {
         "an exited reporter grants no signal authority"
     );
     assert!(lifecycle::StartupProgress::resume(progress.attempt().to_owned()).is_none());
+    // The next probe must ignore the already-dead reporter, not print a new unconfirmed stop.
+    assert!(lifecycle::stop_starting_process().is_none());
 }

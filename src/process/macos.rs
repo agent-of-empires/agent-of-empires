@@ -86,9 +86,9 @@ pub(super) fn service_state(_: super::ServiceManager, label: &str) -> super::Ser
     }
 }
 
-/// launchd goes by the exit status alone.
-pub(super) fn stop_unready_service(_: &super::Service, _: u32) -> bool {
-    true
+/// The saved label does not identify a launchd domain in which to queue a stop.
+pub(super) fn request_stop(_: &super::Service, _: u32) -> bool {
+    false
 }
 
 /// A fixed-size disk image. The caller owns the recovery marker and must settle

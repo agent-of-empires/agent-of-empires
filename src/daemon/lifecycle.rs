@@ -126,20 +126,6 @@ fn namespace() -> String {
         .unwrap_or_else(|_| "-".into())
 }
 
-/// Whether the start report names `pid` without proving that it wrote it, here, as the process
-/// born at `birth`. Such a process must not be signalled.
-pub fn startup_report_disowns(pid: u32, birth: &ProcessBirthIdentity) -> bool {
-    let Some(report) = startup_progress() else {
-        return false;
-    };
-    let mut fields = report.split_whitespace().skip(1);
-    if fields.next() != Some(pid.to_string().as_str()) {
-        return false;
-    }
-    let own = [&birth.start_id, &birth.boot_id, &namespace()];
-    !fields.take(own.len()).eq(own.map(String::as_str))
-}
-
 pub fn startup_progress() -> Option<String> {
     std::fs::read_to_string(lock_path(PROGRESS_FILE).ok()?).ok()
 }
@@ -200,7 +186,7 @@ pub fn stop_starting_process() -> Option<(u32, Option<CapturedProcess>)> {
 pub(super) fn stop_starting_process_with(
     before_capture: impl FnOnce(),
 ) -> Option<(u32, Option<CapturedProcess>)> {
-    let _guard = startup_guard(true)?;
+    let _guard = startup_guard(false)?;
     let report = startup_progress()?;
     let mut fields = report.split_whitespace();
     let attempt = fields.next()?;
@@ -211,6 +197,10 @@ pub(super) fn stop_starting_process_with(
     };
     // A report copied with its app dir names a process of the original.
     if fields.next()? != namespace() {
+        return None;
+    }
+    // A reporter already gone before this probe is not the start holding the transaction.
+    if matches!(crate::process::process_birth_identity(pid), Ok(None)) {
         return None;
     }
     let marked = lock_path(STOP_FILE).and_then(|path| Ok(std::fs::write(path, attempt)?));

@@ -214,11 +214,10 @@ impl Service {
         }
     }
 
-    /// Asks the manager to stop the service if it runs `pid` and does not see it as ready: it can
-    /// take even a successful exit at that point for a failure. False if the manager may start the
-    /// service again.
-    pub fn stop_unready(&self, pid: u32) -> bool {
-        platform::stop_unready_service(self, pid)
+    /// Requests a nonblocking stop of the service associated with the captured daemon `pid`.
+    /// True only when the manager accepts the request, not proof that the service has stopped.
+    pub fn request_stop(&self, pid: u32) -> bool {
+        self.manager.is_on_this_os() && platform::request_stop(self, pid)
     }
 }
 
@@ -295,8 +294,8 @@ mod platform {
         super::ServiceState::Unknown
     }
 
-    pub(super) fn stop_unready_service(_: &super::Service, _: u32) -> bool {
-        true
+    pub(super) fn request_stop(_: &super::Service, _: u32) -> bool {
+        false
     }
 
     pub(super) fn configure_process_group(_: &mut std::process::Command) {}

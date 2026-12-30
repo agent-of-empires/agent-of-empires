@@ -792,7 +792,21 @@ impl TestDaemon {
 
     fn publish(&mut self) -> TuiControlTarget {
         let app = crate::session::get_app_dir().unwrap();
-        std::fs::write(app.join("serve.pid"), self.child.id().to_string()).unwrap();
+        let pid = self.child.id();
+        std::fs::write(
+            app.join("serve.pid"),
+            serde_json::to_vec(
+                &crate::daemon::status::ServePid::here(
+                    pid,
+                    crate::process::process_birth_identity(pid)
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
         crate::cli::serve::wait_for_test_daemon(&mut self.child)
     }
 

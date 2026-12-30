@@ -1299,11 +1299,9 @@ fn concurrent_reads_bootstrap_once_and_reuse_the_core_daemon() {
                 .map(str::to_owned),
         );
     }
-    let pid = std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap();
-    assert_eq!(
-        announcements,
-        [format!("Started aoe daemon (pid {})", pid.trim())]
-    );
+    let raw = std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap();
+    let pid = agent_of_empires::daemon::status::parse_positive_pid(&raw).expect("valid serve.pid");
+    assert_eq!(announcements, [format!("Started aoe daemon (pid {pid})")]);
     let launch: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fixture.app.join("serve.launch")).unwrap()).unwrap();
     assert_eq!(launch["core_only"], true);
@@ -1322,7 +1320,7 @@ fn concurrent_reads_bootstrap_once_and_reuse_the_core_daemon() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains("Started aoe daemon"));
         assert_eq!(
             std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap(),
-            pid
+            raw
         );
     }
     let all = fixture.run(&["list", "--all", "--json", "-p", "unknown"]);
@@ -1418,15 +1416,17 @@ async fn a_cityhall_daemon_answers_reads_from_its_local_owner() {
         agent_of_empires::daemon::local_unix_endpoint(fixture.app.join("daemon/api.sock"), None);
     let client = agent_of_empires::acp::client::HttpClient::new(endpoint).unwrap();
     assert!(!client.acp_launches().await.unwrap().core_pins.is_empty());
-    let pid = std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap();
-    assert_eq!(pid.trim().parse::<u32>().unwrap(), foreground.0.id());
+    let raw_pid = std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap();
+    let pid =
+        agent_of_empires::daemon::status::parse_positive_pid(&raw_pid).expect("valid serve.pid");
+    assert_eq!(pid as u32, foreground.0.id());
     let output = fixture.run(&["list", "--json", "--no-autostart"]);
     assert!(output.status.success(), "{output:?}");
     let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(rows[0]["id"], "daemon-only-row");
     assert_eq!(
         std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap(),
-        pid
+        raw_pid
     );
     assert!(foreground.0.try_wait().unwrap().is_none());
 }

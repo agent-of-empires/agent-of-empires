@@ -237,13 +237,24 @@ fn card_page(
     min_cards: u16,
     notice: &str,
 ) -> (Rect, [Rect; 2], Rect, Rect) {
-    // A stop warning is longer than one row.
-    let extra = u16::from(notice.len() > usize::from(width.min(inner.width)));
-    let content = centered_rect(inner, width, height + extra);
+    // Reserve the same visual rows that the notice's wrapped Paragraph draws, including
+    // long record paths and explicit line breaks, at the clamped content width.
+    let notice_rows = notice
+        .split('\n')
+        .map(|line| {
+            crate::tui::components::text::wrapped_line_count(
+                &Line::raw(line),
+                width.min(inner.width),
+            )
+        })
+        .sum::<usize>()
+        .max(1);
+    let notice_rows = u16::try_from(notice_rows).unwrap_or(u16::MAX);
+    let content = centered_rect(inner, width, height.saturating_add(notice_rows - 1));
     let [head_area, cards, flash, keys] = Layout::vertical([
         Constraint::Length(head),
         Constraint::Min(min_cards),
-        Constraint::Length(1 + extra),
+        Constraint::Length(notice_rows),
         Constraint::Length(1),
     ])
     .areas(content);
@@ -1606,6 +1617,61 @@ mod tests {
             assert!(screen.contains(notice), "at {width}: {screen}");
             assert!(screen.contains(loopback), "at {width}: {screen}");
             assert!(!draws_qr(&buf), "at {width}: a QR for the loopback URL");
+        }
+    }
+
+    #[test]
+    fn picker_shows_the_full_unreadable_record_remedy_above_its_controls() {
+        let path = std::path::Path::new(
+            "/home/使用者/agent-of-empires/another-long-application-directory/serve.supervisor.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        );
+        let note = crate::daemon::serve_files::unreadable_record(path);
+        let mut view = view(ServeViewState::ModePicker {
+            selected: ServeMode::Local,
+            tunnel_available: true,
+            local_available: true,
+            flash: None,
+        });
+        view.stop_note = Some(note.clone());
+        for width in [74, 60] {
+            let buf = crate::tui::dialogs::test_render::draw(width, 24, |f, _| {
+                render(&view, f, f.area(), &Theme::default())
+            });
+            let mouse = view.mouse.borrow();
+            let cards_bottom = mouse.keys[..2]
+                .iter()
+                .map(|(_, rect)| rect.bottom())
+                .max()
+                .unwrap();
+            let footer = mouse.keys[2..]
+                .iter()
+                .find(|(key, _)| key.code == KeyCode::Enter)
+                .map(|(_, rect)| *rect)
+                .expect("continue hint remains visible");
+            let notice = text_in(
+                &buf,
+                Rect::new(1, cards_bottom, width - 2, footer.y - cards_bottom),
+            );
+            // Long path components can wrap mid-word; compare their painted characters,
+            // not the whitespace the buffer reader inserts between visual rows.
+            let compact = |text: &str| {
+                text.chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect::<String>()
+            };
+            assert_eq!(compact(&notice), compact(&note), "at {width}: {notice}");
+            assert!(notice.contains("Your Sessions are saved."), "{notice}");
+            assert!(
+                notice.contains("delete the file and try again."),
+                "{notice}"
+            );
+            assert!(text_in(&buf, mouse.keys[0].1).contains("Local network"));
+            assert!(text_in(&buf, mouse.keys[1].1).contains("Internet (HTTPS)"));
+            drop(mouse);
+            assert_eq!(
+                view.handle_click(footer.x, footer.y).map(|key| key.code),
+                Some(KeyCode::Enter)
+            );
         }
     }
 

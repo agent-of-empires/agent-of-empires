@@ -1023,11 +1023,8 @@ fn daemon_launch_path(h: &TuiTestHarness) -> PathBuf {
 }
 
 fn daemon_pid(h: &TuiTestHarness) -> Option<u32> {
-    std::fs::read_to_string(daemon_pid_path(h))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    let raw = std::fs::read_to_string(daemon_pid_path(h)).ok()?;
+    agent_of_empires::daemon::status::parse_positive_pid(&raw).map(|pid| pid as u32)
 }
 
 /// Primary URL published by the running daemon, token included.
@@ -2560,11 +2557,10 @@ fn cli_serve_daemon_starts_and_stops_cleanly() {
             std::fs::read_to_string(pid_path.with_file_name("debug.log")).unwrap_or_default(),
         );
 
-        let pid: i32 = std::fs::read_to_string(&pid_path)
-            .expect("serve.pid should exist after daemon starts")
-            .trim()
-            .parse()
-            .expect("serve.pid should contain a valid integer");
+        let raw =
+            std::fs::read_to_string(&pid_path).expect("serve.pid should exist after daemon starts");
+        let pid = agent_of_empires::daemon::status::parse_positive_pid(&raw)
+            .expect("serve.pid should contain a valid PID");
         assert!(
             pid_alive(pid),
             "child PID {} not alive after port bind",
@@ -2954,11 +2950,10 @@ fn cli_serve_replay_rejects_missing_or_unbound_passphrases() {
         String::from_utf8_lossy(&start.stderr)
     );
     let pid_path = daemon_pid_path(&h);
-    let pid: i32 = std::fs::read_to_string(&pid_path)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let pid = agent_of_empires::daemon::status::parse_positive_pid(
+        &std::fs::read_to_string(&pid_path).unwrap(),
+    )
+    .unwrap();
     let launch_path = daemon_launch_path(&h);
     let original = std::fs::read(&launch_path).unwrap();
     let mut unbound: serde_json::Value = serde_json::from_slice(&original).unwrap();
@@ -4474,6 +4469,15 @@ fn hold_lock_across_daemon_exit(lock: &str) -> HeldLock {
     }
 
     let app = app_dir_in(target.home_path());
+    // This fixture admits that exact process into the target namespace to isolate lock release.
+    let mut record: agent_of_empires::daemon::status::ServePid =
+        serde_json::from_slice(&std::fs::read(daemon_pid_path(&target)).unwrap()).unwrap();
+    record.namespace = agent_of_empires::daemon::serve_files::namespace_scope(&app).unwrap();
+    std::fs::write(
+        daemon_pid_path(&target),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
     std::fs::create_dir_all(app.join("daemon")).expect("create the target daemon directory");
     std::fs::set_permissions(app.join("daemon"), std::fs::Permissions::from_mode(0o700))
         .expect("restrict the target daemon directory");
@@ -4576,6 +4580,53 @@ fn restart_waits_for_locks_released_shortly_after_the_exit() {
         assert_ne!(successor, held.daemon, "{lock}");
         assert!(pid_alive(successor as i32), "{lock}");
     }
+}
+
+#[test]
+#[parallel]
+fn a_numeric_predecessor_requires_a_native_peer_before_retaining_rollback() {
+    let mut h = TuiTestHarness::new_in_tmp("legacy_upgrade_authority");
+    h.stop_daemon_on_drop();
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let app = app_dir_in(h.home_path());
+    let predecessor = daemon_pid(&h).unwrap();
+    let pid_path = daemon_pid_path(&h);
+    let proof = std::fs::read(&pid_path).unwrap();
+    std::fs::write(&pid_path, predecessor.to_string()).unwrap();
+    // Reconciliation would write both files for a launch that predates the current schema.
+    let retained = br#"{"schema":1,"pid":1,"core_only":true}"#;
+    let pair = [
+        (app.join("serve.rollback.launch"), retained.as_slice()),
+        (
+            app.join("serve.rollback.passphrase"),
+            b"prior credential".as_slice(),
+        ),
+    ];
+    for (path, old) in &pair {
+        std::fs::write(path, old).unwrap();
+    }
+    let socket = app.join("daemon/api.sock");
+    let hidden = socket.with_extension("hidden");
+    std::fs::rename(&socket, &hidden).unwrap();
+    let refused = h.run_cli(&["serve", "--restart"]);
+    std::fs::rename(&hidden, &socket).unwrap();
+    // Restore the complete record before assertions so a failure can still clean up.
+    std::fs::write(&pid_path, &proof).unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        error.contains("Stop the old daemon through its service manager"),
+        "{error}"
+    );
+    assert!(pid_alive(predecessor as i32));
+    for (path, old) in &pair {
+        assert_eq!(&std::fs::read(path).unwrap(), old);
+    }
+
+    std::fs::write(&pid_path, predecessor.to_string()).unwrap();
+    h.run_cli_ok(&["serve", "--restart"]);
+    assert_ne!(daemon_pid(&h), Some(predecessor));
+    h.run_cli_ok(&["--no-autostart", "list", "--json"]);
 }
 
 /// Nothing may be signalled for a stop or restart that could not finish afterwards, and the

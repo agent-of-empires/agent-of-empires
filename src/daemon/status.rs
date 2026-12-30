@@ -174,8 +174,38 @@ pub fn command_mentions_aoe_executable(command: &[u8]) -> bool {
             .any(|window| window == b"agent-of-empires ")
 }
 
+/// Published atomically with the PID, independent of a later startup report.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ServePid {
+    pub pid: u32,
+    pub birth: crate::process::ProcessBirthIdentity,
+    pub namespace: String,
+}
+
+impl ServePid {
+    pub fn here(pid: u32, birth: crate::process::ProcessBirthIdentity) -> anyhow::Result<Self> {
+        Ok(Self {
+            pid,
+            birth,
+            namespace: super::serve_files::namespace_scope(&crate::session::get_app_dir()?)?,
+        })
+    }
+
+    pub fn belongs_here(&self) -> anyhow::Result<bool> {
+        Ok(self.namespace == super::serve_files::namespace_scope(&crate::session::get_app_dir()?)?)
+    }
+}
+
 pub fn parse_positive_pid(raw: &str) -> Option<i32> {
-    raw.trim().parse().ok().filter(|pid| *pid > 0)
+    raw.trim()
+        .parse()
+        .ok()
+        .or_else(|| {
+            serde_json::from_str::<ServePid>(raw)
+                .ok()
+                .and_then(|record| record.pid.try_into().ok())
+        })
+        .filter(|pid| *pid > 0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,6 +256,18 @@ pub fn daemon_status_with(
     let Some(pid) = parse_positive_pid(&pid_str) else {
         return DaemonStatus::Unverified;
     };
+    if let Ok(record) = serde_json::from_str::<ServePid>(&pid_str) {
+        match record.belongs_here() {
+            Ok(false) => return DaemonStatus::Absent,
+            Err(_) => return DaemonStatus::Unverified,
+            Ok(true) => {}
+        }
+        match crate::process::process_birth_identity(record.pid) {
+            Ok(Some(birth)) if birth == record.birth => {}
+            Ok(_) => return DaemonStatus::Absent,
+            Err(_) => return DaemonStatus::Unverified,
+        }
+    }
 
     match probe(pid) {
         DaemonProbeDisposition::VerifyIdentity => match inspect(pid) {
