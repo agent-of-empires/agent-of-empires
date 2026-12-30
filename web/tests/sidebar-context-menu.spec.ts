@@ -527,6 +527,43 @@ test("Escape closes a group menu before clearing the focused sidebar filter", as
   await expect(filter).toHaveValue("repo");
 });
 
+test("Escape closes a group menu without scrolling the sidebar back to its header", async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 420 });
+  const many = Array.from({ length: 12 }, (_, i) => ({
+    id: `s-${i + 1}`,
+    title: `Session ${i + 1}`,
+    project_path: `/tmp/repo-${i + 1}`,
+    branch: null,
+  }));
+  await openSidebar(page, many);
+  const header = page.locator("[data-testid='sidebar-group-header']").first();
+  const scrollTop = () =>
+    header.evaluate((el) => {
+      let list = el.parentElement;
+      while (list && getComputedStyle(list).overflowY !== "auto") list = list.parentElement;
+      return list!.scrollTop;
+    });
+  const groupMenu = page.locator(GROUP_MENU);
+  const row = rows(page).last();
+
+  for (const focusRow of [true, false]) {
+    await header.scrollIntoViewIfNeeded();
+    await header.click({ button: "right" });
+    await expect(groupMenu).toBeVisible();
+    // Focus on the row scrolls the header out of view; without it, focus is on the page body.
+    await row.focus();
+    if (!focusRow) await row.evaluate((el: HTMLElement) => el.blur());
+    await expect(header).not.toBeInViewport();
+    await expect(groupMenu).toBeVisible();
+    const before = await scrollTop();
+
+    await page.keyboard.press("Escape");
+    await expect(groupMenu).toBeHidden();
+    expect(await scrollTop()).toBe(before);
+    if (focusRow) await expect(row).toBeFocused();
+  }
+});
+
 test("a held Escape keeps the row menu when the palette returns focus to the row", async ({ page }) => {
   await openSidebar(page, THREE);
   await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
