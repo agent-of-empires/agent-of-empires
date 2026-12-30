@@ -406,20 +406,22 @@ fn planned_config_source(child: &crate::session::Instance) -> std::path::PathBuf
 /// or where both launch the same adapter on the same Claude folder. The folder recorded with the
 /// parent's conversation outranks its profile's, which may have changed since. A sandboxed child
 /// gets a copy in its own store instead, so its sandbox has to mount the store of the agent it runs.
+/// `None` when only the checkout still to be created tells which folder the child reads.
 pub fn structured_fork_profile_compatible(
     parent: &crate::session::Instance,
     child: &crate::session::Instance,
-) -> bool {
+) -> Option<bool> {
+    use crate::acp::supervisor::{host_claude_config_dir, UnsettledFolder};
     use crate::session::config::{
         effective_profile, profile_config::resolve_config_or_warn, repo_config,
     };
     let child_profile = effective_profile(&child.source_profile);
     if effective_profile(&parent.source_profile) == child_profile {
-        return true;
+        return Some(true);
     }
     let parent_agent = parent.agent_name.as_deref().filter(|s| !s.is_empty());
     if !native_structured_fork(parent_agent.unwrap_or(&parent.tool)) {
-        return false;
+        return Some(false);
     }
     let registry = crate::acp::AgentRegistry::with_defaults();
     let sandboxed = child.is_sandboxed();
@@ -434,7 +436,7 @@ pub fn structured_fork_profile_compatible(
         )
         .is_some()
     {
-        return false;
+        return Some(false);
     }
     let launch = |side: &crate::session::Instance, source: &std::path::Path| {
         let cfg = repo_config::resolve_config_with_repo_source_or_warn(
@@ -452,18 +454,16 @@ pub fn structured_fork_profile_compatible(
         let row = registry
             .launched_row(&agent, &cfg.session)
             .filter(|row| row.paired_tool.as_deref() == Some("claude"))?;
-        let dir = (!sandboxed)
-            .then(|| {
-                crate::acp::supervisor::host_claude_config_dir(
-                    &registry,
-                    &row.spec,
-                    &cfg,
-                    &side.tool,
-                    &agent,
-                    std::path::Path::new(&side.project_path),
-                )
-            })
-            .flatten();
+        let dir = (!sandboxed).then(|| {
+            host_claude_config_dir(
+                &registry,
+                &row.spec,
+                &cfg,
+                &side.tool,
+                &agent,
+                std::path::Path::new(&side.project_path),
+            )
+        });
         Some((row.id.clone(), dir))
     };
     let parent_source = repo_config::repo_config_source_path(parent.repo_config_path());
@@ -471,13 +471,21 @@ pub fn structured_fork_profile_compatible(
         launch(parent, &parent_source),
         launch(child, &planned_config_source(child)),
     ) else {
-        return false;
+        return Some(false);
     };
+    if parent_row != child_row {
+        return Some(false);
+    }
     let parent_dir = parent
         .recorded_acp_store()
         .map(crate::session::capture::store::identity)
-        .or(parent_dir);
-    parent_row == child_row && (sandboxed || (parent_dir.is_some() && parent_dir == child_dir))
+        .or_else(|| parent_dir?.ok());
+    match (parent_dir, child_dir) {
+        (_, None) => Some(true),
+        (Some(parent_dir), Some(Ok(child_dir))) => Some(parent_dir == child_dir),
+        (Some(_), Some(Err(UnsettledFolder::Checkout))) => None,
+        _ => Some(false),
+    }
 }
 
 /// [`configured_structured_fork_capable`], except that config cannot replace a built-in row.
@@ -1323,7 +1331,7 @@ mod tests {
             save_profile("a", a);
             save_profile("b", b);
             let verdict = structured_fork_profile_compatible(&parent_in_a(), child);
-            assert_eq!(verdict, *allowed, "{case}");
+            assert_eq!(verdict, Some(*allowed), "{case}");
         }
     }
 
@@ -1372,6 +1380,10 @@ mod tests {
                        session.agent_config_dir.claude-acct = \"/acct\"";
         let codex = "session.agent_detect_as.claude-acct = \"codex\"";
         let hook = "host_hooks.before_session = \"true\"";
+        let as_codex = format!(
+            "{}\n{x}\nsession.agent_execution_as.claude = \"codex\"",
+            claude_dir_env("/y")
+        );
         let b = &side("b", "claude", None);
         let acct = &side("b", "claude-acct", Some("claude"));
         let boxed_acct = &boxed(acct);
@@ -1381,6 +1393,7 @@ mod tests {
             ("same folder", &x, &x, b, true),
             ("other folder", &x, &y, b, false),
             ("env folder", &claude_dir_env("/x"), "", b, false),
+            ("folder exported to codex", &x, &as_codex, b, false),
             ("env home", "environment = [\"HOME=/other\"]", "", b, false),
             ("declared default", &tilde, "", b, true),
             ("symlinked default", &linked, "", b, true),
@@ -1425,7 +1438,7 @@ mod tests {
         for (project, allowed) in [(repo.path().to_str().unwrap(), true), ("/project", false)] {
             parent.project_path = project.into();
             let verdict = structured_fork_profile_compatible(&parent, &side("b", "claude", None));
-            assert_eq!(verdict, allowed, "parent in {project}");
+            assert_eq!(verdict, Some(allowed), "parent in {project}");
         }
         parent.project_path = "/workspace".into();
         let mut workspace = crate::acp::mcp_rewrite::test_support::workspace_info(
@@ -1436,9 +1449,11 @@ mod tests {
         save_profile("b", &acct("/x"));
         parent.workspace_info = Some(workspace.clone());
         let mut child = at(&acct_side, "/workspace");
-        assert!(!structured_fork_profile_compatible(&parent, &child));
+        let fits =
+            |child: &crate::session::Instance| structured_fork_profile_compatible(&parent, child);
+        assert_eq!(fits(&child), Some(false));
         child.workspace_info = Some(workspace);
-        assert!(structured_fork_profile_compatible(&parent, &child));
+        assert_eq!(fits(&child), Some(true));
     }
 
     #[test]
@@ -1468,7 +1483,7 @@ mod tests {
             parent.acp_session_id = Some(acp_id.into());
             let verdict =
                 structured_fork_profile_compatible(&parent, &side(profile, "claude", None));
-            assert_eq!(verdict, allowed, "{acp_id} into {profile}");
+            assert_eq!(verdict, Some(allowed), "{acp_id} into {profile}");
         }
     }
 

@@ -360,11 +360,21 @@ async fn sandboxed_fork_source(
     let tool = body.tool.clone();
     let picked = tokio::task::spawn_blocking(move || {
         let mut refusal = None;
+        // Ready, but its conversation is gone.
+        let mut emptied = None;
         let source = rows.into_iter().find_map(|row| {
             match crate::session::conversation_carry::fork_source_store(&row) {
                 // The fork's sandbox has the store of its own tool.
                 Ok(_) if row.tool != tool => {
                     refusal = Some(FORK_AGENT_MISMATCH);
+                    None
+                }
+                Ok(store)
+                    if crate::session::conversation_carry::fork_conversation_missing(
+                        &row, &store,
+                    ) =>
+                {
+                    emptied.get_or_insert((store, row));
                     None
                 }
                 Ok(store) => Some((store, row)),
@@ -374,7 +384,7 @@ async fn sandboxed_fork_source(
                 }
             }
         });
-        let source = source.map(|(store, row)| SandboxedForkSource {
+        let source = source.or(emptied).map(|(store, row)| SandboxedForkSource {
             sandbox: (&row).into(),
             structured: Some((store, row)),
         });
@@ -2563,12 +2573,10 @@ pub(crate) async fn create_session_with(
                     let inherited = |row: &crate::session::Instance| {
                         (row.mcp_toggles.clone(), row.workspace_info.clone())
                     };
-                    (fork_toggles, fork_workspace) = if structured {
-                        fork_parents.first().map(inherited)
-                    } else {
-                        fork_parent(parent_id, &parents).map(inherited)
-                    }
-                    .unwrap_or_default();
+                    // A structured fork inherits from the one of `fork_parents` it fits.
+                    (fork_toggles, fork_workspace) = fork_parent(parent_id, &parents)
+                        .map(inherited)
+                        .unwrap_or_default();
                     Some(seed)
                 }
                 // The remedy carries the id of the row the refusal is about, so

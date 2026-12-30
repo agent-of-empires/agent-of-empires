@@ -1284,8 +1284,8 @@ waiting to be reset, an agent whose integration names no conversation file, and
 a plugin's own adapter or adapter arguments without a user `agent_acp_cmd`. A
 fork of a host session runs on the host, and `"sandbox": true` on it returns `400 fork_unsupported`. For
 `fork_from`, the source is on the host when any session on the host records the
-conversation. Otherwise it is a recording session whose store is ready, one in the
-fork's own profile first, then the lowest ID. An ID no session records counts as on the host, so the fork is
+conversation. Otherwise it is a recording session whose store is ready and still has the
+conversation, one in the fork's own profile first, then the lowest ID. An ID no session records counts as on the host, so the fork is
 accepted and fails when the agent starts if the host does not have that
 conversation.
 
@@ -1295,10 +1295,13 @@ to run the `tool` as that adapter's agent. A fork on the host also needs it to u
 the Claude folder recorded with the conversation. When none is recorded, the
 source's current settings stand in, so a folder changed since then isn't noticed.
 When several sessions on the host record the `fork_from` conversation, one that fits
-is enough. A sandboxed fork is judged by the session it copies.
+is enough, and the fork takes its MCP toggles and workspace from that one. A
+sandboxed fork is judged by the session it copies.
 Each side is judged by its profile, its repository's config and the checkout,
-workspace and command the new session will launch with, before any checkout is
-created. A host fork is refused when its profile has a `before_session` hook, which
+workspace and command the new session will launch with. The check runs before any
+checkout is created, and again after the checkout and `on_create` hooks, in case the
+profile changed or the checkout decides the folder, as in `nested/../../shared`. A
+fork refused then is removed with its checkout. A host fork is refused when its profile has a `before_session` hook, which
 can change the folder at launch, and so is a source with that hook and no recorded
 folder. These refusals are `400 fork_unsupported` for `fork_from` and
 `409 fork_unsupported` for `fork_session_id`, except that a new profile that maps

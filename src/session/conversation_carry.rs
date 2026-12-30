@@ -1523,6 +1523,28 @@ pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
     Ok(store)
 }
 
+/// Whether `store`, which [`fork_source_store`] gave for `source`, certainly holds no file for its
+/// ACP conversation. `false` when that can't be told.
+pub fn fork_conversation_missing(source: &Instance, store: &Path) -> bool {
+    let (Some(id), Some(layout)) = (
+        source.acp_session_id.as_deref(),
+        fork_store(source).and_then(|(agent, _)| agent.native_store?.transcript_layout()),
+    ) else {
+        return false;
+    };
+    let root = match AnchoredDir::open(store) {
+        Ok(root) => root,
+        Err(error) => return is_errno(&error, &[Errno::ENOENT]),
+    };
+    match transcripts_by_id(layout, &root, id) {
+        Ok((found, false)) => {
+            let (files, unknown) = regular_transcripts(found);
+            files.is_empty() && unknown.is_none()
+        }
+        _ => false,
+    }
+}
+
 /// Put the newest file the agent keeps for `session_id` in `source_store` at the same path in
 /// the sandboxed fork `child`'s store, up to its last complete line.
 pub fn copy_fork_conversation(

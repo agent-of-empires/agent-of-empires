@@ -5101,6 +5101,10 @@ fn fork_parent_in_work() -> Instance {
 }
 
 async fn state_in_work(rows: Vec<Instance>) -> std::sync::Arc<AppState> {
+    // Removing a refused fork needs both.
+    let app = crate::session::get_app_dir().unwrap();
+    crate::session::purge_owners::initialize(&app).unwrap();
+    crate::tmux::tool_retirement::initialize(&app).unwrap();
     crate::server::test_support::seed_instances_on_disk_for_test("work", rows.clone());
     let (launcher, _) = crate::server::test_support::counting_failing_launcher();
     let state = crate::server::test_support::build_test_app_state_with_launcher(rows, launcher);
@@ -5172,24 +5176,32 @@ async fn create_forks_a_conversation_two_profiles_record_from_either() {
     let _home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
-    for (profile, dir) in [("work", "/a"), ("test", "/b"), ("other", "/c")] {
+    let folders = [
+        ("work", "/a"),
+        ("test", "/b"),
+        ("on-b", "/b"),
+        ("other", "/c"),
+    ];
+    for (profile, dir) in folders {
         save_claude_folder_profile(profile, dir, serde_json::json!({}));
     }
     let mut rows = vec![fork_parent_in_work(), fork_parent_in_work()];
-    (rows[1].id, rows[1].source_profile) = ("own".into(), "test".into());
+    (rows[1].id, rows[1].source_profile) = ("second".into(), "test".into());
     for row in &mut rows {
         row.mcp_toggles = [(row.source_profile.clone(), false)].into();
     }
     let state = state_in_work(rows).await;
     let project = tempfile::tempdir().unwrap();
-    for (profile, want) in [
-        ("work", StatusCode::CREATED),
-        ("test", StatusCode::CREATED),
-        ("other", StatusCode::BAD_REQUEST),
+    for (profile, source) in [
+        ("on-b", Some("test")),
+        ("work", Some("work")),
+        ("test", Some("test")),
+        ("other", None),
     ] {
-        if let Some(fork) = fork_into_profile(&state, project.path(), profile, want).await {
-            assert!(fork.mcp_toggles.contains_key(profile), "{profile}");
-        }
+        let want = source.map_or(StatusCode::BAD_REQUEST, |_| StatusCode::CREATED);
+        let fork = fork_into_profile(&state, project.path(), profile, want).await;
+        let toggled = fork.and_then(|fork| fork.mcp_toggles.into_keys().next());
+        assert_eq!(toggled.as_deref(), source, "{profile}");
     }
 }
 
@@ -5299,18 +5311,71 @@ async fn create_resolves_a_forks_relative_folder_from_the_checkout_it_plans() {
     let repo = temp.path().join("repo");
     let git = |args: &[&str]| crate::git::test_support::run_git(temp.path(), args);
     git(&["init", "-q", "repo"]);
-    git(&["-C", "repo", "commit", "-q", "--allow-empty", "-m", "c"]);
-    let recorded = temp.path().join("repo-worktrees/shared");
+    std::fs::create_dir_all(repo.join("nested/deep")).unwrap();
+    std::fs::write(repo.join("nested/deep/file"), "").unwrap();
+    std::os::unix::fs::symlink("nested/deep", repo.join("link")).unwrap();
+    git(&["-C", "repo", "add", "."]);
+    git(&["-C", "repo", "commit", "-q", "-m", "c"]);
+    let checkouts = temp.path().join("repo-worktrees");
+    let recorded = checkouts.join("shared");
     save_claude_folder_profile("work", recorded.to_str().unwrap(), serde_json::json!({}));
-    save_claude_folder_profile("beside", "../shared", serde_json::json!({}));
-    save_claude_folder_profile("above", "../../shared", serde_json::json!({}));
+    let mut made = 0;
+    let cases = [
+        ("beside", "../shared", true),
+        ("above", "../../shared", false),
+        ("nested", "nested/../../shared", true),
+        ("linked-inside", "link/../../shared", false),
+        ("linked-beside", "link/../../../shared", true),
+    ];
+    for (profile, dir, _) in cases {
+        save_claude_folder_profile(profile, dir, serde_json::json!({}));
+    }
     let state = state_in_work(vec![fork_parent_in_work()]).await;
-    for (profile, allowed) in [("beside", true), ("above", false)] {
+    for (profile, _, allowed) in cases {
         let extra = serde_json::json!({
             "profile": profile, "worktree_enabled": true, "create_new_branch": true,
         });
         assert_both_fork_routes(&state, &repo, extra, allowed).await;
+        made += if allowed { 2 } else { 0 };
+        let left = std::fs::read_dir(&checkouts).map_or(0, Iterator::count);
+        assert_eq!(left, made, "{profile} left a checkout behind");
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn create_refuses_a_fork_whose_profile_changes_folder_during_setup() {
+    let home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    for (profile, dir) in [("work", "/a"), ("test", "/b")] {
+        save_claude_folder_profile(profile, dir, serde_json::json!({}));
+    }
+    let config = |profile: &str| {
+        let dir = crate::session::get_profile_dir(profile).unwrap();
+        dir.join("config.toml")
+    };
+    let changed = home.path().join("changed.toml");
+    std::fs::rename(config("test"), &changed).unwrap();
+    let edit = format!("cp '{}' '{}'", changed.display(), config("test").display());
+    save_claude_folder_profile("test", "/a", serde_json::json!({}));
+    let mut edited: toml::Table =
+        toml::from_str(&std::fs::read_to_string(config("test")).unwrap()).unwrap();
+    edited.insert(
+        "hooks".into(),
+        toml::Value::Table(
+            [("on_create".into(), vec![edit].into())]
+                .into_iter()
+                .collect(),
+        ),
+    );
+    std::fs::write(config("test"), toml::to_string(&edited).unwrap()).unwrap();
+    let state = state_in_work(vec![fork_parent_in_work()]).await;
+    let project = tempfile::tempdir().unwrap();
+    fork_into_profile(&state, project.path(), "test", StatusCode::BAD_REQUEST).await;
+    assert_eq!(state.instances.read().await.len(), 1);
+    let now = std::fs::read_to_string(config("test")).unwrap();
+    assert!(now.contains("CLAUDE_CONFIG_DIR=/b"), "the hook never ran");
 }
 
 #[cfg(unix)]
@@ -5702,6 +5767,36 @@ async fn a_sandboxed_fork_is_judged_by_the_session_it_copies() {
         ForkOutcome::Boxed,
         FORK_PARENT_ACP_ID
     ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_sandboxed_fork_copies_a_session_that_still_has_the_conversation() {
+    let home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let _runtime = crate::session::test_support::install_login_shell_path_command(
+        home.path(),
+        "docker",
+        CREATING_DOCKER,
+    );
+    for profile in ["work", "test"] {
+        save_claude_folder_profile(profile, "/any", serde_json::json!({}));
+    }
+    let mut full = fork_source("full", FORK_PARENT_ACP_ID, true);
+    full.source_profile = "work".into();
+    let own = fork_source("own", FORK_PARENT_ACP_ID, true);
+    let rows = [own, full].map(|mut row| {
+        row.mcp_toggles.insert(row.id.clone(), false);
+        row
+    });
+    let store = crate::session::conversation_carry::fork_source_store(&rows[0]).unwrap();
+    std::fs::remove_dir_all(store.join("projects")).unwrap();
+    let state = state_in_work(rows.into()).await;
+    let project = tempfile::tempdir().unwrap();
+    let fork = fork_into_profile(&state, project.path(), "test", StatusCode::CREATED).await;
+    assert!(fork.unwrap().mcp_toggles.contains_key("full"));
 }
 
 /// [`fork_source`] as a Terminal view row whose conversation is recorded in its own sandbox's store.

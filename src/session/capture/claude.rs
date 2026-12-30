@@ -13,16 +13,12 @@ pub fn claude_home_for_host_environment(
 }
 
 /// The Claude home of a launch whose `HOME` is `home` and `CLAUDE_CONFIG_DIR` is `ambient`.
-pub(crate) fn claude_home_under(
-    home: Option<&Path>,
-    declared: Option<&Path>,
-    ambient: Option<&Path>,
-) -> Result<PathBuf> {
+pub(crate) fn claude_home_under(home: Option<&Path>, ambient: Option<&Path>) -> Result<PathBuf> {
     let store =
         super::store::declared_store("claude").context("Claude declares no native store")?;
     let inputs = super::store::StoreInputs {
         recorded: None,
-        declared,
+        declared: None,
         ambient,
         home,
         container: false,

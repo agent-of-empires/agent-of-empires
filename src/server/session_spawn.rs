@@ -178,6 +178,21 @@ pub(crate) enum UpdateFailure {
 
 pub(crate) const CANCELLED_UPDATE: &str = "the update was cancelled";
 
+/// Takes the fork source's `workspace` when the planned Session runs in its folder.
+fn inherit_workspace(
+    instance: &mut Instance,
+    workspace: Option<crate::session::WorkspaceInfo>,
+) -> bool {
+    use crate::session::path_identity::canonicalize_or_raw;
+    let Some(workspace) = workspace.filter(|workspace| {
+        canonicalize_or_raw(&instance.project_path) == canonicalize_or_raw(&workspace.workspace_dir)
+    }) else {
+        return false;
+    };
+    instance.workspace_info = Some(workspace);
+    true
+}
+
 /// A CLI Terminal create with no `on_create` to run needs only an installed runtime; a pull needs it running.
 fn sandbox_readiness(
     cli: bool,
@@ -432,16 +447,8 @@ pub(crate) async fn spawn_structured_session(
         )?;
         plan.requested = requested;
         let instance = &mut plan.result.instance;
-        let inherited_workspace = match fork_workspace {
-            Some(workspace)
-                if crate::session::path_identity::canonicalize_or_raw(&instance.project_path)
-                    == crate::session::path_identity::canonicalize_or_raw(&workspace.workspace_dir) =>
-            {
-                instance.workspace_info = Some(workspace);
-                true
-            }
-            _ => false,
-        };
+        let planned_workspace = instance.workspace_info.clone();
+        let mut inherited_workspace = inherit_workspace(instance, fork_workspace);
         instance.source_profile = profile.clone();
         // HTTP's `parent_session_id`, checked by the handler; a CLI create names its parent below.
         instance.parent_session_id = parent_session_id;
@@ -512,14 +519,19 @@ pub(crate) async fn spawn_structured_session(
             instance.import_pending = Some(true);
         }
         instance.agent_name = agent_name;
-        anyhow::ensure!(
-            !instance.is_structured()
-                || fork_parents.is_empty()
-                || fork_parents.iter().any(|parent| {
-                    crate::session::fork::structured_fork_profile_compatible(parent, instance)
-                }),
-            crate::session::fork::ForkProfileMismatch
-        );
+        let mut fork_parent = None;
+        if instance.is_structured() && !fork_parents.is_empty() {
+            // Each is judged with the workspace it would hand over, which picks the config read.
+            let fitting = fork_parents.into_iter().find(|parent| {
+                instance.workspace_info = planned_workspace.clone();
+                inherited_workspace = inherit_workspace(instance, parent.workspace_info.clone());
+                crate::session::fork::structured_fork_profile_compatible(parent, instance)
+                    != Some(false)
+            });
+            let parent = fitting.ok_or(crate::session::fork::ForkProfileMismatch)?;
+            instance.mcp_toggles = parent.mcp_toggles.clone();
+            fork_parent = Some(parent);
+        }
         // Refused before the row so a Client that opens the Session mid-create never sees it;
         // a CLI create meets the same check at launch.
         if cli.is_none() {
@@ -843,7 +855,18 @@ pub(crate) async fn spawn_structured_session(
                         )
                     })
                 })
-                .and_then(|()| creation_guard.check().map_err(anyhow::Error::from)),
+                .and_then(|()| creation_guard.check().map_err(anyhow::Error::from))
+                .and_then(|()| {
+                    // The checkout exists now, and the profile may have changed meanwhile.
+                    let fits = fork_parent.as_ref().is_none_or(|parent| {
+                        !instance.is_structured()
+                            || crate::session::fork::structured_fork_profile_compatible(
+                                parent, &instance,
+                            ) == Some(true)
+                    });
+                    anyhow::ensure!(fits, crate::session::fork::ForkProfileMismatch);
+                    Ok(())
+                }),
         };
         if let Err(error) = creation {
             rollback(native, instance, provisioning_failed);
