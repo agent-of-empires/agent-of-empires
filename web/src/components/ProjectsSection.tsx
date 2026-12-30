@@ -52,13 +52,13 @@ export function ProjectsSection({
 
   return (
     <div data-testid="sidebar-projects-section">
-      <div className="w-full flex items-center gap-2 border-t border-surface-800/60 max-md:mt-4 max-md:border-t-0">
+      <div className="w-full flex items-center gap-2 max-md:mt-4">
         <button
           onClick={() => !query && toggle()}
           data-testid="sidebar-projects-toggle"
           aria-expanded={open}
           className={`flex-1 min-w-0 flex items-center gap-2 py-1.5 rounded-md md:text-meta font-medium text-text-dim hover:text-text-secondary hover:bg-surface-800/60 cursor-pointer transition-colors max-md:text-[12px] max-md:uppercase max-md:tracking-[0.06em] max-md:font-semibold ${
-            compact ? "px-2" : "px-3 md:tracking-wider"
+            compact ? "px-2" : "px-3"
           }`}
         >
           <FoldChevron className={`shrink-0 transition-transform duration-75 ${open ? "" : "-rotate-90"}`} />
