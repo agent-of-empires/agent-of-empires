@@ -570,16 +570,18 @@ test("the dashboard's own switcher and Settings open the app's, every time they 
   app.hasSwitcher();
   app.openServers();
   app.openServers();
-  app.hasSettings();
+  app.hasSettings(true);
   app.openSettings();
+  app.hasSettings(false);
   assert.deepEqual(
     sent.map((text) => readMessage(text, "k")),
     [
       { kind: "switcher" },
       { kind: "open-servers" },
       { kind: "open-servers" },
-      { kind: "settings" },
+      { kind: "settings", has: true },
       { kind: "open-settings" },
+      { kind: "settings", has: false },
     ],
   );
   const name = '"; alert(1); "';
@@ -683,7 +685,7 @@ test("a page made anew, for a scanned code, starts without Back, also when it do
 test("a page that goes on after Back says again what it is", async () => {
   const { sent, app, heard, read } = page(async () => Response.json({ sessions: [{ status: "Waiting" }] }));
   app.hasSwitcher();
-  app.hasSettings();
+  app.hasSettings(true);
   app.pageIs("connected");
   await read("/api/sessions");
   sent.length = 0;
@@ -692,7 +694,7 @@ test("a page that goes on after Back says again what it is", async () => {
   heard.pageshow!({ persisted: true });
   assert.deepEqual(
     sent.map((text) => readMessage(text, "k")),
-    [{ kind: "connecting" }, { kind: "switcher" }, { kind: "settings" }, { kind: "sessions", waiting: 1 }],
+    [{ kind: "connecting" }, { kind: "switcher" }, { kind: "settings", has: true }, { kind: "sessions", waiting: 1 }],
   );
 });
 

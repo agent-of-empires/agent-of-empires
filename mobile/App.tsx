@@ -247,7 +247,7 @@ function Home() {
     if (shell === "loading" || shell === "started") setLeads((all) => ({ ...all, [origin]: false }));
     if (shell === "switcher") hadSwitcher(origin, true);
   }, []);
-  const onSettings = useCallback((origin: string) => setLeads((all) => ({ ...all, [origin]: true })), []);
+  const onSettings = useCallback((origin: string, has: boolean) => setLeads((all) => ({ ...all, [origin]: has })), []);
   const onAway = useCallback((origin: string, is: boolean) => setAway((all) => ({ ...all, [origin]: is })), []);
   const onLook = useCallback((origin: string, look: Look) => setLooks((all) => ({ ...all, [origin]: look })), []);
   // Neither before the stored ones are read.

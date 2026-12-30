@@ -78,7 +78,7 @@ export function bridgeScript(key: string, serverName: string, theme: PageTheme |
     openServers: function () { post({ kind: "open-servers" }); },
     hasSwitcher: function () { switcher = true; post({ kind: "switcher" }); },
     openSettings: function () { post({ kind: "open-settings" }); },
-    hasSettings: function () { settings = true; post({ kind: "settings" }); },
+    hasSettings: function (has) { settings = has !== false; post({ kind: "settings", has: settings }); },
     pageIs: pageIs,
     setCount: function (badge, badgeAt) { post({ kind: "count", badge: badge, badgeAt: badgeAt }); }
   };
@@ -108,7 +108,7 @@ export function bridgeScript(key: string, serverName: string, theme: PageTheme |
     if (!event.persisted) return;
     post({ kind: "connecting" });
     if (switcher) post({ kind: "switcher" });
-    if (settings) post({ kind: "settings" });
+    if (settings) post({ kind: "settings", has: true });
     if (other) post({ kind: "other" });
     if (last) post(JSON.parse(last));
   });
@@ -468,8 +468,8 @@ export type BridgeMessage =
   /** The page has its own button for the list of servers. */
   | { kind: "switcher" }
   | { kind: "open-settings" }
-  /** The page's Settings lead to the app's. */
-  | { kind: "settings" }
+  /** Whether the page's Settings lead to the app's. Not when their view failed to load. */
+  | { kind: "settings"; has: boolean }
   /** The page is no dashboard. */
   | { kind: "other" }
   | { kind: "look"; look: Look }
@@ -503,9 +503,10 @@ export function readMessage(data: string, key: string): BridgeMessage | null {
     case "open-servers":
     case "switcher":
     case "open-settings":
-    case "settings":
     case "other":
       return { kind: message.kind };
+    case "settings":
+      return { kind: "settings", has: message.has === true };
     case "went":
       return { kind: "went", id: message.id };
     case "unsaved":
