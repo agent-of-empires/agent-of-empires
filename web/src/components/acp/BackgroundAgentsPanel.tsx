@@ -201,6 +201,17 @@ function PanelBody({ sessionId, readOnly, focus, onShowThread }: Omit<PanelProps
 
   return (
     <div className="flex h-full flex-col overflow-y-auto">
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="false">
+        {lifecycleRuns.map((run) => (
+          <div key={run.runId} aria-atomic="true">
+            {run.progress?.label || run.runId}
+            {run.progress?.completed != null
+              ? ` ${run.progress.completed}${run.progress.total == null ? "" : `/${run.progress.total}`}`
+              : ""}
+            {run.finished ? ` ${RUN_OUTCOMES[run.status ?? "running"].label}` : ""}
+          </div>
+        ))}
+      </div>
       <div className="flex flex-wrap items-center gap-2 border-b border-surface-700/50 px-3 py-1.5">
         <span className={CAPTION_INLINE}>Background · {agents.length + shells.length + lifecycleRuns.length}</span>
         <span className="flex flex-1 items-center gap-0.5" role="group" aria-label="Filter background work">
@@ -373,10 +384,6 @@ function LifecycleRunRow({ run }: { run: LifecycleRun }) {
         {count && <span className="shrink-0 text-[11px] md:text-meta tabular-nums text-text-dim">{count}</span>}
         {outcome && <span className="shrink-0 text-[11px] md:text-meta text-text-dim">{outcome.label}</span>}
       </div>
-      <span className="sr-only" role="status" aria-live="polite">
-        {label || run.runId}
-        {count ? ` ${count}` : ""}
-      </span>
       {percent != null && (
         <div
           role="progressbar"

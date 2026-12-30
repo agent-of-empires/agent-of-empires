@@ -398,14 +398,26 @@ describe("BackgroundAgentsPanel generic workflow runs", () => {
   });
 
   it.each<[LifecycleRun["status"], string]>([
+    ["completed", "done"],
     ["failed", "failed"],
+    ["stopped", "stopped"],
+    ["killed", "killed"],
     [null, "ended"],
-  ])("lists a finished run with status %s under Recent", (status, label) => {
+  ])("announces status %s as the run moves to Recent", (status, label) => {
     agentsMock.mockReturnValue([]);
-    lifecycleMock.mockReturnValue([{ runId: "r1", progress: { completed: 1, total: 4 }, finished: true, status }]);
-    const { container } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    const run = open("r1", { label: "Indexing", completed: 1, total: 4 });
+    lifecycleMock.mockReturnValue([run]);
+    const { container, getByRole, rerender } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    const announcer = getByRole("status");
+    const entry = announcer.firstElementChild;
+    expect(announcer.textContent).toBe("Indexing 1/4");
+    lifecycleMock.mockReturnValue([{ ...run, finished: true, status }]);
+    rerender(<BackgroundAgentsPanel sessionId="s-1" />);
+    expect(getByRole("status")).toBe(announcer);
+    expect(announcer.firstElementChild).toBe(entry);
+    expect(announcer.textContent).toBe(`Indexing 1/4 ${label}`);
+    expect(announcer.getAttribute("aria-live")).toBe("polite");
     expect(container.textContent).toContain("Recent · 1");
-    expect(container.textContent).toContain(label);
     expect(container.querySelector('[role="progressbar"]')).toBeNull();
   });
 });
