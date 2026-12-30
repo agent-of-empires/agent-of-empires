@@ -263,26 +263,44 @@ test.describe("shared sidebar view (#5896)", () => {
   });
 
   test("List options keeps room to scroll when its button is near the bottom of the window", async ({ page }) => {
-    const pages = Array.from({ length: 8 }, (_, i) => ({
-      plugin_id: "acme.kit",
-      id: `p${i}`,
-      title: `Page ${i}`,
-      url: "/",
-      placement: "sidebar",
-    }));
-    await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: [], notifications: [], pages } }));
     await open(page);
-    await expect(page.getByText("Page 7")).toBeVisible();
-    // The button sits just above the sidebar's footer, with room for one option under it.
-    const trigger = (await page.locator(TOGGLE).boundingBox())!;
-    await page.setViewportSize({ width: 1280, height: Math.ceil(trigger.y + trigger.height) + 60 });
-    await page.locator(TOGGLE).click();
-    await page.keyboard.press("End");
+    const toggle = page.locator(TOGGLE);
+    await expect(toggle).toBeVisible();
+    const before = (await toggle.boundingBox())!;
+    await page.setViewportSize({ width: 1280, height: Math.ceil(before.y + before.height) + 48 });
+    await expect(toggle).toBeVisible();
+    const trigger = (await toggle.boundingBox())!;
+    const view = page.viewportSize()!;
+    expect(view.height - (trigger.y + trigger.height)).toBeLessThan(80);
+    await toggle.click();
     const menu = page.getByTestId("sidebar-view-menu");
+    await expect(menu).toBeVisible();
+    const box = (await menu.boundingBox())!;
+    expect(box.y).toBeGreaterThanOrEqual(0);
+    expect(box.y + box.height).toBeLessThanOrEqual(view.height);
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(view.width);
+    await page.keyboard.press("End");
     const last = menu.getByTestId("sidebar-filter-toggle");
     await expect(last).toBeFocused();
     await expect(last).toBeInViewport({ ratio: 1 });
-    await expect(menu.getByTestId("sidebar-view-sort-name")).toBeInViewport({ ratio: 1 });
+  });
+
+  test("a second click on List options closes it without changing grouping", async ({ page }) => {
+    const handle = await open(page);
+    const toggle = page.locator(TOGGLE);
+    const before = (await toggle.boundingBox())!;
+    await page.setViewportSize({ width: 1280, height: Math.ceil(before.y + before.height) + 48 });
+    const trigger = (await toggle.boundingBox())!;
+    const x = trigger.x + trigger.width / 2;
+    const y = trigger.y + trigger.height / 2;
+    await page.mouse.click(x, y);
+    const menu = page.getByTestId("sidebar-view-menu");
+    await expect(menu).toBeVisible();
+    await page.mouse.click(x, y);
+    await expect(menu).toBeHidden();
+    expect(handle.viewPatches).toEqual([]);
+    await expectView(page, "project", "custom");
   });
 
   test("List options closes with the sidebar it opened from", async ({ page }) => {
@@ -312,6 +330,27 @@ test.describe("shared sidebar view (#5896)", () => {
     await expect(menu).toBeHidden();
     expect(handle.viewPatches).toEqual([]);
     await expectView(page, "project", "custom");
+  });
+
+  test.describe("touch tablet", () => {
+    test.use({ viewport: { width: 1024, height: 768 }, hasTouch: true });
+
+    test("Help covers an open List options menu on a coarse pointer", async ({ page }) => {
+      const handle = await open(page);
+      await page.locator(TOGGLE).click();
+      const menu = page.getByTestId("sidebar-view-menu");
+      await expect(menu).toBeVisible();
+      const groups = menu.getByTestId("sidebar-view-group-group");
+      const box = (await groups.boundingBox())!;
+      await pressShortcut(page, "?");
+      const help = page.getByRole("dialog", { name: "Help" });
+      await expect(help.getByTestId("help-symbols")).toBeVisible();
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await expect(help).toBeHidden();
+      await expect(menu).toBeHidden();
+      expect(handle.viewPatches).toEqual([]);
+      await expectView(page, "project", "custom");
+    });
   });
 
   test.describe("phone drawer", () => {
