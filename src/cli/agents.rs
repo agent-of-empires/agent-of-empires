@@ -99,6 +99,22 @@ pub fn run(profile: &str) -> Result<()> {
         }
     }
 
+    let mut custom_agents: Vec<_> = config
+        .session
+        .custom_agents
+        .iter()
+        .filter(|(name, command)| {
+            !name.is_empty()
+                && !command.trim().is_empty()
+                && !crate::agents::listed_agents().any(|agent| agent.name == name.as_str())
+        })
+        .map(|(name, _)| name.as_str())
+        .collect();
+    custom_agents.sort_unstable();
+    for name in &custom_agents {
+        println!("  {installed_mark} {name:<12} installed (custom)");
+    }
+
     let plugin_installed = plugin_agents
         .iter()
         .filter(|agent| {
@@ -108,10 +124,12 @@ pub fn run(profile: &str) -> Result<()> {
         })
         .count();
     let installed_count = plugin_installed
+        + custom_agents.len()
         + crate::agents::listed_agents()
             .filter(|a| available_list.iter().any(|s| s == a.name))
             .count();
-    let total_count = crate::agents::listed_agents().count() + plugin_agents.len();
+    let total_count =
+        crate::agents::listed_agents().count() + plugin_agents.len() + custom_agents.len();
 
     println!("\n{}/{} agents installed.", installed_count, total_count);
 

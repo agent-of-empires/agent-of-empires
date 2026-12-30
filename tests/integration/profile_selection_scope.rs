@@ -16,7 +16,7 @@ use serial_test::serial;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use crate::common::{hermetic_home, setup_temp_home, tmux_socket};
+use crate::common::{hermetic_home, setup_temp_home, tmux_socket, EnvGuard};
 
 /// Run the real binary against `home`. `profile` is what the user exported,
 /// including the empty string: the whole subject of these tests is a variable
@@ -134,26 +134,54 @@ fn settings_explain_answers_for_the_named_profile() {
 #[serial]
 fn agents_answers_for_the_named_profile() {
     let home = hermetic_home();
+    let _shell = EnvGuard::new(&["SHELL"]).and_set("SHELL", "/bin/false");
     let (home, socket) = (home.path(), tmux_socket());
     let refused = run_aoe(home, &socket, "", &["-p", "work", "agents"]);
     let refusal = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{refused:?}");
     assert!(refusal.contains("'work' does not exist"), "{refusal}");
 
     create_profile("work").expect("work");
-    // A custom agent counts as installed under its name, whatever is on PATH.
-    let work = "session.custom_agents.droid = 'true'\n";
-    std::fs::write(app_dir(home).join("profiles/work/config.toml"), work).expect("work config");
-    for (variable, args, installed) in [
+    let app = app_dir(home);
+    let global = "session.custom_agents.global_custom = 'do-not-print-global-secret'\n\
+        session.custom_agents.'' = 'do-not-print-empty-name-secret'\n\
+        session.custom_agents.blank_custom = '   '\n";
+    let work = "session.custom_agents.work_custom = 'do-not-print-work-secret'\n";
+    std::fs::write(app.join("config.toml"), global).expect("global config");
+    std::fs::write(app.join("profiles/work/config.toml"), work).expect("work config");
+    for (variable, args, selected) in [
         ("", &["-p", "work", "agents"][..], true),
         ("work", &["agents"][..], true),
         ("", &["agents"][..], false),
     ] {
         let answer = aoe(home, &socket, variable, args);
-        let row = answer
+        let rows: Vec<_> = answer
             .lines()
-            .find(|line| line.split_whitespace().nth(1) == Some("droid"))
-            .expect("a droid row");
-        assert_eq!(!row.contains("not installed"), installed, "{answer}");
+            .filter(|line| matches!(line.split_whitespace().next(), Some("✓" | "✗")))
+            .collect();
+        for (name, present) in [("global_custom", true), ("work_custom", selected)] {
+            let matching: Vec<_> = rows
+                .iter()
+                .filter(|line| line.split_whitespace().nth(1) == Some(name))
+                .collect();
+            assert_eq!(matching.len(), usize::from(present), "{answer}");
+            if present {
+                assert_eq!(matching[0].split_whitespace().next(), Some("✓"), "{answer}");
+            }
+        }
+        let counts = answer
+            .lines()
+            .find_map(|line| line.strip_suffix(" agents installed."))
+            .expect("installed and total counts");
+        let (installed, total) = counts.split_once('/').expect("two counts");
+        assert_eq!(
+            installed.parse::<usize>().unwrap(),
+            1 + usize::from(selected),
+            "{answer}"
+        );
+        assert_eq!(total.parse::<usize>().unwrap(), rows.len(), "{answer}");
+        assert!(!answer.contains("blank_custom"), "{answer}");
+        assert!(!answer.contains("do-not-print"), "{answer}");
     }
 }
 
