@@ -478,12 +478,23 @@ fn ensure_container_blocking(
     // The target of a switch under way may be starting in the container it would remove.
     let switching = switch.is_none() && exclusion.state.acp_supervisor.is_switching(&instance.id);
     let undoes = !worker_up && !coming_up && !switching;
+    // Under another worker, a probe that finds this container gone is the same refusal as below.
+    let gone = |error: anyhow::Error| match error.downcast_ref() {
+        Some(crate::containers::error::DockerError::ContainerNotFound(name))
+            if reuse_only && *name == current.name =>
+        {
+            AgentStarting.into()
+        }
+        _ => error,
+    };
     // The Terminal launch that follows would record the container of an unsaved switch.
     if instance.terminal_destination_preflight
         && (switching
-            || (worker_up || coming_up)
+            || reuse_only
                 && (current.replaced_is(recorded.as_deref())?
-                    || current.is_unsaved(instance.unsaved_container.as_deref())?))
+                    || current
+                        .is_unsaved(instance.unsaved_container.as_deref())
+                        .map_err(|error| gone(error.into()))?))
     {
         return Err(SwitchUnfinished.into());
     }
@@ -504,7 +515,9 @@ fn ensure_container_blocking(
     }
     // A preflight never replaces a running container, so another worker does not stop it.
     exclusion.replacing = !instance.terminal_destination_preflight;
-    instance.ensure_workspace_mount_is_project(&**store, false)?;
+    instance
+        .ensure_workspace_mount_is_project(&**store, false)
+        .map_err(gone)?;
     if provider.is_some() {
         instance.apply_switch_provider();
     } else {
@@ -759,6 +772,12 @@ find_resource() {
     echo "Error: No such container: $1, container not found: $1" >&2
     return 1
 }
+# The probe addressed the old container; by its next lookup, the name belongs to a new ID.
+miss_reusing_name() {
+    if [ -e "$resource/stops" ]; then printf false > "$resource/running"; fi
+    mv "$resource" "$resource-reused"
+    echo "Error: No such container: $target" >&2
+}
 # One `-e` value or env-file entry; a bare name takes the caller's value, if it has one.
 set_env() {
     case "$1" in
@@ -892,8 +911,7 @@ case "$1" in
                 '{{.Id}}')
                     if [ -e "$resource/id-misses" ]; then
                         rm "$resource/id-misses"
-                        if [ -e "$resource/stops" ]; then printf false > "$resource/running"; fi
-                        echo "Error: No such container: $target" >&2
+                        miss_reusing_name
                         exit 1
                     fi
                     printf '%s\n' "$id" ;;
@@ -931,7 +949,18 @@ case "$1" in
                     fi ;;
                 '{{.Config.WorkingDir}}') cat "$resource/workdir" ;;
                 *sandbox-store-generation*) cat "$resource/generation" ;;
-                *agent-tool*) cat "$resource/agent" ;;
+                *agent-tool*)
+                    if [ -e "$resource/label-misses" ]; then
+                        left=$(cat "$resource/label-misses")
+                        if [ "$left" -gt 0 ]; then
+                            echo $((left - 1)) > "$resource/label-misses"
+                        else
+                            rm "$resource/label-misses"
+                            miss_reusing_name
+                            exit 1
+                        fi
+                    fi
+                    cat "$resource/agent" ;;
                 *empires.switch*) cat "$resource/switch" 2>/dev/null || true ;;
                 *mount-fingerprint*) cat "$resource/fingerprint" ;;
                 *shared-credential-mounts*) cat "$resource/shared" 2>/dev/null || true ;;
@@ -942,6 +971,11 @@ case "$1" in
                     list_env < "$resource/env"
                     echo ;;
                 '{{json .Config.Labels}}')
+                    if [ -e "$resource/root-misses" ]; then
+                        rm "$resource/root-misses"
+                        miss_reusing_name
+                        exit 1
+                    fi
                     if [ -e "$resource/root" ]; then
                         printf '{"com.agent-of-empires.workspace-root":"%s"}\n' "$(cat "$resource/root")"
                     else
@@ -3539,12 +3573,15 @@ mod tests {
         let cases = [
             "attach",
             "exit",
+            "exit-late",
             "exit-aside",
             "gone-aside",
             "gone-id",
             "gone-label",
             "name-taken",
             "name-taken-exit",
+            "name-taken-label",
+            "name-taken-root",
             "replaced",
             "stop",
             "hook-exit",
@@ -3579,17 +3616,26 @@ mod tests {
             match change {
                 "attach" => {}
                 "exit" => std::fs::write(resource.join("stops"), "").unwrap(),
+                // Exits after the attachment's own recheck, before the pane is opened.
+                "exit-late" => std::fs::write(resource.join("stops"), "3").unwrap(),
                 // Gone after the recheck that reads the ID next.
                 "gone-id" => std::fs::write(resource.join("vanishes"), "3").unwrap(),
-                // Gone before the label read, which fails as an inspect error.
+                // Gone before the label read.
                 "gone-label" => std::fs::write(resource.join("vanishes"), "0").unwrap(),
-                // The ID read finds nothing, and the name is held again right after.
+                // The ID read finds nothing, and a new ID holds the name right after.
                 "name-taken" | "name-taken-exit" => {
                     std::fs::write(resource.join("id-misses"), "").unwrap();
                     if change == "name-taken-exit" {
                         std::fs::write(resource.join("stops"), "100").unwrap();
                     }
                 }
+                // Admission reads the agent label once. Fail its next read, inside the
+                // attachment, and reuse the name before a fallback existence probe.
+                "name-taken-label" => {
+                    std::fs::write(resource.join("label-misses"), "1").unwrap();
+                }
+                // The same for the workspace label, which is read by ID.
+                "name-taken-root" => std::fs::write(resource.join("root-misses"), "").unwrap(),
                 "handoff" => {
                     store
                         .storage()
@@ -3707,6 +3753,14 @@ mod tests {
                 }
                 let error = opened.err().expect(change);
                 assert!(!terminal.has_container_terminal(), "{change}");
+                let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
+                assert!(
+                    calls.lines().all(|line| !matches!(
+                        line.split_whitespace().next(),
+                        Some("start" | "stop" | "run" | "create" | "rename" | "rm" | "exec")
+                    )),
+                    "{change}: {calls}"
+                );
                 if matches!(change, "handoff" | "hook-handoff") {
                     assert_eq!(
                         error.downcast_ref::<crate::session::LifecycleReservationError>(),
@@ -3721,17 +3775,9 @@ mod tests {
                         "true",
                         "{change}"
                     );
-                    let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
                     if change == "handoff" {
                         assert!(calls.is_empty(), "{change}: {calls}");
                     }
-                    assert!(
-                        calls.lines().all(|line| !matches!(
-                            line.split_whitespace().next(),
-                            Some("start" | "stop" | "run" | "create" | "rename" | "rm")
-                        )),
-                        "{change}: {calls}"
-                    );
                     assert!(store.storage().load().unwrap()[0]
                         .terminal_handoff
                         .is_some());
@@ -3739,8 +3785,30 @@ mod tests {
                     let refused = error.is::<crate::session::ContainerNotAttachable>();
                     assert!(refused, "{change}: {error:#}");
                     assert_eq!(generation(), entry, "{change}");
-                    let kept_running = ["gone-id", "gone-label", "name-taken", "replaced"];
-                    if change != "gone-aside" && !kept_running.contains(&change) {
+                    assert!(store.storage().load().unwrap()[0]
+                        .terminal_handoff
+                        .is_none());
+                    if change.starts_with("name-taken") {
+                        let reused = resource.with_file_name("built-original-reused");
+                        assert!(!resource.exists(), "{change}: the original ID is gone");
+                        let name = std::fs::read_to_string(reused.join("name")).unwrap();
+                        assert_eq!(
+                            name,
+                            instance.sandbox_info.as_ref().unwrap().container_name,
+                            "{change}: a different ID holds the same name"
+                        );
+                        let running = std::fs::read_to_string(reused.join("running")).unwrap();
+                        assert_eq!(
+                            running,
+                            if change == "name-taken-exit" {
+                                "false"
+                            } else {
+                                "true"
+                            },
+                            "{change}: the replacement was not started or stopped"
+                        );
+                    } else if !["gone-aside", "gone-id", "gone-label", "replaced"].contains(&change)
+                    {
                         let running = std::fs::read_to_string(resource.join("running")).unwrap();
                         assert_eq!(running, "false", "{change}: not restarted");
                     }
@@ -3825,6 +3893,7 @@ mod tests {
             ("running", false, "leftover"),
             ("running", false, "live"),
             ("starting", false, "live"),
+            ("running", false, "gone"),
             ("absent", false, "stopped"),
         ] {
             let case = format!("worker={worker} swap={swap} container={container}");
@@ -3847,6 +3916,9 @@ mod tests {
                 std::fs::write(old.join("agent"), identity).unwrap();
                 if container == "exits" {
                     std::fs::write(old.join("stops"), "").unwrap();
+                } else if container == "gone" {
+                    // Gone at the workspace check's label read, then the name is held again.
+                    std::fs::write(old.join("label-misses"), "0").unwrap();
                 } else if container == "leftover" {
                     std::fs::create_dir(&leftover).unwrap();
                     std::fs::write(leftover.join("name"), format!("old-{name}")).unwrap();
@@ -3885,6 +3957,13 @@ mod tests {
             instance.view = crate::session::View::Terminal;
             instance.terminal_destination_preflight = true;
             let ensured = ensure_container_for_session(store.clone(), instance, exclusion).await;
+            if container == "gone" {
+                let error = ensured.err().expect(&case);
+                assert!(error.is::<AgentStarting>(), "{case}: {error:#}");
+                let reused = runtime.path().join("resources/old-reused");
+                assert!(reused.join("layer").exists(), "{case}");
+                continue;
+            }
             if matches!(container, "leftover" | "live" | "stopped") {
                 let (sandbox, _exclusion) = ensured.expect(&case);
                 assert_eq!(

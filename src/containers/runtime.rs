@@ -479,9 +479,9 @@ impl ContainerRuntime {
             .probe_output(&mut cmd)
             .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
         if !output.status.success() {
-            return Err(DockerError::InspectFailed(
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            ));
+            self.base
+                .classify_probe_failure(&String::from_utf8_lossy(&output.stderr))?;
+            return Err(DockerError::ContainerNotFound(name.to_string()));
         }
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => {
@@ -515,9 +515,9 @@ impl ContainerRuntime {
             .probe_output(&mut cmd)
             .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
         if !output.status.success() {
-            return Err(DockerError::InspectFailed(
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            ));
+            self.base
+                .classify_probe_failure(&String::from_utf8_lossy(&output.stderr))?;
+            return Err(DockerError::ContainerNotFound(name.to_string()));
         }
         let labels: Option<std::collections::HashMap<String, String>> =
             serde_json::from_slice(&output.stdout)
@@ -528,10 +528,13 @@ impl ContainerRuntime {
     /// Read actual runtime configuration, not desired create arguments.
     pub(crate) fn inspect_container(&self, name_or_id: &str) -> Result<Option<InspectedContainer>> {
         let args = ["container", "inspect", name_or_id];
-        let value = self.inspect_json(match self.kind {
-            RuntimeKind::Docker | RuntimeKind::Podman => &args,
-            RuntimeKind::AppleContainer => &args[1..],
-        })?;
+        let value = self.inspect_json(
+            match self.kind {
+                RuntimeKind::Docker | RuntimeKind::Podman => &args,
+                RuntimeKind::AppleContainer => &args[1..],
+            },
+            Some(name_or_id),
+        )?;
         let mut inspected = match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => Self::parse_inspected_container(&value)?,
             RuntimeKind::AppleContainer => Self::parse_apple_inspected_container(&value)?,
@@ -553,14 +556,18 @@ impl ContainerRuntime {
         Ok(Some(inspected))
     }
 
-    fn inspect_json(&self, args: &[&str]) -> Result<Value> {
+    /// Only container probes carry a name whose proven absence must survive later probes.
+    fn inspect_json(&self, args: &[&str], container: Option<&str>) -> Result<Value> {
         let mut command = self.base.command();
         command.args(args);
         let output = self.base.probe_output(&mut command)?;
         if !output.status.success() {
-            return Err(DockerError::InspectFailed(
-                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            ));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if let Some(name) = container {
+                self.base.classify_probe_failure(&stderr)?;
+                return Err(DockerError::ContainerNotFound(name.to_string()));
+            }
+            return Err(DockerError::InspectFailed(stderr.trim().to_owned()));
         }
         serde_json::from_slice(&output.stdout)
             .map_err(|error| DockerError::InspectFailed(error.to_string()))
@@ -968,7 +975,7 @@ impl ContainerRuntime {
             _ if engine.local_mounts => HostFiles::Same,
             _ => {
                 let args = ["system", "connection", "list", "--format", "json"];
-                let connections = self.inspect_json(&args).unwrap_or_default();
+                let connections = self.inspect_json(&args, None).unwrap_or_default();
                 let machine = connections.as_array().is_some_and(|connections| {
                     connections.iter().any(|connection| {
                         connection["URI"] == engine.endpoint.as_str()
@@ -987,7 +994,7 @@ impl ContainerRuntime {
     /// Whether the runtime made the volume `name` for a container that asked for an unnamed
     /// one. Only Podman says so.
     fn is_anonymous_volume(&self, name: &str) -> bool {
-        let volume = self.inspect_json(&["volume", "inspect", name]);
+        let volume = self.inspect_json(&["volume", "inspect", name], None);
         volume.is_ok_and(|volume| volume[0]["Anonymous"] == true)
     }
 
@@ -1032,7 +1039,7 @@ impl ContainerRuntime {
     fn mounted(&self, name: &str, own: bool) -> Result<Vec<Mounted>> {
         let docker = self.kind != RuntimeKind::AppleContainer;
         let args = ["container", "inspect", name];
-        let value = self.inspect_json(if docker { &args } else { &args[1..] })?;
+        let value = self.inspect_json(if docker { &args } else { &args[1..] }, Some(name))?;
         Self::reported_mounts(&value, docker, own)
     }
 
@@ -1119,7 +1126,7 @@ impl ContainerRuntime {
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => self.inspect_env(name),
             RuntimeKind::AppleContainer => {
-                Self::apple_container_env(&self.inspect_json(&["inspect", name])?)
+                Self::apple_container_env(&self.inspect_json(&["inspect", name], Some(name))?)
             }
         }
     }
@@ -1145,8 +1152,8 @@ impl ContainerRuntime {
                 })
             }
             RuntimeKind::AppleContainer => {
-                let container = self.inspect_json(&["inspect", name])?;
-                let image = self.inspect_json(&["image", "inspect", image])?;
+                let container = self.inspect_json(&["inspect", name], Some(name))?;
+                let image = self.inspect_json(&["image", "inspect", image], None)?;
                 // Apple Container does not mount the volumes an image declares.
                 Ok(FreshImage {
                     env: Self::apple_image_env(&container, &image)?,
@@ -1182,9 +1189,12 @@ impl ContainerRuntime {
             .probe_output(&mut cmd)
             .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
         if !output.status.success() {
-            return Err(DockerError::InspectFailed(
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            ));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if object == "container" {
+                self.base.classify_probe_failure(&stderr)?;
+                return Err(DockerError::ContainerNotFound(name.to_string()));
+            }
+            return Err(DockerError::InspectFailed(stderr.trim().to_string()));
         }
         Ok(output.stdout)
     }
@@ -1530,6 +1540,49 @@ mod tests {
             kind: RuntimeKind::Docker,
         };
         (dir, runtime)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel]
+    fn only_container_inspect_readers_preserve_proven_absence() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let name = "aoe-sandbox-absent";
+        for (stderr, missing) in [
+            ("No such container: aoe-sandbox-absent", true),
+            ("permission denied", false),
+            ("Cannot connect to the Docker daemon", false),
+            ("internal server error", false),
+        ] {
+            let (_dir, runtime) = digest_runtime(&format!("echo '{stderr}' >&2\nexit 1"));
+            for error in [
+                runtime.inspect_container_label(name, "key").unwrap_err(),
+                runtime
+                    .inspect_container_label_presence(name, "key")
+                    .unwrap_err(),
+                runtime.inspect_container(name).unwrap_err(),
+                runtime.inspect_env(name).unwrap_err(),
+            ] {
+                assert_eq!(
+                    matches!(error, DockerError::ContainerNotFound(_)),
+                    missing,
+                    "{stderr}: {error}"
+                );
+                if let DockerError::ContainerNotFound(found) = error {
+                    assert_eq!(found, name);
+                }
+            }
+            assert!(matches!(
+                runtime.fresh_image(name, "image"),
+                Err(DockerError::InspectFailed(_))
+            ));
+            for object in ["image", "volume"] {
+                assert!(matches!(
+                    runtime.inspect_json(&[object, "inspect", "object"], None),
+                    Err(DockerError::InspectFailed(_))
+                ));
+            }
+        }
     }
 
     #[cfg(unix)]

@@ -187,12 +187,18 @@ pub struct ContainerNotAttachable;
 /// Refuses an attach whose container went away outside AoE, between two probes of it.
 pub(super) fn refuse_if_gone<T>(container: &DockerContainer, attach: Result<T>) -> Result<T> {
     attach.map_err(|error| {
-        // A not-found answer stands even if another container has taken the name since.
-        // A label or inspect probe does not say that, so the name is asked again.
+        // A not-found answer for this name stands even if another container has taken it
+        // since. One for another name (a `--volumes-from` source) or an inconclusive
+        // failure says nothing about this container, so it is asked again.
         let gone = match error.downcast_ref::<containers::error::DockerError>() {
-            Some(containers::error::DockerError::ContainerNotFound(_)) => true,
+            Some(containers::error::DockerError::ContainerNotFound(name))
+                if *name == container.name =>
+            {
+                true
+            }
             Some(
-                containers::error::DockerError::InspectFailed(_)
+                containers::error::DockerError::ContainerNotFound(_)
+                | containers::error::DockerError::InspectFailed(_)
                 | containers::error::DockerError::IoError(_),
             ) => matches!(container.exists(), Ok(false)),
             _ => false,
@@ -2543,6 +2549,26 @@ impl Instance {
 mod tests {
     use super::*;
     use crate::session::config::SharedCredentialMode;
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn another_containers_absence_does_not_refuse_the_attach() {
+        use std::os::unix::fs::PermissionsExt;
+        let _app = crate::session::test_support::isolate_app_dir();
+        let bin = tempfile::tempdir().unwrap();
+        let docker = bin.path().join("docker");
+        // Every container the runtime is asked about exists.
+        std::fs::write(&docker, "#!/bin/sh\necho '[]'\n").unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::path_prepended(bin.path());
+        let container = DockerContainer::from_session_id("attached");
+        for (missing, refused) in [(container.name.as_str(), true), ("volume-source", false)] {
+            let error = containers::error::DockerError::ContainerNotFound(missing.into());
+            let error = refuse_if_gone::<()>(&container, Err(error.into())).unwrap_err();
+            assert_eq!(error.is::<ContainerNotAttachable>(), refused, "{missing}");
+        }
+    }
 
     #[test]
     #[serial_test::serial]

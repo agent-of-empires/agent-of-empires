@@ -530,8 +530,11 @@ impl Instance {
             // the probe above.
             let container = if let Some(id) = &admitted {
                 let container = self.attach_to_running_container_in(store, hook)?;
+                // It may have exited while being prepared, and keeps its ID when it does.
+                let still_attached =
+                    || -> Result<bool> { Ok(container.is_running()? && container.id()? == *id) };
                 anyhow::ensure!(
-                    refuse_if_gone(&container, container.id().map_err(Into::into))? == *id,
+                    refuse_if_gone(&container, still_attached())?,
                     crate::session::ContainerNotAttachable
                 );
                 container

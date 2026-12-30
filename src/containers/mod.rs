@@ -259,11 +259,19 @@ impl DockerContainer {
     }
 
     /// Read from `id`, the immutable ID, so it describes the container that ID names.
+    /// That is this container, so its absence is reported under this name.
     pub fn workspace_root_identity(
         &self,
         id: &str,
     ) -> Result<Option<crate::session::DirectoryIdentity>> {
-        self.runtime.workspace_root_identity(id)
+        self.runtime
+            .workspace_root_identity(id)
+            .map_err(|error| match error {
+                error::DockerError::ContainerNotFound(_) => {
+                    error::DockerError::ContainerNotFound(self.name.clone())
+                }
+                error => error,
+            })
     }
 
     pub fn agent_tool_matches(&self, identity: &str) -> Result<Option<bool>> {
