@@ -368,9 +368,17 @@ describe("live message batching (#8578)", () => {
     vi.useFakeTimers();
     hide?.();
     const hook = await openSession("sess-batch");
+    const control = { kind: "reduced_state", state: { pending_approvals: [], pending_elicitations: [] } };
+    lastSocket().deliver(control);
+    // The Daemon's three messages per thought: a snapshot that applied at once would empty the buffer each time.
+    const thought = (id: string, seq: number) => {
+      lastSocket().deliver({ session_id: "sess-batch", seq, event: { AgentThoughtChunk: { text: id } } });
+      lastSocket().deliver(control);
+      lastSocket().deliver(delta(id, seq));
+    };
 
-    lastSocket().deliver(delta("a", 1));
-    lastSocket().deliver(delta("b", 2));
+    thought("a", 1);
+    thought("b", 2);
     expect(ids(hook)).toEqual([]);
     act(() => void elapse());
     expect(ids(hook)).toEqual(["a", "b"]);

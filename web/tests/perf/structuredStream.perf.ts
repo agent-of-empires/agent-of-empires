@@ -243,6 +243,7 @@ for (let run = 1; run <= RUNS; run++) {
 
     const rowsHeld = socket.deltas;
     socket.deltas = 0;
+    socket.lagged = 0;
     const result = await measureTurn(page, serve, BURST_CHUNKS, async () => {
       await expect(page.getByText(MEASURED_DONE)).toBeAttached({ timeout: 180_000 });
       await expect(stopButton(page)).toBeHidden({ timeout: 30_000 });
