@@ -1175,12 +1175,14 @@ pub(crate) async fn trigger_resume_observing(
             if let Err(error) =
                 close_orphaned_turn(&service, reservation.lease(), AdoptDecision::FreshSpawn).await
             {
+                tracing::debug!(target: "acp.supervisor", session = %target.id, %error,
+                    "reserved resume did not settle the prior turn");
                 if let Some(reply) = stop_refused {
                     let _ = reply.send(error);
                 }
                 return;
             }
-            let Ok(req) = prepare_launch(
+            let req = match prepare_launch(
                 &service,
                 &target,
                 origin,
@@ -1188,8 +1190,13 @@ pub(crate) async fn trigger_resume_observing(
                 reservation.lease(),
             )
             .await
-            else {
-                return;
+            {
+                Ok(req) => req,
+                Err(reason) => {
+                    tracing::debug!(target: "acp.supervisor", session = %target.id, ?reason,
+                        "reserved resume ended during launch preparation");
+                    return;
+                }
             };
             let agent = req.agent.clone();
             match service.acp_supervisor.spawn_inner(req, reservation).await {
@@ -1203,7 +1210,11 @@ pub(crate) async fn trigger_resume_observing(
                         let _ = reply.send(error);
                     }
                 }
-                Err(e) => report_spawn_failure(&service, &target, &agent, &e).await,
+                Err(error) => {
+                    tracing::debug!(target: "acp.supervisor", session = %target.id, %error,
+                        "reserved resume did not install a worker");
+                    report_spawn_failure(&service, &target, &agent, &error).await;
+                }
             }
         },
     );

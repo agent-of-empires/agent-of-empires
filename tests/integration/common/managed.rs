@@ -2465,6 +2465,18 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         original: &ManagedClient,
         replacement: &ManagedClient,
     ) -> Arc<crate::acp::establishment::NativeEstablishmentReceipt> {
+        self.observe_crash_replacement_from(original, &original.lease, replacement)
+            .await
+    }
+
+    /// The adopting lease owns control; the original launcher owns the Child.
+    #[cfg(unix)]
+    pub(crate) async fn observe_crash_replacement_from(
+        &self,
+        original: &ManagedClient,
+        physical: &Lease,
+        replacement: &ManagedClient,
+    ) -> Arc<crate::acp::establishment::NativeEstablishmentReceipt> {
         use crate::acp::establishment::EstablishmentTarget;
 
         let retirement = &original.retirement;
@@ -2474,14 +2486,18 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         assert_ne!(original.lease, replacement.lease);
         let owner = original.lease.spawned_runner().expect("original runner");
         assert_eq!(retirement.target.identity, Some(owner));
+        assert_eq!(physical.session_id(), original.id);
+        assert_eq!(physical.spawned_runner(), Some(owner));
+        let launch = self
+            .retirements
+            .iter()
+            .find(|candidate| candidate.target.lease.as_ref() == Some(physical))
+            .expect("the exact original constructor is tracked");
 
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            retirement.wait_original_constructor(),
-        )
-        .await
-        .expect("the predecessor's original constructor completed");
-        let mut waited = original.lease.test_child_wait_completed();
+        tokio::time::timeout(Duration::from_secs(5), launch.wait_original_constructor())
+            .await
+            .expect("the predecessor's original constructor completed");
+        let mut waited = physical.test_child_wait_completed();
         let outcome =
             tokio::time::timeout(Duration::from_secs(5), waited.wait_for(Option::is_some))
                 .await
@@ -2493,7 +2509,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             owner.birth_fingerprint.expect("attested predecessor"),
         )
         .await;
-        let native = self.original_native_proof(&original.lease);
+        let native = self.original_native_proof(physical);
         assert_eq!(native.runner, owner);
         wait_original_reaped(
             native.pid,
@@ -2506,10 +2522,20 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         assert!(!original.lease.stop_completion_pending());
         assert!(previous.binding_checkpoint().is_none());
         assert!(!previous.binding_checkpoint_delegated());
-        let previous = previous
+        let previous = physical
+            .retirement()
             .establishment_projection()
-            .and_then(|projection| projection.applied())
+            .expect("the original launcher retained its projection");
+        let previous_receipt = previous.receipt_snapshot().expect("original receipt");
+        assert_eq!(
+            previous_receipt.attempt.producer,
+            Some(physical.producer_id())
+        );
+        assert_eq!(previous_receipt.owner, owner);
+        let previous = previous
+            .applied()
             .expect("the predecessor already applied its original result");
+        assert_eq!(previous.attempt_id, previous_receipt.attempt.id);
 
         let projection = replacement.client.establishment_projection().unwrap();
         let receipt = projection.receipt_snapshot().expect("replacement receipt");

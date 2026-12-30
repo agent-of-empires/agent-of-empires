@@ -28,6 +28,58 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
         .expect("actual recovery boundary completes")
 }
 
+/// Drive the daemon's automatic recovery after the predecessor's drain moves on.
+pub(super) async fn reconcile_until<T>(
+    state: &Arc<crate::server::AppState>,
+    predecessor: &crate::acp::runner_lifecycle::Lease,
+    witness: impl Future<Output = T>,
+) -> T {
+    use crate::server::acp_reconciler::{reconcile_acp_workers, ReapCadence};
+
+    // Do not count the outgoing worker as an attempted resume. Its drain
+    // either starts the retained construction or gives up the old lease.
+    while state
+        .acp_supervisor
+        .current_lease(predecessor.session_id())
+        .as_ref()
+        == Some(predecessor)
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let mut attempted = Default::default();
+    let mut cadence = ReapCadence::default();
+    let mut respawn_history = Default::default();
+    let mut parked = Default::default();
+    let mut deferred = Default::default();
+    let mut stop_notified = Default::default();
+    tokio::pin!(witness);
+    loop {
+        let tick = Box::pin(reconcile_acp_workers(
+            state,
+            &mut attempted,
+            &mut cadence,
+            &mut respawn_history,
+            &mut parked,
+            &mut deferred,
+            &mut stop_notified,
+        ));
+        tokio::pin!(tick);
+        tokio::select! {
+            result = &mut witness => {
+                // In-flight reconciliation keeps its real construction custody.
+                tick.await;
+                return result;
+            }
+            () = &mut tick => {}
+        }
+        tokio::select! {
+            result = &mut witness => return result,
+            () = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    }
+}
+
 #[derive(Clone)]
 struct OriginalPrompt {
     request: Value,
@@ -1272,6 +1324,7 @@ async fn cancel_grace_escalates_local_and_adopted_turns_after_pane_closes() {
         Box::pin(async move {
             let mut runner = Runner::new(scope).await;
             let original = runner.start("cancel ignored across pane closure").await;
+            let physical = runner.client.lease.clone();
             if adopted {
                 runner = runner.adopt(scope, &original).await;
             }
@@ -1350,7 +1403,7 @@ async fn cancel_grace_escalates_local_and_adopted_turns_after_pane_closes() {
             }
 
             let sid = runner.sid.clone();
-            let (report_load, loaded) = oneshot::channel();
+            let (report_load, mut loaded) = oneshot::channel();
             let mut report_load = Some(report_load);
             let (config, replacement_peer) = scope.native_peer(
                 runner.directory.path().into(),
@@ -1389,41 +1442,6 @@ async fn cancel_grace_escalates_local_and_adopted_turns_after_pane_closes() {
                 .await
                 .expect("the original SDK task closed after the durable Stop")
                 .unwrap();
-            let load_id = tokio::time::timeout(Duration::from_secs(15), async {
-                tokio::pin!(loaded);
-                loop {
-                    tokio::select! {
-                        result = &mut loaded => break result.expect("replacement issued retained Load"),
-                        frame = frames.recv() => {
-                            let frame = frame.unwrap();
-                            if frame.session_id != id {
-                                continue;
-                            }
-                            if let Event::AgentStartupError { message, .. } = frame.event.as_ref() {
-                                panic!("retained Load was refused after Stop: {message}");
-                            }
-                        }
-                    }
-                }
-            })
-            .await
-            .unwrap_or_else(|_| {
-                let current = scope.state.acp_supervisor.current_lease(&id);
-                panic!(
-                    "no retained Load after SDK close: lease={}, Child wait pending={}, replacement requests={:?}",
-                    match current {
-                        Some(lease) if lease == runner.client.lease => "original",
-                        Some(_) => "replacement",
-                        None => "none",
-                    },
-                    runner.client.lease.owned_child_wait_pending(),
-                    replacement_peer.requests(),
-                );
-            });
-            let lease = scope.state.acp_supervisor.current_lease(&id).unwrap();
-            assert_ne!(lease, runner.client.lease);
-            let replacement_owner = lease.spawned_runner().expect("attested replacement");
-            assert_ne!(replacement_owner, owner);
             let storage = Storage::open_unwatched("test").unwrap();
             let row = || {
                 storage
@@ -1433,58 +1451,91 @@ async fn cancel_grace_escalates_local_and_adopted_turns_after_pane_closes() {
                     .find(|row| row.id == id)
                     .unwrap()
             };
-            let pending = row();
-            assert_eq!(pending.lifecycle_generation, generation);
-            assert_eq!(pending.acp_session_id.as_deref(), Some(runner.sid.as_str()));
-            let Some(AcpEstablishment::Pending {
-                attempt,
-                dispatch: Some(EstablishmentDispatch::MayHaveIssuedBy(dispatched_by)),
-            }) = pending.acp_establishment
-            else {
-                panic!("replacement must dispatch under its own durable Load attempt");
-            };
-            assert_eq!(dispatched_by, replacement_owner);
-            assert_ne!(attempt.id, original.origin.attempt_id);
-            assert_eq!(attempt.producer, Some(lease.producer_id()));
-            assert_eq!(attempt.generation, generation);
-            assert_eq!(
-                attempt.target,
-                EstablishmentTarget::Load {
-                    session_id: runner.sid.clone(),
-                    import: false,
-                }
-            );
-            replacement_peer
-                .send(json!({"jsonrpc":"2.0","id":load_id,"result":{}}))
-                .await;
-            bounded(async {
-                loop {
-                    let frame = frames.recv().await.unwrap();
-                    if frame.session_id != id {
-                        continue;
-                    }
-                    match frame.event.as_ref() {
-                        Event::AgentStartupError { message, .. } => {
-                            panic!("unexpected replacement startup failure: {message}");
+            let (lease, attempt) = timeout(
+                BOUND,
+                Box::pin(reconcile_until(&scope.state, &runner.client.lease, async {
+                    let load_id = loop {
+                        tokio::select! {
+                            result = &mut loaded => break result.expect("replacement issued retained Load"),
+                            frame = frames.recv() => {
+                                let frame = frame.unwrap();
+                                if frame.session_id == id {
+                                    if let Event::AgentStartupError { message, .. } = frame.event.as_ref() {
+                                        panic!("retained Load was refused after Stop: {message}");
+                                    }
+                                }
+                            }
                         }
-                        Event::AcpSessionAssigned {
-                            acp_session_id,
-                            connection_ready: true,
-                            ..
-                        } if frame.worker_generation == Some(lease.epoch()) => {
-                            assert_eq!(acp_session_id, &runner.sid);
-                            break;
+                    };
+                    let lease = scope.state.acp_supervisor.current_lease(&id).unwrap();
+                    assert_ne!(lease, runner.client.lease);
+                    let replacement_owner = lease.spawned_runner().expect("attested replacement");
+                    assert_ne!(replacement_owner, owner);
+                    let pending = row();
+                    assert_eq!(pending.lifecycle_generation, generation);
+                    assert_eq!(pending.acp_session_id.as_deref(), Some(runner.sid.as_str()));
+                    let Some(AcpEstablishment::Pending {
+                        attempt,
+                        dispatch: Some(EstablishmentDispatch::MayHaveIssuedBy(dispatched_by)),
+                    }) = pending.acp_establishment
+                    else {
+                        panic!("replacement must dispatch under its own durable Load attempt");
+                    };
+                    assert_eq!(dispatched_by, replacement_owner);
+                    assert_ne!(attempt.id, original.origin.attempt_id);
+                    assert_eq!(attempt.producer, Some(lease.producer_id()));
+                    assert_eq!(attempt.generation, generation);
+                    assert_eq!(
+                        attempt.target,
+                        EstablishmentTarget::Load {
+                            session_id: runner.sid.clone(),
+                            import: false,
                         }
-                        _ => {}
+                    );
+                    replacement_peer
+                        .send(json!({"jsonrpc":"2.0","id":load_id,"result":{}}))
+                        .await;
+                    loop {
+                        let frame = frames.recv().await.unwrap();
+                        if frame.session_id != id {
+                            continue;
+                        }
+                        match frame.event.as_ref() {
+                            Event::AgentStartupError { message, .. } => {
+                                panic!("unexpected replacement startup failure: {message}");
+                            }
+                            Event::AcpSessionAssigned {
+                                acp_session_id,
+                                connection_ready: true,
+                                ..
+                            } if frame.worker_generation == Some(lease.epoch()) => {
+                                assert_eq!(acp_session_id, &runner.sid);
+                                break (lease, attempt);
+                            }
+                            _ => {}
+                        }
                     }
-                }
-            })
-            .await;
+                })),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                let current = scope.state.acp_supervisor.current_lease(&id);
+                panic!(
+                    "retained successor did not become ready after SDK close (adopted={adopted}, named={named}): lease={}, original Child wait pending={}, replacement requests={:?}",
+                    match current {
+                        Some(lease) if lease == runner.client.lease => "original",
+                        Some(_) => "replacement",
+                        None => "none",
+                    },
+                    physical.owned_child_wait_pending(),
+                    replacement_peer.requests(),
+                );
+            });
             let replacement = scope.observe_external_resume(id.clone(), frames).await;
             assert_eq!(replacement.lease, lease);
             replacement.ready().await;
             let receipt = scope
-                .observe_crash_replacement(&runner.client, &replacement)
+                .observe_crash_replacement_from(&runner.client, &physical, &replacement)
                 .await;
             assert_eq!(receipt.attempt.as_ref(), attempt.as_ref());
             assert_eq!(

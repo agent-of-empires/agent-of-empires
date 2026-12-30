@@ -1300,7 +1300,9 @@ fn session_edit_error(
         return session_not_found();
     }
     if error.downcast_ref::<EstablishmentRefusal>() == Some(&EstablishmentRefusal::Unresolved) {
-        let message = "Resolve the conversation before moving this session to another worktree directory or profile";
+        let message = "The session edit was not applied because its conversation is not ready. \
+            If the agent is starting, wait and try again. Otherwise, check the web dashboard \
+            for Retry or Start fresh before retrying the edit.";
         return if typed_worktree_errors {
             api_error_with_code_header(ApiErrorCode::WorktreeEditConflict, message)
         } else {

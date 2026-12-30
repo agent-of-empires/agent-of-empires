@@ -248,6 +248,19 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
     if !drained {
         return Some(check);
     }
+    // What allows a restart may have changed since the change was found.
+    match reload_selection(state, id).await {
+        ReloadSelection::Connecting => return Some(check),
+        ReloadSelection::Saved if launch_context_refusal(id).is_none() => {}
+        _ => {
+            check.changed = false;
+            return Some(check);
+        }
+    }
+    if !idle_current_worker(state, &lease).await {
+        return Some(check);
+    }
+    // Missing save evidence only explains a delay once the current worker is idle and usable.
     if !supervisor.has_native_save_evidence(&lease).await {
         if !check.announced {
             check.announced = supervisor.publish_notice(
@@ -259,18 +272,6 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
             );
         }
         check.not_before = Some(Instant::now() + UNANSWERED_RETRY);
-        return Some(check);
-    }
-    // What allows a restart may have changed since the change was found.
-    match reload_selection(state, id).await {
-        ReloadSelection::Connecting => return Some(check),
-        ReloadSelection::Saved if launch_context_refusal(id).is_none() => {}
-        _ => {
-            check.changed = false;
-            return Some(check);
-        }
-    }
-    if !idle_current_worker(state, &lease).await {
         return Some(check);
     }
     // Reverted while the session was busy.
@@ -507,21 +508,72 @@ mod tests {
     }
 
     async fn saved_reload_session(scope: &mut ManagedScope, label: &str) -> ManagedControlSession {
+        // The managed harness does not run the daemon's status and capability listener.
+        let state = scope.state.clone();
+        let listener =
+            scope.spawn_helper(crate::server::acp_events::acp_event_listener(state.clone()));
         let mut live = managed_control_session(scope, label, "claude", None).await;
+        let id = live.id().to_owned();
+        let wait_for_status = async |status| {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if state.instances.read().await.iter().any(|row| {
+                        row.id == id
+                            && row.status == status
+                            && row.acp_load_session_capable == Some(true)
+                    }) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("the Native listener must project {status:?} and Load capability")
+            });
+        };
         let request = live.start_prompt("establish a saved conversation").await;
+        wait_for_status(Status::Running).await;
         live.save_claude_transcript();
         live.finish_prompt(&request, None).await;
-        let id = live.id();
+        wait_for_status(Status::Idle).await;
+        listener.abort();
+        let _ = listener.await;
+
         let lease = &live.client.lease;
-        let supervisor = &live.state.acp_supervisor;
-        supervisor.flush_session_events(id).await.unwrap();
+        let supervisor = &state.acp_supervisor;
+        supervisor.flush_session_events(&id).await.unwrap();
+        // Wait for the idle projection to release its fence, and verify the stop's durable input.
+        let native = lease.native_scope().unwrap().unwrap();
+        let sid = live.sid.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = native
+                .fence
+                .lock_observation_matching(|row| {
+                    has_saved_load(row)
+                        && row.acp_session_id.as_deref() == Some(sid.as_str())
+                        && row.queued_prompts.is_empty()
+                        && row.launch_is_finalized()
+                        && native
+                            .choice
+                            .as_ref()
+                            .is_some_and(|choice| choice.matches(row))
+                })
+                .expect("the same saved Native choice is on disk");
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            state.acp_event_store.holds_live_work(&id).unwrap(),
+            Known(false)
+        );
         assert!(supervisor.has_native_save_evidence(lease).await);
         assert!(matches!(
-            reload_selection(&live.state, id).await,
+            reload_selection(&state, &id).await,
             ReloadSelection::Saved
         ));
-        assert_eq!(launch_context_refusal(id), None);
-        assert!(idle_current_worker(&live.state, lease).await);
+        assert_eq!(launch_context_refusal(&id), None);
+        assert!(idle_current_worker(&state, lease).await);
         live
     }
 

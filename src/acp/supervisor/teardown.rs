@@ -3797,17 +3797,10 @@ mod tests {
         identity: RunnerIdentity,
         agent: &str,
     ) -> (Lease, tempfile::TempDir) {
-        use crate::acp::establishment::{
-            EstablishmentPostimage, NativeEstablishmentOutcome, NativeEstablishmentReceipt,
-            NativeReplayClosure,
-        };
-        use crate::session::capture::store;
-        let sid = "native";
         row.view = crate::session::View::Structured;
-        row.acp_session_id = Some(sid.into());
+        row.acp_session_id = Some("native".into());
         let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
-        let mut selected = row.clone();
-        let attempt = selected.arm_acp_establishment(&storage, None).unwrap();
+        let attempt = row.arm_acp_establishment(&storage, None).unwrap();
         row.acp_establishment = Some(AcpEstablishment::Applied {
             attempt_id: attempt.id,
         });
@@ -3817,46 +3810,9 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let saved = tempfile::tempdir().unwrap();
-        let layout = store::transcript_layout(agent).unwrap();
-        let transcript = store::transcript_path(layout, saved.path(), &row.project_path, sid);
-        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-        std::fs::write(transcript, b"{\"type\":\"user\"}\n").unwrap();
-        let postimage = EstablishmentPostimage {
-            attempt_id: attempt.id,
-            context: attempt.context,
-            choice: crate::acp::state::NativeBindingState::capture(&row),
-        };
-        let receipt = Arc::new(NativeEstablishmentReceipt {
-            attempt: Arc::new(attempt),
-            owner: identity,
-            store: Some(crate::session::ExecutionBinding {
-                agent: agent.into(),
-                stores: vec![saved.path().into()],
-                configuration: Vec::new(),
-                cwd: row.project_path.clone().into(),
-                cwd_filesystem: "host".into(),
-                filesystem: "host".into(),
-                exported_default_store: None,
-            }),
-            transcript_shared_with_cli: None,
-            outcome: NativeEstablishmentOutcome::Succeeded {
-                session_id: sid.into(),
-            },
-            replay: NativeReplayClosure {
-                notifications: 0,
-                closed: true,
-                lost: false,
-            },
-        });
-        let (client, _events) = AcpClient::fake_for_test(AcpSessionId(sid.into()));
-        let client = client.with_test_applied_receipt(receipt, postimage);
-        client.test_observe_native_ready();
-        let lease = supervisor
-            .test_install_handle(&row.id, client, WorkerKind::Attached, Some(identity))
-            .await;
-        supervisor.test_bind_native_scope(&lease, &row);
-        (lease, saved)
+        supervisor
+            .test_install_saved_attached(&row, identity, agent, attempt)
+            .await
     }
 
     #[tokio::test]

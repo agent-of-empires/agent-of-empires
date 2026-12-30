@@ -822,7 +822,7 @@ impl std::fmt::Debug for ProjectionState {
 }
 
 impl ProjectionState {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn for_applied_test(
         receipt: Arc<NativeEstablishmentReceipt>,
         postimage: EstablishmentPostimage,

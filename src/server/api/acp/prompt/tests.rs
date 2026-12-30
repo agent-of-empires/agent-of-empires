@@ -517,6 +517,7 @@ async fn initial_host_intent_obeys_applied_and_stop_before_native_issue() {
 async fn first_message_stop_keeps_its_exact_prompt_after_a_pane_closes() {
     use crate::acp::event_sender::EventScope;
     use crate::acp::protocol::AcpPromptObservation;
+    use crate::server::recovery_tests::reconcile_until;
     use serde_json::json;
 
     crate::server::managed::with_managed(|scope| {
@@ -612,28 +613,36 @@ async fn first_message_stop_keeps_its_exact_prompt_after_a_pane_closes() {
             assert_eq!(origin.owner, Some(owner));
             assert!(matches!(terminal.metadata.prompt_observation, Some(AcpPromptObservation::Written { .. })));
 
-            let next_epoch = tokio::time::timeout(Duration::from_secs(15), async {
-                loop {
-                    let frame = events.recv().await.unwrap();
-                    if frame.session_id != id {
-                        continue;
-                    }
-                    match frame.event.as_ref() {
-                        Event::AgentStartupError { message, .. } => {
-                            panic!("replacement could not load the first conversation: {message}");
+            let next_epoch = tokio::time::timeout(
+                Duration::from_secs(15),
+                Box::pin(reconcile_until(&live.state, &live.client.lease, async {
+                    loop {
+                        let frame = events.recv().await.unwrap();
+                        if frame.session_id != id {
+                            continue;
                         }
-                        Event::AcpSessionAssigned { acp_session_id, connection_ready: true, .. }
-                            if frame.worker_generation.is_some_and(|epoch| epoch != live.client.lease.epoch()) =>
-                        {
-                            assert_eq!(acp_session_id, &live.sid);
-                            break frame.worker_generation.unwrap();
+                        match frame.event.as_ref() {
+                            Event::AgentStartupError { message, .. } => {
+                                panic!("replacement could not load the first conversation: {message}");
+                            }
+                            Event::AcpSessionAssigned { acp_session_id, connection_ready: true, .. }
+                                if frame.worker_generation.is_some_and(|epoch| epoch != live.client.lease.epoch()) =>
+                            {
+                                assert_eq!(acp_session_id, &live.sid);
+                                break frame.worker_generation.unwrap();
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
-            })
+                })),
+            )
             .await
-            .expect("exact successor commits a ready retained conversation");
+            .unwrap_or_else(|_| {
+                panic!(
+                    "exact successor did not commit a ready retained conversation: {:?}",
+                    replacement_peer.requests(),
+                )
+            });
             let replacement = scope.observe_external_resume(id, events).await;
             assert_eq!(replacement.lease.epoch(), next_epoch);
             replacement.ready().await;

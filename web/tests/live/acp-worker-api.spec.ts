@@ -45,7 +45,13 @@ async function seedNativeTranscript(serve: ServeHandle, sessionId: string) {
 }
 
 test("DELETE /acp refuses terminal view and durably stops a structured worker", async ({ spawnServe }) => {
-  const { serve, sessionId } = await startAcpSession(spawnServe, { title: "acp-shutdown", tool: "claude" });
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "acp-shutdown",
+    tool: "claude",
+    seedFn: ({ env }) => {
+      env.AOE_LOG_LEVEL = "debug";
+    },
+  });
   const nativeSessionId = await seedNativeTranscript(serve, sessionId);
   expect((await postAcp(serve.baseUrl, sessionId, "/disable")).ok).toBeTruthy();
   const shutdown = () => fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp`, { method: "DELETE" });
@@ -76,8 +82,11 @@ test("DELETE /acp refuses terminal view and durably stops a structured worker", 
   await expect.poll(stoppedState).toEqual(stopped);
 
   const start = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/start`, { method: "POST" });
-  expect(start.ok).toBeTruthy();
+  expect(start.ok, `explicit Start: ${start.status} ${await start.text()}`).toBeTruthy();
   await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
+  await expect
+    .poll(async () => (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)?.acp_session_id)
+    .toBe(nativeSessionId);
   expect((await shutdown()).status).toBe(204);
   await expect.poll(stoppedState).toEqual(stopped);
 });

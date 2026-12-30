@@ -9166,6 +9166,9 @@ mod durable_stop_tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn internal_shutdown_idle_and_detach_do_not_commit_user_stop_admission() {
+        use crate::acp::establishment::AcpEstablishment;
+        use crate::acp::runner_lifecycle::RunnerIdentity;
+
         for reason in ["provider_switch", "idle", "detach"] {
             let _home = crate::session::test_support::isolate_app_dir();
             let project = tempfile::tempdir().unwrap();
@@ -9176,6 +9179,14 @@ mod durable_stop_tests {
             row.acp_session_id = Some(format!("retained-internal-{reason}"));
             row.resume_intent =
                 crate::session::ResumeIntent::Use(format!("retained-internal-{reason}"));
+            let attempt = (reason == "idle").then(|| {
+                let storage = Storage::new_unwatched("default").unwrap();
+                let attempt = row.arm_acp_establishment(&storage, None).unwrap();
+                row.acp_establishment = Some(AcpEstablishment::Applied {
+                    attempt_id: attempt.id,
+                });
+                attempt
+            });
             crate::server::test_support::seed_instances_on_disk_for_test(
                 "default",
                 vec![row.clone()],
@@ -9183,19 +9194,25 @@ mod durable_stop_tests {
             let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             let (mut runner, record) = live_runner(&row).await;
-            state
-                .acp_supervisor
-                .test_install_attached(
-                    &row.id,
-                    crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record),
-                )
-                .await;
+            let identity = RunnerIdentity::from_record(&record);
+            let _saved = if let Some(attempt) = attempt {
+                let (_, saved) = state
+                    .acp_supervisor
+                    .test_install_saved_attached(&row, identity, "claude", attempt)
+                    .await;
+                Some(saved)
+            } else {
+                state
+                    .acp_supervisor
+                    .test_install_attached(&row.id, identity)
+                    .await;
+                None
+            };
             match reason {
                 "provider_switch" => state.acp_supervisor.shutdown(&row.id).await.unwrap(),
                 "idle" => {
                     let (lease, activity_seq) =
                         state.acp_supervisor.idle_observation(&row.id).unwrap();
-                    state.acp_supervisor.test_bind_native_scope(&lease, &row);
                     let receipt = state
                         .session_service
                         .mark_idle_dormant(&row.id, lease.native_scope().unwrap().unwrap())

@@ -195,7 +195,10 @@ impl Drop for Shared {
 }
 
 impl Shared {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The shared connection binds per-connection channels to existing session state"
+    )]
     pub(super) fn new(
         event_tx: EventSender,
         session_label: String,

@@ -945,7 +945,7 @@ impl AcpClient {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn with_test_applied_receipt(
         mut self,
         receipt: Arc<crate::acp::establishment::NativeEstablishmentReceipt>,
@@ -1432,7 +1432,10 @@ impl AcpClient {
     /// split context or double-load a busy session. `in_flight_turn` lets the
     /// runner's cached completion finish the adopted turn, with a resume-idle
     /// fallback so the UI cannot stay "thinking".
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Adoption takes an existing session identity alongside transport and launch context"
+    )]
     pub async fn attach(
         socket_path: PathBuf,
         cwd: PathBuf,
