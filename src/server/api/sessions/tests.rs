@@ -4936,6 +4936,42 @@ async fn force_smart_rename_answers_a_terminal_session_with_its_row() {
     assert_eq!(row.id, id);
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn local_structured_smart_rename_needs_force_to_replace_a_manual_title() {
+    use crate::server::principal::Principal;
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    let project = tempfile::tempdir().unwrap();
+    let mut row = Instance::new("Manual title", project.path().to_str().unwrap());
+    row.view = crate::session::View::Structured;
+    row.tool = "claude".into();
+    row.source_profile = "default".into();
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row]);
+
+    for (force, error) in [(false, "name_not_default"), (true, "no_prompt")] {
+        let request = serde_json::from_value(serde_json::json!({
+            "profile": "default",
+            "force": force
+        }))
+        .unwrap();
+        let response = local_smart_rename(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(id.clone()),
+            Some(axum::Extension(Principal::LocalPeer { uid: 1000 })),
+            Json(request),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"], error);
+    }
+}
+
 /// A structured `fork_from` runs the agent of the row that recorded the
 /// conversation, since the TUI and web forks send only the parent's tool.
 #[test]

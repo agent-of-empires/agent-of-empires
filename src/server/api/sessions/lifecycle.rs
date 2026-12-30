@@ -1341,14 +1341,14 @@ async fn request_smart_rename(
     let basis = local
         .as_ref()
         .map(|_| RenameBasis::new(profile.clone(), title.clone(), structured));
-    if let Some(request) = local.filter(|_| !structured) {
+    let force = local.as_ref().is_none_or(|request| request.force);
+    if local.is_some() && !structured {
         let result =
-            smart_rename::run_terminal_smart_rename(&state, &profile, &id, request.force, basis)
-                .await;
+            smart_rename::run_terminal_smart_rename(&state, &profile, &id, force, basis).await;
         return smart_rename_response(&state, &id, result).await;
     }
 
-    // Manual requests bypass the setting and current-title gates; the worker revalidates all others.
+    // The worker checks the effective setting, including the project override.
     let resolved = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
         &profile,
         &config_path,
@@ -1357,7 +1357,7 @@ async fn request_smart_rename(
     if let Err(reason) = crate::session::smart_rename::check_eligible_with_declarations(
         true,
         true,
-        true,
+        force,
         &title,
         &tool,
         &config.smart_rename_agent,
@@ -1404,7 +1404,7 @@ async fn request_smart_rename(
                 state.clone(),
                 profile,
                 id.clone(),
-                true,
+                force,
             ),
         );
         return crate::server::runtime::accepted_session_mutation_response(&state, &id).await;
@@ -1422,16 +1422,14 @@ async fn request_smart_rename(
     };
     let context = crate::session::smart_rename::render_first_turn(&first_user_prompt, &agent_prose);
 
-    // Clear the attempted gate so try_smart_rename does not short-circuit on a
-    // prior failed attempt. Its inflight guard still prevents a concurrent run.
-    {
-        let mut attempted = state
+    if force {
+        state
             .smart_rename_attempted
             .lock()
-            .expect("smart_rename_attempted poisoned");
-        attempted.remove(&id);
+            .expect("smart_rename_attempted poisoned")
+            .remove(&id);
+        state.runtime.bump_projection();
     }
-    state.runtime.bump_projection();
 
     let result = smart_rename::run_structured_smart_rename(
         state.clone(),
@@ -1440,7 +1438,7 @@ async fn request_smart_rename(
             first_user_prompt,
             context,
         },
-        true,
+        force,
         basis,
     )
     .await;
