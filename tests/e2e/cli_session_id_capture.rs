@@ -184,9 +184,9 @@ fn install_reconstructing_fake_omp(
     let script = format!(
         "#!/bin/sh\n\
          control={control}; stale={stale}; store={store}\n\
-         if [ ! -f \"$control/launched-metadata\" ]; then\n\
-           : > \"$control/launched-metadata\"\n\
-           slot=metadata; sid={first}\n\
+         if [ ! -f \"$control/launched-cross-project\" ]; then\n\
+           : > \"$control/launched-cross-project\"\n\
+           slot=cross-project; sid={first}\n\
          else\n\
            slot=resident; sid={second}\n\
          fi\n\
@@ -201,7 +201,7 @@ fn install_reconstructing_fake_omp(
          mv \"$breadcrumb.tmp\" \"$breadcrumb\"\n\
          : > \"$control/ready-$slot\"\n\
          while [ ! -f \"$control/release-$slot\" ]; do sleep 0.05; done\n\
-         if [ \"$slot\" = metadata ]; then\n\
+         if [ \"$slot\" = cross-project ]; then\n\
            printf '%s\\n%s\\n' {old_cwd} \"$stale\" > \"$breadcrumb.tmp\"\n\
          else\n\
            fresh=\"$sessions_dir/2026-08-05T00-00-00-000Z_${{sid}}.jsonl\"\n\
@@ -231,12 +231,12 @@ fn omp_publications_are_not_captured_by_core() {
     let project = h.project_path();
     let old_project = h.home_path().join("unrelated-old-project");
     fs::create_dir_all(&old_project).expect("create unrelated old project");
-    let store = h.home_path().join("metadata-omp-store");
+    let store = h.home_path().join("cross-project-omp-store");
     install_reconstructing_fake_omp(&mut h, &store, &project, &old_project);
     let control = h.home_path().join("omp-control");
     write_project_omp_dotenv(&project, &store);
     for (slot, title) in [
-        ("metadata", "OmpCrossProject"),
+        ("cross-project", "OmpCrossProject"),
         // Same project, post-launch: what the removed built-in capture would have adopted.
         ("resident", "OmpResidentPublication"),
     ] {
