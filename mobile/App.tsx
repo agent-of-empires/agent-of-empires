@@ -24,6 +24,7 @@ import { askToLoad, Failed, ServerPage, type ServerPageHandle } from "./src/Serv
 import { AddServer, Initial, ServerSheet, type Panel } from "./src/ServerSheet";
 import { Sized, SizeProvider } from "./src/Sized";
 import { ListScreen } from "./src/ListScreen";
+import { Cover } from "./src/MacPanel";
 import { listLink, readList, type SentList } from "./src/listLink.ts";
 import { keyboardState, type KeyboardState } from "./src/keyboard.ts";
 import { clearServer, coverPages, forgetMicrophone, onMac, setWindowTitle } from "./src/mac.ts";
@@ -110,9 +111,9 @@ function Home() {
   const [looks, setLooks] = useState<Record<string, Look>>({});
   const [last, setLast] = useState<string | null>(null);
   const [panel, setPanel] = useState<Panel | null>(null);
-  useEffect(() => coverPages(panel !== null), [panel]);
   const [adding, setAdding] = useState<Adding | null>(null);
   const scanning = adding !== null;
+  useEffect(() => coverPages(panel !== null || scanning), [panel, scanning]);
   const entered = useRef(0);
   const [sharing, setSharing] = useState<Sharing>(EACH_ITS_OWN);
   const [theming, setTheming] = useState<Theming>(EACH_ITS_THEME);
@@ -561,7 +562,7 @@ function Home() {
           <View
             key={server.origin}
             style={[StyleSheet.absoluteFill, { zIndex: server === current ? 2 : 0 }]}
-            aria-hidden={server !== current || cover}
+            aria-hidden={server !== current || cover || scanning}
           >
             <ServerPage
               key={scans[server.origin] ?? 0}
@@ -603,7 +604,7 @@ function Home() {
         )}
         {/* Over the pages, not in place of them: a page that unmounts loads again. */}
         {adding && (
-          <View style={[StyleSheet.absoluteFill, styles.cover]}>
+          <Cover onClose={() => setAdding(null)}>
             {adding.by === "list" ? (
               <ListScreen
                 key={JSON.stringify(adding.list)}
@@ -613,6 +614,7 @@ function Home() {
                   setAdding(adding.before.adding);
                   setPanel(adding.before.panel);
                 }}
+                onClose={() => setAdding(null)}
                 onDone={listDone}
               />
             ) : (
@@ -626,9 +628,10 @@ function Home() {
                   setAdding(null);
                   if (current) setPanel("add");
                 }}
+                onClose={() => setAdding(null)}
               />
             )}
-          </View>
+          </Cover>
         )}
       </View>
       <ServerSheet

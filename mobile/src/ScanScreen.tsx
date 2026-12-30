@@ -2,6 +2,7 @@ import { CameraView, useCameraPermissions } from "expo-camera";
 import { useEffect, useState, type RefObject } from "react";
 import { Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { MacCamera, type MacCameraInfo } from "./MacCamera";
+import { Head } from "./MacPanel";
 import { onMac } from "./mac.ts";
 import { readScan, type Scanned } from "./scan.ts";
 import type { Server } from "./servers.ts";
@@ -22,6 +23,7 @@ export function ScanScreen(props: {
   entered: RefObject<number>;
   onAccept: Accept;
   onCancel: () => void;
+  onClose: () => void;
 }) {
   const styles = useStyles(makeStyles);
   const [permission, ask] = useCameraPermissions();
@@ -41,13 +43,14 @@ export function ScanScreen(props: {
         signedIn={props.signedIn(scanned.server.origin)}
         onAccept={props.onAccept}
         onCancel={props.onCancel}
+        onClose={props.onClose}
       />
     );
   }
   const refused = permission && !permission.granted && !permission.canAskAgain;
-  return (
-    <View style={styles.page}>
-      <Text style={styles.title}>Scan a server's code</Text>
+  const page = (
+    <>
+      <Head title="Scan a server's code" onBack={props.onCancel} onClose={props.onClose} />
       {scanned ? (
         <>
           <Text accessibilityRole="alert" style={styles.warning}>
@@ -76,7 +79,15 @@ export function ScanScreen(props: {
         ))
       )}
       <Button label="Type the address instead" onPress={props.onCancel} />
-    </View>
+    </>
+  );
+  // The picture fills a phone. In the panel of a Mac it keeps its shape, and a low window scrolls.
+  return onMac ? (
+    <ScrollView style={styles.scroll} contentContainerStyle={styles.page}>
+      {page}
+    </ScrollView>
+  ) : (
+    <View style={styles.page}>{page}</View>
   );
 }
 
@@ -87,11 +98,14 @@ function MacScanner({ onCode }: { onCode: (data: string) => void }) {
   const [seen, setSeen] = useState<{ cameras: MacCameraInfo[]; current?: string | null } | null>(null);
   const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState(false);
+  // A new view starts its camera again.
+  const [round, setRound] = useState(0);
   if (!MacCamera) return null;
   const cameras = seen?.cameras ?? [];
   const shown = picked ?? seen?.current;
   return (
-    <View style={styles.scroll}>
+    <>
+      {cameras.length === 1 && <Text style={styles.text}>Camera: {cameras[0]?.name}</Text>}
       {cameras.length > 1 && (
         <Pressable
           accessibilityRole="button"
@@ -105,6 +119,7 @@ function MacScanner({ onCode }: { onCode: (data: string) => void }) {
       )}
       <View style={styles.camera}>
         <MacCamera
+          key={round}
           style={StyleSheet.absoluteFill}
           camera={picked}
           onCameras={({ nativeEvent }) => {
@@ -134,8 +149,8 @@ function MacScanner({ onCode }: { onCode: (data: string) => void }) {
                 style={styles.entry}
                 onPress={() => {
                   setPicked(id);
-                  // The same one again does not start again.
-                  if (id !== shown) setFailed(false);
+                  if (failed) setRound(round + 1);
+                  setFailed(false);
                   setOpen(false);
                 }}
               >
@@ -146,11 +161,18 @@ function MacScanner({ onCode }: { onCode: (data: string) => void }) {
           </View>
         )}
       </View>
-    </View>
+      <Text style={styles.text}>Hold up the phone that shows the code from Add a device.</Text>
+    </>
   );
 }
 
-function Confirm(props: { found: Found; signedIn: boolean; onAccept: Accept; onCancel: () => void }) {
+function Confirm(props: {
+  found: Found;
+  signedIn: boolean;
+  onAccept: Accept;
+  onCancel: () => void;
+  onClose: () => void;
+}) {
   const styles = useStyles(makeStyles);
   const { found, signedIn } = props;
   const { server, known } = found;
@@ -158,9 +180,11 @@ function Confirm(props: { found: Found; signedIn: boolean; onAccept: Accept; onC
   const { adding, problem, run } = useAdding();
   return (
     <ScrollView style={styles.scroll} contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">
-      <Text style={styles.title}>
-        {!known ? "Add this server?" : signedIn ? "Already signed in" : `Sign in to ${server.name}?`}
-      </Text>
+      <Head
+        title={!known ? "Add this server?" : signedIn ? "Already signed in" : `Sign in to ${server.name}?`}
+        onBack={props.onCancel}
+        onClose={props.onClose}
+      />
       {signedIn && <Text style={styles.address}>{server.name}</Text>}
       <Text style={styles.address}>{new URL(server.origin).host}</Text>
       {!known && (
@@ -210,13 +234,17 @@ export function Button(props: { label: string; onPress: () => void; main?: boole
 
 export const makeStyles = (colors: Colors) =>
   StyleSheet.create({
-    scroll: { flex: 1 },
-    page: { flexGrow: 1, padding: 16, gap: 12 },
-    title: { color: colors.text, fontSize: 20, fontWeight: "600" },
+    scroll: onMac ? { flexShrink: 1 } : { flex: 1 },
+    page: { flexGrow: onMac ? 0 : 1, padding: 16, gap: 12 },
     address: { color: colors.text, fontSize: 18 },
     text: { color: colors.dim, fontSize: 15 },
     warning: { color: colors.warning, fontSize: 15 },
-    camera: { flex: 1, borderRadius: 12, overflow: "hidden", backgroundColor: colors.field },
+    camera: {
+      ...(onMac ? { aspectRatio: 1.6 } : { flex: 1 }),
+      borderRadius: 12,
+      overflow: "hidden",
+      backgroundColor: colors.field,
+    },
     over: { margin: 16 },
     choice: {
       alignSelf: "flex-start",
@@ -225,7 +253,6 @@ export const makeStyles = (colors: Colors) =>
       gap: 8,
       minHeight: 40,
       paddingHorizontal: 14,
-      marginBottom: 8,
       borderRadius: 8,
       backgroundColor: colors.line,
     },

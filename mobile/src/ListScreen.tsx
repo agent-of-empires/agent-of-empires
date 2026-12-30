@@ -1,5 +1,6 @@
 import { ScrollView, Text, View } from "react-native";
 import type { SentList } from "./listLink.ts";
+import { Head } from "./MacPanel";
 import { Button, makeStyles } from "./ScanScreen";
 import type { Server } from "./servers.ts";
 import { useStyles } from "./theme.ts";
@@ -10,6 +11,7 @@ export function ListScreen(props: {
   list: Extract<SentList, { ok: true }>;
   onAdd: (servers: Server[], left: AbortSignal) => Promise<null>;
   onCancel: () => void;
+  onClose: () => void;
   onDone: () => void;
 }) {
   const styles = useStyles(makeStyles);
@@ -25,9 +27,7 @@ export function ListScreen(props: {
         : "Nothing to add";
   return (
     <ScrollView style={styles.scroll} contentContainerStyle={styles.page}>
-      <Text accessibilityRole="header" style={styles.title}>
-        {title}
-      </Text>
+      <Head title={title} onBack={add.length > 0 ? props.onCancel : props.onDone} onClose={props.onClose} />
       {add.map((server) => (
         <Entry key={server.origin} name={server.name} address={new URL(server.origin).host} />
       ))}

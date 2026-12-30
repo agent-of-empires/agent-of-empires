@@ -20,6 +20,9 @@ final class MacCameraView: ExpoView {
   private var found: AVCaptureDevice.DiscoverySession?
   private var changes: NSKeyValueObservation?
   private var shown: AVCaptureDevice?
+  /// An `AVCaptureDevice.RotationCoordinator` for the camera that is shown, from iOS 17.
+  private var level: AnyObject?
+  private var levels: NSKeyValueObservation?
 
   required init(appContext: AppContext? = nil) {
     super.init(appContext: appContext)
@@ -49,6 +52,8 @@ final class MacCameraView: ExpoView {
       changes = nil
       found = nil
       shown = nil
+      level = nil
+      levels = nil
       // Also turns the camera's light off.
       feed.show(nil)
     } else if found == nil {
@@ -76,7 +81,19 @@ final class MacCameraView: ExpoView {
   /// Upright, and as in a mirror, which is easier to hold a phone up to. The frames that are read stay as they are.
   private func turn() {
     guard let shows = picture.connection else { return }
-    if #available(iOS 17, *), shows.isVideoRotationAngleSupported(0) { shows.videoRotationAngle = 0 }
+    if #available(iOS 17, *), let shown {
+      // Each camera has its own angle: a Mac hands an iPad app its picture on its side, as an iPhone's sensor does.
+      if (level as? AVCaptureDevice.RotationCoordinator)?.device !== shown {
+        let now = AVCaptureDevice.RotationCoordinator(device: shown, previewLayer: picture)
+        level = now
+        levels = now.observe(\.videoRotationAngleForHorizonLevelPreview) { [weak self] _, _ in
+          DispatchQueue.main.async { self?.turn() }
+        }
+      }
+      if let angle = (level as? AVCaptureDevice.RotationCoordinator)?.videoRotationAngleForHorizonLevelPreview,
+        shows.isVideoRotationAngleSupported(angle)
+      { shows.videoRotationAngle = angle }
+    }
     guard shows.isVideoMirroringSupported else { return }
     shows.automaticallyAdjustsVideoMirroring = false
     shows.isVideoMirrored = true
@@ -160,10 +177,26 @@ enum MacCameras {
   /// The Mac's own first, an iPhone last. For the kinds, app.json has to ask macOS to name them
   /// (`NSCameraUseExternalDeviceType`): else each of them calls itself built in.
   static func inOrder(_ cameras: [AVCaptureDevice]) -> [AVCaptureDevice] {
-    let place = { (camera: AVCaptureDevice) in
-      camera.isContinuityCamera ? 2 : camera.deviceType == .builtInWideAngleCamera ? 0 : 1
+    let own = { (camera: AVCaptureDevice) in camera.deviceType == .builtInWideAngleCamera && !camera.isContinuityCamera }
+    let place = { (camera: AVCaptureDevice) in camera.isContinuityCamera ? 2 : own(camera) ? 0 : 1 }
+    let one = onceEach(cameras.map { Entry(name: $0.localizedName, own: own($0), front: $0.position == .front) })
+    return one.map { cameras[$0] }.enumerated()
+      .sorted { (place($0.element), $0.offset) < (place($1.element), $1.offset) }.map(\.element)
+  }
+
+  struct Entry {
+    let name: String
+    let own: Bool
+    let front: Bool
+  }
+
+  /// Which of them to list. A Mac offers an iPad app its own camera twice, as the one in front and the one at the back.
+  static func onceEach(_ all: [Entry]) -> [Int] {
+    all.indices.filter { i in
+      guard all[i].own else { return true }
+      let twins = all.indices.filter { all[$0].own && all[$0].name == all[i].name }
+      return i == (twins.first { all[$0].front } ?? twins[0])
     }
-    return cameras.enumerated().sorted { (place($0.element), $0.offset) < (place($1.element), $1.offset) }.map(\.element)
   }
 
   static func code(in picture: VNImageRequestHandler) -> String? {
