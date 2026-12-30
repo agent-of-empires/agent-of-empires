@@ -739,7 +739,10 @@ pub(crate) async fn start_server(
     let push_state = if push_enabled {
         match crate::session::get_app_dir() {
             Ok(dir) => match PushState::init(&dir) {
-                Ok(s) => Some(Arc::new(s)),
+                Ok(mut s) => {
+                    s.expo.shutdown = shutdown.clone();
+                    Some(Arc::new(s))
+                }
                 Err(e) => {
                     tracing::warn!(target: "http.middleware",
                         "Push notifications disabled: failed to init VAPID/state: {}",
@@ -1534,6 +1537,7 @@ pub(crate) async fn start_server(
     push::spawn_consumer(state.clone()).await;
     push::spawn_login_required_consumer(state.clone(), login_notices).await;
     super::plugin_push::spawn_consumer(state.clone());
+    super::push_expo::spawn_receipts(state.clone());
     {
         let profile = state.served_profile().clone();
         let scopes = login_helper_scopes(&state).await;

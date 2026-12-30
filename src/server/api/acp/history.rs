@@ -619,20 +619,14 @@ pub struct ImportableSessionsQuery {
 }
 
 /// Native sessions `agent` can import, newest first, minus the ones AoE owns. Claude reads its
-/// disk store; any other built-in agent answers ACP `session/list`.
+/// disk store; any other built-in agent answers ACP `session/list`. `import` is the create the
+/// list is for, if any.
 pub(crate) async fn importable_sessions(
     state: &AppState,
     agent: &str,
     profile: &str,
-) -> Result<crate::session::import::ImportableList, crate::acp::acp_client::ListSessionsError> {
-    importable_sessions_with_acceptance(state, agent, profile, None).await
-}
-
-/// Re-list a create import against the same setup the user accepted, before a Session exists.
-pub(crate) async fn importable_sessions_with_acceptance(
-    state: &AppState,
-    agent: &str,
-    profile: &str,
+    import: Option<crate::acp::session_listing::ImportLaunch>,
+    // A create re-lists against the setup the user accepted, before a Session exists.
     accepted: Option<&(
         crate::session::initial_launch::Acceptance,
         Arc<crate::plugin::PluginRegistry>,
@@ -647,7 +641,7 @@ pub(crate) async fn importable_sessions_with_acceptance(
         Ok::<(), crate::acp::acp_client::ListSessionsError>(())
     };
     check()?;
-    let result = importable_sessions_impl(state, agent, profile, accepted).await;
+    let result = importable_sessions_impl(state, agent, profile, import, accepted).await;
     check()?;
     result
 }
@@ -656,6 +650,7 @@ async fn importable_sessions_impl(
     state: &AppState,
     agent: &str,
     profile: &str,
+    import: Option<crate::acp::session_listing::ImportLaunch>,
     accepted: Option<&(
         crate::session::initial_launch::Acceptance,
         Arc<crate::plugin::PluginRegistry>,
@@ -675,21 +670,10 @@ async fn importable_sessions_impl(
         Owned::new(&instances, markers)
     };
     if !matches!(agent, "claude" | "claude-code") {
-        let listed = match accepted {
-            Some((acceptance, plugins)) => {
-                crate::acp::session_listing::list_agent_sessions_with_acceptance(
-                    agent,
-                    profile,
-                    &owned,
-                    acceptance.clone(),
-                    plugins,
-                )
-                .await?
-            }
-            None => {
-                crate::acp::session_listing::list_agent_sessions(agent, profile, &owned).await?
-            }
-        };
+        let listed = crate::acp::session_listing::list_agent_sessions(
+            agent, profile, import, &owned, accepted,
+        )
+        .await?;
         return Ok(retain_importable(listed.sessions, &owned, listed.truncated));
     }
     let registry = match accepted {
@@ -732,7 +716,8 @@ pub(crate) fn list_error_response(e: crate::acp::acp_client::ListSessionsError) 
         E::NotInstalled => (StatusCode::BAD_REQUEST, "agent_not_installed"),
         E::NotAllowed => (StatusCode::FORBIDDEN, "agent_not_allowed"),
         E::Unsupported => (StatusCode::UNPROCESSABLE_ENTITY, "list_unsupported"),
-        E::Timeout(_) | E::Failed(_) | E::InitialLaunchRefused(_) => {
+        E::OtherAdapter => (StatusCode::UNPROCESSABLE_ENTITY, "import_other_adapter"),
+        E::PluginChanged | E::Timeout(_) | E::Failed(_) | E::InitialLaunchRefused(_) => {
             (StatusCode::BAD_GATEWAY, "list_failed")
         }
     };
@@ -760,7 +745,7 @@ pub async fn list_importable_sessions(
         return resp;
     }
     let profile = profile.unwrap_or_else(|| state.served_profile().clone());
-    match importable_sessions(&state, &q.agent, &profile).await {
+    match importable_sessions(&state, &q.agent, &profile, None, None).await {
         Ok(list) => Json(list).into_response(),
         Err(e) => list_error_response(e),
     }

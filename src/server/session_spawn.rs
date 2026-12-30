@@ -93,6 +93,7 @@ pub(crate) struct StructuredSessionSpec {
     /// user surface. Stamped by `SessionService::create_structured_session`,
     /// never decoded from a request body. See #2897.
     pub created_by_plugin: Option<String>,
+    pub created_from: crate::daemon::PromptOrigin,
     /// Plugin create-idempotency record to persist with the instance,
     /// stamped alongside `created_by_plugin`.
     pub plugin_create_idempotency: Option<crate::session::PluginCreateIdempotency>,
@@ -293,6 +294,7 @@ pub(crate) async fn spawn_structured_session(
             idempotency_key,
             profile,
             created_by_plugin,
+            created_from,
             plugin_create_idempotency,
             suggestion,
             pending_initial_turn,
@@ -467,6 +469,7 @@ pub(crate) async fn spawn_structured_session(
         instance.file_watch = Some(worker_state.file_watch.clone());
         native.set_status_id(instance.id.clone());
         instance.created_by_plugin = created_by_plugin;
+        instance.created_from = created_from;
         instance.account_pinned = account_pinned;
         instance.plugin_create_idempotency = plugin_create_idempotency;
         instance.suggestion = suggestion;
@@ -1636,6 +1639,7 @@ mod tests {
                 idempotency_key: None,
                 profile: profile.into(),
                 created_by_plugin: None,
+                created_from: Default::default(),
                 plugin_create_idempotency: None,
                 suggestion: None,
                 pending_initial_turn: None,
@@ -1807,6 +1811,7 @@ mod tests {
                 idempotency_key: None,
                 profile: profile.into(),
                 created_by_plugin: None,
+                created_from: Default::default(),
                 plugin_create_idempotency: None,
                 suggestion: None,
                 session_id: None,
@@ -2101,6 +2106,7 @@ mod tests {
                 idempotency_key: Some("create-key".into()),
                 profile: profile.into(),
                 created_by_plugin: None,
+                created_from: Default::default(),
                 plugin_create_idempotency: None,
                 pending_initial_turn: None,
                 parent_session_id: None,

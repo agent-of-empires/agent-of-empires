@@ -15,6 +15,7 @@ import {
   Archive,
   ArchiveRestore,
   Copy,
+  ExternalLink,
   FileDiff,
   FolderTree,
   Pin,
@@ -55,6 +56,7 @@ import { useDashboardPresence } from "./hooks/useDashboardPresence";
 import { useLatestReader, useLatestRef } from "./hooks/useLatestRef";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
 import { useFocusMode, useFocusSession } from "./hooks/useFocusMode";
+import { isDragActive } from "./lib/menuBus";
 import { createToasts, focusNavigation, focusSessionOfUrl, noticedSessions, withFocusMode } from "./lib/focusMode";
 import { FocusModeNote } from "./components/FocusModeNote";
 import { FocusSessionGone } from "./components/FocusSessionGone";
@@ -73,6 +75,8 @@ import { SCRATCH_GROUP_ID } from "./hooks/useRepoGroups";
 import { useSendFailures } from "./hooks/app/useSendFailures";
 import { useSidebarModel } from "./hooks/app/useSidebarModel";
 import { PluginUiProvider, usePluginPages, usePluginUiEntries } from "./lib/pluginUiContext";
+import { pluginLinkProps } from "./components/plugin/slotPayload";
+import { recordLinkLabel, sessionRecordLinks } from "./lib/pluginUi";
 import { buildPluginPageActions, buildPluginSearchGroups, pluginPagePath } from "./lib/pluginPages";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
@@ -1194,7 +1198,9 @@ function AppContent({
       const target = event.target;
       lastSidebarFocus.current =
         target instanceof HTMLElement &&
-        target.closest('[role="navigation"][aria-label="Sessions sidebar"], [data-testid="sidebar-resize-handle"]')
+        target.closest(
+          '[role="navigation"][aria-label="Sessions sidebar"], [data-testid="sidebar-resize-handle"], [data-palette-trigger]',
+        )
           ? target
           : null;
     };
@@ -2689,6 +2695,8 @@ function AppContent({
         // abort. Cancel/stop must stay behind an explicit gesture
         // (the assistant-ui Stop button in the composer).
         onEscape: () => {
+          // It cancels a running drag first, wherever focus is; dnd-kit listens after this capture-phase shortcut.
+          if (isDragActive()) return;
           if (deletingSessions.length > 0) {
             setDeletingSessions([]);
             return;
@@ -2726,6 +2734,8 @@ function AppContent({
             setShowHelp(false);
             return;
           }
+          // The terminal switcher closes itself, also while focus is outside it.
+          if (document.querySelector("[data-closes-on-escape]")) return;
           if (rightSheetOpen && !showSettings) {
             setDockCollapsed("right", true);
             return;
@@ -2869,6 +2879,10 @@ function AppContent({
           void writeClipboard(branch).then((ok) => (ok ? reportInfo("Branch copied") : reportError("Couldn't copy"))),
       });
     }
+    // The links the row menu lists for this Session, which a phone would otherwise reach only from its title.
+    for (const link of sessionRecordLinks(pluginUiEntries, s.id)) {
+      items.push({ id: link.key, label: recordLinkLabel(link), icon: ExternalLink, ...pluginLinkProps(link.url) });
+    }
     if (sessionActionEligible("switchView", s) || (deviceSurface.canChoose && !s.structured_view_off)) {
       // A pane (terminal runtime) waits for the surfaces read before offering, so a pending read
       // does not label a device-local switch as a runtime conversion.
@@ -2929,6 +2943,7 @@ function AppContent({
     deviceSurface.read,
     surface,
     handleSwitchView,
+    pluginUiEntries,
   ]);
 
   const commandActions = useCommandActions({
@@ -3804,7 +3819,7 @@ function AppContent({
             <div
               // The session drawer's colour on a phone: its home, and behind a Session card the drawer pushes aside, so
               // nothing lighter shows past the card's rounded edge.
-              className={`h-(--app-height) flex flex-col ${phoneDrawer ? "bg-surface-950" : "bg-surface-900"} md:bg-surface-950 md:chrome-canvas text-text-primary overflow-hidden safe-area-inset`}
+              className={`h-(--app-height) flex flex-col ${phoneDrawer ? "bg-surface-950" : "bg-surface-900"} md:bg-surface-950 text-text-primary overflow-hidden safe-area-inset`}
             >
               {phoneDrawer && (
                 <ClockStrip surface={drawerPushed || (phoneHome && !sidebarPluginPage) ? "950" : "900"} />

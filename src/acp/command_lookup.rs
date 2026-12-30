@@ -1,19 +1,35 @@
 //! Whether a command an agent starts with is installed.
 
+use crate::session::Config;
+
 pub fn find_in_path(binary: &str) -> Option<String> {
     which::which(binary)
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-/// The configured `environment`, whose PATH a spawn also searches for an agent CLI.
-pub fn doctor_environment() -> Vec<(String, String)> {
-    crate::session::environment::resolve_host_environment_pairs(
-        &crate::session::Config::load_or_warn().environment,
+/// Why a pinned adapter can't start with `config`, whose `environment` PATH a spawn also
+/// searches for an agent CLI.
+pub fn pinned_adapter_block(
+    adapter: &crate::acp::adapters::AdapterRef,
+    config: &Config,
+) -> Option<String> {
+    crate::acp::adapters::pinned_launch_block(
+        adapter,
+        &crate::session::environment::resolve_host_environment_pairs(&config.environment),
+        None,
+        config.acp.auto_install_adapters,
     )
 }
 
 pub fn command_present(spec: &crate::acp::AgentSpec) -> bool {
+    command_present_with(spec, Config::load_or_warn)
+}
+
+pub fn command_present_with<C: std::borrow::Borrow<Config>>(
+    spec: &crate::acp::AgentSpec,
+    config: impl FnOnce() -> C,
+) -> bool {
     let command = spec.command.as_str();
     if command.contains("${aoe_data_dir}") {
         return crate::session::get_app_dir()
@@ -29,15 +45,7 @@ pub fn command_present(spec: &crate::acp::AgentSpec) -> bool {
         std::path::Path::new(command).exists()
     } else {
         if let Some(adapter) = spec.adapter_ref() {
-            return crate::acp::adapters::pinned_launch_block(
-                &adapter,
-                &doctor_environment(),
-                None,
-                crate::session::Config::load_or_warn()
-                    .acp
-                    .auto_install_adapters,
-            )
-            .is_none();
+            return pinned_adapter_block(&adapter, config().borrow()).is_none();
         }
         find_in_path(command).is_some()
     }

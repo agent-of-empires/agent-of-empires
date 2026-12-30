@@ -7,6 +7,14 @@ public class AoeMacModule: Module {
 
     Constant("onMac") { ProcessInfo.processInfo.isiOSAppOnMac }
 
+    // An earlier build has no such view (src/MacCamera.tsx).
+    Constant("hasCamera") { true }
+
+    View(MacCameraView.self) {
+      Events("onCameras", "onScanned", "onFailed")
+      Prop("camera") { (view: MacCameraView, id: String?) in view.camera = id }
+    }
+
     // macOS shows it in the bar of the app's window.
     AsyncFunction("setWindowTitle") { (title: String) in
       for scene in UIApplication.shared.connectedScenes { scene.title = title }

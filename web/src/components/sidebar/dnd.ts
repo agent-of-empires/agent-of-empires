@@ -1,5 +1,6 @@
 import { useEffect, type MutableRefObject } from "react";
 import { closestCenter, type CollisionDetection } from "@dnd-kit/core";
+import { setDragActive } from "../../lib/menuBus";
 
 // Long enough for the release click that follows pointer-up, short enough that a browser which
 // sends none can't swallow a later one.
@@ -21,10 +22,12 @@ export function newDragClickGuard(): DragClickGuard {
 
 export function dragStarted(guard: DragClickGuard): void {
   guard.dragging = true;
+  setDragActive(guard, true);
 }
 
 export function dragEnded(guard: DragClickGuard, now = Date.now()): void {
   guard.dragging = false;
+  setDragActive(guard, false);
   guard.armedUntil = now + RELEASE_CLICK_MS;
 }
 

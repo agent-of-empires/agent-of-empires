@@ -8,6 +8,7 @@ use crate::acp::protocol::{
     SwitchProviderRequest, SwitchProviderResponse,
 };
 use crate::acp::state::StartupCause;
+use crate::acp::version_probe::{core_pins, AcpLaunches, PathLaunch};
 use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
 use crate::server::acp_reconciler::{
     discard_restart_continuation, install_rate_limit_continuation, prepare_restart_continuation,
@@ -18,6 +19,7 @@ use crate::server::api::sessions::{
 };
 
 use super::*;
+use crate::server::principal::{authorize, Capability, Principal};
 
 #[derive(Debug, Deserialize)]
 pub struct SpawnAcpRequest {
@@ -1292,6 +1294,39 @@ fn acp_agent_entries(
         .collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     entries
+}
+
+/// `GET /api/acp/launches`: how this Daemon starts each agent it finds on `PATH`, whatever
+/// the operator policy permits, and the version of each adapter it installs. In CityHall mode
+/// only the local owner may read it.
+pub async fn list_acp_launches(
+    State(state): State<Arc<AppState>>,
+    principal: Option<axum::Extension<Principal>>,
+) -> Response {
+    if !authorize(principal.as_deref(), Capability::RuntimeReadInCityHall) {
+        if let Some(resp) = cityhall_block(&state) {
+            return resp;
+        }
+    }
+    let registry = state.acp_supervisor.registry_snapshot().await;
+    let launches = tokio::task::spawn_blocking(move || {
+        let path_tools = registry
+            .agents
+            .iter()
+            .filter_map(|(id, row)| Some((id.clone(), PathLaunch::of(&row.spec)?)))
+            .collect();
+        AcpLaunches {
+            path_tools,
+            core_pins: core_pins(),
+        }
+    });
+    match launches.await {
+        Ok(launches) => Json(launches).into_response(),
+        Err(e) => {
+            tracing::error!(target: "http.api.acp", "looking up what agents launch failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 /// `GET /api/acp/option-catalog`: config options each agent last advertised.

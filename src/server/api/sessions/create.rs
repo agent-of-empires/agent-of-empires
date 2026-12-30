@@ -2596,10 +2596,15 @@ pub(crate) async fn create_session_with(
             );
         }
         check_accepted_plugins!();
-        let listed = crate::server::api::acp::importable_sessions_with_acceptance(
+        let import_cwd = body.path.trim();
+        let listed = crate::server::api::acp::importable_sessions(
             &state,
             &body.tool,
             validation_profile,
+            Some(crate::acp::session_listing::ImportLaunch {
+                project: import_cwd.into(),
+                command_override: body.command_override.clone(),
+            }),
             accepted_plugins.as_ref(),
         )
         .await;
@@ -2608,7 +2613,6 @@ pub(crate) async fn create_session_with(
             Ok(list) => list.sessions,
             Err(e) => return crate::server::api::acp::list_error_response(e),
         };
-        let import_cwd = body.path.trim();
         let Some(imported) = listed
             .into_iter()
             .find(|session| session.session_id == import_id && session.cwd == import_cwd)
@@ -2836,6 +2840,7 @@ pub(crate) async fn create_session_with(
         // Never decoded from the request body: only the plugin host path
         // stamps these, through create_structured_session (#2897).
         created_by_plugin: None,
+        created_from: body_prompt_origin,
         plugin_create_idempotency: None,
         suggestion: body.suggestion,
         pending_initial_turn: initial_turn,

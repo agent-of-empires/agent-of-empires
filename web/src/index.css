@@ -444,7 +444,7 @@ html[data-page-surface="950"] #top-edge {
 .acp-markdown blockquote.acp-callout-warn {
   border-left: 3px solid var(--color-status-warning);
   background: color-mix(in srgb, var(--color-status-warning) 8%, transparent);
-  color: var(--color-status-warning);
+  color: var(--color-status-warning-text);
   font-style: normal;
   padding: 0.5rem 0.75rem;
   border-radius: 0.25rem;
@@ -873,15 +873,7 @@ select:focus-visible,
   pointer-events: none;
 }
 
-/* Barely-there washes for the chrome around the cards, mixed from theme surfaces so every theme gets them:
-   lighter at the top, where the header sits, settling into the canvas. */
-@utility chrome-canvas {
-  background-image: linear-gradient(
-    to bottom,
-    color-mix(in srgb, var(--color-surface-900) 55%, var(--color-surface-950)) 0%,
-    var(--color-surface-950) 55%
-  );
-}
+/* A barely-there wash for a phone's sheets, mixed from theme surfaces so every theme gets it. */
 @utility chrome-drawer {
   background-image: linear-gradient(
     to bottom,

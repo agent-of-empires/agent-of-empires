@@ -64,7 +64,10 @@ pub use resolve_command::{
 pub(crate) use runner::wrap_in_scope;
 pub use session_sandbox::{effective_launch_env, SessionSandbox};
 pub(crate) use session_sandbox::{known_container_workdir, SandboxLayout};
-pub(crate) use spawn::{host_environment_denyreason, provider_env_denyreason};
+pub(crate) use spawn::{
+    allowlisted_env_pairs_for, host_environment_denyreason, prepend_path_dirs,
+    provider_env_denyreason,
+};
 pub use spawn::{ProxyFailurePolicy, ProxySpec, SpawnConfig};
 pub use turns::{CancelClaim, CancelOutcome, StopClaim, TurnProbe, TurnTracker};
 
@@ -950,7 +953,10 @@ impl AcpClient {
     /// split context or double-load a busy session. `in_flight_turn` lets the
     /// runner's cached completion finish the adopted turn, with a resume-idle
     /// fallback so the UI cannot stay "thinking".
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Adoption takes an existing session identity alongside transport and launch context"
+    )]
     pub async fn attach(
         socket_path: PathBuf,
         cwd: PathBuf,

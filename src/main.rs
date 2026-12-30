@@ -82,25 +82,6 @@ fn main() -> Result<()> {
             .unwrap_or_default();
         return agent_of_empires::tui::run_vt_pipe(sock).map_err(Into::into);
     }
-    if helper == Some("__smart-rename") {
-        let mut args = argv[2..].iter();
-        let mut next = args.next().and_then(|value| value.to_str());
-        let force = next == Some("--force");
-        if force {
-            next = args.next().and_then(|value| value.to_str());
-        }
-        let profile = next.unwrap_or_default();
-        let session_id = args
-            .next()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default();
-        let _ = tokio::runtime::Runtime::new()?.block_on(
-            agent_of_empires::session::smart_rename::run_smart_rename_now(
-                profile, session_id, force,
-            ),
-        );
-        return Ok(());
-    }
 
     let mut cli = match Cli::try_parse_from(&argv) {
         Ok(cli) => cli,
@@ -441,7 +422,10 @@ async fn run(
                 command @ (cli::acp::AcpCommands::Kill { .. }
                 | cli::acp::AcpCommands::Restart { .. }
                 | cli::acp::AcpCommands::Stop { all: false, .. }),
-        }) => return exit_zero(cli::acp::run(command).await),
+        }) => {
+            let profile = cli.profile.as_deref().unwrap_or_default();
+            return exit_zero(cli::acp::run(profile, command).await);
+        }
         Some(Commands::Session {
             command: command @ cli::session::SessionCommands::Attach(_),
         }) => {
@@ -560,7 +544,7 @@ async fn run(
         // state.toml, and on a pre-v021 install v021 strips [app_state] from
         // config.toml without copying it, dropping every other key.
         Some(Commands::Hooks { command }) => cli::hooks::run(&profile, command),
-        Some(Commands::Acp { command }) => cli::acp::run(command).await,
+        Some(Commands::Acp { command }) => cli::acp::run(&profile, command).await,
         Some(Commands::AcpRunner(args)) => agent_of_empires::process::runner::run(*args).await,
         None => {
             let drift_msg = debug_namespace_drift.as_ref().map(|(release, dev)| {
