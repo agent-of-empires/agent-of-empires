@@ -19,7 +19,13 @@ import { writeClipboard } from "../../lib/clipboard";
 import { messageTimeFull } from "../../lib/messageTime";
 import * as openInNewTabModule from "../../lib/openInNewTab";
 import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
-import { activityToThreadMessages, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
+import {
+  type ActivityMessageConverter,
+  createActivityMessageConverter,
+  SUBAGENT_TASK_NAME,
+  TODO_GROUP_NAME,
+  TOOL_GROUP_NAME,
+} from "./activityMessages";
 import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 
@@ -29,6 +35,8 @@ vi.mock("../../lib/acpArgs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../lib/acpArgs")>();
   return { ...actual, parseJsonObject: vi.fn(actual.parseJsonObject) };
 });
+
+let convertActivityMessages: ActivityMessageConverter;
 
 const ATTACHMENT_URL = "/api/sessions/s1/acp/attachments/att1";
 
@@ -47,6 +55,7 @@ function Harness({ messages, isRunning = false }: { messages: ThreadMessageLike[
 }
 
 beforeEach(() => {
+  convertActivityMessages = createActivityMessageConverter();
   vi.stubGlobal("URL", {
     createObjectURL: vi.fn(() => "blob:mock-url"),
     revokeObjectURL: vi.fn(),
@@ -73,7 +82,7 @@ describe("UserMessage attachment bubble", () => {
         ],
       },
     ];
-    const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
+    const { container } = render(<Harness messages={convertActivityMessages(rows, false)} />);
 
     const bubbles = container.querySelectorAll('[data-testid="user-message-bubble"]');
     expect(bubbles).toHaveLength(1);
@@ -106,7 +115,7 @@ describe("UserMessage attachment bubble", () => {
         ],
       },
     ];
-    const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
+    const { container } = render(<Harness messages={convertActivityMessages(rows, false)} />);
     await waitFor(() => expect(container.querySelectorAll("img.acp-artifact-image")).toHaveLength(2));
     const images = Array.from(container.querySelectorAll("img.acp-artifact-image"));
     expect(images.map((img) => img.getAttribute("alt"))).toEqual(["before.png", "after.png"]);
@@ -136,7 +145,7 @@ describe("UserMessage send labels", () => {
     ];
     render(
       <DismissLabelledPromptContext.Provider value={dismiss}>
-        <Harness messages={activityToThreadMessages(rows, false)} />
+        <Harness messages={convertActivityMessages(rows, false)} />
       </DismissLabelledPromptContext.Provider>,
     );
     expect(screen.getAllByRole("button", { name: /^Dismiss this/ })).toHaveLength(1);
@@ -156,7 +165,7 @@ describe("UserMessage send labels", () => {
     ];
     render(
       <PutBackLabelledPromptContext.Provider value={putBack}>
-        <Harness messages={activityToThreadMessages(rows, false)} />
+        <Harness messages={convertActivityMessages(rows, false)} />
       </PutBackLabelledPromptContext.Provider>,
     );
     const button = screen.getByRole("button", { name: "Put this unsent message back in the message box" });
@@ -177,7 +186,7 @@ describe("UserMessage send labels", () => {
     const rows: ActivityRow[] = [
       { id: "p1", kind: "user_prompt", text: "Bump", at: "2026-10-06T00:00:00Z", [label]: true, sendFailure: why },
     ];
-    render(<Harness messages={activityToThreadMessages(rows, false)} />);
+    render(<Harness messages={convertActivityMessages(rows, false)} />);
     const reason = screen.getByTestId("user-message-send-failure");
     expect([reason.textContent, reason.children.length, reason.title]).toEqual([why, 0, why]);
     const labelLine = screen.getByTestId(
@@ -360,7 +369,7 @@ describe("UserMessage file attachment", () => {
         ],
       },
     ];
-    const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
+    const { container } = render(<Harness messages={convertActivityMessages(rows, false)} />);
     const bubble = container.querySelector('[data-testid="user-message-bubble"]')!;
     expect(bubble.textContent).toContain("spec.pdf");
     expect(bubble.textContent).toContain("see doc");
@@ -384,7 +393,7 @@ describe("UserMessage plugin origin", () => {
   it("labels a plugin-sent prompt with its sender and leaves a typed one unlabelled", () => {
     const { container } = render(
       <Harness
-        messages={activityToThreadMessages(
+        messages={convertActivityMessages(
           [prompt("typed"), prompt("sent", "cron"), prompt("peer", undefined, "0123456789abcdef")],
           false,
         )}
@@ -408,7 +417,7 @@ describe("AssistantMessage thinking", () => {
       { id: "thought-1", kind: "thinking", text: "Weighing PINEAPPLE-7", at: "2026-10-06T00:00:00Z" },
       { id: "msg-2", kind: "message", text: "Done.", at: "2026-10-06T00:00:00Z" },
     ];
-    const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
+    const { container } = render(<Harness messages={convertActivityMessages(rows, false)} />);
     const details = container.querySelector("details");
     expect(details).not.toBeNull();
     expect(details!.open).toBe(false);
@@ -446,7 +455,7 @@ describe("AssistantMessage group parts", () => {
   const show = (rows: ActivityRow[]) =>
     render(
       <Harness
-        messages={activityToThreadMessages([...rows, { id: "m1", kind: "message", text: "Done.", at }], false)}
+        messages={convertActivityMessages([...rows, { id: "m1", kind: "message", text: "Done.", at }], false)}
       />,
     );
 
@@ -492,7 +501,7 @@ describe("AssistantMessage group parts", () => {
     ],
   ])("does not re-parse an unchanged %s payload when the message re-renders", (_label, toolName, tools) => {
     const messages = (reply: string) =>
-      activityToThreadMessages(
+      convertActivityMessages(
         [{ id: "u1", kind: "user_prompt", text: "go", at }, ...tools, { id: "m1", kind: "message", text: reply, at }],
         false,
       );
@@ -538,7 +547,7 @@ describe("AssistantMessage sync Task prompt", () => {
       start("c1", { parent_tool_call_id: "task-1" }),
     ];
     const { getByRole, getAllByRole, queryByText } = render(
-      <Harness messages={activityToThreadMessages(rows, false)} />,
+      <Harness messages={convertActivityMessages(rows, false)} />,
     );
     // The header's name is "subagentTask" + a live elapsed badge, so anchor on the prefix.
     fireEvent.click(getByRole("button", { name: /^subagentTask/ }));
@@ -569,7 +578,7 @@ describe("AssistantMessage tool output media", () => {
   it("renders a tool result's links and embedded text under its card", () => {
     const { getByText, getByRole } = render(
       <Harness
-        messages={activityToThreadMessages(
+        messages={convertActivityMessages(
           rows([
             { kind: "resource_link", uri: "https://example.com/report", name: "Full report" },
             { kind: "resource", uri: "file:///notes.md", mime_type: "text/markdown", text: "first finding" },
@@ -584,7 +593,7 @@ describe("AssistantMessage tool output media", () => {
 
   it("keeps a write's structured diff so its card expands", () => {
     const path = "/tmp/out.sh";
-    const messages = activityToThreadMessages(
+    const messages = convertActivityMessages(
       [
         { id: "u1", kind: "user_prompt", text: "go", at },
         {
@@ -613,7 +622,7 @@ describe("AssistantMessage tool output media", () => {
   });
 
   it("ignores malformed carried diffs instead of crashing the card", () => {
-    const messages = activityToThreadMessages(
+    const messages = convertActivityMessages(
       [
         { id: "u1", kind: "user_prompt", text: "go", at },
         {
@@ -656,7 +665,7 @@ describe("AssistantMessage copy buttons", () => {
     },
     { id: "done-t1", kind: "tool_complete", text: "fn a() {}", at, toolCallId: "t1" },
   ];
-  const thread = (rows: ActivityRow[], busy = false) => activityToThreadMessages([prompt, ...rows], busy);
+  const thread = (rows: ActivityRow[], busy = false) => convertActivityMessages([prompt, ...rows], busy);
 
   beforeEach(() => {
     vi.mocked(writeClipboard).mockClear();

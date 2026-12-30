@@ -47,7 +47,7 @@ import { useAcpPrefs } from "../../lib/acpPrefs";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { canOfferEarlier, earlierAction } from "../../lib/historyScroll";
 import { reportInfo } from "../../lib/toastBus";
-import { activityToThreadMessages, clearFoldGeneration } from "./activityMessages";
+import { createActivityMessageConverter, clearFoldGeneration } from "./activityMessages";
 import { withOptimisticRows, withoutDismissedLabels, withoutPutBack } from "./optimisticRows";
 import { useCancelEscalation } from "./useCancelEscalation";
 
@@ -356,9 +356,10 @@ export function AcpRuntime({
 
   const visiblyBusy = isVisiblyBusy(acp.state);
   const { showMessageTimes } = useAcpPrefs();
+  const convertActivityMessages = useMemo(() => createActivityMessageConverter(), []);
   const messages = useMemo(
     () =>
-      activityToThreadMessages(
+      convertActivityMessages(
         displayActivity,
         visiblyBusy,
         showClearedTurns,
@@ -366,7 +367,7 @@ export function AcpRuntime({
         agentProfile,
         showMessageTimes,
       ),
-    [displayActivity, visiblyBusy, showClearedTurns, agentProfile, showMessageTimes],
+    [convertActivityMessages, displayActivity, visiblyBusy, showClearedTurns, agentProfile, showMessageTimes],
   );
   const foldGeneration = useMemo(
     () => clearFoldGeneration(displayActivity, showClearedTurns),

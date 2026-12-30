@@ -62,7 +62,7 @@ const CALLOUTS: Partial<Record<ActivityRow["kind"], (text: string) => string>> =
 
 const rowMessages = new WeakMap<ActivityRow, ThreadMessageLike>();
 const runningMessages = new WeakMap<ThreadMessageLike, ThreadMessageLike>();
-const assistantMessages = new WeakMap<
+type AssistantMessageCache = Map<
   ActivityRow,
   {
     rows: readonly ActivityRow[];
@@ -71,178 +71,204 @@ const assistantMessages = new WeakMap<
     tail: boolean;
     message: ThreadMessageLike;
   }
->();
+>;
 
-export function activityToThreadMessages(
+export type ActivityMessageConverter = (
   rows: readonly ActivityRow[],
   visiblyBusy: boolean,
-  showClearedTurns = false,
-  todosEnabled = true,
-  profile: AgentProfile = DEFAULT_AGENT_PROFILE,
-  splitUnpromptedTurns = false,
-): ThreadMessageLike[] {
-  // Turns before the last /clear are forgotten by the model, so they fold by default.
-  const start = showClearedTurns ? -1 : lastClearIndex(rows);
-  // Keep routing open for background children whose parent is in an earlier message.
-  const messages: (ThreadMessageLike | AssistantRows)[] = [];
-  let currentAssistant: AssistantRows | null = null;
-  const builderByToolId = new Map<string, AssistantRows>();
-  let unpromptedTurn: number | undefined;
-  const flushAssistant = () => {
-    if (!currentAssistant) return;
-    messages.push(currentAssistant);
-    currentAssistant = null;
-  };
-  const pushRow = (row: ActivityRow, message: ThreadMessageLike) => {
-    flushAssistant();
-    rowMessages.set(row, message);
-    messages.push(message);
-  };
-  const pushUser = (
-    row: ActivityRow,
-    content: ThreadMessageLike["content"],
-    extra: Partial<ThreadMessageLike> = {},
-  ) => {
-    pushRow(row, { id: row.id, role: "user", content, ...extra, createdAt: sentAt(row) });
-  };
-  const withCustom = (key: string, value: unknown) => ({ metadata: value ? { custom: { [key]: value } } : undefined });
+  showClearedTurns?: boolean,
+  todosEnabled?: boolean,
+  profile?: AgentProfile,
+  splitUnpromptedTurns?: boolean,
+) => ThreadMessageLike[];
 
-  for (let i = Math.max(0, start); i < rows.length; i++) {
-    const row = rows[i]!;
-    const cached = rowMessages.get(row);
-    if (cached) {
+/** Each mounted view keeps only its current projection, not every overlapping history window. */
+export function createActivityMessageConverter(): ActivityMessageConverter {
+  let previous: AssistantMessageCache = new Map();
+
+  return function convertActivityMessages(
+    rows: readonly ActivityRow[],
+    visiblyBusy: boolean,
+    showClearedTurns = false,
+    todosEnabled = true,
+    profile: AgentProfile = DEFAULT_AGENT_PROFILE,
+    splitUnpromptedTurns = false,
+  ): ThreadMessageLike[] {
+    const next: AssistantMessageCache = new Map();
+    // Turns before the last /clear are forgotten by the model, so they fold by default.
+    const start = showClearedTurns ? -1 : lastClearIndex(rows);
+    // Keep routing open for background children whose parent is in an earlier message.
+    const messages: (ThreadMessageLike | AssistantRows)[] = [];
+    let currentAssistant: AssistantRows | null = null;
+    const builderByToolId = new Map<string, AssistantRows>();
+    let unpromptedTurn: number | undefined;
+    const flushAssistant = () => {
+      if (!currentAssistant) return;
+      messages.push(currentAssistant);
+      currentAssistant = null;
+    };
+    const pushRow = (row: ActivityRow, message: ThreadMessageLike) => {
       flushAssistant();
-      messages.push(cached);
-      continue;
-    }
-    const callout = CALLOUTS[row.kind];
-    if (callout) {
-      pushRow(row, {
-        id: `assistant-${row.id}`,
-        role: "assistant",
-        content: [{ type: "text", text: callout(row.text) }],
-        createdAt: sentAt(row),
-      });
-      continue;
-    }
-    // Rendered collapsed by `AssistantText`; summaries run to thousands of chars.
-    if (row.kind === "compaction_summary") {
-      // Empty until the summary arrives; the row only anchors its position.
-      if (!row.text) continue;
-      pushRow(row, {
-        id: `assistant-${row.id}`,
-        role: "assistant",
-        content: [{ type: "text", text: row.text }],
-        createdAt: sentAt(row),
-        ...withCustom("compactionSummary", true),
-      });
-      continue;
-    }
-    if (row.kind === "user_prompt") {
-      // Images become image parts; other attachments become file parts.
-      // Attachments lead so the user bubble shows them above the message text.
-      const parts = [
-        ...(row.attachments ?? []).map((att) =>
-          att.kind === "image"
-            ? { type: "image" as const, image: att.url, filename: att.name }
-            : {
-                type: "file" as const,
-                data: att.url,
-                mimeType: att.mimeType,
-                filename: att.name ?? att.kind,
-                sourceType: "url" as const,
-              },
-        ),
-        ...(row.text ? [{ type: "text" as const, text: row.text }] : []),
-      ];
-      // An image part holds no size, so sizes ride here by URL; one URL means the same bytes, so the same size.
-      const attachmentSizes = row.attachments?.length
-        ? Object.fromEntries(row.attachments.map((att) => [att.url, att.size]))
-        : undefined;
-      pushUser(row, parts.length > 0 ? parts : [{ type: "text", text: "" }], {
-        metadata:
-          row.originPlugin ||
-          row.originSession ||
-          row.notSent ||
-          row.neverSent ||
-          row.unconfirmed ||
-          row.outcomeUnknown ||
-          attachmentSizes
-            ? {
-                custom: {
-                  originPlugin: row.originPlugin,
-                  originSession: row.originSession,
-                  notSent: row.notSent,
-                  neverSent: row.neverSent,
-                  unconfirmed: row.unconfirmed,
-                  outcomeUnknown: row.outcomeUnknown,
-                  attachmentsNotKept: row.attachmentsNotKept,
-                  sendFailure: row.sendFailure,
-                  promptSeq: row.promptSeq,
-                  browserLabel: row.browserLabel,
-                  attachmentSizes,
+      rowMessages.set(row, message);
+      messages.push(message);
+    };
+    const pushUser = (
+      row: ActivityRow,
+      content: ThreadMessageLike["content"],
+      extra: Partial<ThreadMessageLike> = {},
+    ) => {
+      pushRow(row, { id: row.id, role: "user", content, ...extra, createdAt: sentAt(row) });
+    };
+    const withCustom = (key: string, value: unknown) => ({
+      metadata: value ? { custom: { [key]: value } } : undefined,
+    });
+
+    for (let i = Math.max(0, start); i < rows.length; i++) {
+      const row = rows[i]!;
+      const cached = rowMessages.get(row);
+      if (cached) {
+        flushAssistant();
+        messages.push(cached);
+        continue;
+      }
+      const callout = CALLOUTS[row.kind];
+      if (callout) {
+        pushRow(row, {
+          id: `assistant-${row.id}`,
+          role: "assistant",
+          content: [{ type: "text", text: callout(row.text) }],
+          createdAt: sentAt(row),
+        });
+        continue;
+      }
+      // Rendered collapsed by `AssistantText`; summaries run to thousands of chars.
+      if (row.kind === "compaction_summary") {
+        // Empty until the summary arrives; the row only anchors its position.
+        if (!row.text) continue;
+        pushRow(row, {
+          id: `assistant-${row.id}`,
+          role: "assistant",
+          content: [{ type: "text", text: row.text }],
+          createdAt: sentAt(row),
+          ...withCustom("compactionSummary", true),
+        });
+        continue;
+      }
+      if (row.kind === "user_prompt") {
+        // Images become image parts; other attachments become file parts.
+        // Attachments lead so the user bubble shows them above the message text.
+        const parts = [
+          ...(row.attachments ?? []).map((att) =>
+            att.kind === "image"
+              ? { type: "image" as const, image: att.url, filename: att.name }
+              : {
+                  type: "file" as const,
+                  data: att.url,
+                  mimeType: att.mimeType,
+                  filename: att.name ?? att.kind,
+                  sourceType: "url" as const,
                 },
-              }
-            : undefined,
-      });
-      continue;
-    }
-    // Structured payloads ride on metadata so the user card renders without parsing text.
-    if (row.kind === "elicitation_answered") {
-      pushUser(row, [{ type: "text", text: row.text }], withCustom("elicitationAnswers", row.elicitationAnswers));
-      continue;
-    }
-    if (row.kind === "user_diff_comments") {
-      pushUser(row, [{ type: "text", text: row.text }], withCustom("diffComments", row.diffComments));
-      continue;
-    }
+          ),
+          ...(row.text ? [{ type: "text" as const, text: row.text }] : []),
+        ];
+        // An image part holds no size, so sizes ride here by URL; one URL means the same bytes, so the same size.
+        const attachmentSizes = row.attachments?.length
+          ? Object.fromEntries(row.attachments.map((att) => [att.url, att.size]))
+          : undefined;
+        pushUser(row, parts.length > 0 ? parts : [{ type: "text", text: "" }], {
+          metadata:
+            row.originPlugin ||
+            row.originSession ||
+            row.notSent ||
+            row.neverSent ||
+            row.unconfirmed ||
+            row.outcomeUnknown ||
+            attachmentSizes
+              ? {
+                  custom: {
+                    originPlugin: row.originPlugin,
+                    originSession: row.originSession,
+                    notSent: row.notSent,
+                    neverSent: row.neverSent,
+                    unconfirmed: row.unconfirmed,
+                    outcomeUnknown: row.outcomeUnknown,
+                    attachmentsNotKept: row.attachmentsNotKept,
+                    sendFailure: row.sendFailure,
+                    promptSeq: row.promptSeq,
+                    browserLabel: row.browserLabel,
+                    attachmentSizes,
+                  },
+                }
+              : undefined,
+        });
+        continue;
+      }
+      // Structured payloads ride on metadata so the user card renders without parsing text.
+      if (row.kind === "elicitation_answered") {
+        pushUser(row, [{ type: "text", text: row.text }], withCustom("elicitationAnswers", row.elicitationAnswers));
+        continue;
+      }
+      if (row.kind === "user_diff_comments") {
+        pushUser(row, [{ type: "text", text: row.text }], withCustom("diffComments", row.diffComments));
+        continue;
+      }
 
-    // With message times on, a Turn no prompt opened starts its own message, so it gets its own time.
-    if (splitUnpromptedTurns && row.unpromptedTurn !== undefined && row.unpromptedTurn !== unpromptedTurn) {
-      unpromptedTurn = row.unpromptedTurn;
-      flushAssistant();
+      // With message times on, a Turn no prompt opened starts its own message, so it gets its own time.
+      if (splitUnpromptedTurns && row.unpromptedTurn !== undefined && row.unpromptedTurn !== unpromptedTurn) {
+        unpromptedTurn = row.unpromptedTurn;
+        flushAssistant();
+      }
+      if (row.kind === "tool_start" && row.tool) {
+        const parentId = row.tool.parent_tool_call_id;
+        const parentBuilder = parentId ? builderByToolId.get(parentId) : undefined;
+        // A sub-agent call whose card is outside these rows is never a row of its own.
+        if (parentId && !parentBuilder) continue;
+        const builder = parentBuilder ?? (currentAssistant ??= new AssistantRows());
+        builder.rows.push(row);
+        builderByToolId.set(row.tool.id, builder);
+      } else if (row.kind === "tool_complete" || row.kind === "tool_error" || row.kind === "tool_stopped") {
+        const toolCallId = row.toolCallId ?? row.id.replace(/^(done|stopped)-/, "");
+        // Its call is outside these rows (cut by the window, or a hidden sub-agent call).
+        const builder = builderByToolId.get(toolCallId);
+        if (!builder) continue;
+        builder.rows.push(row);
+      } else {
+        (currentAssistant ??= new AssistantRows()).rows.push(row);
+      }
     }
-    if (row.kind === "tool_start" && row.tool) {
-      const parentId = row.tool.parent_tool_call_id;
-      const parentBuilder = parentId ? builderByToolId.get(parentId) : undefined;
-      // A sub-agent call whose card is outside these rows is never a row of its own.
-      if (parentId && !parentBuilder) continue;
-      const builder = parentBuilder ?? (currentAssistant ??= new AssistantRows());
-      builder.rows.push(row);
-      builderByToolId.set(row.tool.id, builder);
-    } else if (row.kind === "tool_complete" || row.kind === "tool_error" || row.kind === "tool_stopped") {
-      const toolCallId = row.toolCallId ?? row.id.replace(/^(done|stopped)-/, "");
-      // Its call is outside these rows (cut by the window, or a hidden sub-agent call).
-      const builder = builderByToolId.get(toolCallId);
-      if (!builder) continue;
-      builder.rows.push(row);
-    } else {
-      (currentAssistant ??= new AssistantRows()).rows.push(row);
-    }
-  }
-  flushAssistant();
+    flushAssistant();
 
-  const built = messages.map((m, i) =>
-    m instanceof AssistantRows ? m.build(todosEnabled, profile, visiblyBusy && i === messages.length - 1) : m,
-  );
-  const last = built[built.length - 1];
-  if (visiblyBusy && last?.role === "assistant" && last.status?.type !== "running") {
-    let running = runningMessages.get(last);
-    if (!running) {
-      running = { ...last, status: { type: "running" } };
-      runningMessages.set(last, running);
+    const built = messages.map((m, i) =>
+      m instanceof AssistantRows
+        ? m.build(previous, next, todosEnabled, profile, visiblyBusy && i === messages.length - 1)
+        : m,
+    );
+    previous = next;
+    const last = built[built.length - 1];
+    if (visiblyBusy && last?.role === "assistant" && last.status?.type !== "running") {
+      let running = runningMessages.get(last);
+      if (!running) {
+        running = { ...last, status: { type: "running" } };
+        runningMessages.set(last, running);
+      }
+      built[built.length - 1] = running;
     }
-    built[built.length - 1] = running;
-  }
-  return built;
+    return built;
+  };
 }
 
 class AssistantRows {
   readonly rows: ActivityRow[] = [];
 
-  build(todosEnabled: boolean, profile: AgentProfile, tail: boolean): ThreadMessageLike {
+  build(
+    previous: AssistantMessageCache,
+    next: AssistantMessageCache,
+    todosEnabled: boolean,
+    profile: AgentProfile,
+    tail: boolean,
+  ): ThreadMessageLike {
     const first = this.rows[0]!;
-    const cached = assistantMessages.get(first);
+    const cached = previous.get(first);
     if (
       cached &&
       cached.todosEnabled === todosEnabled &&
@@ -251,6 +277,7 @@ class AssistantRows {
       cached.rows.length === this.rows.length &&
       this.rows.every((row, i) => row === cached.rows[i])
     ) {
+      next.set(first, cached);
       return cached.message;
     }
     const builder = new AssistantBuilder(first);
@@ -277,7 +304,7 @@ class AssistantRows {
       }
     }
     const message = builder.build(todosEnabled, profile, tail);
-    assistantMessages.set(first, { rows: this.rows, todosEnabled, profile, tail, message });
+    next.set(first, { rows: this.rows, todosEnabled, profile, tail, message });
     return message;
   }
 }
