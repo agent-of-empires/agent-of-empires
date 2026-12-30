@@ -3653,7 +3653,7 @@
         "web/src/lib/pluginBridge.ts",
         "web/src/lib/tabFit.ts"
       ],
-      "notes": "A page's header.tabs request puts its tabs in place of its title, also read-only: after Back for a header page, in the title's pill on a phone. Unselected tabs lose their titles first, then the last ones move behind a +N menu; the selected one always shows, and each tab is in the bar or the menu. Focus stays in the tabs when the +N menu goes and when the bar moves across 768px, on the +N button for a tab that moved behind it. Tab and Shift+Tab leave the +N menu and close it. Vitest covers a refused list, picks (the selected tab's too), the keyboard, a maximized session pane, and the title coming back when the page reloads itself."
+      "notes": "A page's header.tabs request puts its tabs in place of its title, also read-only: after Back for a header page, in the title's pill on a phone. Unselected tabs lose their titles first, then the last ones move behind a +N menu; the selected one always shows, and each tab is in the bar or the menu. Focus stays in the tabs when the +N menu goes and when the bar moves across 768px, on the +N button for a tab that moved behind it. Tab and Shift+Tab leave the +N menu and close it. A movable tab is dragged to another one's place with a mouse, or with a finger that rests first, and is not picked by it; the others stay. Vitest covers a refused list, picks (the selected tab's too), the keyboard, a maximized session pane, and the title coming back when the page reloads itself."
     },
     {
       "id": "plugins.page-dictation",

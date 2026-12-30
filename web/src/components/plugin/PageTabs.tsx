@@ -1,4 +1,22 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import {
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentPropsWithRef,
+  type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import {
+  DndContext,
+  MouseSensor,
+  TouchSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type Modifier,
+} from "@dnd-kit/core";
+import { SortableContext, horizontalListSortingStrategy, useSortable } from "@dnd-kit/sortable";
 
 import { countText } from "../../lib/countText";
 import type { PageTab, PageTabs as PageTabList } from "../../lib/pluginBridge";
@@ -53,6 +71,38 @@ function Face({ tab, titled, titleClass }: { tab: PageTab; titled: boolean; titl
   );
 }
 
+const alongBar: Modifier = ({ transform }) => ({ ...transform, y: 0 });
+
+/** A tab in the bar. A movable one is its own handle, as a sidebar row is. */
+function BarTab({
+  id,
+  movable,
+  tabRef,
+  className,
+  ...props
+}: ComponentPropsWithRef<"button"> & { id: string; movable: boolean; tabRef: (el: HTMLButtonElement | null) => void }) {
+  const { listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id, disabled: !movable });
+  return (
+    <button
+      data-tab={id}
+      ref={(el) => {
+        setNodeRef(el);
+        tabRef(el);
+      }}
+      type="button"
+      role="tab"
+      {...listeners}
+      {...props}
+      style={
+        transform
+          ? { transform: `translateX(${transform.x}px)`, transition, zIndex: isDragging ? 10 : undefined }
+          : undefined
+      }
+      className={`${className} ${isDragging ? "relative bg-surface-800 ring-2 ring-inset ring-brand-500 shadow-lg" : ""}`}
+    />
+  );
+}
+
 function MoreFace({ tabs }: { tabs: PageTab[] }) {
   const count = tabs.reduce((sum, t) => sum + (t.count ?? 0), 0);
   return (
@@ -69,12 +119,15 @@ export function PageTabs({
   pageTitle,
   list: { tabs, selected },
   onPick,
+  onMove,
   compact,
   focusedRef,
 }: {
   pageTitle: string;
   list: PageTabList;
   onPick: (id: string) => void;
+  /** A drag put the tab in the place of the tab `to`. */
+  onMove: (id: string, to: string) => void;
   compact: boolean;
   /** The tab whose control has focus, "" for the "+N" button. The caller keeps it, so it outlives a move of the bar. */
   focusedRef: RefObject<string | null>;
@@ -84,6 +137,12 @@ export function PageTabs({
   const measureRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef(new Map<string, HTMLButtonElement>());
   const moreRef = useRef<HTMLButtonElement>(null);
+  const [dragging, setDragging] = useState(false);
+  // As the sidebar's rows: a finger that rests picks the tab up, one that moves at once is a swipe.
+  const sensors = useSensors(
+    useSensor(MouseSensor, { activationConstraint: { distance: 8 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 150, tolerance: 8 } }),
+  );
   // The picked tab takes focus once it is in the bar, which a pick from the menu puts it in.
   const focusId = useRef<string | null>(null);
   const [size, setSize] = useState({ avail: Infinity, more: 0, menu: 0, widths: [] as TabWidth[] });
@@ -140,6 +199,7 @@ export function PageTabs({
   );
   const shown = inBar.filter((_, i) => fit.shown.has(i));
   const hidden = tabs.filter((t) => !shown.includes(t));
+  const movable = shown.filter((t) => t.movable).map((t) => t.id);
   const stop = shown.some((t) => t.id === selected) ? selected : shown[0]?.id;
 
   useLayoutEffect(() => {
@@ -186,45 +246,60 @@ export function PageTabs({
     );
   } else {
     bar = (
-      <div className={`min-w-0 flex items-center ${compact ? `h-11 ${PILL}` : "gap-1"}`}>
-        <div
-          role="tablist"
-          aria-label={pageTitle}
-          onKeyDown={onKeyDown}
-          className={`min-w-0 flex items-center ${compact ? "" : "gap-1"}`}
-        >
-          {shown.map((tab) => {
-            const current = tab.id === selected;
-            return (
-              <button
-                key={tab.id}
-                data-tab={tab.id}
-                ref={(el) => {
-                  if (el) tabRefs.current.set(tab.id, el);
-                  else tabRefs.current.delete(tab.id);
-                }}
-                type="button"
-                role="tab"
-                aria-selected={current}
-                aria-label={tab.label || tab.title}
-                title={tab.label || tab.title}
-                tabIndex={tab.id === stop ? 0 : -1}
-                onClick={() => pick(tab.id)}
-                className={`cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${faceClass(compact)} ${
-                  current ? "min-w-0 text-text-primary" : "shrink-0 text-text-dim hover:text-text-secondary"
-                }`}
-              >
-                <Face
-                  tab={tab}
-                  titled={!tab.icon || (!hidesTitle(tab) && (current || fit.titles))}
-                  titleClass={titleClass}
-                />
-              </button>
-            );
-          })}
+      <DndContext
+        sensors={sensors}
+        modifiers={[alongBar]}
+        collisionDetection={closestCenter}
+        onDragStart={() => setDragging(true)}
+        onDragCancel={() => setDragging(false)}
+        onDragEnd={({ active, over }) => {
+          setDragging(false);
+          if (over && over.id !== active.id) onMove(String(active.id), String(over.id));
+        }}
+      >
+        <div className={`min-w-0 flex items-center ${compact ? `h-11 ${PILL}` : "gap-1"}`}>
+          <div
+            role="tablist"
+            aria-label={pageTitle}
+            onKeyDown={onKeyDown}
+            className={`min-w-0 flex items-center ${compact ? "" : "gap-1"}`}
+          >
+            <SortableContext items={movable} strategy={horizontalListSortingStrategy}>
+              {shown.map((tab) => {
+                const current = tab.id === selected;
+                return (
+                  <BarTab
+                    key={tab.id}
+                    id={tab.id}
+                    movable={!!tab.movable && movable.length > 1}
+                    tabRef={(el) => {
+                      if (el) tabRefs.current.set(tab.id, el);
+                      else tabRefs.current.delete(tab.id);
+                    }}
+                    aria-selected={current}
+                    aria-label={tab.label || tab.title}
+                    title={tab.label || tab.title}
+                    tabIndex={tab.id === stop ? 0 : -1}
+                    onClick={() => pick(tab.id)}
+                    className={`cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${faceClass(compact)} ${
+                      current ? "min-w-0 text-text-primary" : "shrink-0 text-text-dim hover:text-text-secondary"
+                    }`}
+                  >
+                    <Face
+                      tab={tab}
+                      titled={!tab.icon || (!hidesTitle(tab) && (current || fit.titles))}
+                      titleClass={titleClass}
+                    />
+                  </BarTab>
+                );
+              })}
+            </SortableContext>
+          </div>
+          {hidden.length > 0 && <MoreTabs buttonRef={moreRef} tabs={hidden} onPick={pick} compact={compact} />}
         </div>
-        {hidden.length > 0 && <MoreTabs buttonRef={moreRef} tabs={hidden} onPick={pick} compact={compact} />}
-      </div>
+        {/* Over the page's frame, which would otherwise keep the pointer to itself. */}
+        {dragging && <div aria-hidden="true" className="fixed inset-0 z-40 cursor-grabbing pointer-events-auto" />}
+      </DndContext>
     );
   }
 

@@ -32,6 +32,7 @@ const { port1, port2 } = new MessageChannel();
 port1.onmessage = ({ data }) => {
   if (data.event === "context" && data.data.headerTabs)
     port1.postMessage({ aoeBridge: 1, id: 2, method: "header.tabs", params: ${JSON.stringify({ tabs, selected })} });
+  if (data.event === "tabMoved") document.getElementById("picks").textContent += " " + data.data.id + ">" + data.data.to;
   if (data.event === "tab") document.getElementById("picks").textContent += " " + data.data.id;
 };
 parent.postMessage({ aoeBridge: 1, id: 1, method: "ready", params: { nonce: location.hash.slice(1) } }, "*", [port2]);
@@ -140,4 +141,53 @@ test("Tab and Shift+Tab leave the +N menu and close it", async ({ page }) => {
     await expect(page.getByRole("menu")).toHaveCount(0);
     await expect(neighbour).toBeFocused();
   }
+});
+
+test("a movable tab is dragged to another one's place, with a mouse and with a finger that rests first", async ({
+  page,
+}) => {
+  const fixed = ["all", "manage"];
+  const movable = TABS.map((t) => ({ ...t, movable: !fixed.includes(t.id) }));
+  const { tablist, tab, picks } = await openDesks(
+    page,
+    { width: 1600, height: 700 },
+    "sidebar",
+    fixture(movable, "all"),
+  );
+  const ids = () => tablist.getByRole("tab").evaluateAll((all) => all.map((t) => (t as HTMLElement).dataset.tab));
+  const at = async (name: string) => {
+    const box = (await tab(name).boundingBox())!;
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  };
+  let [from, to] = [await at("Triage desk"), await at("Build desk")];
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  // Low enough to be over the page's frame.
+  await page.mouse.move(to.x, to.y + 300, { steps: 12 });
+  await page.mouse.up();
+  expect(await ids()).toEqual(["all", "triage", "build", "review", "docs", "release", "manage"]);
+  await expect(picks).toHaveText("picks: triage>build");
+
+  // A tab that stays: neither it nor what is dropped on it moves.
+  [from, to] = [await at("All"), await at("Review desk")];
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(to.x, to.y, { steps: 12 });
+  await page.mouse.up();
+  await expect(picks).toHaveText("picks: triage>build");
+
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+  const touch = (type: "touchStart" | "touchMove" | "touchEnd", x?: number) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: x === undefined ? [] : [{ x, y: from.y }] });
+  [from, to] = [await at("Triage desk"), await at("Build desk")];
+  for (const rests of [false, true]) {
+    await touch("touchStart", from.x);
+    // The hold itself is what is tested: a finger that moves before 150 ms swipes.
+    if (rests) await page.waitForTimeout(250);
+    for (let i = 1; i <= 10; i++) await touch("touchMove", from.x + ((to.x - from.x) * i) / 10);
+    await touch("touchEnd");
+    await expect(picks).toHaveText(rests ? "picks: triage>build triage>build" : "picks: triage>build");
+  }
+  expect((await ids()).slice(0, 3)).toEqual(["all", "build", "triage"]);
 });

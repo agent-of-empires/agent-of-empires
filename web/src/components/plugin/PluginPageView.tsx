@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { arrayMove } from "@dnd-kit/sortable";
 import { ChevronLeft, Columns2, ExternalLink, Maximize2, Minimize2, Rows2, X } from "lucide-react";
 import { mintPluginPageTicket } from "../../lib/api";
 import {
@@ -386,6 +387,14 @@ export function PluginPageView({
     setTabs((list) => list && { ...list, selected: id });
     port.current?.postMessage(bridgePush("tab", { id }));
   };
+  const moveTab = (id: string, to: string) => {
+    setTabs((list) => {
+      if (!list) return list;
+      const at = (tab: string) => list.tabs.findIndex((t) => t.id === tab);
+      return { ...list, tabs: arrayMove(list.tabs, at(id), at(to)) };
+    });
+    port.current?.postMessage(bridgePush("tabMoved", { id, to }));
+  };
 
   // The last request stays mounted after its menu closes, so a picker it opened can finish.
   const [menuRequest, setMenuRequest] = useState<SessionMenuRequest | null>(null);
@@ -716,6 +725,7 @@ export function PluginPageView({
         wide={wide}
         tabs={tabs?.tabs.length ? tabs : null}
         onPickTab={pickTab}
+        onMoveTab={moveTab}
       />
       {/* The setup form only: the row over the frame shows what went wrong. */}
       <DictationNotices dictation={{ ...dictation, problem: null }} />
@@ -736,6 +746,7 @@ function PageHeader({
   wide,
   tabs,
   onPickTab,
+  onMoveTab,
 }: {
   title: string;
   onBack: () => void;
@@ -743,12 +754,20 @@ function PageHeader({
   wide: boolean;
   tabs: PageTabList | null;
   onPickTab: (id: string) => void;
+  onMoveTab: (id: string, to: string) => void;
 }) {
   const slot = useHeaderPageSlot();
   const focusedTabRef = useRef<string | null>(null);
   if (placement === null) return null;
   const bar = tabs && (
-    <PageTabs pageTitle={title} list={tabs} onPick={onPickTab} compact={!wide} focusedRef={focusedTabRef} />
+    <PageTabs
+      pageTitle={title}
+      list={tabs}
+      onPick={onPickTab}
+      onMove={onMoveTab}
+      compact={!wide}
+      focusedRef={focusedTabRef}
+    />
   );
   if (slot) {
     return createPortal(
