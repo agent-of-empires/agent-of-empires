@@ -143,7 +143,11 @@ function DragCover() {
     const guard = clicks.current;
     if (!dragging) return;
     dragStarted(guard);
-    return () => dragEnded(guard);
+    return () => {
+      dragEnded(guard);
+      // A release over the page's frame never reaches dnd-kit's sensor, which cancels on this event.
+      window.dispatchEvent(new Event("visibilitychange"));
+    };
   }, [dragging]);
   return dragging && <div aria-hidden="true" className="fixed inset-0 z-40 cursor-grabbing pointer-events-auto" />;
 }

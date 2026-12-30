@@ -256,7 +256,8 @@ test("a tab or the whole bar that the page takes away during a drag moves nothin
     [movable.filter((t) => t.id !== "build"), 1],
     [[TABS[0]!], 0],
   ] as const) {
-    await hold("Build desk", "Documentation desk");
+    // Over the page's frame, which gets the release once the bar is gone.
+    await hold("Build desk", "Documentation desk", 300);
     await expect(tab("Build desk")).toHaveClass(/shadow-lg/);
     await show([...left]);
     await expect(tab("Build desk")).toHaveCount(0);
@@ -266,8 +267,8 @@ test("a tab or the whole bar that the page takes away during a drag moves nothin
     expect(await page.evaluate(() => document.elementFromPoint(800, 400)?.tagName)).toBe("IFRAME");
     await expect(picks).toHaveText("picks:");
     await show(movable);
-    await expect(tab("Build desk")).toBeVisible();
+    await tab("All").click();
+    await expect(picks).toHaveText("picks: all");
+    await picks.evaluate((el) => (el.textContent = "picks:"));
   }
-  await tab("Build desk").click();
-  await expect(picks).toHaveText("picks: build");
 });

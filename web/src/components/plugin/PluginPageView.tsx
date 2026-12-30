@@ -391,10 +391,12 @@ export function PluginPageView({
   };
   const moveTab = (id: string, to: string) => {
     // The page can take a tab away while it is dragged, even the whole bar.
-    const list = latestTabs.current;
-    const at = (tab: string) => list?.tabs.findIndex((t) => t.id === tab && t.movable) ?? -1;
-    if (!list || at(id) < 0 || at(to) < 0) return;
-    setTabs({ ...list, tabs: reorderTabs(list.tabs, at(id), at(to)) });
+    const moved = (list: PageTabList | null) => {
+      const at = (tab: string) => list?.tabs.findIndex((t) => t.id === tab && t.movable) ?? -1;
+      return list && at(id) >= 0 && at(to) >= 0 ? { ...list, tabs: reorderTabs(list.tabs, at(id), at(to)) } : list;
+    };
+    if (moved(latestTabs.current) === latestTabs.current) return;
+    setTabs(moved);
     port.current?.postMessage(bridgePush("tabMoved", { id, to }));
   };
 
