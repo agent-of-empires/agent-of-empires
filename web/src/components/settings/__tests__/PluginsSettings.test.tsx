@@ -33,6 +33,7 @@ const reportInfo = vi.hoisted(() => vi.fn());
 vi.mock("../../../lib/api", () => api);
 vi.mock("../../../lib/toastBus", () => ({ reportInfo }));
 
+import { noteDaemonChanged, setServerDown } from "../../../lib/connectionState";
 import { PluginsSettings } from "../PluginsSettings";
 import { usePluginList, usePluginUpdates } from "../pluginFlows";
 
@@ -483,6 +484,29 @@ describe("updates", () => {
     await waitFor(() => expect(result.current.updates[EXAMPLE.id]?.available).toBe("3"));
     await act(async () => manual.resolve({ kind: "ok", saved: false, updates: [update] }));
     expect(result.current.updates[EXAMPLE.id]?.available).toBe("3");
+  });
+
+  it("drops a lost Daemon's badges and late check, then reads the current one", async () => {
+    const update = { id: EXAMPLE.id, source: EXAMPLE.source, needs_update: true, available: "2" };
+    const cached = { updates: [update], pending: [], checked_at: null };
+    api.fetchCachedPluginUpdates.mockResolvedValue(cached);
+    const manual = Promise.withResolvers<{ kind: "ok"; saved: false; updates: (typeof update)[] }>();
+    api.fetchPluginUpdates.mockReturnValue(manual.promise);
+    const plugins = [EXAMPLE];
+    const { result } = renderHook(() => usePluginUpdates(plugins, vi.fn(), vi.fn()));
+    await waitFor(() => expect(result.current.updates[EXAMPLE.id]?.available).toBe("2"));
+
+    act(() => void result.current.check(plugins));
+    act(() => setServerDown(true));
+    expect(result.current.updates).toEqual({});
+
+    api.fetchCachedPluginUpdates.mockResolvedValue({ ...cached, updates: [{ ...update, available: "3" }] });
+    await act(async () => {
+      setServerDown(false);
+      noteDaemonChanged();
+      manual.resolve({ kind: "ok", saved: false, updates: [update] });
+    });
+    await waitFor(() => expect(result.current.updates[EXAMPLE.id]?.available).toBe("3"));
   });
 
   it("a failed check keeps the shared badge and says it failed", async () => {

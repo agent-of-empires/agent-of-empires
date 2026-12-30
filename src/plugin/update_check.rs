@@ -170,15 +170,13 @@ fn merge_and_save(
         return Ok(false);
     }
     // Held from the read to the write; released when dropped.
-    let _lock = cache_path()
-        .and_then(|path| {
-            let file = std::fs::File::create(path.with_extension("lock"))?;
-            fs2::FileExt::lock_exclusive(&file)?;
-            Ok(file)
-        })
-        .inspect_err(|e| {
-            tracing::warn!(target: "plugin.install", "saving the plugin update cache unlocked: {e:#}");
-        });
+    let _lock = match lock_cache() {
+        Ok(lock) => lock,
+        Err(e) => {
+            tracing::warn!(target: "plugin.install", "not saving the plugin update cache: {e:#}");
+            return Ok(false);
+        }
+    };
     let config = Config::load()?;
     let lockfile = Lockfile::load()?;
     let still_installed = |id: &str, entry: &Entry| {
@@ -202,6 +200,12 @@ fn merge_and_save(
             build: build_key(),
             entries,
         }))
+}
+
+fn lock_cache() -> anyhow::Result<std::fs::File> {
+    let file = std::fs::File::create(cache_path()?.with_extension("lock"))?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
 }
 
 /// What a check leaves in the cache. A candidate that was judged, even as a
@@ -863,5 +867,14 @@ mod tests {
         dismiss(&newer).unwrap();
         dismiss(&older).unwrap();
         assert!(snapshot().unwrap().pending.is_empty());
+
+        // A directory where the lock file goes: unlocked, nothing is written.
+        let lock_path = cache_path().unwrap().with_extension("lock");
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::create_dir(&lock_path).unwrap();
+        let before = std::fs::read(cache_path().unwrap()).unwrap();
+        let saved = merge_and_save(BTreeMap::new(), &CancellationToken::new()).unwrap();
+        assert!(!saved);
+        assert_eq!(std::fs::read(cache_path().unwrap()).unwrap(), before);
     }
 }

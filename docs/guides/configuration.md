@@ -590,7 +590,9 @@ update_check_mode = "notify"   # auto | notify | off
 - `notify` (default): show the TUI banner and the CLI nag. `Ctrl+x` snoozes the banner until a newer release ships.
 - `off`: no check, banner, or dashboard poll. Use it on offline networks.
 
-Checks hit GitHub at most once a day; the dashboard re-polls the cached status hourly while open.
+The setting also controls the [scheduled check of installed plugins](../plugins.md#installing-external-plugins). `notify` and `auto` both show plugin updates without installing them (`auto_update_plugins` does that), and `off` stops the scheduled check and its notices. Plugins follow the global value only, not a profile's.
+
+AoE release checks hit GitHub at most once a day; the dashboard re-polls the cached status hourly while open.
 
 ## Serve
 

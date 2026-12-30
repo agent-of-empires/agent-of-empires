@@ -1234,6 +1234,18 @@ impl PluginManagerDialog {
         }
     }
 
+    /// Drops what a Daemon that is gone said; the next tick reads the current one.
+    pub fn forget_updates(&mut self) {
+        if matches!(self.pending, Some(Pending::Updates(_))) {
+            self.pending = None;
+            self.loading = None;
+            self.error = Some("Lost the Daemon during the check. Press c to check again.".into());
+        }
+        self.info = None;
+        self.updates.clear();
+        self.initial_update_cache = InitialUpdateCache::NotRequested;
+    }
+
     fn poll_initial_update_cache(&mut self) -> bool {
         use oneshot::error::TryRecvError;
         let answer = match &mut self.initial_update_cache {
@@ -2624,6 +2636,34 @@ mod cached_updates_tests {
             dialog.info.as_deref(),
             Some("No external plugins installed.")
         );
+    }
+
+    #[test]
+    fn a_lost_daemon_takes_the_badges_and_the_running_check_with_it() {
+        let _home = isolate_app_dir();
+        let mut dialog = PluginManagerDialog::new();
+        dialog.updates.insert(
+            "acme.demo".into(),
+            UpdateStatus {
+                id: "acme.demo".into(),
+                source: "gh:acme/demo".into(),
+                current: "1.0.0".into(),
+                available: Some("1.1.0".into()),
+                needs_update: true,
+                error: None,
+            },
+        );
+        let (late, rx) = oneshot::channel();
+        dialog.pending = Some(Pending::Updates(rx));
+
+        dialog.forget_updates();
+
+        assert!(dialog.updates.is_empty() && dialog.pending.is_none());
+        assert!(late.send(Ok(Vec::new())).is_err());
+        assert!(matches!(
+            dialog.initial_update_cache,
+            InitialUpdateCache::NotRequested
+        ));
     }
 }
 

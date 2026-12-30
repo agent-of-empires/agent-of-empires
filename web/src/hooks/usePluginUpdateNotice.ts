@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { dismissPluginUpdateNotice, fetchCachedPluginUpdates, type PluginUpdateNotice } from "../lib/api";
+import { onDaemonChanged, onServerDownChange } from "../lib/connectionState";
 
 /** Fired when the dashboard changes what there is to announce. */
 export const PLUGIN_UPDATES_CHANGED = "aoe-plugin-updates-changed";
@@ -13,7 +14,7 @@ const dismissalKey = (u: PluginUpdateNotice) => `${u.source} ${u.id}@${u.version
 export function usePluginUpdateNotice(): { updates: PluginUpdateNotice[]; dismiss: () => void } | null {
   const [updates, setUpdates] = useState<PluginUpdateNotice[]>([]);
 
-  // Moved on by each read and by a dismissal, so an older answer is dropped.
+  // Moved on by each read, a dismissal and a lost Daemon, so an older answer is dropped.
   const latest = useRef(0);
   // Hidden for this page even when the Daemon refuses to save the dismissal.
   const dismissed = useRef(new Set<string>());
@@ -29,12 +30,25 @@ export function usePluginUpdateNotice(): { updates: PluginUpdateNotice[]; dismis
     const onVisibility = () => {
       if (document.visibilityState === "visible") void read();
     };
+    const forget = () => {
+      latest.current += 1;
+      setUpdates([]);
+    };
+    const offDown = onServerDownChange((down) => {
+      if (down) forget();
+    });
+    const offChanged = onDaemonChanged(() => {
+      forget();
+      void read();
+    });
     const initial = setTimeout(() => void read(), 0);
     const timer = setInterval(() => void read(), POLL_MINUTES * 60_000);
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener(PLUGIN_UPDATES_CHANGED, read);
     return () => {
       cancelled = true;
+      offDown();
+      offChanged();
       clearTimeout(initial);
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibility);

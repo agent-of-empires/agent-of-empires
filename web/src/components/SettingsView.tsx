@@ -897,8 +897,8 @@ export function SettingsView({
           <div className="space-y-6">
             <SchemaSection
               {...common}
-              title="When a new version of AoE is out"
-              description="For AoE itself. Plugins are below."
+              title="New versions"
+              description="For AoE and the plugin update notice. Installing plugin updates is set below."
               section="updates"
               values={settings?.updates ?? {}}
               hideFields={["auto_update_plugins"]}

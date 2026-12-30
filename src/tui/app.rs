@@ -147,6 +147,8 @@ pub struct App {
     /// The plugin updates the Daemon says to announce.
     plugin_updates: Vec<PendingUpdate>,
     plugin_updates_rx: Option<tokio::sync::oneshot::Receiver<Vec<PendingUpdate>>>,
+    /// The epoch of the connected Daemon the plugin update reads belong to.
+    plugin_updates_epoch: Option<String>,
     /// Hidden with Ctrl+X, even when the Daemon could not save it.
     dismissed_plugin_updates: Vec<PendingUpdate>,
     image_update: Option<ImageUpdate>,
@@ -436,6 +438,7 @@ impl App {
             dismissed_update_version,
             plugin_updates: Vec::new(),
             plugin_updates_rx: None,
+            plugin_updates_epoch: None,
             dismissed_plugin_updates: Vec::new(),
             image_update: None,
             pull_image: String::new(),
@@ -804,8 +807,6 @@ impl App {
             } else {
                 None
             };
-
-        self.spawn_plugin_updates_poll();
 
         // Exit cleanly when the terminal is force-quit, preventing PTY slot leaks.
         #[cfg(unix)]
@@ -1821,6 +1822,9 @@ impl App {
 
     /// A cached read on the Daemon's side, so it costs no network.
     fn spawn_plugin_updates_poll(&mut self) {
+        if self.plugin_updates_epoch.is_none() {
+            return;
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.plugin_updates_rx = Some(rx);
         tokio::spawn(async move {
@@ -1832,22 +1836,50 @@ impl App {
         });
     }
 
-    fn poll_plugin_updates(&mut self) -> bool {
-        let Some(rx) = self.plugin_updates_rx.as_mut() else {
+    /// Drops what a lost or replaced Daemon said about plugin updates, then reads the connected one.
+    fn follow_plugin_updates_daemon(&mut self) -> bool {
+        use crate::tui::session_feed::SidebarSource;
+        let epoch = (self.home.sidebar_source == SidebarSource::Daemon)
+            .then(|| self.home.session_feed.applied_epoch())
+            .flatten();
+        if epoch == self.plugin_updates_epoch.as_deref() {
             return false;
+        }
+        self.plugin_updates_epoch = epoch.map(str::to_owned);
+        self.plugin_updates.clear();
+        self.plugin_updates_rx = None;
+        let settings = self.home.settings_view.as_mut();
+        for dialog in self
+            .home
+            .plugin_manager_dialog
+            .iter_mut()
+            .chain(settings.map(|view| &mut view.plugin_manager))
+        {
+            dialog.forget_updates();
+        }
+        if self.plugin_updates_epoch.is_some() {
+            self.spawn_plugin_updates_poll();
+        }
+        true
+    }
+
+    fn poll_plugin_updates(&mut self) -> bool {
+        let moved = self.follow_plugin_updates_daemon();
+        let Some(rx) = self.plugin_updates_rx.as_mut() else {
+            return moved;
         };
         let answer = rx.try_recv();
         if matches!(
             answer,
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ) {
-            return false;
+            return moved;
         }
         self.plugin_updates_rx = None;
         let mut updates = answer.unwrap_or_default();
         updates.retain(|u| !self.dismissed_plugin_updates.contains(u));
         if updates == self.plugin_updates {
-            return false;
+            return moved;
         }
         self.plugin_updates = updates;
         true
@@ -5576,6 +5608,41 @@ mod tests {
         tx.send(vec![update]).unwrap();
         app.poll_plugin_updates();
         assert!(!draw(&mut app).contains("plugin updates"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replaced_or_lost_daemon_takes_its_plugin_notice_with_it() {
+        use crate::tui::session_feed::{SessionFeedResult, SidebarSource};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (mut app, _) = key_app();
+        let publish = |app: &mut App, epoch: &str| {
+            let snapshot = crate::tui::home::tests::fixture_snapshot(Vec::new(), "test", epoch, 1);
+            let snapshot = SessionFeedResult::Snapshot(std::sync::Arc::new(snapshot));
+            app.home.session_feed.publish_for_test(snapshot);
+            app.home.apply_session_feed();
+        };
+        let notice = vec![PendingUpdate {
+            id: "acme.demo".into(),
+            source: "gh:acme/demo".into(),
+            version: "1.1.0".into(),
+        }];
+        publish(&mut app, "old");
+        app.poll_plugin_updates();
+        app.plugin_updates = notice.clone();
+        let (late, rx) = tokio::sync::oneshot::channel();
+        app.plugin_updates_rx = Some(rx);
+
+        publish(&mut app, "new");
+        assert!(app.poll_plugin_updates());
+        assert!(app.plugin_updates.is_empty());
+        assert!(late.send(notice.clone()).is_err());
+
+        app.plugin_updates = notice;
+        app.home
+            .set_sidebar_source(SidebarSource::Disconnected, None);
+        assert!(app.poll_plugin_updates());
+        assert!(app.plugin_updates.is_empty() && app.plugin_updates_rx.is_none());
     }
 
     #[tokio::test]

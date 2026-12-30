@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { usePluginUpdateNotice } from "../../hooks/usePluginUpdateNotice";
+import { noteDaemonChanged, setServerDown } from "../../lib/connectionState";
 import { PluginUpdateBanner } from "../PluginUpdateBanner";
 
 const api = vi.hoisted(() => ({ fetchCachedPluginUpdates: vi.fn(), dismissPluginUpdateNotice: vi.fn() }));
@@ -41,6 +42,34 @@ it("names the pending updates and dismisses exactly those", async () => {
   });
   window.dispatchEvent(new Event("aoe-plugin-updates-changed"));
   await screen.findByRole("status", { name: "Plugin updates available: a" });
+});
+
+it.each([
+  ["refuses the read", null],
+  ["has nothing to announce", { updates: [], pending: [], checked_at: null }],
+])("drops a lost Daemon's notice and late answer when the next one %s", async (_name, next) => {
+  const old = { updates: [], pending: [{ id: "a", source: "gh:o/a", version: "2" }], checked_at: null };
+  api.fetchCachedPluginUpdates.mockResolvedValue(old);
+  render(
+    <MemoryRouter>
+      <Banner />
+    </MemoryRouter>,
+  );
+  await screen.findByRole("status", { name: "Plugin updates available: a" });
+
+  const late = Promise.withResolvers<typeof old>();
+  api.fetchCachedPluginUpdates.mockReturnValueOnce(late.promise);
+  window.dispatchEvent(new Event("aoe-plugin-updates-changed"));
+  act(() => setServerDown(true));
+  expect(screen.queryByRole("status")).toBeNull();
+
+  api.fetchCachedPluginUpdates.mockResolvedValue(next);
+  await act(async () => {
+    setServerDown(false);
+    noteDaemonChanged();
+    late.resolve(old);
+  });
+  expect(screen.queryByRole("status")).toBeNull();
 });
 
 it("withdraws the banner when the Daemon no longer serves its notice", async () => {
