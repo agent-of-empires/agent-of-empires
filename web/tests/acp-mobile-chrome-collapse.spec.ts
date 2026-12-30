@@ -95,4 +95,26 @@ test.describe("mobile conversation chrome collapse", () => {
       expect.soft(itemBox.y + itemBox.height, "Sign out bottom").toBeLessThanOrEqual(composerTop);
     });
   }
+
+  test("on a very short screen the ⋯ menu covers the composer by one row and keeps the draft", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 360 });
+    const mock = await mockAcpSession(page, { title: "story-menu-short" });
+    await openStructuredSession(page, mock);
+    await waitForComposerConnected(page);
+    const draft = page.getByRole("textbox").first();
+    const text = Array(12).fill("line").join("\n");
+    await draft.fill(text);
+
+    await page.locator("header").getByRole("button", { name: "More options" }).click();
+    const menu = page.getByRole("menu");
+    const menuBox = (await menu.boundingBox())!;
+    const row = (await menu.locator('[role^="menuitem"]').first().boundingBox())!;
+    // The premise: no row fits above the composer.
+    expect((await page.locator("[data-composer-bar]").boundingBox())!.y - menuBox.y).toBeLessThan(row.height);
+    expect.soft(row.y + row.height, "first row bottom").toBeLessThanOrEqual(menuBox.y + menuBox.height);
+    expect.soft(menuBox.height, "menu height").toBeLessThan(row.height * 2);
+
+    await page.keyboard.press("Escape");
+    await expect(draft).toHaveValue(text);
+  });
 });

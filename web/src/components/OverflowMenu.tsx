@@ -44,11 +44,11 @@ interface Props {
 export const REPEAT_ANNOUNCE_GAP_MS = 100;
 
 const GAP_PX = 8;
-/** Three rows: with less room than this above the composer, the menu covers part of it instead. */
-const MIN_ROOM_PX = 132;
+/** One row with the menu's padding and border: with less room above the composer, the menu covers part of it. */
+const MIN_ROOM_PX = 58;
 
 /** Measures how tall a phone's menu can be and still end above the composer, or the screen's edge without one. */
-function useRoomAboveComposer(ref: RefObject<HTMLElement | null>, open: boolean) {
+function useRoomAboveComposer(ref: RefObject<HTMLElement | null>, open: boolean, items: OverflowItem[]) {
   useLayoutEffect(() => {
     const menu = ref.current;
     if (!open || !menu) return;
@@ -75,7 +75,8 @@ function useRoomAboveComposer(ref: RefObject<HTMLElement | null>, open: boolean)
       viewport?.removeEventListener("resize", fit);
       viewport?.removeEventListener("scroll", fit);
     };
-  }, [ref, open]);
+    // The items change with the Session, which is when a composer comes or goes.
+  }, [ref, open, items]);
 }
 
 export function OverflowMenu({ items, phoneFloating = false, openOn, label = "More options" }: Props) {
@@ -108,7 +109,7 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
   const ref = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  useRoomAboveComposer(menuRef, open && phoneFloating);
+  useRoomAboveComposer(menuRef, open && phoneFloating, items);
   // Only the sidebar's opens inside a scrolling list, whose end then takes over from the composer.
   useFitInList(menuRef, open && phoneFloating);
 
