@@ -711,7 +711,10 @@ describe("PluginPageView", () => {
     expect(await frameNow()).not.toBe(open.frame);
   });
 
-  it("archives and trashes the target session, preserving Trash warnings in a failed reply", async () => {
+  it("archives and trashes the target session, showing Trash warnings to the user", async () => {
+    const info = vi.fn();
+    toastBus.handler = { info } as unknown as ToastApi;
+    onTestFinished(() => void (toastBus.handler = null));
     h.pages = [{ ...board, capabilities: ["session.read", "session.write"] }];
     h.sessions.mockResolvedValue({ sessions: [{ id: "s" }] });
     h.archive.mockResolvedValue({ id: "s" });
@@ -730,14 +733,8 @@ describe("PluginPageView", () => {
       ),
     );
     await request({ aoeBridge: 1, id: 5, method: "session.trash", params: { id: "s" } });
-    await waitFor(() =>
-      expect(port.postMessage).toHaveBeenCalledWith({
-        aoeBridge: 1,
-        id: 5,
-        error: { code: "failed", message: `Session moved to Trash, but: ${warnings.join("; ")}` },
-      }),
-    );
-    expect(port.postMessage).not.toHaveBeenCalledWith({ aoeBridge: 1, id: 5, result: null });
+    await waitFor(() => expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, id: 5, result: null }));
+    expect(info.mock.calls.map(([warning]) => warning)).toEqual(warnings);
     expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, id: 2, result: null });
     expect(h.archive.mock.calls).toEqual([["s", true]]);
     expect(h.trash.mock.calls).toEqual([["s"], ["s"], ["s"]]);

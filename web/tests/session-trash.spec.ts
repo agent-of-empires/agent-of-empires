@@ -293,7 +293,7 @@ test("palette Trash shows a failed relocation reason and a refused Restore keeps
   const row = trashRows(page).filter({ hasText: "blocked relocation" });
   await row.getByTestId("sidebar-trash-restore").click();
   await expect.poll(() => handle.restoredIds).toEqual(["blocked-relocation"]);
-  await expect(page.getByText(refusal, { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: refusal, exact: true })).toBeVisible();
   await expect(row).toBeVisible();
   await expect(sessionRows(page).filter({ hasText: "blocked relocation" })).toHaveCount(0);
   expect(handle.deletedIds).toEqual([]);
