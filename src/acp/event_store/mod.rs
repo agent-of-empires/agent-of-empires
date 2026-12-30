@@ -1163,7 +1163,10 @@ fn query_rows<T>(
     };
     let rows = stmt.query_map(rusqlite::params![session_id], map);
     logged(rows, what, session_id)
-        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .map(|rows| {
+            rows.filter_map(|row| logged(row, what, session_id))
+                .collect()
+        })
         .unwrap_or_default()
 }
 

@@ -7177,26 +7177,6 @@ time.sleep(60)
         }
     }
 
-    fn proxy_spec(policy: ProxyFailurePolicy) -> crate::acp::acp_client::ProxySpec {
-        crate::acp::acp_client::ProxySpec {
-            plugin_id: "fake".into(),
-            command: "/bin/proxy".into(),
-            args: Vec::new(),
-            failure_policy: policy,
-            display_name: "Fake".into(),
-            compat: Default::default(),
-            adapter: Default::default(),
-            bundled: Some(crate::acp::agent_registry::AgentSpec {
-                command: "pi-acp".into(),
-                args: Vec::new(),
-                description: String::new(),
-                env_allowlist: None,
-                plugin_env: None,
-                plugin_adapter: None,
-            }),
-        }
-    }
-
     fn bad_hello() -> AcpError {
         let detail = StartupErrorDetail::InvalidProxyHello {
             reason: "no hello".into(),

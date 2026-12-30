@@ -281,7 +281,7 @@ fn workflow_agents(
     WorkflowAgents {
         launched: ids(LAUNCHED),
         completed: ids(&format!(
-            "SELECT DISTINCT launched_id
+            "SELECT launched_id
              FROM acp_events
              JOIN ({LAUNCHED})
                ON launched_id = json_extract(event_json, '$.BackgroundAgentCompleted.agent_id')

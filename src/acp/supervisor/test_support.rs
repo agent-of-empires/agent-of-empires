@@ -1261,3 +1261,26 @@ impl Drop for HeldAttachRunner {
         let _ = self.child.wait();
     }
 }
+
+#[cfg(test)]
+pub(super) fn proxy_spec(
+    policy: crate::acp::acp_client::ProxyFailurePolicy,
+) -> crate::acp::acp_client::ProxySpec {
+    crate::acp::acp_client::ProxySpec {
+        plugin_id: "fake".into(),
+        command: "/bin/proxy".into(),
+        args: Vec::new(),
+        failure_policy: policy,
+        display_name: "Fake".into(),
+        compat: Default::default(),
+        adapter: Default::default(),
+        bundled: Some(crate::acp::agent_registry::AgentSpec {
+            command: "pi-acp".into(),
+            args: Vec::new(),
+            description: String::new(),
+            env_allowlist: None,
+            plugin_env: None,
+            plugin_adapter: None,
+        }),
+    }
+}

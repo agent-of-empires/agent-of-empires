@@ -5105,17 +5105,8 @@ exit 0
                 .spawn()
                 .unwrap(),
         );
-        let proxy =
-            (case == ControlLossCase::LiveRunner).then(|| crate::acp::acp_client::ProxySpec {
-                plugin_id: "p".into(),
-                command: "proxy".into(),
-                args: vec![],
-                failure_policy: crate::acp::acp_client::ProxyFailurePolicy::Refuse,
-                display_name: "P".into(),
-                compat: Default::default(),
-                adapter: None,
-                bundled: None,
-            });
+        let proxy = (case == ControlLossCase::LiveRunner)
+            .then(|| proxy_spec(crate::acp::acp_client::ProxyFailurePolicy::Refuse));
         let mut record = worker_registry::WorkerRecord::new(
             id.into(),
             runner.0.id(),
@@ -5195,7 +5186,7 @@ exit 0
                                 });
                                 if case == ControlLossCase::LiveRunner {
                                     result["_meta"]["aoe"]["proxy"] = serde_json::json!({
-                                        "plugin_id": "p", "protocol_version": 2,
+                                        "plugin_id": "fake", "protocol_version": 2,
                                         "primitive_schema_version": 5, "handles": ["workflow_run"]
                                     });
                                 }
