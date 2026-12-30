@@ -624,21 +624,22 @@ pub(crate) fn apply_terminal_fork_seed(
             .execution
             .as_ref()
             .map(|execution| execution.agent.as_str());
-        let Some(def) = recorded
+        let agent = unattributed_parent_agent
+            .or(recorded)
+            .unwrap_or("unknown")
+            .to_owned();
+        if source_image.is_none() && transcript_layout(&agent).is_some() {
+            return Err(ForkHostSourceIntoSandbox.into());
+        }
+        if recorded
             .and_then(native_definition)
             .filter(|def| forks_into_sandbox(def))
-        else {
-            let agent = unattributed_parent_agent
-                .or(recorded)
-                .unwrap_or("unknown")
-                .to_owned();
+            .is_none()
+        {
             if recorded.is_none() && transcript_layout(&agent).is_some() {
                 return Err(ForkUnrecordedSourceIntoSandbox { agent }.into());
             }
             return Err(ForkIntoSandboxUnsupported { agent }.into());
-        };
-        if source_image.is_none() && transcript_layout(def.name).is_some() {
-            return Err(ForkHostSourceIntoSandbox.into());
         }
     }
     // Only an unattributed parent needs this: the launch identity-checks a
@@ -1117,7 +1118,7 @@ mod tests {
                 parent,
                 id,
                 parent_agent,
-                None,
+                (agent == "claude" && sandboxed).then_some("i"),
             );
             if refused {
                 let error = result.expect_err(agent).to_string();

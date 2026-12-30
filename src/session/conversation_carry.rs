@@ -1635,31 +1635,28 @@ fn try_copy_conversation(
     };
     anyhow::ensure!(len <= TRANSCRIPT_MAX_BYTES as u64, ForkCopyRefusal::TooBig);
     let mut lines = complete_lines(file, len)?;
-    if let Some(folder) = relative.parent() {
-        target.ensure_dir(folder)?;
-    }
-    let older = match existing {
-        Existing::Keep => None,
-        Existing::ReplaceOlder => target.regular_modified(&relative)?,
+    let published = match existing {
+        Existing::Keep => {
+            if let Some(folder) = relative.parent() {
+                target.ensure_dir(folder)?;
+            }
+            target.publish_file(
+                &relative,
+                &mut std::io::BufReader::with_capacity(1 << 20, &mut lines),
+                std::fs::Permissions::from_mode(0o600),
+                false,
+                None,
+            )?
+        }
+        Existing::ReplaceOlder => publish_newer(
+            &target,
+            &relative,
+            &mut lines,
+            Some(modified),
+            CopyTime::Source,
+        )?,
     };
-    if older.is_some_and(|copied| copied > modified) {
-        return Ok(());
-    }
-    let published = target.publish_file(
-        &relative,
-        &mut std::io::BufReader::with_capacity(1 << 20, &mut lines),
-        std::fs::Permissions::from_mode(0o600),
-        older.is_some(),
-        None,
-    )?;
     anyhow::ensure!(published, "the fork's store already has {relative:?}");
-    if existing == Existing::ReplaceOlder {
-        // The source can be written during the copy, so the copy's own time would hide that.
-        target
-            .open_regular(&relative, usize::MAX)?
-            .context("the copy is gone")?
-            .set_modified(modified)?;
-    }
     Ok(())
 }
 
@@ -2001,6 +1998,32 @@ fn copy_file_confirmed(
         return Ok(false);
     };
     let incoming = source.regular_modified(relative)?;
+    publish_newer(target, relative, &mut reader, incoming, CopyTime::Now)
+}
+
+/// The modification time a copy gets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyTime {
+    Now,
+    /// The source's, read before the copy. A source written during the copy still counts as
+    /// newer, and so does one with the same time, which can be in whole seconds.
+    Source,
+}
+
+/// Publish `reader` as `relative` unless `target` has a copy that `incoming` doesn't show to be
+/// older, and report whether a readable conversation is there afterward.
+fn publish_newer(
+    target: &AnchoredDir,
+    relative: &Path,
+    reader: &mut impl Read,
+    incoming: Option<std::time::SystemTime>,
+    time: CopyTime,
+) -> Result<bool> {
+    // Copies of one conversation share a staging name.
+    static PUBLISHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _publishing = PUBLISHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(parent) = relative.parent() {
         target.ensure_dir(parent)?;
     }
@@ -2008,7 +2031,11 @@ fn copy_file_confirmed(
         // Nothing there, or nothing readable there: publish without replacing,
         // so a writer that lands one first keeps it.
         (None, _) => None,
-        (Some(existing), Some(incoming)) if incoming > existing => Some(existing),
+        (Some(existing), Some(incoming))
+            if incoming > existing || (incoming == existing && time == CopyTime::Source) =>
+        {
+            Some(existing)
+        }
         // Current, or two timestamps that cannot be ordered. Either way the
         // destination is not provably stale, so leave it.
         (Some(_), _) => return Ok(target.regular_exists(relative)),
@@ -2020,8 +2047,12 @@ fn copy_file_confirmed(
     let Some(mut writer) = target.create_new_regular(&staging)? else {
         return Ok(false);
     };
-    let copied = std::io::copy(&mut reader, &mut writer)
-        .and_then(|_| writer.sync_all())
+    let copied = std::io::copy(reader, &mut writer)
+        .and_then(|_| match (time, incoming) {
+            (CopyTime::Source, Some(incoming)) => writer.set_modified(incoming),
+            _ => Ok(()),
+        })
+        .and_then(|()| writer.sync_all())
         .map_err(anyhow::Error::from)
         .and_then(|()| target.publish_staged(&staging, relative, replace));
     match copied {
@@ -2461,8 +2492,21 @@ esac
             std::fs::read_to_string(&copy).unwrap()
         };
 
-        // Written before the first copy is made, as during it.
+        // Written before the first copy is made, as during it. The first forks run together.
         set_age(&seed_transcript(&source, "real", FORK_SID, "a\n"), 3600);
+        let layout = transcript_layout("claude").unwrap();
+        let store = &destination.stores[0];
+        std::fs::create_dir_all(store).unwrap();
+        let first = || {
+            let existing = Existing::ReplaceOlder;
+            copy_conversation(&source, store, layout, FORK_SID, "none", false, existing)
+        };
+        std::thread::scope(|scope| {
+            let forks: Vec<_> = (0..8).map(|_| scope.spawn(first)).collect();
+            for fork in forks {
+                fork.join().unwrap().unwrap();
+            }
+        });
         assert_eq!(fork_reads(false), "a\n");
         for (locked, written, age, read) in [
             (false, "a\nb\n{\"cut", 1800, "a\nb\n"),

@@ -305,16 +305,11 @@ async fn sandboxed_terminal_fork_source(
             "Internal server error",
         )
     })?;
-    let sandbox = match checked {
-        None => return Ok(None),
-        Some(Err(reason)) => {
-            return Err(api_error(
-                StatusCode::BAD_REQUEST,
-                "fork_unsupported",
-                reason,
-            ))
-        }
-        Some(Ok(sandbox)) => sandbox,
+    let Some(sandbox) = checked
+        .transpose()
+        .map_err(|reason| api_error(StatusCode::BAD_REQUEST, "fork_unsupported", reason))?
+    else {
+        return Ok(None);
     };
     if body.cli.is_none() {
         refuse_own_sandbox_settings(body)?;
