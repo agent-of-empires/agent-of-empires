@@ -135,7 +135,7 @@ pub(crate) fn node_env() -> NodeEnv {
     match resolve_node() {
         Ok(node) => node_env_for(&node.path),
         Err(error) => {
-            tracing::warn!(target: "plugin", "no Node for plugins: {error:#}");
+            tracing::warn!(target: "plugin", %error, "no Node for plugins");
             NodeEnv::new()
         }
     }
