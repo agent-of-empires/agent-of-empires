@@ -66,6 +66,126 @@ const toolParts = (rows: ActivityRow[], ...opts: [boolean?, boolean?]) =>
 const names = (parts: Part[]) => parts.map((p) => p.toolName);
 const payload = (part: Part) => JSON.parse(part.argsText!);
 
+describe("message reuse", () => {
+  it("keeps finished messages while the tail grows, replaces rows, and reorders chunks", () => {
+    const finished = [user(), message("Done."), user("next", "u2")];
+    const first = message("a", "tail-1");
+    const second = message("b", "tail-2");
+    const third = message("c", "tail-3");
+    const initial = activityToThreadMessages([...finished, first], true);
+    const grown = activityToThreadMessages([...finished, first, second, third], true);
+    const reordered = activityToThreadMessages([...finished, first, third, second], true);
+    const replaced = activityToThreadMessages([...finished, { ...first, text: "new" }], true);
+    for (const messages of [grown, reordered, replaced]) {
+      messages.slice(0, 3).forEach((m, i) => expect(m).toBe(initial[i]));
+      expect(messages[3]).not.toBe(initial[3]);
+    }
+    expect(initial[3]!.content).toEqual([{ type: "text", text: "a" }]);
+    expect(grown[3]!.content).toEqual([{ type: "text", text: "abc" }]);
+    expect(reordered[3]!.content).toEqual([{ type: "text", text: "acb" }]);
+    expect(replaced[3]!.content).toEqual([{ type: "text", text: "new" }]);
+  });
+
+  it("reuses initial tools in a growing tail without mutating earlier results", () => {
+    const rows = [user(), toolStart("a")];
+    const initial = activityToThreadMessages(rows, true);
+    const grownRows = [...rows, toolStart("b")];
+    const grown = activityToThreadMessages(grownRows, true);
+    const done = activityToThreadMessages([...grownRows, row("done-a", "tool_complete", "out")], true);
+    const initialPart = (initial[1]!.content as Part[])[0]!;
+    expect((grown[1]!.content as Part[])[0]).toBe(initialPart);
+    expect((done[1]!.content as Part[])[0]).not.toBe(initialPart);
+    expect((done[1]!.content as Part[])[0]!.result).toMatchObject({ content: "out" });
+    expect(initialPart.result).toBeUndefined();
+    expect((done[1]!.content as Part[])[1]).toBe((grown[1]!.content as Part[])[1]);
+    const patched = { ...rows[1]!, tool: { ...rows[1]!.tool!, name: "Retitled", args_preview: '{"path":"new"}' } };
+    const updated = activityToThreadMessages([rows[0]!, patched], true);
+    expect(payload((updated[1]!.content as Part[])[0]!)).toMatchObject({ path: "new", _aoe_title: "Retitled" });
+  });
+
+  it("routes late children and completions back to the old message without changing its snapshots", () => {
+    const rows = [user(), toolStart("parent", { raw_name: "task" }), user("next", "u2"), message("Next.")];
+    const profile = profileFor("opencode");
+    const build = (list: ActivityRow[]) => activityToThreadMessages(list, true, false, true, profile);
+    const initial = build(rows);
+    const withChild = [...rows, child("child", "parent")];
+    const started = build(withChild);
+    const completedRows = [...withChild, row("done-child", "tool_complete", "child result")];
+    const completed = build(completedRows);
+    const launched = build([
+      ...completedRows,
+      row("done-parent", "tool_complete", "launched", { asyncSubagent: true }),
+    ]);
+    const taskPayload = (messages: typeof initial) => payload((messages[1]!.content as Part[])[0]!);
+    expect(taskPayload(initial).children).toEqual([]);
+    expect(taskPayload(started).children).toMatchObject([{ toolCallId: "child" }]);
+    expect(taskPayload(started).children[0].result).toBeUndefined();
+    expect(taskPayload(completed).children[0].result).toMatchObject({ content: "child result" });
+    expect(taskPayload(launched)).toMatchObject({
+      async: true,
+      children: [],
+      parent: { result: { content: "launched" } },
+    });
+    for (const next of [started, completed, launched]) {
+      expect(next[1]).not.toBe(initial[1]);
+      expect(next[3]).toBe(initial[3]);
+    }
+    expect(completed[1]).not.toBe(started[1]);
+    expect(launched[1]).not.toBe(completed[1]);
+    expect(build(completedRows)[1]!.content).toEqual(completed[1]!.content);
+    expect(taskPayload(initial).children).toEqual([]);
+  });
+
+  it.each([
+    ["profile", [toolStart("task", { kind: "think", raw_name: "task" })], ["think"], [SUBAGENT_TASK_NAME]],
+    ["todos", [todo("a"), todo("b"), todo("c")], [TODO_GROUP_NAME], [TOOL_GROUP_NAME]],
+    ["busy", [toolStart("a"), toolStart("b"), toolStart("c")], [TOOL_GROUP_NAME], ["read", "read", "read"]],
+  ] as const)("invalidates grouping for %s but keeps the user message", (option, calls, expectedBefore, expected) => {
+    const rows = [user(), ...calls];
+    const original = activityToThreadMessages(rows, false);
+    const busy = option === "busy";
+    const todosEnabled = option !== "todos";
+    const profile = profileFor(option === "profile" ? "opencode" : null);
+    const changed = activityToThreadMessages(rows, busy, false, todosEnabled, profile);
+    expect(names(original[1]!.content as Part[])).toEqual(expectedBefore);
+    expect(names(changed[1]!.content as Part[])).toEqual(expected);
+    expect(changed[0]).toBe(original[0]);
+    expect(changed[1]).not.toBe(original[1]);
+    expect(changed[1]!.status?.type).toBe(busy ? "running" : undefined);
+    expect(activityToThreadMessages(rows, busy, false, todosEnabled, profile)[1]).toBe(changed[1]);
+    expect(activityToThreadMessages(rows, false)[1]!.content).toEqual(original[1]!.content);
+  });
+
+  it.each(["user_prompt", "user_diff_comments", "elicitation_answered", "advisory", "compaction_summary"] as const)(
+    "reuses a single-row %s, including its running wrapper",
+    (kind) => {
+      const rows = [row("single", kind, "body")];
+      const initial = activityToThreadMessages(rows, false);
+      const busy = activityToThreadMessages(rows, true);
+      expect(activityToThreadMessages(rows, true)[0]).toBe(busy[0]);
+      expect(activityToThreadMessages(rows, false)[0]).toBe(initial[0]);
+      expect(initial[0]!.status?.type).toBeUndefined();
+      expect(busy[0]!.status?.type).toBe(initial[0]!.role === "assistant" ? "running" : undefined);
+    },
+  );
+
+  it("keeps the clear fold stable as history grows and preserves imported dates when unfolded", () => {
+    const recent = [row("clear", "session_cleared", "Conversation cleared"), user(), message("New.")];
+    const before = activityToThreadMessages(recent, false);
+    const history = [
+      { ...user("old", "old-user"), imported: true },
+      row("old-reply", "message", "Old.", { imported: true }),
+      ...recent,
+    ];
+    const folded = activityToThreadMessages(history, false);
+    folded.forEach((m, i) => expect(m).toBe(before[i]));
+    const unfolded = activityToThreadMessages(history, false, true);
+    expect(unfolded.slice(0, 2).map((m) => Number.isFinite(m.createdAt?.getTime()))).toEqual([false, false]);
+    unfolded.slice(2).forEach((m, i) => expect(m).toBe(before[i]));
+    expect(activityToThreadMessages(history.slice(1), false, true)[0]!.content).toEqual(unfolded[1]!.content);
+  });
+});
+
 // Rows are streamed chunks, so only a server-marked message start breaks the text.
 describe("agent message boundaries", () => {
   const texts = (rows: ActivityRow[]) => assistantParts(rows).map((p) => p.text);

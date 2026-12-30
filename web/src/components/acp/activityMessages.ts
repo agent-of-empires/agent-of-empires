@@ -1,6 +1,6 @@
 // Converts the flat ActivityRow log into assistant-ui's message tree. Each user
-// row opens a user message; agent rows collapse into one assistant message whose
-// tool-call parts are completed in place and folded into subagent and run groups.
+// row opens a user message; agent rows collapse into one assistant message with
+// tool calls folded into subagent and run groups.
 // ThreadMessages.tsx rebuilds ToolCalls from the `_aoe_*` keys smuggled into argsText.
 
 import type { ThreadMessageLike } from "@assistant-ui/react";
@@ -60,6 +60,19 @@ const CALLOUTS: Partial<Record<ActivityRow["kind"], (text: string) => string>> =
       .join("\n")}`,
 };
 
+const rowMessages = new WeakMap<ActivityRow, ThreadMessageLike>();
+const runningMessages = new WeakMap<ThreadMessageLike, ThreadMessageLike>();
+const assistantMessages = new WeakMap<
+  ActivityRow,
+  {
+    rows: readonly ActivityRow[];
+    todosEnabled: boolean;
+    profile: AgentProfile;
+    tail: boolean;
+    message: ThreadMessageLike;
+  }
+>();
+
 export function activityToThreadMessages(
   rows: readonly ActivityRow[],
   visiblyBusy: boolean,
@@ -70,33 +83,41 @@ export function activityToThreadMessages(
 ): ThreadMessageLike[] {
   // Turns before the last /clear are forgotten by the model, so they fold by default.
   const start = showClearedTurns ? -1 : lastClearIndex(rows);
-  const effectiveRows = start >= 0 ? rows.slice(start) : rows;
-
-  // Builders stay open until the end so background subagent children can land in their parent's message.
-  const messages: (ThreadMessageLike | AssistantBuilder)[] = [];
-  let currentAssistant: AssistantBuilder | null = null;
-  const builderByToolId = new Map<string, AssistantBuilder>();
+  // Keep routing open for background children whose parent is in an earlier message.
+  const messages: (ThreadMessageLike | AssistantRows)[] = [];
+  let currentAssistant: AssistantRows | null = null;
+  const builderByToolId = new Map<string, AssistantRows>();
   let unpromptedTurn: number | undefined;
   const flushAssistant = () => {
     if (!currentAssistant) return;
     messages.push(currentAssistant);
     currentAssistant = null;
   };
+  const pushRow = (row: ActivityRow, message: ThreadMessageLike) => {
+    flushAssistant();
+    rowMessages.set(row, message);
+    messages.push(message);
+  };
   const pushUser = (
     row: ActivityRow,
     content: ThreadMessageLike["content"],
     extra: Partial<ThreadMessageLike> = {},
   ) => {
-    flushAssistant();
-    messages.push({ id: row.id, role: "user", content, ...extra, createdAt: sentAt(row) });
+    pushRow(row, { id: row.id, role: "user", content, ...extra, createdAt: sentAt(row) });
   };
   const withCustom = (key: string, value: unknown) => ({ metadata: value ? { custom: { [key]: value } } : undefined });
 
-  for (const row of effectiveRows) {
+  for (let i = Math.max(0, start); i < rows.length; i++) {
+    const row = rows[i]!;
+    const cached = rowMessages.get(row);
+    if (cached) {
+      flushAssistant();
+      messages.push(cached);
+      continue;
+    }
     const callout = CALLOUTS[row.kind];
     if (callout) {
-      flushAssistant();
-      messages.push({
+      pushRow(row, {
         id: `assistant-${row.id}`,
         role: "assistant",
         content: [{ type: "text", text: callout(row.text) }],
@@ -108,8 +129,7 @@ export function activityToThreadMessages(
     if (row.kind === "compaction_summary") {
       // Empty until the summary arrives; the row only anchors its position.
       if (!row.text) continue;
-      flushAssistant();
-      messages.push({
+      pushRow(row, {
         id: `assistant-${row.id}`,
         role: "assistant",
         content: [{ type: "text", text: row.text }],
@@ -187,44 +207,79 @@ export function activityToThreadMessages(
       const parentBuilder = parentId ? builderByToolId.get(parentId) : undefined;
       // A sub-agent call whose card is outside these rows is never a row of its own.
       if (parentId && !parentBuilder) continue;
-      const builder = parentBuilder ?? (currentAssistant ??= new AssistantBuilder(row));
-      builder.appendToolCall(row.tool, !!parentBuilder);
+      const builder = parentBuilder ?? (currentAssistant ??= new AssistantRows());
+      builder.rows.push(row);
       builderByToolId.set(row.tool.id, builder);
     } else if (row.kind === "tool_complete" || row.kind === "tool_error" || row.kind === "tool_stopped") {
       const toolCallId = row.toolCallId ?? row.id.replace(/^(done|stopped)-/, "");
       // Its call is outside these rows (cut by the window, or a hidden sub-agent call).
       const builder = builderByToolId.get(toolCallId);
       if (!builder) continue;
-      builder.completeToolCall(
-        toolCallId,
-        row.kind === "tool_error",
-        row.kind === "tool_stopped",
-        row.text,
-        row.at,
-        row.asyncSubagent ?? false,
-        row.output,
-        row.outputRedacted,
-      );
-    } else if (row.kind === "empty_output") {
-      // A turn with no output (interactive-only slash commands) gets a muted note.
-      (currentAssistant ??= new AssistantBuilder(row)).appendText(`_${row.text}_`);
-    } else if (row.kind === "thinking") {
-      (currentAssistant ??= new AssistantBuilder(row)).appendReasoning(row.text, row.messageStart);
+      builder.rows.push(row);
     } else {
-      // Message and unknown kinds render as text.
-      (currentAssistant ??= new AssistantBuilder(row)).appendText(row.text, row.messageStart);
+      (currentAssistant ??= new AssistantRows()).rows.push(row);
     }
   }
   flushAssistant();
 
   const built = messages.map((m, i) =>
-    m instanceof AssistantBuilder ? m.build(todosEnabled, profile, visiblyBusy && i === messages.length - 1) : m,
+    m instanceof AssistantRows ? m.build(todosEnabled, profile, visiblyBusy && i === messages.length - 1) : m,
   );
   const last = built[built.length - 1];
-  if (visiblyBusy && last?.role === "assistant") {
-    built[built.length - 1] = { ...last, status: { type: "running" } };
+  if (visiblyBusy && last?.role === "assistant" && last.status?.type !== "running") {
+    let running = runningMessages.get(last);
+    if (!running) {
+      running = { ...last, status: { type: "running" } };
+      runningMessages.set(last, running);
+    }
+    built[built.length - 1] = running;
   }
   return built;
+}
+
+class AssistantRows {
+  readonly rows: ActivityRow[] = [];
+
+  build(todosEnabled: boolean, profile: AgentProfile, tail: boolean): ThreadMessageLike {
+    const first = this.rows[0]!;
+    const cached = assistantMessages.get(first);
+    if (
+      cached &&
+      cached.todosEnabled === todosEnabled &&
+      cached.profile === profile &&
+      cached.tail === tail &&
+      cached.rows.length === this.rows.length &&
+      this.rows.every((row, i) => row === cached.rows[i])
+    ) {
+      return cached.message;
+    }
+    const builder = new AssistantBuilder(first);
+    for (const row of this.rows) {
+      if (row.kind === "tool_start" && row.tool) {
+        builder.appendToolCall(row.tool, !!row.tool.parent_tool_call_id);
+      } else if (row.kind === "tool_complete" || row.kind === "tool_error" || row.kind === "tool_stopped") {
+        builder.completeToolCall(
+          row.toolCallId ?? row.id.replace(/^(done|stopped)-/, ""),
+          row.kind === "tool_error",
+          row.kind === "tool_stopped",
+          row.text,
+          row.at,
+          row.asyncSubagent ?? false,
+          row.output,
+          row.outputRedacted,
+        );
+      } else if (row.kind === "empty_output") {
+        builder.appendText(`_${row.text}_`);
+      } else if (row.kind === "thinking") {
+        builder.appendReasoning(row.text, row.messageStart);
+      } else {
+        builder.appendText(row.text, row.messageStart);
+      }
+    }
+    const message = builder.build(todosEnabled, profile, tail);
+    assistantMessages.set(first, { rows: this.rows, todosEnabled, profile, tail, message });
+    return message;
+  }
 }
 
 type ToolResult = {
@@ -250,6 +305,8 @@ type DraftPart =
       isError?: boolean;
     };
 type ToolPart = Extract<DraftPart, { type: "tool-call" }>;
+
+const initialToolParts = new WeakMap<ToolCall, ToolPart>();
 
 class AssistantBuilder {
   private id: string;
@@ -284,6 +341,15 @@ class AssistantBuilder {
 
   /** assistant-ui parts carry no timestamps or titles, so they travel as namespaced args. */
   appendToolCall(tool: ToolCall, isChild = false) {
+    let part = initialToolParts.get(tool);
+    if (!part) {
+      part = this.toolPart(tool);
+      initialToolParts.set(tool, part);
+    }
+    (isChild ? this.children : this.parts).push(part);
+  }
+
+  private toolPart(tool: ToolCall): ToolPart {
     const parsed = parseJsonObject(tool.args_preview, true);
     const argsObj = parsed ?? {};
     // Model-supplied `_aoe_*` keys must not pass as server bookkeeping.
@@ -301,13 +367,12 @@ class AssistantBuilder {
     // `args_preview` is cut at ingest, so an oversized Task prompt only survives here.
     if (tool.prompt) argsObj._aoe_prompt = tool.prompt;
     if (tool.diffs?.length) argsObj._aoe_diffs = tool.diffs;
-    const part: ToolPart = {
+    return {
       type: "tool-call",
       toolCallId: tool.id,
       toolName: tool.kind || "other",
       argsText: JSON.stringify(argsObj),
     };
-    (isChild ? this.children : this.parts).push(part);
   }
 
   completeToolCall(
@@ -320,21 +385,28 @@ class AssistantBuilder {
     output?: ToolOutputBlock[],
     outputRedacted?: boolean,
   ) {
-    const part = [...this.parts, ...this.children].find(
-      (p): p is ToolPart => p.type === "tool-call" && p.toolCallId === toolCallId,
-    );
-    if (!part) return;
+    let parts = this.parts;
+    let index = parts.findIndex((p) => p.type === "tool-call" && p.toolCallId === toolCallId);
+    if (index < 0) {
+      parts = this.children;
+      index = parts.findIndex((p) => p.type === "tool-call" && p.toolCallId === toolCallId);
+    }
+    if (index < 0) return;
+    const part = parts[index] as ToolPart;
     // A text block repeats `content`, except an embedded terminal's placeholder.
     const media = output?.filter((block) => block.kind !== "text" || !resultText.includes(block.text));
-    part.result = {
-      content: resultText,
-      endedAt,
-      stopped: stopped || undefined,
-      async: async || undefined,
-      outputRedacted: outputRedacted || undefined,
-      ...(media?.length ? { output: media } : {}),
+    parts[index] = {
+      ...part,
+      result: {
+        content: resultText,
+        endedAt,
+        stopped: stopped || undefined,
+        async: async || undefined,
+        outputRedacted: outputRedacted || undefined,
+        ...(media?.length ? { output: media } : {}),
+      },
+      isError: isError || undefined,
     };
-    part.isError = isError || undefined;
   }
 
   /** `tail` marks the thread's last message while the agent is busy, whose trailing run may still grow. */
@@ -350,6 +422,7 @@ class AssistantBuilder {
       role: "assistant",
       content: (grouped.length ? grouped : [{ type: "text", text: "" }]) as ThreadMessageLike["content"],
       createdAt: this.createdAt,
+      ...(tail ? { status: { type: "running" as const } } : {}),
     };
   }
 }
