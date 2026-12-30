@@ -112,6 +112,7 @@ impl HomeView {
             group_trees,
             legacy_duplicate_reports,
             flat_items: Vec::new(),
+            worker_resolve_cache: std::cell::RefCell::new(HashMap::new()),
             cursor: 0,
             selected_session: None,
             selected_group: None,

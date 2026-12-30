@@ -3721,17 +3721,24 @@ impl App {
                 "The fork of this Session's conversation is still being prepared. Try again in a moment.",
             ),
             WorkerOpen::ForkFailed => {
-                let lead = "The fork of this Session's conversation failed.";
-                self.set_status(self.web_dashboard_status(lead));
+                let key = self
+                    .home
+                    .key_label(crate::tui::home::bindings::ActionId::Restart);
+                let text = if key.is_empty() {
+                    "This fork didn't finish. Restart the Session to try again.".to_string()
+                } else {
+                    format!("This fork didn't finish. Press {key} to restart it.")
+                };
+                self.set_status(text);
             }
             WorkerOpen::Archived => {
                 self.set_status("This Session is archived. Unarchive it to open it.")
             }
             WorkerOpen::ReadOnly => {
                 let lead = if self.home.session_feed.daemon_read_only() {
-                    "This Daemon is read-only, so this Session cannot switch to a terminal."
+                    "Read-only Daemon: can't switch view."
                 } else {
-                    "City Hall manages this Session, so it cannot switch to a terminal."
+                    "City Hall keeps Structured view."
                 };
                 self.set_status(self.web_dashboard_status(lead));
             }
@@ -4303,18 +4310,26 @@ mod tests {
             )
         );
 
-        // A failed fork stays pending, but names the failure and the way out.
+        // A failed or stopped fork stays pending and offers the Restart key.
         app.update_status = None;
         app.home
             .mutate_instance(&id, |inst| inst.status = crate::session::Status::Error);
+        app.execute_action(Action::OpenStructuredView(id.clone()), &mut terminal)
+            .unwrap();
+        assert!(app.home.confirm_dialog.is_none());
+        assert_eq!(
+            app.update_status.as_ref().map(|s| s.text.as_str()),
+            Some("This fork didn't finish. Press e to restart it.")
+        );
+        app.update_status = None;
+        app.home
+            .mutate_instance(&id, |inst| inst.status = crate::session::Status::Stopped);
         app.execute_action(Action::OpenStructuredView(id), &mut terminal)
             .unwrap();
         assert!(app.home.confirm_dialog.is_none());
         assert_eq!(
             app.update_status.as_ref().map(|s| s.text.as_str()),
-            Some(
-                "The fork of this Session's conversation failed. Press R to open the Web dashboard."
-            )
+            Some("This fork didn't finish. Press e to restart it.")
         );
     }
 

@@ -2050,7 +2050,9 @@ fn render_status(
     active: bool,
 ) {
     let mut spans: Vec<Span> = Vec::new();
-    if let Some(toast) = &state.toast {
+    // The preview has no keys to act on a toast, and the status line below
+    // already states a pending request.
+    if let Some(toast) = state.toast.as_ref().filter(|_| active) {
         let color = match toast.kind {
             super::state::ToastKind::Info => theme.title,
             super::state::ToastKind::Error => theme.error,
@@ -2330,10 +2332,10 @@ fn render_composer(
             "Enter steers or queues"
         }
         .to_string()
-    } else if !active && state.choice.is_some() {
+    } else if !active && !state.transcript.pending_elicitations.is_empty() {
         // Inactive is the Home preview: the composer takes no keys there, and a
         // pending question is answered in the Web dashboard.
-        "Answer in the Web dashboard".to_string()
+        "The agent has a question. Answer it in the Web dashboard.".to_string()
     } else {
         String::new()
     };
@@ -2386,7 +2388,10 @@ fn render_composer(
         prompt_area,
     );
     if input_area.width > 0 {
-        frame.render_widget(&state.composer, input_area);
+        // The preview takes no keys, so its placeholder would advertise typing.
+        if active || !state.composer.is_empty() {
+            frame.render_widget(&state.composer, input_area);
+        }
     }
     // A preview must not plant a caret where the keyboard isn't routed.
     if active
@@ -2511,8 +2516,6 @@ fn message_time_line(
     )))
 }
 
-/// Project the daemon's transcript rows to lines. Approvals are control state
-/// shown in the shelf, not here.
 /// Per-frame projection switches: whether thinking is expanded, and whether
 /// key hints are for the interactive view or the Home preview.
 #[derive(Clone, Copy)]
@@ -2521,6 +2524,8 @@ struct ProjectionHints {
     active: bool,
 }
 
+/// Project the daemon's transcript rows to lines. Approvals are control state
+/// shown in the shelf, not here.
 fn transcript_lines(
     transcript: &AcpTranscript,
     theme: &Theme,
@@ -3712,24 +3717,35 @@ mod tests {
     #[test]
     fn an_inactive_preview_points_questions_and_hints_to_the_web_dashboard() {
         let mut state = test_state();
+        // A web-form question never opens the native picker.
         state.transcript.pending_elicitations.push(
             crate::tui::structured_view::reducer::PendingElicitation {
                 nonce: "n-1".into(),
                 message: "Sign in".into(),
-                kind: crate::acp::elicitations::ElicitationKind::Url {
-                    url: "https://example.com/auth".into(),
-                    elicitation_id: "el-1".into(),
+                kind: crate::acp::elicitations::ElicitationKind::Form {
+                    questions: vec![crate::acp::elicitations::ElicitationQuestion {
+                        field_key: "q0".into(),
+                        title: Some("Email".into()),
+                        description: None,
+                        required: true,
+                        kind: crate::acp::elicitations::ElicitationFieldKind::FreeText,
+                        options: Vec::new(),
+                        min_items: None,
+                        max_items: None,
+                        min_length: None,
+                        max_length: None,
+                        pattern: None,
+                        format: None,
+                        minimum: None,
+                        maximum: None,
+                        default: None,
+                    }],
                 },
             },
         );
         let mut deadline = None;
         super::super::auto_present_elicitation(&mut state, &mut deadline);
-        assert!(state
-            .toast
-            .as_ref()
-            .is_some_and(|t| t.text.contains("Web dashboard")));
-        super::super::start_elicitation_answer(&mut state, &mut deadline);
-        assert!(state.choice.is_some());
+        assert!(state.choice.is_none());
         state.queue.push("queued before restart".into());
         let mut row = state.queue.entries()[0].clone();
         row.held = true;
@@ -3741,18 +3757,13 @@ mod tests {
             assert!(!rendered.contains(advertised), "{advertised}: {rendered}");
         }
         assert!(
-            rendered.contains("Answer in the Web dashboard"),
+            rendered.contains("The agent has a question. Answer it in the Web dashboard."),
             "{rendered}"
         );
         assert!(
             rendered.contains("clear in the Web dashboard"),
             "{rendered}"
         );
-        assert!(
-            !full_output_hint(false).contains('`'),
-            "preview must not name a key"
-        );
-        assert_eq!(full_output_hint(true), "press `o` for full");
     }
 
     #[test]

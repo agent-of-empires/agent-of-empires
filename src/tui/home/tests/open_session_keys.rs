@@ -246,6 +246,9 @@ fn worker_open_holds_the_switch_when_it_cannot_be_honoured() {
         inst.fork_pending = Some("parent".into());
     });
     assert_eq!(env.view.worker_open(&id), WorkerOpen::ForkFailed);
+    env.view
+        .mutate_instance(&id, |inst| inst.status = crate::session::Status::Stopped);
+    assert_eq!(env.view.worker_open(&id), WorkerOpen::ForkFailed);
     env.view.mutate_instance(&id, |inst| {
         inst.fork_pending = None;
         inst.status = crate::session::Status::Creating;

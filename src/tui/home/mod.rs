@@ -365,6 +365,10 @@ pub struct HomeView {
     pub(super) group_trees: HashMap<String, GroupTree>,
     pub(super) legacy_duplicate_reports: Vec<crate::session::DuplicateIdReport>,
     pub(super) flat_items: Vec<Item>,
+    /// Cached whether each Session's agent resolves a terminal command, so a
+    /// redraw does not re-read repo config for a plugin-declared tool.
+    worker_resolve_cache:
+        std::cell::RefCell<HashMap<String, (input::TerminalResolveKey, bool)>>,
 
     pub(super) cursor: usize,
     pub(super) selected_session: Option<String>,

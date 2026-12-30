@@ -118,6 +118,7 @@ impl HomeView {
         self.live_send_chords = live_send::LiveSendChords::from_config(&config);
         self.tool_configs = config.tools;
         self.tool_hotkey_cache = input::build_tool_hotkey_cache(&self.tool_configs);
+        self.worker_resolve_cache.get_mut().clear();
         if matches!(origin, ConfigRefreshOrigin::Interactive) {
             self.show_key_config_errors(keybind_warnings);
         }

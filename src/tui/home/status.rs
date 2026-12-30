@@ -779,6 +779,7 @@ impl HomeView {
                 .map(|profile| profile.name.as_str()),
         );
         self.instances = next;
+        self.worker_resolve_cache.get_mut().clear();
         self.group_trees = trees;
         self.storages.extend(opened_storages);
         self.storages.retain(|name, _| {

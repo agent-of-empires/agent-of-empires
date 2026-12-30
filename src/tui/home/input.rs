@@ -40,7 +40,7 @@ pub(in crate::tui) enum WorkerOpen {
     Switch,
     /// The structured fork it is still preparing has not landed, so the offer waits.
     ForkPending,
-    /// The structured fork failed and left the row in Error, still marked pending.
+    /// The structured fork failed or stopped, still marked pending.
     ForkFailed,
     /// The Session is archived, so it has to be unarchived first.
     Archived,
@@ -50,6 +50,18 @@ pub(in crate::tui) enum WorkerOpen {
     InTransition,
     /// The Session's agent has no terminal command; only the Web dashboard draws it.
     WebOnly,
+}
+
+/// Fields that decide whether a worker Session resolves a terminal command.
+/// A cached answer is kept while these stay equal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TerminalResolveKey {
+    pub(super) tool: String,
+    pub(super) command: String,
+    pub(super) agent_name: Option<String>,
+    pub(super) terminal_rebind_pending: bool,
+    pub(super) profile: String,
+    pub(super) repo_path: std::path::PathBuf,
 }
 
 /// Empty Trash checkbox keys.
@@ -4226,8 +4238,8 @@ impl HomeView {
     /// terminal surface for it, so only a Session whose agent resolves a
     /// terminal command can be switched. A fork still being prepared is held:
     /// a switch there plans no conversation, which drops the forked one. A
-    /// failed fork stays pending too, but names the failure. Rows mid-lifecycle
-    /// and Daemons that refuse writes offer nothing.
+    /// fork that failed or stopped stays pending too, and offers a restart.
+    /// Rows mid-lifecycle and Daemons that refuse writes offer nothing.
     pub(in crate::tui) fn worker_open(&self, id: &str) -> WorkerOpen {
         let Some(inst) = self.get_instance(id) else {
             return WorkerOpen::WebOnly;
@@ -4239,7 +4251,7 @@ impl HomeView {
             return WorkerOpen::InTransition;
         }
         if inst.fork_pending.is_some() && inst.acp_session_id.is_none() {
-            return if inst.status == Status::Error {
+            return if matches!(inst.status, Status::Error | Status::Stopped) {
                 WorkerOpen::ForkFailed
             } else {
                 WorkerOpen::ForkPending
@@ -4248,16 +4260,39 @@ impl HomeView {
         if self.session_feed.daemon_read_only() || self.session_feed.cityhall_mode() {
             return WorkerOpen::ReadOnly;
         }
+        if self.terminal_resolves_for(inst) {
+            WorkerOpen::Switch
+        } else {
+            WorkerOpen::WebOnly
+        }
+    }
+
+    /// Whether the Session's agent resolves a terminal command, cached per
+    /// Session because the footer asks on every redraw and a plugin-declared
+    /// tool resolves repo config from disk.
+    fn terminal_resolves_for(&self, inst: &Instance) -> bool {
+        let key = TerminalResolveKey {
+            tool: inst.tool.clone(),
+            command: inst.command.clone(),
+            agent_name: inst.agent_name.clone(),
+            terminal_rebind_pending: inst.terminal_rebind_pending,
+            profile: inst.effective_profile(),
+            repo_path: inst.repo_config_path().to_path_buf(),
+        };
+        if let Some((cached, resolves)) = self.worker_resolve_cache.borrow().get(&inst.id) {
+            if *cached == key {
+                return *resolves;
+            }
+        }
         let resolves = if inst.terminal_rebind_pending {
             inst.terminal_switch_resolves_command(&inst.effective_acp_agent())
         } else {
             inst.terminal_launch_resolves_command()
         };
-        if resolves {
-            WorkerOpen::Switch
-        } else {
-            WorkerOpen::WebOnly
-        }
+        self.worker_resolve_cache
+            .borrow_mut()
+            .insert(inst.id.clone(), (key, resolves));
+        resolves
     }
 
     /// Offer the Switch to terminal dialog when worker Session `id` can run in
