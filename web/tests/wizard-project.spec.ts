@@ -2,7 +2,17 @@
 
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import { MOCK_AGENT, launch, openPanel, openWizard, showMoreOptions, startWizard, wizard } from "./helpers/wizard";
+import {
+  MOCK_AGENT,
+  launch,
+  openPanel,
+  openWizard,
+  selectAgent,
+  sessionStub,
+  showMoreOptions,
+  startWizard,
+  wizard,
+} from "./helpers/wizard";
 
 const option = (page: Page, text: string) => page.getByRole("option").filter({ hasText: text });
 
@@ -85,6 +95,34 @@ test.describe("project tabs", () => {
 });
 
 test.describe("project new session", () => {
+  test("a new session from a Pi project does not inherit Yolo mode (#8530)", async ({ page }) => {
+    const created = await startWizard(page, {
+      sessions: [sessionStub({ tool: "pi", yolo_mode: true })],
+      projects: [{ name: "example", path: "/tmp/example", scope: "global", pinned: false }],
+      agents: [
+        { ...MOCK_AGENT, name: "pi", binary: "pi", always_yolo: true, acp_capable: false },
+        { ...MOCK_AGENT, name: "omp", binary: "omp", acp_capable: false },
+      ],
+      settings: { session: { yolo_mode_default: false } },
+      project: false,
+    });
+
+    await page.getByRole("button", { name: "New session in example" }).click();
+    await expect(wizard(page).getByTestId("wizard-agent-row")).toContainText("pi");
+    await showMoreOptions(page);
+
+    const yolo = wizard(page).getByRole("switch", { name: "Yolo mode" });
+    await expect(yolo).toBeDisabled();
+    await expect(yolo).toHaveAttribute("aria-checked", "true");
+
+    await selectAgent(page, /^omp/);
+    await expect(yolo).toBeEnabled();
+    await launch(page);
+
+    await expect.poll(() => created[0]?.tool).toBe("omp");
+    expect(created[0]?.yolo_mode).toBe(false);
+  });
+
   test("a project with no sessions opens on the profile default agent (#5008)", async ({ page }) => {
     const vibe = { ...MOCK_AGENT, name: "vibe", binary: "vibe" };
     await startWizard(page, {
