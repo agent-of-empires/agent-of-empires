@@ -112,7 +112,7 @@ fn a_stale_startup_report_gives_no_process_to_stop() {
     let _home = crate::session::test_support::isolate_app_dir();
     let _progress = lifecycle::StartupProgress::begin();
     let pid = std::process::id();
-    assert!(lifecycle::starting_process().is_some_and(|(found, _)| found == pid));
+    assert!(lifecycle::stop_starting_process().is_some_and(|(found, _)| found == pid));
 
     let report = lifecycle::startup_progress().unwrap();
     let birth = crate::process::process_birth_identity(pid)
@@ -125,6 +125,6 @@ fn a_stale_startup_report_gives_no_process_to_stop() {
         format!("{pid} 2"),
     ] {
         std::fs::write(socket.with_file_name("startup.progress"), &stale).unwrap();
-        assert!(lifecycle::starting_process().is_none(), "{stale}");
+        assert!(lifecycle::stop_starting_process().is_none(), "{stale}");
     }
 }

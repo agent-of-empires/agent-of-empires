@@ -249,6 +249,10 @@ pub struct ServeArgs {
     #[arg(long, hide = true, requires = "daemon_child")]
     pub read_acquisition: bool,
 
+    /// The start of the launcher, which its detached child takes over.
+    #[arg(long, hide = true, requires = "daemon_child")]
+    pub start_attempt: Option<String>,
+
     /// Restart the running managed daemon with its recorded policy.
     /// Missing credentials are rejected before stopping it.
     #[arg(
@@ -693,7 +697,8 @@ fn exit_on_signal(termination: &crate::server::Termination) -> tokio::task::Join
 }
 
 impl Starting {
-    fn begin(args: &ServeArgs) -> Self {
+    /// `None` if a stop reached this start while its launcher still reported it.
+    fn begin(args: &ServeArgs) -> Option<Self> {
         let hosts = !detaches(args, crate::process::supervisor()).unwrap_or(false);
         let signals = hosts.then(|| {
             let termination = crate::server::watch_termination_signals();
@@ -701,10 +706,12 @@ impl Starting {
             let exit = exit_on_signal(&termination);
             (termination, exit)
         });
-        Self {
-            progress: crate::daemon::lifecycle::StartupProgress::begin(),
-            signals,
-        }
+        // After the signal handlers: once this process reports, a stop signals it.
+        let progress = match &args.start_attempt {
+            Some(attempt) => crate::daemon::lifecycle::StartupProgress::resume(attempt.clone())?,
+            None => crate::daemon::lifecycle::StartupProgress::begin(),
+        };
+        Some(Self { progress, signals })
     }
 }
 
@@ -770,7 +777,10 @@ pub async fn lock_for_startup(
     if own_service(args).is_some() {
         record_service(args);
     }
-    let starting = announce.then(|| Starting::begin(args));
+    let starting = match announce.then(|| Starting::begin(args)) {
+        Some(None) => return Ok(None),
+        starting => starting.flatten(),
+    };
     let status = tokio::task::spawn_blocking(daemon_status).await?;
     if let DaemonStatus::Verified(pid) = status {
         if pid != std::process::id() && announce && args.requests_serve_settings() {
@@ -912,6 +922,7 @@ fn to_serve_args(launch: &ServeLaunch, passphrase: Option<String>) -> ServeArgs 
         rollback: false,
         allowed_host: launch.allowed_host.clone(),
         allowed_origin: launch.allowed_origin.clone(),
+        start_attempt: None,
         env_passphrase: None,
         bundle_token: None,
     }
@@ -1536,9 +1547,10 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     });
     if background {
         drop(serve_lock);
-        // The child reports its own start.
-        drop(progress);
+        // The report stays until the child takes it over, so a stop cannot fall between them.
+        args.start_attempt = Some(progress.attempt().to_owned());
         start_daemon(profile, &args, &transaction, true).await?;
+        drop(progress);
         // The child owns the Daemon now; a text browser can block for as long as it runs.
         drop(transaction);
         maybe_open_local_dashboard(&args, args.opens_browser(), &read_serve_urls());
@@ -2195,6 +2207,9 @@ fn daemon_child_args(args: &ServeArgs, profile: &str) -> Vec<String> {
     if !profile.is_empty() {
         push(&["--profile", profile]);
     }
+    if let Some(attempt) = &args.start_attempt {
+        push(&["--start-attempt", attempt]);
+    }
     argv
 }
 
@@ -2268,6 +2283,12 @@ async fn start_daemon(
         }
     }
 
+    if let Some(attempt) = &args.start_attempt {
+        anyhow::ensure!(
+            crate::daemon::lifecycle::admit(attempt).is_some(),
+            "`aoe serve --stop` ended this start."
+        );
+    }
     let mut child = cmd.spawn()?;
     let pid = child.id();
     let birth = match crate::process::process_birth_identity(pid)
@@ -3596,12 +3617,9 @@ pub(crate) async fn stop_daemon() -> Result<()> {
 /// Stops a start that holds the lifecycle lock, be it the Daemon's or its launcher's. Its report is
 /// proof enough: `serve.pid` comes later, and a launcher can also be `aoe daemon start`.
 async fn stop_starting_daemon() -> Result<Option<u32>> {
-    let Some((pid, process)) = crate::daemon::lifecycle::starting_process() else {
+    let Some((pid, process)) = crate::daemon::lifecycle::stop_starting_process() else {
         return Ok(None);
     };
-    if process.exited()? {
-        return Ok(None);
-    }
     // Twice, because the last startup steps finish before the normal shutdown runs.
     if let Some(note) = terminate(&process, pid, 2 * UNREADY_DAEMON_GRACE).await? {
         eprintln!("{note}");
