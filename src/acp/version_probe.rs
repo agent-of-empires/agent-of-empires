@@ -44,7 +44,7 @@ fn forwards_env_key(key: &std::ffi::OsStr) -> bool {
 
 /// Whether a wrapper may look for its copy in the folder `key` names.
 fn locates_copy(key: &str) -> bool {
-    matches!(key, "HOME" | "USER")
+    key == "HOME"
         || key.starts_with("XDG_")
             && ["_HOME", "_DIR", "_DIRS"]
                 .iter()

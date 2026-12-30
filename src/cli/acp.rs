@@ -620,7 +620,7 @@ fn version_verdict(
             AdapterRef::Plugin(_) => ("the plugin's", "the plugin needs an update"),
             AdapterRef::Core(_) => (
                 "aoe's",
-                "update aoe, or use a plugin version that supports this one",
+                "update aoe and restart its Daemon if one runs, or use a plugin version that supports this one",
             ),
         };
         let version = pinned_version(&adapter, core_pins);
@@ -1746,6 +1746,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn doctor_version_verdict_judges_the_copy_a_session_runs() {
         use crate::acp::acp_client::ProxyFailurePolicy;
         use crate::acp::agent_compat::OPENCODE_MIN_VERSION;
@@ -1767,6 +1768,7 @@ mod tests {
         };
         let weird = Some(ProbeStatus::Unparseable { raw: "?".into() });
         let min = |v| Some(Some(v));
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
         let (pins, unknown_pins) = (core_pins(), CorePins::new());
 
         let cases = [
