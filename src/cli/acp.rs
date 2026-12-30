@@ -5,7 +5,9 @@ use clap::Subcommand;
 
 use crate::acp::agent_policy::AgentPolicy;
 use crate::acp::agent_registry::AgentRegistry;
-use crate::acp::command_lookup::{command_present, doctor_environment, find_in_path};
+use crate::acp::command_lookup::{
+    command_present, command_present_with, find_in_path, pinned_adapter_block,
+};
 use crate::acp::install_hints::install_hint_for;
 use crate::acp::node;
 use crate::acp::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
@@ -691,16 +693,9 @@ fn version_verdict(
 }
 
 /// What a row whose command is missing says about getting it.
-fn install_hint(row: &ResolvedAcpAgent) -> Option<String> {
+fn install_hint(row: &ResolvedAcpAgent, config: &crate::session::Config) -> Option<String> {
     if let Some(adapter) = row.spec.adapter_ref() {
-        return crate::acp::adapters::pinned_launch_block(
-            &adapter,
-            &doctor_environment(),
-            None,
-            crate::session::Config::load_or_warn()
-                .acp
-                .auto_install_adapters,
-        );
+        return pinned_adapter_block(&adapter, config);
     }
     Some(match path_install_hint(&row.spec.command) {
         Some(hint) => format!("install: {hint}"),
@@ -851,6 +846,31 @@ pub(crate) async fn install_adapters(
     all_installed
 }
 
+async fn doctor_entry(
+    registry: &AgentRegistry,
+    config: &crate::session::Config,
+    policy: &AgentPolicy,
+    daemon: Option<&AcpLaunches>,
+    row: &ResolvedAcpAgent,
+) -> AgentDoctorEntry {
+    let command_present = command_present_with(&row.spec, || config);
+    let version = check_version(registry, config, policy, daemon, row, command_present).await;
+    AgentDoctorEntry {
+        lifecycle: registry_lifecycle(&row.id),
+        name: row.id.clone(),
+        source: source_label(row),
+        command_present,
+        description: row.spec.description.clone(),
+        version_issue: version.issue,
+        maybe_too_old: version.maybe_too_old,
+        problems: row_problems(row),
+        notes: version.notes,
+        install_hint: (!command_present)
+            .then(|| install_hint(row, config))
+            .flatten(),
+    }
+}
+
 async fn doctor(
     profile: &str,
     json: bool,
@@ -881,29 +901,7 @@ async fn doctor(
     let daemon = daemon_launches().await;
     let mut agent_entries: Vec<AgentDoctorEntry> = Vec::new();
     for row in &rows {
-        let (name, spec) = (&row.id, &row.spec);
-        let command_present = command_present(spec);
-        let version = check_version(
-            &registry,
-            &config,
-            &policy,
-            daemon.as_ref(),
-            row,
-            command_present,
-        )
-        .await;
-        agent_entries.push(AgentDoctorEntry {
-            lifecycle: registry_lifecycle(name),
-            name: name.clone(),
-            source: source_label(row),
-            command_present,
-            description: spec.description.clone(),
-            version_issue: version.issue,
-            maybe_too_old: version.maybe_too_old,
-            problems: row_problems(row),
-            notes: version.notes,
-            install_hint: (!command_present).then(|| install_hint(row)).flatten(),
-        });
+        agent_entries.push(doctor_entry(&registry, &config, &policy, daemon.as_ref(), row).await);
     }
 
     let any_agent_ok = agent_entries
@@ -2238,6 +2236,30 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn doctor_finds_an_adapters_cli_on_the_profiles_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("work-bin");
+        std::fs::create_dir(&bin).unwrap();
+        crate::session::test_support::write_stub_adapter(&bin, "codex");
+        let _env = crate::session::test_support::isolate_home(tmp.path())
+            .and_set("PATH", "/nonexistent")
+            .and_unset(&["AOE_ACP_ADAPTERS_DIR", "CODEX_PATH"]);
+        let _fixed = crate::acp::acp_client::skip_fixed_search_dirs();
+        let registry = AgentRegistry::with_defaults();
+        let policy = AgentPolicy::load();
+        let row = registry.resolved("codex").unwrap();
+        let mut config = crate::session::Config::default();
+        for present in [false, true] {
+            let entry = doctor_entry(&registry, &config, &policy, None, row).await;
+            assert_eq!(entry.command_present, present);
+            assert_eq!(entry.install_hint.is_none(), present);
+            config.environment = vec![format!("PATH={}", bin.display())];
+        }
+    }
+
     #[test]
     fn doctor_rows_report_unavailable_and_fix_by_ownership() {
         let reg =
@@ -2316,7 +2338,7 @@ mod tests {
             (&bare, bare.spec.command.as_str()),
             (opencode, install_hint_for("opencode").unwrap()),
         ] {
-            let hint = install_hint(row);
+            let hint = install_hint(row, &crate::session::Config::default());
             assert!(
                 hint.as_deref().is_some_and(|h| h.contains(part)),
                 "{}: {hint:?}",
