@@ -2689,12 +2689,13 @@ claude = "repo-wrapper"
             "-c",
             "exec env 'PATH=bin' opencode run --standalone -m x prompt",
         ]);
-        let cases: [(
+        type Case<'a> = (
             Vec<String>,
-            Option<(&str, &[(&str, &str)])>,
+            Option<(&'a str, &'a [(&'a str, &'a str)])>,
             bool,
             Vec<String>,
-        ); 7] = [
+        );
+        let cases: [Case; 7] = [
             (opencode.clone(), Some(("opencode", &[])), true, with),
             (opencode.clone(), Some(("opencode", &[])), false, opencode),
             (
