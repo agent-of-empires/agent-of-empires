@@ -19,12 +19,12 @@
 //! upgrade stays. A file it does not find stays listed, as its profile can be on a disk that is not mounted.
 
 use super::config_file;
-use super::owed::{self, Pass};
 use super::sessions_file::{self, SessionList};
 use super::setting_notices::register;
 use crate::session::config::SettingNotice;
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 use std::path::Path;
 use tracing::{info, warn};
 
@@ -32,7 +32,7 @@ const TOOL: &str = "cursor";
 const RETIRED: &str = "agent";
 const BINARY: &str = "cursor-agent";
 /// The files, relative to the app directory, that still owe the move, one per line.
-pub(super) const PENDING_FILE: &str = ".v081_cursor_command_pending";
+const PENDING_FILE: &str = ".v081_cursor_command_pending";
 
 /// What a saved command that runs `agent`, in any quoting, becomes: the default (empty) for the bare name,
 /// else the same command on Cursor's binary, after any literal `NAME=value` before it. None for any other
@@ -108,17 +108,38 @@ pub(super) fn recover() -> Result<()> {
     run_in(&crate::session::get_app_dir()?, Pass::Recovery)
 }
 
+#[derive(Clone, Copy)]
+enum Pass {
+    Upgrade,
+    Recovery,
+}
+
 fn run_in(app_dir: &Path, pass: Pass) -> Result<()> {
     let pending_path = app_dir.join(PENDING_FILE);
-    let pending = owed::read(&pending_path)?;
+    let pending = match std::fs::read_to_string(&pending_path) {
+        Ok(pending) => Some(pending),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to read {}", pending_path.display()))
+        }
+    };
     let every_file = matches!(pass, Pass::Upgrade);
     if !every_file && pending.is_none() {
         return Ok(());
     }
-    let recorded = pending.is_some();
-    let mut owed = pending.unwrap_or_default();
+    let mut owed: BTreeSet<String> = pending
+        .iter()
+        .flat_map(|pending| pending.lines())
+        .map(str::to_owned)
+        .collect();
+    let relative = |path: &Path| {
+        path.strip_prefix(app_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    };
     for path in sessions_file::session_files(app_dir)? {
-        let name = owed::name(app_dir, &path);
+        let name = relative(&path);
         if !every_file && !owed.contains(&name) {
             continue;
         }
@@ -150,7 +171,7 @@ fn run_in(app_dir: &Path, pass: Pass) -> Result<()> {
         info!(target: "migrations.v081", path = %path.display(), changed, "moved Cursor commands saved as agent to cursor-agent");
     }
     for path in config_file::all_configs(app_dir)? {
-        let name = owed::name(app_dir, &path);
+        let name = relative(&path);
         if !path.exists() || (!every_file && !owed.contains(&name)) {
             continue;
         }
@@ -161,10 +182,55 @@ fn run_in(app_dir: &Path, pass: Pass) -> Result<()> {
             owed.insert(name);
         }
     }
-    if recorded || !owed.is_empty() {
-        owed::write(&pending_path, owed)?;
+    if pending.is_some() || !owed.is_empty() {
+        write_owed(&pending_path, owed)?;
     }
     Ok(())
+}
+
+fn write_owed(pending_path: &Path, owed: BTreeSet<String>) -> Result<()> {
+    if owed.is_empty() {
+        return Ok(std::fs::remove_file(pending_path)?);
+    }
+    let lines = owed.into_iter().collect::<Vec<_>>().join("\n");
+    crate::session::atomic_write(pending_path, lines.as_bytes())
+}
+
+/// Let what `old`'s files owe be found under `new` too, before its directory moves there.
+pub(super) fn profile_renaming(app_dir: &Path, old: &str, new: &str) -> Result<()> {
+    edit_owed(app_dir, |owed| {
+        let old = format!("profiles/{old}/");
+        let renamed: Vec<_> = owed
+            .iter()
+            .filter_map(|file| Some(format!("profiles/{new}/{}", file.strip_prefix(&old)?)))
+            .collect();
+        owed.extend(renamed);
+    })
+}
+
+/// Forget what the files of a profile that is gone owe, so a later one of that name does not.
+pub(super) fn profile_gone(app_dir: &Path, name: &str) -> Result<()> {
+    let files = format!("profiles/{name}/");
+    edit_owed(app_dir, |owed| {
+        owed.retain(|file| !file.starts_with(&files))
+    })
+}
+
+fn edit_owed(app_dir: &Path, edit: impl FnOnce(&mut BTreeSet<String>)) -> Result<()> {
+    let pending_path = app_dir.join(PENDING_FILE);
+    let before: BTreeSet<String> = match std::fs::read_to_string(&pending_path) {
+        Ok(pending) => pending.lines().map(str::to_owned).collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to read {}", pending_path.display()))
+        }
+    };
+    let mut owed = before.clone();
+    edit(&mut owed);
+    if owed == before {
+        return Ok(());
+    }
+    write_owed(&pending_path, owed)
 }
 
 fn row_command(row: &Map<String, Value>) -> Option<String> {

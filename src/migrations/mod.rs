@@ -3,7 +3,6 @@
 
 mod config_file;
 mod legacy_scope_recovery;
-mod owed;
 #[cfg(test)]
 mod persisted_shapes;
 pub mod progress;
@@ -104,7 +103,6 @@ mod v088_suggestion_link_displaced;
 mod v089_push_login_ids;
 mod v090_drop_event_sequence_index;
 mod v091_mcp_drift_stores;
-mod v092_chosen_yolo;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -139,7 +137,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 92;
+const CURRENT_VERSION: u32 = 91;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -429,7 +427,6 @@ const MIGRATIONS: &[Migration] = &[
         v090_drop_event_sequence_index::run,
     ),
     (91, "mcp_drift_stores", v091_mcp_drift_stores::run),
-    (92, "chosen_yolo", v092_chosen_yolo::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -641,26 +638,16 @@ fn run_migrations_inner(
     Ok(())
 }
 
-/// The lists of files migrations still owe, which follow a profile's directory.
-const OWED_LISTS: [&str; 2] = [
-    v081_cursor_agent_command::PENDING_FILE,
-    v092_chosen_yolo::PENDING_FILE,
-];
-
 /// Before a profile's directory moves: what recovery still owes its files is owed under `new` too.
 pub(crate) fn profile_renaming(app_dir: &std::path::Path, old: &str, new: &str) -> Result<()> {
-    OWED_LISTS
-        .iter()
-        .try_for_each(|list| owed::profile_renaming(&app_dir.join(list), old, new))
+    v081_cursor_agent_command::profile_renaming(app_dir, old, new)
         .context("Cannot carry unfinished migration work to the new profile name")
 }
 
 /// After a profile's directory moved or was deleted: recovery owes nothing under `name` now.
 pub(crate) fn profile_gone(app_dir: &std::path::Path, name: &str) {
-    for list in OWED_LISTS {
-        if let Err(error) = owed::profile_gone(&app_dir.join(list), name) {
-            tracing::warn!(target: "migrations", %error, name, list, "Migration work stays owed under a profile name that is gone");
-        }
+    if let Err(error) = v081_cursor_agent_command::profile_gone(app_dir, name) {
+        tracing::warn!(target: "migrations.v081", %error, name, "Cursor commands stay owed under a profile name that is gone");
     }
 }
 
@@ -717,8 +704,7 @@ fn run_explicit_recovery(
         v060_terminal_handoff_outcome::run()?;
         v069_shared_custom_order::recover()?;
         v070_favorite_to_pin::recover()?;
-        v081_cursor_agent_command::recover()?;
-        v092_chosen_yolo::recover()
+        v081_cursor_agent_command::recover()
     })?;
     legacy_scope_recovery::run_under_exclusion(transaction, serve)
 }
@@ -1079,7 +1065,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn a_profile_rename_or_delete_settles_what_migrations_owe() {
+    fn a_profile_rename_or_delete_settles_the_cursor_commands_it_owes() {
         const PENDING: &str = ".v081_cursor_command_pending";
         let temp = tempfile::tempdir().unwrap();
         let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
@@ -1089,16 +1075,13 @@ mod tests {
             let mut row = crate::session::Instance::new("One", "/tmp/repo");
             row.tool = "cursor".into();
             row.command = "agent --model x".into();
-            // Switched from Pi, so v092 owes this row too.
-            row.agent_name = Some("pi".into());
-            row.yolo_mode = true;
             let rows = serde_json::to_vec(&[row]).unwrap();
             fs::write(dir(profile).join("sessions.json"), rows).unwrap();
         };
-        let saved = |profile: &str| {
+        let command = |profile: &str| {
             let rows = fs::read(dir(profile).join("sessions.json")).unwrap();
             let rows: serde_json::Value = serde_json::from_slice(&rows).unwrap();
-            (rows[0]["command"].clone(), rows[0]["yolo_mode"].clone())
+            rows[0]["command"].clone()
         };
         for profile in ["deleted", "kept", "work"] {
             fs::create_dir_all(dir(profile)).unwrap();
@@ -1129,16 +1112,15 @@ mod tests {
         }
         run_migrations_announced(None).unwrap();
 
-        for (profile, command, yolo) in [
-            ("moved", "cursor-agent --model x", false),
-            ("kept", "cursor-agent --model x", false),
-            ("work", "agent --model x", true),
-            ("deleted", "agent --model x", true),
+        for (profile, want) in [
+            ("moved", "cursor-agent --model x"),
+            ("kept", "cursor-agent --model x"),
+            ("work", "agent --model x"),
+            ("deleted", "agent --model x"),
         ] {
-            assert_eq!(saved(profile), (command.into(), yolo.into()), "{profile}");
+            assert_eq!(command(profile), want, "{profile}");
         }
         assert!(!app.join(PENDING).exists());
-        assert!(!app.join(".v092_chosen_yolo_pending").exists());
     }
 
     /// The generation a v027-committed row carries, as the JSON the registry

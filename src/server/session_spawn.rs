@@ -657,6 +657,20 @@ pub(crate) async fn spawn_structured_session(
                 }
             }
 
+            // An always-Yolo agent skips permission prompts whatever the client asked, so record
+            // that for the agent this session actually runs.
+            let runs = if instance.is_structured() {
+                agent_key.as_str()
+            } else {
+                instance.tool.as_str()
+            };
+            instance.yolo_mode |= crate::acp::runs_always_yolo(
+                runs,
+                instance.view,
+                &resolved_config.session.agent_acp_cmd,
+                &resolved_config.session.agent_detect_as,
+            );
+
             if !instance.is_structured() {
                 agent_effort = None;
                 // Terminal sessions keep only an explicitly requested model,

@@ -630,13 +630,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     if row.scratch {
         println!("  Scratch:  yes");
     }
-    let always_yolo = crate::agents::session_always_yolo(
-        row.view == crate::session::View::Structured,
-        &row.tool,
-        row.agent_name.as_deref(),
-        &row.detect_as,
-    );
-    if row.yolo_mode || always_yolo {
+    if row.yolo_mode {
         println!("  YOLO:    enabled");
     }
     if row.created_without_setup {

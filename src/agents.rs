@@ -91,26 +91,6 @@ impl<'a> YoloMode<'a> {
     }
 }
 
-/// Whether a Session's agent puts it in Yolo mode, whatever choice it saved.
-/// `detect_as` is a custom agent's base, which only a terminal launch is sure to run.
-pub fn session_always_yolo(
-    structured: bool,
-    tool: &str,
-    agent_name: Option<&str>,
-    detect_as: &str,
-) -> bool {
-    let tool_never_prompts = match get_agent(tool) {
-        Some(_) => is_always_yolo(tool),
-        None => !structured && is_always_yolo(detect_as),
-    };
-    // A structured switch changes only `agent_name`, while sandbox trust is still written for
-    // `tool`, so both must be always-Yolo.
-    tool_never_prompts
-        && agent_name
-            .filter(|name| structured && !name.is_empty())
-            .is_none_or(is_always_yolo)
-}
-
 /// Whether the built-in agent `name` always runs in Yolo mode. False for
 /// unknown and custom agents.
 pub fn is_always_yolo(name: &str) -> bool {
@@ -2706,24 +2686,6 @@ mod tests {
         assert!(!resumable("claude", "codex"));
         assert!(!resumable("claude", "aoe-agent"));
         assert!(!resumable("codex", "codex"));
-    }
-
-    /// A switch must not carry the trust that comes with Yolo to or from another agent.
-    #[test]
-    fn a_session_is_always_yolo_only_while_its_tool_and_agent_both_are() {
-        for (structured, tool, agent_name, expected) in [
-            (true, "pi", None, true),
-            (true, "pi", Some("prime-agent"), true),
-            (true, "pi", Some("omp"), false),
-            (true, "codex", Some("pi"), false),
-            (false, "pi", Some("omp"), true),
-        ] {
-            assert_eq!(
-                session_always_yolo(structured, tool, agent_name, ""),
-                expected,
-                "{structured} {tool} {agent_name:?}"
-            );
-        }
     }
 
     #[test]

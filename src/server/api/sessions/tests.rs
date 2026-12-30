@@ -6360,61 +6360,6 @@ async fn a_defaulted_view_opens_terminal_without_an_adapter() {
     assert_eq!(row.status, crate::session::Status::Stopped);
 }
 
-/// Only a chosen Yolo is saved, so an always-Yolo agent's own mode does not follow a switch.
-#[tokio::test]
-#[serial_test::serial]
-async fn create_saves_yolo_only_when_it_was_chosen() {
-    use crate::server::test_support as support;
-    let _home = crate::session::test_support::isolate_app_dir();
-    // The create checks that `pi` is on this process's PATH.
-    let bin = crate::session::test_support::stub_claude_adapter_on_agent_path();
-    std::fs::copy(bin.path().join("claude"), bin.path().join("pi")).unwrap();
-    let path = std::env::var("PATH").unwrap();
-    let path = format!("{}:{path}", bin.path().display());
-    let _path = crate::session::test_support::EnvGuard::set(&[("PATH", path)]);
-    let app = crate::session::get_app_dir().unwrap();
-    crate::session::purge_owners::initialize(&app).unwrap();
-    crate::tmux::tool_retirement::initialize(&app).unwrap();
-    support::seed_instances_on_disk_for_test("test", Vec::new());
-    let state = support::build_test_app_state(Vec::new());
-    support::refresh_canonical_metadata_for_test(&state).await;
-    // (yolo_mode_default, requested, saved)
-    for (default, requested, saved) in [
-        (false, false, false),
-        (false, true, true),
-        (true, false, true),
-    ] {
-        crate::session::config::update_config(|config| {
-            config.session.yolo_mode_default = default;
-        })
-        .unwrap();
-        let body = serde_json::json!({
-            "path": "", "scratch": true, "tool": "pi", "view": "terminal", "profile": "test",
-            "yolo_mode": requested, "cli": {},
-        });
-        let (status, created) = post_create(&state, body).await;
-        assert_eq!(status, StatusCode::CREATED, "{created}");
-        let rows = state.instances.read().await;
-        let mut row = rows
-            .iter()
-            .find(|row| row.id == created["id"])
-            .unwrap()
-            .clone();
-        assert_eq!((row.yolo_mode, row.is_yolo_mode()), (saved, true));
-        let mut switched = row.clone();
-        switched.view = crate::session::View::Structured;
-        switched.agent_name = Some("omp".into());
-        let request = crate::server::api::acp::spawn_request_for(&switched, "omp".into(), None);
-        assert_eq!(
-            (request.yolo_mode, switched.is_yolo_mode()),
-            (saved, saved),
-            "after switch-agent"
-        );
-        row.swap_tool("claude");
-        assert_eq!(row.is_yolo_mode(), saved, "after restart --tool");
-    }
-}
-
 #[test]
 fn create_sources_are_mutually_exclusive() {
     for (view, import, raw_fork, row_fork, conflicts) in [

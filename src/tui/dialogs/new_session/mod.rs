@@ -1012,7 +1012,7 @@ impl NewSessionDialog {
     }
 
     fn reset_yolo(&mut self) {
-        self.yolo_mode = self.yolo_choice.unwrap_or(self.yolo_mode_default);
+        self.yolo_mode = self.yolo_choice.unwrap_or(self.yolo_mode_default) || self.yolo_locked();
     }
 
     /// The agent always runs in Yolo mode in the chosen view.
@@ -1041,12 +1041,18 @@ impl NewSessionDialog {
         self.yolo_choice = Some(self.yolo_mode);
     }
 
+    /// The Yolo choice resets only when the view moves the session onto or off an
+    /// always-Yolo agent.
     fn set_structured(&mut self, enabled: bool) {
         if !enabled && self.structured_fork() {
             return;
         }
+        let was_locked = self.selected_tool_always_yolo();
         self.structured_enabled = enabled;
         self.structured_choice = Some(enabled);
+        if self.selected_tool_always_yolo() != was_locked {
+            self.reset_yolo();
+        }
     }
 
     /// Carry a session's agent, view and sandbox, each only as far as this form allows.
@@ -1339,6 +1345,7 @@ impl NewSessionDialog {
         {
             return;
         }
+        let was_locked = self.selected_tool_always_yolo();
         let before = self.field_indices();
         self.agent_detect_as = config.session.agent_detect_as.clone();
         self.custom_agents = config.session.custom_agents.clone();
@@ -1346,6 +1353,9 @@ impl NewSessionDialog {
         self.structured_capable =
             !self.terminal_fork() && compute_structured_capable(self.selected_tool(), config);
         self.apply_structured_default();
+        if self.selected_tool_always_yolo() != was_locked {
+            self.reset_yolo();
+        }
         self.follow_focus(&before);
     }
 
@@ -3117,7 +3127,7 @@ impl NewSessionDialog {
             } else {
                 self.sandbox_image.value().trim().to_string()
             },
-            yolo_mode: self.yolo_mode,
+            yolo_mode: self.effective_yolo(),
             mcp_access: self.mcp_access,
             extra_env: if own_sandbox && self.extra_env_overridden {
                 self.extra_env.clone()
