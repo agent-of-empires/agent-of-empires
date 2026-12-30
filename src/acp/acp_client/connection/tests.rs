@@ -630,14 +630,23 @@ async fn permission_preserves_claimed_parent_and_only_restarts_unproxied_tools()
         shared.aoe.begin_connection(proxied, handled);
         let mut update = json!({"sessionUpdate":"tool_call","toolCallId":"c1","title":"Run"});
         if handled.contains(Primitive::ParentToolCall) {
+            update["title"] = json!("CronList");
             update["_meta"] = json!({"aoe":{"v":3,"key":"k1","parent_tool_call":"proxy-parent"}});
+        } else if proxied {
+            update["name"] = json!("CronDelete");
         }
         apply_tool_update(&shared, update).await;
-        let ask = serde_json::from_value(json!({
+        let mut ask = json!({
             "sessionId":"native",
             "toolCall":{"toolCallId":"c1","kind":"execute","rawInput":{"command":"ls"},"_meta":{"claudeCode":{"parentToolUseId":"request-parent"}}},
             "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}],
-        })).unwrap();
+        });
+        if handled.contains(Primitive::ParentToolCall) {
+            ask["toolCall"]["name"] = json!("CronDelete");
+        } else if proxied {
+            ask["toolCall"]["rawInput"]["id"] = json!("nightly");
+        }
+        let ask = serde_json::from_value(ask).unwrap();
         let request = tokio::spawn({
             let shared = Arc::clone(&shared);
             async move {
@@ -684,7 +693,17 @@ async fn permission_preserves_claimed_parent_and_only_restarts_unproxied_tools()
         assert_eq!(tool.parent_tool_call_id.as_deref(), Some(parent));
         assert!(tool.args_preview.contains("ls"));
         assert_eq!((starts, updates), counts);
-        if !proxied {
+        if proxied {
+            assert_eq!(tool.tool_name.as_deref(), Some("CronDelete"));
+            let header = tool.tool_presentation.as_ref().expect("header");
+            if handled.contains(Primitive::ParentToolCall) {
+                // The start's title takes precedence over the request's name.
+                assert_eq!(header.label.as_deref(), Some("cron schedules"));
+            } else {
+                // Only the start supplied a name, and only the request supplied input.
+                assert_eq!(header.primary.as_deref(), Some("nightly"));
+            }
+        } else {
             assert_eq!(tool.kind, "execute");
         }
     }

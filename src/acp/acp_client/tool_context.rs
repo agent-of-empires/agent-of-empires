@@ -86,6 +86,11 @@ impl ToolCallContextCache {
         self.presented_titles.get(tool_call_id)
     }
 
+    /// The call's last tool name, when a card header is declared for it.
+    pub(super) fn presented_name(&self, tool_call_id: &str) -> Option<String> {
+        self.presented_names.get(tool_call_id)
+    }
+
     pub(super) fn is_started(&self, tool_call_id: &str) -> bool {
         self.started.contains(tool_call_id)
     }
