@@ -116,7 +116,9 @@ function validate(questions: ElicitationQuestion[], answers: AnswerMap): string 
   for (const q of questions) {
     const a = entryFor(answers, q.field_key);
     const name = labelOf(q);
-    const required = q.required && !otherText(q, questions, (key) => entryFor(answers, key).single);
+    // Only a `__other` text stands in for a required pick.
+    const replaceable = questions.some((o) => o.other_for === q.field_key && o.field_key.endsWith("__other"));
+    const required = q.required && !(replaceable && otherText(q, questions, (key) => entryFor(answers, key).single));
     if (q.kind === "multi_select") {
       const n = a.multi.size;
       if (required && n === 0) return `Please answer: ${name}`;
@@ -418,20 +420,22 @@ function QuestionField({
               </div>
             );
           })}
-          {question.kind === "boolean" && (!question.required || children) && single !== "" && (
-            <button
-              type="button"
-              className="self-start text-meta text-text-secondary underline max-md:py-2"
-              disabled={disabled}
-              onClick={(e) => {
-                // This button goes away with the answer, so keep focus in the question.
-                e.currentTarget.closest("fieldset")?.querySelector("input")?.focus();
-                onSetSingle("");
-              }}
-            >
-              Clear answer
-            </button>
-          )}
+          {((question.kind === "boolean" && !question.required) ||
+            (children && (question.kind === "boolean" || question.kind === "single_select"))) &&
+            single !== "" && (
+              <button
+                type="button"
+                className="self-start text-meta text-text-secondary underline max-md:py-3"
+                disabled={disabled}
+                onClick={(e) => {
+                  // This button goes away with the answer, so keep focus in the question.
+                  e.currentTarget.closest("fieldset")?.querySelector("input")?.focus();
+                  onSetSingle("");
+                }}
+              >
+                Clear answer
+              </button>
+            )}
         </div>
       )}
       {children}
