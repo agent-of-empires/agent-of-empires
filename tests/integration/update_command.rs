@@ -219,8 +219,8 @@ fn update_explicit_target_refuses_non_tarball_install_without_network() {
     );
 }
 
-/// Serves `bytes` at `route` on a fixture thread; returns the base URL.
-fn spawn_tarball_server(route: String, bytes: Vec<u8>) -> String {
+/// Serves each `(route, bytes)` on a fixture thread; returns the base URL.
+fn spawn_download_server(files: Vec<(String, Vec<u8>)>) -> String {
     let (port_tx, port_rx) = mpsc::channel::<u16>();
     thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -234,30 +234,29 @@ fn spawn_tarball_server(route: String, bytes: Vec<u8>) -> String {
             port_tx
                 .send(listener.local_addr().expect("local_addr").port())
                 .expect("port channel");
-            let app = axum::Router::new().route(
-                &route,
-                axum::routing::get(move || {
-                    let body = bytes.clone();
-                    async move { axum::body::Bytes::from(body) }
-                }),
-            );
+            let mut app = axum::Router::new();
+            for (route, bytes) in files {
+                app = app.route(
+                    &route,
+                    axum::routing::get(move || {
+                        let body = bytes.clone();
+                        async move { axum::body::Bytes::from(body) }
+                    }),
+                );
+            }
             let _ = axum::serve(listener, app).await;
         });
     });
     format!("http://127.0.0.1:{}", port_rx.recv().expect("tarball port"))
 }
 
-/// A stable tarball install switches to the newest nightly: the migration warning prints and
-/// the binary on disk is replaced. `-y` stands in for the `Proceed?` answer because the prompt
-/// needs a TTY.
-#[test]
-#[serial_test::parallel]
-fn update_channel_nightly_replaces_a_tarball_install() {
+const NIGHTLY: &str = "999.0.0-nightly.29990102";
+
+/// The release asset name and bytes of a tarball whose `aoe` only reports [`NIGHTLY`].
+fn nightly_tarball() -> (String, Vec<u8>) {
     use std::os::unix::fs::PermissionsExt;
 
-    const NIGHTLY: &str = "999.0.0-nightly.29990102";
     let platform = agent_of_empires::update::install::current_platform_string().unwrap();
-
     let build = tempfile::TempDir::new().unwrap();
     let script = build.path().join(format!("aoe-{platform}"));
     std::fs::write(&script, format!("#!/bin/sh\necho 'aoe {NIGHTLY}'\n")).unwrap();
@@ -272,22 +271,54 @@ fn update_channel_nightly_replaces_a_tarball_install() {
         .status()
         .unwrap();
     assert!(tar.success(), "tar czf failed");
-    let download_base = spawn_tarball_server(
-        format!("/nightly-29990102/aoe-{platform}.tar.gz"),
+    (
+        format!("aoe-{platform}.tar.gz"),
         std::fs::read(&tarball).unwrap(),
-    );
+    )
+}
 
-    let (home, installed) = tarball_install();
+/// The `.sha256` file the release workflow writes with `shasum -a 256`.
+fn checksum_file(asset: &str, bytes: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let hex: String = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{hex}  {asset}\n").into_bytes()
+}
 
+/// Updates `installed` to a nightly release with this `.sha256`, or none.
+fn update_to_nightly(
+    home: &std::path::Path,
+    installed: &std::path::Path,
+    (asset, tarball): (String, Vec<u8>),
+    checksum: Option<Vec<u8>>,
+) -> std::process::Output {
+    let route = format!("/nightly-29990102/{asset}");
+    let mut files = vec![(route.clone(), tarball)];
+    files.extend(checksum.map(|body| (format!("{route}.sha256"), body)));
+    let download_base = spawn_download_server(files);
     let fixture = stable_and_nightly_fixture();
-    let output = Command::new(&installed)
+    Command::new(installed)
         .args(["update", "--channel", "nightly", "-y"])
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path())
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
         .env("AOE_UPDATE_API_BASE", &fixture.base_url)
         .env("AOE_UPDATE_BASE_URL", &download_base)
         .output()
-        .expect("running aoe update");
+        .expect("running aoe update")
+}
+
+/// A stable tarball install switches to the newest nightly: the migration warning prints and
+/// the binary on disk is replaced. `-y` stands in for the `Proceed?` answer because the prompt
+/// needs a TTY.
+#[test]
+#[serial_test::parallel]
+fn update_channel_nightly_replaces_a_tarball_install() {
+    let (asset, tarball) = nightly_tarball();
+    let checksum = checksum_file(&asset, &tarball);
+    let (home, installed) = tarball_install();
+    let output = update_to_nightly(home.path(), &installed, (asset, tarball), Some(checksum));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -304,4 +335,77 @@ fn update_channel_nightly_replaces_a_tarball_install() {
     let version = Command::new(&installed).arg("--version").output().unwrap();
     let version = String::from_utf8_lossy(&version.stdout);
     assert!(version.contains(NIGHTLY), "version output: {version}");
+}
+
+#[test]
+#[serial_test::parallel]
+fn update_refuses_a_tarball_without_a_matching_checksum() {
+    let (asset, tarball) = nightly_tarball();
+    let (home, installed) = tarball_install();
+    let before = std::fs::read(&installed).unwrap();
+    for (checksum, message) in [
+        (
+            Some(checksum_file(&asset, b"other")),
+            "does not match its published checksum",
+        ),
+        (None, "Could not download the checksum"),
+    ] {
+        let release = (asset.clone(), tarball.clone());
+        let output = update_to_nightly(home.path(), &installed, release, checksum);
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{message}: update succeeded");
+        assert!(stderr.contains(message), "stderr was: {stderr}");
+        assert!(
+            std::fs::read(&installed).unwrap() == before,
+            "{message}: the installed binary changed"
+        );
+        let left = std::fs::read_dir(installed.parent().unwrap()).unwrap();
+        assert_eq!(left.count(), 1, "{message}: download left behind");
+    }
+}
+
+/// `scripts/install.sh` with a `curl` that serves release files from a directory.
+#[test]
+#[serial_test::parallel]
+fn install_script_installs_only_a_tarball_with_a_matching_checksum() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (asset, tarball) = nightly_tarball();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh");
+    for (checksum, message) in [
+        (Some(checksum_file(&asset, &tarball)), None),
+        (
+            Some(checksum_file(&asset, b"other")),
+            Some("does not match its published checksum"),
+        ),
+        (None, Some("Could not download the checksum")),
+    ] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let curl = dir.path().join("curl");
+        std::fs::write(&curl, "#!/bin/sh\ncp \"${0%/*}/${2##*/}\" \"$4\"\n").unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.path().join(&asset), &tarball).unwrap();
+        if let Some(checksum) = checksum {
+            std::fs::write(dir.path().join(format!("{asset}.sha256")), checksum).unwrap();
+        }
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap()
+        );
+        let output = Command::new("bash")
+            .arg(&script)
+            .args(["--version", "nightly-29990102"])
+            .env("HOME", dir.path())
+            .env("INSTALL_DIR", dir.path().join("bin"))
+            .env("PATH", path)
+            .output()
+            .expect("running install.sh");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), message.is_none(), "{stderr}");
+        assert!(stderr.contains(message.unwrap_or_default()), "{stderr}");
+        assert_eq!(dir.path().join("bin/aoe").exists(), message.is_none());
+    }
 }
