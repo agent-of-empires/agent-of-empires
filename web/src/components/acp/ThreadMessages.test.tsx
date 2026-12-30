@@ -61,6 +61,8 @@ afterEach(() => {
 
 describe("AssistantMessage images", () => {
   const at = "2026-10-06T00:00:00Z";
+  // The file-level URL stub has no constructor, which link-scheme checks need.
+  beforeEach(() => vi.unstubAllGlobals());
   const image = (id: string, fields: { data?: string; uri?: string }): ActivityRow => ({
     id,
     kind: "message",
