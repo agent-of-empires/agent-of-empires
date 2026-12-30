@@ -294,6 +294,15 @@ pub(crate) fn retention_cutoff(
     topic: &str,
     max_events: usize,
 ) -> Option<i64> {
+    try_retention_cutoff(conn, schema, topic, max_events).unwrap_or(None)
+}
+
+pub(crate) fn try_retention_cutoff(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+    max_events: usize,
+) -> rusqlite::Result<Option<i64>> {
     let events = schema.events_table();
     conn.query_row(
         &format!(
@@ -306,7 +315,6 @@ pub(crate) fn retention_cutoff(
         |row| row.get(0),
     )
     .optional()
-    .unwrap_or(None)
 }
 
 /// Returns how many events were pruned.
@@ -321,18 +329,11 @@ pub fn prune_retention(
         return 0;
     }
     // Compute the cutoff once so the events and attachments deletes agree.
-    let events = schema.events_table();
-    let attachments = schema.attachments_table();
     let Some(cutoff) = retention_cutoff(conn, schema, topic, max_events) else {
         return 0;
     };
-    let (clauses, patterns) = not_like_clauses(pinned_prefixes);
-    // Deleting blobs whose events survive would leave replay pointing at missing data.
-    let prune_sql = format!("DELETE FROM {events} WHERE session_id = ? AND seq <= ? {clauses}");
-    let mut prune_params: Vec<Value> = vec![Value::Text(topic.to_owned()), Value::Integer(cutoff)];
-    prune_params.extend(patterns.into_iter().map(Value::Text));
-    let pruned = match conn.execute(&prune_sql, params_from_iter(prune_params)) {
-        Ok(0) => return 0,
+    match prune_through(conn, schema, topic, cutoff, pinned_prefixes) {
+        Ok(0) => 0,
         Ok(pruned) => {
             debug!(
                 target: "events",
@@ -345,11 +346,33 @@ pub fn prune_retention(
         }
         Err(e) => {
             warn!(target: "events", "prune {topic}: {e}");
-            return 0;
+            0
         }
-    };
+    }
+}
+
+/// Deletes the unpinned events at or below `cutoff` and the attachments of deleted
+/// events. Returns how many events were deleted.
+pub(crate) fn prune_through(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+    cutoff: i64,
+    pinned_prefixes: &[&str],
+) -> rusqlite::Result<usize> {
+    let events = schema.events_table();
+    let attachments = schema.attachments_table();
+    let (clauses, patterns) = not_like_clauses(pinned_prefixes);
+    // Deleting blobs whose events survive would leave replay pointing at missing data.
+    let prune_sql = format!("DELETE FROM {events} WHERE session_id = ? AND seq <= ? {clauses}");
+    let mut prune_params: Vec<Value> = vec![Value::Text(topic.to_owned()), Value::Integer(cutoff)];
+    prune_params.extend(patterns.into_iter().map(Value::Text));
+    let pruned = conn.execute(&prune_sql, params_from_iter(prune_params))?;
+    if pruned == 0 {
+        return Ok(0);
+    }
     // Tie the delete to event existence so a pinned event keeps its blobs.
-    if let Err(e) = conn.execute(
+    conn.execute(
         &format!(
             "DELETE FROM {attachments}
              WHERE session_id = ?1
@@ -357,10 +380,8 @@ pub fn prune_retention(
                AND seq NOT IN (SELECT seq FROM {events} WHERE session_id = ?1)"
         ),
         params![topic, cutoff],
-    ) {
-        warn!(target: "events", "prune attachments {topic}: {e}");
-    }
-    pruned
+    )?;
+    Ok(pruned)
 }
 
 /// Whether no unpinned row at or below `seq` survives. Retention deletes every
@@ -547,26 +568,19 @@ pub fn replay_floor(
 /// Walks the distinct topics with one index seek each, so the cost follows the
 /// number of topics rather than the number of events.
 pub fn all_topic_seqs(conn: &Connection, schema: &Schema) -> Vec<(String, u64)> {
-    let sql = all_topic_seqs_sql(schema);
-    let mut stmt = match conn.prepare(&sql) {
-        Ok(s) => s,
-        Err(e) => {
-            warn!(target: "events", "prepare all_topic_seqs: {e}");
-            return Vec::new();
-        }
-    };
-    let rows = match stmt.query_map([], |row| {
-        let id: String = row.get(0)?;
-        let max: i64 = row.get(1)?;
-        Ok((id, max as u64))
-    }) {
-        Ok(r) => r,
-        Err(e) => {
-            warn!(target: "events", "query all_topic_seqs: {e}");
-            return Vec::new();
-        }
-    };
-    rows.filter_map(|r| r.ok()).collect()
+    try_all_topic_seqs(conn, schema).unwrap_or_else(|e| {
+        warn!(target: "events", "all_topic_seqs: {e}");
+        Vec::new()
+    })
+}
+
+pub(crate) fn try_all_topic_seqs(
+    conn: &Connection,
+    schema: &Schema,
+) -> rusqlite::Result<Vec<(String, u64)>> {
+    let mut stmt = conn.prepare(&all_topic_seqs_sql(schema))?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)))?;
+    rows.collect()
 }
 
 fn all_topic_seqs_sql(schema: &Schema) -> String {

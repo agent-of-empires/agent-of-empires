@@ -1,5 +1,7 @@
 //! Prunes every session's old history, then gives the space back.
 
+use tracing::{info, warn};
+
 use super::control_cache::ControlStateCache;
 use super::event_store::EventStore;
 
@@ -20,14 +22,49 @@ pub struct PruneOutcome {
 }
 
 /// Blocking.
-pub fn run(_store: &EventStore, _cache: &ControlStateCache, _before_ms: i64) -> PruneOutcome {
-    PruneOutcome {
-        events: 0,
-        sessions: 0,
-        bytes_before: 0,
-        bytes_after: 0,
-        result: PruneResult::Shrunk,
-    }
+pub fn run(store: &EventStore, cache: &ControlStateCache, before_ms: i64) -> PruneOutcome {
+    let bytes_before = store.size_bytes();
+    let (mut events, mut sessions) = (0, 0);
+    let result = 'prune: {
+        let stored = match store.stored_sessions() {
+            Ok(stored) => stored,
+            Err(e) => {
+                warn!(target: "acp.event_store", "list sessions to prune: {e:#}");
+                break 'prune PruneResult::DeleteFailed;
+            }
+        };
+        for session_id in stored {
+            match cache.prune(store, &session_id, before_ms) {
+                Ok(0) => {}
+                Ok(deleted) => {
+                    events += deleted as u64;
+                    sessions += 1;
+                }
+                Err(e) => {
+                    warn!(target: "acp.event_store", session = %session_id, "prune history: {e:#}");
+                    break 'prune PruneResult::DeleteFailed;
+                }
+            }
+            std::thread::yield_now();
+        }
+        match store.shrink() {
+            Ok(true) => PruneResult::Shrunk,
+            Ok(false) => PruneResult::NotShrunk,
+            Err(e) => {
+                warn!(target: "acp.event_store", "shrink after prune: {e:#}");
+                PruneResult::NotShrunk
+            }
+        }
+    };
+    let outcome = PruneOutcome {
+        events,
+        sessions,
+        bytes_before,
+        bytes_after: store.size_bytes(),
+        result,
+    };
+    info!(target: "acp.event_store", ?outcome, "pruned history");
+    outcome
 }
 
 #[cfg(test)]

@@ -2,9 +2,17 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
 
-use super::EventStore;
+use super::{
+    prune_completed_pairs, prune_superseded_turn_starts, transcript_checkpoint,
+    transcript_grouping, EventStore, RETENTION_PINNED_EVENT_DISCRIMINANTS,
+};
+use crate::events;
+
+/// A prune never deletes a session's newest events, this many of them.
+const KEPT_EVENTS: usize = 1000;
 
 /// What a prune would delete.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -14,32 +22,126 @@ pub struct PrunePlan {
 }
 
 /// Size of the database at `db_path` together with its `-wal`.
-pub fn store_bytes(_db_path: &Path) -> u64 {
-    0
+pub fn store_bytes(db_path: &Path) -> u64 {
+    let mut wal = db_path.as_os_str().to_owned();
+    wal.push("-wal");
+    [db_path, Path::new(&wal)]
+        .iter()
+        .filter_map(|path| path.metadata().ok())
+        .map(|file| file.len())
+        .sum()
+}
+
+/// The last seq a prune may delete: below the first event at or after `before_ms`, and
+/// outside the newest [`KEPT_EVENTS`].
+fn prune_cutoff(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    before_ms: i64,
+) -> rusqlite::Result<Option<i64>> {
+    let Some(floor) = events::try_retention_cutoff(conn, schema, session_id, KEPT_EVENTS)? else {
+        return Ok(None);
+    };
+    // `NOT IN` stays on indexes and skips recent history, and stamps need not rise with `seq`.
+    let first_recent: Option<i64> = conn
+        .query_row(
+            &format!(
+                "SELECT seq FROM {events}
+                 WHERE session_id = ?1 AND seq <= ?3 AND rowid NOT IN (
+                     SELECT rowid FROM {events} WHERE session_id = ?1 AND created_at < ?2)
+                 ORDER BY seq LIMIT 1",
+                events = schema.events_table()
+            ),
+            params![session_id, before_ms, floor],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(Some(first_recent.map_or(floor, |seq| seq - 1)))
 }
 
 impl EventStore {
-    pub fn prune_plan(&self, _before_ms: i64) -> Result<PrunePlan> {
-        Ok(PrunePlan::default())
+    /// Approximate: leaves out the ended approvals and background work a prune also deletes.
+    pub fn prune_plan(&self, before_ms: i64) -> Result<PrunePlan> {
+        let conn = self.reader();
+        let pinned = serde_json::to_string(RETENTION_PINNED_EVENT_DISCRIMINANTS)?;
+        // Another index would read `discriminant` from the row, past `event_json`.
+        let mut count = conn.prepare(&format!(
+            "SELECT COUNT(*) FROM {events} INDEXED BY idx_{events}_session_discriminant_seq
+             WHERE session_id = ?1 AND seq <= ?2
+               AND (discriminant IS NULL OR discriminant NOT IN (SELECT value FROM json_each(?3)))",
+            events = self.schema.events_table()
+        ))?;
+        let mut plan = PrunePlan::default();
+        for (session_id, _) in events::try_all_topic_seqs(&conn, &self.schema)? {
+            let Some(cutoff) = prune_cutoff(&conn, &self.schema, &session_id, before_ms)? else {
+                continue;
+            };
+            let events: i64 =
+                count.query_row(params![session_id, cutoff, pinned], |row| row.get(0))?;
+            if events > 0 {
+                plan.events += events as u64;
+                plan.sessions += 1;
+            }
+        }
+        Ok(plan)
+    }
+
+    pub fn stored_sessions(&self) -> Result<Vec<String>> {
+        let topics = events::try_all_topic_seqs(&self.reader(), &self.schema)?;
+        Ok(topics
+            .into_iter()
+            .map(|(session_id, _)| session_id)
+            .collect())
     }
 
     /// Returns how many events were deleted.
-    pub fn prune_before(&self, _session_id: &str, _before_ms: i64) -> Result<usize> {
-        Ok(0)
+    pub fn prune_before(&self, session_id: &str, before_ms: i64) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let Some(cutoff) = prune_cutoff(&tx, &self.schema, session_id, before_ms)? else {
+            return Ok(0);
+        };
+        let deleted = events::prune_through(
+            &tx,
+            &self.schema,
+            session_id,
+            cutoff,
+            RETENTION_PINNED_EVENT_DISCRIMINANTS,
+        )? + prune_completed_pairs(&tx, &self.schema, session_id, cutoff)?
+            + prune_superseded_turn_starts(&tx, &self.schema, session_id, cutoff)?;
+        if deleted == 0 {
+            return Ok(0);
+        }
+        transcript_checkpoint::delete(&tx, session_id)?;
+        transcript_grouping::clear_session(&tx, session_id)?;
+        tx.commit()?;
+        self.bump_revision();
+        Ok(deleted)
     }
 
     /// Returns false when the file could not be shrunk.
     pub fn shrink(&self) -> Result<bool> {
-        Ok(false)
+        let conn = self.conn();
+        conn.execute_batch("VACUUM")
+            .context("vacuum the event store")?;
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        Ok(busy == 0)
     }
 
     pub fn size_bytes(&self) -> u64 {
         store_bytes(&self.db_path)
     }
 
-    /// Empty space inside the database file.
+    /// How much a shrink could give back.
     pub fn unused_bytes(&self) -> Result<u64> {
-        Ok(0)
+        let used: i64 = self.reader().query_row(
+            "SELECT (page_count - freelist_count) * page_size
+             FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(self.size_bytes().saturating_sub(u64::try_from(used)?))
     }
 }
 

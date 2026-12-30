@@ -244,7 +244,7 @@ fn write(conn: &Connection, session_id: &str, seq: u64, event: &Event) -> Result
     Ok(())
 }
 
-fn clear_session(conn: &Connection, session_id: &str) -> rusqlite::Result<()> {
+pub(super) fn clear_session(conn: &Connection, session_id: &str) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE acp_events SET transcript_grouping = NULL
          WHERE session_id = ?1 AND transcript_grouping IS NOT NULL",

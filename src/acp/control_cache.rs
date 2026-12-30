@@ -415,11 +415,13 @@ impl ControlStateCache {
     /// [`EventStore::prune_before`] while no transcript rung is being built. Blocking.
     pub fn prune(
         &self,
-        _store: &EventStore,
-        _session_id: &str,
-        _before_ms: i64,
+        store: &EventStore,
+        session_id: &str,
+        before_ms: i64,
     ) -> anyhow::Result<usize> {
-        Ok(0)
+        let slot = self.slot(session_id);
+        let _flight = lock(&slot.rung_flight);
+        store.prune_before(session_id, before_ms)
     }
 
     /// Whether the session has a hydrated fold, with no locking beyond the
