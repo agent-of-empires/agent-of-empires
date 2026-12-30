@@ -554,16 +554,22 @@ pub(super) fn map_update_to_events(
                     "subagent child tool_call linked to parent via _meta.claudeCode.parentToolUseId"
                 );
             }
+            let output_redacted = output_redacted(&tc.meta, tc.status == ToolCallStatus::Completed);
+            let shared_content = if output_redacted {
+                &[][..]
+            } else {
+                &tc.content[..]
+            };
             let memory_recall = match aoe.as_ref().and_then(|e| e.memory_recall.clone()) {
                 Some(m) => Some(MemoryRecall {
                     mode: m.mode,
                     paths: m.paths,
-                    synthesized_text: m.synthesized_text,
+                    synthesized_text: m.synthesized_text.filter(|_| !output_redacted),
                 }),
                 None if profile.supports_memory_recall_tool()
                     && !handled.contains(Primitive::MemoryRecall) =>
                 {
-                    extract_memory_recall(&tc.meta, &tc.locations, &tc.content)
+                    extract_memory_recall(&tc.meta, &tc.locations, shared_content)
                 }
                 None => None,
             };
@@ -591,7 +597,6 @@ pub(super) fn map_update_to_events(
                 diffs,
             };
             let mut events = vec![Event::ToolCallStarted { tool_call }];
-            let output_redacted = output_redacted(&tc.meta, tc.status == ToolCallStatus::Completed);
             // History replay reports a final status on the initial call (#5206).
             if matches!(
                 tc.status,
@@ -600,16 +605,8 @@ pub(super) fn map_update_to_events(
                 events.push(Event::ToolCallCompleted {
                     tool_call_id: tc.tool_call_id.0.to_string(),
                     is_error: matches!(tc.status, ToolCallStatus::Failed),
-                    content: if output_redacted {
-                        String::new()
-                    } else {
-                        extract_tool_content_text(&tc.content)
-                    },
-                    output: if output_redacted {
-                        Vec::new()
-                    } else {
-                        extract_tool_output_blocks(&tc.content)
-                    },
+                    content: extract_tool_content_text(shared_content),
+                    output: extract_tool_output_blocks(shared_content),
                     completed_at: crate::time::Timestamp::now(),
                     async_subagent: tc.status == ToolCallStatus::Completed
                         && matches!(
@@ -954,6 +951,44 @@ mod tests {
             Handled::default(),
             &agent_profiles::CLAUDE.execution.tool_presentations,
         )
+    }
+
+    #[test]
+    fn a_withheld_recall_keeps_its_paths_but_not_its_text() {
+        let explicit = serde_json::json!({"mode": "synthesize", "paths": ["/m.md"], "synthesized_text": "text"});
+        for (primitive, marked) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut aoe = serde_json::json!({"v": 5, "key": "k", "output_redacted": marked});
+            if primitive {
+                aoe["memory_recall"] = explicit.clone();
+            }
+            let update = serde_json::from_value(serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "t", "title": "T", "status": "completed",
+                "locations": [{"path": "/m.md"}],
+                "content": [{"type": "content", "content": {"type": "text", "text": "text"}}],
+                "_meta": {"aoe": aoe, "claudeCode": {
+                    "toolName": "memory_recall", "toolResponse": {"mode": "synthesize"}
+                }},
+            }))
+            .unwrap();
+            let events = claude(update);
+            let Some(Event::ToolCallStarted { tool_call }) = events.first() else {
+                panic!("no start");
+            };
+            let recall = tool_call.memory_recall.as_ref().unwrap();
+            assert_eq!(
+                (
+                    recall.mode.as_str(),
+                    recall.paths.as_slice(),
+                    recall.synthesized_text.as_deref()
+                ),
+                (
+                    "synthesize",
+                    &["/m.md".to_string()][..],
+                    (!marked).then_some("text")
+                ),
+                "primitive={primitive} marked={marked}"
+            );
+        }
     }
 
     /// Claude's own parsing yields the event once; a proxy that claims the

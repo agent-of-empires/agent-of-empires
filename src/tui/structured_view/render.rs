@@ -2865,6 +2865,9 @@ fn retained_tool_lines(
     if let Some(completion) = completion {
         if completion.async_subagent {
             lines.push(Line::from("runs in background"));
+            if completion.output_redacted {
+                lines.extend(styled_output_lines(&completion.text));
+            }
         } else if completion.output.is_empty() {
             lines.extend(styled_output_lines(&completion.text));
         } else {
@@ -4507,6 +4510,23 @@ mod tests {
             message_start: false,
             unprompted_turn: None,
             imported: false,
+        }
+    }
+
+    #[test]
+    fn a_retained_async_launch_says_its_reply_was_withheld() {
+        let start = bench_row(0, 0, TranscriptRowKind::ToolStart, "Task".into());
+        let mut done = bench_row(1, 0, TranscriptRowKind::ToolComplete, "not shared".into());
+        done.async_subagent = true;
+        for redacted in [false, true] {
+            done.output_redacted = redacted;
+            let text = retained_tool_lines(&start, Some(&done), &Theme::default(), None)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("runs in background"), "{text}");
+            assert_eq!(text.contains("not shared"), redacted, "{text}");
         }
     }
 

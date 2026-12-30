@@ -53,7 +53,7 @@ Without one, core builds the header from the agent profile's `tool_presentations
 
 ## Withheld output
 
-`output_redacted: true` says the agent kept this call's output from the client, so the frame's content is only a placeholder. It is new in v5: an older frame that carries it is malformed. Core reads it on the frame that completes the call, a `tool_call_update` or a `tool_call` with status `completed`, and drops that frame's text and output blocks. Clients show the reply as withheld. It has no effect on any other frame, so a failed call keeps its error text. Annotate the adapter's own completing frame; do not send a second one.
+`output_redacted: true` says the agent kept this call's output from the client, so the frame's content is only a placeholder. It is new in v5: an older frame that carries it is malformed. Core reads it on the frame that completes the call, a `tool_call_update` or a `tool_call` with status `completed`, and drops that frame's text and output blocks, and the `synthesized_text` of a `memory_recall` on it. Clients show the reply as withheld. It has no effect on any other frame, so a failed call keeps its error text. Annotate the adapter's own completing frame; do not send a second one.
 
 ## Option previews
 

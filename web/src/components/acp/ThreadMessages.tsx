@@ -37,6 +37,7 @@ import { MessageTime } from "./MessageTime";
 import { AsyncSubagentCard, SubagentCard, ToolGroupCard } from "./GroupToolCards";
 import { TodoGroupCard } from "./TodoCards";
 import { ToolCard } from "./ToolCards";
+import { WithheldReply } from "./ToolCardChrome";
 
 // True while the parts render inside one shared bubble, so text drops its own.
 const SharedBubbleContext = createContext(false);
@@ -584,7 +585,14 @@ function AssistantSubagent({ argsText }: ToolPart) {
   const { payload, children, parent } = useGroupPayload(argsText);
   if (!parent || !children) return null;
   // An async launch has no inline children; it links to the Background agents panel.
-  if (payload?.async) return <AsyncSubagentCard tool={parent.tool} />;
+  if (payload?.async) {
+    return (
+      <>
+        <AsyncSubagentCard tool={parent.tool} />
+        <WithheldReply result={parent.result} />
+      </>
+    );
+  }
   return <SubagentCard tool={parent.tool} result={parent.result} children={children} />;
 }
 

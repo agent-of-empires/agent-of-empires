@@ -31,7 +31,7 @@ import {
 import { useSubagentFor } from "./backgroundAgentsContext";
 import { SubagentCard } from "./GroupToolCards";
 import { classifyTodoWrite, TodoUpdateCard } from "./TodoCards";
-import { statusFor } from "./ToolCardChrome";
+import { statusFor, WithheldReply } from "./ToolCardChrome";
 import { ToolIdProvider } from "./ToolExpansion";
 import { ToolOutputMedia } from "./ToolOutputMedia";
 
@@ -69,7 +69,7 @@ export function ToolCard({ tool, result: sent, nested }: Props) {
   return (
     <ToolIdProvider id={tool.id}>
       {content}
-      {withheld && <p className="px-3 pb-1 text-meta italic text-text-secondary">{sent.text}</p>}
+      {withheld && <WithheldReply result={sent} />}
     </ToolIdProvider>
   );
 }
