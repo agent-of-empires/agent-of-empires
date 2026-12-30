@@ -257,7 +257,6 @@ impl<'a> DefinitionData<'a> {
                 hook_disabling: &self.hook_disabling,
                 hook_disabling_unless: &self.hook_disabling_unless,
             }),
-            scan_value_options: &[],
             startup_turns: self.startup_turns.then(|| StartupTurns {
                 value_options: &self.turn_value_options,
                 optional_value_options: &self.turn_optional_value_options,

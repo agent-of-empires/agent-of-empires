@@ -2065,18 +2065,6 @@ mod tests {
         });
         for (args, allowed) in [
             ("--system-prompt --bare", true),
-            ("--settings --bare", true),
-            ("--agent --safe-mode", true),
-            ("--tools --bare", true),
-            ("--debug-file --bare", true),
-            ("--settings --setting-sources=project", true),
-            ("--agent --setting-sources project", true),
-            ("--settings example.json --bare", false),
-            ("--agent reviewer --safe-mode", false),
-            ("--settings=--bare --bare", false),
-            ("--settings --agent --bare", false),
-            ("--debug --bare", false),
-            ("--worktree --bare", false),
             ("--context --bare", true),
             ("--context --setting-sources project", true),
             ("--context x --bare", false),

@@ -634,7 +634,6 @@ impl DeclaredAgent {
             }
             definition.native_store = fallback.native_store;
             definition.argv_grammar = fallback.argv_grammar();
-            definition.scan_value_options = fallback.scan_value_options;
         } else {
             definition.native_store = None;
         }
@@ -6483,53 +6482,6 @@ sandbox = "unsupported"
                 assert!(argv.switches.contains(&"--verbose"));
             })
             .unwrap();
-    }
-
-    #[test]
-    fn takeover_option_scans_keep_native_value_arity_without_admitting_options() {
-        let replaced = "[agent_integrations.launch.managed_argv]\nvalue_options = [\"--custom\"]\nswitches = [\"--verbose\"]\n";
-        let switches = "[agent_integrations.launch.managed_argv]\nswitches = [\"--settings\", \"--agent\", \"--verbose\"]\n";
-        let skipped = &["--agent", "--settings", "--verbose"][..];
-        let visible = &["--agent", "--bare", "--settings", "--resume", "--verbose"][..];
-        let native_values = super::super::bundled_agents::definition("claude")
-            .unwrap()
-            .managed_argv_table()
-            .value_options;
-        let words = [
-            "claude",
-            "--agent",
-            "--bare",
-            "--settings",
-            "--resume",
-            "--verbose",
-        ]
-        .map(String::from);
-        for (tool, managed, expected_words, expected_values) in [
-            ("claude", "", skipped, native_values),
-            ("claude", replaced, skipped, &["--custom"][..]),
-            ("claude", switches, visible, &[][..]),
-            ("zzzeta", replaced, visible, &["--custom"][..]),
-        ] {
-            let manifest = bundled_manifest("aoe.x", 75, tool, "launch command") + managed;
-            declared_agent(test_registry(&[(manifest, true)]), tool, std::iter::empty())
-                .unwrap()
-                .with_definition(|agent| {
-                    assert_eq!(
-                        agent
-                            .option_words(&words)
-                            .map(|(word, _)| word)
-                            .collect::<Vec<_>>(),
-                        expected_words,
-                        "{tool} {managed}"
-                    );
-                    assert_eq!(
-                        agent.managed_argv_table().value_options,
-                        expected_values,
-                        "{tool} {managed}"
-                    );
-                })
-                .unwrap();
-        }
     }
 
     #[test]

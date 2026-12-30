@@ -26,56 +26,6 @@ fn manifest(source: &str, tool: &str) -> aoe_plugin_api::PluginManifest {
 /// Claude's fork, which a manifest cannot declare yet.
 pub(crate) const CLAUDE_FORK_ARGS: &str = "--resume {parent} --fork-session --session-id {child}";
 
-// Required-value root options: https://code.claude.com/docs/en/cli-reference
-const CLAUDE_SCAN_VALUE_OPTIONS: &[&str] = &[
-    "--add-dir",
-    "--advisor",
-    "--agent",
-    "--agents",
-    "--allowedTools",
-    "--allowed-tools",
-    "--append-subagent-system-prompt",
-    "--append-subagent-system-prompt-file",
-    "--append-system-prompt",
-    "--append-system-prompt-file",
-    "--autocompact",
-    "--betas",
-    "--channels",
-    "--correlation-id",
-    "--dangerously-load-development-channels",
-    "--debug-file",
-    "--disallowedTools",
-    "--disallowed-tools",
-    "--effort",
-    "--environment",
-    "--exec",
-    "--fallback-model",
-    "--input-format",
-    "--json-schema",
-    "--max-budget-usd",
-    "--max-turns",
-    "--mcp-config",
-    "--metadata",
-    "--model",
-    "--name",
-    "-n",
-    "--output-format",
-    "--permission-mode",
-    "--permission-prompt-tool",
-    "--permission-prompts",
-    "--plugin-dir",
-    "--plugin-url",
-    "--ref",
-    "--session-id",
-    "--setting-sources",
-    "--settings",
-    "--system-prompt",
-    "--system-prompt-file",
-    "--system-prompt-snapshot",
-    "--teammate-mode",
-    "--tools",
-];
-
 static CLAUDE_MANIFEST: LazyLock<aoe_plugin_api::PluginManifest> =
     LazyLock::new(|| manifest(include_str!("../../assets/agents/claude.toml"), "claude"));
 static CLAUDE_DATA: LazyLock<DefinitionData<'static>> =
@@ -90,7 +40,6 @@ static CLAUDE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
     definition.pane_detection = crate::agents::PaneDetection::Manifest;
     definition.fork_strategy = ForkStrategy::Template(CLAUDE_FORK_ARGS);
     definition.structured_fork = true;
-    definition.scan_value_options = CLAUDE_SCAN_VALUE_OPTIONS;
     if let Some(hooks) = definition.hook_config.as_mut() {
         hooks.strict = false;
     }

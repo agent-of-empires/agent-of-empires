@@ -565,8 +565,6 @@ pub struct AgentDef<'a> {
     pub resume_command: Option<&'a str>,
     /// The native argv a managed conversation may carry; `None` means [`GENERIC_MANAGED_ARGV`].
     pub managed_argv: Option<ManagedArgv<'a>>,
-    /// Native required-value options used only by command scans, not managed admission.
-    pub scan_value_options: &'a [&'a str],
     /// The option tables that find startup turns; `None` means the agent has no startup turns.
     pub startup_turns: Option<StartupTurns<'a>>,
     /// The capture backend whose argv rules managed validation applies; `None` means this
@@ -784,7 +782,6 @@ pub(crate) const fn agent(
         oneshot_cheap_model: None,
         resume_command: None,
         managed_argv: None,
-        scan_value_options: &[],
         startup_turns: None,
         argv_grammar: None,
         set_default_command: false,
@@ -1264,11 +1261,9 @@ impl AgentDef<'_> {
         if argv.switches.contains(&option) {
             return false;
         }
-        self.scan_value_options.contains(&option)
-            || argv
-                .hook_disabling_unless
-                .iter()
-                .any(|(name, _)| *name == option)
+        argv.hook_disabling_unless
+            .iter()
+            .any(|(name, _)| *name == option)
             || self
                 .startup_turns
                 .is_some_and(|turns| turns.value_options.contains(&option))
