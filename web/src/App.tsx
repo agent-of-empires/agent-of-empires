@@ -28,6 +28,7 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  clearFileDrafts,
   confirmFileEditNavigation,
   confirmFileEditPanes,
   confirmFileEditRemoval,
@@ -474,7 +475,10 @@ export default function App() {
   useEffect(() => onServersSaved((others) => setServers((now) => ({ ...now, others }))), []);
 
   useEffect(() => {
-    const onTokenExpired = () => setTokenExpired(true);
+    const onTokenExpired = () => {
+      clearFileDrafts();
+      setTokenExpired(true);
+    };
     window.addEventListener(TOKEN_EXPIRED_EVENT, onTokenExpired);
     // Re-arm a 401 handled before this listener attached, so boot or resume cannot swallow it.
     resetTokenExpired();
@@ -486,6 +490,7 @@ export default function App() {
   // actually fine would keep getting shown the wrong screen.
   useEffect(() => {
     const onLoginRequired = () => {
+      clearFileDrafts();
       setTokenExpired(false);
       setLoginRequired(true);
       setLoginAuthenticated(false);
@@ -499,6 +504,7 @@ export default function App() {
   // again afterwards, so the whole session would run on defaults.
   useEffect(() => {
     loginStatus().then(({ required, authenticated }) => {
+      if (required && !authenticated) clearFileDrafts();
       setLoginRequired(required);
       setLoginAuthenticated(authenticated);
       if (!required || authenticated) {
@@ -524,6 +530,7 @@ export default function App() {
     setTokenExpired(false);
     // Re-check login status now that token auth works
     loginStatus().then(({ required, authenticated }) => {
+      if (required && !authenticated) clearFileDrafts();
       setLoginRequired(required);
       setLoginAuthenticated(authenticated);
       if (!required || authenticated) readSettingsAndTheme();
@@ -549,6 +556,7 @@ export default function App() {
 
   const handleLogout = async () => {
     await logout();
+    clearFileDrafts();
     clearAcpCache();
     clearErrors();
     setLoginAuthenticated(false);

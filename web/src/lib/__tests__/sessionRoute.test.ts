@@ -2,6 +2,8 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { clearFileDrafts, fileDraftKey, getFileDraft, setFileDraft } from "../fileEditGuard";
+
 import {
   focusSessionPath,
   loadedFocusSessionId,
@@ -37,9 +39,9 @@ describe("focus window routes", () => {
 });
 
 describe("loading a new document with something unsaved", () => {
-  const object = (event: Event) => event.preventDefault();
+  const preventUnload = (event: Event) => event.preventDefault();
   afterEach(() => {
-    window.removeEventListener("beforeunload", object);
+    window.removeEventListener("beforeunload", preventUnload);
     vi.restoreAllMocks();
   });
 
@@ -68,11 +70,52 @@ describe("loading a new document with something unsaved", () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(yes);
     const [reload, replace] = [vi.fn(), vi.fn()];
     vi.spyOn(window, "location", "get").mockReturnValue({ ...window.location, reload, replace });
-    if (unsaved) window.addEventListener("beforeunload", object);
+    if (unsaved) window.addEventListener("beforeunload", preventUnload);
 
     reloadDocument();
     expect([confirm.mock.calls.length, reload.mock.calls.length]).toEqual([asked, loads]);
     replaceDocument("/session/s1");
     expect([confirm.mock.calls.length, replace.mock.calls.length]).toEqual([2 * asked, loads]);
+  });
+});
+
+describe("stored file drafts during document navigation", () => {
+  const key = fileDraftKey("s1", "/repo/a.ts");
+  const storageKey = "aoe:file-draft:v1:" + key;
+  const preventUnload = (event: Event) => event.preventDefault();
+
+  afterEach(() => {
+    window.removeEventListener("beforeunload", preventUnload);
+    clearFileDrafts();
+    vi.restoreAllMocks();
+  });
+
+  it.each([false, true])("keeps or discards stored file drafts when confirmation is %s", (yes) => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("AoEApp/1");
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(yes);
+    const reload = vi.fn();
+    vi.spyOn(window, "location", "get").mockReturnValue({ ...window.location, reload });
+
+    setFileDraft(key, {
+      original: { content: "original", version: "v1", is_binary: false, truncated: false },
+      text: "unsaved edit",
+      pendingSave: null,
+    });
+
+    window.addEventListener("beforeunload", preventUnload);
+
+    reloadDocument();
+
+    expect(confirm).toHaveBeenCalledOnce();
+
+    if (yes) {
+      expect(reload).toHaveBeenCalledOnce();
+      expect(getFileDraft(key)).toBeUndefined();
+      expect(sessionStorage.getItem(storageKey)).toBeNull();
+    } else {
+      expect(reload).not.toHaveBeenCalled();
+      expect(getFileDraft(key)?.text).toBe("unsaved edit");
+      expect(sessionStorage.getItem(storageKey)).not.toBeNull();
+    }
   });
 });

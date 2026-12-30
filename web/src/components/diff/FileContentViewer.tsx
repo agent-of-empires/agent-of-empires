@@ -33,12 +33,12 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured }: Props) {
   const [editing, setEditing] = useState<SessionFileResponse | null>(
     () => getFileDraft(fileDraftKey(sessionId, filePath))?.original ?? null,
   );
-  const activeEditing = settings.fileEditing ? editing : null;
+  const [restored, setRestored] = useState(() => getFileDraft(fileDraftKey(sessionId, filePath))?.restored === true);
   const [revision, setRevision] = useState(0);
   const [saved, setSaved] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   // Keyed by target so a stale response from a fast switch is ignored at render.
-  const key = `${sessionId} ${filePath} ${revision}`;
+  const key = `${sessionId} ${filePath} ${revision} ${settings.fileEditing}`;
   const [loaded, setLoaded] = useState<{ key: string; data: SessionFileResponse | null; error: string | null }>({
     key,
     data: null,
@@ -62,6 +62,9 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured }: Props) {
 
   const current = loaded.key === key ? loaded : { key, data: null, error: null };
   const data = current.data;
+  // A recovered draft must not bypass a fresh server-side file read.
+  const canEdit = !!data?.version && !data.is_binary && !data.truncated && !data.edit_disabled_reason;
+  const activeEditing = settings.fileEditing && (!restored || canEdit) ? editing : null;
   const error = current.error;
   const loading = data === null && error === null;
 
@@ -87,11 +90,13 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured }: Props) {
           {settings.fileEditing && data && (
             <button
               type="button"
-              disabled={!data.version || !!data.edit_disabled_reason}
+              disabled={!canEdit}
               title={data.edit_disabled_reason ?? undefined}
               className={BUTTON_SECONDARY_SM}
               onClick={() => {
-                setEditing(getFileDraft(fileDraftKey(sessionId, filePath))?.original ?? data);
+                const draft = getFileDraft(fileDraftKey(sessionId, filePath));
+                setRestored(draft?.restored === true);
+                setEditing(draft?.original ?? data);
                 setSaved(false);
               }}
             >
@@ -136,12 +141,15 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured }: Props) {
           sessionId={sessionId}
           filePath={filePath}
           original={activeEditing}
+          initialVersionChanged={restored && data?.version !== activeEditing.version}
           onBack={onBack}
           onCancel={() => {
+            setRestored(false);
             setEditing(null);
             setRevision((value) => value + 1);
           }}
           onSaved={() => {
+            setRestored(false);
             setEditing(null);
             setSaved(true);
             setRevision((value) => value + 1);

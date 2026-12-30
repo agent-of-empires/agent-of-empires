@@ -13,11 +13,106 @@ interface FileDraft {
   original: SessionFileResponse;
   text: string;
   pendingSave: FileSave | null;
+  /** Restored from this tab's storage after a document reload. */
+  restored?: boolean;
 }
 
 // Unsaved drafts outlive their editor, so a layout switch or reopening the file restores them.
-// Leaving an open editor asks first; a page unload loses every draft.
-const drafts = new Map<string, FileDraft>();
+// Leaving an open editor asks first; tab storage also survives a document reload.
+const STORAGE_PREFIX = "aoe:file-draft:v1:";
+type StoredDraft = Pick<FileDraft, "original" | "text">;
+
+function restoreDrafts(): Map<string, FileDraft> {
+  const restored = new Map<string, FileDraft>();
+
+  try {
+    const storage = globalThis.sessionStorage;
+    for (let index = 0; index < storage.length; index++) {
+      const storageKey = storage.key(index);
+      if (!storageKey?.startsWith(STORAGE_PREFIX)) continue;
+
+      try {
+        const raw = storage.getItem(storageKey);
+        if (!raw) continue;
+
+        const record = JSON.parse(raw) as Partial<StoredDraft> | null;
+        const original = record?.original;
+
+        if (
+          !original ||
+          typeof original.content !== "string" ||
+          typeof original.version !== "string" ||
+          !original.version ||
+          original.is_binary !== false ||
+          original.truncated !== false ||
+          typeof record?.text !== "string"
+        ) {
+          continue;
+        }
+
+        restored.set(storageKey.slice(STORAGE_PREFIX.length), {
+          original,
+          text: record.text,
+          pendingSave: null,
+          restored: true,
+        });
+      } catch {
+        // Ignore malformed entries without losing other drafts.
+      }
+    }
+  } catch {
+    // Storage may be disabled or unavailable.
+  }
+
+  return restored;
+}
+
+const drafts = restoreDrafts();
+
+/** Drop all file drafts after explicit discard or loss of authentication. */
+export function clearFileDrafts(): void {
+  drafts.clear();
+
+  try {
+    const storage = globalThis.sessionStorage;
+    for (let index = storage.length - 1; index >= 0; index--) {
+      const key = storage.key(index);
+      if (key?.startsWith(STORAGE_PREFIX)) storage.removeItem(key);
+    }
+  } catch {
+    // Storage cleanup is best-effort when the browser denies access.
+  }
+
+  const openEditors = [...editors.values()];
+  editors.clear();
+  openEditors.forEach((editor) => editor.discard());
+}
+
+function persistDraft(key: string, draft: FileDraft | null): void {
+  const storageKey = STORAGE_PREFIX + key;
+
+  try {
+    const storage = globalThis.sessionStorage;
+
+    if (draft && !draft.pendingSave?.result?.ok) {
+      const record: StoredDraft = {
+        original: draft.original,
+        text: draft.text,
+      };
+      storage.setItem(storageKey, JSON.stringify(record));
+    } else {
+      storage.removeItem(storageKey);
+    }
+  } catch {
+    // The in-memory draft remains usable when storage fails.
+    // Avoid restoring an older edit if removing it is still possible.
+    try {
+      globalThis.sessionStorage.removeItem(storageKey);
+    } catch {
+      // Storage is unavailable.
+    }
+  }
+}
 // One editor owns each draft, even when multiple panes show the same file.
 const editors = new Map<string, { pane: string | null; discard: () => void }>();
 
@@ -36,6 +131,7 @@ export function getFileDraft(key: string): FileDraft | undefined {
 export function setFileDraft(key: string, draft: FileDraft | null): void {
   if (draft) drafts.set(key, draft);
   else drafts.delete(key);
+  persistDraft(key, draft);
 }
 
 /** The request settles independently of whichever layout currently owns the editor. */
@@ -48,6 +144,9 @@ export function startFileSave(
   setFileDraft(key, { ...draft, pendingSave: save });
   void promise.then((result) => {
     save.result = result;
+    if (result.ok && drafts.get(key)?.pendingSave === save) {
+      persistDraft(key, null);
+    }
   });
   return save;
 }
@@ -119,7 +218,7 @@ function confirmDrafts(affected: [string, FileDraft][]): boolean {
   if (affected.length === 0) return true;
   if (!window.confirm("Discard unsaved file changes?")) return false;
   affected.forEach(([key]) => {
-    drafts.delete(key);
+    setFileDraft(key, null);
     editors.get(key)?.discard();
   });
   return true;
