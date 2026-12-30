@@ -1,6 +1,7 @@
 //! Native session creation shared by HTTP and plugin callers.
 //! Admitted work owns provisioning, canonical commits and launch completion.
 
+use crate::session::fork::{structured_fork_profile_compatible, ForkProfileMismatch};
 use std::sync::Arc;
 
 use crate::session::Instance;
@@ -519,18 +520,23 @@ pub(crate) async fn spawn_structured_session(
             instance.import_pending = Some(true);
         }
         instance.agent_name = agent_name;
-        let mut fork_parent = None;
+        let mut fitting_parents = Vec::new();
         if instance.is_structured() && !fork_parents.is_empty() {
-            // Each is judged with the workspace it would hand over, which picks the config read.
-            let fitting = fork_parents.into_iter().find(|parent| {
+            for parent in fork_parents {
+                // Judged with the workspace it would hand over, which picks the config read.
                 instance.workspace_info = planned_workspace.clone();
                 inherited_workspace = inherit_workspace(instance, parent.workspace_info.clone());
-                crate::session::fork::structured_fork_profile_compatible(parent, instance)
-                    != Some(false)
-            });
-            let parent = fitting.ok_or(crate::session::fork::ForkProfileMismatch)?;
+                match structured_fork_profile_compatible(&parent, instance) {
+                    Some(true) => {
+                        fitting_parents = vec![parent];
+                        break;
+                    }
+                    None => fitting_parents.push(parent),
+                    Some(false) => {}
+                }
+            }
+            let parent = fitting_parents.first().ok_or(ForkProfileMismatch)?;
             instance.mcp_toggles = parent.mcp_toggles.clone();
-            fork_parent = Some(parent);
         }
         // Refused before the row so a Client that opens the Session mid-create never sees it;
         // a CLI create meets the same check at launch.
@@ -712,6 +718,22 @@ pub(crate) async fn spawn_structured_session(
             None
         };
 
+        let checks_fork = instance.is_structured() && !fitting_parents.is_empty();
+        let mut settled_toggles = None;
+        if provision_error.is_none() && checks_fork {
+            // The checkout exists now, so it tells which of several fits.
+            let several = fitting_parents.len() > 1;
+            fitting_parents.retain(|parent| {
+                structured_fork_profile_compatible(parent, &instance) == Some(true)
+            });
+            match fitting_parents.first() {
+                Some(parent) => {
+                    settled_toggles = several.then(|| parent.mcp_toggles.clone());
+                }
+                None => validation_error = Some(ForkProfileMismatch.into()),
+            }
+        }
+
         let provisioning_failed = provision_error.is_some();
         let rollback = |native: super::session_store::NativeSessionStore, instance: Instance, provisioning_failed: bool| { use crate::session::deletion::{DeletionDisposition, DeletionRequest, PurgeTransaction};
         let storage_profile = native.storage().profile().to_owned();
@@ -798,6 +820,9 @@ pub(crate) async fn spawn_structured_session(
                 row.agent_model = instance.agent_model.clone();
                 row.acp_effort = instance.acp_effort.clone();
                 row.fork_pending = instance.fork_pending.clone();
+                if let Some(toggles) = &settled_toggles {
+                    row.mcp_toggles = toggles.clone();
+                }
                 if row.resume_intent == instance.resume_intent {
                     row.resume_binding = instance.resume_binding.clone();
                 }
@@ -856,15 +881,12 @@ pub(crate) async fn spawn_structured_session(
                     })
                 })
                 .and_then(|()| creation_guard.check().map_err(anyhow::Error::from))
+                // The profile may have changed since the check above.
                 .and_then(|()| {
-                    // The checkout exists now, and the profile may have changed meanwhile.
-                    let fits = fork_parent.as_ref().is_none_or(|parent| {
-                        !instance.is_structured()
-                            || crate::session::fork::structured_fork_profile_compatible(
-                                parent, &instance,
-                            ) == Some(true)
+                    let fits = !checks_fork || fitting_parents.first().is_some_and(|parent| {
+                        structured_fork_profile_compatible(parent, &instance) == Some(true)
                     });
-                    anyhow::ensure!(fits, crate::session::fork::ForkProfileMismatch);
+                    anyhow::ensure!(fits, ForkProfileMismatch);
                     Ok(())
                 }),
         };

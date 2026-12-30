@@ -1300,12 +1300,13 @@ sandboxed fork is judged by the session it copies.
 Each side is judged by its profile, its repository's config and the checkout,
 workspace and command the new session will launch with. The check runs before any
 checkout is created, and again after the checkout and `on_create` hooks, in case the
-profile changed or the checkout decides the folder, as in `nested/../../shared`. A
-fork refused then is removed with its checkout. A host fork is refused when its profile has a `before_session` hook, which
-can change the folder at launch, and so is a source with that hook and no recorded
-folder. These refusals are `400 fork_unsupported` for `fork_from` and
-`409 fork_unsupported` for `fork_session_id`, except that a new profile that maps
-a sandboxed fork's `tool` to another agent returns `400` for both.
+profile changed or the folder runs through the checkout, as `nested/../../shared`
+does. A fork refused then is removed with its checkout. A host fork is refused when
+its profile has a `before_session` hook, which can change the folder at launch, and
+so is a source with that hook and no recorded folder. These refusals are `400
+fork_unsupported` for `fork_from` and `409 fork_unsupported` for `fork_session_id`,
+except that a new profile that maps a sandboxed fork's `tool` to another agent
+returns `400` for both.
 
 A Terminal view fork of a sandboxed Claude session with `"sandbox": true` is
 sandboxed, with the source's image, extra env and hook env. Leave

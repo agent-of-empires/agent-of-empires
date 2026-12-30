@@ -5190,8 +5190,13 @@ async fn create_forks_a_conversation_two_profiles_record_from_either() {
     for row in &mut rows {
         row.mcp_toggles = [(row.source_profile.clone(), false)].into();
     }
-    let state = state_in_work(rows).await;
     let project = tempfile::tempdir().unwrap();
+    let workspace = crate::acp::mcp_rewrite::test_support::workspace_info(
+        project.path(),
+        &[("repo", project.path())],
+    );
+    rows[0].workspace_info = Some(workspace);
+    let state = state_in_work(rows).await;
     for (profile, source) in [
         ("on-b", Some("test")),
         ("work", Some("work")),
@@ -5200,6 +5205,10 @@ async fn create_forks_a_conversation_two_profiles_record_from_either() {
     ] {
         let want = source.map_or(StatusCode::BAD_REQUEST, |_| StatusCode::CREATED);
         let fork = fork_into_profile(&state, project.path(), profile, want).await;
+        let inherited = fork
+            .as_ref()
+            .is_some_and(|row| row.workspace_info.is_some());
+        assert_eq!(inherited, source == Some("work"), "{profile}");
         let toggled = fork.and_then(|fork| fork.mcp_toggles.into_keys().next());
         assert_eq!(toggled.as_deref(), source, "{profile}");
     }
@@ -5314,10 +5323,13 @@ async fn create_resolves_a_forks_relative_folder_from_the_checkout_it_plans() {
     std::fs::create_dir_all(repo.join("nested/deep")).unwrap();
     std::fs::write(repo.join("nested/deep/file"), "").unwrap();
     std::os::unix::fs::symlink("nested/deep", repo.join("link")).unwrap();
+    std::os::unix::fs::symlink("../shared", repo.join("store")).unwrap();
     git(&["-C", "repo", "add", "."]);
     git(&["-C", "repo", "commit", "-q", "-m", "c"]);
     let checkouts = temp.path().join("repo-worktrees");
     let recorded = checkouts.join("shared");
+    std::fs::create_dir_all(&recorded).unwrap();
+    save_claude_folder_profile("apart", "/apart", serde_json::json!({}));
     save_claude_folder_profile("work", recorded.to_str().unwrap(), serde_json::json!({}));
     let mut made = 0;
     let cases = [
@@ -5326,20 +5338,29 @@ async fn create_resolves_a_forks_relative_folder_from_the_checkout_it_plans() {
         ("nested", "nested/../../shared", true),
         ("linked-inside", "link/../../shared", false),
         ("linked-beside", "link/../../../shared", true),
+        ("link-to-shared", "store", true),
     ];
     for (profile, dir, _) in cases {
         save_claude_folder_profile(profile, dir, serde_json::json!({}));
     }
-    let state = state_in_work(vec![fork_parent_in_work()]).await;
+    let mut unfit = fork_parent_in_work();
+    (unfit.id, unfit.source_profile) = ("a-apart".into(), "apart".into());
+    let mut fits = fork_parent_in_work();
+    fits.mcp_toggles = [("kept".into(), false)].into();
+    let state = state_in_work(vec![unfit, fits]).await;
     for (profile, _, allowed) in cases {
         let extra = serde_json::json!({
             "profile": profile, "worktree_enabled": true, "create_new_branch": true,
         });
         assert_both_fork_routes(&state, &repo, extra, allowed).await;
         made += if allowed { 2 } else { 0 };
-        let left = std::fs::read_dir(&checkouts).map_or(0, Iterator::count);
+        let left = std::fs::read_dir(&checkouts).unwrap().count() - 1;
         assert_eq!(left, made, "{profile} left a checkout behind");
     }
+    let rows = state.instances.read().await;
+    let forks: Vec<_> = rows.iter().filter(|r| r.worktree_info.is_some()).collect();
+    assert_eq!(forks.len(), made);
+    assert!(forks.iter().all(|r| r.mcp_toggles.contains_key("kept")));
 }
 
 #[tokio::test]

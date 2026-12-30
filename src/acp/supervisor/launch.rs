@@ -2233,7 +2233,7 @@ pub fn apply_declared_config_dir(
 pub(crate) enum UnsettledFolder {
     /// A `before_session` hook can set the folder or move the home it depends on.
     Launch,
-    /// The path steps out of a folder of a checkout that isn't created yet, which could be a link.
+    /// The path runs through a checkout that isn't created yet, where any part could be a link.
     Checkout,
 }
 
@@ -2280,11 +2280,10 @@ pub(crate) fn host_claude_config_dir(
         }
     }
     base.extend(rest);
-    match crate::session::capture::canonicalize_allowing_missing_leaf(&base) {
-        Some(dir) => Ok(dir),
-        None if !cwd.exists() => Err(UnsettledFolder::Checkout),
-        None => Ok(base),
+    if !cwd.exists() && base.starts_with(identity(cwd)) {
+        return Err(UnsettledFolder::Checkout);
     }
+    Ok(identity(&base))
 }
 
 /// The `agent_config_dir` entry a launch of `target` under `tool` reads: the tool's own, or the
