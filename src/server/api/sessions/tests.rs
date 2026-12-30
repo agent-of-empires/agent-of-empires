@@ -16040,6 +16040,84 @@ async fn a_start_or_prompt_wake_of_a_sleeping_pooled_session_moves_it() {
     }
 }
 
+/// A missing structured transcript is safe only while AoE can prove it never received a turn.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_required_restart_or_prompt_wake_only_moves_a_proven_unwritten_conversation() {
+    use crate::acp::{mcp_stamp::McpStamp, Event};
+
+    for restart in [true, false] {
+        for case in ["empty", "prompted", "imported", "log-gap"] {
+            let (state, mut row, _a, _b, _c) = preferring_pool_fixture(&["a"]).await;
+            // Keep the source root readable but empty, and leave only an unbound ACP id.
+            std::fs::remove_dir_all(dirs::home_dir().unwrap().join("a/projects")).unwrap();
+            row.acp_session_id = row.agent_session_id.take();
+            row.agent_session_binding = None;
+            row.mark_idle_dormant();
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                &row.source_profile,
+                vec![row.clone()],
+            );
+            state.instances.write().await[0] = row.clone();
+            let sid = row.acp_session_id.as_deref().unwrap();
+            if case != "imported" {
+                McpStamp::note_started_empty(&row.id, sid);
+            }
+            let head = state.acp_event_store.highest_seq(&row.id);
+            if case == "prompted" {
+                // Use the supervisor's writer queue, not a direct event-store insertion.
+                assert!(state.acp_supervisor.publish_if_seq(
+                    &row.id,
+                    &crate::acp::state::test_support::prompt("keep this conversation"),
+                    head,
+                ));
+            } else if case == "log-gap" {
+                state
+                    .acp_event_store
+                    .record(&row.id, head + 2, &Event::SessionCleared)
+                    .unwrap();
+                state
+                    .acp_supervisor
+                    .hydrate_seqs([(row.id.clone(), head + 2)]);
+            }
+
+            let allowed = case == "empty";
+            if restart {
+                let (status, response) =
+                    restart_with(&state, &row.id, account_swap_body(Some("b"))).await;
+                assert_eq!(status.is_success(), allowed, "{case}: {status}: {response}");
+            } else {
+                let touch = state
+                    .session_service
+                    .touch_and_wake_on_prompt(&row.id, false)
+                    .await;
+                assert!(matches!(
+                    touch,
+                    crate::server::session_service::PromptTouch::Touched { .. }
+                ));
+            }
+
+            let stored = Storage::open_unwatched(&row.source_profile)
+                .unwrap()
+                .load()
+                .unwrap()
+                .remove(0);
+            for current in [state.instances.read().await[0].clone(), stored] {
+                assert_eq!(
+                    current.tool,
+                    if allowed { "b" } else { "a" },
+                    "restart={restart}, {case}"
+                );
+                if !allowed {
+                    assert_eq!(current.agent_session_binding, row.agent_session_binding);
+                    assert_eq!(current.resume_binding, row.resume_binding);
+                    assert_eq!(current.acp_session_id, row.acp_session_id);
+                }
+            }
+        }
+    }
+}
+
 /// A plain restart's move to the first free account, refused by that account for a rate limit,
 /// restarts the session on its own account instead, and the limit is recorded against the
 /// account that refused, never the one the session went back to.

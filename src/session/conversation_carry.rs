@@ -94,6 +94,8 @@ pub struct ConversationCarry {
     session_ids: Vec<String>,
     /// A failed copy refuses the launch instead of starting a fresh conversation.
     required: bool,
+    /// A structured conversation the Daemon proved was created empty and never prompted.
+    unwritten_structured_id: Option<String>,
     /// Planned with one shared root and no known binding: at most a reserved id to move, so
     /// unless `required` it never refuses, even once the outgoing pane's report makes it known.
     reserved_only: bool,
@@ -291,6 +293,7 @@ pub fn classify_restart(
         target_root,
         session_ids: conversation_ids(instance),
         required: false,
+        unwritten_structured_id: None,
         reserved_only,
     }))
 }
@@ -906,13 +909,17 @@ fn a_required_carry_refuses_a_project_directory_it_cannot_search() {
         target_root: home.path().join("target"),
         session_ids: vec!["11111111-2222-3333-4444-555555555555".into()],
         required: true,
+        unwritten_structured_id: None,
         reserved_only: false,
     };
     set_permissions(&project, Permissions::from_mode(0o000)).unwrap();
     let refused = carry.execute();
     set_permissions(&project, Permissions::from_mode(0o700)).unwrap();
     assert!(refused.is_err(), "an unsearched project passed as empty");
-    assert!(carry.execute().unwrap().is_empty());
+    assert!(
+        carry.execute().is_err(),
+        "a missing transcript passed as empty"
+    );
 }
 
 /// A restart's copy to the new account failed, so its row goes back to the account it was on.
@@ -936,9 +943,10 @@ impl ConversationCarry {
         }
     }
 
-    /// For a restart that must keep its conversation (`require_account_carry`).
-    pub fn require(&mut self) {
+    /// Require every transcript except the structured id the Daemon proved unwritten.
+    pub fn require(&mut self, unwritten: Option<String>) {
         self.required = true;
+        self.unwritten_structured_id = unwritten;
     }
 
     /// Copy each planned transcript and report per-SID confirmation.
@@ -949,25 +957,30 @@ impl ConversationCarry {
     /// binding needs the opposite contract: the caller must know whether the
     /// transcript the binding names is actually present at the destination.
     pub fn execute(&self) -> Result<HashSet<String>> {
-        self.execute_scan(false)
+        self.execute_allowing_unwritten(None)
     }
 
-    /// [`Self::execute`]; `whole` also refuses a capped scan before copying anything.
-    fn execute_scan(&self, whole: bool) -> Result<HashSet<String>> {
-        let source = AnchoredDir::open(&self.source_root)
-            .with_context(|| format!("opening {}", self.source_root.display()))?;
+    fn execute_allowing_unwritten(&self, terminal_id: Option<&str>) -> Result<HashSet<String>> {
+        let unwritten = |sid: &str| {
+            self.unwritten_structured_id.as_deref() == Some(sid) || terminal_id == Some(sid)
+        };
+        let source = match AnchoredDir::open(&self.source_root) {
+            Err(error)
+                if self.required
+                    && is_errno(&error, &[Errno::ENOENT])
+                    && self.session_ids.iter().all(|sid| unwritten(sid)) =>
+            {
+                return Ok(HashSet::new());
+            }
+            source => source.with_context(|| format!("opening {}", self.source_root.display()))?,
+        };
         std::fs::create_dir_all(&self.target_root)
             .with_context(|| format!("creating {}", self.target_root.display()))?;
         let target = AnchoredDir::open(&self.target_root)
             .with_context(|| format!("opening {}", self.target_root.display()))?;
         let mut confirmed = HashSet::new();
         for session_id in &self.session_ids {
-            let (found, capped) = transcripts_by_id(self.layout, &source, session_id)?;
-            // A later segment may lie beyond the cap, even with one found.
-            anyhow::ensure!(
-                !(whole && capped),
-                "the transcripts of {session_id} may exceed the scan"
-            );
+            let found = transcripts_by_id(self.layout, &source, session_id)?;
             let (relatives, mut unknown) = regular_transcripts(found);
             if self.required {
                 if let Some(error) = unknown.take() {
@@ -978,8 +991,8 @@ impl ConversationCarry {
             }
             if relatives.is_empty() {
                 anyhow::ensure!(
-                    !(self.required && capped),
-                    "the transcript of {session_id} may lie beyond the scanned project directories"
+                    !self.required || unwritten(session_id),
+                    "the transcript of {session_id} is missing"
                 );
                 continue;
             }
@@ -1034,19 +1047,47 @@ impl ConversationCarry {
             }
             attested => attested.ok(),
         };
+        let mut planned = self.clone();
+        let mandatory = |sid: &str| {
+            [&instance.agent_session_binding, &instance.resume_binding]
+                .into_iter()
+                .flatten()
+                .any(|binding| binding.is_known() && binding.session_id == sid)
+                || instance
+                    .resume_binding
+                    .as_ref()
+                    .is_some_and(|parent| parent.session_id == sid)
+        };
+        if planned
+            .unwritten_structured_id
+            .as_deref()
+            .is_some_and(mandatory)
+        {
+            planned.unwritten_structured_id = None;
+        }
+        let terminal_id = instance
+            .agent_session_binding
+            .as_ref()
+            .filter(|binding| {
+                !instance.is_structured()
+                    && binding.provenance == ConversationProvenance::Preallocated
+                    && binding.execution.is_some()
+                    && instance.agent_session_id.as_deref() == Some(binding.session_id.as_str())
+                    && !mandatory(&binding.session_id)
+            })
+            .map(|binding| binding.session_id.clone());
         let fork_parent = instance.unwritten_fork_parent(); // drops a spent parent
         let unwritten_fork = fork_parent.is_some();
         let incoming = destination.as_ref().and_then(|d| d.stores.first());
         // Nothing moves toward a destination that was not attested.
         let (owned, moved) = match incoming {
-            Some(target) => self.move_reserved(instance, target)?,
+            Some(target) => planned.move_reserved(instance, target, terminal_id.as_deref())?,
             None => (None, false),
         };
         let Some(destination) = destination.filter(|_| !self.reserved_only) else {
             return Ok(moved);
         };
         // `move_reserved` alone copies the id its recorded store owns.
-        let mut planned = self.clone();
         planned
             .session_ids
             .retain(|sid| Some(sid) != owned.as_ref());
@@ -1069,11 +1110,11 @@ impl ConversationCarry {
                 rest.target_root.clone_from(store);
             }
             if !rest.session_ids.is_empty() {
-                rest.copy_planned()?;
+                rest.copy_planned(terminal_id.as_deref())?;
             }
         } else {
             if let Some(parent) = fork_parent {
-                let mut carry = self.clone();
+                let mut carry = planned.clone();
                 carry.retarget(vec![parent.session_id.clone()]);
                 if let Some(store) = destination.stores.first() {
                     carry.target_root.clone_from(store);
@@ -1091,7 +1132,7 @@ impl ConversationCarry {
                     parent.session_id
                 );
             } else {
-                planned.copy_planned()?;
+                planned.copy_planned(terminal_id.as_deref())?;
             }
         }
         if relocated {
@@ -1112,6 +1153,7 @@ impl ConversationCarry {
         &self,
         instance: &mut Instance,
         target: &Path,
+        terminal_id: Option<&str>,
     ) -> Result<(Option<String>, bool)> {
         let decides = instance
             .agent_session_binding
@@ -1134,11 +1176,7 @@ impl ConversationCarry {
                 recorded.source_root.clone_from(&execution.stores[0]);
                 recorded.session_ids = vec![sid.clone()];
                 if self.required {
-                    let copied = (|| {
-                        let confirmed = recorded.execute_scan(true)?;
-                        anyhow::ensure!(confirmed.contains(sid), "{sid} was not copied");
-                        Ok(())
-                    })();
+                    let copied = recorded.execute_allowing_unwritten(terminal_id);
                     if let Err(error) = copied {
                         tracing::warn!(
                             target: "session.store",
@@ -1160,9 +1198,9 @@ impl ConversationCarry {
         }
     }
 
-    fn copy_planned(&self) -> Result<()> {
+    fn copy_planned(&self, terminal_id: Option<&str>) -> Result<()> {
         if self.required && !self.session_ids.is_empty() {
-            self.execute()
+            self.execute_allowing_unwritten(terminal_id)
                 .context("could not carry the conversation to the new account")?;
         } else {
             self.run();
@@ -1229,7 +1267,7 @@ fn relocate_known_bindings(
         // the binding carries the physical host cwd while the agent wrote
         // the transcript under the container's cwd namespace, so a
         // cwd-derived path would miss the very file the store holds.
-        let (found, _) = transcripts_by_id(layout, &source, &binding.session_id)?;
+        let found = transcripts_by_id(layout, &source, &binding.session_id)?;
         let (relatives, unknown) = regular_transcripts(found);
         if let Some(error) = unknown {
             return Err(error);
@@ -1611,7 +1649,7 @@ fn try_copy_conversation(
     anyhow::ensure!(is_valid_session_id(session_id), ForkCopyRefusal::UnsafeId);
     let target = AnchoredDir::open(target_store)?;
     if existing == Existing::Keep {
-        let (kept, _) = transcripts_by_id(layout, &target, session_id)?;
+        let kept = transcripts_by_id(layout, &target, session_id)?;
         // A lookup that can't tell is left to the publish below, which then never replaces.
         if !regular_transcripts(kept).0.is_empty() {
             return Ok(());
@@ -1684,7 +1722,7 @@ fn read_directly(store: &Path, layout: TranscriptLayout, session_id: &str) -> Re
         }
         root => root?,
     };
-    let (found, _) = transcripts_by_id(layout, &root, session_id)?;
+    let found = transcripts_by_id(layout, &root, session_id)?;
     let mut newest: Option<(std::time::SystemTime, PathBuf, File)> = None;
     let mut irregular = false;
     for (relative, lookup) in found {
@@ -2130,7 +2168,70 @@ mod tests {
             target_root: target.to_path_buf(),
             session_ids: session_ids.iter().map(|id| id.to_string()).collect(),
             required: false,
+            unwritten_structured_id: None,
             reserved_only: false,
+        }
+    }
+
+    #[test]
+    fn required_carry_allows_only_the_proven_unwritten_ids() {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let store = source.path().join("store");
+        let mut planned = carry(&store, target.path(), &["structured"]);
+        planned.require(None);
+        assert!(planned.execute().is_err());
+        planned.require(Some("structured".into()));
+        assert!(planned.execute().unwrap().is_empty());
+        planned.retarget(vec!["terminal".into(), "structured".into()]);
+        assert!(
+            planned.execute().is_err(),
+            "the other id still needs its transcript"
+        );
+        assert!(planned
+            .execute_allowing_unwritten(Some("terminal"))
+            .unwrap()
+            .is_empty());
+
+        let path = seed_transcript(&store, "project", "structured", "conversation\n");
+        let copied = planned
+            .execute_allowing_unwritten(Some("terminal"))
+            .unwrap();
+        assert!(copied.contains("structured"));
+        let relative = path.strip_prefix(&store).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.path().join(relative)).unwrap(),
+            "conversation\n"
+        );
+    }
+
+    #[test]
+    fn carry_copies_every_segment_beyond_the_old_project_scan_limit() {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let projects = source.path().join("projects");
+        std::fs::create_dir(&projects).unwrap();
+        for folder in 0..4098 {
+            std::fs::create_dir(projects.join(folder.to_string())).unwrap();
+        }
+        let root = AnchoredDir::open(source.path()).unwrap();
+        let folders = root
+            .read_dir_complete(Path::new("projects"), usize::MAX)
+            .unwrap();
+        let segments = [&folders[0], &folders[4097]];
+        for folder in segments {
+            std::fs::write(projects.join(folder).join("sid.jsonl"), "conversation\n").unwrap();
+        }
+        let mut planned = carry(source.path(), target.path(), &["sid"]);
+        planned.require(None);
+        assert!(planned.execute().unwrap().contains("sid"));
+        for folder in segments {
+            let path = target
+                .path()
+                .join("projects")
+                .join(folder)
+                .join("sid.jsonl");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "conversation\n");
         }
     }
 

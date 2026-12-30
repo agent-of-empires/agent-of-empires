@@ -3316,7 +3316,15 @@ preassign = true
         }
         launch_in(&mut row, recorded.as_deref());
         let sid = row.agent_session_id.clone().unwrap();
-        let unwritten = ["unwritten", "late", "observed", "link loop"];
+        let unwritten = [
+            "unwritten",
+            "unwritten required",
+            "unbound required",
+            "observed required",
+            "late",
+            "observed",
+            "link loop",
+        ];
         if !unwritten.contains(&state) && !state.ends_with("unreadable") {
             super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
         }
@@ -3341,10 +3349,10 @@ preassign = true
             let file = std::fs::File::options().write(true).open(path).unwrap();
             file.set_len(3 << 30).unwrap();
         }
-        // Exactly the scan cap, so another segment could lie beyond it.
+        // More project directories than the old scan limit.
         if state.starts_with("capped") {
             let projects = recorded.as_ref().unwrap().join("projects");
-            for folder in 1..4096 {
+            for folder in 1..4098 {
                 std::fs::create_dir(projects.join(folder.to_string())).unwrap();
             }
         }
@@ -3389,10 +3397,11 @@ preassign = true
         match state {
             "late" => super::super::test_helpers::write_reserved_claude_transcript(&row, &sid),
             // Its sidecar names the id before anything is written.
-            "observed" => {
+            "observed" | "observed required" => {
                 let binding = row.agent_session_binding.as_mut().unwrap();
                 binding.provenance = ConversationProvenance::Observed;
             }
+            "unbound required" => row.agent_session_binding = None,
             "two stores" => {
                 let binding = row.agent_session_binding.as_mut().unwrap();
                 binding.provenance = ConversationProvenance::Observed;
@@ -3409,13 +3418,13 @@ preassign = true
         let recorded_binding = row.agent_session_binding.clone();
         let moved = carry.and_then(|mut carry| {
             if state.contains("required") {
-                carry.require();
+                carry.require(None);
             }
             carry.run_for(&mut row).map_err(|_| refused = true).ok()
         });
-        if state == "capped required" {
+        if state.starts_with("capped") {
             let incoming = directory.path().join("other-account").join(&transcript);
-            assert!(!incoming.exists(), "{state}: copied from a capped scan");
+            assert!(incoming.exists(), "{state}: transcript was not copied");
         }
         if state.starts_with("unattested") {
             row.command = "claude".into();
@@ -3555,12 +3564,15 @@ preassign = true
             (away, None, "new profile", Some(true), true, "incoming-account"),
             (None, other, "renamed", Some(true), true, "other-account"),
             (away, other, "unwritten", Some(false), false, "other-account"),
+            (away, other, "unwritten required", Some(false), false, "other-account"),
+            (away, other, "unbound required", None, false, "other-account refused"),
+            (away, other, "observed required", None, false, "elsewhere refused"),
             (away, other, "unreadable", Some(true), false, "other-account"),
-            // Copying nothing is a failed copy too.
+            // An unreadable source cannot prove the reserved id is empty.
             (away, other, "required unreadable", None, true, "elsewhere refused"),
             (away, other, "link loop", Some(false), false, "other-account"),
             (away, other, "capped", Some(true), true, "other-account"),
-            (away, other, "capped required", None, true, "elsewhere refused"),
+            (away, other, "capped required", Some(true), true, "other-account"),
             (away, None, "late", Some(true), true, ".claude"),
             (away, None, "unwritten", Some(false), false, ".claude"),
             (away, None, "observed", Some(true), false, ".claude"),

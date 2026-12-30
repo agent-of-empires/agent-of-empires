@@ -1413,9 +1413,14 @@ impl SessionService {
                         crate::server::acp_reconciler::preferred_account(&state, &expected).await
                     {
                         let before = expected.clone();
+                        let move_state = state.clone();
                         account_move = tokio::task::spawn_blocking(move || {
-                            crate::server::api::sessions::wake_account_move(&before, &tool)
-                                .map(|moved| (before, moved))
+                            crate::server::api::sessions::wake_account_move(
+                                &move_state,
+                                &before,
+                                &tool,
+                            )
+                            .map(|moved| (before, moved))
                         })
                         .await
                         .ok()

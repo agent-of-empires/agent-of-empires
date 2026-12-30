@@ -2867,7 +2867,7 @@ fn is_asleep(row: &Instance) -> bool {
 
 /// `row` moved onto `tool` with its conversation carried there, for a prompt wake to commit.
 /// Runs under the wake's lifecycle lock. `None` leaves the session on its account.
-pub(crate) fn wake_account_move(row: &Instance, tool: &str) -> Option<Instance> {
+pub(crate) fn wake_account_move(state: &AppState, row: &Instance, tool: &str) -> Option<Instance> {
     use crate::session::conversation_carry;
     let body = crate::daemon::RestartSessionBody {
         tool: Some(tool.to_owned()),
@@ -2886,13 +2886,28 @@ pub(crate) fn wake_account_move(row: &Instance, tool: &str) -> Option<Instance> 
     let mut moved = row.clone();
     moved.swap_account_from(tool, conversation_carry::launched_account(row).is_some());
     if let Some(mut carry) = carry {
-        carry.require();
+        carry.require(unwritten_structured_id(state, row));
         if let Err(error) = carry.run_for(&mut moved) {
             tracing::warn!(target: "http.api.sessions", session = %row.id, to = %tool, error = %format_args!("{error:#}"), "could not move a waking session to its preferred account");
             return None;
         }
     }
     Some(moved)
+}
+
+/// The same empty-conversation proof MCP reload uses, after queued prompts reach the log.
+fn unwritten_structured_id(state: &AppState, row: &Instance) -> Option<String> {
+    if !row.is_structured() {
+        return None;
+    }
+    let sid = row.acp_session_id.as_ref()?;
+    if row.agent_session_id.as_ref() == Some(sid)
+        || !crate::acp::mcp_stamp::McpStamp::started_empty(&row.id, sid)
+    {
+        return None;
+    }
+    state.acp_supervisor.flush_events();
+    (state.acp_event_store.has_prompt_since_reset(&row.id) == Some(false)).then(|| sid.clone())
 }
 
 /// Commits a [`wake_account_move`] onto the stored `row`.
@@ -5192,7 +5207,7 @@ async fn prepare_agent_session_inner(
                 .into());
             }
             if let Some(carry) = conversation_carry.as_mut() {
-                carry.require();
+                carry.require(unwritten_structured_id(&worker_state, &outgoing));
             }
         }
         let mut replaced = ReplacedLaunch::default();

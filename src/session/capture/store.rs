@@ -8,10 +8,6 @@ use aoe_plugin_api::agent_integration::{AgentStoreDeclaration, TranscriptLayout}
 use crate::session::anchored_fs::missing_or_hostile;
 use crate::session::AnchoredDir;
 
-/// Encoded-cwd directories scanned for one session id. One entry per directory
-/// an account has ever run the agent in.
-const PROJECT_DIR_SCAN_MAX: usize = 4096;
-
 /// The store `agent` declares, under its native identity; an ACP key such as
 /// `claude-code` maps to the agent whose config it reads.
 pub fn declared_store(agent: &str) -> Option<&'static AgentStoreDeclaration> {
@@ -141,29 +137,22 @@ pub fn regular_transcripts(found: Transcripts) -> (Vec<PathBuf>, Option<anyhow::
 /// sandboxed session is the container's workspace path rather than the host's,
 /// so this scans instead of recomputing it. A session that moved between
 /// directories has one transcript per cwd it spoke in.
-/// The second value says the scan stopped at `PROJECT_DIR_SCAN_MAX`, so a transcript may
-/// exist beyond it.
 pub fn transcripts_by_id(
     layout: TranscriptLayout,
     root: &AnchoredDir,
     session_id: &str,
-) -> Result<(Transcripts, bool)> {
+) -> Result<Transcripts> {
     let leaf = transcript_name(layout, session_id)?;
     let projects = Path::new(layout.directory);
     if root.directory_modified(projects)?.is_none() {
-        return Ok((Vec::new(), false));
-    }
-    let encoded_dirs = root.read_dir(projects, PROJECT_DIR_SCAN_MAX)?;
-    let capped = encoded_dirs.len() == PROJECT_DIR_SCAN_MAX;
-    if capped {
-        tracing::warn!(
-            target: "session.store",
-            root = %root.path().display(),
-            scanned = PROJECT_DIR_SCAN_MAX,
-            "stopped scanning the account's projects at the cap; a transcript \
-             beyond it will not be carried"
+        anyhow::ensure!(
+            root.regular_lookup(projects)?.is_none(),
+            "{} is not a searchable project directory",
+            projects.display()
         );
+        return Ok(Vec::new());
     }
+    let encoded_dirs = root.read_dir_complete(projects, usize::MAX)?;
     let found = encoded_dirs
         .into_iter()
         .map(|encoded| {
@@ -172,7 +161,7 @@ pub fn transcripts_by_id(
             (relative, lookup)
         })
         .collect();
-    Ok((found, capped))
+    Ok(found)
 }
 
 /// The identity a store path is compared by: symlinks resolved, a missing
