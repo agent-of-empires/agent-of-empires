@@ -75,7 +75,7 @@ export function TrashMenu({
 
   // The Empty Trash confirm portals outside both refs and owns dismissal while it is up; the
   // row menu also portals, so it counts as inside.
-  useOutsideDismiss(open && !confirmEmpty, [ref, panelRef, menuRef], () => setOpen(false));
+  useOutsideDismiss(open && !confirmEmpty, [ref, panelRef, menuRef], () => setOpen(false), true);
 
   const sessionIds = (ws: Workspace) => ws.sessions.map((s) => s.id);
   const openWorkspace = (ws: Workspace) => {

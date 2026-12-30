@@ -3422,6 +3422,8 @@
       "components": [
         "web/src/App.tsx",
         "web/src/components/ContextMenu.tsx",
+        "web/src/components/PanelControl.tsx",
+        "web/src/components/useOutsideDismiss.ts",
         "web/src/components/ProjectsSection.tsx",
         "web/src/components/TerminalSwitcher.tsx",
         "web/src/components/PaneDndController.tsx",

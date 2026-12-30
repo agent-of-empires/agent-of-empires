@@ -720,3 +720,37 @@ test("A file menu and a sidebar menu replace each other, so one Escape closes wh
     await expect(file).toBeVisible();
   }
 });
+
+test("A sidebar menu opened from the keyboard replaces the Panes menu, so one Escape closes it and the next the file", async ({
+  page,
+}) => {
+  await setupDiffSession(page, {
+    files: diffFilesResponse([{ path: "src/example.ts" }]),
+    contents: diffFileResponse({ path: "src/example.ts" }, "const before = 1;\n", "const after = 2;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const file = page.getByText("const after = 2;").first();
+  await expect(file).toBeVisible({ timeout: 15000 });
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+
+  const panes = page.getByTestId("pane-menu");
+  for (const [opener, sidebarMenu] of [
+    [rows(page).first(), menu(page)],
+    [page.locator("[data-testid='sidebar-group-header'] button").first(), page.locator(GROUP_MENU)],
+  ] as const) {
+    await page.getByTestId("pane-menu-toggle").click();
+    await expect(panes).toBeVisible();
+    await opener.focus();
+    await page.keyboard.press("Shift+F10");
+    await expect(sidebarMenu).toBeVisible();
+    await expect(panes).toBeHidden();
+    // The menu can hold focus itself, as when Tab moved into it.
+    await sidebarMenu.locator("button").first().focus();
+    await page.keyboard.press("Escape");
+    await expect(sidebarMenu).toBeHidden();
+    await expect(file).toBeVisible();
+  }
+  await page.keyboard.press("Escape");
+  await expect(file).toBeHidden();
+});
