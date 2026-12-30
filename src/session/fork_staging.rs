@@ -89,6 +89,21 @@ impl ForkStagingCheck {
         self.verify_inner().context(StagingRefused)
     }
 
+    /// The launcher must still expose the store whose bytes the receipt proves.
+    pub fn verify_store(&self, store: Option<&Path>) -> Result<()> {
+        let verify = || -> Result<()> {
+            let store = store.context("worker conversation store is unknown")?;
+            let actual = AnchoredDir::open_reference(store)?;
+            let expected = AnchoredDir::open_reference(&self.target_store)?;
+            ensure!(
+                DirId::from_anchor(&actual)?.same_directory(&DirId::from_anchor(&expected)?),
+                "worker conversation store differs from staged destination"
+            );
+            self.verify_inner()
+        };
+        verify().context(StagingRefused)
+    }
+
     fn verify_inner(&self) -> Result<()> {
         let storage = Storage::open_unwatched(&self.profile)?;
         let row = authoritative(&storage, &self.child_id)?;
@@ -1053,6 +1068,9 @@ mod tests {
     fn receipt_prepares_exact_complete_lines_and_reuses_after_source_disappears() {
         let fixture = Fixture::new();
         let check = fixture.prepare().unwrap();
+        assert!(check.verify_store(None).is_err());
+        assert!(check.verify_store(Some(&fixture.source)).is_err());
+        check.verify_store(Some(&fixture.target)).unwrap();
         assert_eq!(std::fs::read(fixture.staged()).unwrap(), b"first\nsecond\n");
         let receipt = decode(fixture.row().fork_staging_receipt.as_ref().unwrap()).unwrap();
         assert_eq!(receipt.destination.sha256, digest(b"first\nsecond\n"));

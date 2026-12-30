@@ -798,7 +798,10 @@ impl AcpClient {
                         .fork_origin
                         .clone()
                         .filter(|parent| Some(&parent.session_id) == config.fork_from.as_ref());
-                    let staging = config.fork_staging.clone();
+                    let staging = config
+                        .fork_staging
+                        .clone()
+                        .map(|check| (check, launched_store.conversation.clone()));
                     (parent.is_some() || staging.is_some()).then(|| {
                         let sandboxed = config.sandbox_info.is_some();
                         let store = if sandboxed {

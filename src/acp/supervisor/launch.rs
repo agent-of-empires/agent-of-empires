@@ -3595,6 +3595,10 @@ done
 "#).unwrap();
         config.agent_key = "codex".into();
         config.tool = "codex".into();
+        config.host_environment.push((
+            "CLAUDE_CONFIG_DIR".into(),
+            child.to_string_lossy().into_owned(),
+        ));
         config.execution = None;
         config.wrapper_substitution = None;
         config.spec.command = "/bin/sh".into();

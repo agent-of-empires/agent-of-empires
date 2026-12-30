@@ -633,7 +633,10 @@ impl Session {
         seed_history_replay: bool,
         require_load: bool,
         fork_from: Option<String>,
-        staging: Option<crate::session::fork_staging::ForkStagingCheck>,
+        staging: Option<(
+            crate::session::fork_staging::ForkStagingCheck,
+            Option<PathBuf>,
+        )>,
         fork_capable: bool,
         load_session_capable: bool,
         fork_child: Option<String>,
@@ -649,8 +652,10 @@ impl Session {
         let fork_requested = fork_from.as_deref().is_some_and(|s| !s.is_empty());
 
         if should_fork(fork_from.as_deref(), fork_capable) {
-            if let Some(staging) = staging {
-                let checked = tokio::task::spawn_blocking(move || staging.verify()).await;
+            if let Some((staging, store)) = staging {
+                let checked =
+                    tokio::task::spawn_blocking(move || staging.verify_store(store.as_deref()))
+                        .await;
                 match checked {
                     Ok(Ok(())) => {}
                     result => {
