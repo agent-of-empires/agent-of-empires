@@ -167,22 +167,22 @@ describe("mouse forwarding", () => {
   });
 });
 
-function mountAgent(onClipboard?: (text: string) => void) {
+function mountAgent(initialLaunch?: string, onClipboard?: (text: string) => void) {
   return renderHook(
-    (launchAt) =>
+    (launchAt: string | undefined) =>
       useLiveTerminal("s", false, "live-ws", onClipboard, undefined, undefined, {
         errorHeld: false,
         starting: false,
         launchAt,
       }),
-    { initialProps: "2026-01-01T00:00:00Z" },
+    { initialProps: initialLaunch },
   );
 }
 
 describe("clipboard", () => {
   it("accepts a replacement's early copy before transport but not an outgoing copy", () => {
     const copy = vi.fn();
-    const { rerender } = mountAgent(copy);
+    const { rerender } = mountAgent("2026-01-01T00:00:00Z", copy);
     const socket = FakeWS.sockets[0]!;
     socket.open();
     const agent_launch_at = "2026-01-01T00:01:00Z";
@@ -382,7 +382,7 @@ describe("reconnect", () => {
   it("replays the desired grid, window and cadence after the listed launch changes", () => {
     vi.useFakeTimers();
     try {
-      const { result, rerender } = mountAgent();
+      const { result, rerender } = mountAgent("2026-01-01T00:00:00Z");
       const ws = FakeWS.sockets[0]!;
       ws.open();
       act(() => {
@@ -863,13 +863,15 @@ describe("size owner", () => {
   });
 
   it("queues the first typed bytes until a newly selected session owns the pane", () => {
-    const { result, ws } = mount(false);
+    const { result, rerender } = mountAgent();
+    const ws = FakeWS.sockets[0]!;
     let accepted: boolean | undefined;
     act(() => {
       accepted = result.current.sendData("first");
     });
     expect(accepted).toBe(true);
     ws.open();
+    rerender("2026-01-01T00:00:00Z");
     expect(ws.bytes()).toEqual([]);
     ws.deliver({ type: "size_owner", is_owner: true });
     expect(ws.bytes()).toEqual(["first"]);

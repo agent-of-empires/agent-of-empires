@@ -136,6 +136,7 @@ export function useLiveTerminal(
     const replaced =
       state.connected &&
       listed &&
+      (state.launchAtDial || state.transport) &&
       listed !== state.launchAtDial &&
       (!state.transport || listed !== state.agentLaunchAt);
     readOnlyRef.current = readOnly || !!agent?.errorHeld || !!replaced;
