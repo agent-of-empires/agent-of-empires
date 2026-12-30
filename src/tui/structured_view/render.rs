@@ -2652,6 +2652,7 @@ impl ToolBlocks<'_> {
                                 _ => ToolOutcome::Ok,
                             },
                             content: String::new(),
+                            output_redacted: false,
                         });
                     }
                     _ => {}
@@ -2786,13 +2787,17 @@ fn tool_card_from_rows(
 
 /// Only `tool_complete` is ok. An async sub-agent launch hides its internal id.
 fn tool_completion_from_row(term: &TranscriptRow) -> ToolCompletion {
-    let content = if term.async_subagent {
+    let mut content = if term.async_subagent {
         "runs in background".to_string()
     } else if term.output.is_empty() {
         term.text.clone()
     } else {
         summarize_output_blocks(&term.output)
     };
+    if term.async_subagent && term.output_redacted {
+        content.push('\n');
+        content.push_str(&term.text);
+    }
     ToolCompletion {
         outcome: match term.kind {
             TranscriptRowKind::ToolComplete => ToolOutcome::Ok,
@@ -2800,6 +2805,7 @@ fn tool_completion_from_row(term: &TranscriptRow) -> ToolCompletion {
             _ => ToolOutcome::Error,
         },
         content,
+        output_redacted: term.output_redacted,
     }
 }
 
@@ -2938,6 +2944,12 @@ fn compact_tool_line(
     for chip in presentation(tool).into_iter().flat_map(|p| &p.chips) {
         spans.push(Span::styled(
             format!(" [{chip}]"),
+            Style::default().fg(theme.dimmed),
+        ));
+    }
+    if tool.completed.as_ref().is_some_and(|c| c.output_redacted) {
+        spans.push(Span::styled(
+            " [reply withheld]",
             Style::default().fg(theme.dimmed),
         ));
     }
@@ -4128,17 +4140,37 @@ mod tests {
             completed: Some(ToolCompletion {
                 outcome: ToolOutcome::Ok,
                 content: String::new(),
+                output_redacted: true,
             }),
         };
         let memo = RefCell::new(DiffMemo::default());
         let line = compact_tool_line(&tool, &Theme::default(), None, &memo);
-        assert_eq!(line_text(&line), "✓ Search · needle [3 hits]");
+        assert_eq!(
+            line_text(&line),
+            "✓ Search · needle [3 hits] [reply withheld]"
+        );
         let edit = ToolCallRow {
             kind: "edit".into(),
             ..tool
         };
         let line = compact_tool_line(&edit, &Theme::default(), None, &memo);
-        assert_eq!(line_text(&line), "✓ mcp__x__do");
+        assert_eq!(line_text(&line), "✓ mcp__x__do [reply withheld]");
+    }
+
+    #[test]
+    fn a_retained_async_launch_says_its_reply_was_withheld() {
+        let mut done = bench_row(1, 0, TranscriptRowKind::ToolComplete, "not shared".into());
+        done.async_subagent = true;
+        for redacted in [false, true] {
+            done.output_redacted = redacted;
+            let completion = tool_completion_from_row(&done);
+            if redacted {
+                assert_eq!(completion.content, "runs in background\nnot shared");
+            } else {
+                assert_eq!(completion.content, "runs in background");
+            }
+            assert_eq!(completion.output_redacted, redacted);
+        }
     }
 
     fn tool_event(id: &str, name: &str, parent: Option<&str>) -> Event {
@@ -4345,6 +4377,7 @@ mod tests {
             diff_comments: None,
             elicitation_answers: Vec::new(),
             async_subagent: false,
+            output_redacted: false,
             message_start: false,
             unprompted_turn: None,
             imported: false,

@@ -23,7 +23,7 @@ event_view! { 'a, B;
     PromptHandoffFailed { row_id: B::Input<'a>, failure: PromptHandoffFailure<B::Input<'a>> },
     UserDiffCommentsPrompt { intro: B::Input<'a>, outro: B::Input<'a>, is_multi_repo: bool, comments: B::CommentsInput<'a>, assembled_markdown: B::Input<'a> },
     ToolCallStarted { tool_call: InputTool<'a, B> },
-    ToolCallCompleted { tool_call_id: B::Input<'a>, is_error: bool, content: B::Input<'a>, output: B::OutputInput<'a>, completed_at: Timestamp, async_subagent: bool },
+    ToolCallCompleted { tool_call_id: B::Input<'a>, is_error: bool, content: B::Input<'a>, output: B::OutputInput<'a>, completed_at: Timestamp, async_subagent: bool, output_redacted: bool },
     ToolCallContent { tool_call_id: B::Input<'a>, content: B::Input<'a> },
     ToolCallUpdated { tool_call_id: B::Input<'a>, title: Option<B::Input<'a>>, args_preview: Option<B::Input<'a>>, prompt: Option<B::Input<'a>>, started_at: Option<Timestamp>, diffs: Option<B::DiffsInput<'a>>, parent_tool_call_id: Option<B::Input<'a>>, tool_presentation: Option<B::PresentationInput<'a>> },
     ElicitationRequested { tool_call_id: Option<B::Input<'a>> },
@@ -264,6 +264,7 @@ pub(crate) fn memory(event: &Event) -> View<'_, Memory> {
             output,
             completed_at,
             async_subagent,
+            output_redacted,
         } => View::ToolCallCompleted {
             tool_call_id,
             is_error: *is_error,
@@ -271,6 +272,7 @@ pub(crate) fn memory(event: &Event) -> View<'_, Memory> {
             output,
             completed_at: *completed_at,
             async_subagent: *async_subagent,
+            output_redacted: *output_redacted,
         },
         Event::ToolCallContent {
             tool_call_id,

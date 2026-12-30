@@ -301,6 +301,7 @@ fn retained_indexed_tool_lifecycle_matches_memory_across_replay_boundaries() {
             output: Vec::new(),
             completed_at: at(),
             async_subagent: false,
+            output_redacted: false,
         },
         tool("b"),
         Event::SessionCleared,

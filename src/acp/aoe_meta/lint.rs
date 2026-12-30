@@ -31,6 +31,7 @@ pub struct LintOptions {
 struct Seen {
     line: usize,
     update_kind: String,
+    completes_call: bool,
     /// `(sessionId, toolCallId)`: ids are unique within a session only.
     tool_call: Option<(String, String)>,
     subagent: Option<SessionNotification>,
@@ -262,6 +263,8 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
         };
         let seen = Seen {
             line: n,
+            completes_call: matches!(update_kind.as_str(), "tool_call" | "tool_call_update")
+                && update.get("status").and_then(|s| s.as_str()) == Some("completed"),
             update_kind,
             tool_call: update
                 .get("toolCallId")
@@ -316,6 +319,14 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                     seen.line,
                     "primitive_on_wrong_update",
                     "parent_tool_call, memory_recall, plan_proposal and tool_presentation are read on tool_call updates only"
+                        .into(),
+                );
+            }
+            if env.output_redacted == Some(true) && !seen.completes_call {
+                add(
+                    seen.line,
+                    "primitive_on_wrong_update",
+                    "output_redacted is read on a tool_call or tool_call_update with status completed only"
                         .into(),
                 );
             }
@@ -461,6 +472,24 @@ mod tests {
             .map(|f| (f.line, f.code))
             .collect();
         assert_eq!(found, [(3, "lifecycle_unknown"), (5, "lifecycle_unknown")]);
+    }
+
+    #[test]
+    fn output_redacted_belongs_on_the_completing_frame() {
+        let stream = ["in_progress", "completed"]
+            .map(|status| {
+                json!({"method": "session/update", "params": {"sessionId": "s", "update": {
+                    "sessionUpdate": "tool_call_update", "toolCallId": "t", "status": status,
+                    "_meta": {"aoe": {"v": 5, "key": status, "output_redacted": true}}
+                }}})
+                .to_string()
+            })
+            .join("\n");
+        let found: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
+            .into_iter()
+            .map(|f| (f.line, f.code))
+            .collect();
+        assert_eq!(found, [(1, "primitive_on_wrong_update")]);
     }
 
     #[test]

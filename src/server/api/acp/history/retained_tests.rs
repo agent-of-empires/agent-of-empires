@@ -189,6 +189,7 @@ async fn retained_blocks_preserve_groups_output_precedence_and_elicitation_remov
         output: Vec::new(),
         completed_at: at,
         async_subagent: false,
+        output_redacted: false,
     };
     let events = [
         Event::AgentMessageChunk {

@@ -121,6 +121,7 @@ async fn retained_reader_recovers_discovery_and_uses_pre_trash_roots() {
                 output: Vec::new(),
                 completed_at: at(),
                 async_subagent: false,
+                output_redacted: false,
             },
         )
         .unwrap();
@@ -1298,6 +1299,7 @@ async fn oversized_tool_output_copies_exactly_after_width_eviction() {
                 output: Vec::new(),
                 completed_at: at(),
                 async_subagent: false,
+                output_redacted: false,
             },
         )
         .unwrap();

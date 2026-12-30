@@ -33,7 +33,7 @@ import { triageMenuShape, triageStateOf } from "../../lib/sidebarSort";
 import { MENU_ITEM } from "../../lib/surfaces";
 import type { BulkTriageBuckets } from "../../lib/sidebarBulk";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
-import { sessionRecordLinks } from "../../lib/pluginUi";
+import { recordLinkLabel, sessionRecordLinks } from "../../lib/pluginUi";
 import type { Surface } from "../../lib/sessionSurface";
 import { pluginLinkProps } from "../plugin/slotPayload";
 import { MenuChoiceRow, MenuHeading, MenuItem, MenuSeparator } from "../ContextMenu";
@@ -453,9 +453,7 @@ export function SingleRowMenuItems({
                 <span className="flex shrink-0 [&>*]:size-4 max-md:[&>*]:size-[18px]" aria-hidden="true">
                   {icon(ExternalLink)}
                 </span>
-                <span className="min-w-0 flex-1 truncate">
-                  {link.label ? `Open ${link.label} in ${link.provider}` : `Open in ${link.provider}`} ↗
-                </span>
+                <span className="min-w-0 flex-1 truncate">{recordLinkLabel(link)}</span>
               </a>
             );
           }),

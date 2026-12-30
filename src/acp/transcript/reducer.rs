@@ -9,7 +9,9 @@ use super::storage::{
     Backend, Changes, DeltaOf, InputTool, Memory, Outputs, Part, Positions, RowOf, Rows, Set,
     ToolOf, Tools,
 };
-use super::{TranscriptRow, TranscriptRowKind, UnfinishedToolOutput, LOAD_FAILED_PREFIX};
+use super::{
+    TranscriptRow, TranscriptRowKind, UnfinishedToolOutput, LOAD_FAILED_PREFIX, WITHHELD_OUTPUT,
+};
 use crate::acp::state::{PayloadCollection, PromptHandoffFailure, ToolCall};
 
 struct ToolUpdate<'a, B: Backend> {
@@ -496,6 +498,7 @@ impl<B: Backend> Core<B> {
                 output,
                 completed_at,
                 async_subagent,
+                output_redacted,
             } => {
                 if self.elicitation_tool_ids.remove(tool_call_id)? {
                     self.finish_tool(tool_call_id)?;
@@ -519,6 +522,10 @@ impl<B: Backend> Core<B> {
                 row.at = completed_at;
                 row.output = self.backend.retain_output(output)?;
                 row.async_subagent = async_subagent;
+                row.output_redacted = output_redacted;
+                if output_redacted {
+                    row.text = self.backend.text(&[Part::Literal(WITHHELD_OUTPUT)])?;
+                }
                 changes.push(self.append(row)?)?;
                 Ok(changes)
             }
@@ -1189,6 +1196,7 @@ impl<B: Backend> Core<B> {
             diff_comments: None,
             elicitation_answers: B::Answers::default(),
             async_subagent: false,
+            output_redacted: false,
             message_start: false,
             unprompted_turn: self.unprompted_turn,
             imported: self.imported == Some(true),

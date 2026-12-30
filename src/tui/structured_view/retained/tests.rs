@@ -74,6 +74,7 @@ fn rich_payloads_survive_reflow_and_full_copy_without_live_preview_limits() {
             ],
             completed_at: at(),
             async_subagent: false,
+            output_redacted: false,
         },
     ]);
     let roots = SessionPathRoots {
@@ -252,6 +253,7 @@ fn retained_media_keeps_text_fallback_without_exposing_binary_payloads() {
                 output: blocks,
                 completed_at: at(),
                 async_subagent: false,
+                output_redacted: false,
             },
         ]);
         let document = context
@@ -399,6 +401,7 @@ fn reused_tool_ids_keep_invocations_but_replace_terminal_snapshots() {
         output: Vec::new(),
         completed_at: at(),
         async_subagent: false,
+        output_redacted: false,
     };
     let (context, projection, invocations) = project([
         started("FIRST-INVOCATION"),
@@ -487,6 +490,7 @@ fn reused_tool_id_with_empty_metadata_does_not_inherit_prior_arguments_or_diffs(
             output: Vec::new(),
             completed_at: at(),
             async_subagent: false,
+            output_redacted: false,
         },
         Event::ToolCallStarted { tool_call: second },
         Event::Stopped {

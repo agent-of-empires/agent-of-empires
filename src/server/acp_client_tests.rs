@@ -66,6 +66,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
                 output: output.clone(),
                 completed_at,
                 async_subagent: false,
+                output_redacted: false,
             },
         )
         .unwrap();
@@ -140,6 +141,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
             output: actual_output,
             completed_at: actual_time,
             async_subagent,
+            ..
         } = &*replay.frames[0].event
         else {
             panic!("expected completed tool");

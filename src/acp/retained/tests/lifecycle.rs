@@ -15,6 +15,7 @@ fn complete(id: &str, text: &str) -> Event {
         output: Vec::new(),
         completed_at: at(),
         async_subagent: false,
+        output_redacted: false,
     }
 }
 fn question(id: &str) -> Event {

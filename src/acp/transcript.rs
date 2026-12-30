@@ -72,6 +72,9 @@ pub struct TranscriptRow<
     /// A `tool_complete` row that launched an async sub-agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub async_subagent: bool,
+    /// A `tool_complete` row whose output the agent withheld; `text` says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_redacted: bool,
     /// A `message` or `thinking` row that opens a new agent message, so a
     /// client keeps it apart from the previous one's text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -286,6 +289,9 @@ impl TranscriptModel {
 
 const PLACEHOLDER_TOOL_NAME: &str = "tool call";
 
+/// Stands in for an output the agent withheld.
+const WITHHELD_OUTPUT: &str = "The agent did not share this reply.";
+
 /// The row id of the prompt stored at `seq`.
 pub fn prompt_row_id(prompt_id: Option<&str>, seq: u64) -> String {
     match prompt_id {
@@ -313,6 +319,7 @@ fn tool_start_row(tool: ToolCall) -> TranscriptRow {
         diff_comments: None,
         elicitation_answers: Vec::new(),
         async_subagent: false,
+        output_redacted: false,
         message_start: false,
         unprompted_turn: None,
         imported: false,
@@ -675,6 +682,7 @@ mod tests {
             diff_comments: None,
             elicitation_answers: Vec::new(),
             async_subagent: false,
+            output_redacted: false,
             message_start: false,
             unprompted_turn: None,
             imported: false,
@@ -728,6 +736,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_withheld_completion_wins_over_buffered_output() {
+        let mut m = TranscriptModel::new();
+        m.apply_event(1, &started(tool("t", "consult")));
+        m.apply_event(2, &content("t", "placeholder"));
+        let mut done = completed("t", false, "");
+        if let Event::ToolCallCompleted {
+            output_redacted, ..
+        } = &mut done
+        {
+            *output_redacted = true;
+        }
+        m.apply_event(3, &done);
+        let row = m.rows().last().unwrap();
+        assert_eq!(
+            (row.output_redacted, row.text.as_str()),
+            (true, WITHHELD_OUTPUT)
+        );
+    }
+
     fn started(tool_call: ToolCall) -> Event {
         Event::ToolCallStarted { tool_call }
     }
@@ -740,6 +768,7 @@ mod tests {
             output: Vec::new(),
             completed_at: at(200),
             async_subagent: false,
+            output_redacted: false,
         }
     }
 
@@ -1529,6 +1558,7 @@ mod tests {
                 output: Vec::new(),
                 completed_at: at(200),
                 async_subagent: true,
+                output_redacted: false,
             },
         );
         assert!(row(&m, "done-task-1").async_subagent);

@@ -183,6 +183,7 @@ thread_local! {
 }
 
 const PROMPT_RECORD: u8 = 1 << 6;
+const REDACTED: u8 = 1 << 7;
 
 pub(super) struct RowArena {
     pub context: Rc<Context>,
@@ -216,9 +217,6 @@ impl RowArena {
         let store = &self.context.store;
         let head: Head = store.read(self.collections[0], index)?;
         let detail: Detail = store.read(self.collections[1], index)?;
-        if head.flags.0 & !(63 | PROMPT_RECORD) != 0 {
-            return Err(invalid("invalid retained row flags"));
-        }
         let tool = if head.flags.0 & 1 != 0 {
             let tool: ToolHead = store.read(self.collections[2], index)?;
             let extra: ToolExtra = store.read(self.collections[3], index)?;
@@ -297,6 +295,7 @@ impl RowArena {
             diff_comments,
             elicitation_answers: detail.answers,
             async_subagent: head.flags.0 & 4 != 0,
+            output_redacted: head.flags.0 & REDACTED != 0,
             message_start: head.flags.0 & 8 != 0,
             unprompted_turn: head.unprompted_turn,
             imported: head.flags.0 & 32 != 0,
@@ -310,7 +309,8 @@ impl RowArena {
             | (u8::from(row.message_start) << 3)
             | (u8::from(row.origin_session.is_some()) << 4)
             | (u8::from(row.imported) << 5)
-            | (u8::from(row.prompt_seq.is_some()) * PROMPT_RECORD);
+            | (u8::from(row.prompt_seq.is_some()) * PROMPT_RECORD)
+            | (u8::from(row.output_redacted) << 7);
         store.write(
             self.collections[0],
             index,

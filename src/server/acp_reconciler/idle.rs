@@ -934,6 +934,7 @@ mod tests {
                     output: Vec::new(),
                     completed_at: Timestamp::now(),
                     async_subagent: false,
+                    output_redacted: false,
                 },
                 Event::AgentMessageChunk {
                     text: "Done.".to_string(),

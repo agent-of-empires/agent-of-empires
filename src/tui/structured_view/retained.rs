@@ -403,6 +403,9 @@ fn tool(
         if completion.async_subagent {
             document.literal("runs in background", Style::default())?;
             document.end_line()?;
+            if completion.output_redacted {
+                ansi(context, document, completion.text)?;
+            }
         } else if context.list_length(completion.output)? == 0 {
             ansi(context, document, completion.text)?;
         } else {

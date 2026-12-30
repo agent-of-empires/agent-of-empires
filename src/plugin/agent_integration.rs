@@ -1287,6 +1287,14 @@ pub(super) fn inherited_env_digest(mut inherited: Vec<(String, AcpEnv)>) -> Opti
     Some(aoe_plugin_api::PluginManifest::hash_bytes(&bytes))
 }
 
+fn quoted_list(values: &[String]) -> String {
+    values
+        .iter()
+        .map(|value| quoted(value))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// A literal in double quotes, so a value holding `, ` can't read as two.
 fn quoted(value: &str) -> String {
     format!(
@@ -1983,12 +1991,7 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
         lines.push(format!(
             "    free-text options (highlighted by {}): {}",
             quoted(&options.selected),
-            options
-                .labels
-                .iter()
-                .map(|label| quoted(label))
-                .collect::<Vec<_>>()
-                .join(", ")
+            quoted_list(&options.labels)
         ));
     }
     if let Some(sign_in) = &profile.sign_in {
@@ -2023,6 +2026,17 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
         lines.push(format!(
             "    profile use agent wording: {}",
             if wording { "on" } else { "off" }
+        ));
+    }
+    if let Some(banner) = &profile.startup_banner {
+        let when = banner
+            .gate
+            .as_deref()
+            .map(|gate| format!(" (when the text matches {})", quoted(gate)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "    startup banner lines dropped before auto-naming{when}: {}",
+            quoted_list(&banner.lines)
         ));
     }
     if profile.declares_execution() {
@@ -5807,12 +5821,16 @@ api_version = 36
             ),
             clear_aliases: vec!["/reset".into()],
             yolo_mode_id: Some("bypass".into()),
-            ..Default::default()
+            ..toml::from_str::<AgentProfileDeclaration>(
+                r#"startup_banner = { gate = "helper cli", lines = ["^\\s*[|]", "tips, news"] }"#,
+            )
+            .unwrap()
         });
         let lines = consent_lines("acme.helper", &integration);
         for expected in [
             "  profile: todos, skills",
             "    subagent tools: Task",
+            r#"    startup banner lines dropped before auto-naming (when the text matches "helper cli"): "^\\s*[|]", "tips, news""#,
             "    memory path regex (runs in the browser):",
             r#"    mcp title separator: ": ""#,
             r#"    free-text options (highlighted by ">"): "No, and tell me", "Say \"stop\"""#,
@@ -6257,19 +6275,25 @@ api_version = 36
         )
     }
 
-    fn test_registry(plugins: &[(String, bool)]) -> std::sync::Arc<super::super::PluginRegistry> {
+    pub(crate) fn loaded_plugin(manifest: &str, enabled: bool) -> super::super::LoadedPlugin {
+        super::super::LoadedPlugin {
+            manifest: toml::from_str(manifest).unwrap(),
+            enabled,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: super::super::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }
+    }
+
+    pub(crate) fn test_registry(
+        plugins: &[(String, bool)],
+    ) -> std::sync::Arc<super::super::PluginRegistry> {
         let loaded = plugins
             .iter()
-            .map(|(manifest, enabled)| super::super::LoadedPlugin {
-                manifest: toml::from_str(manifest).unwrap(),
-                enabled: *enabled,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: super::super::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            })
+            .map(|(manifest, enabled)| loaded_plugin(manifest, *enabled))
             .collect();
         std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(loaded))
     }
@@ -6564,9 +6588,9 @@ switches = ["--verbose", "--session"]
         }
     }
 
-    fn profile_manifest(id: &str, tool: &str, extra_profile: &str) -> String {
+    pub(crate) fn profile_manifest(id: &str, tool: &str, extra_profile: &str) -> String {
         format!(
-            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 49\n\n\
+            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 75\n\n\
              [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n\
              [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
              [agent_integrations.profile]\n{extra_profile}"
@@ -6738,7 +6762,6 @@ switches = ["--verbose", "--session"]
         assert_eq!(profile.mcp_prefixes, ["mcp__"]);
         assert!(profile.native_config_agent.is_none());
         assert!(profile.mcp_env_refs.is_none());
-        assert!(profile.oneshot_gate.is_none() && profile.oneshot_strip_patterns.is_empty());
     }
 
     struct IsolatedRegistry {

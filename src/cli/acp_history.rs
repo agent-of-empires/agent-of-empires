@@ -250,6 +250,7 @@ mod tests {
             output: Vec::new(),
             completed_at: crate::time::Timestamp::now(),
             async_subagent: false,
+            output_redacted: false,
         }
     }
 

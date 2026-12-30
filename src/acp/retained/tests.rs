@@ -100,6 +100,7 @@ fn retained_snapshots_survive_eviction_reuse_and_row_removal() {
             output: Vec::new(),
             completed_at: at(),
             async_subagent: false,
+            output_redacted: false,
         },
     );
     feed(

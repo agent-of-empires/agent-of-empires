@@ -186,6 +186,7 @@ impl Context {
                 output,
                 completed_at,
                 async_subagent: object.boolean("async_subagent", Some(false))?,
+                output_redacted: object.boolean("output_redacted", Some(false))?,
             });
         }
         if is("ToolCallContent")? {
