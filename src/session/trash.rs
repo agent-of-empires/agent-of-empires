@@ -911,9 +911,32 @@ fn left_in_place(inst: &mut Instance, from: PathBuf, degraded: Option<String>) -
             .and_then(|admin| recorded_path(&admin).ok().flatten())
             .filter(|path| is_verified_checkout(inst, path));
         match marked {
-            Some(path) if !is_same_path(&path, Path::new(&inst.project_path)) => {
-                discard_sandbox_container_after_move(&inst.id, is_sandboxed(inst));
-                inst.project_path = path.to_string_lossy().into_owned();
+            Some(path)
+                if GitWorktree::is_purging(&path)
+                    || !is_same_path(&path, Path::new(&inst.project_path)) =>
+            {
+                if ensure_sandbox_container_released(&inst.id, is_sandboxed(inst)) {
+                    return RestoreOutcome::Failed {
+                        reason:
+                            "sandbox container still holds the worktree; stop the session first"
+                                .to_string(),
+                    };
+                }
+                // Not somewhere to work: the next worktree cleanup would remove it.
+                if !GitWorktree::is_purging(&path) {
+                    inst.project_path = path.to_string_lossy().into_owned();
+                } else if let Err(error) =
+                    crate::session::deletion::take_back_from_aside(inst, &path)
+                {
+                    return RestoreOutcome::Failed {
+                        reason: format!(
+                            "a delete of this session did not finish, and aoe could not take its \
+                             checkout back from {}. The session is still in the trash; restore it \
+                             again, or delete it. Detail: {error}",
+                            path.display()
+                        ),
+                    };
+                }
             }
             Some(_) => {}
             None => {
@@ -2898,6 +2921,23 @@ mod tests {
             Path::new(&inst.project_path).canonicalize().unwrap(),
             moved.canonicalize().unwrap()
         );
+
+        // The aside of an interrupted purge is not somewhere to work.
+        let (tmp, mut inst) = real_worktree_instance();
+        mark_and_trash(&mut inst);
+        let original = inst.project_path.clone();
+        let aside = tmp
+            .path()
+            .join("wt")
+            .join(format!(".aoe-purge-{}", inst.id));
+        git(
+            &inst,
+            &["worktree", "move", &original, aside.to_str().unwrap()],
+        );
+        drop(GitWorktree::mark_purging(&aside).unwrap());
+        restore_worktree_location(&mut inst);
+        assert_eq!(inst.project_path, original);
+        assert!(inst.worktree_info.as_ref().unwrap().managed_by_aoe);
     }
 
     #[test]
