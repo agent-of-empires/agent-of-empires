@@ -134,6 +134,7 @@ export function armClipboardWrite(timeoutMs = 1000): ArmedClipboardWrite {
 }
 
 function legacyCopy(text: string): boolean {
+  const focused = document.activeElement;
   const ta = document.createElement("textarea");
   ta.value = text;
   // Off-screen and read-only so selecting it neither scrolls nor visibly steals focus.
@@ -149,5 +150,7 @@ function legacyCopy(text: string): boolean {
     return false;
   } finally {
     document.body.removeChild(ta);
+    // The selection took the focus, and removing the field left it on the body.
+    if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
   }
 }

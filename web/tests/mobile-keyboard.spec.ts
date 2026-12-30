@@ -117,8 +117,8 @@ test.describe("Mobile keyboard detection and layout", () => {
   });
 
   test("an unknown-version profile does not keep the keyboard closed", async ({ page }) => {
-    // A v3 profile is ignored, so its mobile_monitor_only must not suppress auto-open.
-    const agent_profile = { ...CLAUDE_PROFILE, v: 3, mobile_monitor_only: true };
+    // A profile with another version is ignored, so its mobile_monitor_only must not suppress auto-open.
+    const agent_profile = { ...CLAUDE_PROFILE, v: 0, mobile_monitor_only: true };
     const handle = await mockTerminalApis(page, { sessionFields: { agent_profile } });
     await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
     const proxyFocused = () =>
@@ -156,7 +156,10 @@ test.describe("Mobile keyboard detection and layout", () => {
   test("orientation change resets fullHeight baseline", async ({ page }) => {
     await setupAndOpen(page);
 
+    const uprightInput = (await page.locator('textarea[aria-label="Live terminal input"]').elementHandle())!;
     await page.setViewportSize({ width: 844, height: 390 });
+    // The wide layout mounts a new terminal; a focus set before that is lost.
+    await expect.poll(() => uprightInput.evaluate((el) => el.isConnected)).toBe(false);
     await expect
       .poll(() => page.locator("[data-live-terminal]").evaluate((el) => el.getBoundingClientRect().height))
       .toBeLessThan(390);
