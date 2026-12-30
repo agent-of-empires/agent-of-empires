@@ -3504,20 +3504,32 @@ fn restore_undelivered_arguments(
     }
 }
 
-/// [`admit_restart`] for a row a profile move already renamed to its destination. The outgoing
-/// agent is named from the `source` profile first, so a tool swap parks it as the owner.
+/// Before a tool swap parks a structured conversation, name its owner: the `running` worker's
+/// agent, else the one the `source` profile, which the row is leaving, picks.
+fn name_outgoing_agent(
+    row: &mut Instance,
+    source: &str,
+    running: Option<String>,
+    body: &crate::daemon::RestartSessionBody,
+    account_swap: bool,
+) {
+    let swaps = body.tool.as_ref().is_some_and(|tool| *tool != row.tool);
+    if swaps && !account_swap && row.is_structured() {
+        let agent_name = running.or_else(|| row.agent_name.take());
+        row.agent_name = Some(row.spawned_acp_agent(source, agent_name));
+    }
+}
+
+/// [`admit_restart`] for a row a profile move already renamed to its destination.
 fn admit_moved_restart(
     row: &mut Instance,
     source: &str,
+    running: Option<String>,
     body: &crate::daemon::RestartSessionBody,
     account_swap: bool,
     launched: bool,
 ) -> anyhow::Result<()> {
-    let swaps = body.tool.as_ref().is_some_and(|tool| *tool != row.tool);
-    if swaps && !account_swap && row.is_structured() {
-        let agent_name = row.agent_name.take();
-        row.agent_name = Some(row.spawned_acp_agent(source, agent_name));
-    }
+    name_outgoing_agent(row, source, running, body, account_swap);
     admit_restart(row, body, account_swap, launched, false)
 }
 
@@ -4990,6 +5002,11 @@ async fn prepare_agent_session_inner(
             message,
         );
     }
+    // Read before anything below retires the worker.
+    let running_agent = match restart.as_ref().and_then(|body| body.tool.as_ref()) {
+        Some(_) if instance.is_structured() => state.acp_supervisor.worker_agent_key(&id).await,
+        _ => None,
+    };
     // Failover is excluded: the reaper never picks a stopped or dormant row, so one found here
     // is an owner stop that automatic work must not consume.
     let mut pending_resume = None;
@@ -5334,7 +5351,8 @@ async fn prepare_agent_session_inner(
                     }
                     restart_before = Some(Box::new(candidate.clone()));
                     let source = outgoing.effective_profile();
-                    admit_moved_restart(candidate, &source, body, account_swap, launched)?;
+                    let running = running_agent.clone();
+                    admit_moved_restart(candidate, &source, running, body, account_swap, launched)?;
                     moved = Some(candidate.clone());
                     Ok(())
                 },
@@ -5480,6 +5498,7 @@ async fn prepare_agent_session_inner(
                     )?;
                     restart_before = Some(Box::new(row.clone()));
                     row.source_profile.clone_from(&profile);
+                    name_outgoing_agent(row, &profile, running_agent.clone(), body, account_swap);
                     admit_restart(
                         row,
                         body,
@@ -6324,10 +6343,61 @@ mod restart_reason_tests {
             tool: Some("claude".into()),
             ..Default::default()
         };
-        admit_moved_restart(&mut row, "source", &body, false, false).unwrap();
+        admit_moved_restart(&mut row, "source", None, &body, false, false).unwrap();
         row.swap_tool("my-codex");
         assert_eq!(row.agent_name.as_deref(), Some("codex"));
         assert_eq!(row.acp_session_id.as_deref(), Some("codex-acp"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_tool_swap_restart_parks_the_agent_that_was_running() {
+        use crate::server::test_support as support;
+        let _app = crate::session::test_support::isolate_app_dir();
+        let config = crate::session::get_app_dir().unwrap().join("config.toml");
+        let inherit = |base: &str| {
+            let toml = format!("[session.agent_detect_as]\nhelper = \"{base}\"\n");
+            std::fs::write(&config, toml).unwrap();
+        };
+        inherit("claude");
+        let project = tempfile::tempdir().unwrap();
+        let mut row = Instance::new("helper", project.path().to_str().unwrap());
+        row.tool = "helper".into();
+        row.source_profile = "default".into();
+        row.view = crate::session::View::Structured;
+        row.acp_session_id = Some("acp-old".into());
+        let id = row.id.clone();
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state =
+            support::build_test_app_state_with_launcher(vec![row], support::succeeding_launcher());
+        support::refresh_canonical_metadata_for_test(&state).await;
+        let request = serde_json::from_value(serde_json::json!({})).unwrap();
+        let spawned = crate::server::api::acp::spawn_acp(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(request)),
+        );
+        assert!(spawned.await.into_response().status().is_success());
+
+        inherit("codex");
+        let body = crate::daemon::RestartSessionBody {
+            tool: Some("pi".into()),
+            ..Default::default()
+        };
+        let response = restart_session(
+            State(state.clone()),
+            Path(id.clone()),
+            HeaderMap::new(),
+            Ok(Some(Json(body))),
+        )
+        .await;
+        assert!(response.status().is_success(), "{}", response.status());
+        let rows = support::load_instances_from_disk_for_test("default");
+        let parked = serde_json::to_value(&rows[0].prior_tool_session_ids["helper"]).unwrap();
+        assert_eq!(
+            (&parked["agent_name"], &parked["acp_session_id"]),
+            (&"claude".into(), &"acp-old".into())
+        );
     }
 
     #[test]

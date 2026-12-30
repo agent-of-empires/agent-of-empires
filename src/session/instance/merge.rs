@@ -372,16 +372,61 @@ impl Instance {
                     outgoing.terminal_rebind_pending =
                         self.terminal_rebind_pending && outgoing.agent_name.is_some();
                 }
+                if !self.is_structured() && outgoing.acp_session_id.is_none() {
+                    if let Some(parked) = self
+                        .prior_tool_session_ids
+                        .get_mut(&self.tool)
+                        .filter(|parked| parked.agent_name.is_some())
+                    {
+                        // A Terminal return consumed only the native lane.
+                        outgoing.acp_session_id = parked.acp_session_id.take();
+                        outgoing.agent_name = parked.agent_name.take();
+                        outgoing.terminal_rebind_pending = parked.terminal_rebind_pending;
+                    }
+                }
                 self.prior_tool_session_ids
                     .insert(self.tool.clone(), outgoing);
             }
-            // A Terminal launch can't run another agent's ids, so they stay parked.
             let owned = self
                 .prior_tool_session_ids
                 .get(new_tool)
                 .is_some_and(|parked| parked.agent_name.is_some());
             let restored = if owned && !self.is_structured() {
-                PriorToolSession::default()
+                // The ACP owner says nothing about the native ids. They are the tool's own
+                // unless their binding names another agent.
+                let foreign = self.prior_tool_session_ids[new_tool]
+                    .agent_session_binding
+                    .as_ref()
+                    .and_then(|binding| binding.execution.as_ref())
+                    // A plugin-declared agent binds under its tool's name.
+                    .filter(|execution| execution.agent != new_tool)
+                    .is_some_and(|execution| {
+                        let native = crate::agents::native_definition(new_tool).or_else(|| {
+                            let config =
+                                crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                                    &self.effective_profile(),
+                                    self.repo_config_path(),
+                                );
+                            Self::execution_agent_for(
+                                new_tool,
+                                &config.session.resolve_tool_command(new_tool),
+                                &config.session,
+                            )
+                            .ok()
+                        });
+                        native.is_none_or(|agent| agent.name != execution.agent)
+                    });
+                if foreign {
+                    PriorToolSession::default()
+                } else {
+                    let parked = self.prior_tool_session_ids.get_mut(new_tool).unwrap();
+                    PriorToolSession {
+                        agent_session_id: parked.agent_session_id.take(),
+                        agent_session_binding: parked.agent_session_binding.take(),
+                        pi_session_path: parked.pi_session_path.take(),
+                        ..Default::default()
+                    }
+                }
             } else {
                 self.prior_tool_session_ids
                     .remove(new_tool)
@@ -1435,6 +1480,120 @@ mod tests {
                 "{case}"
             );
             assert!(inst.prior_tool_session_ids.contains_key("claude"), "{case}");
+        }
+    }
+
+    /// Native and ACP conversations can share a tool slot without sharing an owner: a Terminal
+    /// return takes the native ids, unless bound to another agent, and never the ACP one.
+    #[test]
+    #[serial_test::serial]
+    fn terminal_swap_restores_native_ids_unless_bound_to_another_agent() {
+        use ConversationProvenance::{Observed, Preallocated};
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let path = root.path().join("pi.jsonl").to_str().unwrap().to_string();
+        for (tool, bound) in [
+            ("pi", Some(("pi", Observed))),
+            ("pi", Some(("pi", Preallocated))),
+            ("pi", Some(("codex", Observed))),
+            ("pi", None),
+            ("example-helper", Some(("example-helper", Observed))),
+        ] {
+            let restores = bound.as_ref().is_none_or(|(agent, _)| *agent == tool);
+            let mut binding = ConversationBinding::unknown(sid);
+            if let Some((agent, provenance)) = &bound {
+                binding.provenance = provenance.clone();
+                binding.execution = Some(ExecutionBinding {
+                    agent: (*agent).into(),
+                    stores: vec![root.path().join("store")],
+                    configuration: Vec::new(),
+                    cwd: root.path().into(),
+                    cwd_filesystem: "host".into(),
+                    filesystem: "host".into(),
+                    exported_default_store: None,
+                });
+            }
+            let acp = PriorToolSession {
+                acp_session_id: Some("acp-codex".into()),
+                agent_name: Some("codex".into()),
+                terminal_rebind_pending: true,
+                ..Default::default()
+            };
+            let both = PriorToolSession {
+                agent_session_id: Some(sid.into()),
+                agent_session_binding: Some(binding.clone()),
+                pi_session_path: Some(path.clone()),
+                ..acp.clone()
+            };
+            for switch_link in [false, true] {
+                let case = format!("tool={tool} bound={bound:?} switch_link={switch_link}");
+                let mut inst = tool_instance(tool, root.path().to_str().unwrap());
+                inst.view = View::Structured;
+                if switch_link {
+                    inst.agent_switch_undo = Some(Box::new(AgentSwitchUndo {
+                        agent: "codex".into(),
+                        acp_session_id: both.acp_session_id.clone(),
+                        agent_session_id: both.agent_session_id.clone(),
+                        agent_session_binding: both.agent_session_binding.clone(),
+                        pi_session_path: both.pi_session_path.clone(),
+                        terminal_rebind_pending: true,
+                        ..Default::default()
+                    }));
+                } else {
+                    inst.agent_name = both.agent_name.clone();
+                    inst.acp_session_id = both.acp_session_id.clone();
+                    inst.set_agent_conversation(
+                        both.agent_session_id.clone(),
+                        both.agent_session_binding.clone(),
+                        both.pi_session_path.clone(),
+                    );
+                    inst.terminal_rebind_pending = true;
+                }
+                let live = |inst: &Instance| PriorToolSession {
+                    agent_session_id: inst.agent_session_id.clone(),
+                    agent_session_binding: inst.agent_session_binding.clone(),
+                    pi_session_path: inst.pi_session_path.clone(),
+                    acp_session_id: inst.acp_session_id.clone(),
+                    agent_name: inst.agent_name.clone(),
+                    terminal_rebind_pending: inst.terminal_rebind_pending,
+                };
+
+                inst.swap_tool("claude");
+                inst.view = View::Terminal;
+                inst.swap_tool(tool);
+                let native = PriorToolSession {
+                    agent_session_id: both.agent_session_id.clone(),
+                    agent_session_binding: both.agent_session_binding.clone(),
+                    pi_session_path: both.pi_session_path.clone(),
+                    ..Default::default()
+                };
+                let (restored, parked) = if restores {
+                    (native, &acp)
+                } else {
+                    (PriorToolSession::default(), &both)
+                };
+                assert_eq!(live(&inst), restored, "{case}");
+                assert_eq!(&inst.prior_tool_session_ids[tool], parked, "{case}");
+                if restores && tool == "pi" {
+                    // The launch picks the restored id instead of minting one.
+                    let selected = inst
+                        .clone()
+                        .acquire_session_id_with(None, &|_| panic!("{case}: minted a new id"));
+                    assert_eq!((selected.0.as_deref(), selected.1), (Some(sid), true));
+                }
+
+                // A second round trip gets the same native ids back.
+                inst.swap_tool("claude");
+                inst.swap_tool(tool);
+                assert_eq!(live(&inst), restored, "{case}");
+
+                // Reparking from Terminal keeps the ACP conversation for Structured view.
+                inst.swap_tool("claude");
+                inst.view = View::Structured;
+                inst.swap_tool(tool);
+                assert_eq!(live(&inst), both, "{case}");
+            }
         }
     }
 

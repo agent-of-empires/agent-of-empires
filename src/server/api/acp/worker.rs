@@ -1332,7 +1332,10 @@ async fn check_switch_target(
         )
             .into_response());
     }
-    let from_agent = pick_agent(state, instance, instance.agent_name.as_deref()).await;
+    let from_agent = match state.acp_supervisor.worker_agent_key(&instance.id).await {
+        Some(agent) => agent,
+        None => pick_agent(state, instance, instance.agent_name.as_deref()).await,
+    };
     if from_agent == target {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1512,6 +1515,15 @@ async fn restore_previous_agent(
                     && row.is_structured()
             }) {
                 saved.previous.apply(row);
+                // Its conversation stays with the agent that ran it, if the row would now pick
+                // another.
+                let ran = &saved.previous.agent;
+                if (row.acp_session_id.is_some() || row.fork_pending.is_some())
+                    && row.spawned_acp_agent(&row.effective_profile(), row.agent_name.clone())
+                        != *ran
+                {
+                    row.agent_name = Some(ran.clone());
+                }
                 row.agent_switch_undo = saved.older.clone();
                 restored = true;
             }
@@ -3944,6 +3956,76 @@ mod tests {
         })
         .await;
         listener.abort();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_agent_switch_links_the_running_owner_after_configuration_changes() {
+        use crate::server::test_support as support;
+        for (selector, fails) in [
+            ("[session.agent_detect_as]\nhelper", false),
+            ("[acp]\ndefault_agent", false),
+            ("[acp]\ndefault_agent", true),
+        ] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let config = crate::session::get_app_dir().unwrap().join("config.toml");
+            std::fs::write(&config, format!("{selector} = \"claude\"\n")).unwrap();
+            let project = tempfile::tempdir().unwrap();
+            let mut row = crate::session::Instance::new("helper", project.path().to_str().unwrap());
+            row.tool = "helper".into();
+            row.source_profile = "default".into();
+            row.view = crate::session::View::Structured;
+            row.acp_session_id = Some("acp-old".into());
+            let id = row.id.clone();
+            support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+            let (succeed, _senders) = support::succeeding_launcher_with_senders();
+            let loads = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = loads.clone();
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
+                let mut seen = seen.lock().unwrap();
+                seen.push(config.stored_acp_session_id.clone());
+                // The second launch is the switch target.
+                if fails && seen.len() == 2 {
+                    Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
+                } else {
+                    succeed(config, id)
+                }
+            });
+            let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let request = serde_json::from_value(serde_json::json!({})).unwrap();
+            let response = spawn_acp(State(state.clone()), Path(id.clone()), Ok(Json(request)))
+                .await
+                .into_response();
+            assert!(response.status().is_success());
+            assert_eq!(
+                state.acp_supervisor.worker_agent_key(&id).await.as_deref(),
+                Some("claude")
+            );
+            assert_eq!(stored_pick().0, None);
+
+            std::fs::write(&config, format!("{selector} = \"codex\"\n")).unwrap();
+            let response = switch_to_codex(state.clone(), id.clone()).await;
+            assert_eq!(response.status().is_success(), !fails);
+            if fails {
+                assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+                continue;
+            }
+            let rows = support::load_instances_from_disk_for_test("default");
+            assert_eq!(rows[0].agent_switch_undo.as_ref().unwrap().agent, "claude");
+            let response = switch_agent(state.clone(), id.clone(), "claude").await;
+            assert!(response.status().is_success());
+            assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+            assert_eq!(
+                loads.lock().unwrap().last().unwrap().as_deref(),
+                Some("acp-old")
+            );
+            state
+                .acp_supervisor
+                .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+        }
     }
 
     /// A launch refused by the switch fence must not consume a Stop first.
