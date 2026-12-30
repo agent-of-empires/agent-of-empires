@@ -6420,9 +6420,10 @@ mod restart_reason_tests {
             assert_eq!(row.agent_name, None, "account_swap={account_swap}");
             assert_eq!(row.agent_session_id.as_deref(), live);
             assert_eq!(row.prior_tool_session_ids.contains_key("a"), !account_swap);
-            // The account owns its own ids, whatever profile resolves them.
+            // The account owns its own ids, whatever the configuration says later.
             let entry = serde_json::to_value(row.prior_tool_session_ids.get("a")).unwrap();
-            assert_eq!(entry.get("agent_name"), None, "account_swap={account_swap}");
+            let owner = entry.get("agent_name").and_then(|name| name.as_str());
+            assert_eq!(owner, (!account_swap).then_some("a"));
             row.swap_tool("a");
             assert_eq!(row.agent_session_id.as_deref(), parked);
         }

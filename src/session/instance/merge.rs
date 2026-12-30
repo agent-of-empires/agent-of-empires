@@ -365,12 +365,16 @@ impl Instance {
             if !outgoing.is_empty() {
                 // Ids a Terminal row captured belong to its tool.
                 if self.is_structured() {
-                    outgoing.agent_name =
-                        Some(self.spawned_acp_agent(&self.effective_profile(), agent_name))
-                            .filter(|name| *name != self.tool);
-                    // A flag without its owner leaves the Terminal handoff stuck.
+                    let owner = self.spawned_acp_agent(&self.effective_profile(), agent_name);
+                    // A rebind moves the row to another tool, and the Terminal handoff stays
+                    // stuck on a flag that cannot.
                     outgoing.terminal_rebind_pending =
-                        self.terminal_rebind_pending && outgoing.agent_name.is_some();
+                        self.terminal_rebind_pending && owner != self.tool;
+                    outgoing.agent_name =
+                        Some(owner).filter(|owner| !tool_names_agent(&self.tool, owner));
+                } else if outgoing.acp_session_id.is_some() {
+                    // Came back with its owner, which the tool alone may not name.
+                    outgoing.agent_name = agent_name.filter(|name| *name == self.tool);
                 }
                 if !self.is_structured() && outgoing.acp_session_id.is_none() {
                     if let Some(parked) = self
@@ -390,7 +394,12 @@ impl Instance {
             let owned = self
                 .prior_tool_session_ids
                 .get(new_tool)
-                .is_some_and(|parked| parked.agent_name.is_some());
+                .is_some_and(|parked| {
+                    parked
+                        .agent_name
+                        .as_deref()
+                        .is_some_and(|name| name != new_tool)
+                });
             let restored = if owned && !self.is_structured() {
                 // The ACP owner says nothing about the native ids. They are the tool's own
                 // unless their binding names another agent.
@@ -461,7 +470,11 @@ impl Instance {
         self.terminal_rebind_pending = rebind_pending;
         // An agent the row picks anyway must not become a fixed choice. A rebind needs the name.
         self.agent_name = owner.filter(|name| {
-            rebind_pending || *name != self.spawned_acp_agent(&self.effective_profile(), None)
+            if *name == self.tool {
+                !tool_names_agent(&self.tool, name)
+            } else {
+                rebind_pending || *name != self.spawned_acp_agent(&self.effective_profile(), None)
+            }
         });
     }
 
@@ -544,13 +557,16 @@ impl Instance {
             return;
         }
         // `agent` is resolved; `agent_name` is unset for an inherited or default pick.
-        let agent_name = Some(link.agent).filter(|name| !name.is_empty() && *name != self.tool);
+        let terminal_rebind_pending =
+            link.terminal_rebind_pending && !link.agent.is_empty() && link.agent != self.tool;
+        let agent_name =
+            Some(link.agent).filter(|name| !name.is_empty() && !tool_names_agent(&self.tool, name));
         let parked = PriorToolSession {
             agent_session_id: link.agent_session_id,
             agent_session_binding: link.agent_session_binding,
             pi_session_path: link.pi_session_path,
             acp_session_id: link.acp_session_id,
-            terminal_rebind_pending: link.terminal_rebind_pending && agent_name.is_some(),
+            terminal_rebind_pending,
             agent_name,
         };
         self.prior_tool_session_ids
@@ -809,6 +825,15 @@ fn splice<T: PartialEq + Clone>(dst: &mut T, pre: &T, post: &T) {
     if pre != post {
         dst.clone_from(post);
     }
+}
+
+/// Whether `tool` alone names `agent` whatever the configuration says later, which only a
+/// built-in row guarantees.
+pub fn tool_names_agent(tool: &str, agent: &str) -> bool {
+    tool == agent
+        && crate::acp::AgentRegistry::with_defaults()
+            .builtin_row(tool)
+            .is_some()
 }
 
 #[cfg(test)]
@@ -1647,6 +1672,54 @@ mod tests {
             inst.swap_tool(tool);
             let kept = (tool == "my-codex").then_some(owner);
             assert_eq!(inst.agent_name.as_deref(), kept, "{case}");
+        }
+    }
+
+    /// A custom ACP tool runs as an agent of its own name, which only its override keeps true.
+    #[test]
+    #[serial_test::serial]
+    fn a_parked_owner_named_like_its_tool_survives_the_override_removal() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let config = crate::session::get_app_dir().unwrap().join("config.toml");
+        for (switch_link, terminal_return) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let case = format!("switch_link={switch_link} terminal_return={terminal_return}");
+            std::fs::write(
+                &config,
+                "[session.agent_acp_cmd]\nhelper = \"helper-acp\"\n",
+            )
+            .unwrap();
+            let mut inst = tool_instance("helper", "/tmp/x");
+            inst.view = View::Structured;
+            if switch_link {
+                inst.agent_name = Some("codex".into());
+                inst.agent_switch_undo = Some(Box::new(crate::session::AgentSwitchUndo {
+                    agent: "helper".into(),
+                    acp_session_id: Some("owned".into()),
+                    ..Default::default()
+                }));
+            } else {
+                inst.acp_session_id = Some("owned".into());
+            }
+
+            inst.swap_tool("pi");
+            if terminal_return {
+                inst.view = View::Terminal;
+                inst.swap_tool("helper");
+            }
+            std::fs::write(&config, "").unwrap();
+            if terminal_return {
+                inst.swap_tool("pi");
+                inst.view = View::Structured;
+            }
+            inst.swap_tool("helper");
+
+            assert_eq!(
+                (inst.agent_name.as_deref(), inst.acp_session_id.as_deref()),
+                (Some("helper"), Some("owned")),
+                "{case}"
+            );
         }
     }
 

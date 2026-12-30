@@ -1355,6 +1355,10 @@ struct SwitchCommit {
     resumed: Option<crate::session::Instance>,
     /// The saved link now holds `previous`, so a switch back resumes it.
     linked: bool,
+    /// Native ids of `previous` and `older` that another row already held.
+    shared_native_ids: Vec<String>,
+    /// Native ids the commit left on the row. Only a transfer to another row removes one.
+    left_native_ids: Vec<String>,
 }
 
 async fn persist_agent_switch(
@@ -1416,11 +1420,20 @@ async fn persist_agent_switch(
             } else {
                 older.clone()
             };
+            let resumed = link.is_some().then(|| instance.clone());
+            let left_native_ids = instance.named_native_ids().map(str::to_owned).collect();
+            let shared_native_ids = std::iter::once(&previous)
+                .chain(older.as_deref())
+                .flat_map(|link| link.native_ids_held_elsewhere(rows, &id))
+                .map(str::to_owned)
+                .collect();
             saved = Some(SwitchCommit {
-                resumed: link.is_some().then(|| instance.clone()),
+                resumed,
                 previous,
                 older,
                 linked,
+                shared_native_ids,
+                left_native_ids,
             });
             Ok(())
         })?;
@@ -1508,23 +1521,47 @@ async fn restore_previous_agent(
         )?;
         let mut restored = false;
         store.commit(&mut |rows, _| {
+            // A peer's pin can take a native id while the launch holds the row.
+            let now: Vec<&str> = rows
+                .iter()
+                .filter(|row| row.id == id)
+                .flat_map(crate::session::Instance::named_native_ids)
+                .collect();
+            let mut previous = saved.previous.clone();
+            let mut older = saved.older.clone();
+            for link in std::iter::once(&mut previous).chain(older.as_deref_mut()) {
+                let taken: Vec<String> = link
+                    .native_ids_held_elsewhere(rows, &id)
+                    // Shared before the switch counts once this row's own copy is gone.
+                    .filter(|sid| {
+                        !saved.shared_native_ids.iter().any(|shared| shared == sid)
+                            || saved.left_native_ids.iter().any(|left| left == sid)
+                                && !now.contains(sid)
+                    })
+                    .map(str::to_owned)
+                    .collect();
+                for sid in taken {
+                    link.forget_native(&sid);
+                }
+            }
             if let Some(row) = rows.iter_mut().find(|row| {
                 row.id == id
                     && row.agent_name == left_name
                     && row.acp_session_id == left_session
                     && row.is_structured()
             }) {
-                saved.previous.apply(row);
-                // Its conversation stays with the agent that ran it, if the row would now pick
-                // another.
-                let ran = &saved.previous.agent;
+                previous.apply(row);
+                // Its conversation stays with the agent that ran it, when the row would pick
+                // another now or a configuration change could make it.
+                let ran = &previous.agent;
                 if (row.acp_session_id.is_some() || row.fork_pending.is_some())
-                    && row.spawned_acp_agent(&row.effective_profile(), row.agent_name.clone())
+                    && (row.spawned_acp_agent(&row.effective_profile(), row.agent_name.clone())
                         != *ran
+                        || *ran == row.tool && !crate::session::tool_names_agent(&row.tool, ran))
                 {
                     row.agent_name = Some(ran.clone());
                 }
-                row.agent_switch_undo = saved.older.clone();
+                row.agent_switch_undo = older.clone();
                 restored = true;
             }
             Ok(())
@@ -4173,6 +4210,138 @@ mod tests {
             })
         });
         (launcher, entered, release)
+    }
+
+    /// A peer's pin takes a native id while the switch holds the row; the rollback must not
+    /// give it back to this Session too. An id both held before the switch stays.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_switch_does_not_restore_a_native_id_another_session_took() {
+        use crate::server::test_support as support;
+        use crate::session::{AgentSwitchUndo, ConversationBinding, ConversationProvenance};
+        use crate::session::{ExecutionBinding, Instance, ResumeIntent, Storage};
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let pinned = |intent: &ResumeIntent| match intent {
+            ResumeIntent::Use(sid) => Some(sid.clone()),
+            _ => None,
+        };
+        // Live id, pin, linked id, linked pin.
+        let native = |row: &Instance| {
+            let link = row.agent_switch_undo.as_deref();
+            [
+                row.agent_session_id.clone(),
+                pinned(&row.resume_intent),
+                link.and_then(|link| link.agent_session_id.clone()),
+                link.and_then(|link| pinned(&link.resume_intent)),
+            ]
+        };
+        // The id is on the row, or only in the link an earlier switch left, which this
+        // switch keeps in memory alone.
+        for (in_older_link, peer_held, taken) in [
+            (false, false, true),
+            (true, false, true),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let case = format!("older={in_older_link} peer_held={peer_held} taken={taken}");
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let project = tempfile::tempdir().unwrap();
+            let path = project.path().to_str().unwrap();
+            let mut binding = ConversationBinding::unknown(sid);
+            binding.provenance = ConversationProvenance::Asserted;
+            binding.execution = Some(ExecutionBinding {
+                agent: "claude".into(),
+                stores: vec![project.path().join("store")],
+                configuration: Vec::new(),
+                cwd: project.path().into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            });
+            let mut row = Instance::new("claude", path);
+            row.view = crate::session::View::Structured;
+            row.source_profile = "default".into();
+            row.acp_session_id = Some("acp-old".into());
+            row.set_agent_conversation(Some(sid.into()), Some(binding.clone()), None);
+            row.resume_intent = ResumeIntent::Use(sid.into());
+            if in_older_link {
+                let link = AgentSwitchUndo::capture(&row, "pi");
+                row.agent_switch_undo = Some(Box::new(link));
+                row.set_agent_conversation(None, None, None);
+                row.resume_intent = ResumeIntent::Default;
+            }
+            let mut peer = Instance::new("peer", path);
+            peer.source_profile = "default".into();
+            if peer_held {
+                peer.set_agent_conversation(Some(sid.into()), Some(binding.clone()), None);
+            }
+            let id = row.id.clone();
+            let rows = vec![row, peer];
+            support::seed_instances_on_disk_for_test("default", rows.clone());
+            let (launcher, entered, release) = held_launcher();
+            let state = support::build_test_app_state_with_launcher(rows, launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+
+            let switching = tokio::spawn(switch_to_codex(state.clone(), id.clone()));
+            within("the target launches", entered.notified()).await;
+            if taken {
+                // What a consumed pin writes: the old owner loses the id and its link's pin.
+                let transfer = Storage::new_unwatched("default")
+                    .unwrap()
+                    .update(|rows, _| {
+                        rows[0].set_agent_conversation(None, None, None);
+                        if let Some(link) = rows[0].agent_switch_undo.as_mut() {
+                            link.forget_native(sid);
+                        }
+                        rows[1].set_agent_conversation(Some(sid.into()), Some(binding), None);
+                        Ok(())
+                    });
+                transfer.unwrap();
+            }
+            release.notify_one();
+            let response = within("the switch answers", switching).await.unwrap();
+            assert!(!response.status().is_success(), "{case}");
+
+            let rows = support::load_instances_from_disk_for_test("default");
+            let row = rows.iter().find(|row| row.id == id).unwrap();
+            // An unfinished switch's link is put back as it was; the live row had none.
+            let kept = (!taken).then(|| sid.to_string());
+            let expected = if in_older_link {
+                [None, None, kept.clone(), kept]
+            } else {
+                [kept.clone(), kept, None, None]
+            };
+            assert_eq!(native(row), expected, "{case}");
+            assert_eq!(row.acp_session_id.as_deref(), Some("acp-old"), "{case}");
+        }
+    }
+
+    /// A custom ACP tool names its own agent only through its override, so a rollback records it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_switch_names_a_custom_tools_own_agent() {
+        use crate::server::test_support as support;
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let config = crate::session::get_app_dir().unwrap().join("config.toml");
+        std::fs::write(config, "[session.agent_acp_cmd]\nhelper = \"helper-acp\"\n").unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let mut row = crate::session::Instance::new("helper", project.path().to_str().unwrap());
+        row.tool = "helper".into();
+        row.view = crate::session::View::Structured;
+        row.source_profile = "default".into();
+        row.acp_session_id = Some("acp-old".into());
+        let id = row.id.clone();
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _id| {
+            Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
+        });
+        let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
+
+        let response = switch_to_codex(state.clone(), id).await;
+
+        assert!(!response.status().is_success());
+        assert_eq!(stored_pick(), pick("helper", Some("acp-old")));
     }
 
     async fn message_of(response: Response) -> String {

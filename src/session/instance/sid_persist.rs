@@ -254,9 +254,7 @@ impl Instance {
                             link.agent_session_binding.as_ref(),
                         )
                     }) {
-                        link.agent_session_id = None;
-                        link.agent_session_binding = None;
-                        link.pi_session_path = None;
+                        link.forget_native(sid);
                     }
                 }
             }
@@ -988,6 +986,8 @@ mod tests {
         linked.agent_switch_undo = Some(Box::new(crate::session::AgentSwitchUndo {
             agent_session_id: Some(sid.into()),
             agent_session_binding: Some(binding.clone()),
+            resume_intent: ResumeIntent::Use(sid.into()),
+            resume_binding: Some(binding.clone()),
             ..Default::default()
         }));
         let mut pinned = make_inst(profile, "pinned");
@@ -1031,10 +1031,9 @@ mod tests {
             Some("unrelated-acp")
         );
         let link = disk.iter().find(|row| row.id == linked.id).unwrap();
-        assert_eq!(
-            link.agent_switch_undo.as_ref().unwrap().agent_session_id,
-            None
-        );
+        let undo = link.agent_switch_undo.as_ref().unwrap();
+        assert_eq!(undo.agent_session_id, None);
+        assert_eq!(undo.resume_intent, ResumeIntent::Default);
 
         parked
             .prior_tool_session_ids

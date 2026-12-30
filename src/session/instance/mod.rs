@@ -70,6 +70,7 @@ mod lifecycle;
 #[cfg(test)]
 mod managed_argv_parity;
 mod merge;
+pub use merge::tool_names_agent;
 mod omp;
 mod pane_status;
 mod polling;
@@ -751,9 +752,66 @@ impl AgentSwitchUndo {
         row.resume_intent = self.resume_intent.clone();
         row.resume_binding = self.resume_binding.clone();
     }
+
+    /// The native conversations [`Self::apply`] would name that a row other than `id` holds in
+    /// the same store.
+    pub fn native_ids_held_elsewhere<'a>(
+        &'a self,
+        rows: &'a [Instance],
+        id: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        let live = self
+            .agent_session_id
+            .as_deref()
+            .map(|sid| (sid, self.agent_session_binding.as_ref()));
+        let pinned = match &self.resume_intent {
+            ResumeIntent::Use(sid) => Some((sid.as_str(), self.resume_binding.as_ref())),
+            _ => None,
+        };
+        let held = move |(sid, binding): (&'a str, Option<&'a ConversationBinding>)| {
+            let source = binding
+                .filter(|binding| binding.provenance != ConversationProvenance::Unknown)
+                .and_then(|binding| binding.execution.as_ref());
+            rows.iter()
+                .filter(|peer| peer.id != id)
+                .any(|peer| {
+                    let own = (
+                        peer.agent_session_id.as_deref(),
+                        peer.agent_session_binding.as_ref(),
+                    );
+                    std::iter::once(own)
+                        .chain(peer.held_native_ids())
+                        .any(|(other, owner)| {
+                            other == Some(sid)
+                                && crate::session::capture::owner_excludes(source, owner, sid)
+                        })
+                })
+                .then_some(sid)
+        };
+        live.into_iter().chain(pinned).filter_map(held)
+    }
+
+    /// Drop native conversation `sid`, which another session owns now.
+    pub fn forget_native(&mut self, sid: &str) {
+        if self.agent_session_id.as_deref() == Some(sid) {
+            self.agent_session_id = None;
+            self.agent_session_binding = None;
+            self.pi_session_path = None;
+        }
+        if matches!(&self.resume_intent, ResumeIntent::Use(pinned) if pinned == sid) {
+            self.resume_intent = ResumeIntent::Default;
+            self.resume_binding = None;
+        }
+    }
 }
 
 impl Instance {
+    /// Every native conversation id this row holds, live or not.
+    pub fn named_native_ids(&self) -> impl Iterator<Item = &str> {
+        let held = self.held_native_ids().filter_map(|(id, _)| id);
+        self.agent_session_id.as_deref().into_iter().chain(held)
+    }
+
     /// Native conversation ids this row owns off its live fields: parked by a tool swap, or
     /// kept by an unfinished agent switch.
     pub(crate) fn held_native_ids(
