@@ -872,8 +872,7 @@ pub fn build_response(
             Some(AnswerValue::List(values)) => values.is_empty(),
             Some(_) => false,
         };
-        // Only a `__other` text stands in for a pick: agents with a `_custom` box
-        // still check `required` against their schema.
+        // Only `__other` replaces a pick: `_custom` agents still check `required`.
         if blank
             && questions.iter().any(|q| {
                 q.other_for.as_ref() == Some(&question.field_key)
