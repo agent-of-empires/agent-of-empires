@@ -216,7 +216,11 @@ pub fn response_deadline(response: &reqwest::Response) -> tokio::time::Instant {
         )
 }
 
-pub fn request_error(error: reqwest::Error) -> DaemonClientError {
+pub fn request_error(mut error: reqwest::Error) -> DaemonClientError {
+    // The query can hold what the user typed in a search.
+    if let Some(url) = error.url_mut() {
+        url.set_query(None);
+    }
     tracing::debug!(
         target: "daemon.client",
         ?error,

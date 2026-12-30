@@ -214,13 +214,15 @@ jobs:
         env:
           MSRV: ${{ steps.msrv.outputs.version }}
         run: cargo +"$MSRV" check --locked --workspace
+      # Without debug assertions, as a release builds; Clippy sees the debug build. xtask needs them.
       - name: Check the locked graph on rust-version (web)
         env:
           MSRV: ${{ steps.msrv.outputs.version }}
+          CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'false'
         run: |
           mkdir -p target/ci-web-dist
           printf '<!doctype html><title>aoe msrv placeholder</title>\n' > target/ci-web-dist/index.html
-          AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo +"$MSRV" check --locked --workspace --features web
+          AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo +"$MSRV" check --locked --workspace --exclude xtask --features web
 
   web-lint:
     name: Lint (web)

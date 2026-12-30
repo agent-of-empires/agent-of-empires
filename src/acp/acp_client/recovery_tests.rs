@@ -535,22 +535,59 @@ async fn rejected_prompt_over_the_runner_keeps_the_connection() {
     };
     let image_block = serde_json::json!({"type": "image", "data": "cG5n", "mimeType": "image/png"});
     let text_block = |text: &str| serde_json::json!({"type": "text", "text": text});
-    for (text, with_image, cancel_first, want_blocks) in [
-        ("retry me", false, false, vec![text_block("retry me")]),
+    let file = |mime: &str, data: &[u8]| AttachmentBlob {
+        id: "att-2".into(),
+        kind: PromptAttachmentKind::Resource,
+        mime_type: mime.into(),
+        name: Some("notes".into()),
+        data: data.to_vec(),
+    };
+    let resource =
+        |contents: serde_json::Value| serde_json::json!({"type": "resource", "resource": contents});
+    for (text, attachments, cancel_first, want_blocks) in [
+        ("retry me", vec![], false, vec![text_block("retry me")]),
         (
             "look at this",
-            true,
+            vec![image.clone()],
             false,
             vec![text_block("look at this"), image_block.clone()],
         ),
-        ("", true, false, vec![image_block.clone()]),
-        ("retry me", false, true, vec![text_block("retry me")]),
+        ("", vec![image.clone()], false, vec![image_block.clone()]),
+        ("retry me", vec![], true, vec![text_block("retry me")]),
+        (
+            "",
+            vec![file("text/markdown", b"# hi")],
+            false,
+            vec![resource(serde_json::json!(
+                {"uri": "attachment:///att-2", "text": "# hi", "mimeType": "text/markdown"}
+            ))],
+        ),
+        (
+            "",
+            vec![file("application/json", br#"{"a":1}"#)],
+            false,
+            vec![resource(serde_json::json!(
+                {"uri": "attachment:///att-2", "text": "{\"a\":1}", "mimeType": "application/json"}
+            ))],
+        ),
+        (
+            "",
+            vec![file("text/plain", b"hello")],
+            false,
+            vec![resource(serde_json::json!(
+                {"uri": "attachment:///att-2", "text": "hello", "mimeType": "text/plain"}
+            ))],
+        ),
+        (
+            "",
+            vec![file("text/plain", &[0xff, 0xfe])],
+            false,
+            vec![resource(serde_json::json!(
+                {"uri": "attachment:///att-2", "blob": "//4=", "mimeType": "text/plain"}
+            ))],
+        ),
     ] {
-        let attachments: &[AttachmentBlob] = if with_image {
-            std::slice::from_ref(&image)
-        } else {
-            &[]
-        };
+        let attachments = attachments.as_slice();
         let mut runner = Runner::new();
         let mut client = runner.attach(false).await;
         client.send_prompt(text, attachments).await.unwrap();

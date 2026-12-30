@@ -153,6 +153,7 @@ pub(super) enum ConnectMode {
         /// instead of suppressing it (imported session, empty store). See
         /// #2276.
         seed_history_replay: bool,
+        require_load: bool,
         /// Parent ACP session id to fork from. When set and the agent
         /// advertises the fork capability, the handshake sends
         /// `session/fork` instead of `session/new` / `session/load`.

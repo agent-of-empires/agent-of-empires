@@ -45,7 +45,7 @@ describe("Session MCP servers", () => {
 
     const dialog = await screen.findByRole("dialog", { name: "MCP servers" });
     expect((await within(dialog).findByTestId("mcp-toggle-docs")).textContent).toContain("Off, from global");
-    expect(within(dialog).getByText("Applies at next agent start.")).toBeTruthy();
+    expect(within(dialog).getByText("An idle session restarts to apply a change.")).toBeTruthy();
     expect(String(fetchSpy.mock.calls[0]![0])).toBe("/api/mcp/toggles?session=s1");
   });
 });

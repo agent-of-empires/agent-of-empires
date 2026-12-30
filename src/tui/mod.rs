@@ -25,6 +25,7 @@ pub(crate) mod remote_home;
 pub(crate) mod responsive;
 mod sandbox_login_poller;
 mod session_feed;
+pub(crate) mod session_state;
 pub mod settings;
 pub(crate) mod structured_view;
 mod suggestions;
