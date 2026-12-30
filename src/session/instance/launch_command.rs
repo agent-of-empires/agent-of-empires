@@ -2062,8 +2062,7 @@ impl Instance {
             // it. Legacy agents (1.x) mint a child id but have no capture path to
             // record it; current agents (2.x+) with the extension sidecar will
             // publish it via the sidecar if the user has the extension installed.
-            if agent.spans_agent_generations
-                && generation == crate::agents::AgentGeneration::Legacy
+            if agent.spans_agent_generations && generation == crate::agents::AgentGeneration::Legacy
             {
                 false
             } else {

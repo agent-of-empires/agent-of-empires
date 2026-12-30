@@ -634,7 +634,6 @@ impl DeclaredAgent {
             }
             definition.native_store = fallback.native_store;
             definition.argv_grammar = fallback.argv_grammar();
-
         } else {
             definition.native_store = None;
         }
