@@ -402,28 +402,44 @@ pub async fn terminal_attach_target(
             }
         }
     };
-    let Ok(lock) = state.instance_lock(&selected.id).await.try_lock_owned() else {
-        return attach_busy(ApiErrorCode::LifecycleLocked);
-    };
-    let response = tokio::task::spawn_blocking(move || {
-        let _guards = (namespace, lock);
-        match observe_terminal_attach_target(&state, &selected) {
-            Ok(target) => (
-                [
-                    (RUNTIME_EPOCH_HEADER, state.runtime.epoch()),
-                    ("cache-control", "no-store"),
-                ],
-                Json(target),
-            )
-                .into_response(),
-            Err(error) => attach_target_rejection(&state, &selected, error),
+    let namespace = Arc::new(namespace);
+    let selected = Arc::new(selected);
+    let deadline = tokio::time::Instant::now() + ATTACH_BUSY_LIMIT;
+    // The CLI cannot retry this: selecting by title again could find another Session.
+    let observed = loop {
+        let observed = match state.instance_lock(&selected.id).await.try_lock_owned() {
+            Ok(lock) => {
+                let (state, selected) = (state.clone(), selected.clone());
+                let guards = (namespace.clone(), lock);
+                tokio::task::spawn_blocking(move || {
+                    let _guards = guards;
+                    observe_terminal_attach_target(&state, &selected)
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.into()))
+            }
+            Err(_) => Err(AttachTargetBusy.into()),
+        };
+        match observed {
+            Err(error)
+                if error.is::<AttachTargetBusy>() && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(ATTACH_BUSY_POLL).await;
+            }
+            observed => break observed,
         }
-    })
-    .await;
-    response.unwrap_or_else(|error| {
-        tracing::warn!(target: "http.api.sessions", %error, "native attach admission task failed");
-        attach_target_unavailable()
-    })
+    };
+    match observed {
+        Ok(target) => (
+            [
+                (RUNTIME_EPOCH_HEADER, state.runtime.epoch()),
+                ("cache-control", "no-store"),
+            ],
+            Json(target),
+        )
+            .into_response(),
+        Err(error) => attach_target_rejection(&state, &selected, error),
+    }
 }
 
 fn attach_target_rejection(
@@ -490,6 +506,10 @@ fn ambiguous_attach_target() -> axum::response::Response {
         "More than one session matches. Specify its full ID.",
     )
 }
+
+/// Outlasts the Daemon's own reloads and status writes, which hold the same locks.
+const ATTACH_BUSY_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+const ATTACH_BUSY_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[derive(Debug, thiserror::Error)]
 #[error("Terminal attach admission is busy")]
@@ -1273,7 +1293,7 @@ mod tests {
                 ),
             )
             .await
-            .expect("admission must not wait for an exclusion");
+            .expect("admission must not wait long for an exclusion");
             assert_eq!(response.headers()[ERROR_CODE_HEADER], expected.as_str());
             assert!(state.profile_namespace.try_write().is_ok());
         };
@@ -1282,8 +1302,13 @@ mod tests {
         admit(ApiErrorCode::AttachSelectionBusy).await;
         drop(publication);
 
-        let _instance = state.instance_lock(&identifier).await.lock_owned().await;
+        let instance = state.instance_lock(&identifier).await.lock_owned().await;
         admit(ApiErrorCode::LifecycleLocked).await;
+
+        // Released after the first try; the row was never stored, so the next one gets that far.
+        tokio::join!(admit(ApiErrorCode::SessionNotFound), async {
+            drop(instance)
+        });
     }
 
     #[tokio::test]

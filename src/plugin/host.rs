@@ -195,6 +195,8 @@ fn session_status_changed_params(
 
 /// The plugin worker host, owned by the daemon for its lifetime.
 pub struct PluginHost {
+    /// Tells this host's workers from those of another Daemon start.
+    id: uuid::Uuid,
     api: Arc<HostApiState>,
     sandbox: Arc<dyn SandboxBackend>,
     workers_dir: PathBuf,
@@ -228,6 +230,7 @@ impl PluginHost {
         )?;
         api.start_errors = session_rpc.as_ref().map(|rpc| rpc.start_errors());
         Ok(Arc::new(Self {
+            id: uuid::Uuid::new_v4(),
             api: Arc::new(api),
             sandbox: Arc::new(NoSandbox),
             workers_dir,
@@ -417,6 +420,19 @@ impl PluginHost {
     /// Plugins whose worker used up its restarts.
     pub async fn crashed_workers(&self) -> HashSet<String> {
         self.state.lock().await.crashed.clone()
+    }
+
+    /// The worker of each active plugin of `registry` that can be asked now, by plugin id. Every start
+    /// has another name. A worker launched from another manifest is asked nothing, so it has none.
+    pub async fn worker_names(&self, registry: &PluginRegistry) -> HashMap<String, String> {
+        let table = self.state.lock().await;
+        let name = |plugin: &super::registry::LoadedPlugin| {
+            let worker = table.running.get(plugin.id())?;
+            let generation = worker.ui_generation?;
+            (worker.manifest_hash == plugin.manifest_hash)
+                .then(|| (plugin.id().to_owned(), format!("{}.{generation}", self.id)))
+        };
+        registry.active().filter_map(name).collect()
     }
 
     /// The UI mutation counter for one `(plugin, session)` scope. The action

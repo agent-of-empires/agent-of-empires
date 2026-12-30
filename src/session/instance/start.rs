@@ -1086,6 +1086,7 @@ impl Instance {
                         .and_then(|intent| intent.launch.as_mut())
                         .ok_or(LifecycleReservationError::Superseded)?
                         .receipt = Some(std::sync::Arc::clone(&receipt));
+                    row.sandbox_launch.clone_from(&self.sandbox_launch);
                     Ok(())
                 })?;
                 self.terminal_handoff
@@ -1131,6 +1132,7 @@ impl Instance {
                         LifecycleReservationError::Superseded
                     );
                     row.native_birth_checkpoint = Some(Box::new(checkpoint));
+                    row.sandbox_launch.clone_from(&self.sandbox_launch);
                     Ok(())
                 })?;
             }
@@ -1922,6 +1924,7 @@ preassign = true
             "default",
             *binding,
             child_session_id,
+            None,
             None,
         )
         .unwrap();
@@ -2785,6 +2788,144 @@ preassign = true
         }
     }
 
+    struct SandboxedFork {
+        row: Instance,
+        source: ConversationBinding,
+        source_transcript: std::path::PathBuf,
+        copied_transcript: std::path::PathBuf,
+        _transport: crate::session::test_support::EnvGuard,
+        _home: crate::session::test_support::AppDirGuard,
+        _root: tempfile::TempDir,
+    }
+
+    const SOURCE_LINES: &str = "{\"n\":1}\n{\"n\":2}\n";
+
+    /// A pending Claude fork whose parent is recorded in another sandbox's store.
+    fn sandboxed_claude_fork() -> SandboxedFork {
+        use super::super::test_helpers::*;
+        let root = tempfile::tempdir().unwrap();
+        let home = crate::session::test_support::isolate_app_dir_at(&root.path().join("app"));
+        let project = crate::session::test_support::project_dir(root.path());
+        let mut row = tool_instance("claude", &project);
+        row.sandbox_info = Some(test_sandbox("claude-fork", Some("/workspace/project")));
+        admit_sandbox_fixture(&row);
+        let volumes = row.build_container_config_for_test().unwrap().volumes;
+        let transport = install_container_transport(root.path(), "claude-fork", &volumes);
+        let bin = root.path().join("native-bin");
+        std::fs::copy(bin.join("prime-agent"), bin.join("claude")).unwrap();
+        let execution = row.resolve_native_execution(None).unwrap().binding;
+        let source_store = crate::session::config::container_config::sandbox_store_dir(
+            "claude",
+            &dirs::home_dir().unwrap().canonicalize().unwrap(),
+            None,
+            &Instance::new("source", &project).id,
+        )
+        .unwrap()
+        .unwrap();
+        let transcript = std::path::Path::new("projects")
+            .join(crate::session::capture::encode_claude_project_path(
+                "/workspace/project",
+            ))
+            .join(format!("{FORK_PARENT}.jsonl"));
+        let source_transcript = source_store.join(&transcript);
+        let copied_transcript = execution.stores[0].join(&transcript);
+        let source = ConversationBinding {
+            session_id: FORK_PARENT.into(),
+            execution: Some(ExecutionBinding {
+                stores: vec![source_store],
+                ..execution
+            }),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: Some(source_transcript.clone()),
+        };
+        row.resume_binding = Some(source.clone());
+        row.agent_session_id = Some(FORK_CHILD.into());
+        row.resume_intent = ResumeIntent::Fork {
+            from: FORK_PARENT.into(),
+        };
+        SandboxedFork {
+            row,
+            source,
+            source_transcript,
+            copied_transcript,
+            _transport: transport,
+            _home: home,
+            _root: root,
+        }
+    }
+
+    fn write_transcript(path: &std::path::Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_sandboxed_claude_fork_launches_from_a_copy_in_its_own_store() {
+        let mut fork = sandboxed_claude_fork();
+        let written = format!("{SOURCE_LINES}{{\"n\":");
+        write_transcript(&fork.source_transcript, &written);
+
+        fork.row.preflight_resume_launch().unwrap();
+        let prepared = fork
+            .row
+            .prepare_launch_command(fork.row.conversation_state())
+            .unwrap();
+
+        assert_forks_parent(prepared.command.as_deref().unwrap());
+        let read = |path| std::fs::read_to_string(path).unwrap();
+        assert_eq!(read(&fork.copied_transcript), SOURCE_LINES);
+        assert_eq!(read(&fork.source_transcript), written);
+        let rebound = prepared.canonical_conversation.unwrap().resume_binding;
+        let rebound = rebound.unwrap();
+        assert!(fork
+            .copied_transcript
+            .starts_with(&rebound.execution.as_ref().unwrap().stores[0]));
+        assert_eq!(rebound.transcript_path, None);
+        assert!(fork.row.retroactive_capture_excludes.contains(&rebound));
+
+        std::fs::remove_dir_all(&fork.source.execution.unwrap().stores[0]).unwrap();
+        fork.row.preflight_resume_launch().unwrap();
+        let again = fork
+            .row
+            .prepare_launch_command(fork.row.conversation_state())
+            .unwrap();
+        assert_forks_parent(again.command.as_deref().unwrap());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_sandboxed_claude_fork_that_cannot_copy_stays_pending() {
+        let mut fork = sandboxed_claude_fork();
+        fork.row.preflight_resume_launch().unwrap();
+        let launch = fork
+            .row
+            .prepare_launch_command(fork.row.conversation_state());
+        let error = format!("{:#}", launch.err().unwrap());
+        assert!(
+            error.contains("conversation folder no longer exists"),
+            "{error}"
+        );
+        assert!(matches!(fork.row.resume_intent, ResumeIntent::Fork { .. }));
+        assert_eq!(fork.row.resume_binding, Some(fork.source.clone()));
+
+        write_transcript(&fork.source_transcript, SOURCE_LINES);
+        let mut elsewhere = fork.row.clone();
+        let parent = elsewhere.resume_binding.as_mut().unwrap();
+        parent.execution.as_mut().unwrap().cwd = "/workspace/other".into();
+        assert!(elsewhere.preflight_resume_launch().is_err());
+        assert!(elsewhere
+            .prepare_launch_command(elsewhere.conversation_state())
+            .is_err());
+        assert!(!fork.copied_transcript.exists());
+
+        let retried = fork
+            .row
+            .prepare_launch_command(fork.row.conversation_state())
+            .unwrap();
+        assert_forks_parent(retried.command.as_deref().unwrap());
+    }
+
     #[test]
     #[serial_test::serial]
     fn an_unwritten_fork_reported_by_a_claude_takeover_forks_again() {
@@ -3004,6 +3145,45 @@ preassign = true
         row.commit_lifecycle_launch(&storage, generation, false, None)
             .unwrap();
         stores.map(|store| store.join("settings.json").exists())
+    }
+
+    /// A Daemon that dies before the commit leaves recovery the id of the launch that runs.
+    #[test]
+    #[serial_test::serial]
+    fn an_uncommitted_launch_already_replaced_the_sandbox_launch_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let Some(_tmux) = hook_launch_env(directory.path()) else {
+            return;
+        };
+        let record = |launch: &str| {
+            crate::session::test_support::sandbox_launch_record(directory.path(), launch)
+        };
+        row.sandbox_launch = Some(record("launch-1"));
+        super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        row.acquire_lifecycle_reservation(
+            &storage,
+            crate::session::LifecycleOperation::Launch,
+            Some(Status::Starting),
+        )
+        .unwrap();
+        let mut prepared = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        prepared.command = Some("exec sleep 60".into());
+        prepared.execution = None;
+        prepared.sandbox_launch = Some(record("launch-2"));
+        let name = row.tmux_session().unwrap().name().to_owned();
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        let _ = row
+            .spawn_prepared_launch(None, &storage, prepared)
+            .unwrap_or_else(|failure| panic!("{:#}", failure.error));
+
+        row.recover_native_birth_in(&storage).unwrap();
+        let stored = storage.load().unwrap().remove(0);
+        assert!(stored.lifecycle_reservation.is_none(), "recovery settled");
+        assert_eq!(stored.sandbox_launch, Some(record("launch-2")));
     }
 
     #[test]

@@ -714,12 +714,14 @@
         "tests/dictation-opening.spec.ts",
         "src/components/__tests__/TerminalComposeSheet.test.tsx",
         "src/lib/__tests__/terminalComposeDrafts.test.ts",
-        "src/lib/__tests__/speechRecorder.test.ts"
+        "src/lib/__tests__/speechRecorder.test.ts",
+        "src/lib/__tests__/wakeLock.test.ts"
       ],
       "components": [
         "web/src/components/Dictation.tsx",
         "web/src/hooks/useDictation.ts",
         "web/src/lib/speechRecorder.ts",
+        "web/src/lib/wakeLock.ts",
         "web/src/lib/speechWorklet.js",
         "web/src/components/TerminalComposeSheet.tsx"
       ],
@@ -1865,7 +1867,7 @@
         "web/src/lib/soundPlayer.ts",
         "web/src/App.tsx"
       ],
-      "notes": "Sounds are built in and fetched per event from `/api/sounds/{event}`. They play through one Web Audio context that each click or key press resumes, closed while a dictation records. Where `navigator.audioSession` exists (Safari), it runs only for the click that unlocks it and while a chime plays, as `ambient`, so that iOS does not pause other apps' music, and Voice mode leaves that type alone; a sound that comes before that first click stays silent and fires `onSoundBlocked` once. The tests fake the context, so they cover this logic, not a real browser's autoplay policy or App's toast. The Daemon plays the host sounds itself (`server::sound_cues`). An Idle entered from Stopped or Starting (a resume, a launch reaching its prompt, or a cancelled Retry's rollback) ended no turn and never sounds, as the server's idle push rule; an Idle after a turn does."
+      "notes": "Sounds are built in and fetched per event from `/api/sounds/{event}`. They play through one Web Audio context that each click or key press resumes, closed while a dictation records. Where `navigator.audioSession` exists (Safari), it runs only for the click that unlocks it and while a chime plays, as `ambient`, so that iOS does not pause other apps' music; a sound that comes before that first click stays silent and fires `onSoundBlocked` once. The tests fake the context, so they cover this logic, not a real browser's autoplay policy or App's toast. The Daemon plays the host sounds itself (`server::sound_cues`). An Idle entered from Stopped or Starting (a resume, a launch reaching its prompt, or a cancelled Retry's rollback) ended no turn and never sounds, as the server's idle push rule; an Idle after a turn does."
     },
     {
       "id": "notifications.linked-toasts",
@@ -2982,11 +2984,15 @@
       "id": "palette.category-tabs",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/command-palette/__tests__/CommandPalette.test.tsx"],
+      "specs": [
+        "src/components/command-palette/__tests__/CommandPalette.test.tsx",
+        "src/hooks/usePluginSearch.test.ts"
+      ],
       "components": [
         "web/src/components/command-palette/CommandPalette.tsx",
         "web/src/components/command-palette/Marked.tsx",
-        "web/src/components/command-palette/groups.ts"
+        "web/src/components/command-palette/groups.ts",
+        "web/src/hooks/usePluginSearch.ts"
       ]
     },
     {
@@ -3602,6 +3608,13 @@
         "web/src/lib/connectionState.ts"
       ],
       "notes": "The fetch on open and the rendered content are covered here; the refetch on a session UI revision change and an eager pane never fetching are covered by Vitest in src/components/plugin/__tests__/PluginSlots.test.tsx. Vitest also covers an open pane after a Daemon restart: it loads again, also when no plugin poll failed, and keeps its content when the same Daemon comes back. A first sessions read that follows a failed one counts as a possible restart, since no epoch was seen before it. A read dropped for a newer one, or refused for sign-in, does not count as failed."
+    },
+    {
+      "id": "phone-app.notification-tap",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/phone-app-links.spec.ts", "tests/plugin-pages.spec.ts", "src/lib/__tests__/phoneApp.test.tsx"],
+      "components": ["web/src/lib/phoneApp.ts", "web/src/lib/fileEditGuard.ts", "web/src/App.tsx"]
     },
     {
       "id": "plugins.page-back-focus",
@@ -4904,7 +4917,7 @@
         "web/src/components/plugin/PluginSlots.tsx",
         "web/src/lib/acpConfigOptions.ts"
       ],
-      "notes": "#6990: on a touch-only phone width (under 768px) the footer collapses Mode and the config controls into a mode chip and an Options chip that open bottom sheets, and a + button opens an Add to your message sheet: Attach (enabled while the agent takes attachments, with the accepted kinds), Mention a file and Run a command (both insert @ or / at the caret), Voice mode, then a From plugins group of the plugin composer actions. The desktop footer keeps @, / and the paperclip, and Voice mode sits in the + sheet on a phone, so that dictation fits the row beside Stop. Sheets render in a portal on body, so the composer collapse tab neither stacks over them nor makes them inert. Mode and Options sheets reuse the mode channel and config option setters, keep the confirmed value while a pick is pending, lock the provider mid-turn, show the plan line with usage and sign-in, and link to Settings > New Sessions. Each Session seeds a baseline from the first reported values seen in this page load; rows that differ read Changed since you opened this and the Options chip carries a dot until they return; permanent deletion clears the baseline. Chips, the + and mic buttons, and the defaults link meet the 44px phone tap target; at 390px and 360px the footer stays on one row with a long mode name and a mid-turn Stop, microphone and Send, with the Send later arrow left out mid-turn, and the mode chip truncates to fit. A logged-out Agent keeps its sign-in button in the footer, and the sign-in panel stays inside the viewport over a short sheet. The Send/Stop slot swap and 320px mid-turn layout are deferred to the rest of the + menu part of #6990. Sheets close on swipe down, backdrop tap and Escape, and return focus to their chip. Desktop, fine-pointer and wide touch layouts keep the existing footer; the pure row and baseline model is unit tested."
+      "notes": "#6990: on a touch-only phone width (under 768px) the footer collapses Mode and the config controls into a mode chip and an Options chip that open bottom sheets, and a + button opens an Add to your message sheet: Attach (enabled while the agent takes attachments, with the accepted kinds), Mention a file and Run a command (both insert @ or / at the caret), then a From plugins group of the plugin composer actions. The desktop footer keeps @, / and the paperclip. Sheets render in a portal on body, so the composer collapse tab neither stacks over them nor makes them inert. Mode and Options sheets reuse the mode channel and config option setters, keep the confirmed value while a pick is pending, lock the provider mid-turn, show the plan line with usage and sign-in, and link to Settings > New Sessions. Each Session seeds a baseline from the first reported values seen in this page load; rows that differ read Changed since you opened this and the Options chip carries a dot until they return; permanent deletion clears the baseline. Chips, the + and mic buttons, and the defaults link meet the 44px phone tap target; at 390px and 360px the footer stays on one row with a long mode name and a mid-turn Stop, microphone and Send, with the Send later arrow left out mid-turn, and the mode chip truncates to fit. A logged-out Agent keeps its sign-in button in the footer, and the sign-in panel stays inside the viewport over a short sheet. The Send/Stop slot swap and 320px mid-turn layout are deferred to the rest of the + menu part of #6990. Sheets close on swipe down, backdrop tap and Escape, and return focus to their chip. Desktop, fine-pointer and wide touch layouts keep the existing footer; the pure row and baseline model is unit tested."
     },
     {
       "id": "acp.model-default",
@@ -7788,42 +7801,12 @@
       "notes": "A Settings page that shows fields, none of which can differ per Profile, shows a dashed Same for every Profile chip with '<Page> can't be customized per Profile.' in place of the Profile picker, and the picker otherwise; a page with no schema fields, and Plugins, never shows the chip; CityHall shows neither (table in settingsRoutes.test.ts). Every page shows its intro line. Layout renders the Layout fields of any section, so theme.idle_decay_minutes (web_tab layout, Terminal app only) shows and saves to the selected Profile there, and Theme no longer shows it or the picker."
     },
     {
-      "id": "acp.voice-mode",
-      "kind": "vitest",
-      "risk": "medium",
-      "specs": [
-        "src/components/acp/__tests__/VoiceMode.test.tsx",
-        "src/components/acp/Composer.test.tsx",
-        "src/hooks/useAcpSession.test.ts",
-        "src/lib/__tests__/voiceLoop.test.ts",
-        "src/lib/__tests__/wakeLock.test.ts"
-      ],
-      "components": ["web/src/components/acp/VoiceMode.tsx", "web/src/lib/wakeLock.ts"],
-      "notes": "The composer's waveform button, on a phone Voice mode in the + sheet, opens a foreground hands-free loop over the Web Speech API: recognized speech is sent once the speaker has been quiet briefly, with an optional remember-in-browser Send when I pause toggle that restores the review-and-tap confirm step, the finished turn's reply is filtered (code, tables, links and paths become short cues) and chunked before speaking, and speaking returns the loop to listening. Auto-send stays suspended while the words on screen still end in a provisional suffix, and a phrase the engine never finalized is offered for review instead of being sent as its prefix. A blocked microphone, an offline session, a refused send, a cleared receipt, a removed or cleared queued command, or a turn with nothing speakable ends or re-arms the loop with the right state; a refusal after the send cleared the banner it replaced is reported as this turn's failure. The loop goes quiet while the page is hidden or the session view is covered, holding the reply until the panel is back in front, and a command queued behind a running turn waits for its own prompt to land and finish instead of reading the earlier turn, reading only the turn its own prompt starts even when a later prompt's reply lands first or replay renumbers the transcript. The panel holds a screen wake lock while the loop runs and its session is on screen, taken again after the page hides and returns, and a browser without the API or one that rejects the request still runs the loop. See docs/structured-view/interface.md#voice-mode."
-    },
-    {
       "id": "acp.dictation",
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/acp/Composer.test.tsx", "src/lib/acpDrafts.test.ts"],
       "components": ["web/src/components/acp/Composer.tsx", "web/src/hooks/useDictation.ts"],
       "notes": "While the composer's microphone listens and until the final text is in the field, Enter does not send, also mid-turn, and an arrow takes Send's place: it stops and sends the final text, or saves a recalled message; a failure, nothing heard or a cancel sends nothing, nor does Try again, and a box that closes before the final text says that nothing was sent. While an unconfirmed Clear or a pending Send later holds Send off, there is no arrow. Sending takes a failed dictation's Try again away. The agent's Stop stays, Escape ends dictation before it leaves a recalled message, leaving it or a Clear drops a pending final text and Try again, submitting the Speech server's setup saves no recalled message, and dictated text leaves a newer draft another tab stored, kept on the page and counted as a draft until Send. A Send later saved during a recording leaves the box and Try again to it, and a Send waiting on Clear goes once a dictation that changed nothing ends. terminal.dictation covers the recording itself."
-    },
-    {
-      "id": "acp.voice-mode-read-only",
-      "kind": "mocked-playwright",
-      "risk": "medium",
-      "specs": ["tests/voice-read-only.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/VoiceMode.tsx"],
-      "notes": "A read-only server still draws the composer's voice mode button, and opening the panel says the dashboard cannot send a command instead of listening: recognition is never started and no prompt is sent. acp.voice-mode covers the loop itself."
-    },
-    {
-      "id": "acp.voice-mode-refused-send",
-      "kind": "mocked-playwright",
-      "risk": "medium",
-      "specs": ["tests/voice-refused-send.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/VoiceMode.tsx"],
-      "notes": "A voice command the Daemon refuses reports that failure in the panel instead of waiting for a turn that never started, even when the banner an earlier refusal left carries the same words. acp.voice-mode covers the loop itself."
     },
     {
       "id": "settings.notifications.plugins",

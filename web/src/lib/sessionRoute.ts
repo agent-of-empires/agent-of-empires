@@ -68,6 +68,11 @@ export function loadedFocusSessionId(): string | null {
   return focusSessionOfUrl(navigation?.name || window.location.href);
 }
 
+export function currentPath(): string {
+  const { pathname, search, hash } = window.location;
+  return pathname + search + hash;
+}
+
 export const NAVIGATE_EVENT = "aoe-navigate";
 
 /** `path` must already be same-origin relative (see `isInternalHref`/`toInternalPath`). */

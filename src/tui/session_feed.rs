@@ -405,6 +405,8 @@ pub(crate) struct PreparedTerminal {
     pub tmux_name: String,
     pub recovery: Option<RecoveryPane>,
     pub input_pane: Option<crate::session::LegacyToolObservation>,
+    /// A plugin page's view is open, but its plugin didn't take the link to show.
+    pub link_refused: bool,
 }
 
 pub(crate) struct RecoveryPane {
@@ -2197,6 +2199,36 @@ impl SessionFeed {
         Ok(NativePreparation { lease, result })
     }
 
+    /// Asks the Daemon what each of `pages` finds for `query`.
+    pub(crate) fn search_plugin_pages(
+        &self,
+        pages: &[crate::tui::dialogs::SearchPage],
+        query: &str,
+    ) -> crate::tui::dialogs::PendingAnswers {
+        let (sender, answers) = std::sync::mpsc::channel();
+        let mut requests = tokio::task::JoinSet::new();
+        let control = self.quit_control.borrow();
+        let client = control.as_ref().map(|control| control.client.clone());
+        for (index, page) in pages.iter().cloned().enumerate() {
+            let Some(client) = client.clone() else { break };
+            let (sender, query) = (sender.clone(), query.to_owned());
+            requests.spawn(crate::task_util::supervise(
+                "tui.plugin_search",
+                crate::task_util::PanicPolicy::Log,
+                async move {
+                    let found = client
+                        .search_plugin_page(&page.plugin_id, &page.id, &query)
+                        .await;
+                    if let Err(error) = &found {
+                        tracing::debug!(target: "tui.plugin_ui", plugin = %page.plugin_id, page = %page.id, %error, "plugin search failed");
+                    }
+                    let _ = sender.send((index, found.ok()));
+                },
+            ));
+        }
+        crate::tui::dialogs::PendingAnswers::new(answers, requests)
+    }
+
     /// Start the program of a plugin page or the home terminal, or find the running one. It
     /// belongs to no session, so it doesn't wait in a session's queue.
     pub(crate) fn open_plugin_page(
@@ -2205,6 +2237,7 @@ impl SessionFeed {
         size: Option<(u16, u16)>,
         restart: bool,
         only_if_running: bool,
+        link: Option<String>,
     ) -> anyhow::Result<NativePreparation> {
         let generation = self.native_grant.load(Ordering::SeqCst);
         anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
@@ -2236,23 +2269,25 @@ impl SessionFeed {
                         only_if_running,
                     };
                     let shell = client.open_home_terminal(&body).await;
-                    shell.map(|shell| (shell.tmux_session, shell.input_pane))
+                    shell.map(|shell| (shell.tmux_session, shell.input_pane, false))
                 } else {
                     let body = crate::daemon::PluginPageTerminalBody {
                         size,
                         restart,
                         only_if_running,
+                        link,
                     };
                     let view = client
                         .open_plugin_page_terminal(&page.plugin_id, &page.id, &body)
                         .await;
-                    view.map(|view| (view.tmux_session, view.input_pane))
+                    view.map(|view| (view.tmux_session, view.input_pane, view.link_refused))
                 };
                 let opened = opened
-                    .map(|(tmux_name, input_pane)| PreparedTerminal {
+                    .map(|(tmux_name, input_pane, link_refused)| PreparedTerminal {
                         tmux_name,
                         recovery: None,
                         input_pane,
+                        link_refused,
                     })
                     .map_err(|error| error.to_string());
                 let _ = ready.send(opened);
@@ -2593,6 +2628,7 @@ impl SessionFeed {
                                     tmux_name: outcome.tmux_session,
                                     recovery,
                                     input_pane: outcome.input_pane,
+                                    link_refused: false,
                                 })
                             });
                             let _ = terminal.send(ready.map_err(str::to_owned));
