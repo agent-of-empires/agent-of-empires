@@ -5,7 +5,7 @@ use crate::acp::acp_client::{control, AcpClient, CancelGrace, SdkTestOptions, Se
 use crate::acp::control_protocol::{ControlBody, PromptCompletedMarker};
 use crate::acp::establishment::NativeRequestScope;
 use crate::acp::event_sender::EventScope;
-use crate::acp::event_store::AttachmentBlob;
+use crate::acp::event_store::{AttachmentBlob, StoredEvent};
 use crate::acp::protocol::{AcpOriginalRequestResult, AcpPromptObservation, AcpPromptWindowId};
 use crate::acp::runner_lifecycle::RunnerIdentity;
 use crate::acp::state::{Event, NativeEventOrigin};
@@ -124,6 +124,29 @@ impl Runner {
 
     fn state(&self) -> Arc<SessionState> {
         self.actual().test_session_state()
+    }
+
+    async fn advance_tool_pane_generation(&self, scope: &ManagedScope) -> u64 {
+        let mut row = scope
+            .state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == self.client.id)
+            .unwrap()
+            .clone();
+        let generation = {
+            let storage = crate::session::Storage::open_reference(&row.source_profile).unwrap();
+            let _lifecycle = storage.acquire_instance_lifecycle_lock(&row.id).unwrap();
+            row.advance_auxiliary_generation_in(&storage).unwrap()
+        };
+        let mut rows = scope.state.instances.write().await;
+        *rows
+            .iter_mut()
+            .find(|row| row.id == self.client.id)
+            .unwrap() = row;
+        generation
     }
 
     async fn assert_owner(&self) -> RunnerIdentity {
@@ -532,22 +555,29 @@ impl Runner {
         }
     }
 
-    async fn finish_cancel(&mut self, grace: &CancelGrace, start: usize) {
-        self.no_terminal_before(grace.deadline - Duration::from_millis(1))
-            .await;
+    async fn finish_cancel(
+        &mut self,
+        grace: &CancelGrace,
+        start: usize,
+        prefix: u64,
+    ) -> StoredEvent {
         self.stopped_since(start, "agent_unresponsive").await;
-        let actual = self.actual();
-        bounded(actual.observe_sdk_task()).await.unwrap();
-        let stored = self.store.replay_from(&self.client.id, 0).unwrap();
-        let terminals: Vec<_> = stored.iter().filter(|stored| {
-            matches!(stored.event.as_ref(), Event::Stopped { reason, .. } if reason == "agent_unresponsive")
-        }).collect();
-        assert_eq!(
-            terminals.len(),
-            1,
+        bounded(self.actual().observe_sdk_task()).await.unwrap();
+        self.shutdown().await;
+        let mut terminals = self
+            .store
+            .replay_from(&self.client.id, prefix)
+            .unwrap()
+            .into_iter()
+            .filter(|stored| {
+                matches!(stored.event.as_ref(), Event::Stopped { reason, .. } if reason == "agent_unresponsive")
+            });
+        let terminal = terminals.next().expect("escalation persists its terminal");
+        assert!(
+            terminals.next().is_none(),
             "the retained turn escalates exactly once"
         );
-        let operation = terminals[0]
+        let operation = terminal
             .metadata
             .operation
             .expect("the retained cancel operation owns escalation");
@@ -559,9 +589,7 @@ impl Runner {
             operation.outcome, None,
             "timeout cannot forge a positive Native result"
         );
-        assert_eq!(terminals[0].metadata.native_prompt_id, None);
-        self.client.shutdown().await.unwrap();
-        self.drain_observer();
+        assert_eq!(terminal.metadata.native_prompt_id, None);
         assert_eq!(
             self.events
                 .iter()
@@ -570,6 +598,7 @@ impl Runner {
                 .count(),
             1
         );
+        terminal
     }
 
     async fn shutdown(&mut self) {
@@ -990,7 +1019,7 @@ async fn cancelling_turn_recovers_with_only_the_original_grace_remaining() {
     with_managed(|scope| {
         Box::pin(async move {
             let mut runner = Runner::new(scope).await;
-            let _original = runner.start("cancel before control recovery").await;
+            let original = runner.start("cancel before control recovery").await;
             let state = runner.state();
             let start = runner.events.len();
             let sent = runner.cancel().await;
@@ -1016,7 +1045,10 @@ async fn cancelling_turn_recovers_with_only_the_original_grace_remaining() {
             );
             runner.client.test_flush_commands().await;
             runner.assert_cancel_grace(&grace).await;
-            runner.finish_cancel(&grace, start).await;
+            runner
+                .no_terminal_before(grace.deadline - Duration::from_millis(1))
+                .await;
+            runner.finish_cancel(&grace, start, original.prefix).await;
         })
     })
     .await;
@@ -1134,28 +1166,8 @@ async fn active_turn_can_be_cancelled_and_force_stopped_after_tool_pane_generati
                 })
                 .await
                 .unwrap();
-            let mut row = scope
-                .state
-                .instances
-                .read()
-                .await
-                .iter()
-                .find(|row| row.id == runner.client.id)
-                .unwrap()
-                .clone();
-            let generation = {
-                let storage = crate::session::Storage::open_reference(&row.source_profile).unwrap();
-                let _lifecycle = storage.acquire_instance_lifecycle_lock(&row.id).unwrap();
-                row.advance_auxiliary_generation_in(&storage).unwrap()
-            };
+            let generation = runner.advance_tool_pane_generation(scope).await;
             assert!(generation > original.origin.generation);
-            {
-                let mut rows = scope.state.instances.write().await;
-                *rows
-                    .iter_mut()
-                    .find(|row| row.id == runner.client.id)
-                    .unwrap() = row;
-            }
             drop(gate);
             assert!(bounded(rejected).await.unwrap().is_err());
             assert_eq!(actual.turns().current(), Some(turn));
@@ -1218,6 +1230,110 @@ async fn active_turn_can_be_cancelled_and_force_stopped_after_tool_pane_generati
                 ],
             );
             runner.shutdown().await;
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
+    use crate::acp::establishment::EstablishmentRefusal;
+    use crate::acp::state::AgentName;
+    use crate::process::worker_registry::RegistryBusy;
+
+    with_managed(|scope| {
+        Box::pin(async move {
+            let mut runner = Runner::new(scope).await;
+            let original = runner.start("cancel ignored across pane closure").await;
+            let state = runner.state();
+            let actual = runner.actual();
+            let turn = actual.turns().current().unwrap();
+            let start = runner.events.len();
+            let sent = runner.cancel().await;
+            runner
+                .event_since(start, |event| {
+                    matches!(event, Event::CancelRequested { .. })
+                })
+                .await;
+            let grace = armed(&state).await;
+            let accepted = grace.scope.as_ref().unwrap();
+            assert_eq!(accepted.scope, sent);
+            assert_eq!(accepted.origin(), Some(original.origin));
+            assert_ne!(accepted.correlation(), original.scope.correlation());
+            assert_eq!(grace.turn, state.terminal_claim.current_turn());
+
+            let generation = runner.advance_tool_pane_generation(scope).await;
+            assert!(generation > original.origin.generation);
+            runner.barrier().await;
+            bounded(async {
+                loop {
+                    match accepted.try_effect_guard() {
+                        Err(error) if error.is::<RegistryBusy>() => {}
+                        Err(error) => {
+                            assert!(matches!(
+                                error.downcast_ref::<EstablishmentRefusal>(),
+                                Some(EstablishmentRefusal::Superseded)
+                            ));
+                            break;
+                        }
+                        Ok(_) => panic!("a stale Cancel cannot authorize another Native effect"),
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert_eq!(runner.assert_owner().await, original.origin.owner.unwrap());
+            assert_eq!(actual.turns().current(), Some(turn));
+            assert!(!state.terminal_claim.claimed());
+            let mut durable = runner
+                .store
+                .control_cache()
+                .seed(
+                    &runner.store,
+                    &runner.client.id,
+                    AgentName("codex".into()),
+                    None,
+                )
+                .unwrap()
+                .state;
+            assert!(durable.turn_active && durable.cancelling);
+
+            // The peer never completed the prompt. Expire the original grace
+            // only after the pane closure has committed.
+            tokio::time::pause();
+            let now = Instant::now();
+            assert!(now < grace.deadline);
+            tokio::time::advance(grace.deadline - now).await;
+            tokio::time::resume();
+
+            let terminal = runner.finish_cancel(&grace, start, original.prefix).await;
+            let metadata = &terminal.metadata;
+            assert_eq!(metadata.scope, EventScope::OperationCurrent);
+            let origin = metadata.native_origin.unwrap();
+            assert_eq!(origin.generation, generation);
+            assert_eq!(origin.attempt_id, original.origin.attempt_id);
+            assert_eq!(origin.producer, original.origin.producer);
+            assert_eq!(origin.owner, original.origin.owner);
+            assert_eq!(
+                metadata.prompt_observation,
+                Some(AcpPromptObservation::Written {
+                    window_id: original.window
+                })
+            );
+            durable
+                .apply_scoped_event(terminal.seq, terminal.event.as_ref(), metadata)
+                .unwrap();
+            assert!(!durable.turn_active && !durable.cancelling);
+            assert_eq!(
+                runner.native.requests(),
+                [
+                    "initialize",
+                    "session/new",
+                    "session/prompt",
+                    "session/cancel"
+                ],
+            );
         })
     })
     .await;

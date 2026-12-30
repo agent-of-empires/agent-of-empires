@@ -146,6 +146,8 @@ pub struct AcpBroadcastFrame {
     pub native_origin: Option<crate::acp::state::NativeEventOrigin>,
     /// Original Native request identity for in-process view reduction. Never serialized.
     pub(crate) native_prompt_id: Option<i64>,
+    /// Prompt settled by the submitted Stop; private to in-process view reduction.
+    pub(crate) stopped_prompt: Option<crate::acp::establishment::NativeOperationCorrelation>,
     pub availability_denial: bool,
     pub host_action: bool,
     pub native_autonomous: Option<Arc<crate::acp::event_sender::NativeAutonomousMetadata>>,
@@ -177,6 +179,7 @@ impl AcpBroadcastFrame {
             native_origin: self.native_origin,
             native_prompt_id: self.native_prompt_id,
             operation: self.operation,
+            stopped_prompt: self.stopped_prompt,
             prompt_observation: self.prompt_observation,
             output_uncertainty: self.output_uncertainty,
             clear_after_seq: self.clear_after_seq,
@@ -218,6 +221,7 @@ impl AcpBroadcastFrame {
             resource_ref: metadata.resource_ref,
             native_origin: metadata.native_origin,
             native_prompt_id: metadata.native_prompt_id,
+            stopped_prompt: metadata.stopped_prompt,
             availability_denial: metadata.availability_denial,
             host_action: metadata.host_action,
             native_autonomous: metadata.native_autonomous.clone(),
@@ -297,6 +301,7 @@ impl<'de> Deserialize<'de> for AcpBroadcastFrame {
             resource_ref: w.resource_ref,
             native_origin: None,
             native_prompt_id: None,
+            stopped_prompt: None,
             availability_denial: false,
             host_action: false,
             native_autonomous: None,

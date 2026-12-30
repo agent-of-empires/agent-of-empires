@@ -121,7 +121,7 @@ fn observe_select_win(command: bool) {
     });
 }
 
-const AUTHORITY_RECHECK: Duration = Duration::from_millis(10);
+pub(super) const AUTHORITY_RECHECK: Duration = Duration::from_millis(10);
 
 enum ShutdownAuthority {
     Current,
@@ -182,6 +182,7 @@ struct Turn {
     scope: Option<NativeRequestContext>,
     correlation: Option<NativeOperationCorrelation>,
     stop_scope: Option<NativeRequestContext>,
+    exact_stop_submitted: bool,
     sender: EventSender,
     result_current: bool,
     native_output_uncertain: bool,
@@ -507,6 +508,7 @@ impl Session {
             scope: scope.clone(),
             correlation,
             stop_scope: None,
+            exact_stop_submitted: false,
             sender,
             result_current: true,
             native_output_uncertain: false,
@@ -1175,6 +1177,7 @@ impl Session {
                 }
                 if turn.stop_scope.is_none() {
                     turn.stop_scope = scope;
+                    turn.exact_stop_submitted = expect == Some(turn.identity);
                 }
                 if let Some(reply) = respond_to {
                     let _ = reply.send(Ok(CancelOutcome::Requested));
@@ -1194,6 +1197,7 @@ impl Session {
                     return Ok(Flow::Continue);
                 }
                 turn.stop_scope = scope;
+                turn.exact_stop_submitted = true;
                 turn.flags.force_stopped = true;
                 turn.flags.shutdown = true;
                 let _ = respond_to.send(Ok(ForceStopOutcome::Active));
@@ -1578,32 +1582,35 @@ impl Session {
                 });
             }
 
-            // A host stop is not a Native prompt response. Project it with the
-            // submitted stop operation, not the prompt's older generation.
-            let (sender, scope) = match &turn.stop_scope {
-                Some(scope) if turn.flags.force_stopped || turn.flags.agent_unresponsive => {
-                    let scope = Some(scope.clone());
-                    let mut sender = scoped_sender(&shared, native, &scope);
-                    if let Some(window_id) = shared
-                        .connection_state
-                        .native_prompt_window
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .filter(|window| window.epoch == turn.epoch)
-                        .and_then(|window| window.id)
-                    {
-                        sender.set_native_stop_window(window_id);
+            // A host stop is not a Native prompt response. Only the terminal
+            // can use the submitted Stop's scope; preceding events keep theirs.
+            let stop_scope = if turn.flags.force_stopped || turn.flags.agent_unresponsive {
+                let qualify = turn.exact_stop_submitted
+                    && crate::acp::operation_effect::ControlKind::Stopped(reason)
+                        .is_submitted_stop_terminal();
+                match (qualify, turn.stop_scope.as_ref()) {
+                    (true, Some(stop)) => {
+                        let Some(terminal) = turn.scope.as_ref().and_then(|original| {
+                            stop.clone().with_submitted_stop_terminal(
+                                original,
+                                shared.terminal_claim.clone(),
+                                turn.terminal_epoch,
+                            )
+                        }) else {
+                            return false;
+                        };
+                        Some(terminal)
                     }
-                    (sender, scope)
+                    (_, stop) => stop.cloned(),
                 }
-                _ => (turn.sender, turn.scope.clone()),
+            } else {
+                None
             };
             if !shared
                 .publish_terminal(
                     turn.terminal_epoch,
-                    sender,
-                    scope,
+                    (turn.sender, turn.scope.clone()),
+                    stop_scope,
                     reason.into(),
                     std::mem::take(&mut turn.preceding),
                     turn.flags.result_observed,

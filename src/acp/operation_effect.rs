@@ -92,6 +92,10 @@ impl<'a> ControlKind<'a> {
         }
     }
 
+    pub(super) fn is_submitted_stop_terminal(self) -> bool {
+        matches!(self, Self::Stopped("agent_unresponsive" | "user_forced"))
+    }
+
     fn is_terminal(self) -> bool {
         matches!(self, Self::Diagnostic | Self::Stopped(_))
     }
@@ -341,6 +345,20 @@ impl OperationEffects {
             } else {
                 ControlEffect::Historical
             };
+        }
+
+        if let Some(prompt) = metadata.stopped_prompt {
+            if metadata.scope != EventScope::OperationCurrent
+                || !kind.is_submitted_stop_terminal()
+                || self.active != Some(prompt)
+            {
+                return ControlEffect::Historical;
+            }
+            // The Stop's own correlation is not a Native result. It ends only
+            // the already admitted prompt named by the durable host terminal.
+            self.active = None;
+            self.diagnostic = None;
+            return ControlEffect::Outcome;
         }
 
         if kind.is_terminal() {

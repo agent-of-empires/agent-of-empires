@@ -613,57 +613,68 @@ impl Shared {
     }
 
     /// A claimed terminal must reach the drain even if SDK teardown cancels its caller.
-    /// `owner` is the turn this terminal ends, read before a newer turn could begin.
+    /// `turn` is the terminal epoch, read before a newer turn could begin.
     pub(super) async fn publish_terminal(
         self: &Arc<Self>,
         turn: u64,
-        mut sender: EventSender,
-        scope: Option<crate::acp::establishment::NativeRequestContext>,
+        original: (EventSender, Option<NativeRequestContext>),
+        stop_scope: Option<NativeRequestContext>,
         reason: String,
         preceding: Vec<Event>,
         result_observed: bool,
     ) -> bool {
         let shared = Arc::clone(self);
         let publication = tokio::spawn(async move {
+            use super::command_loop::{publish_scoped, publish_submitted_stop, scoped_sender};
             let _publication = shared.state.publication.lock().await;
             if shared.terminal_claim.claimed_turn() != Some(turn) {
                 return false;
             }
-            for event in preceding.into_iter().chain(std::iter::once(Event::Stopped {
-                reason,
-                initiator: None,
-            })) {
-                if matches!(event, Event::Stopped { .. }) {
-                    let window_id = scope.as_ref().and_then(|scope| {
-                        shared
-                            .connection_state
-                            .native_prompt_window
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .filter(|window| {
-                                scope.correlation() == Some(window.correlation)
-                                    && scope.origin() == Some(window.origin)
-                            })
-                            .and_then(|window| window.id)
-                    });
-                    if let Some(window_id) = window_id {
-                        sender.set_native_stop_window(window_id);
-                    }
-                }
+            let native = shared.control.is_some();
+            let (sender, scope) = original;
+            for event in preceding {
                 shared.observe_turn_text(&event);
-                if !super::command_loop::publish_scoped(
-                    &shared,
-                    shared.control.is_some(),
-                    &scope,
-                    &sender,
-                    event,
-                    !result_observed,
-                )
-                .await
+                if !publish_scoped(&shared, native, &scope, &sender, event, !result_observed).await
                 {
                     return false;
                 }
+            }
+            let window_id = scope.as_ref().and_then(|scope| {
+                shared
+                    .connection_state
+                    .native_prompt_window
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|window| {
+                        scope.correlation() == Some(window.correlation)
+                            && scope.origin() == Some(window.origin)
+                    })
+                    .and_then(|window| window.id)
+            });
+            let (mut sender, scope) = if stop_scope.is_some() {
+                (scoped_sender(&shared, native, &stop_scope), stop_scope)
+            } else {
+                (sender, scope)
+            };
+            if let Some(window_id) = window_id {
+                sender.set_native_stop_window(window_id);
+            }
+            let event = Event::Stopped {
+                reason,
+                initiator: None,
+            };
+            shared.observe_turn_text(&event);
+            let published = match scope.as_ref() {
+                Some(context) if context.is_submitted_stop_terminal() => {
+                    publish_submitted_stop(&shared, context, &sender, event).await
+                }
+                _ => {
+                    publish_scoped(&shared, native, &scope, &sender, event, !result_observed).await
+                }
+            };
+            if !published {
+                return false;
             }
             #[cfg(any(test, debug_assertions))]
             {

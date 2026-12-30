@@ -129,6 +129,9 @@ pub struct EventMetadata {
     pub reported_session_id: Option<agent_client_protocol::v1::schema::SessionId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation: Option<AcpOperationMetadata>,
+    /// An admitted prompt ended by the exact submitted Stop, not an adapter outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_prompt: Option<super::establishment::NativeOperationCorrelation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_observation: Option<AcpPromptObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -161,6 +164,7 @@ impl EventMetadata {
             native_prompt_id: None,
             reported_session_id: None,
             operation: None,
+            stopped_prompt: None,
             prompt_observation: None,
             output_uncertainty: None,
             clear_after_seq: None,
@@ -212,6 +216,7 @@ impl EventMetadata {
         if let Some(autonomous) = self.native_autonomous.as_mut() {
             Arc::make_mut(autonomous).qualified = false;
         }
+        self.stopped_prompt = None;
         self.availability_denial = false;
     }
 
@@ -220,6 +225,7 @@ impl EventMetadata {
             && self.native_prompt_id.is_none()
             && self.reported_session_id.is_none()
             && self.operation.is_none()
+            && self.stopped_prompt.is_none()
             && self.prompt_observation.is_none()
             && self.output_uncertainty.is_none()
             && self.clear_after_seq.is_none()
@@ -323,6 +329,30 @@ impl EventMetadata {
         unavailable: Option<(AcpConnectionUnavailability, Option<NativeEventSubject>)>,
         resource_matches: bool,
     ) -> anyhow::Result<()> {
+        if let Some(prompt) = self.stopped_prompt {
+            anyhow::ensure!(
+                kind.is_submitted_stop_terminal()
+                    && self.scope == EventScope::OperationCurrent
+                    && self.operation.is_some_and(|stop| {
+                        stop.correlation != prompt && stop.outcome.is_none()
+                    })
+                    && self.native_origin.is_some_and(|origin| {
+                        origin
+                            .owner
+                            .is_some_and(|owner| owner.birth_fingerprint.is_some())
+                    })
+                    && self.native_prompt_id.is_none()
+                    && self.output_uncertainty.is_none()
+                    && matches!(
+                        self.prompt_observation,
+                        None | Some(AcpPromptObservation::Written { .. })
+                    )
+                    && !self.host_action
+                    && !self.availability_denial
+                    && self.native_autonomous.is_none(),
+                "invalid admitted prompt settlement by a submitted Stop"
+            );
+        }
         anyhow::ensure!(
             self.autonomous_rate_limit.is_none()
                 || (self.host_action
@@ -1923,6 +1953,7 @@ impl EventSender {
                     correlation,
                     outcome: None,
                 }),
+            stopped_prompt: None,
             prompt_observation: None,
             output_uncertainty: None,
             clear_after_seq: None,

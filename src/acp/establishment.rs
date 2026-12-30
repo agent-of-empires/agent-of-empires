@@ -774,6 +774,34 @@ pub struct NativeRequestContext {
     pub receipt: Option<std::sync::Arc<NativeEstablishmentReceipt>>,
     observation: Option<NativeSessionEffectCache>,
     callback: Option<NativeCallbackContext>,
+    stop_terminal: Option<std::sync::Arc<SubmittedStopTerminal>>,
+}
+
+#[derive(Clone)]
+struct SubmittedStopTerminal {
+    claim: std::sync::Arc<super::acp_client::lifecycle::TerminalClaim>,
+    epoch: u64,
+    prompt: NativeOperationCorrelation,
+}
+
+impl std::fmt::Debug for SubmittedStopTerminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubmittedStopTerminal")
+            .field("epoch", &self.epoch)
+            .field("prompt", &self.prompt)
+            .finish_non_exhaustive()
+    }
+}
+
+type NativeEffectGuard<'a> = (
+    crate::session::StorageFlock,
+    crate::process::worker_registry::RegistryGuard<'a>,
+);
+
+pub(super) struct StopTerminalGuard<'a> {
+    _effect: NativeEffectGuard<'a>,
+    pub origin: super::state::NativeEventOrigin,
+    pub prompt: NativeOperationCorrelation,
 }
 
 #[derive(Debug, Clone)]
@@ -1143,6 +1171,7 @@ impl NativeRequestContext {
             receipt,
             observation: None,
             callback: None,
+            stop_terminal: None,
         }
     }
 
@@ -1171,6 +1200,7 @@ impl NativeRequestContext {
             receipt: Some(receipt),
             observation: Some(NativeSessionEffectCache { fence, original }),
             callback: None,
+            stop_terminal: None,
         })
     }
 
@@ -1253,6 +1283,7 @@ impl NativeRequestContext {
                 target_session_id,
                 fence,
             }),
+            stop_terminal: None,
         })
     }
 
@@ -1432,7 +1463,71 @@ impl NativeRequestContext {
             .receipt
             .as_deref()
             .ok_or(EstablishmentRefusal::Unconfirmed)?;
-        permission.session.lock_effect_guard(receipt, true, true)
+        permission
+            .session
+            .lock_effect_guard(receipt, true, true)
+            .map(|(guard, _, _)| guard)
+    }
+
+    /// Bind one host terminal to the exact local turn after Stop was submitted.
+    /// The frozen operation scope still governs all wire writes.
+    pub(super) fn with_submitted_stop_terminal(
+        mut self,
+        original: &Self,
+        claim: std::sync::Arc<super::acp_client::lifecycle::TerminalClaim>,
+        epoch: u64,
+    ) -> Option<Self> {
+        let prompt = original.correlation()?;
+        if !self.continues_turn(original) || self.correlation()? == prompt {
+            return None;
+        }
+        self.stop_terminal = Some(std::sync::Arc::new(SubmittedStopTerminal {
+            claim,
+            epoch,
+            prompt,
+        }));
+        Some(self)
+    }
+
+    pub(super) fn is_submitted_stop_terminal(&self) -> bool {
+        self.stop_terminal.is_some()
+    }
+
+    /// A host terminal may follow its unchanged turn across an auxiliary
+    /// generation. The drain keeps both exclusions through the durable append.
+    pub(super) fn stop_terminal_guard(
+        &self,
+        nonblocking: bool,
+    ) -> anyhow::Result<StopTerminalGuard<'_>> {
+        let terminal = self
+            .stop_terminal
+            .as_ref()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let NativeRequestScope::Operation { permission } = &self.scope else {
+            anyhow::bail!(EstablishmentRefusal::Unconfirmed);
+        };
+        let receipt = self
+            .receipt
+            .as_deref()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let original = self.origin().ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let (effect, context, generation) =
+            permission
+                .session
+                .lock_effect_guard(receipt, nonblocking, true)?;
+        anyhow::ensure!(
+            terminal.claim.claimed_turn() == Some(terminal.epoch),
+            EstablishmentRefusal::Superseded
+        );
+        Ok(StopTerminalGuard {
+            _effect: effect,
+            origin: super::state::NativeEventOrigin {
+                context,
+                generation,
+                ..original
+            },
+            prompt: terminal.prompt,
+        })
     }
 
     pub fn try_effect_guard(
@@ -2206,23 +2301,26 @@ impl NativeSessionPermission {
         storage: &Storage,
     ) -> anyhow::Result<bool> {
         Self::admit_row(row)?;
-        self.matches_generation(receipt, row, storage, false)
+        Ok(self
+            .matching_context(receipt, row, storage, false)?
+            .is_some())
     }
 
-    fn matches_generation(
+    fn matching_context(
         &self,
         receipt: &NativeEstablishmentReceipt,
         row: &Instance,
         storage: &Storage,
         continue_turn: bool,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<NativeEventContext>> {
         if self.profile_identity != storage.bound_profile_identity()?
             || !(self.generation == row.lifecycle_generation
                 || continue_turn && self.generation < row.lifecycle_generation)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let mut current = receipt.current_applied_postimage(row, storage, &self.owner)?;
+        let context = current.context;
         if self.generation < row.lifecycle_generation {
             current.context = NativeEventContext::capture_identity(
                 &row.id,
@@ -2231,7 +2329,7 @@ impl NativeSessionPermission {
                 storage,
             )?;
         }
-        Ok(self.postimage == current)
+        Ok((self.postimage == current).then_some(context))
     }
 
     /// Build the physical route from this permission's frozen generation and
@@ -2260,6 +2358,7 @@ impl NativeSessionPermission {
         crate::process::worker_registry::RegistryGuard<'a>,
     )> {
         self.lock_effect_guard(receipt, false, false)
+            .map(|(guard, _, _)| guard)
     }
 
     pub fn try_effect_guard<'a>(
@@ -2270,6 +2369,7 @@ impl NativeSessionPermission {
         crate::process::worker_registry::RegistryGuard<'a>,
     )> {
         self.lock_effect_guard(receipt, true, false)
+            .map(|(guard, _, _)| guard)
     }
 
     fn lock_effect_guard<'a>(
@@ -2277,10 +2377,7 @@ impl NativeSessionPermission {
         receipt: &'a NativeEstablishmentReceipt,
         nonblocking: bool,
         continue_turn: bool,
-    ) -> anyhow::Result<(
-        crate::session::StorageFlock,
-        crate::process::worker_registry::RegistryGuard<'a>,
-    )> {
+    ) -> anyhow::Result<(NativeEffectGuard<'a>, NativeEventContext, u64)> {
         let storage = Storage::open_reference(&receipt.attempt.profile)?;
         let native = if nonblocking {
             storage
@@ -2295,15 +2392,14 @@ impl NativeSessionPermission {
             .find(|row| row.id == receipt.attempt.session_id)
             .ok_or(crate::session::SessionGone)?;
         Self::admit_row(&row)?;
-        anyhow::ensure!(
-            self.matches_generation(receipt, &row, &storage, continue_turn)?,
-            EstablishmentRefusal::Superseded
-        );
+        let context = self
+            .matching_context(receipt, &row, &storage, continue_turn)?
+            .ok_or(EstablishmentRefusal::Superseded)?;
         let registry =
             crate::process::worker_registry::try_registry_lock(&receipt.attempt.session_id)?
                 .ok_or(crate::process::worker_registry::RegistryBusy)?;
         self.check_owner(receipt, &registry)?;
-        Ok((native, registry))
+        Ok(((native, registry), context, row.lifecycle_generation))
     }
 
     fn check_owner(

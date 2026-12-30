@@ -305,6 +305,10 @@ pub(super) enum PublicationWait {
         context: Arc<crate::acp::establishment::NativeRequestContext>,
         id: String,
     },
+    StopTerminal {
+        context: Arc<crate::acp::establishment::NativeRequestContext>,
+        id: String,
+    },
     Constructor {
         context: Arc<crate::acp::establishment::NativeConstructorObservation>,
         id: String,
@@ -350,6 +354,9 @@ impl PublicationWait {
                         return worker_registry::acquire_registry_lock(&id).map(drop);
                     }
                     Self::Request { context, id } => (context.effect_guard().map(drop), id),
+                    Self::StopTerminal { context, id } => {
+                        (context.stop_terminal_guard(false).map(drop), id)
+                    }
                     Self::Constructor { context, id } => {
                         (context.publication_guard().map(drop), id)
                     }
@@ -730,6 +737,44 @@ impl<S: BroadcastSink> PublicationAuthority<S> {
             }
         }
         drop(lifecycle);
+        let stop_guard = if let Some(context) = request
+            .as_ref()
+            .filter(|context| context.is_submitted_stop_terminal())
+        {
+            let origin = context.origin();
+            if !installed
+                || lease.cancellation().is_cancelled()
+                || !crate::acp::operation_effect::ControlKind::from_event(&data.event)
+                    .is_submitted_stop_terminal()
+                || data.metadata.scope != EventScope::OperationCurrent
+                || data.metadata.native_origin != origin
+                || data.metadata.operation.is_none_or(|operation| {
+                    Some(operation.correlation) != context.correlation()
+                        || operation.outcome.is_some()
+                })
+                || !workers.get(&self.session_id).is_some_and(|handle| {
+                    handle.client.connected_runner() == origin.and_then(|origin| origin.owner)
+                })
+                || !context
+                    .receipt
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.attempt.session_id == self.session_id)
+            {
+                return Ok(OwnedPublication::Discarded);
+            }
+            match context.stop_terminal_guard(true) {
+                Ok(guard) => Some(guard),
+                Err(error) if error.is::<worker_registry::RegistryBusy>() => {
+                    return Err(PublicationWait::StopTerminal {
+                        context: Arc::clone(context),
+                        id: self.session_id.clone(),
+                    });
+                }
+                Err(_) => return Ok(OwnedPublication::Discarded),
+            }
+        } else {
+            None
+        };
         let pending_guard = if let Some(publication) = &pending_request {
             if !Arc::ptr_eq(publication.event(), &data.event)
                 || publication.metadata() != data.metadata
@@ -750,7 +795,8 @@ impl<S: BroadcastSink> PublicationAuthority<S> {
         } else {
             None
         };
-        let current_guard = if pending_request.is_none()
+        let current_guard = if stop_guard.is_none()
+            && pending_request.is_none()
             && installed
             && (matches!(
                 data.metadata.scope,
@@ -787,7 +833,8 @@ impl<S: BroadcastSink> PublicationAuthority<S> {
         } else {
             None
         };
-        let current = current_guard.is_some()
+        let current = stop_guard.is_some()
+            || current_guard.is_some()
             || pending_request
                 .as_ref()
                 .is_some_and(|publication| !publication.is_original());
@@ -811,7 +858,17 @@ impl<S: BroadcastSink> PublicationAuthority<S> {
         };
         let lifecycle = super::try_lock_recover(&self.lifecycle)
             .ok_or_else(|| PublicationWait::Lifecycle(Arc::clone(&self.lifecycle)))?;
-        if current && lifecycle.current_lease(&self.session_id).as_ref() != Some(lease) {
+        let same_lease = lifecycle.current_lease(&self.session_id).as_ref() == Some(lease);
+        if let Some(stop) = &stop_guard {
+            if !same_lease || lease.cancellation().is_cancelled() {
+                return Ok(OwnedPublication::Discarded);
+            }
+            // Normalize only the host terminal's row provenance. Keep the
+            // original Stop correlation, prompt window, and absence of an outcome.
+            data.metadata.native_origin = Some(stop.origin);
+            data.metadata.stopped_prompt = Some(stop.prompt);
+        }
+        if current && !same_lease {
             data.metadata.make_historical();
             data.current_scope = None;
             data.constructor_scope = None;

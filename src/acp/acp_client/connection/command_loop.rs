@@ -213,6 +213,34 @@ pub(super) async fn publish_scoped(
     }
 }
 
+/// Publish only a claimed host terminal after an exact Stop was submitted.
+/// Keep the frozen scope queued; the writer must recheck the current row.
+pub(super) async fn publish_submitted_stop(
+    shared: &Shared,
+    context: &NativeRequestContext,
+    sender: &EventSender,
+    event: Event,
+) -> bool {
+    if !crate::acp::operation_effect::ControlKind::from_event(&event).is_submitted_stop_terminal() {
+        return false;
+    }
+    let Ok(permit) = sender.reserve().await else {
+        return false;
+    };
+    loop {
+        match context.stop_terminal_guard(true) {
+            Ok(_guard) => return shared.connection_state.admit(|| permit.send(event)).is_ok(),
+            Err(error) if error.is::<crate::process::worker_registry::RegistryBusy>() => {}
+            Err(_) => return false,
+        }
+        tokio::select! {
+            biased;
+            _ = shared.connection_state.wait_callback_end() => return false,
+            _ = tokio::time::sleep(super::prompt::AUTHORITY_RECHECK) => {}
+        }
+    }
+}
+
 pub(super) fn require_operation(
     context: &Option<NativeRequestContext>,
     correlation: Option<NativeOperationCorrelation>,
