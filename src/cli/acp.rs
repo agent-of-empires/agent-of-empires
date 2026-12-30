@@ -5,7 +5,9 @@ use clap::Subcommand;
 
 use crate::acp::agent_policy::AgentPolicy;
 use crate::acp::agent_registry::AgentRegistry;
-use crate::acp::command_lookup::{command_present, doctor_environment, find_in_path};
+use crate::acp::command_lookup::{
+    command_present, command_present_with, find_in_path, pinned_adapter_block,
+};
 use crate::acp::install_hints::install_hint_for;
 use crate::acp::node;
 use crate::acp::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
@@ -691,16 +693,9 @@ fn version_verdict(
 }
 
 /// What a row whose command is missing says about getting it.
-fn install_hint(row: &ResolvedAcpAgent) -> Option<String> {
+fn install_hint(row: &ResolvedAcpAgent, config: &crate::session::Config) -> Option<String> {
     if let Some(adapter) = row.spec.adapter_ref() {
-        return crate::acp::adapters::pinned_launch_block(
-            &adapter,
-            &doctor_environment(),
-            None,
-            crate::session::Config::load_or_warn()
-                .acp
-                .auto_install_adapters,
-        );
+        return pinned_adapter_block(&adapter, config);
     }
     Some(match path_install_hint(&row.spec.command) {
         Some(hint) => format!("install: {hint}"),
@@ -882,7 +877,7 @@ async fn doctor(
     let mut agent_entries: Vec<AgentDoctorEntry> = Vec::new();
     for row in &rows {
         let (name, spec) = (&row.id, &row.spec);
-        let command_present = command_present(spec);
+        let command_present = command_present_with(spec, &config);
         let version = check_version(
             &registry,
             &config,
@@ -902,7 +897,9 @@ async fn doctor(
             maybe_too_old: version.maybe_too_old,
             problems: row_problems(row),
             notes: version.notes,
-            install_hint: (!command_present).then(|| install_hint(row)).flatten(),
+            install_hint: (!command_present)
+                .then(|| install_hint(row, &config))
+                .flatten(),
         });
     }
 
@@ -2316,7 +2313,7 @@ mod tests {
             (&bare, bare.spec.command.as_str()),
             (opencode, install_hint_for("opencode").unwrap()),
         ] {
-            let hint = install_hint(row);
+            let hint = install_hint(row, &crate::session::Config::default());
             assert!(
                 hint.as_deref().is_some_and(|h| h.contains(part)),
                 "{}: {hint:?}",
