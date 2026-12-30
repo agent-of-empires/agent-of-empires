@@ -1355,12 +1355,41 @@ async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
             tokio::time::resume();
 
             runner.stopped_since(start, "agent_unresponsive").await;
-            bounded(actual.observe_sdk_task()).await.unwrap();
-            // Terminal publication is not retirement. The drain must retire
-            // this runner and its next producer may Load only the retained SID.
-            let load_id = bounded(loaded)
+            tokio::time::timeout(Duration::from_secs(15), actual.observe_sdk_task())
                 .await
-                .expect("replacement issued retained Load");
+                .expect("the original SDK task closed after the durable Stop")
+                .unwrap();
+            let load_id = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::pin!(loaded);
+                loop {
+                    tokio::select! {
+                        result = &mut loaded => break result.expect("replacement issued retained Load"),
+                        frame = frames.recv() => {
+                            let frame = frame.unwrap();
+                            if frame.session_id != id {
+                                continue;
+                            }
+                            if let Event::AgentStartupError { message, .. } = frame.event.as_ref() {
+                                panic!("retained Load was refused after Stop: {message}");
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                let current = scope.state.acp_supervisor.current_lease(&id);
+                panic!(
+                    "no retained Load after SDK close: lease={}, Child wait pending={}, replacement requests={:?}",
+                    match current {
+                        Some(lease) if lease == runner.client.lease => "original",
+                        Some(_) => "replacement",
+                        None => "none",
+                    },
+                    runner.client.lease.owned_child_wait_pending(),
+                    replacement_peer.requests(),
+                );
+            });
             let lease = scope.state.acp_supervisor.current_lease(&id).unwrap();
             assert_ne!(lease, runner.client.lease);
             let replacement_owner = lease.spawned_runner().expect("attested replacement");
