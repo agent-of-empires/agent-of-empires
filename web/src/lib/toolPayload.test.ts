@@ -289,6 +289,30 @@ describe("outputView", () => {
     ["# Title\n\ntext\n", true, "markdown", "# Title\n\ntext"],
     ["Fix:\n```diff\n--- a/x\n+++ b/x\n```", true, "markdown", "Fix:\n```diff\n--- a/x\n+++ b/x\n```"],
     ["--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b", true, "diff", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b"],
+    [
+      "Index: x\n===\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b",
+      true,
+      "diff",
+      "Index: x\n===\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b",
+    ],
+    [
+      "diff -u a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b",
+      true,
+      "diff",
+      "diff -u a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b",
+    ],
+    [
+      "--- \nFix:\n```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n```",
+      true,
+      "markdown",
+      "--- \nFix:\n```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n```",
+    ],
+    [
+      "Index: see below\n```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n```",
+      true,
+      "markdown",
+      "Index: see below\n```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n```",
+    ],
     ["\x1b[31mred\x1b[0m\n", true, "text", "\x1b[31mred\x1b[0m\n"],
     ["*".repeat(20_001), true, "text", "*".repeat(20_001)],
   ])("%j with prose %s is one %s section", (raw, prose, kind, text) => {

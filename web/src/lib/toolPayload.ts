@@ -112,6 +112,9 @@ export function parseExact(text: string): unknown {
 const rawSource = (value: unknown): string | null =>
   RAW_JSON.isRawJSON?.(value) ? (value as { rawJSON: string }).rawJSON : null;
 
+// The first lines of a diff, so prose that only quotes one does not match.
+const DIFF_OPENING = /^(diff --git |@@ -\d|--- [^\n]*\n\+\+\+ |diff -[^\n]*\n--- |Index: [^\n]*\n(===|--- |diff -))/;
+
 export function looksLikeDiff(text: string): boolean {
   if (/^diff --git /m.test(text)) return true;
   const lines = text.split("\n");
@@ -282,6 +285,6 @@ export function outputView(raw: string, prose = false): PayloadView {
     }
   }
   // Markdown may quote a diff, so there only text that opens as one is a diff.
-  if (looksLikeDiff(trimmed) && (!prose || /^(diff --git |--- |@@ -\d)/.test(trimmed))) return single("diff", raw);
+  if (looksLikeDiff(trimmed) && (!prose || DIFF_OPENING.test(trimmed))) return single("diff", raw);
   return asMarkdown(trimmed, prose) ? single("markdown", trimmed) : single("text", raw);
 }
