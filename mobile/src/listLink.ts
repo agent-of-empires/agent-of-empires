@@ -2,6 +2,8 @@ import { isOrigin, parseServer, type Server } from "./servers.ts";
 
 const START = "aoe://servers#";
 const MOST = 100;
+/** An address of this device itself means another one there. */
+const ITSELF = /(^|\.)localhost\.?$|^127\.[\d.]+$|^\[::1\]$/;
 
 export type SentList =
   | {
@@ -15,9 +17,8 @@ export type SentList =
 
 /** The list for another device of the same person: names and addresses, and nothing that signs in. */
 export function listLink(servers: readonly Server[]): { ok: true; link: string } | { ok: false; error: string } {
-  // An address of this device itself means another one there.
-  const sent = servers.filter((s) => s.origin.startsWith("https://")).map((s) => [s.origin, s.name]);
-  if (sent.length === 0) return { ok: false, error: "Only servers with an https address can be sent." };
+  const sent = servers.filter((s) => !ITSELF.test(new URL(s.origin).hostname)).map((s) => [s.origin, s.name]);
+  if (sent.length === 0) return { ok: false, error: "These addresses only work on this device." };
   if (sent.length > MOST) return { ok: false, error: `A list can have ${MOST} servers. This one has ${sent.length}.` };
   return { ok: true, link: START + encodeURIComponent(JSON.stringify(sent)) };
 }

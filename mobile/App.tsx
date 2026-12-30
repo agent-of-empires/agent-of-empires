@@ -581,12 +581,7 @@ function Home() {
         {adding && (
           <View style={[StyleSheet.absoluteFill, styles.cover]}>
             {adding.by === "list" ? (
-              <ListScreen
-                key={adding.list.add.map((s) => s.origin).join()}
-                list={adding.list}
-                onAdd={addList}
-                onDone={listDone}
-              />
+              <ListScreen key={JSON.stringify(adding.list)} list={adding.list} onAdd={addList} onDone={listDone} />
             ) : (
               <ScanScreen
                 pasted={adding.by === "link" ? adding.found : null}

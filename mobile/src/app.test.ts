@@ -162,10 +162,13 @@ test("an address that looks like another server's is refused, with a code and wi
 
 test("a list is sent only as another device can read it", () => {
   const many = (n: number) => Array.from({ length: n }, (_, i) => ({ origin: `https://s${i}.example`, name: `s${i}` }));
-  const full = listLink([...many(100), { origin: "http://localhost:8080", name: "here" }]);
+  const here = ["http://localhost:8080", "https://localhost", "https://dev.localhost", "https://127.0.0.1:8443", "https://[::1]"].map(
+    (origin) => ({ origin, name: "here" }),
+  );
+  const full = listLink([...many(100), ...here]);
   const read = full.ok ? readList(full.link, []) : null;
   assert.equal(read?.ok && read.add.length, 100);
-  for (const servers of [[], [{ origin: "http://localhost:8080", name: "here" }], many(101)]) {
+  for (const servers of [[], here, many(101)]) {
     assert.equal(listLink(servers).ok, false, `${servers.length}`);
   }
 });
