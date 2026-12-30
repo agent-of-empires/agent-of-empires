@@ -3,6 +3,7 @@ import {
   deletedBy,
   movedAway,
   movedSelection,
+  openingGate,
   reopenedSelection,
   repoFolder,
   resolvedTreePath,
@@ -79,5 +80,21 @@ describe("tree selection", () => {
     ["another folder", "lib", "lib2", false],
   ])("closes a file opened through a link when %s moves away", (_, from, to, closed) => {
     expect(movedAway({ path: "link/a.rs", external: true }, from, folderOf, "src/a.rs")).toBe(closed);
+  });
+
+  it("opens a late New File only if it is the latest create, nothing opened since, and still() holds", () => {
+    const opened: string[] = [];
+    const open = (path: string) => opened.push(path);
+    const gate = openingGate();
+    gate.defer(() => true, open)("plain.rs");
+    const first = gate.defer(() => true, open);
+    const second = gate.defer(() => true, open);
+    first("first.rs");
+    second("second.rs");
+    const beforeTab = gate.defer(() => true, open);
+    gate.opened();
+    beforeTab("tab.rs");
+    gate.defer(() => false, open)("other-session.rs");
+    expect(opened).toEqual(["plain.rs", "second.rs"]);
   });
 });

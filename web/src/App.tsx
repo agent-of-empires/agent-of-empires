@@ -367,6 +367,7 @@ import { isWithin } from "./lib/treePath";
 import {
   deletedBy,
   movedAway,
+  openingGate,
   movedSelection,
   reopenedSelection,
   repoFolder,
@@ -2358,12 +2359,11 @@ function AppContent({
   const sheetClosedFor = useRef<string | null>(null);
   const clearTreeFocus = useCallback(() => setTreeFocusPath(null), []);
 
-  // Counts each change of the open file, and each time its own row shows it again: a New File that settles late
-  // opens only if nothing was opened since it started.
-  const openings = useRef(0);
+  // Each change of the open file, its own row showing it again, and each main tab switch counts as an opening.
+  const [openings] = useState(openingGate);
   useEffect(() => {
-    openings.current += 1;
-  }, [selectedFile]);
+    openings.opened();
+  }, [openings, selectedFile]);
 
   // The `/file` viewer resolves tree paths against the session root.
   const handleOpenProjectFile = useCallback(
@@ -2383,7 +2383,7 @@ function AppContent({
         setAgentTabFor(null);
         setTreeFocusPath(null);
         revealMain();
-        openings.current += 1;
+        openings.opened();
       } else if (!openInMain({ path, cited: true, external: true, fromTree: true })) return;
       sheetClosedFor.current = closesSheet ? path : null;
     },
@@ -2397,18 +2397,19 @@ function AppContent({
       rightDockCollapsed,
       paneLayout,
       isMdUp,
+      openings,
     ],
   );
 
   const openProjectFile = useLatestRef(handleOpenProjectFile);
   const deferOpenFile = useCallback(() => {
-    const at = openings.current;
+    // Not in another Session either, whose file is not this one.
     const session = activeSessionIdRef.current;
-    return (path: string) => {
-      // Not in another Session either, whose file is not this one.
-      if (openings.current === at && activeSessionIdRef.current === session) openProjectFile.current(path);
-    };
-  }, [openProjectFile, activeSessionIdRef]);
+    return openings.defer(
+      () => activeSessionIdRef.current === session,
+      (path) => openProjectFile.current(path),
+    );
+  }, [openings, openProjectFile, activeSessionIdRef]);
 
   // The tree path the open file's viewer resolved it to: a path through a symlink lands elsewhere in the tree.
   const openTreePath = useRef<ResolvedTreePath | null>(null);
@@ -3285,8 +3286,14 @@ function AppContent({
                   <MainViewTabs
                     filePath={selectedFilePath}
                     fileShown={fileShown}
-                    onShowAgent={() => setAgentTabFor(selectedFile)}
-                    onShowFile={() => setAgentTabFor(null)}
+                    onShowAgent={() => {
+                      openings.opened();
+                      setAgentTabFor(selectedFile);
+                    }}
+                    onShowFile={() => {
+                      openings.opened();
+                      setAgentTabFor(null);
+                    }}
                     onCloseFile={handleCloseFile}
                   />
                 )}

@@ -92,3 +92,17 @@ export function reopenedSelection(
   if (!file || treePathOf(file, folderOf) !== path) return null;
   return file.external ? "tree" : "diff";
 }
+
+/** Lets a New File that settles late open only if it is the latest, nothing was opened since, and `still()` holds. */
+export function openingGate() {
+  let openings = 0;
+  return {
+    opened: () => void (openings += 1),
+    defer(still: () => boolean, open: (path: string) => void) {
+      const at = ++openings;
+      return (path: string) => {
+        if (openings === at && still()) open(path);
+      };
+    },
+  };
+}
