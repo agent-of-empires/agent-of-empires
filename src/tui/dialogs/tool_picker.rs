@@ -12,6 +12,7 @@ use crate::tui::styles::Theme;
 pub struct ToolPickerDialog {
     items: Vec<ToolPickerEntry>,
     cursor: usize,
+    scroll_offset: usize,
     dialog_area: Rect,
     list_area: Rect,
     footer: HintButtons,
@@ -58,10 +59,16 @@ impl ToolPickerDialog {
         Self {
             items,
             cursor: 0,
+            scroll_offset: 0,
             dialog_area: Rect::default(),
             list_area: Rect::default(),
             footer: HintButtons::default(),
         }
+    }
+
+    fn row_at(&self, col: u16, row: u16) -> Option<usize> {
+        let remaining = self.items.len().saturating_sub(self.scroll_offset);
+        super::row_index(self.list_area, col, row, remaining).map(|i| self.scroll_offset + i)
     }
 
     pub fn handle_click(&mut self, col: u16, row: u16) -> DialogResult<String> {
@@ -71,7 +78,7 @@ impl ToolPickerDialog {
         if let Some(key) = self.footer.key_at(col, row) {
             return self.handle_key(key);
         }
-        let Some(idx) = super::row_index(self.list_area, col, row, self.items.len()) else {
+        let Some(idx) = self.row_at(col, row) else {
             return DialogResult::Continue;
         };
         self.cursor = idx;
@@ -79,7 +86,7 @@ impl ToolPickerDialog {
     }
 
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
-        let hovered = super::row_index(self.list_area, col, row, self.items.len());
+        let hovered = self.row_at(col, row);
         self.footer.handle_hover(col, row) | super::hover_select(&mut self.cursor, hovered)
     }
 
@@ -157,9 +164,12 @@ impl ToolPickerDialog {
                 .add_modifier(Modifier::BOLD),
         );
 
-        let mut state = ListState::default();
-        state.select(Some(self.cursor));
+        let max_offset = self.items.len().saturating_sub(list_area.height as usize);
+        let mut state = ListState::default()
+            .with_offset(self.scroll_offset.min(max_offset))
+            .with_selected(Some(self.cursor));
         frame.render_stateful_widget(list, list_area, &mut state);
+        self.scroll_offset = state.offset();
 
         self.footer.render(
             frame,
@@ -172,5 +182,41 @@ impl ToolPickerDialog {
             ],
             Alignment::Left,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::dialogs::test_keys::key;
+    use crate::tui::dialogs::test_render::{draw, find};
+
+    #[test]
+    fn hover_and_click_target_the_tools_drawn_after_scrolling() {
+        let tools = ["build", "check", "debug", "format", "lint", "test"];
+        let mut picker = ToolPickerDialog::new(&Default::default(), tools);
+        picker.handle_key(key(KeyCode::End));
+        let buf = draw(60, 10, |frame, theme| {
+            picker.render(frame, frame.area(), theme);
+        });
+
+        let (x, y) = find(&buf, "lint");
+        picker.handle_hover(x, y);
+        let hovered = picker.handle_key(key(KeyCode::Enter));
+        let (x, y) = find(&buf, "format");
+        let clicked = picker.handle_click(x, y);
+        assert_eq!(
+            (hovered, clicked),
+            (
+                DialogResult::Submit("lint".into()),
+                DialogResult::Submit("format".into())
+            )
+        );
+
+        let taller = draw(60, 16, |frame, theme| {
+            picker.render(frame, frame.area(), theme);
+        });
+        // With room for every tool, the list goes back to the first one.
+        find(&taller, "build");
     }
 }
