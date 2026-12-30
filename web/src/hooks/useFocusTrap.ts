@@ -29,14 +29,10 @@ export function shownModals(selector = '[aria-modal="true"]'): Element[] {
   return Array.from(document.querySelectorAll(selector)).filter((modal) => !modal.closest("[hidden], [inert]"));
 }
 
-/** Asks a modal to finish what Escape would throw away, and to close. */
-export const LEAVE_EVENT = "aoe-leave";
-
 /** Closes the menus and modals from the top down, as Escape does, except one that `stays`. False once one refuses. */
 export function closeModals(stays?: string): boolean {
   const top = () => shownModals('[aria-modal="true"], [role="menu"]').findLast((el) => !stays || !el.closest(stays));
-  flushSync(() => window.dispatchEvent(new Event(LEAVE_EVENT)));
-  // Some take more than one: a zoomed picture closes first, for example.
+  // Some take more than one: the first ends a dictation, for example.
   for (let presses = 0; presses < 10; presses++) {
     const modal = top();
     if (!modal) return true;

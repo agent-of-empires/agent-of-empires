@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { TerminalComposeSheet } from "../TerminalComposeSheet";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import { closeModals } from "../../hooks/useFocusTrap";
+import { usePhoneAppLinks } from "../../lib/phoneApp";
 import { startRecorder, type Recorder } from "../../lib/speechRecorder";
 import type { SpeechText } from "../../lib/api";
 import { composeDraftKey, getComposeDraft, setComposeDraft } from "../../lib/terminalComposeDrafts";
@@ -382,36 +383,47 @@ describe("TerminalComposeSheet", () => {
     expect(getComposeDraft("retried")).toBe("Please fix the work tree");
   });
 
-  it("a tapped notification closes the sheet at once, and the final text still lands in the draft or in the sheet opened again", async () => {
-    const cancel = vi.fn();
-    for (const [key, phase, again] of [
-      ["left", "listening", false],
-      ["left-finishing", "finishing", false],
-      ["left-failed", "failed", false],
-      ["left-reopened", "listening", true],
-    ] as const) {
-      const final = Promise.withResolvers<SpeechText>();
-      const answers = [final.promise];
-      if (phase === "failed") answers.unshift(Promise.resolve({ ok: false, code: null, message: "No answer." }));
-      vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => () => answers.shift()!, cancel });
-      const first = renderSheet(key);
-      first.type("Please");
-      fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
-      const stop = await screen.findByRole("button", { name: "Stop dictating" });
-      if (phase !== "listening") fireEvent.click(stop);
-      if (phase === "failed") await screen.findByRole("button", { name: "Try again" });
+  it.each([
+    ["heard", { ok: true, text: "run clippy" }, "Please run clippy"],
+    ["finishing", { ok: true, text: "run clippy" }, "Please run clippy"],
+    ["failed", { ok: false, code: "speech_changed", message: "No answer." }, "Please run"],
+    ["cancelled", "Cancel dictation", "Please"],
+    ["minimized", MINIMIZE, "Please run"],
+  ] as const)("a tapped notification waits for the dictation to end: %s", async (key, end, draft) => {
+    const final = Promise.withResolvers<SpeechText>();
+    const transcribe = vi.fn(() => final.promise);
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("run");
+      return { levels: [], stop: () => transcribe, cancel: () => {} };
+    });
+    const { onClose, type, unmount } = renderSheet(key);
+    onClose.mockImplementation(unmount);
+    const went = vi.fn(() => expect(closeModals()).toBe(true));
+    renderHook(() => usePhoneAppLinks(went));
+    const tap = async () => {
+      const detail = `${window.location.origin}/session/s-2`;
+      window.dispatchEvent(new CustomEvent("aoe-app-open", { cancelable: true, detail }));
+      await act(() => new Promise((done) => setTimeout(done)));
+    };
+    type("Please");
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    const stop = await screen.findByRole("button", { name: "Stop dictating" });
+    if (key === "finishing") fireEvent.click(stop);
+    await tap();
+    expect(went).not.toHaveBeenCalled();
 
-      first.onClose.mockImplementation(() => first.unmount());
-      expect(closeModals(), key).toBe(true);
-      expect(first.onClose).toHaveBeenCalledOnce();
-      const second = again ? renderSheet(key) : null;
-      second?.type("Please now");
-      await act(async () => final.resolve({ ok: true, text: "run clippy" }));
-      expect(getComposeDraft(key), key).toBe(again ? "Please now run clippy" : "Please run clippy");
-      if (second) expect(second.text.value).toBe("Please now run clippy");
-      cleanup();
+    if (typeof end === "string") fireEvent.click(screen.getByRole("button", { name: end }));
+    else final.resolve(end);
+    if (key === "failed") {
+      await screen.findByRole("button", { name: "Try again" });
+      await act(() => new Promise((done) => setTimeout(done)));
+      expect(went, "it stays for Try again, until the next tap").not.toHaveBeenCalled();
+      await tap();
     }
-    expect(cancel).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(went).toHaveBeenCalledOnce());
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(getComposeDraft(key)).toBe(draft);
+    expect(transcribe, "nothing is sent again by itself").toHaveBeenCalledOnce();
   });
 
   it("hides the microphone where the Daemon refuses speech", async () => {

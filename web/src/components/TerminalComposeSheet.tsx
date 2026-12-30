@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
-import { useDictation, type DictationBox } from "../hooks/useDictation";
-import { LEAVE_EVENT, useFocusTrap } from "../hooks/useFocusTrap";
+import { useDictation } from "../hooks/useDictation";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import { BEFORE_GOING } from "../lib/phoneApp";
 import { PANE_BACKDROP, SHEET, SHEET_HANDLE } from "../lib/surfaces";
 import {
   clearComposeDraftIfHeld,
   discardComposeDraft,
-  getComposeDraft,
   markComposeDraftOpened,
   readComposeDraft,
   setComposeDraft,
@@ -22,14 +22,6 @@ import { StrokeIcon } from "./icons";
 
 const HEADER_BUTTON =
   "size-11 shrink-0 rounded-[10px] flex items-center justify-center text-text-secondary hover:bg-surface-700/50 hover:text-text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500";
-
-/** Where a final text goes whose own sheet has closed: the sheet open on that draft now, or the draft. */
-const openBoxes = new Map<string, DictationBox>();
-const boxOf = (key: string): DictationBox =>
-  openBoxes.get(key) ?? {
-    read: () => ({ text: getComposeDraft(key), start: Infinity, end: Infinity }),
-    write: (text) => void setComposeDraft(key, text),
-  };
 
 interface Props {
   readOnly: boolean;
@@ -102,27 +94,51 @@ export function TerminalComposeSheet({
     grow();
   };
   const dictating = !readOnly && !secretPrompt && active;
-  const box: DictationBox = {
-    read: () => {
-      const ta = textRef.current;
-      return ta ? { text: ta.value, start: ta.selectionStart, end: ta.selectionEnd } : boxOf(draftKey).read();
+  const dictation = useDictation(
+    {
+      read: () => {
+        const ta = textRef.current;
+        return { text: ta?.value ?? "", start: ta?.selectionStart ?? 0, end: ta?.selectionEnd ?? 0 };
+      },
+      write: (text, caret) => {
+        const ta = textRef.current;
+        if (!ta) return;
+        ta.value = text;
+        ta.setSelectionRange(caret, caret);
+        // Dictation writes late: a newer draft another tab stored meanwhile stays stored.
+        changed(text, setComposeDraftIfHeld(draftKey, text, shown.current));
+        ta.scrollTop = ta.scrollHeight;
+      },
     },
-    write: (text, caret) => {
-      const ta = textRef.current;
-      if (!ta) return boxOf(draftKey).write(text, caret);
-      ta.value = text;
-      ta.setSelectionRange(caret, caret);
-      // Dictation writes late: a newer draft another tab stored meanwhile stays stored.
-      changed(text, setComposeDraftIfHeld(draftKey, text, shown.current));
-      ta.scrollTop = ta.scrollHeight;
-    },
+    { hints: [title], enabled: dictating },
+  );
+
+  // A tapped notification ends the dictation as Stop does, and leads away once the final text is in the draft.
+  const going = useRef<(() => void) | null>(null);
+  const goOn = () => {
+    if (going.current) setTimeout(going.current);
+    going.current = null;
   };
-  const register = useEffectEvent(() => openBoxes.set(draftKey, box));
+  const hold = useEffectEvent((event: Event) => {
+    if (!["listening", "finishing"].includes(dictation.current())) return;
+    event.preventDefault();
+    going.current = (event as CustomEvent<() => void>).detail;
+    dictation.stop();
+  });
   useEffect(() => {
-    register();
-    return () => void openBoxes.delete(draftKey);
-  }, [draftKey]);
-  const dictation = useDictation(box, { hints: [title], enabled: dictating });
+    const onGoing = (event: Event) => hold(event);
+    window.addEventListener(BEFORE_GOING, onGoing);
+    return () => window.removeEventListener(BEFORE_GOING, onGoing);
+  }, []);
+  const ended = useEffectEvent(() => {
+    const { problem } = dictation;
+    // It stays for Try again, which closing would take away.
+    if (!active || (problem?.retry && !problem.anew)) going.current = null;
+    goOn();
+  });
+  useEffect(() => {
+    if (dictation.phase === "idle") ended();
+  }, [dictation.phase]);
 
   // The terminal controls behind the sheet stay mounted, so Tab wraps instead of leaving.
   useFocusTrap(() => dialogRef.current);
@@ -130,18 +146,9 @@ export function TerminalComposeSheet({
   const dismiss = () => {
     textRef.current?.blur();
     onClose(false);
+    goOn();
   };
   const swipe = useSwipeToClose(dialogRef, dismiss);
-  const leave = useEffectEvent(() => {
-    if (!dictation.busy && !dictation.problem?.retry) return;
-    dictation.leave();
-    dismiss();
-  });
-  useEffect(() => {
-    const onLeave = () => leave();
-    window.addEventListener(LEAVE_EVENT, onLeave);
-    return () => window.removeEventListener(LEAVE_EVENT, onLeave);
-  }, []);
 
   useEffect(() => markComposeDraftOpened(draftKey), [draftKey]);
 
