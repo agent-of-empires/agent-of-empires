@@ -2853,6 +2853,54 @@ mod tests {
     /// Restore goes by the session's mark, also on a default branch and after `git worktree move`:
     /// a row left on an empty path would be given whatever checkout of its branch is found next.
     #[test]
+    #[serial_test::serial]
+    fn restore_goes_by_the_mark_not_the_path_or_the_branch() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        if !git_available() {
+            return;
+        }
+        let git = |inst: &Instance, args: &[&str]| {
+            let repo = &inst.worktree_info.as_ref().unwrap().main_repo_path;
+            let command = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output();
+            let output = command.unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+        };
+
+        let (_tmp, mut inst) = default_branch_worktree_instance();
+        mark_and_trash(&mut inst);
+        let path = inst.project_path.clone();
+        git(&inst, &["worktree", "remove", "-f", "-f", &path]);
+        git(&inst, &["worktree", "add", &path, "main"]);
+        restore_worktree_location(&mut inst);
+        assert!(!inst.worktree_info.as_ref().unwrap().managed_by_aoe);
+
+        let (tmp, mut inst) = real_worktree_instance();
+        mark_and_trash(&mut inst);
+        let original = inst.project_path.clone();
+        let branch = inst.worktree_info.as_ref().unwrap().branch.clone();
+        let moved = tmp.path().join("moved");
+        git(
+            &inst,
+            &["worktree", "move", &original, moved.to_str().unwrap()],
+        );
+        // Elsewhere, so the branch alone would name this one.
+        let other = tmp.path().join("other");
+        git(
+            &inst,
+            &["worktree", "add", "-f", other.to_str().unwrap(), &branch],
+        );
+        restore_worktree_location(&mut inst);
+        assert!(inst.worktree_info.as_ref().unwrap().managed_by_aoe);
+        assert_eq!(
+            Path::new(&inst.project_path).canonicalize().unwrap(),
+            moved.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
     fn purge_removes_relocated_worktree() {
         let _app_guard = crate::session::test_support::isolate_app_dir();
         crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
