@@ -1759,6 +1759,7 @@ struct ListedProcess {
     exiting: bool,
     /// Start time in seconds since the Unix epoch.
     started: i64,
+    started_micros: u32,
 }
 
 impl ListedProcess {
@@ -1814,6 +1815,7 @@ fn parse_process_list(bytes: &[u8]) -> anyhow::Result<Vec<ListedProcess>> {
     // `struct kinfo_proc` from <sys/sysctl.h>, which libc does not declare.
     const RECORD: usize = 648;
     const STARTED: usize = 0;
+    const STARTED_MICROS: usize = 8;
     const FLAGS: usize = 32;
     const STATE: usize = 36;
     const PID: usize = 40;
@@ -1842,6 +1844,7 @@ fn parse_process_list(bytes: &[u8]) -> anyhow::Result<Vec<ListedProcess>> {
                         .try_into()
                         .expect("eight bytes"),
                 ),
+                started_micros: u32::from_ne_bytes(word(STARTED_MICROS)),
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -2807,83 +2810,63 @@ pub(super) fn sample_system() -> super::metrics::SystemReading {
     (host_cpu_ticks(), load, swap)
 }
 
-/// Seconds per Mach absolute time unit, the unit of `proc_taskinfo` CPU times.
-#[allow(deprecated)] // libc points to the `mach2` crate, which is not a dependency.
-fn mach_tick_seconds() -> f64 {
-    let mut timebase = std::mem::MaybeUninit::<libc::mach_timebase_info>::zeroed();
-    // SAFETY: the call fills the struct and cannot fail for a valid pointer.
-    let timebase = unsafe {
-        libc::mach_timebase_info(timebase.as_mut_ptr());
-        timebase.assume_init()
-    };
-    f64::from(timebase.numer) / f64::from(timebase.denom) / 1e9
-}
-
-/// The BSD identity and task counters come from the same process, even if a PID is reused.
-fn metric_process(pid: libc::pid_t, tick_seconds: f64) -> Option<super::metrics::ProcessRecord> {
+fn task_all_info(pid: u32) -> std::io::Result<libc::proc_taskallinfo> {
     let mut info = std::mem::MaybeUninit::<libc::proc_taskallinfo>::uninit();
     let size = std::mem::size_of::<libc::proc_taskallinfo>() as libc::c_int;
     // SAFETY: the buffer holds `size` bytes.
     let read = unsafe {
         libc::proc_pidinfo(
-            pid,
+            pid as libc::c_int,
             libc::PROC_PIDTASKALLINFO,
             0,
             info.as_mut_ptr().cast(),
             size,
         )
     };
-    let (bsd, task) = if read == size {
-        // SAFETY: a full-size read initialized the whole struct.
-        let info = unsafe { info.assume_init() };
-        (info.pbsd, Some(info.ptinfo))
-    } else {
-        // Other accounts' task counters are private, but their parent links are not.
-        (process_membership(u32::try_from(pid).ok()?).ok()??, None)
-    };
-    let start_id = bsd
-        .pbi_start_tvsec
-        .checked_mul(1_000_000)?
-        .checked_add(bsd.pbi_start_tvusec)?;
-    Some(super::metrics::ProcessRecord {
-        pid: bsd.pbi_pid,
-        ppid: bsd.pbi_ppid,
-        start_id,
-        rss_bytes: task.map(|info| info.pti_resident_size),
-        cpu_seconds: task
-            .map(|info| (info.pti_total_user as f64 + info.pti_total_system as f64) * tick_seconds),
-    })
+    if read != size {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a full-size read initialized the whole struct.
+    Ok(unsafe { info.assume_init() })
 }
 
-/// Keep ancestry when task counters are private so mixed-account trees stay connected.
+/// Identity and parent come from the census, which covers every account; task counters are
+/// private to their owner.
+fn metric_process(process: ListedProcess, tick_hz: Option<f64>) -> super::metrics::ProcessRecord {
+    let start = (process.started as u64, u64::from(process.started_micros));
+    let (rss_bytes, cpu_seconds) = match task_all_info(process.pid) {
+        Ok(info) if (info.pbsd.pbi_start_tvsec, info.pbsd.pbi_start_tvusec) == start => {
+            let task = info.ptinfo;
+            let ticks = task.pti_total_user as f64 + task.pti_total_system as f64;
+            (Some(task.pti_resident_size), tick_hz.map(|hz| ticks / hz))
+        }
+        Err(error) if error.raw_os_error() != Some(libc::ESRCH) => (None, None),
+        // Exited, a zombie, or its pid was reused: the listed process holds nothing.
+        _ => (Some(0), Some(0.0)),
+    };
+    super::metrics::ProcessRecord {
+        pid: process.pid,
+        ppid: process.parent,
+        start_id: start.0 * 1_000_000 + start.1,
+        rss_bytes,
+        cpu_seconds,
+    }
+}
+
 pub(super) fn process_snapshot() -> Vec<super::metrics::ProcessRecord> {
-    // SAFETY: a null buffer asks for the PID count, not the byte count.
-    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    if count <= 0 {
+    let Ok(processes) = list_processes() else {
         return Vec::new();
-    }
-    let mut pids = vec![0 as libc::pid_t; count as usize + 32];
-    for _ in 0..3 {
-        let Ok(bytes) = i32::try_from(std::mem::size_of_val(pids.as_slice())) else {
-            return Vec::new();
-        };
-        // SAFETY: the buffer has `bytes` writable bytes. The return value counts PIDs.
-        let read = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-        if read <= 0 {
-            return Vec::new();
-        }
-        if (read as usize) < pids.len() {
-            pids.truncate(read as usize);
-            let tick = mach_tick_seconds();
-            return pids
-                .into_iter()
-                .filter(|pid| *pid > 0)
-                .filter_map(|pid| metric_process(pid, tick))
-                .collect();
-        }
-        pids.resize(pids.len() * 2, 0);
-    }
-    Vec::new()
+    };
+    // Not `mach_timebase_info`: Rosetta reports 1/1 while the counters stay in hardware ticks.
+    // SAFETY: hw.tbfrequency is a 64-bit integer.
+    let tick_hz =
+        unsafe { sysctl_value::<u64>(c"hw.tbfrequency") }.map(|frequency| frequency as f64);
+    processes
+        .into_iter()
+        // `ps` leaves out the kernel's own pid 0.
+        .filter(|process| process.pid != 0)
+        .map(|process| metric_process(process, tick_hz))
+        .collect()
 }
 
 /// `kern.boottime` shifts on clock steps; the session UUID does not.
@@ -3273,6 +3256,7 @@ mod tests {
             zombie: false,
             exiting: false,
             started: 0,
+            started_micros: 0,
         };
         let map = children_map_from([process(0, 0), process(1, 0), process(2, 1)]);
         assert_eq!(map.get(&0), Some(&vec![1]));
@@ -3351,6 +3335,23 @@ mod tests {
         );
         // launchd is root-owned; omitting it would disconnect a mixed-account tree.
         assert!(processes.iter().any(|process| process.pid == 1));
+        // An unreaped child holds nothing, so it must not blank its tree's totals.
+        let mut exited = Command::new("/usr/bin/true").spawn().unwrap();
+        // SAFETY: WNOWAIT waits for the exit and leaves the zombie to `wait` below.
+        unsafe {
+            let mut status = std::mem::zeroed();
+            let options = libc::WEXITED | libc::WNOWAIT;
+            assert_eq!(
+                libc::waitid(libc::P_PID, exited.id(), &mut status, options),
+                0
+            );
+        }
+        let zombie = process_snapshot()
+            .into_iter()
+            .find(|process| process.pid == exited.id())
+            .unwrap();
+        exited.wait().unwrap();
+        assert_eq!((zombie.rss_bytes, zombie.cpu_seconds), (Some(0), Some(0.0)));
 
         let memory = sample_memory();
         assert!(

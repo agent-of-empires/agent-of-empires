@@ -154,7 +154,7 @@ pub(super) type SystemReading = (Option<(u64, u64)>, Option<[f64; 3]>, (u64, u64
 pub struct MetricsSampler {
     last_at: Option<Instant>,
     last_host_cpu: Option<(u64, u64)>,
-    last_process_cpu: HashMap<(u32, u64), f64>,
+    last_process_cpu: CpuBaseline,
     last_pane_roots: PaneRoots,
 }
 
@@ -232,10 +232,7 @@ impl MetricsSampler {
 
         self.last_at = Some(now);
         self.last_host_cpu = host_cpu;
-        self.last_process_cpu = processes
-            .iter()
-            .filter_map(|p| Some(((p.pid, p.start_id), p.cpu_seconds?)))
-            .collect();
+        self.last_process_cpu = cpu_baseline(&processes);
         let duration_ms = now.elapsed().as_secs_f64() * 1000.0;
         span.record("duration_ms", duration_ms);
         tracing::debug!(target: "process.metrics", duration_ms, "metrics.sample");
@@ -267,6 +264,16 @@ fn eligible_instance(inst: &Instance) -> bool {
 
 type RowFigures = (Option<f64>, Option<u64>, Option<usize>);
 
+/// Every identity seen, so that a counter unread last time is not taken for a new process.
+type CpuBaseline = HashMap<(u32, u64), Option<f64>>;
+
+fn cpu_baseline(processes: &[ProcessRecord]) -> CpuBaseline {
+    processes
+        .iter()
+        .map(|p| ((p.pid, p.start_id), p.cpu_seconds))
+        .collect()
+}
+
 fn sandbox_container_name(inst: &Instance) -> Option<&str> {
     inst.sandbox_info
         .as_ref()
@@ -290,7 +297,7 @@ fn host_figures(
     pids: &[u32],
     by_pid: &HashMap<u32, &ProcessRecord>,
     elapsed: Option<f64>,
-    previous: &HashMap<(u32, u64), f64>,
+    previous: &CpuBaseline,
 ) -> RowFigures {
     let rss_bytes = pids
         .iter()
@@ -302,7 +309,7 @@ fn host_figures(
         for p in pids.iter().filter_map(|pid| by_pid.get(pid)) {
             let current = p.cpu_seconds?;
             if let Some(old) = previous.get(&(p.pid, p.start_id)) {
-                delta += (current - old).max(0.0);
+                delta += (current - (*old)?).max(0.0);
             }
         }
         Some(delta / seconds / logical_cpus() as f64)
@@ -315,7 +322,7 @@ fn aggregate_agents(
     processes: &[ProcessRecord],
     roots: &PaneRoots,
     elapsed: Option<f64>,
-    previous: &HashMap<(u32, u64), f64>,
+    previous: &CpuBaseline,
 ) -> Vec<AgentMetric> {
     let by_parent: HashMap<u32, Vec<u32>> = {
         let mut map: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -522,6 +529,16 @@ mod tests {
             host_figures(&[100, 101, 102], &by_pid, Some(1.0), &HashMap::new()),
             (None, None, Some(3))
         );
+    }
+
+    #[test]
+    fn a_counter_that_was_unreadable_has_no_delta_until_the_next_sample() {
+        let mut records = [record(100, 1)];
+        records[0].cpu_seconds = None;
+        let previous = cpu_baseline(&records);
+        records[0].cpu_seconds = Some(500.0);
+        let by_pid = records.iter().map(|p| (p.pid, p)).collect();
+        assert_eq!(host_figures(&[100], &by_pid, Some(1.0), &previous).0, None);
     }
 
     #[test]
