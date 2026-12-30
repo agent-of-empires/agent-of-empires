@@ -3195,7 +3195,10 @@ fn serve_tells_when_tmux_keeps_its_secrets() {
     let told = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{told}");
     assert!(
-        told.contains("could not remove AOE_SERVE_PASSPHRASE") && told.contains("(refused)"),
+        told.lines().any(|line| line.contains("could not remove")
+            && line.contains("AOE_SERVE_PASSPHRASE")
+            && line.contains("AOE_SERVE_TOKEN")
+            && line.contains("(refused)")),
         "{told}"
     );
     assert!(!told.contains("e2e-made-up-passphrase"));
@@ -3289,6 +3292,8 @@ async fn cli_serve_host_bearer_authenticates_without_publishing_the_credential()
     let app = app_dir_in(h.home_path());
     let previous = "b".repeat(64);
     let token = "a".repeat(64);
+    let host_token_file = h.home_path().join("host.token");
+    std::fs::write(&host_token_file, format!("{token}\n")).unwrap();
     std::fs::write(app.join("serve.token"), &previous).unwrap();
     let port = pick_free_port();
     let daemon = tokio::process::Command::from(h.cli_command(&[
@@ -3300,8 +3305,9 @@ async fn cli_serve_host_bearer_authenticates_without_publishing_the_credential()
         "--behind-proxy",
         "--allowed-host",
         "127.0.0.1",
+        "--token-file",
+        host_token_file.to_str().unwrap(),
     ]))
-    .env("AOE_SERVE_TOKEN", &token)
     .env_remove("AOE_SERVE_PASSPHRASE")
     .env_remove("AOE_CITYHALL_MODE")
     .stdout(Stdio::piped())
