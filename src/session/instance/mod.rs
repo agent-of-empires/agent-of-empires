@@ -1210,7 +1210,7 @@ pub struct Instance {
     /// `Terminal` (raw tmux pane). When `Structured`, aoe spawns an ACP agent
     /// subprocess and renders structured events natively; tmux integration is
     /// bypassed for this session.
-    #[serde(default, skip_serializing_if = "View::is_terminal")]
+    #[serde(default, skip_serializing_if = "View::is_terminal", rename = "runtime")]
     pub view: View,
     /// Optional structured view agent name (e.g., "claude-code", "pi",
     /// "gemini"). When None, the structured view picks the default for the
