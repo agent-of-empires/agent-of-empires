@@ -1,5 +1,4 @@
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { flushSync } from "react-dom";
 import { Command, defaultFilter } from "cmdk";
 import { StatusGlyph } from "../StatusGlyph";
 import { CheatOverlay } from "./CheatOverlay";
@@ -106,7 +105,6 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
   };
 
   // Restore focus to the launcher on close; captured before focusing the input.
-  // Not a layout effect: React drops the launcher's focus event while it is mutating the page.
   useEffect(() => {
     if (!open) return;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
@@ -176,8 +174,7 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
   if (!open) return null;
 
   const run = (action: CommandAction) => {
-    // Actions that open a dialog need its opener focused before it mounts.
-    flushSync(onClose);
+    onClose();
     queueMicrotask(() => action.perform());
   };
 
